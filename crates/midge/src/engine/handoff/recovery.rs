@@ -88,9 +88,9 @@ pub(super) fn capture(
 }
 
 pub(in crate::engine) struct CloudStores {
-    wal: Arc<CloudStorage>,
-    control: Arc<CloudStorage>,
-    sst: Arc<CloudStorage>,
+    pub(in crate::engine) wal: Arc<CloudStorage>,
+    pub(in crate::engine) control: Arc<CloudStorage>,
+    pub(in crate::engine) sst: Arc<CloudStorage>,
 }
 
 impl std::fmt::Debug for CloudStores {
@@ -113,6 +113,37 @@ impl CloudStores {
         Ok(())
     }
 
+    pub(in crate::engine) fn provider(
+        opts: &OpenOptions,
+        topology: &cntryl_midge_storage::config::CloudStorageTopology,
+    ) -> MidgeResult<Arc<Self>> {
+        if let Some(stores) = &opts.handoff_cloud {
+            return Ok(Arc::clone(stores));
+        }
+        let open = |location: &cntryl_midge_storage::config::CloudStorageLocation| {
+            cntryl_midge_storage::providers::build_class_store(
+                location.provider(),
+                location.prefix(),
+                opts.storage_io_timeout(),
+                opts.injected_object_store(),
+            )
+        };
+        let wal = open(topology.wal())?;
+        let control = if topology.control() == topology.wal() {
+            Arc::clone(&wal)
+        } else {
+            open(topology.control())?
+        };
+        let sst = if topology.sst() == topology.wal() {
+            Arc::clone(&wal)
+        } else if topology.sst() == topology.control() {
+            Arc::clone(&control)
+        } else {
+            open(topology.sst())?
+        };
+        Ok(Arc::new(Self { wal, control, sst }))
+    }
+
     fn open(
         opts: &OpenOptions,
         root: &Arc<dyn Fs>,
@@ -124,30 +155,7 @@ impl CloudStores {
         }
         let timeout = opts.storage_io_timeout();
         match opts.storage() {
-            crate::Storage::Cloud { topology, .. } => {
-                let open = |location: &cntryl_midge_storage::config::CloudStorageLocation| {
-                    cntryl_midge_storage::providers::build_class_store(
-                        location.provider(),
-                        location.prefix(),
-                        timeout,
-                        opts.injected_object_store(),
-                    )
-                };
-                let wal = open(topology.wal())?;
-                let control = if topology.control() == topology.wal() {
-                    Arc::clone(&wal)
-                } else {
-                    open(topology.control())?
-                };
-                let sst = if topology.sst() == topology.wal() {
-                    Arc::clone(&wal)
-                } else if topology.sst() == topology.control() {
-                    Arc::clone(&control)
-                } else {
-                    open(topology.sst())?
-                };
-                Ok(Some(Arc::new(Self { wal, control, sst })))
-            }
+            crate::Storage::Cloud { topology, .. } => Ok(Some(Self::provider(opts, topology)?)),
             crate::Storage::CloudSimulated { .. } => {
                 let store = cntryl_midge_storage::simulated::SimulatedCloud::locate(
                     root.as_ref(),

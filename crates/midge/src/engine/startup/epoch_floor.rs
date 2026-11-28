@@ -51,12 +51,16 @@ impl StartupEpochFloor {
         let local_wal = Self::local_wal_epoch(&storage_path.root, scope)?;
         let catalog = match opts.storage() {
             Storage::Cloud { topology, .. } => {
-                let wal = cntryl_midge_storage::providers::build_class_store(
-                    topology.wal().provider(),
-                    topology.wal().prefix(),
-                    opts.storage_io_timeout(),
-                    opts.injected_object_store(),
-                )?;
+                let wal = if let Some(stores) = &opts.handoff_cloud {
+                    Arc::clone(&stores.wal)
+                } else {
+                    cntryl_midge_storage::providers::build_class_store(
+                        topology.wal().provider(),
+                        topology.wal().prefix(),
+                        opts.storage_io_timeout(),
+                        opts.injected_object_store(),
+                    )?
+                };
                 let wal = scope.map_or_else(
                     || wal.clone(),
                     |scope| Arc::new(wal.with_startup_scope(scope.clone())),

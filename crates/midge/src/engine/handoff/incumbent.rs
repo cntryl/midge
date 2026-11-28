@@ -219,7 +219,7 @@ impl Worker {
             if current.candidate == attempt.candidate
                 && current.epoch == attempt.epoch
                 && current.phase != Phase::Cancelled
-                && (current.phase != Phase::Sealed || self.runtime.is_open())
+                && (current.phase != Phase::Ready || self.runtime.is_open())
             {
                 let phase = if self.runtime.is_open() {
                     Phase::Deferred
@@ -336,6 +336,9 @@ impl Worker {
             crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
         );
         self.flush(&deadline, cloud)?;
+        if cloud {
+            self.start_cloud_checkpoint(&deadline)?;
+        }
         recovery::CloudStores::warm(&mut self.opts, &deadline)?;
         let mut ready = record.clone();
         ready.point = Some(self.capture(&deadline)?);
@@ -344,6 +347,38 @@ impl Worker {
         self.mailbox
             .replace(Some(record), &ready, remaining(&deadline)?)?;
         Ok(())
+    }
+
+    fn start_cloud_checkpoint(&self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        let frontier = self.runtime.durability_frontiers.load();
+        if frontier.wal_cloud_durable_seq >= frontier.current_sequence {
+            return Ok(());
+        }
+        let seal = RuntimeMsg::SealWalForCloud {
+            request_id: next_request_id()?,
+            sequence: frontier.current_sequence,
+            wait_for_ack: false,
+        };
+        match self
+            .runtime
+            .send_and_wait_timeout(seal, remaining(deadline)?)?
+        {
+            // An existing seal or publication is already carrying this work.
+            Some(
+                crate::runtime::RuntimeResponse::Ok { .. }
+                | crate::runtime::RuntimeResponse::Error {
+                    error: MidgeError::Busy(_) | MidgeError::WriteStall(_),
+                    ..
+                },
+            ) => Ok(()),
+            Some(crate::runtime::RuntimeResponse::Error { error, .. }) => Err(error),
+            None => Err(MidgeError::Timeout(
+                "cloud checkpoint preparation timed out".into(),
+            )),
+            _ => Err(MidgeError::Internal(
+                "unexpected handoff checkpoint response".into(),
+            )),
+        }
     }
 
     fn drain(&self, record: &Record) -> MidgeResult<()> {
@@ -399,6 +434,7 @@ impl Worker {
         cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_freeze");
         self.wait_for_admitted(deadline)?;
         self.flush(deadline, true)?;
+        let admitted = started.elapsed();
         let (resume, parked) = crossbeam::channel::bounded(0);
         let sequence = self.freeze(deadline, &parked, submitted)?;
         cntryl_midge_core::failpoints::fail_point!("midge::handoff::after_freeze");
@@ -425,20 +461,17 @@ impl Worker {
         if self.control.stopping.load(Ordering::Acquire) {
             return Err(MidgeError::Busy("incumbent is shutting down".into()));
         }
-        if !self
-            .mailbox
-            .transition(&ready, Phase::Sealed, remaining(deadline)?)?
-        {
-            return Err(MidgeError::Busy(
-                "replacement cancelled before assignment".into(),
-            ));
-        }
         let result = self.mailbox.backend()?.assign(
             &self.holder,
             self.epoch,
             &ready.candidate,
             budget.min(deadline.remaining()),
             &mut || {
+                if deadline.is_expired() {
+                    return Err(cntryl_midge_durability::lease::LeaseError::Timeout(
+                        "handoff expired before assignment".into(),
+                    ));
+                }
                 self.heartbeat
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -450,7 +483,7 @@ impl Worker {
                 Ok(())
             },
         );
-        tracing::debug!(target: "midge::handoff", checkpoint_ms = checkpoint.as_millis(), confirmed_ms = confirmed.as_millis(), assigned_ms = started.elapsed().as_millis(), "writer handoff drain");
+        tracing::debug!(target: "midge::handoff", admitted_ms = admitted.as_millis(), checkpoint_ms = checkpoint.as_millis(), confirmed_ms = confirmed.as_millis(), assigned_ms = started.elapsed().as_millis(), "writer handoff drain");
         drop(resume);
         if submitted.was_submitted() {
             self.heartbeat

@@ -127,7 +127,6 @@ enum Phase {
     Request,
     Confirm,
     Ready,
-    Sealed,
     Deferred,
     Cancelled,
     Failed,
@@ -162,7 +161,7 @@ impl Record {
     fn is_cancellable(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Prepare | Phase::Prepared | Phase::Request | Phase::Confirm | Phase::Ready
+            Phase::Prepare | Phase::Prepared | Phase::Request | Phase::Confirm
         )
     }
 }
@@ -441,6 +440,20 @@ impl PreparedReplacement {
         let mut started = std::time::Instant::now();
         let mut poll = CUTOVER_POLL;
         loop {
+            if self.record.phase == Phase::Ready
+                && self
+                    .mailbox
+                    .0
+                    .read_current_with_timeout(remaining(deadline)?)?
+                    .is_some_and(|owner| {
+                        owner.holder_id == self.record.candidate
+                            && self.record.epoch.checked_add(1) == Some(owner.epoch)
+                    })
+            {
+                return self.record.point.clone().ok_or_else(|| {
+                    MidgeError::Corruption("assigned handoff lacks final proof".into())
+                });
+            }
             let current = self.read_attempt(deadline)?;
             if current.phase != self.record.phase {
                 started = std::time::Instant::now();
@@ -457,8 +470,14 @@ impl PreparedReplacement {
                     {
                         self.opts.prepared = None;
                     }
-                    self.mailbox
-                        .transition(&self.record, Phase::Ready, remaining(deadline)?)?;
+                    if self
+                        .mailbox
+                        .transition(&self.record, Phase::Ready, remaining(deadline)?)?
+                    {
+                        // Ready is the candidate's irrevocable consent to this exact
+                        // frozen recovery point. Only the lease establishes ownership.
+                        self.record.phase = Phase::Ready;
+                    }
                 }
                 Phase::Deferred | Phase::Cancelled => {
                     return Err(MidgeError::Busy(
@@ -472,20 +491,6 @@ impl PreparedReplacement {
                     return Err(MidgeError::LeaseIndeterminate(
                         "incumbent could not finish assignment".into(),
                     ))
-                }
-                Phase::Sealed
-                    if self
-                        .mailbox
-                        .0
-                        .read_current_with_timeout(remaining(deadline)?)?
-                        .is_some_and(|r| {
-                            r.holder_id == self.record.candidate
-                                && self.record.epoch.checked_add(1) == Some(r.epoch)
-                        }) =>
-                {
-                    return self.record.point.clone().ok_or_else(|| {
-                        MidgeError::Corruption("assigned handoff lacks final proof".into())
-                    });
                 }
                 _ => {}
             }

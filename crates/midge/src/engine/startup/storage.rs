@@ -693,6 +693,41 @@ impl StartupLease {
         }
     }
 
+    fn fence_recovery_stores(
+        &self,
+        opts: &OpenOptions,
+        storage: &Arc<cntryl_midge_storage::HybridStorage>,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<crate::runtime::hybrid_persistence::AdmittedCatalog> {
+        let Some(scope) = scope.filter(|_| opts.assigned_writer.is_some()) else {
+            fence_cloud_ddl_scoped(opts, storage, self, scope)?;
+            return self.prepare_wal_catalog_within(storage, scope);
+        };
+        // Both authorities are independent CAS objects. The successor already
+        // owns its lease and must finish both fences before recovery can start.
+        self.install_storage_write_authority(storage)?;
+        let authority = provider_ddl_authority(self)?;
+        let gate = cntryl_midge_core::failpoints::worker_gate();
+        std::thread::scope(|threads| {
+            let ddl = std::thread::Builder::new()
+                .name("midge-handoff-ddl-fence".into())
+                .spawn_scoped(threads, move || {
+                    gate.run(|| {
+                        crate::runtime::ddl::fence_remote_registry_on_startup(
+                            storage,
+                            &authority,
+                            &scope.deadline(),
+                        )
+                    })
+                })?;
+            let catalog = self.prepare_wal_catalog_within(storage, Some(scope));
+            ddl.join()
+                .map_err(|_| MidgeError::Internal("DDL fencing worker panicked".into()))??;
+            self.ensure_healthy("after handoff recovery fencing")?;
+            catalog
+        })
+    }
+
     fn install_storage_write_authority(
         &self,
         storage: &cntryl_midge_storage::HybridStorage,
@@ -936,41 +971,10 @@ impl RuntimeStorageMaterialization {
         topology: &cntryl_midge_storage::config::CloudStorageTopology,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<CloudClassStores> {
-        let wal = cntryl_midge_storage::providers::build_class_store(
-            topology.wal().provider(),
-            topology.wal().prefix(),
-            opts.storage_io_timeout(),
-            opts.injected_object_store(),
-        )?;
-        let wal = scope_cloud_store(wal, scope);
-        let sst = if topology.sst() == topology.wal() {
-            wal.clone()
-        } else {
-            scope_cloud_store(
-                cntryl_midge_storage::providers::build_class_store(
-                    topology.sst().provider(),
-                    topology.sst().prefix(),
-                    opts.storage_io_timeout(),
-                    opts.injected_object_store(),
-                )?,
-                scope,
-            )
-        };
-        let metadata = if topology.control() == topology.wal() {
-            wal.clone()
-        } else if topology.control() == topology.sst() {
-            sst.clone()
-        } else {
-            scope_cloud_store(
-                cntryl_midge_storage::providers::build_class_store(
-                    topology.control().provider(),
-                    topology.control().prefix(),
-                    opts.storage_io_timeout(),
-                    opts.injected_object_store(),
-                )?,
-                scope,
-            )
-        };
+        let stores = crate::engine::handoff::recovery::CloudStores::provider(opts, topology)?;
+        let wal = scope_cloud_store(Arc::clone(&stores.wal), scope);
+        let sst = scope_cloud_store(Arc::clone(&stores.sst), scope);
+        let metadata = scope_cloud_store(Arc::clone(&stores.control), scope);
         CloudStartupRecovery::reject_cloud_wal_without_catalog(wal.as_ref(), scope)?;
         Ok(CloudClassStores { wal, sst, metadata })
     }
@@ -1119,8 +1123,8 @@ impl RuntimeStorageMaterialization {
         cloud
             .hybrid_storage
             .configure_maintenance_memory(opts.compaction_memory_pool_size());
-        fence_cloud_ddl_scoped(opts, &cloud.hybrid_storage, startup_lease, scope)?;
-        let wal_catalog = startup_lease.prepare_wal_catalog_within(&cloud.hybrid_storage, scope)?;
+        let wal_catalog =
+            startup_lease.fence_recovery_stores(opts, &cloud.hybrid_storage, scope)?;
 
         let authority = provider_ddl_authority(startup_lease)?;
         let hydrated_generation = Self::bootstrap_provider_metadata_scoped(
@@ -1285,14 +1289,13 @@ impl RuntimeStorageMaterialization {
             opts.storage_io_timeout(),
             scope,
         )?;
-        fence_cloud_ddl_scoped(opts, &hybrid_storage, startup_lease, scope)?;
+        let wal_catalog = startup_lease.fence_recovery_stores(opts, &hybrid_storage, scope)?;
         let (sst_read_fs, remote_block_cache) =
             Self::build_provider_sst_read_fs(opts, storage_path, &sst_storage);
         let sst_read_fs = scope.map_or_else(
             || sst_read_fs.clone(),
             |scope| cntryl_midge_core::io::scope_fs(sst_read_fs.clone(), scope.clone()),
         );
-        let wal_catalog = startup_lease.prepare_wal_catalog_within(&hybrid_storage, scope)?;
 
         let authority = provider_ddl_authority(startup_lease)?;
         let hydrated_generation = Self::bootstrap_provider_metadata_scoped(

@@ -537,7 +537,7 @@ fn should_bound_mailbox_traffic_when_a_cloud_writer_serves_commits_or_waits_for_
     // Assert
     assert!(idle.0 < 12 && idle.1 == 0, "idle {idle:?}");
     assert!(parked.0 <= 5 && parked.1 == 0, "prepared {parked:?}");
-    assert!(active.0 <= 35 && active.1 == 4, "promotion {active:?}");
+    assert!(active.0 <= 35 && active.1 == 3, "promotion {active:?}");
     successor.shutdown(TIMEOUT).unwrap();
 }
 
