@@ -439,3 +439,28 @@ See also:
 - [../development/stability-policy.md](../development/stability-policy.md)
 - [../development/support-matrix.md](../development/support-matrix.md)
 - [../development/recovery-internals.md](../development/recovery-internals.md)
+
+## Planned writer handoff
+
+Open each deployment with `OpenOptionsBuilder::writer_handoff(WriterHandoffConfig::new(generation))`. Each process gets its own writer identity. A replacement calls `Engine::prepare_replacement(options, timeout)` against the same database, completes its service initialization, then calls `prepared.promote(timeout)`. On shared disk both processes need the same lock-capable database directory. On cloud they use the same object locations and individual cache directories. A process-owned filesystem lock prevents two participants from using the same cache. Increase the generation for each deployment, including an image rollback. The same generation can cold-open an expired lease.
+
+The incumbent continues serving during preparation. The optional bounded state channel reports `Draining` when admission closes. Applications have a default grace period of 250 ms to finish using previously admitted transactions. A consuming commit already running inside Midge settles under the transfer deadline. Withdraw service readiness on drain, restore it on `Serving`, and route writes to the successor once promotion and service initialization succeed. Notifications use `try_send` and can be dropped if the channel fills. Read `Engine::writer_state()` to reconcile readiness. `Retired` is terminal for the instance. A handoff-enabled writer also enters this state if its heartbeat detects permanent lease loss.
+
+| Observation | Action |
+| --- | --- |
+| `Busy` during promotion | The transfer deferred. Check the incumbent state and prepare a fresh attempt. |
+| `LeaseHeld` | Check the deployment generation and which candidate already owns the attempt. |
+| `NotSupported` from preparation on a live legacy writer | Stop the legacy writer cleanly, then cold-open the first handoff-capable deployment. |
+| `LeaseIndeterminate` | Keep the candidate out of traffic. Use fenced cold recovery when the durable lease permits it. Preserve the database, lease, and mailbox. |
+| `OutcomeUnknown` from a submitted commit | Reconcile its application-level outcome before retrying it. |
+| Recovery or corruption error during activation | Keep traffic withdrawn and retain storage for diagnosis. Strict activation checks the recorded boundary and column-family catalog. |
+
+A successful planned transfer carries acknowledged buffered, cloud-async and best-effort changes into the successor. When a cloud replacement reuses a private cache, it marks the cache’s previous WAL epoch before requesting the transfer. Both promotion and a cold restart after interrupted promotion recover from the incumbent’s published history. The old WAL files stay available for diagnosis. Once the successor starts writing, ordinary same-cache recovery can replay its own unpublished WAL. An unplanned process or storage failure before the final checkpoint retains the guarantees of the original write mode. A restarted predecessor cannot regain authority through its old attempt.
+
+If the handoff worker stalls before submitting ownership, its drain deadline lets a healthy incumbent resume admission. Each candidate can close admission once, including when the provider cannot record a deferral. After ownership changes, the replacement checks the final metadata and WAL identities before recovery can repair files or publish changes.
+
+### Coordination traffic
+
+Handoff is opt-in. Normal reads and commits perform no mailbox I/O. An opted-in incumbent backs off idle mailbox reads to one every ten seconds and issues no idle mailbox writes. Allow enough time for discovery when setting the preparation timeout. A prepared handle has no background poller. Explicit preparation and promotion briefly poll faster. In a successful uncontended transfer the participants make five conditional mailbox writes in total. Once a candidate confirms the final recovery point, it has authorized assignment. The lease records which writer actually owns the database. Lease assignment, fencing, checkpoint publication and recovery use their own storage requests. Cloud preparation checks SST names by bounded list pages. Activation checks the final SST sizes. Reuse of staged metadata requires a matching committed generation and provider object versions. Staged WAL also requires a matching catalog entry. A changing generation or a preparation memory limit can cause strict cold recovery.
+
+The lifecycle benchmark's `stress-soak` rows run the incumbent and successor as separate processes. The cloud rows use Sqrzl S3 on port 9000 with the `handoff-qualification` bucket. Select the `sqrzl-tests` feature to provision the bucket through the repository fixture. The timing starts at admission closure and ends at the successor's first acknowledged write. Use five measured samples with no warmup to collect 100 transfers per topology. The one-second threshold applies to the pooled p95 of the first-write pauses in the JSON report. Service routing delay is measured separately.

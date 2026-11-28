@@ -42,6 +42,10 @@ impl SnapshotCache {
         }
     }
 
+    pub(crate) fn applied_sequence(&self) -> u64 {
+        self.applied_sequence.load(Ordering::Acquire)
+    }
+
     pub fn finish_publication(&self, sequence: u64) {
         self.applied_sequence.store(sequence, Ordering::Release);
     }

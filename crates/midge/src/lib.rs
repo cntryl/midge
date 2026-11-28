@@ -78,6 +78,11 @@ pub mod __internal {
         };
     }
     pub mod diagnostics {
+        #[must_use]
+        pub fn handoff_cold_recovery_fallback(engine: &crate::Engine) -> bool {
+            engine.handoff_cold_recovery_fallback()
+        }
+
         pub use crate::diagnostics::WriteAdmissionSnapshot;
 
         /// Capture this engine's transaction admission counters after joining callers.
@@ -311,7 +316,8 @@ pub use cntryl_midge_core::common::{LatencySummary, MidgeError, MidgeResult, Sev
 pub use cntryl_midge_core::types::ColumnFamilyId;
 pub use engine::{
     BackupManifest, BackupObject, BackupStorageKind, ColumnFamilyHandle, ConflictPolicy, Engine,
-    EngineMetrics, StorageVerifier, Transaction, TransactionMode,
+    EngineMetrics, PreparationStatus, PreparedReplacement, StorageVerifier, Transaction,
+    TransactionMode, WriterHandoffConfig, WriterState, WriterStateChange,
 };
 
 // Scan API

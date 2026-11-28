@@ -252,6 +252,15 @@ pub enum RuntimeMsg {
 
     /// Acquire a durable point-in-time barrier used by engine backup capture.
     BeginBackupCapture { request_id: u64 },
+    /// Park a settled writer. Dropping the sender reopens the loop unless
+    /// the incumbent has submitted the directed ownership mutation.
+    FreezeWriter {
+        unlogged: std::sync::Arc<[u32]>,
+        request_id: u64,
+        deadline: cntryl_midge_core::common::OperationDeadline,
+        resume: crossbeam::channel::Receiver<()>,
+        submitted: std::sync::Arc<super::WriterFreezeGate>,
+    },
 
     /// Release a previously acquired online-verification barrier.
     EndStorageVerification { request_id: u64, token: u64 },
@@ -550,6 +559,7 @@ impl RuntimeMsg {
             | RuntimeMsg::GetStorageLayout { request_id }
             | RuntimeMsg::BeginStorageVerification { request_id }
             | RuntimeMsg::BeginBackupCapture { request_id }
+            | RuntimeMsg::FreezeWriter { request_id, .. }
             | RuntimeMsg::EndStorageVerification { request_id, .. }
             | RuntimeMsg::BeginTransaction { request_id, .. }
             | RuntimeMsg::CompactAll { request_id }
@@ -588,6 +598,7 @@ impl RuntimeMsg {
             RuntimeMsg::GetStorageLayout { .. } => "GetStorageLayout",
             RuntimeMsg::BeginStorageVerification { .. } => "BeginStorageVerification",
             RuntimeMsg::BeginBackupCapture { .. } => "BeginBackupCapture",
+            RuntimeMsg::FreezeWriter { .. } => "FreezeWriter",
             RuntimeMsg::EndStorageVerification { .. } => "EndStorageVerification",
             RuntimeMsg::BeginTransaction { .. } => "BeginTransaction",
             #[cfg(test)]
@@ -768,6 +779,9 @@ pub enum RuntimeResponse {
     },
 
     /// Online verification barrier acquisition acknowledgement.
+    HandoffFlushRequired {
+        request_id: u64,
+    },
     StorageVerificationBarrier {
         request_id: u64,
         token: u64,
@@ -828,6 +842,7 @@ impl RuntimeResponse {
             | RuntimeResponse::RecoveryMetricsSnapshot { request_id, .. }
             | RuntimeResponse::RuntimeMetricsSnapshot { request_id, .. }
             | RuntimeResponse::StorageLayoutSnapshot { request_id, .. }
+            | RuntimeResponse::HandoffFlushRequired { request_id }
             | RuntimeResponse::StorageVerificationBarrier { request_id, .. }
             | RuntimeResponse::BeginTransactionResult { request_id, .. }
             | RuntimeResponse::WriteStallStatus { request_id, .. } => *request_id,
@@ -853,6 +868,7 @@ impl RuntimeResponse {
             RuntimeResponse::RecoveryMetricsSnapshot { .. } => "RecoveryMetricsSnapshot",
             RuntimeResponse::RuntimeMetricsSnapshot { .. } => "RuntimeMetricsSnapshot",
             RuntimeResponse::StorageLayoutSnapshot { .. } => "StorageLayoutSnapshot",
+            RuntimeResponse::HandoffFlushRequired { .. } => "HandoffFlushRequired",
             RuntimeResponse::StorageVerificationBarrier { .. } => "StorageVerificationBarrier",
             RuntimeResponse::BeginTransactionResult { .. } => "BeginTransactionResult",
             RuntimeResponse::WriteStallStatus { .. } => "WriteStallStatus",

@@ -71,7 +71,7 @@ pub struct Transaction {
     /// Owns the active snapshot registration for this transaction.
     snapshot_pin: SnapshotPinGuard,
     /// Keeps the runtime alive until this transaction is fully dropped.
-    _runtime_transaction_guard: crate::runtime::RuntimeTransactionGuard,
+    runtime_transaction_guard: crate::runtime::RuntimeTransactionGuard,
 }
 
 struct SnapshotPinGuard {
@@ -428,7 +428,7 @@ impl Transaction {
             read_snapshot: init.read_snapshot,
             cloud_mode: init.cloud_mode,
             snapshot_pin: SnapshotPinGuard::new(runtime_handle, init.id),
-            _runtime_transaction_guard: init.runtime_transaction_guard,
+            runtime_transaction_guard: init.runtime_transaction_guard,
         }
     }
 
@@ -647,6 +647,7 @@ impl Transaction {
         mut self,
         opts: crate::engine::api::WriteOptions,
     ) -> MidgeResult<u64> {
+        self.runtime_transaction_guard.release_application_hold();
         let mut timing = CommitTiming::maybe_start();
         let commit_started = Instant::now();
 
@@ -684,6 +685,7 @@ impl Transaction {
         };
 
         let durability_policy = Some(effective_wal_durability_policy(self.cloud_mode, opts)?);
+        self.track_unlogged_submission(had_writes, opts);
         let submit_started_at = CommitTiming::phase_start(timing.as_ref());
         let collect_submit_timing = timing.is_some();
         // An assertion-only commit (no writes) still carries a non-empty
@@ -754,6 +756,27 @@ impl Transaction {
         CommitTiming::finish(timing, result.is_ok());
         self.record_commit_latency(opts, commit_started);
         result
+    }
+
+    fn track_unlogged_submission(&self, had_writes: bool, opts: crate::WriteOptions) {
+        if had_writes && opts.is_best_effort() {
+            if let Some(tracking) = self.runtime_handle.lifecycle.handoff.get() {
+                // Mark before submission, so an ambiguous response cannot hide an applied write.
+                let mut dirty = tracking
+                    .unlogged_families
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !dirty.contains(&self.cf_id)
+                    && self
+                        .runtime_handle
+                        .snapshot_cache
+                        .family_catalog()
+                        .contains_key(&self.cf_id)
+                {
+                    dirty.insert(self.cf_id);
+                }
+            }
+        }
     }
 
     /// Attribute this commit's wall-clock latency to the durability it asked

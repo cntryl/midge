@@ -170,12 +170,33 @@ impl CloudStartupRecovery {
 
     /// Stage the committed cloud metadata generation into `root`. `db_path`
     /// only names the database in errors.
+    #[cfg(test)]
     pub(crate) fn hydrate_cloud_metadata_within(
         cloud: &cntryl_midge_storage::cloud::CloudStorage,
         leader_store: &dyn cntryl_midge_durability::lease::LeaderStore,
         root: &Arc<dyn cntryl_midge_core::io::Fs>,
         db_path: &Path,
         _recovery_policy: RecoveryPolicy,
+        retired_by: cntryl_midge_durability::lease::SharedGenerationId,
+        scope: &DeadlineScope,
+    ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
+        Self::hydrate_cloud_metadata_prepared(
+            cloud,
+            leader_store,
+            root,
+            db_path,
+            None,
+            retired_by,
+            scope,
+        )
+    }
+
+    pub(crate) fn hydrate_cloud_metadata_prepared(
+        cloud: &cntryl_midge_storage::cloud::CloudStorage,
+        leader_store: &dyn cntryl_midge_durability::lease::LeaderStore,
+        root: &Arc<dyn cntryl_midge_core::io::Fs>,
+        db_path: &Path,
+        prepared: Option<&crate::runtime::prepared_recovery::PreparedRecovery>,
         retired_by: cntryl_midge_durability::lease::SharedGenerationId,
         scope: &DeadlineScope,
     ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
@@ -214,13 +235,32 @@ impl CloudStartupRecovery {
             )));
         }
         let hydrated_id = generation.id;
-        let metadata_objects =
-            Self::read_committed_cloud_metadata_within(cloud, &generation, scope)?;
+        let fetched;
+        let metadata_objects = match prepared {
+            Some(crate::runtime::prepared_recovery::PreparedRecovery::Cloud {
+                generation: staged,
+                bodies,
+                versions,
+                #[cfg(feature = "internal-testing")]
+                metadata_reused,
+                ..
+            }) if staged == &generation
+                && Self::prepared_metadata_current(cloud, versions, scope)? =>
+            {
+                #[cfg(feature = "internal-testing")]
+                metadata_reused.store(true, std::sync::atomic::Ordering::Relaxed);
+                bodies
+            }
+            _ => {
+                fetched = Self::read_committed_cloud_metadata_within(cloud, &generation, scope)?;
+                &fetched
+            }
+        };
 
         if generation.uses_format_10() {
-            stage_format_10_cache(&staging_fs, &metadata_objects, scope)?;
+            stage_format_10_cache(&staging_fs, metadata_objects, scope)?;
         } else {
-            stage_legacy_metadata_cache(&staging_fs, &metadata_objects, scope)?;
+            stage_legacy_metadata_cache(&staging_fs, metadata_objects, scope)?;
         }
 
         cntryl_midge_durability::metadata::validate_format_marker(staging_fs.as_ref(), db_path)
@@ -425,17 +465,15 @@ impl CloudStartupRecovery {
                         break;
                     };
                     let key = cntryl_midge_core::cloud_layout::object_key(&file.name);
-                    let result = store
-                        .object_size(&key, scope)
-                        .map_err(SstLoss::Indeterminate)
-                        .and_then(|size| {
-                            size.ok_or_else(|| {
-                                SstLoss::Definitive(MidgeError::RecoveryFailed(format!(
-                                    "authoritative cloud SST '{}' is missing",
-                                    file.name
-                                )))
-                            })
-                        });
+                    let size = store.object_size(&key, scope);
+                    let result = size.map_err(SstLoss::Indeterminate).and_then(|size| {
+                        size.ok_or_else(|| {
+                            SstLoss::Definitive(MidgeError::RecoveryFailed(format!(
+                                "authoritative cloud SST '{}' is missing",
+                                file.name
+                            )))
+                        })
+                    });
                     if completed.send((file.clone(), result)).is_err() {
                         break;
                     }

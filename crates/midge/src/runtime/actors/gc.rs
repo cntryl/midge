@@ -702,6 +702,11 @@ impl GcActor {
         self.retain_panicked_deletes(failed);
     }
 
+    pub(crate) fn cloud_deletes_settled(&mut self) -> bool {
+        self.reap_finished_cloud_delete_workers();
+        self.cloud_delete_workers.is_empty()
+    }
+
     fn reap_finished_cloud_delete_workers(&mut self) {
         let mut still_running = Vec::new();
         let mut failed = Vec::new();

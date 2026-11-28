@@ -39,6 +39,11 @@ pub(crate) enum RecoveryWal {
     /// Open the local ledger under the lease of `writer_epoch`, an in-memory
     /// one in memory mode, and replay its members.
     Replay { writer_epoch: u64 },
+    PreparedLocal {
+        writer_epoch: u64,
+        manifest: Manifest,
+        intents: Vec<IntentLogEntry>,
+    },
     /// Cloud startup opened the ledger already; its WAL replays after the
     /// metadata loads.
     Deferred(crate::runtime::wal_history::WalHistory),
@@ -338,16 +343,22 @@ impl RuntimeState {
             opened_in_salvage_mode,
             manifest,
             intent_log,
-        } = Self::load_recovery_state(
-            db_path,
-            persistence.is_memory(),
-            recovery_policy,
-            fs,
-            scope,
-        )?;
+        } = if let RecoveryWal::PreparedLocal {
+            manifest, intents, ..
+        } = &wal
+        {
+            RecoveryLoadState {
+                opened_in_salvage_mode: false,
+                manifest: manifest.clone(),
+                intent_log: intents.clone(),
+            }
+        } else {
+            Self::load_recovery_state(db_path, persistence.is_memory(), recovery_policy, fs, scope)?
+        };
         let column_families = Self::bootstrap_column_families(&manifest);
         let wal_recovery = match wal {
-            RecoveryWal::Replay { writer_epoch } => Self::recover_wal_state(
+            RecoveryWal::Replay { writer_epoch }
+            | RecoveryWal::PreparedLocal { writer_epoch, .. } => Self::recover_wal_state(
                 persistence.is_memory(),
                 fs,
                 &wal_dir,

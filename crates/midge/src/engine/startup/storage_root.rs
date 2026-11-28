@@ -55,6 +55,7 @@ impl StartupStoragePath {
             )
         };
         Ok(Self {
+            prepared: opts.prepared.clone(),
             db_path,
             memory_mode,
             root,

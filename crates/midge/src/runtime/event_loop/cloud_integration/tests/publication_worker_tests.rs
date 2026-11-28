@@ -99,18 +99,7 @@ fn should_ignore_stale_epoch_completion_for_active_publication_operation(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    let cloud_fs = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
-            .expect("open cloud test backend"),
-    );
-    let cloud: Arc<dyn cntryl_midge_storage::StorageBackend> = cloud_fs;
-    let (storage_event_tx, storage_event_rx) = crossbeam::channel::unbounded();
-    let storage = Arc::new(cntryl_midge_storage::HybridStorage::new_with_event_sender(
-        cloud,
-        storage_event_tx,
-    ));
-    el.set_hybrid_storage(storage);
-    el.actors.cloud_coordinator.hybrid_storage_events = Some(storage_event_rx.clone());
+    let storage_event_rx = install_publication_events(&mut el);
 
     let sequence = append_cloud_async_put(&mut el)?;
     let (segment_id, max_sequence) = el.seal_cloud_wal_without_enqueue_for_test()?;
@@ -177,5 +166,78 @@ fn should_ignore_stale_epoch_completion_for_active_publication_operation(
     );
     assert_eq!(el.state.wal.frontiers.cloud_durable(), max_sequence);
     assert_eq!(published_wal_segments_for_test(&el)?, vec![segment_id]);
+    Ok(())
+}
+
+fn install_publication_events(
+    el: &mut EventLoop,
+) -> crossbeam::channel::Receiver<cntryl_midge_storage::StorageEvent> {
+    let cloud_fs = Arc::new(
+        cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
+            .expect("open cloud test backend"),
+    );
+    let cloud: Arc<dyn cntryl_midge_storage::StorageBackend> = cloud_fs;
+    let (storage_event_tx, storage_event_rx) = crossbeam::channel::unbounded();
+    let storage = Arc::new(cntryl_midge_storage::HybridStorage::new_with_event_sender(
+        cloud,
+        storage_event_tx,
+    ));
+    el.set_hybrid_storage(storage);
+    el.actors.cloud_coordinator.hybrid_storage_events = Some(storage_event_rx.clone());
+    storage_event_rx
+}
+
+#[test]
+fn should_reconcile_published_wal_when_the_next_segment_is_still_sealing(
+) -> cntryl_midge_core::MidgeResult<()> {
+    // Arrange
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let events = install_publication_events(&mut el);
+    let first = append_cloud_async_put(&mut el)?;
+    let (segment_id, max_sequence) = el.seal_cloud_wal_without_enqueue_for_test()?;
+    copy_local_segment_to_remote_wal_for_test(&el, segment_id);
+    let second = append_cloud_async_put(&mut el)?;
+    el.pipeline.inline_flush_worker = false;
+    el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
+        segment_id,
+        max_sequence,
+    });
+    let timeout = Duration::from_secs(5);
+    el.handle_storage_event(
+        events
+            .recv_timeout(timeout)
+            .expect("verification completion"),
+    );
+    let publication = events
+        .recv_timeout(timeout)
+        .expect("catalog CAS completion");
+    let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
+    assert!(el.start_cloud_seal_within(&deadline)?);
+
+    // Act
+    el.handle_storage_event(publication);
+
+    // Assert
+    assert!(
+        !el.pipeline.wal_transition.is_fenced(),
+        "publishing an earlier segment must preserve the current seal"
+    );
+    assert!(el.state.wal.frontiers.cloud_durable() < first);
+    while el.pipeline.pending_cloud_seal.is_some() {
+        assert!(!deadline.is_expired());
+        el.progress_cloud_seal();
+        std::thread::yield_now();
+    }
+    el.reap_cloud_publication();
+    assert_eq!(el.state.wal.frontiers.cloud_durable(), first);
+    while el.state.wal.frontiers.cloud_durable() < second {
+        assert!(!deadline.is_expired());
+        el.tick_hybrid_storage();
+        el.drain_hybrid_storage_events();
+        std::thread::yield_now();
+    }
+    assert!(!el.actors.wal_actor.is_fenced());
     Ok(())
 }

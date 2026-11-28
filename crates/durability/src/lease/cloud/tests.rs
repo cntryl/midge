@@ -3862,3 +3862,74 @@ fn should_keep_cloud_lease_active_when_renewal_read_fails_transiently() {
     assert!(lease.acquired.load(Ordering::Acquire));
     assert!(lease.validity.remaining(epoch).is_ok());
 }
+
+#[test]
+fn should_preserve_successor_ownership_when_transfer_responses_and_predecessor_cleanup_race() {
+    // Arrange
+    let backend = Arc::new(ScriptedConditionalPutBackend {
+        inner: cntryl_midge_storage::cloud::MockCloudBackend::new(),
+        scripted_error: cntryl_midge_storage::cloud::CloudError::ServerError(
+            "applied response lost".into(),
+        ),
+        apply_before_error: true,
+        scripted_puts_remaining: 0.into(),
+        scripted_target: ScriptedPutTarget::Lease,
+    });
+    let cloud = Arc::new(CloudStorage::new(backend.clone(), "handoff".into()));
+    let lease = |generation, epoch| {
+        let mut lease =
+            CloudStorageLease::new_provider_backed(test_config(), temp_cache_path(), cloud.clone());
+        lease
+            .configure_handoff(
+                format!("midge-handoff-v1/{generation}/{}", uuid::Uuid::new_v4()),
+                epoch,
+            )
+            .unwrap();
+        Arc::new(lease)
+    };
+    let old = lease(10, None);
+    let guard = old.clone().try_acquire().unwrap();
+    let epoch = old.epoch();
+    let successor = lease(11, Some(epoch + 1));
+    let store = old.get_leader_store().unwrap();
+    let timeout = Duration::from_secs(3);
+    backend.scripted_puts_remaining.store(2, Ordering::Release);
+
+    // Act
+    store
+        .handoff()
+        .unwrap()
+        .assign(
+            &old.holder_id(),
+            epoch,
+            &successor.holder_id(),
+            timeout,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let _successor_guard = successor.clone().try_acquire().unwrap();
+    assert!(old.renew().is_err());
+    drop(guard);
+    // A release already queued at the provider can run after local fencing.
+    // Exercise that storage operation even though the guard now skips it.
+    store.release_leadership(&old.holder_id(), epoch).unwrap();
+
+    // Assert
+    let remaining = store.read_current_with_timeout(timeout).unwrap().unwrap();
+    assert_eq!(
+        (remaining.holder_id, remaining.epoch),
+        (successor.holder_id(), epoch + 1)
+    );
+    successor.renew().unwrap();
+    assert!(store
+        .handoff()
+        .unwrap()
+        .assign(
+            &old.holder_id(),
+            epoch,
+            &successor.holder_id(),
+            timeout,
+            &mut || Ok(())
+        )
+        .is_err());
+}

@@ -500,6 +500,16 @@ impl Drop for LeaseGuard {
 /// - **Idempotent renewal**: Safe to call renewal multiple times
 /// - **Safe release**: Release should succeed even if lease expired
 pub trait PrimaryLease: Send + Sync {
+    /// Set the identity of a fresh instance before acquisition. A promoted
+    /// instance may only activate the exact epoch assigned to it.
+    fn configure_handoff(
+        &mut self,
+        _holder: String,
+        _assigned_epoch: Option<u64>,
+    ) -> Result<(), LeaseError> {
+        Err(LeaseError::Internal("lease lacks handoff support".into()))
+    }
+
     /// Attempt to acquire the primary lease.
     ///
     /// Returns:
@@ -561,6 +571,10 @@ pub trait PrimaryLease: Send + Sync {
             }
         }
     }
+
+    /// Retire local ownership after submitting a directed transfer. Cleanup of
+    /// this predecessor must never initiate another remote or filesystem release.
+    fn retire_handoff(&self, _epoch: u64) {}
 
     /// Renew the lease (extend TTL).
     ///
@@ -934,6 +948,10 @@ impl<'a> LeaderAcquisition<'a> {
 /// replacement. Filesystem stores serialize replacement with the
 /// crash-releasing locks shared by writer effects.
 pub trait LeaderStore: Send + Sync {
+    fn handoff(&self) -> Option<&dyn super::handoff::HandoffStore> {
+        None
+    }
+
     /// Optional grouping of physical writer jobs under one continuous fence.
     fn writer_effect_groups(&self) -> Option<&dyn super::WriterEffectGroups> {
         None

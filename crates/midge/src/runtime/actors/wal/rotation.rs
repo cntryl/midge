@@ -49,13 +49,18 @@ impl WalActor {
         PreparedRotation,
     )> {
         self.ensure_transition_authority(state)?;
+        if self.is_fenced() {
+            return Err(self.io_error().expect("fenced writer has a cause"));
+        }
         if ticket.segment_id() != state.wal.open_segment()
             || ticket.next_segment_id() != state.wal.history.ledger().next_segment_id()
             || ticket.max_sequence() != self.open_segment_max_sequence()
         {
-            let error = MidgeError::Internal(
-                "CloudAsync rotation ticket no longer matches the open WAL prefix".into(),
-            );
+            let error = MidgeError::Internal(format!(
+                "CloudAsync rotation ticket (segment {}, next {}, sequence {}) differs from the open WAL prefix (segment {}, next {}, sequence {})",
+                ticket.segment_id(), ticket.next_segment_id(), ticket.max_sequence(),
+                state.wal.open_segment(), state.wal.history.ledger().next_segment_id(), self.open_segment_max_sequence(),
+            ));
             self.fence_transition(state, error.to_string());
             return Err(error);
         }

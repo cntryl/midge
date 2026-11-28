@@ -44,6 +44,7 @@ fn upgrade_local(opts: &crate::engine::OpenOptions, timeout: Duration) -> MidgeR
     };
     cntryl_midge_durability::metadata::validate_format_marker(root.as_ref(), path)?;
     let storage_path = StartupStoragePath {
+        prepared: None,
         db_path: path.clone(),
         memory_mode: false,
         root,

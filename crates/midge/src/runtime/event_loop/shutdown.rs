@@ -4,6 +4,118 @@ use crate::runtime::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
 
 impl EventLoop {
+    pub(super) fn freeze_writer(
+        &mut self,
+        request_id: u64,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+        resume: &crossbeam::channel::Receiver<()>,
+        submitted: &crate::runtime::WriterFreezeGate,
+        unlogged: &[u32],
+    ) -> HandleOutcome {
+        // An abandoned caller can leave validation in flight after its transaction
+        // guard drops. Recheck the memtables inside the event loop at the final cut.
+        if unlogged
+            .iter()
+            .filter_map(|id| self.state.get_cf(*id))
+            .any(|family| {
+                family.memtable.size_bytes() != 0 || !family.immutable_memtables.is_empty()
+            })
+        {
+            self.respond(
+                request_id,
+                RuntimeResponse::HandoffFlushRequired { request_id },
+            );
+            return HandleOutcome::Continue;
+        }
+        if let Err(error) = self.settle_writer_handoff(deadline) {
+            self.respond(request_id, RuntimeResponse::Error { request_id, error });
+            return HandleOutcome::Continue;
+        }
+        self.respond(
+            request_id,
+            RuntimeResponse::StorageVerificationBarrier {
+                request_id,
+                token: request_id,
+                health: self.state.health(),
+                sequence: self.state.applied_sequence,
+            },
+        );
+        // Only this event loop schedules storage work. It stays parked until
+        // the incumbent either abandons preparation or fences itself for CAS.
+        let _ = resume.recv_timeout(deadline.remaining());
+        if submitted.close() {
+            HandleOutcome::Break
+        } else {
+            HandleOutcome::Continue
+        }
+    }
+
+    fn settle_writer_handoff(
+        &mut self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.authority.fencing.check_health()?;
+        if self.actors.wal_actor.is_fenced() || self.pipeline.wal_transition.is_fenced() {
+            return Err(MidgeError::Fenced("WAL requires recovery".into()));
+        }
+        if self.handoff_work_pending() {
+            return Err(MidgeError::Busy(
+                "writer handoff is waiting for admitted work".into(),
+            ));
+        }
+        self.sync_current_wal()?;
+        if self.actors.wal_actor.is_cloud_async() {
+            self.seal_current_cloud_segment_within(deadline)?;
+            if let Some(error) = self.drain_shutdown_cloud_uploads_within(deadline) {
+                return Err(error);
+            }
+            self.drain_cloud_publication_within(deadline)?;
+            self.drain_committed_ddl_mirror_within(deadline)?;
+        }
+        // Upload and publication completions can admit further housekeeping.
+        // Leave the loop runnable until those admitted effects have settled.
+        if self.handoff_work_pending() {
+            return Err(MidgeError::Busy(
+                "writer checkpoint is settling storage work".into(),
+            ));
+        }
+        if deadline.is_expired() {
+            return Err(MidgeError::Timeout(
+                "writer checkpoint exceeded handoff deadline".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn handoff_work_pending(&mut self) -> bool {
+        self.wal_group_in_flight()
+            || self.publication.verification_barrier.is_active()
+            || self.pipeline.validation.is_pending()
+            || self.publication.publication_gate.is_active()
+            || self.actors.flush_actor.is_inflight()
+            || self
+                .state
+                .active_compactions
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+            || !self.state.compaction.compacting_ssts.is_empty()
+            || self.actors.compaction_publish_actor.is_inflight()
+            || self.has_deferred_wal_messages()
+            || !self.publication.flush_barrier_waiters.is_empty()
+            || !self.actors.gc_actor.cloud_deletes_settled()
+            || self
+                .actors
+                .cloud_coordinator
+                .cloud_wal_prune_worker
+                .is_some()
+            || self
+                .actors
+                .cloud_coordinator
+                .hybrid_storage
+                .as_ref()
+                .is_some_and(|s| !s.prune_workers_settled())
+    }
+
     pub(super) fn handle_shutdown_request(&mut self, request_id: Option<u64>) -> HandleOutcome {
         if self.publication.verification_barrier.token.is_some() {
             let message = request_id.map_or(RuntimeMsg::Shutdown, |request_id| {

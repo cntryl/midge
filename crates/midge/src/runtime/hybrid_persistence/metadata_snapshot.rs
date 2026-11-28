@@ -266,26 +266,33 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
     deadline: &OperationDeadline,
     reservation: Option<Arc<ResourceReservation>>,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
+    read_selected_bodies(cloud, generation, deadline, reservation, None)
+}
+
+pub(crate) fn read_selected_bodies(
+    cloud: &CloudStorage,
+    generation: &CloudMetadataGeneration,
+    deadline: &OperationDeadline,
+    reservation: Option<Arc<ResourceReservation>>,
+    mut versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
+) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
     if generation.id == SharedGenerationId::NONE {
         return Err(MidgeError::Corruption(
             "committed metadata has zero generation ordinal".into(),
         ));
     }
     if generation.uses_format_10() {
-        return read_format_10_bodies(cloud, generation, deadline, reservation);
+        return read_format_10_bodies(cloud, generation, deadline, reservation, versions);
     }
     if super::metadata_chain::is_chain(generation) {
-        let bodies = if let Some(reservation) = reservation {
-            super::metadata_chain::read_with_cut_reserved(
-                cloud,
-                generation,
-                deadline,
-                Some(reservation),
-            )?
-            .0
-        } else {
-            super::metadata_chain::read(cloud, generation, deadline)?
-        };
+        let bodies = super::metadata_chain::read_selected_chain(
+            cloud,
+            generation,
+            deadline,
+            reservation,
+            versions,
+        )?
+        .0;
         for required in [files::FORMAT, files::MANIFEST_SNAPSHOT] {
             if !bodies.contains_key(required) {
                 return Err(MidgeError::Corruption(format!(
@@ -328,12 +335,13 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
                 "shared metadata has an invalid immutable object key".into(),
             ));
         }
-        let data = io.get_optional(&object.object_key)?.ok_or_else(|| {
-            MidgeError::Corruption(format!(
-                "committed cloud metadata '{}' is missing",
-                object.file_name
-            ))
-        })?;
+        let data =
+            read_selected_object(&io, object, versions.as_deref_mut())?.ok_or_else(|| {
+                MidgeError::Corruption(format!(
+                    "committed cloud metadata '{}' is missing",
+                    object.file_name
+                ))
+            })?;
         if u64::try_from(data.len()).unwrap_or(u64::MAX) != object.len
             || crc32c::crc32c(&data) != object.crc32c
         {
@@ -361,11 +369,36 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
     Ok(bodies)
 }
 
+pub(super) fn read_selected_object(
+    io: &BlockingCloud<'_>,
+    object: &cntryl_midge_durability::lease::CloudMetadataObject,
+    versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
+) -> MidgeResult<Option<Vec<u8>>> {
+    let Some(versions) = versions else {
+        return io.get_optional(&object.object_key);
+    };
+    let Some(version) = io.range_identity(&object.object_key)? else {
+        return Ok(None);
+    };
+    if version.size != object.len {
+        return Err(MidgeError::Corruption(format!(
+            "committed cloud object '{}' has an invalid length",
+            object.file_name
+        )));
+    }
+    versions.insert(object.object_key.clone(), version.clone());
+    if version.size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    io.get_identity_range(&object.object_key, version)
+}
+
 fn read_format_10_bodies(
     cloud: &CloudStorage,
     generation: &CloudMetadataGeneration,
     deadline: &OperationDeadline,
     reservation: Option<Arc<ResourceReservation>>,
+    mut versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
     cntryl_midge_durability::lease::cloud::validate_metadata_generation(generation)
         .map_err(|error| MidgeError::Corruption(error.to_string()))?;
@@ -378,14 +411,18 @@ fn read_format_10_bodies(
         if object.file_name == cntryl_midge_durability::metadata::files::CLOUD_CUT_PROOF {
             continue;
         }
-        let data = io
-            .get_exact_len(&object.object_key, object.len)?
-            .ok_or_else(|| {
-                MidgeError::Corruption(format!(
-                    "committed cloud FORMAT 10 object '{}' is missing",
-                    object.file_name
-                ))
-            })?;
+        let missing = || {
+            MidgeError::Corruption(format!(
+                "committed cloud FORMAT 10 object '{}' is missing",
+                object.file_name
+            ))
+        };
+        let data = if let Some(versions) = versions.as_deref_mut() {
+            read_selected_object(&io, object, Some(versions))?
+        } else {
+            io.get_exact_len(&object.object_key, object.len)?
+        }
+        .ok_or_else(missing)?;
         if u64::try_from(data.len()).unwrap_or(u64::MAX) != object.len
             || crc32c::crc32c(&data) != object.crc32c
         {

@@ -344,6 +344,22 @@ impl LeaseHeartbeat {
         }
     }
 
+    /// Check the heartbeat and the monotonic lease bound immediately before a directed transfer.
+    pub fn check_handoff_authority(&self, epoch: u64) -> Result<(), super::LeaseError> {
+        if !self.is_healthy() {
+            return Err(super::LeaseError::RenewalFailed(
+                "lease heartbeat is unhealthy".into(),
+            ));
+        }
+        self.validity
+            .as_ref()
+            .ok_or_else(|| {
+                super::LeaseError::Indeterminate("handoff has no monotonic lease bound".into())
+            })?
+            .remaining(epoch)?;
+        Ok(())
+    }
+
     /// Check if the lease is healthy (renewal succeeding).
     ///
     /// Returns `false` if renewal has failed, indicating the instance

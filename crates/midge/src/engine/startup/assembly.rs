@@ -54,11 +54,21 @@ impl FacadeAssembly {
         storage_path: StartupStoragePath,
         mut startup_lease: StartupLease,
         started: StartedRuntime,
+        cache: Option<crate::engine::handoff::PrivateCache>,
     ) -> MidgeResult<Engine> {
         let ingest_coordinators = dashmap::DashMap::new();
         let default_coordinator = Arc::new(ingest::IngestCoordinator::new(0));
         ingest_coordinators.insert(0, default_coordinator);
 
+        if let Some(point) = &opts.handoff_point {
+            let families = crate::engine::handoff::recovery::families(&started.runtime_handle);
+            if started.recovered_sequence < point.sequence || families != point.families {
+                return Err(MidgeError::RecoveryFailed(format!(
+                    "handoff requires sequence {} and family catalog {}, recovered {} and {families}",
+                    point.sequence, point.families, started.recovered_sequence
+                )));
+            }
+        }
         startup_lease.ensure_healthy("before engine assembly")?;
 
         for cf_meta in &started.recovered_cf_metas {
@@ -79,6 +89,16 @@ impl FacadeAssembly {
         let lease_guard = startup_lease.lease_guard.take().ok_or_else(|| {
             MidgeError::Internal("startup lease guard was already transferred".to_string())
         })?;
+        let lease_guard = if let Some(cache) = cache {
+            // The normal shutdown/reaper retains the cache through its last
+            // storage effect, including when the Engine was simply dropped.
+            cntryl_midge_durability::lease::LeaseGuard::new(move || {
+                drop(lease_guard);
+                drop(cache);
+            })
+        } else {
+            lease_guard
+        };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
 
@@ -87,6 +107,7 @@ impl FacadeAssembly {
             .host_addressing()
             .map(|addressing| addressing.root.to_path_buf());
         Ok(Engine {
+            handoff: None,
             #[cfg(feature = "internal-testing")]
             metadata_accounting: started.metadata_accounting,
             runtime: Some(started.runtime),
@@ -162,6 +183,8 @@ impl EngineStartup {
         Self::trace_open(opts);
         let storage_path = StartupStoragePath::resolve(opts)?;
         check_scope(scope, "storage path preparation")?;
+        let cache = crate::engine::handoff::PrivateCache::reserve(opts, &storage_path.root)?;
+        check_scope(scope, "private cache reservation")?;
 
         let minimum_epoch = super::timing::measure("lease_epoch_floor", || {
             if let Some(scope) = scope {
@@ -184,6 +207,12 @@ impl EngineStartup {
             });
         }
         check_scope(scope, "lease acquisition")?;
+        crate::engine::handoff::recovery::verify_activation(
+            opts,
+            &storage_path.root,
+            startup_lease.leader_store.as_deref(),
+            scope,
+        )?;
         if !storage_path.memory_mode {
             crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
         }
@@ -222,7 +251,7 @@ impl EngineStartup {
         })?;
         check_scope(scope, "runtime preparation")?;
         let admission = started.admission.clone();
-        let engine = FacadeAssembly::assemble(opts, storage_path, startup_lease, started)?;
+        let engine = FacadeAssembly::assemble(opts, storage_path, startup_lease, started, cache)?;
         if admission.is_none() {
             tracing::info!(
                 db_path = %engine.db_path.display(),

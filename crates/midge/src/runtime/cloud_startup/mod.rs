@@ -99,7 +99,6 @@ pub(crate) fn commit_recovery_plan_within(
     validate: &dyn Fn() -> cntryl_midge_core::common::MidgeResult<()>,
     scope: &cntryl_midge_core::common::DeadlineScope,
 ) -> cntryl_midge_core::common::MidgeResult<crate::runtime::wal_history::WalHistory> {
-    use cntryl_midge_durability::wal::planner::HistoryAction;
     let deadline = scope.deadline();
     let validate = &|| {
         scope.check("cloud WAL salvage authority")?;
@@ -140,7 +139,19 @@ pub(crate) fn commit_recovery_plan_within(
         }
     }
     scope.check("local WAL history")?;
-    let history = match (plan.history, history) {
+    let history = apply_history_action(plan.history, history, writer_epoch, wal_fence)?;
+    validate()?;
+    Ok(history)
+}
+
+fn apply_history_action(
+    action: cntryl_midge_durability::wal::planner::HistoryAction,
+    history: CacheHistory,
+    writer_epoch: u64,
+    wal_fence: Option<&crate::runtime::wal_history::WalHistoryFence>,
+) -> cntryl_midge_core::common::MidgeResult<crate::runtime::wal_history::WalHistory> {
+    use cntryl_midge_durability::wal::planner::HistoryAction;
+    let history = match (action, history) {
         (
             HistoryAction::Genesis {
                 anchor,
@@ -182,7 +193,13 @@ pub(crate) fn commit_recovery_plan_within(
             history
         }
         (
-            HistoryAction::Rebase {
+            // A directed handoff plans from the catalog alone. If this cache
+            // already has a ledger, retain its members aside before continuing.
+            HistoryAction::Genesis {
+                anchor,
+                open_at_least,
+            }
+            | HistoryAction::Rebase {
                 anchor,
                 open_at_least,
             },
@@ -197,6 +214,5 @@ pub(crate) fn commit_recovery_plan_within(
             )))
         }
     };
-    validate()?;
     Ok(history)
 }

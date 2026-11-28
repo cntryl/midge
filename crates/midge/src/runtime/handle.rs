@@ -84,7 +84,7 @@ pub struct RuntimeHandle {
     pub(crate) storage_budget: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     pub(crate) sst_read_fs: Option<Arc<dyn cntryl_midge_core::io::Fs>>,
     pub(super) read_authority: Option<CloudReadAuthority>,
-    pub(super) lifecycle: Arc<RuntimeLifecycle>,
+    pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     pub(super) runtime_response_timeout: Duration,
 }
 

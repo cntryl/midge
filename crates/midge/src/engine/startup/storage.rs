@@ -7,7 +7,6 @@ use crate::config::Storage;
 use crate::runtime::ddl::DdlLeaseAuthority;
 use crate::runtime::hybrid_persistence::{CloudMetadataMirrorAuthority, CloudPersistence};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_durability::lease::LeaseError;
 use cntryl_midge_durability::RecoveryPolicy;
 use std::sync::Arc;
 
@@ -134,7 +133,6 @@ fn hydrate_metadata(
     storage: &cntryl_midge_storage::cloud::CloudStorage,
     authority: &dyn cntryl_midge_durability::lease::LeaderStore,
     path: &StartupStoragePath,
-    policy: RecoveryPolicy,
     retired_by: cntryl_midge_durability::lease::SharedGenerationId,
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
@@ -143,12 +141,12 @@ fn hydrate_metadata(
             storage.callback_timeout().saturating_mul(16),
         ))
     });
-    CloudStartupRecovery::hydrate_cloud_metadata_within(
+    CloudStartupRecovery::hydrate_cloud_metadata_prepared(
         storage,
         authority,
         &path.root,
         &path.db_path,
-        policy,
+        path.prepared.as_deref(),
         retired_by,
         &scope,
     )
@@ -236,12 +234,22 @@ fn recover_cloud_wal(
     let wal_fence = lease.wal_history_fence(opts.storage_io_timeout())?;
     let cache = load_cloud_wal_history(storage_path, lease.writer_epoch, &wal_fence, scope)?;
     let ledger = match &cache {
-        crate::runtime::cloud_startup::CacheHistory::Existing(history) => Some(history.ledger()),
-        crate::runtime::cloud_startup::CacheHistory::Fresh(_) => None,
+        // The predecessor sealed its final WAL to the confirmed catalog. A
+        // replacement's private suffix can belong to a prior, crashed writer.
+        crate::runtime::cloud_startup::CacheHistory::Existing(history)
+            if opts.assigned_writer.is_none()
+                && !crate::engine::handoff::PrivateCache::excludes_epoch(
+                    storage_path.root.as_ref(),
+                    history.ledger().newest_epoch(),
+                )? =>
+        {
+            Some(history.ledger())
+        }
+        _ => None,
     };
     let streaming = super::timing::measure("wal_plan", || {
         build_wal_plan(
-            &storage_path.root,
+            storage_path,
             ledger,
             backend,
             catalog,
@@ -266,7 +274,7 @@ fn recover_cloud_wal(
 
 #[allow(clippy::too_many_arguments)]
 fn build_wal_plan(
-    root: &Arc<dyn cntryl_midge_core::io::Fs>,
+    path: &StartupStoragePath,
     ledger: Option<&cntryl_midge_durability::wal::ledger::WalLedger>,
     remote: &Arc<dyn cntryl_midge_storage::StorageBackend>,
     catalog: &cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
@@ -277,30 +285,25 @@ fn build_wal_plan(
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery> {
     use crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery;
-    if let Some(scope) = scope {
-        StreamingCloudWalRecovery::build_within(
-            root,
-            ledger,
-            remote,
-            catalog,
-            policy,
-            timeout,
-            read_window,
-            limits,
-            scope,
-        )
-    } else {
-        StreamingCloudWalRecovery::build(
-            root,
-            ledger,
-            remote,
-            catalog,
-            policy,
-            timeout,
-            read_window,
-            limits,
-        )
-    }
+    let scope = scope
+        .cloned()
+        .unwrap_or_else(|| DeadlineScope::new(OperationDeadline::unbounded()));
+    let prepared = match path.prepared.as_deref() {
+        Some(crate::runtime::prepared_recovery::PreparedRecovery::Cloud { wal, .. }) => Some(wal),
+        _ => None,
+    };
+    StreamingCloudWalRecovery::build_prepared(
+        &path.root,
+        ledger,
+        remote,
+        catalog,
+        policy,
+        timeout,
+        read_window,
+        limits,
+        &scope,
+        prepared,
+    )
 }
 
 fn commit_wal_plan(
@@ -426,6 +429,18 @@ fn require_empty_local_cache_for_cloud_bootstrap(
         for entry in entries {
             check_startup_scope(scope, "bootstrap cache entry")?;
             if directory.is_empty()
+                && !entry.is_dir
+                && entry.name == crate::engine::handoff::PRIVATE_CACHE_LOCK
+                && path
+                    .root
+                    .metadata(&cntryl_midge_core::io::FsPath::new(&entry.name))
+                    .map_err(cntryl_midge_core::io::FsError::into_midge)?
+                    .len
+                    == 0
+            {
+                continue;
+            }
+            if directory.is_empty()
                 && entry.is_dir
                 && shared_store_directory == Some(entry.name.as_str())
             {
@@ -478,23 +493,25 @@ impl StartupLease {
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let storage = opts.storage();
-        let created = super::lease_selection::create_lease_with_validity_and_timeout_and_ttl(
-            storage,
-            &path.root,
-            opts.injected_object_store(),
-            opts.lease_clock_skew_tolerance(),
-            opts.storage_io_timeout(),
-            opts.lease_ttl(),
-            &opts.lease_clock(),
-        )
-        .map_err(|error| match MidgeError::from(error) {
-            MidgeError::LeaseHeld(message) => MidgeError::LeaseHeld(message),
-            MidgeError::LeaseUnavailable(message) => MidgeError::LeaseUnavailable(format!(
-                "failed to create lease for storage backend: {message}"
-            )),
-            other => other,
-        })?;
+        let mut created =
+            super::lease_selection::configured_lease(opts, &path.root, opts.storage_io_timeout())
+                .map_err(|error| match MidgeError::from(error) {
+                MidgeError::LeaseHeld(message) => MidgeError::LeaseHeld(message),
+                MidgeError::LeaseUnavailable(message) => MidgeError::LeaseUnavailable(format!(
+                    "failed to create lease for storage backend: {message}"
+                )),
+                other => other,
+            })?;
 
+        if let Some(config) = &opts.handoff {
+            let (holder, epoch) = opts.assigned_writer.as_ref().map_or_else(
+                || (config.new_identity(), None),
+                |(holder, epoch)| (holder.clone(), Some(*epoch)),
+            );
+            Arc::get_mut(&mut created.lease)
+                .expect("fresh lease")
+                .configure_handoff(holder, epoch)?;
+        }
         let mut acquired = Self::acquire_created(
             created.lease,
             created.validity,
@@ -677,6 +694,41 @@ impl StartupLease {
         }
     }
 
+    fn fence_recovery_stores(
+        &self,
+        opts: &OpenOptions,
+        storage: &Arc<cntryl_midge_storage::HybridStorage>,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<crate::runtime::hybrid_persistence::AdmittedCatalog> {
+        let Some(scope) = scope.filter(|_| opts.assigned_writer.is_some()) else {
+            fence_cloud_ddl_scoped(opts, storage, self, scope)?;
+            return self.prepare_wal_catalog_within(storage, scope);
+        };
+        // Both authorities are independent CAS objects. The successor already
+        // owns its lease and must finish both fences before recovery can start.
+        self.install_storage_write_authority(storage)?;
+        let authority = provider_ddl_authority(self)?;
+        let gate = cntryl_midge_core::failpoints::worker_gate();
+        std::thread::scope(|threads| {
+            let ddl = std::thread::Builder::new()
+                .name("midge-handoff-ddl-fence".into())
+                .spawn_scoped(threads, move || {
+                    gate.run(|| {
+                        crate::runtime::ddl::fence_remote_registry_on_startup(
+                            storage,
+                            &authority,
+                            &scope.deadline(),
+                        )
+                    })
+                })?;
+            let catalog = self.prepare_wal_catalog_within(storage, Some(scope));
+            ddl.join()
+                .map_err(|_| MidgeError::Internal("DDL fencing worker panicked".into()))??;
+            self.ensure_healthy("after handoff recovery fencing")?;
+            catalog
+        })
+    }
+
     fn install_storage_write_authority(
         &self,
         storage: &cntryl_midge_storage::HybridStorage,
@@ -764,6 +816,7 @@ impl RuntimeStorageMaterialization {
             authority,
             wal_catalog,
             &StartupStoragePath {
+                prepared: None,
                 db_path: db_path.to_path_buf(),
                 memory_mode: false,
                 root: cntryl_midge_core::io::real::test_root(db_path),
@@ -813,53 +866,18 @@ impl RuntimeStorageMaterialization {
     ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
         check_startup_scope(scope, "cloud metadata bootstrap")?;
         let leader_store = authority.store.as_ref();
-        let head = leader_store
-            .read_committed_metadata(scope.map_or(timeout, |scope| scope.clamp(timeout)))
-            .map_err(|error| {
-                if scope.is_some() && matches!(error, LeaseError::Timeout(_)) {
-                    return MidgeError::Timeout(format!(
-                        "cloud metadata authority bootstrap: {error}"
-                    ));
-                }
-                if scope.is_some() && matches!(error, LeaseError::Indeterminate(_)) {
-                    return MidgeError::LeaseIndeterminate(format!(
-                        "cloud metadata authority bootstrap: {error}"
-                    ));
-                }
-                MidgeError::RecoveryFailed(format!(
-                    "failed to read cloud metadata authority before bootstrap: {error}"
-                ))
-            })?;
-        match head {
-            cntryl_midge_durability::lease::CloudMetadataHead::MissingLease => {
-                return Err(MidgeError::RecoveryFailed(
-                    "cloud metadata lease disappeared before bootstrap".into(),
-                ));
-            }
-            cntryl_midge_durability::lease::CloudMetadataHead::Committed(_) => {
-                return hydrate_metadata(
-                    metadata_storage,
-                    leader_store,
-                    path,
-                    RecoveryPolicy::Strict,
-                    wal_catalog.retired_by(),
-                    scope,
-                );
-            }
-            cntryl_midge_durability::lease::CloudMetadataHead::Uncommitted => {}
-        }
-
-        // The uncommitted lease is not proof that a copied local cache or a
-        // remote WAL/DDL history belongs to an empty database. Preserve them
-        // and fail closed rather than publishing a default manifest over data.
-        hydrate_metadata(
+        // Hydration selects the authoritative pointer and rechecks it after staging.
+        // An uncommitted pointer still requires proof that local and remote state are empty.
+        let generation = hydrate_metadata(
             metadata_storage,
             leader_store,
             path,
-            RecoveryPolicy::Strict,
             wal_catalog.retired_by(),
             scope,
         )?;
+        if generation.is_some() {
+            return Ok(generation);
+        }
         require_empty_local_cache_for_cloud_bootstrap(path, shared_store_directory, scope)?;
         // A catalog that ever published or set anything aside holds history,
         // even with every entry retired (#844).
@@ -908,7 +926,6 @@ impl RuntimeStorageMaterialization {
             metadata_storage,
             leader_store,
             path,
-            RecoveryPolicy::Strict,
             wal_catalog.retired_by(),
             scope,
         )
@@ -919,41 +936,10 @@ impl RuntimeStorageMaterialization {
         topology: &cntryl_midge_storage::config::CloudStorageTopology,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<CloudClassStores> {
-        let wal = cntryl_midge_storage::providers::build_class_store(
-            topology.wal().provider(),
-            topology.wal().prefix(),
-            opts.storage_io_timeout(),
-            opts.injected_object_store(),
-        )?;
-        let wal = scope_cloud_store(wal, scope);
-        let sst = if topology.sst() == topology.wal() {
-            wal.clone()
-        } else {
-            scope_cloud_store(
-                cntryl_midge_storage::providers::build_class_store(
-                    topology.sst().provider(),
-                    topology.sst().prefix(),
-                    opts.storage_io_timeout(),
-                    opts.injected_object_store(),
-                )?,
-                scope,
-            )
-        };
-        let metadata = if topology.control() == topology.wal() {
-            wal.clone()
-        } else if topology.control() == topology.sst() {
-            sst.clone()
-        } else {
-            scope_cloud_store(
-                cntryl_midge_storage::providers::build_class_store(
-                    topology.control().provider(),
-                    topology.control().prefix(),
-                    opts.storage_io_timeout(),
-                    opts.injected_object_store(),
-                )?,
-                scope,
-            )
-        };
+        let stores = crate::engine::handoff::recovery::CloudStores::provider(opts, topology)?;
+        let wal = scope_cloud_store(Arc::clone(&stores.wal), scope);
+        let sst = scope_cloud_store(Arc::clone(&stores.sst), scope);
+        let metadata = scope_cloud_store(Arc::clone(&stores.control), scope);
         CloudStartupRecovery::reject_cloud_wal_without_catalog(wal.as_ref(), scope)?;
         Ok(CloudClassStores { wal, sst, metadata })
     }
@@ -1102,8 +1088,8 @@ impl RuntimeStorageMaterialization {
         cloud
             .hybrid_storage
             .configure_maintenance_memory(opts.compaction_memory_pool_size());
-        fence_cloud_ddl_scoped(opts, &cloud.hybrid_storage, startup_lease, scope)?;
-        let wal_catalog = startup_lease.prepare_wal_catalog_within(&cloud.hybrid_storage, scope)?;
+        let wal_catalog =
+            startup_lease.fence_recovery_stores(opts, &cloud.hybrid_storage, scope)?;
 
         let authority = provider_ddl_authority(startup_lease)?;
         let hydrated_generation = Self::bootstrap_provider_metadata_scoped(
@@ -1268,14 +1254,13 @@ impl RuntimeStorageMaterialization {
             opts.storage_io_timeout(),
             scope,
         )?;
-        fence_cloud_ddl_scoped(opts, &hybrid_storage, startup_lease, scope)?;
+        let wal_catalog = startup_lease.fence_recovery_stores(opts, &hybrid_storage, scope)?;
         let (sst_read_fs, remote_block_cache) =
             Self::build_provider_sst_read_fs(opts, storage_path, &sst_storage);
         let sst_read_fs = scope.map_or_else(
             || sst_read_fs.clone(),
             |scope| cntryl_midge_core::io::scope_fs(sst_read_fs.clone(), scope.clone()),
         );
-        let wal_catalog = startup_lease.prepare_wal_catalog_within(&hybrid_storage, scope)?;
 
         let authority = provider_ddl_authority(startup_lease)?;
         let hydrated_generation = Self::bootstrap_provider_metadata_scoped(
@@ -1402,8 +1387,19 @@ impl RuntimeStorageMaterialization {
             state: initialize_startup_state(
                 opts,
                 storage_path,
-                crate::runtime::state::RecoveryWal::Replay {
-                    writer_epoch: startup_lease.writer_epoch,
+                match storage_path.prepared.as_deref() {
+                    Some(crate::runtime::prepared_recovery::PreparedRecovery::Local {
+                        manifest,
+                        intents,
+                        ..
+                    }) => crate::runtime::state::RecoveryWal::PreparedLocal {
+                        writer_epoch: startup_lease.writer_epoch,
+                        manifest: manifest.clone(),
+                        intents: intents.clone(),
+                    },
+                    _ => crate::runtime::state::RecoveryWal::Replay {
+                        writer_epoch: startup_lease.writer_epoch,
+                    },
                 },
                 if storage_path.memory_mode {
                     None
@@ -1500,6 +1496,7 @@ mod bootstrap_cache_tests {
             .unwrap();
         }
         StartupStoragePath {
+            prepared: None,
             db_path: std::path::PathBuf::from("named-cache"),
             memory_mode: false,
             root,

@@ -2943,3 +2943,6 @@ mod fresh_cache_sequence_floor {
         assert_eq!(get(&reopened, b"after"), Some(b"value".to_vec()));
     }
 }
+
+#[path = "lifecycle/writer_handoff.rs"]
+mod writer_handoff;

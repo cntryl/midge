@@ -27,6 +27,7 @@ pub use test_control::{install_manual_caller_expiry, OwnerExit};
 mod timing;
 
 struct StartupStoragePath {
+    prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     db_path: PathBuf,
     memory_mode: bool,
     /// Every database file is reached through this root (#808).
@@ -104,3 +105,24 @@ fn redact_endpoint_metadata(endpoint: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn replacement_lease(
+    opts: &super::OpenOptions,
+    timeout: std::time::Duration,
+) -> cntryl_midge_core::common::MidgeResult<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>> {
+    let path = StartupStoragePath::resolve(opts)?;
+    Ok(
+        lease_selection::configured_lease(
+            opts,
+            &path.root,
+            timeout.min(opts.storage_io_timeout()),
+        )?
+        .lease,
+    )
+}
+
+pub(super) fn handoff_root(
+    opts: &super::OpenOptions,
+) -> cntryl_midge_core::common::MidgeResult<Arc<dyn cntryl_midge_core::io::Fs>> {
+    Ok(StartupStoragePath::resolve(opts)?.root)
+}

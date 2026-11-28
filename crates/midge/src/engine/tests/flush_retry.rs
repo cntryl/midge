@@ -370,6 +370,8 @@ fn fixture_engine(
     let ingest_coordinators = dashmap::DashMap::new();
     ingest_coordinators.insert(0, Arc::new(ingest::IngestCoordinator::new(0)));
     Engine {
+        handoff: None,
+        #[cfg(feature = "internal-testing")]
         #[cfg(feature = "internal-testing")]
         metadata_accounting,
         runtime: Some(runtime),

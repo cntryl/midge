@@ -147,27 +147,51 @@ impl<'a> BlockingCloud<'a> {
     }
 
     pub fn head_optional(&self, key: &str) -> MidgeResult<Option<ObjectMetadata>> {
-        let deadline = self.begin("head", key)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cloud
-            .submit_head_within(key, self.remaining(&deadline, "head", key)?, tx);
-        self.wait(&rx, &deadline, "head", key, |event| match event {
-            CloudEvent::Head { result, .. } => Some(result),
-            _ => None,
-        })
+        self.begin_head(key)?()
     }
 
     pub fn range_identity(&self, key: &str) -> MidgeResult<Option<ObjectMetadata>> {
-        let deadline = self.begin("range HEAD", key)?;
+        self.begin_range_identity(key)?()
+    }
+
+    /// Submit a read-only probe now and collect its answer within its original deadline.
+    pub fn begin_head<'b>(
+        &'b self,
+        key: &'b str,
+    ) -> MidgeResult<impl FnOnce() -> MidgeResult<Option<ObjectMetadata>> + 'b> {
+        self.pending_head(key, false)
+    }
+
+    pub fn begin_range_identity<'b>(
+        &'b self,
+        key: &'b str,
+    ) -> MidgeResult<impl FnOnce() -> MidgeResult<Option<ObjectMetadata>> + 'b> {
+        self.pending_head(key, true)
+    }
+
+    fn pending_head<'b>(
+        &'b self,
+        key: &'b str,
+        for_range: bool,
+    ) -> MidgeResult<impl FnOnce() -> MidgeResult<Option<ObjectMetadata>> + 'b> {
+        let operation = if for_range { "range HEAD" } else { "head" };
+        let deadline = self.begin(operation, key)?;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.cloud.heads.head_for_range(
-            &self.cloud.full_path(key),
-            CloudRequestOptions::default().with_deadline(deadline),
-            tx,
-        );
-        self.wait(&rx, &deadline, "range HEAD", key, |event| match event {
-            CloudEvent::Head { result, .. } => Some(result),
-            _ => None,
+        if for_range {
+            self.cloud.heads.head_for_range(
+                &self.cloud.full_path(key),
+                CloudRequestOptions::default().with_deadline(deadline),
+                tx,
+            );
+        } else {
+            self.cloud
+                .submit_head_within(key, self.remaining(&deadline, operation, key)?, tx);
+        }
+        Ok(move || {
+            self.wait(&rx, &deadline, operation, key, |event| match event {
+                CloudEvent::Head { result, .. } => Some(result),
+                _ => None,
+            })
         })
     }
 
@@ -196,7 +220,8 @@ impl<'a> BlockingCloud<'a> {
         self.get_identity_range(key, identity)
     }
 
-    fn get_identity_range(
+    /// Read one previously sized object under the provider version returned by range HEAD.
+    pub fn get_identity_range(
         &self,
         key: &str,
         identity: ObjectMetadata,

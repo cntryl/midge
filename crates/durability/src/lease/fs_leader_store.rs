@@ -256,6 +256,28 @@ impl FsLeaderStore {
         self.acquire_lock_at(holder_id, &FsPath::new(LEADER_LOCK_FILE), "lease mutation")
     }
 
+    // Called under the writer-effect fence. A handoff-capable record can use a
+    // process-owned mutex. A legacy owner may still renew through its file
+    // mutex, so the first transition away from it must take that mutex too.
+    fn acquire_transition_lock(&self, holder: &str) -> Result<LockGuard<'_>, LeaseError> {
+        if super::handoff::writer_generation(holder).is_none()
+            || self
+                .read_current()?
+                .is_some_and(|r| super::handoff::writer_generation(&r.holder_id).is_none())
+        {
+            return self.acquire_lock(holder);
+        }
+        if self.fs.exists(&FsPath::new(LEADER_LOCK_FILE))? {
+            return Err(LeaseError::AcquisitionFailed(
+                "legacy lease mutation lock is present".into(),
+            ));
+        }
+        let lock = self
+            .fs
+            .try_lock_exclusive(&FsPath::new(".midge_writer_leader.v1.lock"))?;
+        Ok(LockGuard::filesystem(lock))
+    }
+
     /// Serialize a lease transition with any admitted writer effect. A
     /// transition waits for an in-flight effect to finish rather than
     /// failing release and forcing the next opener to wait for the full TTL.
@@ -480,7 +502,13 @@ enum LockAttemptError {
     Failed(LeaseError),
 }
 
+mod handoff;
+
 impl LeaderStore for FsLeaderStore {
+    fn handoff(&self) -> Option<&dyn super::handoff::HandoffStore> {
+        Some(self)
+    }
+
     fn writer_effect_groups(&self) -> Option<&dyn WriterEffectGroups> {
         Some(self)
     }
@@ -880,12 +908,15 @@ impl FsLeaderStore {
         acquisition.check()?;
         let scoped = self.with_scope(acquisition.scope());
         let _effect_lock = scoped.acquire_effect_transition_locks()?;
-        let _lock = scoped.acquire_lock(holder_id)?;
+        let _lock = scoped.acquire_transition_lock(holder_id)?;
         let current = scoped.read_current()?;
         validate_current(current.as_ref())?;
-        scoped.acquire_inner_with_admission(holder_id, minimum_epoch, |record| {
-            acquisition.begin_mutation(Some(record.epoch))
-        })
+        scoped.acquire_inner_with_admission(
+            holder_id,
+            minimum_epoch,
+            |record| acquisition.begin_mutation(Some(record.epoch)),
+            || Ok(()),
+        )
     }
 
     pub(crate) fn acquire_leadership_after_validation<F>(
@@ -920,7 +951,7 @@ impl FsLeaderStore {
         P: FnOnce(&LeaderRecord) -> Result<(), LeaseError>,
     {
         let _effect_lock = self.acquire_effect_transition_locks()?;
-        let _lock = self.acquire_lock(holder_id)?;
+        let _lock = self.acquire_transition_lock(holder_id)?;
         let current = self.read_current()?;
         validate_current(current.as_ref())?;
         let record = self.acquire_inner(holder_id, minimum_epoch)?;
@@ -936,6 +967,11 @@ impl FsLeaderStore {
     where
         F: FnOnce() -> Result<T, LeaseError>,
     {
+        if super::handoff::writer_generation(holder_id).is_some() {
+            let _effect = self.acquire_effect_transition_locks()?;
+            let _leader = self.acquire_transition_lock(holder_id)?;
+            return operation();
+        }
         let _lock = self.acquire_lock(holder_id)?;
         operation()
     }
@@ -951,7 +987,10 @@ impl FsLeaderStore {
         holder_id: &str,
         expected_epoch: u64,
     ) -> Result<(), LeaseError> {
-        let _lock = self.acquire_lock(holder_id)?;
+        self.with_exclusive_lock(holder_id, || self.refresh_locked(holder_id, expected_epoch))
+    }
+
+    fn refresh_locked(&self, holder_id: &str, expected_epoch: u64) -> Result<(), LeaseError> {
         // Read current record and verify ownership
         let current = self.read_current()?;
         match current {
@@ -1021,7 +1060,7 @@ impl FsLeaderStore {
         expected_epoch: u64,
     ) -> Result<bool, LeaseError> {
         let _effect_lock = self.acquire_effect_transition_locks()?;
-        let lock = self.acquire_lock(holder_id)?;
+        let lock = self.acquire_transition_lock(holder_id)?;
         let Some(current) = self.read_current()? else {
             return Ok(false);
         };
@@ -1056,7 +1095,7 @@ impl FsLeaderStore {
         holder_id: &str,
         minimum_epoch: u64,
     ) -> Result<LeaderRecord, LeaseError> {
-        self.acquire_inner_with_admission(holder_id, minimum_epoch, |_| Ok(()))
+        self.acquire_inner_with_admission(holder_id, minimum_epoch, |_| Ok(()), || Ok(()))
     }
 
     fn acquire_inner_with_admission(
@@ -1064,6 +1103,7 @@ impl FsLeaderStore {
         holder_id: &str,
         minimum_epoch: u64,
         before_commit: impl FnOnce(&LeaderRecord) -> Result<(), LeaseError>,
+        before_rename: impl FnOnce() -> Result<(), LeaseError>,
     ) -> Result<LeaderRecord, LeaseError> {
         // 1. Read current leader record (epoch 0 if absent)
         let current_epoch = match self.read_current()? {
@@ -1088,11 +1128,12 @@ impl FsLeaderStore {
         let target = FsPath::new(LEADER_RECORD_FILE);
 
         before_commit(&new_record)?;
-        staging::stage_bytes(
+        staging::stage_bytes_with_hook(
             &self.fs,
             &temp,
             &target,
             content.as_bytes(),
+            before_rename,
             LeaseError::IoError,
         )?;
 

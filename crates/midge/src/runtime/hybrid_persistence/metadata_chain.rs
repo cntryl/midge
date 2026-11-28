@@ -112,20 +112,13 @@ pub(crate) fn validate_reference(object: &CloudMetadataObject, ordinal: u64) -> 
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn read(
     cloud: &CloudStorage,
     generation: &CloudMetadataGeneration,
     deadline: &OperationDeadline,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
-    read_with_cut(cloud, generation, deadline).map(|(bodies, _)| bodies)
-}
-
-pub(super) fn read_with_cut(
-    cloud: &CloudStorage,
-    generation: &CloudMetadataGeneration,
-    deadline: &OperationDeadline,
-) -> MidgeResult<DecodedChain> {
-    read_with_cut_reserved(cloud, generation, deadline, None)
+    read_with_cut_reserved(cloud, generation, deadline, None).map(|(bodies, _)| bodies)
 }
 
 pub(super) fn read_with_cut_reserved(
@@ -135,6 +128,18 @@ pub(super) fn read_with_cut_reserved(
     reservation: Option<
         std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     >,
+) -> MidgeResult<DecodedChain> {
+    read_selected_chain(cloud, generation, deadline, reservation, None)
+}
+
+pub(super) fn read_selected_chain(
+    cloud: &CloudStorage,
+    generation: &CloudMetadataGeneration,
+    deadline: &OperationDeadline,
+    reservation: Option<
+        std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+    >,
+    mut observed: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
 ) -> MidgeResult<DecodedChain> {
     if generation.objects.is_empty() || generation.objects.len() > MAX_CHAIN_OBJECTS {
         return Err(MidgeError::Corruption(
@@ -163,9 +168,11 @@ pub(super) fn read_with_cut_reserved(
             .checked_sub(index as u64)
             .ok_or_else(|| MidgeError::Corruption("cloud manifest ordinal underflow".into()))?;
         validate_reference(object, ordinal)?;
-        let encoded = io.get_optional(&object.object_key)?.ok_or_else(|| {
-            MidgeError::Corruption("committed cloud manifest object is missing".into())
-        })?;
+        let encoded =
+            super::metadata_snapshot::read_selected_object(&io, object, observed.as_deref_mut())?
+                .ok_or_else(|| {
+                MidgeError::Corruption("committed cloud manifest object is missing".into())
+            })?;
         if encoded.len() as u64 != object.len || crc32c::crc32c(&encoded) != object.crc32c {
             return Err(MidgeError::Corruption(
                 "cloud manifest object identity differs".into(),

@@ -126,6 +126,13 @@ impl RuntimeDispatcher {
 
     fn handle_early_control(event_loop: &mut EventLoop, msg: &RuntimeMsg) -> Option<HandleOutcome> {
         match msg {
+            RuntimeMsg::FreezeWriter {
+                unlogged,
+                request_id,
+                deadline,
+                resume,
+                submitted,
+            } => Some(event_loop.freeze_writer(*request_id, deadline, resume, submitted, unlogged)),
             RuntimeMsg::Shutdown => Some(event_loop.handle_shutdown_request(None)),
             &RuntimeMsg::ShutdownWithResponse { request_id } => {
                 Some(event_loop.handle_shutdown_request(Some(request_id)))

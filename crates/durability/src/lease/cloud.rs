@@ -216,6 +216,9 @@ impl ProviderLeaderStore {
         mut acquisition: Option<&mut LeaderAcquisition<'_>>,
     ) -> Result<LeaderRecord, LeaseError> {
         let (existing, metadata) = self.read_acquisition_state(cloud)?;
+        if let Some(previous) = existing.as_ref() {
+            super::handoff::validate_generation(&previous.holder_id, holder_id)?;
+        }
         let epoch = existing
             .as_ref()
             .and_then(|document| document.epoch)
@@ -543,7 +546,13 @@ impl ProviderLeaderStore {
     }
 }
 
+mod handoff;
+
 impl LeaderStore for ProviderLeaderStore {
+    fn handoff(&self) -> Option<&dyn super::handoff::HandoffStore> {
+        Some(self)
+    }
+
     fn acquire_leadership(&self, holder_id: &str) -> Result<LeaderRecord, LeaseError> {
         self.acquire_leadership_with_minimum_epoch(holder_id, 0)
     }
@@ -965,6 +974,7 @@ fn owns_document(
 /// provider V1 documents are rejected.
 ///
 pub struct CloudStorageLease {
+    assigned_epoch: Option<u64>,
     /// Cloud provider configuration.
     config: CloudLeaseConfig,
     /// Unique identity of this holder (pid@hostname).
@@ -1079,6 +1089,7 @@ impl CloudStorageLease {
             ttl,
             acquired: AtomicBool::new(false),
             validity,
+            assigned_epoch: None,
             acquired_epoch: std::sync::atomic::AtomicU64::new(0),
             pending_release_epoch: Mutex::new(None),
             leader_store,
@@ -1160,7 +1171,27 @@ impl CloudStorageLease {
                 "lease already acquired by this instance".into(),
             ));
         }
-        let record = if let Some(scope) = scope {
+        let record = if let Some(epoch) = self.assigned_epoch {
+            if epoch <= minimum_epoch {
+                return Err(LeaseError::Indeterminate(
+                    "assigned epoch fails durable WAL epoch floor".into(),
+                ));
+            }
+            *pending_release = Some(epoch);
+            if let Some(scope) = scope {
+                scope
+                    .begin_ambiguous_mutation("claim assigned cloud writer lease")
+                    .map_err(super::traits::scope_lease_error)?;
+            }
+            self.leader_store
+                .handoff()
+                .ok_or_else(|| LeaseError::Internal("missing handoff store".into()))?
+                .accept(
+                    &self.holder_id,
+                    epoch,
+                    scope.map_or(self.ttl, |s| s.deadline().remaining()),
+                )?
+        } else if let Some(scope) = scope {
             super::traits::acquire_leadership_with_minimum_epoch_within(
                 self.leader_store.as_ref(),
                 &self.holder_id,
@@ -1192,6 +1223,26 @@ impl CloudStorageLease {
 }
 
 impl PrimaryLease for CloudStorageLease {
+    fn configure_handoff(&mut self, holder: String, epoch: Option<u64>) -> Result<(), LeaseError> {
+        self.holder_id = holder;
+        self.assigned_epoch = epoch;
+        Ok(())
+    }
+    fn retire_handoff(&self, epoch: u64) {
+        let mut pending = self
+            .pending_release_epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *pending == Some(epoch) {
+            *pending = None;
+        }
+
+        if self.acquired_epoch.load(Ordering::Acquire) == epoch {
+            self.acquired.store(false, Ordering::Release);
+            self.acquired_epoch.store(0, Ordering::Release);
+            self.validity.deactivate(epoch);
+        }
+    }
     fn try_acquire(self: std::sync::Arc<Self>) -> Result<LeaseGuard, LeaseError> {
         self.try_acquire_with_minimum_epoch(0)
     }

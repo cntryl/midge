@@ -426,7 +426,7 @@ fn install_blocking_renewal_lease(
         .take()
         .ok_or_else(|| MidgeError::Internal("engine heartbeat missing".to_string()))?;
     let mut heartbeat = heartbeat_mutex
-        .into_inner()
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let healthy = heartbeat.healthy_flag();
     heartbeat.stop();
@@ -449,7 +449,7 @@ fn install_blocking_renewal_lease(
     heartbeat.start();
     engine.lease_state.lease = Some(engine_lease);
     engine.lease_state.guard = Some(lease_guard);
-    engine.lease_state.heartbeat = Some(std::sync::Mutex::new(heartbeat));
+    engine.lease_state.heartbeat = Some(Arc::new(std::sync::Mutex::new(heartbeat)));
     Ok(())
 }
 
@@ -462,7 +462,7 @@ fn should_bound_shutdown_when_primary_lease_release_blocks() -> MidgeResult<()> 
     let lease_guard = engine.lease_state.guard.take();
     if let Some(heartbeat) = lease_heartbeat {
         let mut heartbeat = heartbeat
-            .into_inner()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         heartbeat.stop();
     }

@@ -18,6 +18,7 @@ pub mod event_loop;
 pub mod frontiers;
 pub(crate) mod hybrid_persistence;
 pub(crate) mod keyed_group_commit;
+pub(crate) mod prepared_recovery;
 pub(crate) mod range_cover;
 pub(crate) mod read_resources;
 pub mod read_snapshot;
@@ -56,7 +57,9 @@ pub(crate) use config::RecoveredCloudWalSegment;
 pub use config::RuntimeConfig;
 pub(crate) use config::{CloudRuntimePolicy, CloudWalSealPolicy, RuntimeRetryPolicy};
 pub use handle::RuntimeHandle;
-pub(crate) use lifecycle::{RuntimeLifecycle, RuntimeLifecycleState, RuntimeTransactionGuard};
+pub(crate) use lifecycle::{
+    RuntimeLifecycle, RuntimeLifecycleState, RuntimeTransactionGuard, WriterFreezeGate,
+};
 pub(crate) use metadata_publication::{
     CapturedMetadataCut, MetadataCutProof, MetadataPublicationLock,
 };

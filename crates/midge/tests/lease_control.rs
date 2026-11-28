@@ -70,6 +70,10 @@ impl Process {
     }
 
     fn options(&self, mode: Mode, named: &Path) -> OpenOptions {
+        self.builder(mode, named).build().expect("open options")
+    }
+
+    fn builder(&self, mode: Mode, named: &Path) -> cntryl_midge::OpenOptionsBuilder {
         let builder = match mode {
             Mode::Local => OpenOptions::local(named),
             Mode::SimulatedCloud => OpenOptions::cloud_simulated(named, "bucket", "lease"),
@@ -96,8 +100,6 @@ impl Process {
             .startup_observer_for_testing(self.epoch.clone())
             .on_lease_loss(move || lost_lease.store(true, Ordering::SeqCst))
             .filesystem_for_testing(root)
-            .build()
-            .expect("open options")
     }
 
     fn epoch(&self) -> u64 {
@@ -280,4 +282,180 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
     successor
         .shutdown(Duration::from_secs(10))
         .expect("successor shutdown");
+}
+
+#[test]
+fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::eager();
+    let owner = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
+    let rival = Process::new(CrashDevice::new(), &store, owner.clock.fork());
+    let (observer, states) = std::sync::mpsc::sync_channel(4);
+    let (tx, loss) = std::sync::mpsc::sync_channel(1);
+    let opts = owner
+        .builder(Mode::ProviderCloud, named.path())
+        .writer_handoff(cntryl_midge::WriterHandoffConfig::new(1).state_observer(observer))
+        .on_lease_loss(move || {
+            let _ = tx.try_send(());
+        })
+        .build()
+        .unwrap();
+    let engine = Engine::open(opts).unwrap();
+    assert_eq!(
+        states.try_recv().unwrap().state,
+        cntryl_midge::WriterState::Serving
+    );
+
+    // Act
+    rival.clock.advance(PAST_EXPIRY);
+    let next = Engine::open(rival.options(Mode::ProviderCloud, named.path())).unwrap();
+    assert_eq!(rival.epoch(), owner.epoch() + 1);
+    loss.recv_timeout(LEASE_TTL)
+        .expect("owner detects the competing writer");
+
+    // Assert
+    assert!(!engine.is_primary_lease_healthy());
+    assert!(matches!(
+        put(&engine, b"fenced", WriteOptions::cloud_async()),
+        Err(MidgeError::Fenced(_))
+    ));
+    assert_eq!(engine.writer_state(), cntryl_midge::WriterState::Retired);
+    assert_eq!(
+        states.try_recv().unwrap().state,
+        cntryl_midge::WriterState::Retired
+    );
+    assert_eq!(get(&next, b"fenced"), None);
+}
+
+fn handoff_options(
+    process: &Process,
+    named: &Path,
+    generation: u64,
+) -> cntryl_midge::OpenOptionsBuilder {
+    process
+        .builder(Mode::ProviderCloud, named)
+        .writer_handoff(cntryl_midge::WriterHandoffConfig::new(generation))
+}
+
+fn incumbent_and_stale_cache(named: &Path, store: &SimulatedObjectStore) -> (Engine, Process) {
+    let first = Process::new(CrashDevice::new(), store, SimulatedClock::new());
+    let original = Engine::open(handoff_options(&first, named, 1).build().unwrap()).unwrap();
+    put(&original, b"old tail", WriteOptions::cloud_async()).unwrap();
+    first.crash();
+    drop(original);
+    let live = Process::new(CrashDevice::new(), store, first.clock.fork());
+    live.clock.advance(PAST_EXPIRY);
+    let incumbent = Engine::open(handoff_options(&live, named, 2).build().unwrap()).unwrap();
+    let other = incumbent.create_column_family("second").unwrap();
+    let mut tx = incumbent
+        .begin_tx(other.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"live".to_vec(), b"present".to_vec(), None).unwrap();
+    tx.commit(WriteOptions::best_effort()).unwrap();
+    assert_eq!(get(&incumbent, b"old tail"), None);
+    let back = Process::new(first.device.clone(), store, live.clock.fork());
+    (incumbent, back)
+}
+
+#[test]
+fn should_keep_the_incumbents_absent_key_absent_when_promoting_a_precrash_cache() {
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::eager();
+    let (_incumbent, back) = incumbent_and_stale_cache(named.path(), &store);
+
+    // Act
+    let replacement = Engine::prepare_replacement(
+        handoff_options(&back, named.path(), 3).build().unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut next = replacement.promote(Duration::from_secs(10)).unwrap();
+
+    // Assert
+    let verify = |engine: &Engine| {
+        assert_eq!(get(engine, b"old tail"), None);
+        let other = engine.get_column_family("second").unwrap();
+        let read = engine
+            .begin_tx(other.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            read.get(b"live").unwrap().as_deref(),
+            Some(b"present".as_slice())
+        );
+    };
+    verify(&next);
+    put(&next, b"successor", WriteOptions::cloud_strict()).unwrap();
+    next.shutdown(Duration::from_secs(10)).unwrap();
+    let fresh = Process::new(CrashDevice::new(), &store, back.clock.fork());
+    let reopened = Engine::open(handoff_options(&fresh, named.path(), 3).build().unwrap()).unwrap();
+    verify(&reopened);
+    assert_eq!(
+        get(&reopened, b"successor").as_deref(),
+        Some(b"v".as_slice())
+    );
+}
+
+#[test]
+fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() {
+    struct CrashOnAcquire(Arc<Process>);
+    impl std::fmt::Debug for CrashOnAcquire {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("CrashOnAcquire")
+                .field(&self.0.epoch)
+                .finish()
+        }
+    }
+    impl StartupObserver for CrashOnAcquire {
+        fn observe(&self, event: StartupEvent) {
+            if let StartupEvent::LeaseAcquired { epoch } = event {
+                self.0.epoch.0.store(epoch, Ordering::SeqCst);
+                self.0.crash();
+            }
+        }
+    }
+
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::eager();
+    let (_incumbent, back) = incumbent_and_stale_cache(named.path(), &store);
+    let back = Arc::new(back);
+    let opts = handoff_options(&back, named.path(), 3)
+        .startup_observer_for_testing(Arc::new(CrashOnAcquire(Arc::clone(&back))))
+        .build()
+        .unwrap();
+    let replacement = Engine::prepare_replacement(opts, Duration::from_secs(10)).unwrap();
+
+    // Act
+    assert!(replacement.promote(Duration::from_secs(10)).is_err());
+    assert!(
+        back.epoch() >= 3,
+        "replacement died after acquiring the assignment"
+    );
+    let restart = Process::new(back.device.clone(), &store, back.clock.fork());
+    restart.clock.advance(PAST_EXPIRY);
+    let recovered = Engine::open(restart.options(Mode::ProviderCloud, named.path())).unwrap();
+
+    // Assert
+    assert_eq!(get(&recovered, b"old tail"), None);
+    let other = recovered.get_column_family("second").unwrap();
+    let read = recovered
+        .begin_tx(other.id(), TransactionMode::ReadOnly)
+        .unwrap();
+    assert_eq!(
+        read.get(b"live").unwrap().as_deref(),
+        Some(b"present".as_slice())
+    );
+    drop(read);
+    put(&recovered, b"post-recovery", WriteOptions::cloud_async()).unwrap();
+    restart.crash();
+    drop(recovered);
+    let again = Process::new(restart.device.clone(), &store, restart.clock.fork());
+    again.clock.advance(PAST_EXPIRY);
+    let reopened = Engine::open(again.options(Mode::ProviderCloud, named.path())).unwrap();
+    assert_eq!(
+        get(&reopened, b"post-recovery").as_deref(),
+        Some(b"v".as_slice())
+    );
 }
