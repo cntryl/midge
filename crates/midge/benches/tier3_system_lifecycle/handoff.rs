@@ -30,9 +30,20 @@ fn options(
             "qualification/{}/",
             root.file_name().unwrap().to_str().unwrap()
         );
+        let provider = std::env::var("SQRZL_SECRET_ACCESS_KEY").map_or_else(
+            |_| CloudProviderConfig::sqrzl_s3(BUCKET),
+            |secret| {
+                CloudProviderConfig::s3_compatible_static(
+                    BUCKET,
+                    "http://127.0.0.1:9000",
+                    "admin",
+                    secret,
+                )
+            },
+        );
         OpenOptions::cloud(
             root.join(format!("cache-{generation}")),
-            CloudStorageLocation::new(CloudProviderConfig::sqrzl_s3(BUCKET), namespace),
+            CloudStorageLocation::new(provider, namespace),
         )
     };
     builder
