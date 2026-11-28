@@ -691,6 +691,9 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
     }
 
     // Arrange
+    // The short test lease must keep renewing while its child process is running.
+    #[cfg(feature = "failpoints")]
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let root = tempfile::tempdir().unwrap();
     let incumbent = Engine::open(options(root.path(), 1)).unwrap();
     let mut tx = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
