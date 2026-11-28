@@ -3910,6 +3910,9 @@ fn should_preserve_successor_ownership_when_transfer_responses_and_predecessor_c
     let _successor_guard = successor.clone().try_acquire().unwrap();
     assert!(old.renew().is_err());
     drop(guard);
+    // A release already queued at the provider can run after local fencing.
+    // Exercise that storage operation even though the guard now skips it.
+    store.release_leadership(&old.holder_id(), epoch).unwrap();
 
     // Assert
     let remaining = store.read_current_with_timeout(timeout).unwrap().unwrap();
