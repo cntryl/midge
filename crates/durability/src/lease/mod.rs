@@ -28,6 +28,7 @@ mod clock;
 pub mod cloud;
 mod filesystem;
 pub mod fs_leader_store;
+pub mod handoff;
 mod heartbeat;
 mod scoped_leader_store;
 mod traits;

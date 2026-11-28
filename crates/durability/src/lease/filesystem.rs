@@ -20,6 +20,7 @@
 
 use super::clock::LeaseClock;
 use super::fs_leader_store::FsLeaderStore;
+use super::handoff::HandoffStore;
 use super::traits::{
     LeaderRecord, LeaderStore, LeaseError, LeaseGuard, LeaseValidity, PrimaryLease,
 };
@@ -41,6 +42,7 @@ static LEASE_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Filesystem-based lease backed by a CAS-via-rename leader store.
 pub struct FileSystemLease {
+    assigned_epoch: Option<u64>,
     leader_store: Arc<FsLeaderStore>,
     holder_id: String,
     acquired: AtomicBool,
@@ -137,6 +139,7 @@ impl FileSystemLease {
             leader_store,
             holder_id,
             acquired: AtomicBool::new(false),
+            assigned_epoch: None,
             acquired_epoch: AtomicU64::new(0),
             validity: Arc::new(LeaseValidity::new()),
             ttl,
@@ -158,6 +161,7 @@ impl FileSystemLease {
         let Some(existing) = existing else {
             return Ok(());
         };
+        super::handoff::validate_generation(&existing.holder_id, &self.holder_id)?;
         if existing.holder_id == self.holder_id {
             return Ok(());
         }
@@ -250,7 +254,45 @@ impl FileSystemLease {
                     "filesystem lease TTL exceeds the monotonic clock range".into(),
                 )
             })?;
-        let record = self.acquire_record(minimum_epoch, scope)?;
+        let record = if let Some(epoch) = self.assigned_epoch {
+            if epoch <= minimum_epoch {
+                return Err(LeaseError::Indeterminate(
+                    "assigned epoch fails durable WAL epoch floor".into(),
+                ));
+            }
+            let current = observed.as_ref().ok_or_else(|| {
+                LeaseError::AcquisitionFailed("assigned filesystem lease is missing".into())
+            })?;
+            let acquired = chrono::DateTime::parse_from_rfc3339(&current.acquired_at)
+                .map_err(|error| LeaseError::Indeterminate(error.to_string()))?;
+            let age = self
+                .clock
+                .now()
+                .signed_duration_since(acquired)
+                .to_std()
+                .map_err(|_| {
+                    LeaseError::Indeterminate("assigned lease timestamp lies in the future".into())
+                })?;
+            if current.holder_id != self.holder_id || current.epoch != epoch || age >= self.ttl {
+                return Err(LeaseError::AcquisitionFailed(
+                    "filesystem lease reservation changed or expired".into(),
+                ));
+            }
+            if let Some(scope) = scope {
+                scope
+                    .begin_ambiguous_mutation("claim assigned filesystem writer lease")
+                    .map_err(super::traits::scope_lease_error)?;
+            }
+            self.leader_store.accept(
+                &self.holder_id,
+                epoch,
+                scope
+                    .map_or(self.ttl, |s| s.deadline().remaining())
+                    .min(self.ttl.saturating_sub(age)),
+            )?
+        } else {
+            self.acquire_record(minimum_epoch, scope)?
+        };
 
         let epoch = record.epoch;
         if let Err(error) = self.validity.activate(epoch, valid_until) {
@@ -331,6 +373,18 @@ impl FileSystemLease {
 }
 
 impl PrimaryLease for FileSystemLease {
+    fn configure_handoff(&mut self, holder: String, epoch: Option<u64>) -> Result<(), LeaseError> {
+        self.holder_id = holder;
+        self.assigned_epoch = epoch;
+        Ok(())
+    }
+    fn retire_handoff(&self, epoch: u64) {
+        if self.acquired_epoch.load(Ordering::Acquire) == epoch {
+            self.acquired.store(false, Ordering::Release);
+            self.acquired_epoch.store(0, Ordering::Release);
+            self.validity.deactivate(epoch);
+        }
+    }
     fn try_acquire(self: Arc<Self>) -> Result<LeaseGuard, LeaseError> {
         self.try_acquire_with_minimum_epoch(0)
     }

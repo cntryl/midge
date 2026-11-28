@@ -942,6 +942,14 @@ impl HybridStorage {
         }
     }
 
+    /// Check admitted prune effects without waiting on a provider callback.
+    #[must_use]
+    pub fn prune_workers_settled(&self) -> bool {
+        self.reap_finished_prune_workers();
+        let workers = self.prune_workers.lock();
+        workers.handles.is_empty() && workers.reserved_requests == 0
+    }
+
     /// Stop admitting cloud prune work and join every outstanding worker.
     ///
     /// Each worker may issue a conditional remote delete, so shutdown must

@@ -7,7 +7,7 @@
 mod stress_config;
 
 use cntryl_midge::{Engine, TransactionMode, WriteOptions};
-use cntryl_stress::{stress, stress_main, StressContext};
+use cntryl_stress::{stress, StressContext};
 use std::time::Duration;
 
 const FLUSH_BATCH_SIZE: usize = 32;
@@ -117,4 +117,50 @@ fn tier3_lifecycle_clean_reopen_cloud(ctx: &mut StressContext) {
     run_clean_reopen(ctx, "tier3_lifecycle_clean_reopen_cloud", "cloud");
 }
 
-stress_main!();
+#[cfg(feature = "stress-soak")]
+#[path = "tier3_system_lifecycle/handoff.rs"]
+mod handoff;
+
+#[cfg(feature = "stress-soak")]
+#[stress(tier = 3, role = "diagnostic")]
+fn tier3_lifecycle_handoff_local(ctx: &mut StressContext) {
+    handoff::measure(ctx, "local", true);
+}
+
+#[cfg(feature = "stress-soak")]
+#[stress(tier = 3, role = "diagnostic")]
+fn tier3_lifecycle_handoff_cloud(ctx: &mut StressContext) {
+    handoff::measure(ctx, "cloud", true);
+}
+
+#[cfg(feature = "stress-soak")]
+#[stress(tier = 3, role = "diagnostic")]
+fn tier3_lifecycle_populated_reopen_local(ctx: &mut StressContext) {
+    handoff::measure(ctx, "local", false);
+}
+
+#[cfg(feature = "stress-soak")]
+#[stress(tier = 3, role = "diagnostic")]
+fn tier3_lifecycle_populated_reopen_cloud(ctx: &mut StressContext) {
+    handoff::measure(ctx, "cloud", false);
+}
+
+mod registered {
+    cntryl_stress::stress_main!();
+    pub(super) fn run() {
+        main();
+    }
+}
+
+fn main() {
+    #[cfg(feature = "stress-soak")]
+    if let Some(args) = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .strip_prefix(&["--writer-process".into()])
+    {
+        handoff::writer_process(args);
+        return;
+    }
+    registered::run();
+}

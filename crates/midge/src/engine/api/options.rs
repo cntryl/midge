@@ -170,6 +170,11 @@ impl std::fmt::Debug for InjectedObjectStore {
 /// ```
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
+    pub(crate) handoff: Option<crate::WriterHandoffConfig>,
+    pub(crate) handoff_cache: Option<crate::engine::handoff::PrivateCache>,
+    pub(crate) prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
+    pub(in crate::engine) handoff_point: Option<crate::engine::handoff::recovery::RecoveryPoint>,
+    pub(crate) assigned_writer: Option<(String, u64)>,
     compaction_concurrency: usize,
     flush_concurrency: usize,
     write_backpressure: crate::config::WriteBackpressureConfig,
@@ -205,6 +210,7 @@ pub struct OpenOptions {
 /// once, in [`Self::build`], so setter order cannot stale a derived value.
 #[derive(Debug, Clone)]
 pub struct OpenOptionsBuilder {
+    handoff: Option<crate::WriterHandoffConfig>,
     compaction_concurrency: usize,
     flush_concurrency: usize,
     write_backpressure: crate::config::WriteBackpressureConfig,
@@ -242,6 +248,17 @@ struct DerivedMemoryPools {
 }
 
 impl OpenOptions {
+    pub(crate) fn for_assigned_writer(
+        mut self,
+        holder: String,
+        epoch: u64,
+        timeout: Duration,
+    ) -> Self {
+        self.assigned_writer = Some((holder, epoch));
+        self.recovery_policy = RecoveryPolicy::Strict;
+        self.open_timeout = Some(timeout);
+        self
+    }
     /// Maximum independent compaction owners; memory and range admission may
     /// reduce the number which can run together. Defaults to one.
     #[must_use]
@@ -589,6 +606,13 @@ impl OpenOptions {
 }
 
 impl OpenOptionsBuilder {
+    /// Enable generation-ordered replacement of a live primary writer.
+    #[must_use]
+    pub fn writer_handoff(mut self, config: crate::WriterHandoffConfig) -> Self {
+        self.handoff = Some(config);
+        self
+    }
+
     /// Bound concurrent compaction owners and reusable compute workers.
     #[must_use]
     pub fn compaction_concurrency(mut self, workers: usize) -> Self {
@@ -665,6 +689,7 @@ impl OpenOptionsBuilder {
                 storage: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
                 runtime_response: None,
             },
+            handoff: None,
             open_timeout: None,
             startup_observer: None,
             #[cfg(feature = "internal-testing")]
@@ -849,6 +874,11 @@ impl OpenOptionsBuilder {
     }
 
     fn validate_storage(&self) -> MidgeResult<()> {
+        if self.handoff.is_some() && matches!(self.storage, Storage::InMemory) {
+            return Err(MidgeError::NotSupported(
+                "writer handoff requires shared storage".into(),
+            ));
+        }
         #[cfg(feature = "internal-testing")]
         self.validate_injected_storage()?;
         if self.cloud.local_storage_budget_bytes == Some(0) {
@@ -1046,12 +1076,7 @@ impl OpenOptionsBuilder {
                 "cloud shutdown drain timeout must be greater than zero".to_string(),
             ));
         }
-        let lease_kind = match self.storage {
-            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => LeaseStorageKind::Cloud,
-            Storage::Local { .. } | Storage::InMemory => LeaseStorageKind::Local,
-        };
-        self.lease.validate(lease_kind)?;
-        self.cloud.policy.validate()?;
+        self.validate_durability_policies()?;
 
         let total_memory = self.resolve_total_memory()?;
         let pools = self.derive_memory_pools(total_memory)?;
@@ -1086,6 +1111,11 @@ impl OpenOptionsBuilder {
         )?;
 
         Ok(OpenOptions {
+            handoff: self.handoff,
+            handoff_cache: None,
+            prepared: None,
+            handoff_point: None,
+            assigned_writer: None,
             compaction_concurrency: self.compaction_concurrency,
             flush_concurrency: self.flush_concurrency,
             write_backpressure: self.write_backpressure,
@@ -1130,6 +1160,15 @@ impl OpenOptionsBuilder {
             ttl_clock: self.ttl_clock,
             drop_transaction_wait_timeout: self.drop_transaction_wait_timeout,
         })
+    }
+
+    fn validate_durability_policies(&self) -> MidgeResult<()> {
+        let lease_kind = match self.storage {
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => LeaseStorageKind::Cloud,
+            Storage::Local { .. } | Storage::InMemory => LeaseStorageKind::Local,
+        };
+        self.lease.validate(lease_kind)?;
+        self.cloud.policy.validate()
     }
 
     fn resolve_runtime_response_timeout(&self) -> MidgeResult<Duration> {

@@ -31,6 +31,10 @@ static IN_MEMORY_OPEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) mod api;
 mod backup;
+mod handoff;
+pub use handoff::{
+    PreparationStatus, PreparedReplacement, WriterHandoffConfig, WriterState, WriterStateChange,
+};
 mod ingest;
 mod lease_state;
 mod metrics;
@@ -79,6 +83,7 @@ impl ColumnFamilyHandle {
 /// This is a thin façade over the runtime. All state and background work
 /// is managed by the runtime actors.
 pub struct Engine {
+    handoff: Option<handoff::Incumbent>,
     #[cfg(feature = "internal-testing")]
     metadata_accounting: cntryl_midge_durability::metadata::accounting::MetricsHandle,
     /// Runtime (owns the event loop thread)
@@ -117,6 +122,7 @@ pub struct Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        drop(self.handoff.take());
         let ingest_count = self.ingest_coordinators.len();
         self.ingest_coordinators.clear();
         tracing::trace!(count = ingest_count, "Engine: ingest coordinators dropped");
@@ -240,8 +246,31 @@ impl Engine {
     /// Returns an error when the engine cannot initialize its storage, runtime,
     /// manifest, or recovery state.
     #[tracing::instrument(level = "info", skip_all)]
-    pub fn open(opts: OpenOptions) -> MidgeResult<Self> {
-        startup::EngineStartup::open_owned(opts)
+    pub fn open(mut opts: OpenOptions) -> MidgeResult<Self> {
+        handoff::PrivateCache::reserve(&mut opts)?;
+        #[cfg(feature = "internal-testing")]
+        let prepared_attempt = opts.assigned_writer.as_ref().map(|_| opts.prepared.clone());
+        let handoff_options = opts.handoff.as_ref().map(|_| {
+            let mut serving = opts.clone();
+            serving.prepared = None;
+            serving.handoff_cache = None;
+            serving.assigned_writer = None;
+            serving.handoff_point = None;
+            serving
+        });
+        let mut engine = startup::EngineStartup::open_owned(opts)?;
+        if let Some(opts) = handoff_options {
+            #[cfg(feature = "internal-testing")]
+            let cold_fallback =
+                prepared_attempt.is_some_and(|stage| stage.is_none_or(|stage| !stage.was_reused()));
+            engine.handoff = Some(handoff::Incumbent::start(
+                &engine,
+                opts,
+                #[cfg(feature = "internal-testing")]
+                cold_fallback,
+            )?);
+        }
+        Ok(engine)
     }
 
     /// Upgrade a closed FORMAT 9 database to FORMAT 10.
@@ -295,6 +324,9 @@ impl Engine {
     /// - Stop accepting new writes
     /// - Trigger graceful shutdown
     pub fn is_primary_lease_healthy(&self) -> bool {
+        if self.writer_state() == WriterState::Retired {
+            return false;
+        }
         if let Some(ref heartbeat_mutex) = self.lease_state.heartbeat {
             if let Ok(heartbeat) = heartbeat_mutex.lock() {
                 return heartbeat.is_healthy();
@@ -311,6 +343,11 @@ impl Engine {
     /// Returns an error when the flush cannot be scheduled or completed.
     #[tracing::instrument(level = "debug", skip_all, fields(cf_id = cf.id()))]
     pub fn flush_cf(&self, cf: &ColumnFamilyHandle) -> MidgeResult<()> {
+        let _guard = self
+            .handoff
+            .as_ref()
+            .map(|_| self.runtime_handle.acquire_transaction_guard())
+            .transpose()?;
         let response = self
             .runtime_handle
             .send_and_wait(RuntimeMsg::FlushMemtable {
@@ -571,6 +608,11 @@ impl Engine {
             ));
         }
         let request_id = next_request_id()?;
+        let _guard = self
+            .handoff
+            .as_ref()
+            .map(|_| self.runtime_handle.acquire_transaction_guard())
+            .transpose()?;
         let msg = RuntimeMsg::SealWalForCloud {
             request_id,
             sequence,
@@ -654,6 +696,11 @@ impl Engine {
     /// reported by the runtime during its final flush. Returns
     /// `MidgeError::ResourceLimit` if the fencing cleanup worker cannot start.
     pub fn shutdown(&mut self, timeout: Duration) -> MidgeResult<()> {
+        let started = std::time::Instant::now();
+        if let Some(worker) = &mut self.handoff {
+            worker.stop_within(timeout)?;
+        }
+        let timeout = timeout.saturating_sub(started.elapsed());
         let started = std::time::Instant::now();
         if self.lease_state.pending_cleanup.is_some() {
             return self.lease_state.wait_for_cleanup(timeout);
@@ -749,6 +796,11 @@ impl Engine {
     /// before retrying; an uncertain local journal write or runtime exit
     /// requires reopening the engine.
     pub fn create_column_family(&self, name: &str) -> MidgeResult<ColumnFamilyHandle> {
+        let _guard = self
+            .handoff
+            .as_ref()
+            .map(|_| self.runtime_handle.acquire_transaction_guard())
+            .transpose()?;
         let response =
             self.runtime_handle
                 .send_ddl_and_wait(RuntimeMsg::ManifestCreateColumnFamily {
@@ -823,6 +875,11 @@ impl Engine {
         cf_id: ColumnFamilyId,
         discard_unflushed: bool,
     ) -> MidgeResult<()> {
+        let _guard = self
+            .handoff
+            .as_ref()
+            .map(|_| self.runtime_handle.acquire_transaction_guard())
+            .transpose()?;
         let response =
             self.runtime_handle
                 .send_ddl_and_wait(RuntimeMsg::ManifestDropColumnFamily {
@@ -840,6 +897,13 @@ impl Engine {
 
         match response? {
             RuntimeResponse::Ok { .. } => {
+                if let Some(tracking) = self.runtime_handle.lifecycle.handoff.get() {
+                    tracking
+                        .unlogged_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&cf_id);
+                }
                 self.checkpoint_after_committed_ddl("drop_column_family");
 
                 Ok(())
@@ -875,6 +939,11 @@ impl Engine {
     /// Returns an error when compaction scheduling or completion fails.
     #[tracing::instrument(level = "debug", skip_all)]
     pub fn compact_all(&self) -> MidgeResult<()> {
+        let _guard = self
+            .handoff
+            .as_ref()
+            .map(|_| self.runtime_handle.acquire_transaction_guard())
+            .transpose()?;
         let request_id = next_request_id()?;
         let resp = self
             .runtime_handle

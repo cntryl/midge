@@ -64,7 +64,7 @@ fn spawn_thread(name: &str, task: ReaperTask) -> std::io::Result<JoinHandle<()>>
 }
 
 pub(super) struct FencingResources {
-    heartbeat: Option<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>,
+    heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
     lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
     storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
@@ -84,7 +84,7 @@ pub(super) enum PendingFencingCleanup {
 pub(super) struct LeaseState {
     pub(super) lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     pub(super) guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
-    pub(super) heartbeat: Option<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>,
+    pub(super) heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
     pub(super) storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     pub(super) pending_cleanup: Option<PendingFencingCleanup>,
 }
@@ -99,7 +99,7 @@ impl LeaseState {
         Self {
             lease: Some(lease),
             guard: Some(guard),
-            heartbeat: Some(Mutex::new(heartbeat)),
+            heartbeat: Some(Arc::new(Mutex::new(heartbeat))),
             storage,
             pending_cleanup: None,
         }
@@ -140,7 +140,7 @@ impl LeaseState {
     }
 
     pub(super) fn release_fencing_parts(
-        lease_heartbeat: Option<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>,
+        lease_heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
         lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
         lease_guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
         storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,

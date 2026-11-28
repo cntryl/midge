@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+### Added
+
+- Opt in to a directed writer handoff with deployment generations, reversible drain, and strict recovery on shared disk or cloud storage. A replacement can prepare while the incumbent serves traffic.
+
+### Fixed
+
+- Reconcile a completed cloud WAL publication after an overlapping segment seal so the writer can advance its durable frontier (#1153).
+
+### Compatibility and rollback
+
+- The first upgrade from a legacy writer requires a clean stop and reopen. Handoff-capable deployments can roll back to an earlier capable binary by using a higher deployment generation. To return to a legacy writer, stop the current writer cleanly first.
+
 ## [0.6.2] - 2026-11-27
 
 ### Fixed

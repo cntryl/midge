@@ -59,6 +59,15 @@ impl FacadeAssembly {
         let default_coordinator = Arc::new(ingest::IngestCoordinator::new(0));
         ingest_coordinators.insert(0, default_coordinator);
 
+        if let Some(point) = &opts.handoff_point {
+            let families = crate::engine::handoff::recovery::families(&started.runtime_handle);
+            if started.recovered_sequence < point.sequence || families != point.families {
+                return Err(MidgeError::RecoveryFailed(format!(
+                    "handoff requires sequence {} and family catalog {}, recovered {} and {families}",
+                    point.sequence, point.families, started.recovered_sequence
+                )));
+            }
+        }
         startup_lease.ensure_healthy("before engine assembly")?;
 
         for cf_meta in &started.recovered_cf_metas {
@@ -79,6 +88,16 @@ impl FacadeAssembly {
         let lease_guard = startup_lease.lease_guard.take().ok_or_else(|| {
             MidgeError::Internal("startup lease guard was already transferred".to_string())
         })?;
+        let lease_guard = if let Some(cache) = opts.handoff_cache.clone() {
+            // The normal shutdown/reaper retains the cache through its last
+            // storage effect, including when the Engine was simply dropped.
+            cntryl_midge_durability::lease::LeaseGuard::new(move || {
+                drop(lease_guard);
+                drop(cache);
+            })
+        } else {
+            lease_guard
+        };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
 
@@ -87,6 +106,7 @@ impl FacadeAssembly {
             .host_addressing()
             .map(|addressing| addressing.root.to_path_buf());
         Ok(Engine {
+            handoff: None,
             #[cfg(feature = "internal-testing")]
             metadata_accounting: started.metadata_accounting,
             runtime: Some(started.runtime),
@@ -184,6 +204,7 @@ impl EngineStartup {
             });
         }
         check_scope(scope, "lease acquisition")?;
+        crate::engine::handoff::recovery::verify_local_activation(opts, &storage_path.root, scope)?;
         if !storage_path.memory_mode {
             crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
         }

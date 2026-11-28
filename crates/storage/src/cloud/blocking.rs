@@ -196,7 +196,8 @@ impl<'a> BlockingCloud<'a> {
         self.get_identity_range(key, identity)
     }
 
-    fn get_identity_range(
+    /// Read one previously sized object under the provider version returned by range HEAD.
+    pub fn get_identity_range(
         &self,
         key: &str,
         identity: ObjectMetadata,

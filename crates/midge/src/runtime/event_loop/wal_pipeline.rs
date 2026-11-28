@@ -138,6 +138,7 @@ fn requires_applied_prefix(message: &RuntimeMsg) -> bool {
             | RuntimeMsg::ShutdownWithResponse { .. }
             | RuntimeMsg::BeginStorageVerification { .. }
             | RuntimeMsg::BeginBackupCapture { .. }
+            | RuntimeMsg::FreezeWriter { .. }
     )
 }
 

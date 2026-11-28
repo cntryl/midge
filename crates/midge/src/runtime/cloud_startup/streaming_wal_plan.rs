@@ -40,6 +40,7 @@ pub(crate) struct StreamingCloudWalRecovery {
 }
 
 impl StreamingCloudWalRecovery {
+    #[cfg(any(test, feature = "internal-testing"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         local: &Arc<dyn Fs>,
@@ -68,6 +69,7 @@ impl StreamingCloudWalRecovery {
     /// `ledger` names; a cache without a ledger replays only the catalog.
     /// The open member's cut goes through `local`, so fault injection
     /// reaches it.
+    #[cfg(any(test, feature = "internal-testing"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_within(
         local: &Arc<dyn Fs>,
@@ -79,6 +81,33 @@ impl StreamingCloudWalRecovery {
         read_window: usize,
         limits: StreamingReplayLimits,
         scope: &DeadlineScope,
+    ) -> MidgeResult<Self> {
+        Self::build_prepared(
+            local,
+            ledger,
+            remote,
+            catalog,
+            policy,
+            timeout,
+            read_window,
+            limits,
+            scope,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_prepared(
+        local: &Arc<dyn Fs>,
+        ledger: Option<&WalLedger>,
+        remote: &Arc<dyn StorageBackend>,
+        catalog: &WalPublicationCatalog,
+        policy: RecoveryPolicy,
+        timeout: Duration,
+        read_window: usize,
+        limits: StreamingReplayLimits,
+        scope: &DeadlineScope,
+        prepared: Option<&crate::runtime::prepared_recovery::PreparedWal>,
     ) -> MidgeResult<Self> {
         scope.check("cloud WAL planning")?;
         let local = &cntryl_midge_core::io::scope_fs(Arc::clone(local), scope.clone());
@@ -102,7 +131,8 @@ impl StreamingCloudWalRecovery {
                 limits,
                 scope,
             };
-            match source.probe(entry) {
+            let verification = source.probe(entry, prepared);
+            match verification {
                 Ok((replay_source, probe)) => {
                     remote_sources.insert(entry.id(), replay_source);
                     probes.remote.insert(entry.id(), probe);
@@ -199,7 +229,11 @@ impl PublishedObject<'_> {
     ///
     /// `Corruption` for an object that is gone or is not the entry's
     /// segment; the read error otherwise.
-    fn probe(&self, entry: &CatalogEntry) -> MidgeResult<(RemoteSource, Probe)> {
+    fn probe(
+        &self,
+        entry: &CatalogEntry,
+        prepared: Option<&crate::runtime::prepared_recovery::PreparedWal>,
+    ) -> MidgeResult<(RemoteSource, Probe)> {
         let key = entry.object_key();
         let scope = self.scope;
         scope.check("cloud WAL HEAD submission")?;
@@ -251,6 +285,19 @@ impl PublishedObject<'_> {
             }
         };
         scope.check("cloud WAL HEAD completion")?;
+        if let Some(cache) = prepared.filter(|p| {
+            p.entries
+                .get(&key)
+                .is_some_and(|(staged, version)| staged == entry && version.same_version(&metadata))
+        }) {
+            let result = self.inspect(entry, &key, Arc::clone(&cache.files))?;
+            #[cfg(feature = "internal-testing")]
+            cache
+                .reused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(result);
+        }
+
         let fs: Arc<dyn Fs> = Arc::new(
             cntryl_midge_storage::remote_sst::RemoteSstFs::for_object(
                 Arc::clone(&self.local),

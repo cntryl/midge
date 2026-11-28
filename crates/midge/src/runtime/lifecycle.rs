@@ -71,7 +71,76 @@ impl RuntimeLifecycleState {
     }
 }
 
+/// Resolves a parked event loop's deadline against the exact point where a
+/// lease mutation can first be submitted. Both sides observe the same winner.
+pub struct WriterFreezeGate {
+    state: AtomicU8,
+    resume_admission: Box<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for WriterFreezeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterFreezeGate")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WriterFreezeGate {
+    pub(crate) fn new(resume_admission: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            resume_admission: Box::new(resume_admission),
+        }
+    }
+
+    pub(crate) fn try_submit(&self) -> Result<bool, cntryl_midge_durability::lease::LeaseError> {
+        match self
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(true),
+            Err(1) => Ok(false),
+            Err(_) => Err(cntryl_midge_durability::lease::LeaseError::Timeout(
+                "incumbent freeze expired before assignment".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn close(&self, resume_on_timeout: bool) -> bool {
+        match self
+            .state
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) if resume_on_timeout => {
+                (self.resume_admission)();
+                false
+            }
+            Err(1) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn was_submitted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == 1
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffTracking {
+    pub(crate) unlogged_families: std::sync::Mutex<std::collections::BTreeSet<u32>>,
+    application_held: std::sync::atomic::AtomicUsize,
+}
+
+impl HandoffTracking {
+    pub(crate) fn has_application_transactions(&self) -> bool {
+        self.application_held.load(Ordering::SeqCst) != 0
+    }
+}
+
 pub(crate) struct RuntimeLifecycle {
+    pub(crate) handoff: std::sync::OnceLock<HandoffTracking>,
+    pub(crate) draining_handoff: std::sync::atomic::AtomicBool,
     pub(crate) state: AtomicU8,
     pub(crate) running: std::sync::atomic::AtomicBool,
     pub(crate) active_transactions: std::sync::atomic::AtomicUsize,
@@ -84,6 +153,8 @@ pub(crate) struct RuntimeLifecycle {
 impl RuntimeLifecycle {
     pub(crate) fn new() -> Self {
         Self {
+            handoff: std::sync::OnceLock::new(),
+            draining_handoff: false.into(),
             state: AtomicU8::new(RuntimeLifecycleState::Open as u8),
             running: std::sync::atomic::AtomicBool::new(false),
             active_transactions: std::sync::atomic::AtomicUsize::new(0),
@@ -96,14 +167,30 @@ impl RuntimeLifecycle {
 
     pub(crate) fn acquire(self: &Arc<Self>) -> MidgeResult<RuntimeTransactionGuard> {
         self.ensure_open()?;
-        self.active_transactions.fetch_add(1, Ordering::AcqRel);
+        if self.draining_handoff.load(Ordering::SeqCst) {
+            return Err(MidgeError::Busy(
+                "writer handoff is draining transactions".into(),
+            ));
+        }
+        self.active_transactions.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = self.ensure_open() {
             self.release();
             return Err(error);
         }
-        Ok(RuntimeTransactionGuard {
+        let mut guard = RuntimeTransactionGuard {
             lifecycle: Arc::clone(self),
-        })
+            application_held: false,
+        };
+        if let Some(tracking) = self.handoff.get() {
+            tracking.application_held.fetch_add(1, Ordering::SeqCst);
+            guard.application_held = true;
+        }
+        if self.draining_handoff.load(Ordering::SeqCst) {
+            return Err(MidgeError::Busy(
+                "writer handoff is draining transactions".into(),
+            ));
+        }
+        Ok(guard)
     }
 
     pub(crate) fn release(&self) {
@@ -200,7 +287,7 @@ impl RuntimeLifecycle {
     }
 
     pub(crate) fn active_transaction_count(&self) -> usize {
-        self.active_transactions.load(Ordering::Acquire)
+        self.active_transactions.load(Ordering::SeqCst)
     }
 
     pub(crate) fn wait_for_transactions(&self) {
@@ -278,10 +365,27 @@ impl RuntimeLifecycle {
 
 pub(crate) struct RuntimeTransactionGuard {
     lifecycle: Arc<RuntimeLifecycle>,
+    application_held: bool,
+}
+
+impl RuntimeTransactionGuard {
+    /// A consuming commit no longer needs application code to finish. It
+    /// remains counted as an admitted effect until its final response.
+    pub(crate) fn release_application_hold(&mut self) {
+        if std::mem::take(&mut self.application_held) {
+            self.lifecycle
+                .handoff
+                .get()
+                .expect("handoff tracking")
+                .application_held
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Drop for RuntimeTransactionGuard {
     fn drop(&mut self) {
+        self.release_application_hold();
         self.lifecycle.release();
     }
 }

@@ -4,6 +4,25 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 impl CloudStartupRecovery {
+    pub(super) fn prepared_metadata_current(
+        cloud: &cntryl_midge_storage::cloud::CloudStorage,
+        versions: &crate::runtime::prepared_recovery::ObjectVersions,
+        scope: &DeadlineScope,
+    ) -> MidgeResult<bool> {
+        if versions.is_empty() {
+            return Ok(false);
+        }
+        let deadline = scope.deadline();
+        let io = cntryl_midge_storage::cloud::BlockingCloud::new(cloud, &deadline);
+        for (key, version) in versions {
+            if !io.range_identity(key)?.is_some_and(|current| {
+                current.same_version(version) && current.size == version.size
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub(crate) fn reject_legacy_cloud_metadata_without_generation_within(
         cloud: &cntryl_midge_storage::cloud::CloudStorage,
         scope: &DeadlineScope,

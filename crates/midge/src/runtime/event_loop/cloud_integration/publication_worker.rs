@@ -261,6 +261,12 @@ impl EventLoop {
         id: u64,
         epoch: u64,
     ) {
+        // A pushed notification can arrive while the next seal still owns
+        // the WAL transition. Keep the completed CAS in its existing job.
+        // The normal reaper observes the same result after WAL settlement.
+        if self.wal_group_in_flight() {
+            return;
+        }
         let pipeline = &mut self.actors.cloud_coordinator.cloud_publication;
         if !pipeline
             .running
