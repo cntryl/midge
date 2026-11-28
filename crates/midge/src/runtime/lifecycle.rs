@@ -73,27 +73,12 @@ impl RuntimeLifecycleState {
 
 /// Resolves a parked event loop's deadline against the exact point where a
 /// lease mutation can first be submitted. Both sides observe the same winner.
+#[derive(Default, Debug)]
 pub struct WriterFreezeGate {
     state: AtomicU8,
-    resume_admission: Box<dyn Fn() + Send + Sync>,
-}
-
-impl std::fmt::Debug for WriterFreezeGate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WriterFreezeGate")
-            .field("state", &self.state)
-            .finish_non_exhaustive()
-    }
 }
 
 impl WriterFreezeGate {
-    pub(crate) fn new(resume_admission: impl Fn() + Send + Sync + 'static) -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            resume_admission: Box::new(resume_admission),
-        }
-    }
-
     pub(crate) fn try_submit(&self) -> Result<bool, cntryl_midge_durability::lease::LeaseError> {
         match self
             .state
@@ -107,18 +92,10 @@ impl WriterFreezeGate {
         }
     }
 
-    pub(crate) fn close(&self, resume_on_timeout: bool) -> bool {
-        match self
-            .state
+    pub(crate) fn close(&self) -> bool {
+        self.state
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) if resume_on_timeout => {
-                (self.resume_admission)();
-                false
-            }
-            Err(1) => true,
-            _ => false,
-        }
+            == Err(1)
     }
 
     pub(crate) fn was_submitted(&self) -> bool {

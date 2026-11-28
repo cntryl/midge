@@ -6,6 +6,47 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_drain_only_once_when_a_deferred_attempt_cannot_update_its_mailbox() {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir().unwrap();
+    let (observer, states) = std::sync::mpsc::sync_channel(128);
+    let options = |generation| {
+        OpenOptions::local(directory.path())
+            .writer_handoff(
+                WriterHandoffConfig::new(generation)
+                    .state_observer(observer.clone())
+                    .transaction_drain_grace(Duration::ZERO),
+            )
+            .build()
+            .unwrap()
+    };
+    let owner = Engine::open(options(1)).unwrap();
+    let mut held = owner.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+    held.put(vec![1], vec![2], None).unwrap();
+    let prepared = Engine::prepare_replacement(options(2), TIMEOUT).unwrap();
+    fail::cfg("midge::handoff::defer_record_unavailable", "return").unwrap();
+
+    // Act
+    let result = prepared.promote(Duration::from_secs(1));
+    let drains = states
+        .try_iter()
+        .filter(|event| event.state == WriterState::Draining)
+        .count();
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(
+        drains, 1,
+        "repeatedly closing admission for the same request"
+    );
+    assert_eq!(owner.writer_state(), WriterState::Serving);
+    held.commit(WriteOptions::sync()).unwrap();
+}
+
 #[test]
 fn should_reject_local_metadata_changed_after_the_final_handoff_confirmation() {
     use cntryl_midge::__internal::startup::{StartupEvent, StartupObserver};
@@ -45,6 +86,17 @@ fn should_reject_local_metadata_changed_after_the_final_handoff_confirmation() {
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_resume_writes_when_a_frozen_handoff_worker_outlives_its_deadline() {
+    verify_stalled_handoff_reopens("midge::handoff::after_freeze");
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_resume_writes_when_a_handoff_stalls_before_the_runtime_can_freeze() {
+    verify_stalled_handoff_reopens("midge::handoff::before_freeze");
+}
+
+#[cfg(feature = "failpoints")]
+fn verify_stalled_handoff_reopens(point: &'static str) {
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
@@ -62,7 +114,7 @@ fn should_resume_writes_when_a_frozen_handoff_worker_outlives_its_deadline() {
     let prepared = Engine::prepare_replacement(options(2), TIMEOUT).unwrap();
     let (reached, frozen) = crossbeam::channel::bounded(1);
     let (release, blocked) = crossbeam::channel::bounded(1);
-    fail::cfg_callback("midge::handoff::after_freeze", move || {
+    fail::cfg_callback(point, move || {
         reached.send(()).unwrap();
         let _ = blocked.recv_timeout(TIMEOUT);
     })
@@ -98,6 +150,63 @@ fn should_resume_writes_when_a_frozen_handoff_worker_outlives_its_deadline() {
             .as_deref(),
         Some([17].as_slice())
     );
+}
+
+#[test]
+fn should_reject_a_changed_cloud_catalog_before_repairing_the_assigned_database() {
+    use cntryl_midge::__internal::startup::{StartupEvent, StartupObserver};
+    use cntryl_midge::__internal::storage::cloud::{CloudDeleteCapability, MockCloudBackend};
+    #[derive(Debug)]
+    struct OwnershipBarrier(
+        crossbeam::channel::Sender<()>,
+        crossbeam::channel::Receiver<()>,
+    );
+    impl StartupObserver for OwnershipBarrier {
+        fn observe(&self, event: StartupEvent) {
+            if matches!(event, StartupEvent::LeaseAcquired { .. }) {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+    }
+
+    // Arrange
+    let store = std::sync::Arc::new(MockCloudBackend::new());
+    let root = tempfile::tempdir().unwrap();
+    let options = |generation: u64| {
+        OpenOptions::cloud_simulated(root.path().join(generation.to_string()), "shared", "")
+            .object_store_for_testing(store.clone())
+            .writer_handoff(WriterHandoffConfig::new(generation))
+    };
+    let incumbent = Engine::open(options(1).build().unwrap()).unwrap();
+    let mut tx = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+    tx.put(vec![9], vec![7], None).unwrap();
+    tx.commit(WriteOptions::cloud_async()).unwrap();
+    let (acquired, owned) = crossbeam::channel::bounded(1);
+    let (resume, changed) = crossbeam::channel::bounded(1);
+    let opts = options(2)
+        .startup_observer_for_testing(std::sync::Arc::new(OwnershipBarrier(acquired, changed)));
+    let prepared = Engine::prepare_replacement(opts.build().unwrap(), TIMEOUT).unwrap();
+
+    // Act
+    let result = std::thread::scope(|threads| {
+        let promote = threads.spawn(move || prepared.promote(TIMEOUT));
+        owned.recv_timeout(TIMEOUT).unwrap();
+        let mirror = store.get_uploads().into_iter().map(|(key, _)| key).find(|key| key.ends_with(cntryl_midge_core::cloud_layout::CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY)).unwrap();
+        let (done, deleted) = std::sync::mpsc::channel();
+        store.submit_delete(&mirror, Vec::new(), done);
+        deleted.recv_timeout(TIMEOUT).unwrap();
+        store.clear_history();
+        resume.send(()).unwrap();
+        promote.join().unwrap()
+    });
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::RecoveryFailed(_))));
+    assert_eq!(incumbent.writer_state(), WriterState::Retired);
+    assert!(store.get_uploads().iter().all(|(key, _)| !key.ends_with(
+        cntryl_midge_core::cloud_layout::CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY
+    )));
 }
 
 #[test]

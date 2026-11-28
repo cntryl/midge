@@ -15,6 +15,16 @@ use std::time::Duration;
 const ACTIVE_POLL: Duration = Duration::from_millis(40);
 const IDLE_POLL: Duration = Duration::from_secs(10);
 const PREPARATION_POLL: Duration = Duration::from_secs(1);
+const CUTOVER_POLL: Duration = Duration::from_millis(20);
+
+fn next_cutover_poll(started: std::time::Instant, previous: Duration) -> Duration {
+    let limit = if started.elapsed() < Duration::from_secs(1) {
+        Duration::from_millis(75)
+    } else {
+        Duration::from_millis(400)
+    };
+    (previous * 2).min(limit)
+}
 pub(super) const PRIVATE_CACHE_LOCK: &str = ".midge_private_cache.v1.lock";
 
 #[derive(Clone)]
@@ -329,6 +339,7 @@ impl Engine {
                     .point
                     .as_ref()
                     .ok_or_else(|| MidgeError::Corruption("missing preparation base".into()))?;
+                recovery::CloudStores::warm(&mut prepared.opts, &deadline)?;
                 prepared.opts.prepared =
                     recovery::stage(&prepared.opts, &prepared.mailbox, base, &deadline)?
                         .map(Arc::new);
@@ -427,11 +438,13 @@ impl PreparedReplacement {
         &mut self,
         deadline: &OperationDeadline,
     ) -> MidgeResult<recovery::RecoveryPoint> {
-        let mut poll = ACTIVE_POLL;
+        let mut started = std::time::Instant::now();
+        let mut poll = CUTOVER_POLL;
         loop {
             let current = self.read_attempt(deadline)?;
             if current.phase != self.record.phase {
-                poll = ACTIVE_POLL;
+                started = std::time::Instant::now();
+                poll = CUTOVER_POLL;
             }
             self.record = current;
             match self.record.phase {
@@ -477,7 +490,7 @@ impl PreparedReplacement {
                 _ => {}
             }
             std::thread::sleep(poll.min(remaining(deadline)?));
-            poll = (poll * 2).min(Duration::from_millis(400));
+            poll = next_cutover_poll(started, poll);
         }
     }
 

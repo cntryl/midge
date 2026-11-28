@@ -145,15 +145,17 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(self) {
+    fn run(mut self) {
         let io = self.opts.storage_io_timeout();
         let mut poll = Duration::from_millis(100);
+        let mut deferred_candidate = None;
         while !self.control.stopping.load(Ordering::Acquire) && self.runtime.is_open() {
             poll = (poll * 2).min(IDLE_POLL);
             match self.mailbox.read(io) {
                 Ok(Some(r))
                     if r.incumbent == self.holder
                         && r.epoch == self.epoch
+                        && deferred_candidate.as_ref() != Some(&r.candidate)
                         && super::writer_generation(&r.candidate).is_some_and(|generation| {
                             generation > self.control.config.generation
                         })
@@ -171,6 +173,9 @@ impl Worker {
                         _ => Ok(()),
                     };
                     if let Err(error) = result {
+                        // A failed mailbox write can leave the same request visible.
+                        // Only a fresh attempt may close admission again.
+                        deferred_candidate = Some(r.candidate.clone());
                         tracing::warn!(%error, "writer handoff did not complete");
                         self.defer(&r, &error);
                     }
@@ -206,6 +211,10 @@ impl Worker {
             self.control.publish(WriterState::Retired);
         }
         let io = self.opts.storage_io_timeout();
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::handoff::defer_record_unavailable",
+            |_| ()
+        );
         if let Ok(Some(current)) = self.mailbox.read(io) {
             if current.candidate == attempt.candidate
                 && current.epoch == attempt.epoch
@@ -279,10 +288,17 @@ impl Worker {
             else {
                 return Err(MidgeError::Busy("cloud metadata not published".into()));
             };
+            let identity =
+                cntryl_midge_durability::lease::CloudMetadataGenerationIdentity::from_generation(
+                    &generation,
+                );
             return Ok(recovery::RecoveryPoint {
                 sequence: self.runtime.snapshot_cache.applied_sequence(),
                 families: recovery::families(&self.runtime),
-                authority: recovery::Authority {metadata: cntryl_midge_durability::lease::CloudMetadataGenerationIdentity::from_generation(&generation).descriptor_sha256, tail: String::new()},
+                authority: recovery::Authority {
+                    metadata: identity.descriptor_sha256,
+                    tail: String::new(),
+                },
             });
         }
         let mut barrier = loop {
@@ -306,7 +322,7 @@ impl Worker {
         Ok(point)
     }
 
-    fn prepare(&self, record: &Record) -> MidgeResult<()> {
+    fn prepare(&mut self, record: &Record) -> MidgeResult<()> {
         let deadline = attempt_deadline(record);
         if record.topology != recovery::topology(&self.opts) {
             self.mailbox
@@ -320,6 +336,7 @@ impl Worker {
             crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
         );
         self.flush(&deadline, cloud)?;
+        recovery::CloudStores::warm(&mut self.opts, &deadline)?;
         let mut ready = record.clone();
         ready.point = Some(self.capture(&deadline)?);
         ready.phase = Phase::Prepared;
@@ -335,32 +352,59 @@ impl Worker {
                 .remaining()
                 .min(self.opts.runtime_response_timeout()),
         );
+        let submitted = Arc::new(crate::runtime::WriterFreezeGate::default());
         let closing = std::time::SystemTime::now();
         self.runtime
             .lifecycle
             .draining_handoff
             .store(true, Ordering::SeqCst);
         self.control.publish_at(WriterState::Draining, closing);
-        self.wait_for_admitted(&deadline)?;
-        self.flush(&deadline, true)?;
+        std::thread::scope(|threads| {
+            let (done, completion) = crossbeam::channel::bounded::<()>(0);
+            let gate = Arc::clone(&submitted);
+            std::thread::Builder::new()
+                .name("midge-handoff-deadline".into())
+                .spawn_scoped(threads, move || {
+                    if matches!(
+                        completion.recv_timeout(deadline.remaining()),
+                        Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                    ) && !gate.close()
+                        && self.runtime.is_open()
+                        && !self.control.stopping.load(Ordering::Acquire)
+                        && self
+                            .heartbeat
+                            .try_lock()
+                            .is_ok_and(|guard| guard.check_handoff_authority(self.epoch).is_ok())
+                    {
+                        self.runtime
+                            .lifecycle
+                            .draining_handoff
+                            .store(false, Ordering::SeqCst);
+                        self.control.publish(WriterState::Serving);
+                    }
+                })?;
+            let result = self.drain_within(record, &deadline, &submitted);
+            drop(done);
+            result
+        })
+    }
+
+    fn drain_within(
+        &self,
+        record: &Record,
+        deadline: &OperationDeadline,
+        submitted: &Arc<crate::runtime::WriterFreezeGate>,
+    ) -> MidgeResult<()> {
+        let started = std::time::Instant::now();
+        cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_freeze");
+        self.wait_for_admitted(deadline)?;
+        self.flush(deadline, true)?;
         let (resume, parked) = crossbeam::channel::bounded(0);
-        let lifecycle = Arc::clone(&self.runtime.lifecycle);
-        let control = Arc::clone(&self.control);
-        let submitted = Arc::new(crate::runtime::WriterFreezeGate::new(move || {
-            if lifecycle.ensure_open().is_ok() && !control.stopping.load(Ordering::Acquire) {
-                lifecycle.draining_handoff.store(false, Ordering::SeqCst);
-                control.publish(WriterState::Serving);
-            }
-        }));
-        let sequence = self.freeze(&deadline, &parked, &submitted)?;
+        let sequence = self.freeze(deadline, &parked, submitted)?;
         cntryl_midge_core::failpoints::fail_point!("midge::handoff::after_freeze");
-        let point = recovery::capture(
-            &self.opts,
-            &self.mailbox,
-            &self.runtime,
-            sequence,
-            &deadline,
-        )?;
+        let checkpoint = started.elapsed();
+        let point =
+            recovery::capture(&self.opts, &self.mailbox, &self.runtime, sequence, deadline)?;
         let confirm = Record {
             phase: Phase::Confirm,
             point: Some(point),
@@ -368,21 +412,22 @@ impl Worker {
         };
         if !self
             .mailbox
-            .replace(Some(record), &confirm, remaining(&deadline)?)?
+            .replace(Some(record), &confirm, remaining(deadline)?)?
         {
             return Err(MidgeError::Busy("replacement cancelled the drain".into()));
         }
         let acknowledgement = OperationDeadline::from_budget(
-            remaining(&deadline)?.min(self.opts.storage_io_timeout()),
+            remaining(deadline)?.min(self.opts.storage_io_timeout()),
         );
         let ready = self.await_ready(record, &acknowledgement)?;
-        let budget = remaining(&deadline)?;
+        let confirmed = started.elapsed();
+        let budget = remaining(deadline)?;
         if self.control.stopping.load(Ordering::Acquire) {
             return Err(MidgeError::Busy("incumbent is shutting down".into()));
         }
         if !self
             .mailbox
-            .transition(&ready, Phase::Sealed, remaining(&deadline)?)?
+            .transition(&ready, Phase::Sealed, remaining(deadline)?)?
         {
             return Err(MidgeError::Busy(
                 "replacement cancelled before assignment".into(),
@@ -405,6 +450,7 @@ impl Worker {
                 Ok(())
             },
         );
+        tracing::debug!(target: "midge::handoff", checkpoint_ms = checkpoint.as_millis(), confirmed_ms = confirmed.as_millis(), assigned_ms = started.elapsed().as_millis(), "writer handoff drain");
         drop(resume);
         if submitted.was_submitted() {
             self.heartbeat
@@ -517,7 +563,8 @@ impl Worker {
     }
 
     fn await_ready(&self, attempt: &Record, deadline: &OperationDeadline) -> MidgeResult<Record> {
-        let mut poll = ACTIVE_POLL;
+        let started = std::time::Instant::now();
+        let mut poll = super::CUTOVER_POLL;
         loop {
             let record = self
                 .mailbox
@@ -534,7 +581,7 @@ impl Worker {
                 return Ok(record);
             }
             std::thread::park_timeout(poll.min(remaining(deadline)?));
-            poll = (poll * 2).min(Duration::from_millis(400));
+            poll = super::next_cutover_poll(started, poll);
         }
     }
 }

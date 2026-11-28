@@ -14,11 +14,19 @@ impl CloudStartupRecovery {
         }
         let deadline = scope.deadline();
         let io = cntryl_midge_storage::cloud::BlockingCloud::new(cloud, &deadline);
-        for (key, version) in versions {
-            if !io.range_identity(key)?.is_some_and(|current| {
-                current.same_version(version) && current.size == version.size
-            }) {
-                return Ok(false);
+        let mut versions = versions.iter();
+        while versions.len() > 0 {
+            let probes = versions
+                .by_ref()
+                .take(8)
+                .map(|(key, version)| Ok((version, io.begin_range_identity(key)?)))
+                .collect::<MidgeResult<Vec<_>>>()?;
+            for (version, probe) in probes {
+                if !probe()?.is_some_and(|current| {
+                    current.same_version(version) && current.size == version.size
+                }) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)

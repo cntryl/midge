@@ -42,11 +42,8 @@ impl EventLoop {
         );
         // Only this event loop schedules storage work. It stays parked until
         // the incumbent either abandons preparation or fences itself for CAS.
-        let expired = matches!(
-            resume.recv_timeout(deadline.remaining()),
-            Err(crossbeam::channel::RecvTimeoutError::Timeout)
-        );
-        if submitted.close(expired && self.authority.fencing.check_health().is_ok()) {
+        let _ = resume.recv_timeout(deadline.remaining());
+        if submitted.close() {
             HandleOutcome::Break
         } else {
             HandleOutcome::Continue

@@ -172,6 +172,7 @@ impl std::fmt::Debug for InjectedObjectStore {
 pub struct OpenOptions {
     pub(crate) handoff: Option<crate::WriterHandoffConfig>,
     pub(crate) handoff_cache: Option<crate::engine::handoff::PrivateCache>,
+    pub(in crate::engine) handoff_cloud: Option<Arc<crate::engine::handoff::recovery::CloudStores>>,
     pub(crate) prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     pub(in crate::engine) handoff_point: Option<crate::engine::handoff::recovery::RecoveryPoint>,
     pub(crate) assigned_writer: Option<(String, u64)>,
@@ -1056,13 +1057,7 @@ impl OpenOptionsBuilder {
     /// providers' millisecond-granularity deadlines, and the enclosing runtime
     /// response timeout must be greater than the storage I/O timeout.
     pub fn build(self) -> MidgeResult<OpenOptions> {
-        if !(1..=64).contains(&self.compaction_concurrency)
-            || !(1..=64).contains(&self.flush_concurrency)
-        {
-            return Err(MidgeError::InvalidArgument(
-                "compaction and flush concurrency must be in 1..=64".into(),
-            ));
-        }
+        self.validate_concurrency()?;
         self.validate_storage()?;
         if self.io_timeouts.storage < Duration::from_millis(1) {
             return Err(MidgeError::InvalidArgument(
@@ -1113,6 +1108,7 @@ impl OpenOptionsBuilder {
         Ok(OpenOptions {
             handoff: self.handoff,
             handoff_cache: None,
+            handoff_cloud: None,
             prepared: None,
             handoff_point: None,
             assigned_writer: None,
@@ -1160,6 +1156,17 @@ impl OpenOptionsBuilder {
             ttl_clock: self.ttl_clock,
             drop_transaction_wait_timeout: self.drop_transaction_wait_timeout,
         })
+    }
+
+    fn validate_concurrency(&self) -> MidgeResult<()> {
+        if !(1..=64).contains(&self.compaction_concurrency)
+            || !(1..=64).contains(&self.flush_concurrency)
+        {
+            return Err(MidgeError::InvalidArgument(
+                "compaction and flush concurrency must be in 1..=64".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_durability_policies(&self) -> MidgeResult<()> {

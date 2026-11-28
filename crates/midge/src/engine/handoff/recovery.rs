@@ -87,19 +87,42 @@ pub(super) fn capture(
     })
 }
 
-struct CloudStores {
+pub(in crate::engine) struct CloudStores {
     wal: Arc<CloudStorage>,
     control: Arc<CloudStorage>,
     sst: Arc<CloudStorage>,
 }
 
+impl std::fmt::Debug for CloudStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CloudStores")
+    }
+}
+
 impl CloudStores {
+    pub(super) fn warm(opts: &mut OpenOptions, deadline: &OperationDeadline) -> MidgeResult<()> {
+        if opts.handoff_cloud.is_none()
+            && matches!(
+                opts.storage(),
+                crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
+            )
+        {
+            let root = crate::engine::startup::handoff_root(opts)?;
+            opts.handoff_cloud = Self::open(opts, &root, deadline)?;
+        }
+        Ok(())
+    }
+
     fn open(
         opts: &OpenOptions,
         root: &Arc<dyn Fs>,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<Option<Self>> {
-        let timeout = remaining(deadline)?.min(opts.storage_io_timeout());
+    ) -> MidgeResult<Option<Arc<Self>>> {
+        remaining(deadline)?;
+        if let Some(stores) = &opts.handoff_cloud {
+            return Ok(Some(Arc::clone(stores)));
+        }
+        let timeout = opts.storage_io_timeout();
         match opts.storage() {
             crate::Storage::Cloud { topology, .. } => {
                 let open = |location: &cntryl_midge_storage::config::CloudStorageLocation| {
@@ -123,7 +146,7 @@ impl CloudStores {
                 } else {
                     open(topology.sst())?
                 };
-                Ok(Some(Self { wal, control, sst }))
+                Ok(Some(Arc::new(Self { wal, control, sst })))
             }
             crate::Storage::CloudSimulated { .. } => {
                 let store = cntryl_midge_storage::simulated::SimulatedCloud::locate(
@@ -136,27 +159,30 @@ impl CloudStores {
                     MidgeError::RecoveryFailed("missing simulated cloud authority".into())
                 })?;
                 let cloud = Arc::new(CloudStorage::from_object_store(store, timeout));
-                Ok(Some(Self {
+                Ok(Some(Arc::new(Self {
                     wal: Arc::clone(&cloud),
                     sst: Arc::clone(&cloud),
                     control: cloud,
-                }))
+                })))
             }
             _ => Ok(None),
         }
     }
 }
 
-pub(in crate::engine) fn verify_local_activation(
+pub(in crate::engine) fn verify_activation(
     opts: &OpenOptions,
     root: &Arc<dyn Fs>,
+    lease: Option<&dyn cntryl_midge_durability::lease::LeaderStore>,
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<()> {
-    if let (Some(point), crate::Storage::Local { .. }) = (&opts.handoff_point, opts.storage()) {
+    if let Some(point) = &opts.handoff_point {
         let deadline = scope.map_or_else(OperationDeadline::unbounded, DeadlineScope::deadline);
-        if local_identity(root, &deadline)? != point.authority {
+        let lease = lease
+            .ok_or_else(|| MidgeError::Fenced("assigned writer lacks a lease authority".into()))?;
+        if authority_at(opts, root, lease, &deadline)? != point.authority {
             return Err(MidgeError::RecoveryFailed(
-                "local metadata or WAL ledger changed after handoff confirmation".into(),
+                "metadata or WAL authority changed after handoff confirmation".into(),
             ));
         }
     }
@@ -169,11 +195,28 @@ pub(super) fn authority(
     deadline: &OperationDeadline,
 ) -> MidgeResult<Authority> {
     let root = crate::engine::startup::handoff_root(opts)?;
+    authority_at(opts, &root, mailbox.0.as_ref(), deadline)
+}
+
+fn authority_at(
+    opts: &OpenOptions,
+    root: &Arc<dyn Fs>,
+    lease: &dyn cntryl_midge_durability::lease::LeaderStore,
+    deadline: &OperationDeadline,
+) -> MidgeResult<Authority> {
     let mut digest = Sha256::new();
-    let Some(stores) = CloudStores::open(opts, &root, deadline)? else {
-        return local_identity(&root, deadline);
+    let Some(stores) = CloudStores::open(opts, root, deadline)? else {
+        return local_identity(root, deadline);
     };
-    let metadata = match mailbox.0.read_committed_metadata(remaining(deadline)?)? {
+    let wal = cntryl_midge_storage::cloud::BlockingCloud::new(&stores.wal, deadline);
+    let control = cntryl_midge_storage::cloud::BlockingCloud::new(&stores.control, deadline);
+    let keys = [
+        (&wal, cloud_catalog::OBJECT_KEY),
+        (&wal, cloud_catalog::MIRROR_OBJECT_KEY),
+        (&control, crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY),
+    ];
+    let probes = keys.map(|(io, key)| io.begin_head(key));
+    let metadata = match lease.read_committed_metadata(remaining(deadline)?)? {
         CloudMetadataHead::Committed(generation) => {
             CloudMetadataGenerationIdentity::from_generation(&generation).descriptor_sha256
         }
@@ -183,17 +226,9 @@ pub(super) fn authority(
             ))
         }
     };
-    for (store, key) in [
-        (&stores.wal, cloud_catalog::OBJECT_KEY),
-        (&stores.wal, cloud_catalog::MIRROR_OBJECT_KEY),
-        (
-            &stores.control,
-            crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY,
-        ),
-    ] {
-        let io = cntryl_midge_storage::cloud::BlockingCloud::new(store, deadline);
+    for ((_, key), probe) in keys.into_iter().zip(probes) {
         digest.update(key.as_bytes());
-        if let Some(identity) = io.head_optional(key)? {
+        if let Some(identity) = probe?()? {
             digest.update(
                 serde_json::to_vec(&(identity.size, identity.etag, identity.generation))
                     .expect("object identity serializes"),

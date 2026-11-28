@@ -204,7 +204,12 @@ impl EngineStartup {
             });
         }
         check_scope(scope, "lease acquisition")?;
-        crate::engine::handoff::recovery::verify_local_activation(opts, &storage_path.root, scope)?;
+        crate::engine::handoff::recovery::verify_activation(
+            opts,
+            &storage_path.root,
+            startup_lease.leader_store.as_deref(),
+            scope,
+        )?;
         if !storage_path.memory_mode {
             crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
         }

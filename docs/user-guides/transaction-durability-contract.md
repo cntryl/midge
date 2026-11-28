@@ -457,6 +457,8 @@ The incumbent continues serving during preparation. The optional bounded state c
 
 A successful planned transfer carries acknowledged buffered, cloud-async and best-effort changes into the successor. An unplanned process or storage failure before the final checkpoint retains the guarantees of the original write mode. A restarted predecessor cannot regain authority through its old attempt.
 
+If the handoff worker stalls before submitting ownership, its drain deadline lets a healthy incumbent resume admission. Each candidate can close admission once, including when the provider cannot record a deferral. After ownership changes, the replacement checks the final metadata and WAL identities before recovery can repair files or publish changes.
+
 ### Coordination traffic
 
 Handoff is opt-in. Normal reads and commits perform no mailbox I/O. An opted-in incumbent backs off idle mailbox reads to one every ten seconds and issues no idle mailbox writes. Allow enough time for discovery when setting the preparation timeout. A prepared handle has no background poller. Explicit preparation and promotion briefly poll faster. In a successful uncontended transfer the participants make six conditional mailbox writes in total. Lease assignment, fencing, checkpoint publication and recovery use their own storage requests. Cloud preparation checks SST names by bounded list pages. Activation checks the final SST sizes. Reuse of staged metadata requires a matching committed generation and provider object versions. Staged WAL also requires a matching catalog entry. A changing generation or a preparation memory limit can cause strict cold recovery.
