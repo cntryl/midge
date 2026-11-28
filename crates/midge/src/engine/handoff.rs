@@ -170,6 +170,22 @@ impl Record {
 struct Mailbox(Arc<dyn LeaderStore>);
 
 impl Mailbox {
+    fn connect_candidate(
+        opts: &mut OpenOptions,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Self> {
+        // Reuse the candidate's transports through admission. Its lease receives a
+        // fresh owner token and monotonic validity deadline.
+        if matches!(opts.storage(), crate::Storage::Cloud { .. }) {
+            recovery::CloudStores::warm(opts, deadline)?;
+        }
+        let lease = super::startup::replacement_lease(opts, remaining(deadline)?)?;
+        lease
+            .get_leader_store()
+            .map(Self)
+            .ok_or_else(|| MidgeError::NotSupported("storage lacks writer handoff".into()))
+    }
+
     fn backend(&self) -> MidgeResult<&dyn cntryl_midge_durability::lease::handoff::HandoffStore> {
         self.0
             .handoff()
@@ -266,17 +282,7 @@ impl Engine {
         let config = opts.handoff.clone().ok_or_else(|| {
             MidgeError::InvalidArgument("writer_handoff configuration is required".into())
         })?;
-        // The candidate reuses these transports through admission. Each lease still
-        // receives its own owner token and monotonic validity deadline.
-        if matches!(opts.storage(), crate::Storage::Cloud { .. }) {
-            recovery::CloudStores::warm(&mut opts, &deadline)?;
-        }
-        let lease = super::startup::replacement_lease(&opts, remaining(&deadline)?)?;
-        let mailbox = Mailbox(
-            lease
-                .get_leader_store()
-                .ok_or_else(|| MidgeError::NotSupported("storage lacks writer handoff".into()))?,
-        );
+        let mailbox = Mailbox::connect_candidate(&mut opts, &deadline)?;
         let owner = mailbox
             .0
             .read_current_with_timeout(remaining(&deadline)?)?

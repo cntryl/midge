@@ -973,6 +973,9 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
         std::thread::park_timeout(TIMEOUT * 2);
         panic!("incumbent did not reach the requested assignment boundary");
     }
+    // Other in-process failpoint scenarios may park engine workers. Isolate the
+    // candidate's wall-clock lease and deadline from those unrelated pauses.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     for (trigger, assigned) in [
         ("midge::handoff::before_filesystem_assignment", false),
         ("midge::handoff::after_filesystem_assignment", true),
@@ -992,7 +995,11 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
         // Act
         let result = Engine::prepare_replacement(options(root.path(), 2), TIMEOUT)
             .unwrap()
-            .promote(Duration::from_secs(3));
+            .promote(if assigned {
+                TIMEOUT
+            } else {
+                Duration::from_secs(3)
+            });
         crash::validate_child_crash(
             &child.wait_with_output().unwrap(),
             &sentinel,
