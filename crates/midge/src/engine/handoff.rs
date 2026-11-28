@@ -438,6 +438,11 @@ impl PreparedReplacement {
                     MidgeError::Corruption("assigned handoff lacks final proof".into())
                 });
             }
+            if self.record.phase == Phase::Ready {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::handoff::ready_owner_not_observed"
+                );
+            }
             let current = self.read_attempt(deadline)?;
             if current.phase != self.record.phase {
                 started = std::time::Instant::now();

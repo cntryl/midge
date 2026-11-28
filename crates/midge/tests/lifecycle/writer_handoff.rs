@@ -912,3 +912,64 @@ fn should_bound_private_cache_reservation_by_the_open_timeout() {
     fail::remove("midge::handoff::before_private_cache_lock");
     Engine::open(retry).unwrap().shutdown(TIMEOUT).unwrap();
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_activate_the_assigned_writer_when_a_third_deployment_replaces_its_mailbox() {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir().unwrap();
+    let opts = |generation| {
+        OpenOptions::local(directory.path())
+            .writer_handoff(WriterHandoffConfig::new(generation))
+            .build()
+            .unwrap()
+    };
+    let incumbent = Engine::open(opts(1)).unwrap();
+    let cf = incumbent.create_column_family("confirmed").unwrap();
+    let prepared = Engine::prepare_replacement(opts(2), TIMEOUT).unwrap();
+    let (missed, wait_for_read) = crossbeam::channel::bounded(1);
+    let (release, wait_for_replacement) = crossbeam::channel::bounded(1);
+    let (assigned, assignment) = crossbeam::channel::bounded(1);
+    fail::cfg_callback("midge::handoff::before_filesystem_assignment", move || {
+        wait_for_read.recv_timeout(TIMEOUT).unwrap();
+    })
+    .unwrap();
+    fail::cfg_callback("midge::handoff::ready_owner_not_observed", move || {
+        missed.send(()).unwrap();
+        wait_for_replacement.recv_timeout(TIMEOUT).unwrap();
+    })
+    .unwrap();
+    fail::cfg_callback("midge::handoff::after_filesystem_assignment", move || {
+        assigned.send(()).unwrap();
+    })
+    .unwrap();
+
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let promotion = std::thread::spawn(move || gate.run(|| prepared.promote(TIMEOUT)));
+    assignment
+        .recv_timeout(TIMEOUT)
+        .expect("second writer assigned");
+    // The assigned writer is paused before observing its ownership. A third
+    // generation can start preparation against it and time out waiting for service.
+    let third = Engine::prepare_replacement(opts(3), Duration::from_millis(400));
+    release.send(()).unwrap();
+    let result = promotion.join().unwrap();
+
+    // Assert
+    assert!(matches!(third, Err(MidgeError::Timeout(_))));
+    let successor = result.expect("the durable named assignment survives mailbox turnover");
+    assert_eq!(incumbent.writer_state(), WriterState::Retired);
+    assert_eq!(
+        successor.get_column_family("confirmed").unwrap().id(),
+        cf.id()
+    );
+    let mut tx = successor
+        .begin_tx(cf.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"after".to_vec(), b"cutover".to_vec(), None)
+        .unwrap();
+    tx.commit(WriteOptions::sync()).unwrap();
+}
