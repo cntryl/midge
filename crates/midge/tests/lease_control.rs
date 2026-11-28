@@ -70,6 +70,10 @@ impl Process {
     }
 
     fn options(&self, mode: Mode, named: &Path) -> OpenOptions {
+        self.builder(mode, named).build().expect("open options")
+    }
+
+    fn builder(&self, mode: Mode, named: &Path) -> cntryl_midge::OpenOptionsBuilder {
         let builder = match mode {
             Mode::Local => OpenOptions::local(named),
             Mode::SimulatedCloud => OpenOptions::cloud_simulated(named, "bucket", "lease"),
@@ -96,8 +100,6 @@ impl Process {
             .startup_observer_for_testing(self.epoch.clone())
             .on_lease_loss(move || lost_lease.store(true, Ordering::SeqCst))
             .filesystem_for_testing(root)
-            .build()
-            .expect("open options")
     }
 
     fn epoch(&self) -> u64 {
@@ -280,4 +282,61 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
     successor
         .shutdown(Duration::from_secs(10))
         .expect("successor shutdown");
+}
+
+#[test]
+fn should_keep_the_incumbents_absent_key_absent_when_promoting_a_precrash_cache() {
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::eager();
+    let first = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
+    let options = |process: &Process, generation| {
+        process
+            .builder(Mode::ProviderCloud, named.path())
+            .writer_handoff(cntryl_midge::WriterHandoffConfig::new(generation))
+            .build()
+            .unwrap()
+    };
+    let original = Engine::open(options(&first, 1)).unwrap();
+    put(&original, b"old tail", WriteOptions::cloud_async()).unwrap();
+    first.crash();
+    drop(original);
+    let live = Process::new(CrashDevice::new(), &store, first.clock.fork());
+    live.clock.advance(PAST_EXPIRY);
+    let incumbent = Engine::open(options(&live, 2)).unwrap();
+    let other = incumbent.create_column_family("second").unwrap();
+    let mut tx = incumbent
+        .begin_tx(other.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"live".to_vec(), b"present".to_vec(), None).unwrap();
+    tx.commit(WriteOptions::best_effort()).unwrap();
+    assert_eq!(get(&incumbent, b"old tail"), None);
+    let back = Process::new(first.device.clone(), &store, live.clock.fork());
+
+    // Act
+    let replacement =
+        Engine::prepare_replacement(options(&back, 3), Duration::from_secs(10)).unwrap();
+    let mut next = replacement.promote(Duration::from_secs(10)).unwrap();
+
+    // Assert
+    let verify = |engine: &Engine| {
+        assert_eq!(get(engine, b"old tail"), None);
+        let read = engine
+            .begin_tx(other.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            read.get(b"live").unwrap().as_deref(),
+            Some(b"present".as_slice())
+        );
+    };
+    verify(&next);
+    put(&next, b"successor", WriteOptions::cloud_strict()).unwrap();
+    next.shutdown(Duration::from_secs(10)).unwrap();
+    let fresh = Process::new(CrashDevice::new(), &store, live.clock.fork());
+    let reopened = Engine::open(options(&fresh, 3)).unwrap();
+    verify(&reopened);
+    assert_eq!(
+        get(&reopened, b"successor").as_deref(),
+        Some(b"v".as_slice())
+    );
 }

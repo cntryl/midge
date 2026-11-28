@@ -51,6 +51,7 @@ impl PrivateCache {
             return guard.0.validate_held().map_err(FsError::into_midge);
         }
         let root = super::startup::handoff_root(opts)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
         let lock = root
             .try_lock_exclusive(&FsPath::new(PRIVATE_CACHE_LOCK))
             .map_err(|error| match error {

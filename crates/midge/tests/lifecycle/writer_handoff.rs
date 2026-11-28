@@ -806,3 +806,108 @@ fn should_recover_each_familys_last_acknowledged_write_under_concurrent_cloud_ha
     }
     owner.shutdown(TIMEOUT).unwrap();
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_close_admission_when_shutdown_times_out_waiting_for_deferral() {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir().unwrap();
+    let options = |generation| {
+        OpenOptions::local(directory.path())
+            .writer_handoff(
+                WriterHandoffConfig::new(generation).transaction_drain_grace(Duration::ZERO),
+            )
+            .build()
+            .unwrap()
+    };
+    let mut incumbent = Engine::open(options(1)).unwrap();
+    let held = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+    let prepared = Engine::prepare_replacement(options(2), TIMEOUT).unwrap();
+    let (reached, paused) = crossbeam::channel::bounded(1);
+    let (release, resume) = crossbeam::channel::bounded(1);
+    fail::cfg_callback("midge::handoff::defer_record_unavailable", move || {
+        reached.send(()).unwrap();
+        let _ = resume.recv_timeout(TIMEOUT);
+    })
+    .unwrap();
+
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let candidate = std::thread::spawn(move || gate.run(|| prepared.promote(TIMEOUT)));
+    paused.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        incumbent.shutdown(Duration::from_millis(20)),
+        Err(MidgeError::Timeout(_))
+    ));
+    drop(held);
+    let attempt = incumbent
+        .begin_tx(0, TransactionMode::ReadWrite)
+        .and_then(|mut tx| {
+            tx.put(b"after shutdown".to_vec(), vec![42], None)?;
+            tx.commit(WriteOptions::sync())
+        });
+    release.send(()).unwrap();
+    assert!(matches!(
+        candidate.join().unwrap(),
+        Err(MidgeError::Busy(_))
+    ));
+    incumbent.shutdown(TIMEOUT).unwrap();
+
+    // Assert
+    assert!(
+        matches!(attempt, Err(MidgeError::Busy(_))),
+        "fresh synchronous commit after shutdown returned {attempt:?}"
+    );
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_bound_private_cache_reservation_by_the_open_timeout() {
+    use cntryl_midge::__internal::simulation::CrashDevice;
+    use cntryl_midge::__internal::storage::cloud::MockCloudBackend;
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    use cntryl_midge::__internal::startup::{install_manual_caller_expiry, OwnerExit};
+    let options = OpenOptions::cloud_simulated("cache", "shared", "")
+        .filesystem_for_testing(std::sync::Arc::new(CrashDevice::new().fs()))
+        .object_store_for_testing(std::sync::Arc::new(MockCloudBackend::new()))
+        .writer_handoff(WriterHandoffConfig::new(1))
+        .open_timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let (at, lock_started) = crossbeam::channel::bounded(1);
+    let (release, blocked) = crossbeam::channel::bounded(1);
+    fail::cfg_callback("midge::handoff::before_private_cache_lock", move || {
+        at.send(()).unwrap();
+        let _ = blocked.recv_timeout(TIMEOUT);
+    })
+    .unwrap();
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (expire, cancellation) = crossbeam::channel::bounded(1);
+    let (finished, owner_exit) = crossbeam::channel::bounded(1);
+    let retry = options.clone();
+    let (done, opened) = crossbeam::channel::bounded(1);
+    let thread = std::thread::spawn(move || {
+        gate.run(|| {
+            let _control = install_manual_caller_expiry(cancellation, finished);
+            let _ = done.send(Engine::open(options));
+        })
+    });
+    lock_started.recv_timeout(TIMEOUT).unwrap();
+    expire.send(()).unwrap();
+    let result = opened.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    thread.join().unwrap();
+    // Assert
+    assert!(matches!(result, Ok(Err(MidgeError::Timeout(_)))));
+    assert_eq!(
+        owner_exit.recv_timeout(TIMEOUT).unwrap(),
+        OwnerExit::Returned
+    );
+    fail::remove("midge::handoff::before_private_cache_lock");
+    Engine::open(retry).unwrap().shutdown(TIMEOUT).unwrap();
+}

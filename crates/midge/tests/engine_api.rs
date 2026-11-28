@@ -3296,6 +3296,46 @@ mod engine_exclusivity {
     }
 
     #[test]
+    fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
+        // Arrange
+        let (_directory, db_path) = temp_db_path();
+        let (observer, states) = std::sync::mpsc::sync_channel(4);
+        let (tx, loss) = std::sync::mpsc::sync_channel(1);
+        let opts = cntryl_midge::OpenOptions::local(&db_path)
+            .writer_handoff(cntryl_midge::WriterHandoffConfig::new(1).state_observer(observer))
+            .lease_ttl(Duration::from_secs(1))
+            .lease_clock_skew_tolerance(Duration::ZERO)
+            .on_lease_loss(move || {
+                let _ = tx.try_send(());
+            })
+            .build()
+            .unwrap();
+        let engine = Engine::open(opts).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(5)).unwrap().state,
+            cntryl_midge::WriterState::Serving
+        );
+
+        // Act
+        steal_lease_epoch(&db_path);
+        loss.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Assert
+        assert!(!engine.is_primary_lease_healthy());
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        tx.put(vec![1], vec![42], None).unwrap();
+        assert!(matches!(
+            tx.commit(WriteOptions::sync()),
+            Err(cntryl_midge::MidgeError::Fenced(_))
+        ));
+        assert_eq!(engine.writer_state(), cntryl_midge::WriterState::Retired);
+        assert_eq!(
+            states.try_recv().unwrap().state,
+            cntryl_midge::WriterState::Retired
+        );
+    }
+
+    #[test]
     fn should_reject_writes_if_lease_becomes_unhealthy() {
         // Arrange
         let (_directory, db_path) = temp_db_path();
