@@ -174,12 +174,15 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
 fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumbent_process_crash()
 {
     use crate::common::crash;
+    use cntryl_midge::__internal::simulation::SimulatedClock;
+    const LEASE_TTL: Duration = Duration::from_secs(30);
     const SCENARIO: &str = "locked-writer-transfer";
     const TRIGGER: &str = "MIDGE_TEST_INCUMBENT_CRASH_TRIGGER";
     const ROOT: &str = "MIDGE_TEST_INCUMBENT_CRASH_ROOT";
-    fn options(path: &std::path::Path, generation: u64) -> OpenOptions {
+    fn options(path: &std::path::Path, generation: u64, clock: &SimulatedClock) -> OpenOptions {
         OpenOptions::local(path)
-            .lease_ttl(Duration::from_secs(1))
+            .lease_ttl(LEASE_TTL)
+            .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
             .lease_clock_skew_tolerance(Duration::ZERO)
             .writer_handoff(WriterHandoffConfig::new(generation))
             .build()
@@ -188,7 +191,7 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
     if let Ok(trigger) = std::env::var(TRIGGER) {
         let directory = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
         crash::configure_abort_failpoint(&trigger, SCENARIO);
-        let engine = Engine::open(options(&directory, 1)).unwrap();
+        let engine = Engine::open(options(&directory, 1, &SimulatedClock::new())).unwrap();
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"preserved".to_vec(), vec![42], None).unwrap();
         tx.commit(WriteOptions::best_effort()).unwrap();
@@ -213,7 +216,8 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
         }
 
         // Act
-        let result = Engine::prepare_replacement(options(root.path(), 2), TIMEOUT)
+        let clock = SimulatedClock::new();
+        let result = Engine::prepare_replacement(options(root.path(), 2, &clock), TIMEOUT)
             .unwrap()
             .promote(if assigned {
                 TIMEOUT
@@ -231,7 +235,10 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
             result.unwrap()
         } else {
             assert!(matches!(result, Err(MidgeError::LeaseIndeterminate(_))));
-            Engine::open(options(root.path(), 2)).unwrap()
+            // Only cold takeover needs an expired predecessor. The reservation
+            // remains live during the independent post-assignment crash case.
+            clock.advance(LEASE_TTL + Duration::from_secs(1));
+            Engine::open(options(root.path(), 2, &clock)).unwrap()
         };
 
         // Assert
@@ -246,9 +253,12 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
             &[42]
         );
         assert!(matches!(
-            Engine::open(options(root.path(), 3)),
+            Engine::open(options(root.path(), 3, &clock)),
             Err(MidgeError::LeaseHeld(_))
         ));
+        let mut write = owner.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        write.put(b"after-crash".to_vec(), vec![7], None).unwrap();
+        write.commit(WriteOptions::sync()).unwrap();
         owner.shutdown(TIMEOUT).unwrap();
     }
 }
