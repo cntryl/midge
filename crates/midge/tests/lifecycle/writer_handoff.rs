@@ -664,6 +664,10 @@ fn should_preserve_the_final_database_state_when_compaction_overlaps_preparation
 #[test]
 fn should_release_ownership_by_shutdown_when_an_admitted_transaction_blocks_promotion() {
     // Arrange
+    // The handoff worker must settle inside the shutdown budget. Keep other
+    // tests from holding the process-wide failpoint gate during that wait.
+    #[cfg(feature = "failpoints")]
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let root = tempfile::tempdir().unwrap();
     let (events, receiver) = std::sync::mpsc::sync_channel(8);
     let opts = |generation| {
@@ -687,13 +691,16 @@ fn should_release_ownership_by_shutdown_when_an_admitted_transaction_blocks_prom
     let candidate = Engine::prepare_replacement(opts(2), TIMEOUT).unwrap();
 
     // Act
-    let promote = std::thread::spawn(move || candidate.promote(TIMEOUT));
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let promote = std::thread::spawn(move || gate.run(|| candidate.promote(TIMEOUT)));
     while receiver.recv_timeout(TIMEOUT).unwrap().state != WriterState::Draining {}
-    assert!(matches!(
-        old.shutdown(Duration::from_secs(2)),
-        Err(MidgeError::Busy(_))
-    ));
-    assert!(matches!(promote.join().unwrap(), Err(MidgeError::Busy(_))));
+    let shutdown = old.shutdown(Duration::from_secs(2));
+    assert!(matches!(shutdown, Err(MidgeError::Busy(_))), "{shutdown:?}");
+    let promotion = promote.join().unwrap().map(|_| ());
+    assert!(
+        matches!(promotion, Err(MidgeError::Busy(_))),
+        "{promotion:?}"
+    );
     assert!(matches!(
         tx.commit(WriteOptions::sync()),
         Err(MidgeError::Busy(_))
