@@ -25,7 +25,7 @@ individually for focused verification.
 
 | Workflow | Evidence |
 | --- | --- |
-| [Release macOS Checks](../../.github/workflows/release-macos.yml) | Default-feature unit tests and doctests run on one runner. Integration and fault-injection tests run on another. Each test executable runs serially. |
+| [Release macOS Checks](../../.github/workflows/release-macos.yml) | Default-feature unit tests and doctests run on one runner. Integration tests and example builds run on another. Each test executable runs serially. |
 | [Release Cloud Checks](../../.github/workflows/release-cloud.yml) | Emulator health and resolved image digest, plus the full all-feature suite in a clean Docker build, including provider contracts, engine recovery, discovery histories and doc tests. The build stops after tests and retains the log. |
 | [Release Package Checks](../../.github/workflows/release-package.yml) | Declared MSRV, no-default-feature Clippy, isolated provider features, unused dependencies, production dependency tree, optimized build, quick start, CLI verification and crate packaging |
 | [Fuzz Qualification](../../.github/workflows/fuzz-qualification.yml) | Preserved inputs replay, parser targets run for 30 seconds each and the engine differential runs for five minutes with AddressSanitizer |
