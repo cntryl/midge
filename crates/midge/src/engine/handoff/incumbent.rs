@@ -7,25 +7,51 @@ use crate::engine::verification::VerificationBarrierGuard;
 use crate::runtime::{next_request_id, RuntimeHandle, RuntimeMsg};
 use cntryl_midge_durability::lease::LeaseHeartbeat;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
     Mutex,
 };
 
-struct Control {
-    state: AtomicU8,
+pub(in crate::engine) struct Control {
+    state: Mutex<Option<WriterState>>,
     stopping: AtomicBool,
     config: WriterHandoffConfig,
 }
 
 impl Control {
+    pub(in crate::engine) fn for_open(
+        config: WriterHandoffConfig,
+        opts: &mut OpenOptions,
+    ) -> Arc<Self> {
+        let control = Arc::new(Self {
+            state: Mutex::default(),
+            stopping: false.into(),
+            config,
+        });
+        let owner = Arc::clone(&control);
+        let user_hook = opts.lease_loss_hook();
+        opts.set_lease_loss_hook(Arc::new(move || {
+            owner.stopping.store(true, Ordering::Release);
+            owner.publish(WriterState::Retired);
+            if let Some(hook) = &user_hook {
+                hook();
+            }
+        }));
+        control
+    }
+
     fn publish(&self, state: WriterState) {
         self.publish_at(state, std::time::SystemTime::now());
     }
 
     fn publish_at(&self, state: WriterState, at: std::time::SystemTime) {
-        if self.state.swap(state as u8, Ordering::AcqRel) == state as u8 {
+        let mut current = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == Some(WriterState::Retired) || *current == Some(state) {
             return;
         }
+        *current = Some(state);
         if let Some(observer) = &self.config.observer {
             let _ = observer.try_send(WriterStateChange { state, at });
         }
@@ -44,6 +70,7 @@ impl Incumbent {
     pub(in crate::engine) fn start(
         engine: &Engine,
         opts: OpenOptions,
+        control: Arc<Control>,
         #[cfg(feature = "internal-testing")] cold_fallback: bool,
     ) -> MidgeResult<Self> {
         let lease = engine
@@ -51,11 +78,6 @@ impl Incumbent {
             .lease
             .as_ref()
             .expect("open engine lease");
-        let control = Arc::new(Control {
-            state: AtomicU8::new(u8::MAX),
-            stopping: false.into(),
-            config: opts.handoff.clone().expect("configured writer"),
-        });
         let worker =
             Worker {
                 mailbox: Mailbox(lease.get_leader_store().ok_or_else(|| {
@@ -97,11 +119,11 @@ impl Incumbent {
     }
 
     pub(in crate::engine) fn state(&self) -> WriterState {
-        match self.control.state.load(Ordering::Acquire) {
-            0 => WriterState::Serving,
-            1 => WriterState::Draining,
-            _ => WriterState::Retired,
-        }
+        self.control
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("started handoff participant has published readiness")
     }
 
     pub(in crate::engine) fn request_stop(&self) {
@@ -216,12 +238,15 @@ impl Worker {
             |_| ()
         );
         if let Ok(Some(current)) = self.mailbox.read(io) {
+            // Shutdown also closes the runtime. A pre-submission Busy remains a
+            // definite deferral, even when the runtime is already closing.
+            let deferred = self.runtime.is_open() || matches!(error, MidgeError::Busy(_));
             if current.candidate == attempt.candidate
                 && current.epoch == attempt.epoch
                 && current.phase != Phase::Cancelled
-                && (current.phase != Phase::Ready || self.runtime.is_open())
+                && (current.phase != Phase::Ready || deferred)
             {
-                let phase = if self.runtime.is_open() {
+                let phase = if deferred {
                     Phase::Deferred
                 } else {
                     Phase::Failed

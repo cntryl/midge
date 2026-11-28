@@ -2,12 +2,14 @@
 //! All repair and writable recovery still run through fenced engine startup.
 
 mod incumbent;
+mod private_cache;
 pub(super) mod recovery;
 
 use super::{Engine, OpenOptions};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore};
-pub(super) use incumbent::Incumbent;
+pub(super) use incumbent::{Control, Incumbent};
+pub(crate) use private_cache::{PrivateCache, PRIVATE_CACHE_LOCK};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc::SyncSender, Arc};
 use std::time::Duration;
@@ -24,45 +26,6 @@ fn next_cutover_poll(started: std::time::Instant, previous: Duration) -> Duratio
         Duration::from_millis(400)
     };
     (previous * 2).min(limit)
-}
-pub(super) const PRIVATE_CACHE_LOCK: &str = ".midge_private_cache.v1.lock";
-
-#[derive(Clone)]
-pub(crate) struct PrivateCache(Arc<dyn cntryl_midge_core::io::traits::FsLock>);
-
-impl std::fmt::Debug for PrivateCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrivateCache")
-    }
-}
-
-impl PrivateCache {
-    pub(super) fn reserve(opts: &mut OpenOptions) -> MidgeResult<()> {
-        use cntryl_midge_core::io::{FsError, FsPath};
-        if opts.handoff.is_none()
-            || !matches!(
-                opts.storage(),
-                crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
-            )
-        {
-            return Ok(());
-        }
-        if let Some(guard) = &opts.handoff_cache {
-            return guard.0.validate_held().map_err(FsError::into_midge);
-        }
-        let root = super::startup::handoff_root(opts)?;
-        cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
-        let lock = root
-            .try_lock_exclusive(&FsPath::new(PRIVATE_CACHE_LOCK))
-            .map_err(|error| match error {
-                FsError::AlreadyExists(_) => MidgeError::LeaseHeld(
-                    "cloud writer handoff needs a private cache directory for each process".into(),
-                ),
-                other => other.into_midge(),
-            })?;
-        opts.handoff_cache = Some(Self(Arc::from(lock)));
-        Ok(())
-    }
 }
 
 /// Readiness of a writer participating in a planned replacement.
@@ -300,7 +263,13 @@ impl Engine {
             .epoch
             .checked_add(1)
             .ok_or(MidgeError::LeaseEpochExhausted)?;
-        PrivateCache::reserve(&mut opts)?;
+        if matches!(
+            opts.storage(),
+            crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
+        ) {
+            let root = super::startup::handoff_root(&opts)?;
+            opts.handoff_cache = PrivateCache::reserve(&opts, &root)?;
+        }
         let old = mailbox.read(remaining(&deadline)?)?;
         if old.as_ref().is_some_and(|r| {
             r.epoch == owner.epoch
@@ -418,6 +387,9 @@ impl PreparedReplacement {
     pub fn promote(mut self, timeout: Duration) -> MidgeResult<Engine> {
         let deadline = OperationDeadline::from_budget(timeout);
         let mut request = self.record.clone();
+        if let Some(cache) = &self.opts.handoff_cache {
+            cache.retire_prior_wal()?;
+        }
         request.phase = Phase::Request;
         request.expires_in(remaining(&deadline)?);
         if !self

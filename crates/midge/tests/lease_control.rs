@@ -358,7 +358,9 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
     struct CrashOnAcquire(Arc<Process>);
     impl std::fmt::Debug for CrashOnAcquire {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_tuple("CrashOnAcquire").field(&self.0.epoch).finish()
+            f.debug_tuple("CrashOnAcquire")
+                .field(&self.0.epoch)
+                .finish()
         }
     }
     impl StartupObserver for CrashOnAcquire {

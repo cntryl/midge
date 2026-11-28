@@ -866,11 +866,12 @@ fn should_close_admission_when_shutdown_times_out_waiting_for_deferral() {
 #[test]
 fn should_bound_private_cache_reservation_by_the_open_timeout() {
     use cntryl_midge::__internal::simulation::CrashDevice;
+    use cntryl_midge::__internal::startup::{install_manual_caller_expiry, OwnerExit};
     use cntryl_midge::__internal::storage::cloud::MockCloudBackend;
+
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
-    use cntryl_midge::__internal::startup::{install_manual_caller_expiry, OwnerExit};
     let options = OpenOptions::cloud_simulated("cache", "shared", "")
         .filesystem_for_testing(std::sync::Arc::new(CrashDevice::new().fs()))
         .object_store_for_testing(std::sync::Arc::new(MockCloudBackend::new()))
@@ -895,7 +896,7 @@ fn should_bound_private_cache_reservation_by_the_open_timeout() {
         gate.run(|| {
             let _control = install_manual_caller_expiry(cancellation, finished);
             let _ = done.send(Engine::open(options));
-        })
+        });
     });
     lock_started.recv_timeout(TIMEOUT).unwrap();
     expire.send(()).unwrap();

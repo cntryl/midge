@@ -551,6 +551,10 @@ impl OpenOptions {
         })
     }
 
+    pub(in crate::engine) fn set_lease_loss_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.lease.loss_hook = Some(LeaseLossHook(hook));
+    }
+
     pub(crate) fn lease_loss_hook(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
         self.lease
             .loss_hook

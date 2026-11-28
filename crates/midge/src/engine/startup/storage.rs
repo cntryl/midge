@@ -234,8 +234,18 @@ fn recover_cloud_wal(
     let wal_fence = lease.wal_history_fence(opts.storage_io_timeout())?;
     let cache = load_cloud_wal_history(storage_path, lease.writer_epoch, &wal_fence, scope)?;
     let ledger = match &cache {
-        crate::runtime::cloud_startup::CacheHistory::Existing(history) => Some(history.ledger()),
-        crate::runtime::cloud_startup::CacheHistory::Fresh(_) => None,
+        // The predecessor sealed its final WAL to the confirmed catalog. A
+        // replacement's private suffix can belong to a prior, crashed writer.
+        crate::runtime::cloud_startup::CacheHistory::Existing(history)
+            if opts.assigned_writer.is_none()
+                && !crate::engine::handoff::PrivateCache::excludes_epoch(
+                    storage_path.root.as_ref(),
+                    history.ledger().newest_epoch(),
+                )? =>
+        {
+            Some(history.ledger())
+        }
+        _ => None,
     };
     let streaming = super::timing::measure("wal_plan", || {
         build_wal_plan(

@@ -247,25 +247,25 @@ impl Engine {
     /// manifest, or recovery state.
     #[tracing::instrument(level = "info", skip_all)]
     pub fn open(mut opts: OpenOptions) -> MidgeResult<Self> {
-        handoff::PrivateCache::reserve(&mut opts)?;
         #[cfg(feature = "internal-testing")]
         let prepared_attempt = opts.assigned_writer.as_ref().map(|_| opts.prepared.clone());
-        let handoff_options = opts.handoff.as_ref().map(|_| {
+        let handoff_options = opts.handoff.clone().map(|config| {
             let mut serving = opts.clone();
             serving.prepared = None;
             serving.handoff_cache = None;
             serving.assigned_writer = None;
             serving.handoff_point = None;
-            serving
+            (handoff::Control::for_open(config, &mut opts), serving)
         });
         let mut engine = startup::EngineStartup::open_owned(opts)?;
-        if let Some(opts) = handoff_options {
+        if let Some((control, opts)) = handoff_options {
             #[cfg(feature = "internal-testing")]
             let cold_fallback =
                 prepared_attempt.is_some_and(|stage| stage.is_none_or(|stage| !stage.was_reused()));
             engine.handoff = Some(handoff::Incumbent::start(
                 &engine,
                 opts,
+                control,
                 #[cfg(feature = "internal-testing")]
                 cold_fallback,
             )?);
@@ -698,7 +698,8 @@ impl Engine {
     pub fn shutdown(&mut self, timeout: Duration) -> MidgeResult<()> {
         let started = std::time::Instant::now();
         if let Some(worker) = &mut self.handoff {
-            worker.stop_within(timeout)?;
+            self.runtime_handle.lifecycle.begin_shutdown();
+            worker.stop_within(timeout.saturating_sub(started.elapsed()))?;
         }
         let timeout = timeout.saturating_sub(started.elapsed());
         let started = std::time::Instant::now();
