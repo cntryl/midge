@@ -47,6 +47,57 @@ pub(in crate::engine) fn create_lease_with_validity(
     )
 }
 
+pub(super) fn configured_lease(
+    opts: &crate::OpenOptions,
+    root: &Arc<dyn Fs>,
+    timeout: Duration,
+) -> Result<CreatedLease, LeaseError> {
+    if let (Storage::Cloud { topology, .. }, Some(stores)) = (opts.storage(), &opts.handoff_cloud) {
+        let control = topology.control();
+        return Ok(cloud_lease(
+            CloudLeaseConfig {
+                bucket: control.provider().bucket_or_container().into(),
+                prefix: control.prefix().into(),
+            },
+            Arc::clone(&stores.control),
+            opts.lease_clock_skew_tolerance(),
+            opts.lease_ttl(),
+            &opts.lease_clock(),
+        ));
+    }
+    create_lease_with_validity_and_timeout_and_ttl(
+        opts.storage(),
+        root,
+        opts.injected_object_store(),
+        opts.lease_clock_skew_tolerance(),
+        timeout,
+        opts.lease_ttl(),
+        &opts.lease_clock(),
+    )
+}
+
+fn cloud_lease(
+    config: CloudLeaseConfig,
+    cloud: Arc<cloud::CloudStorage>,
+    skew: Duration,
+    ttl: Duration,
+    clock: &LeaseClock,
+) -> CreatedLease {
+    let lease = Arc::new(
+        CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
+            config,
+            cloud,
+            skew,
+            ttl,
+            clock.clone(),
+        ),
+    );
+    CreatedLease {
+        validity: Some(lease.lease_validity()),
+        lease,
+    }
+}
+
 /// Create the primary lease for `storage`. Cloud and simulated-cloud leases
 /// keep their pointer and fencing document in the shared object store. Every
 /// lease reads wall time from `clock`.
@@ -99,19 +150,13 @@ pub(in crate::engine) fn create_lease_with_validity_and_timeout_and_ttl(
                 object_store,
             )
             .map_err(|error| LeaseError::IoError(format!("cloud lease backend: {error}")))?;
-            let lease = Arc::new(
-                CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
-                    config,
-                    cloud,
-                    clock_skew_tolerance,
-                    lease_ttl,
-                    clock.clone(),
-                ),
-            );
-            Ok(CreatedLease {
-                validity: Some(lease.lease_validity()),
-                lease,
-            })
+            Ok(cloud_lease(
+                config,
+                cloud,
+                clock_skew_tolerance,
+                lease_ttl,
+                clock,
+            ))
         }
         Storage::CloudSimulated { bucket, prefix, .. } => {
             let config = CloudLeaseConfig {
@@ -127,19 +172,13 @@ pub(in crate::engine) fn create_lease_with_validity_and_timeout_and_ttl(
                 store,
                 storage_io_timeout,
             ));
-            let lease = Arc::new(
-                CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
-                    config,
-                    cloud,
-                    clock_skew_tolerance,
-                    lease_ttl,
-                    clock.clone(),
-                ),
-            );
-            Ok(CreatedLease {
-                validity: Some(lease.lease_validity()),
-                lease,
-            })
+            Ok(cloud_lease(
+                config,
+                cloud,
+                clock_skew_tolerance,
+                lease_ttl,
+                clock,
+            ))
         }
     }
 }

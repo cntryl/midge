@@ -112,14 +112,10 @@ pub(super) fn replacement_lease(
 ) -> cntryl_midge_core::common::MidgeResult<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>> {
     let path = StartupStoragePath::resolve(opts)?;
     Ok(
-        lease_selection::create_lease_with_validity_and_timeout_and_ttl(
-            opts.storage(),
+        lease_selection::configured_lease(
+            opts,
             &path.root,
-            opts.injected_object_store(),
-            opts.lease_clock_skew_tolerance(),
             timeout.min(opts.storage_io_timeout()),
-            opts.lease_ttl(),
-            &opts.lease_clock(),
         )?
         .lease,
     )

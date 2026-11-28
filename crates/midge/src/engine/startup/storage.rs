@@ -7,7 +7,6 @@ use crate::config::Storage;
 use crate::runtime::ddl::DdlLeaseAuthority;
 use crate::runtime::hybrid_persistence::{CloudMetadataMirrorAuthority, CloudPersistence};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_durability::lease::LeaseError;
 use cntryl_midge_durability::RecoveryPolicy;
 use std::sync::Arc;
 
@@ -134,7 +133,6 @@ fn hydrate_metadata(
     storage: &cntryl_midge_storage::cloud::CloudStorage,
     authority: &dyn cntryl_midge_durability::lease::LeaderStore,
     path: &StartupStoragePath,
-    _policy: RecoveryPolicy,
     retired_by: cntryl_midge_durability::lease::SharedGenerationId,
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
@@ -485,22 +483,15 @@ impl StartupLease {
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let storage = opts.storage();
-        let mut created = super::lease_selection::create_lease_with_validity_and_timeout_and_ttl(
-            storage,
-            &path.root,
-            opts.injected_object_store(),
-            opts.lease_clock_skew_tolerance(),
-            opts.storage_io_timeout(),
-            opts.lease_ttl(),
-            &opts.lease_clock(),
-        )
-        .map_err(|error| match MidgeError::from(error) {
-            MidgeError::LeaseHeld(message) => MidgeError::LeaseHeld(message),
-            MidgeError::LeaseUnavailable(message) => MidgeError::LeaseUnavailable(format!(
-                "failed to create lease for storage backend: {message}"
-            )),
-            other => other,
-        })?;
+        let mut created =
+            super::lease_selection::configured_lease(opts, &path.root, opts.storage_io_timeout())
+                .map_err(|error| match MidgeError::from(error) {
+                MidgeError::LeaseHeld(message) => MidgeError::LeaseHeld(message),
+                MidgeError::LeaseUnavailable(message) => MidgeError::LeaseUnavailable(format!(
+                    "failed to create lease for storage backend: {message}"
+                )),
+                other => other,
+            })?;
 
         if let Some(config) = &opts.handoff {
             let (holder, epoch) = opts.assigned_writer.as_ref().map_or_else(
@@ -865,53 +856,18 @@ impl RuntimeStorageMaterialization {
     ) -> MidgeResult<Option<cntryl_midge_durability::lease::SharedGenerationId>> {
         check_startup_scope(scope, "cloud metadata bootstrap")?;
         let leader_store = authority.store.as_ref();
-        let head = leader_store
-            .read_committed_metadata(scope.map_or(timeout, |scope| scope.clamp(timeout)))
-            .map_err(|error| {
-                if scope.is_some() && matches!(error, LeaseError::Timeout(_)) {
-                    return MidgeError::Timeout(format!(
-                        "cloud metadata authority bootstrap: {error}"
-                    ));
-                }
-                if scope.is_some() && matches!(error, LeaseError::Indeterminate(_)) {
-                    return MidgeError::LeaseIndeterminate(format!(
-                        "cloud metadata authority bootstrap: {error}"
-                    ));
-                }
-                MidgeError::RecoveryFailed(format!(
-                    "failed to read cloud metadata authority before bootstrap: {error}"
-                ))
-            })?;
-        match head {
-            cntryl_midge_durability::lease::CloudMetadataHead::MissingLease => {
-                return Err(MidgeError::RecoveryFailed(
-                    "cloud metadata lease disappeared before bootstrap".into(),
-                ));
-            }
-            cntryl_midge_durability::lease::CloudMetadataHead::Committed(_) => {
-                return hydrate_metadata(
-                    metadata_storage,
-                    leader_store,
-                    path,
-                    RecoveryPolicy::Strict,
-                    wal_catalog.retired_by(),
-                    scope,
-                );
-            }
-            cntryl_midge_durability::lease::CloudMetadataHead::Uncommitted => {}
-        }
-
-        // The uncommitted lease is not proof that a copied local cache or a
-        // remote WAL/DDL history belongs to an empty database. Preserve them
-        // and fail closed rather than publishing a default manifest over data.
-        hydrate_metadata(
+        // Hydration selects the authoritative pointer and rechecks it after staging.
+        // An uncommitted pointer still requires proof that local and remote state are empty.
+        let generation = hydrate_metadata(
             metadata_storage,
             leader_store,
             path,
-            RecoveryPolicy::Strict,
             wal_catalog.retired_by(),
             scope,
         )?;
+        if generation.is_some() {
+            return Ok(generation);
+        }
         require_empty_local_cache_for_cloud_bootstrap(path, shared_store_directory, scope)?;
         // A catalog that ever published or set anything aside holds history,
         // even with every entry retired (#844).
@@ -960,7 +916,6 @@ impl RuntimeStorageMaterialization {
             metadata_storage,
             leader_store,
             path,
-            RecoveryPolicy::Strict,
             wal_catalog.retired_by(),
             scope,
         )

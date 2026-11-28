@@ -266,6 +266,11 @@ impl Engine {
         let config = opts.handoff.clone().ok_or_else(|| {
             MidgeError::InvalidArgument("writer_handoff configuration is required".into())
         })?;
+        // The candidate reuses these transports through admission. Each lease still
+        // receives its own owner token and monotonic validity deadline.
+        if matches!(opts.storage(), crate::Storage::Cloud { .. }) {
+            recovery::CloudStores::warm(&mut opts, &deadline)?;
+        }
         let lease = super::startup::replacement_lease(&opts, remaining(&deadline)?)?;
         let mailbox = Mailbox(
             lease
