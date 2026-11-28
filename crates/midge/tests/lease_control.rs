@@ -284,6 +284,50 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
         .expect("successor shutdown");
 }
 
+#[test]
+fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::eager();
+    let owner = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
+    let rival = Process::new(CrashDevice::new(), &store, owner.clock.fork());
+    let (observer, states) = std::sync::mpsc::sync_channel(4);
+    let (tx, loss) = std::sync::mpsc::sync_channel(1);
+    let opts = owner
+        .builder(Mode::ProviderCloud, named.path())
+        .writer_handoff(cntryl_midge::WriterHandoffConfig::new(1).state_observer(observer))
+        .on_lease_loss(move || {
+            let _ = tx.try_send(());
+        })
+        .build()
+        .unwrap();
+    let engine = Engine::open(opts).unwrap();
+    assert_eq!(
+        states.try_recv().unwrap().state,
+        cntryl_midge::WriterState::Serving
+    );
+
+    // Act
+    rival.clock.advance(PAST_EXPIRY);
+    let next = Engine::open(rival.options(Mode::ProviderCloud, named.path())).unwrap();
+    assert_eq!(rival.epoch(), owner.epoch() + 1);
+    loss.recv_timeout(LEASE_TTL)
+        .expect("owner detects the competing writer");
+
+    // Assert
+    assert!(!engine.is_primary_lease_healthy());
+    assert!(matches!(
+        put(&engine, b"fenced", WriteOptions::cloud_async()),
+        Err(MidgeError::Fenced(_))
+    ));
+    assert_eq!(engine.writer_state(), cntryl_midge::WriterState::Retired);
+    assert_eq!(
+        states.try_recv().unwrap().state,
+        cntryl_midge::WriterState::Retired
+    );
+    assert_eq!(get(&next, b"fenced"), None);
+}
+
 fn handoff_options(
     process: &Process,
     named: &Path,
