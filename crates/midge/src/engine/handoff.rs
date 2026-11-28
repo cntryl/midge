@@ -399,11 +399,19 @@ impl PreparedReplacement {
             return Err(MidgeError::LeaseHeld("prepared replacement changed".into()));
         }
         self.record = request;
-        let result = self.await_assignment(&deadline);
-        let point = match result {
-            Ok(point) => point,
-            Err(error) => return Err(self.reconcile_error(error)),
-        };
+        let point = self.await_assignment(&deadline).or_else(|error| {
+            if self.record.phase == Phase::Ready {
+                // Consent is irrevocable. A new generation may have replaced
+                // the mailbox between our lease read and our mailbox read.
+                if let Ok(Some(point)) = self.assigned_point(&deadline) {
+                    return Ok(point);
+                }
+                return Err(MidgeError::LeaseIndeterminate(format!(
+                    "cannot confirm the named writer after consent: {error}"
+                )));
+            }
+            Err(self.reconcile_error(error))
+        })?;
         // The final record was confirmed while the predecessor was parked.
         let mut opts = self.opts.clone().for_assigned_writer(
             self.record.candidate.clone(),
@@ -417,6 +425,27 @@ impl PreparedReplacement {
         Engine::open(opts)
     }
 
+    fn assigned_point(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Option<recovery::RecoveryPoint>> {
+        let owner = self
+            .mailbox
+            .0
+            .read_current_with_timeout(remaining(deadline)?)?;
+        if !owner.is_some_and(|owner| {
+            owner.holder_id == self.record.candidate
+                && self.record.epoch.checked_add(1) == Some(owner.epoch)
+        }) {
+            return Ok(None);
+        }
+        self.record
+            .point
+            .clone()
+            .map(Some)
+            .ok_or_else(|| MidgeError::Corruption("assigned handoff lacks final proof".into()))
+    }
+
     fn await_assignment(
         &mut self,
         deadline: &OperationDeadline,
@@ -424,21 +453,10 @@ impl PreparedReplacement {
         let mut started = std::time::Instant::now();
         let mut poll = CUTOVER_POLL;
         loop {
-            if self.record.phase == Phase::Ready
-                && self
-                    .mailbox
-                    .0
-                    .read_current_with_timeout(remaining(deadline)?)?
-                    .is_some_and(|owner| {
-                        owner.holder_id == self.record.candidate
-                            && self.record.epoch.checked_add(1) == Some(owner.epoch)
-                    })
-            {
-                return self.record.point.clone().ok_or_else(|| {
-                    MidgeError::Corruption("assigned handoff lacks final proof".into())
-                });
-            }
             if self.record.phase == Phase::Ready {
+                if let Some(point) = self.assigned_point(deadline)? {
+                    return Ok(point);
+                }
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::handoff::ready_owner_not_observed"
                 );
