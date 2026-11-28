@@ -15,20 +15,20 @@ The workflow must first be present on the default branch to appear as a manual
 Actions entry. Each run checks the commit selected at dispatch, records its SHA,
 and uploads a `release-result-<sha>-<attempt>` summary. Run it again after changing
 the candidate, and qualify the resulting `main` commit before publication.
-PRs that change the qualification workflows, Core CI workflow, or test Dockerfile
-also run this workflow to validate the qualification process itself. Those runs
-test the proposed merge commit; use the manual run on the actual candidate for
-release evidence.
+Verify the regular Ubuntu CI and CodeQL runs on that same SHA for the Linux
+lint, build, workspace test, and serial fault-injection evidence. PRs that
+change the release workflows, fuzz workflow, or test Dockerfile also run
+Release Qualification against the proposed merge commit.
 
-The required jobs run in parallel:
+The four required workflows run in parallel. You can also dispatch each one
+individually for focused verification.
 
-| Job | Evidence |
+| Workflow | Evidence |
 | --- | --- |
-| Linux lint, build and tests | Existing CI: test structure, formatting, all-feature Clippy/check/build, workspace tests and serial fault injection |
-| macOS tests | Default-feature workspace and fault-injection tests, run serially without an emulator dependency |
-| Sqrzl and clean all-feature tests | Emulator health and resolved image digest, then the full all-feature suite in a clean Docker build, including provider contracts, engine recovery, discovery histories and doc tests |
-| MSRV, features and package | Declared MSRV from Cargo metadata, no-default-feature Clippy, isolated provider-feature checks, unused dependencies, production dependency tree without `fail`, optimized build, quick start, CLI verification/format rejection and crate packaging |
-| Corpus replay and bounded fuzzing | Every registered fuzz target builds and runs, preserved failure inputs replay, parser targets run for 30 seconds each and the engine differential runs for five minutes with AddressSanitizer |
+| [Release macOS Checks](../../.github/workflows/release-macos.yml) | Default-feature unit tests and doctests run on one runner. Integration and fault-injection tests run on another. Each test executable runs serially. |
+| [Release Cloud Checks](../../.github/workflows/release-cloud.yml) | Emulator health and resolved image digest, plus the full all-feature suite in a clean Docker build, including provider contracts, engine recovery, discovery histories and doc tests. The build stops after tests and retains the log. |
+| [Release Package Checks](../../.github/workflows/release-package.yml) | Declared MSRV, no-default-feature Clippy, isolated provider features, unused dependencies, production dependency tree, optimized build, quick start, CLI verification and crate packaging |
+| [Fuzz Qualification](../../.github/workflows/fuzz-qualification.yml) | Preserved inputs replay, parser targets run for 30 seconds each and the engine differential runs for five minutes with AddressSanitizer |
 
 **Qualification result** fails if any required job failed, was cancelled, or was
 skipped. Inspect failures and artifacts; a retry does not erase the previous
@@ -60,7 +60,7 @@ mandatory qualification jobs remain required.
 
 - [ ] **Release Qualification** passed on the candidate SHA; run link and artifacts reviewed
 - [ ] the release PR has passing CI, Cloud, and GitHub-managed CodeQL checks on its current head
-- [ ] the release PR is squash-merged and post-merge `main` checks pass
+- [ ] the release PR is squash-merged and ordinary CI and CodeQL pass on the qualified `main` SHA
 - [ ] after publishing, the release tag points to the qualified commit on `main`
 
 - [ ] `cargo fmt --check`
@@ -74,7 +74,7 @@ mandatory qualification jobs remain required.
 - [ ] `cargo check --example documented_quick_start --all-features`
 - [ ] `cargo machete`
 - [ ] `cargo package --workspace --locked`
-- [ ] with the local Sqrzl fixture running, `docker build --network=host --file Dockerfile.tests --tag midge-tests:release .`
+- [ ] with the local Sqrzl fixture running, `docker buildx build --network=host --output type=cacheonly --file Dockerfile.tests .`
 - [ ] `cargo test --test fault_injection --all-features -- --test-threads=1`
 - [ ] `cntryl-tools validate-tests`
 - [ ] default `cargo tree --edges normal` and `cargo check --release` exclude `fail`

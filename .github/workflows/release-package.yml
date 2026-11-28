@@ -1,0 +1,68 @@
+name: Release Package Checks
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: MSRV, features and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-compatibility
+      - name: Record source, package and toolchain
+        run: |
+          mkdir -p target/release-qualification/package
+          git rev-parse HEAD > target/release-qualification/package/source.txt
+          rustc --version --verbose > target/release-qualification/package/toolchain.txt
+          cargo metadata --locked --no-deps --format-version 1 > target/release-qualification/package/metadata.json
+      - name: Verify declared MSRV
+        run: |
+          msrv="$(jq -er '.packages[] | select(.name == "cntryl-midge") | .rust_version' target/release-qualification/package/metadata.json)"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked --workspace --all-targets --all-features
+      - name: Lint without default features
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings -D clippy::pedantic
+      - name: Check isolated provider features
+        run: |
+          cargo check --locked --workspace --all-targets --no-default-features --features cloud-aws
+          cargo check --locked --workspace --all-targets --no-default-features --features cloud-azure
+          cargo check --locked --workspace --all-targets --no-default-features --features cloud-gcp
+          cargo check --locked --workspace --all-targets --no-default-features --features cloud-oci
+      - name: Check unused dependencies
+        run: |
+          cargo install cargo-machete --version 0.9.2 --locked
+          cargo machete
+      - name: Verify production dependencies and release build
+        run: |
+          cargo tree --locked --edges normal -p cntryl-midge --prefix none > target/release-qualification/package/dependencies.txt
+          if grep -Eq '^fail v' target/release-qualification/package/dependencies.txt; then
+            echo 'The default production dependency tree includes fail' >&2
+            exit 1
+          fi
+          cargo build --locked --release
+      - name: Verify the quick start and database compatibility
+        run: |
+          cargo run --locked --example documented_quick_start
+          cargo test --locked --test verification_cli
+      - name: Verify workspace packages
+        run: cargo package --workspace --locked
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-package-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/package/*.crate
+            target/release-qualification/package
+          if-no-files-found: error
+          retention-days: 30

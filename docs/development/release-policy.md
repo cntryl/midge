@@ -9,12 +9,11 @@ This document defines how Midge moves from development builds to release candida
 - tagged releases: create tags from commits on `main` only after qualification and release checks pass
 
 CI on Ubuntu, Cloud against Sqrzl, and GitHub-managed CodeQL run on PRs into
-`main`. Verify the resulting `main` checks before tagging or publishing.
-The manually dispatched **Release Qualification**
-workflow combines CI, macOS tests, clean all-feature Sqrzl tests,
-package/compatibility checks and bounded fuzzing on the selected candidate
-commit. Run Release Qualification on the resulting `main` commit before
-publishing it.
+`main`. Verify ordinary CI and CodeQL on the resulting `main` commit before
+tagging or publishing. Run **Release Qualification** on that same commit for
+macOS tests, clean all-feature Sqrzl tests, package and compatibility checks,
+and bounded fuzzing. Each of these release workflows can also run on its own
+for focused verification.
 
 ## Versioning Rules
 
