@@ -52,8 +52,35 @@ jobs:
       - name: Build
         run: cargo build --locked --workspace --all-targets --all-features
 
-      - name: Test
-        run: cargo test --locked --workspace --features failpoints
+  crate-tests:
+    name: Tests (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - cntryl-midge-core
+          - cntryl-midge-durability
+          - cntryl-midge-storage
+          - cntryl-midge-table
+          - cntryl-midge
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Update Rust toolchain
+        run: rustup update stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ matrix.package }}"
+
+      - name: Test crate
+        run: cargo test --locked -p '${{ matrix.package }}' --features failpoints
 
   fault-injection:
     name: Serial fault injection
