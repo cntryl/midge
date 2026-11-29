@@ -1,19 +1,17 @@
-name: Cloud qualification
+name: Cloud Qualification
 
 on:
   workflow_dispatch:
   schedule:
     - cron: "47 2 * * *"
   pull_request:
-    branches: [develop, main]
+    branches: [main]
     paths:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain*"
       - ".cargo/**"
-      - "compose.yml"
-      - "Dockerfile.tests"
       - ".github/workflows/qualification-cloud.yml"
 
 permissions:
@@ -28,9 +26,10 @@ jobs:
     name: Sqrzl provider and recovery tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     services:
       sqrzl:
-        image: ghcr.io/sqrzl/sqrzl-emulator:latest
+        image: ghcr.io/sqrzl/sqrzl:latest
         ports:
           - 9000:9000
           - 9001:9001
@@ -40,30 +39,26 @@ jobs:
           SQRZL_MAX_INFLIGHT_BYTES: "2147483648"
           SQRZL_ACCESS_KEY_ID: admin
           SQRZL_SECRET_ACCESS_KEY: easy-peasy
+
+    env:
+      CARGO_INCREMENTAL: "0"
+      MIDGE_DISCOVERY_PROFILE: sqrzl
+      SQRZL_SECRET_ACCESS_KEY: easy-peasy
+
     steps:
       - uses: actions/checkout@v7
-      - name: Record Sqrzl identity and health
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/qualification-cloud
-          git rev-parse HEAD > target/qualification-cloud/source.txt
-          docker image inspect ghcr.io/sqrzl/sqrzl-emulator:latest --format '{{json .RepoDigests}}' \
-            | tee target/qualification-cloud/sqrzl-image.txt
-          curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
-            http://127.0.0.1:9000/healthz | tee target/qualification-cloud/sqrzl-health.json
-      - name: Run clean all-feature cloud tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx build --network=host --progress=plain --output type=cacheonly \
-            --build-arg MIDGE_DISCOVERY_SOURCE_REVISION="$GITHUB_SHA" \
-            --build-arg MIDGE_DISCOVERY_SOURCE_DIRTY=false \
-            --file Dockerfile.tests . 2>&1 | tee target/qualification-cloud/docker-tests.log
-      - uses: actions/upload-artifact@v7
-        if: always()
+
+      - name: Update Rust toolchain
+        run: rustup update stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: cloud-qualification-${{ github.sha }}-${{ github.run_attempt }}
-          path: target/qualification-cloud
-          if-no-files-found: error
-          retention-days: 30
+          shared-key: qualification-cloud
+
+      # Failpoints are process-global, so the all-features suite runs serially.
+      - name: All-feature tests against Sqrzl
+        run: cargo test --locked --workspace --all-features -- --test-threads=1
+
+      # fault_injection is test = false, so run its cloud takeover regression explicitly.
+      - name: Cloud WAL takeover
+        run: cargo test --locked --test fault_injection --features failpoints,sqrzl-tests wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache -- --exact

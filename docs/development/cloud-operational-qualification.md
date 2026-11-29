@@ -7,8 +7,8 @@ a new persisted coordination protocol.
 
 ## Repeatable native-provider campaign
 
-The integration test uses the native S3 provider against the pinned
-Sqrzl image in `compose.yml`. It creates an acknowledged seed through
+The integration test uses the native S3 provider against the latest
+Sqrzl image (`ghcr.io/sqrzl/sqrzl:latest`) in `compose.yml`. It creates an acknowledged seed through
 the public API, then publishes a deterministic catalog-authorized WAL fixture
 in bounded objects. Fixture records have independent reproducible values and
 valid framing, epochs, lengths, and checksums. This produces a controlled

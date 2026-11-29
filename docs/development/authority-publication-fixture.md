@@ -5,7 +5,7 @@ The native regression in
 composes writer authority, immutable WAL upload, catalog publication, SST
 replacement, remote reclamation and cache-loss recovery. It addresses #757.
 
-Run the pinned local emulator and the fixture:
+Run the latest local Sqrzl emulator and the fixture:
 
 ```sh
 docker compose up -d sqrzl

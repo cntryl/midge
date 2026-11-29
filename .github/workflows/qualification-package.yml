@@ -1,10 +1,25 @@
-name: Package Compatibility
+name: Package Qualification
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - ".cargo/**"
+      - ".github/workflows/qualification-package.yml"
+  schedule:
+    - cron: "37 5 * * 0"
 
 permissions:
   contents: read
+
+concurrency:
+  group: qualification-package-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   compatibility:
@@ -15,19 +30,14 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable
+      - name: Update Rust toolchain
+        run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: package-compatibility
-      - name: Record source, package and toolchain
-        run: |
-          mkdir -p target/package-compatibility
-          git rev-parse HEAD > target/package-compatibility/source.txt
-          rustc --version --verbose > target/package-compatibility/toolchain.txt
-          cargo metadata --locked --no-deps --format-version 1 > target/package-compatibility/metadata.json
+          shared-key: qualification-package
       - name: Verify declared MSRV
         run: |
-          msrv="$(jq -er '.packages[] | select(.name == "cntryl-midge") | .rust_version' target/package-compatibility/metadata.json)"
+          msrv="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cntryl-midge") | .rust_version')"
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --locked --workspace --all-targets --all-features
       - name: Lint without default features
@@ -42,14 +52,12 @@ jobs:
         run: |
           cargo install cargo-machete --version 0.9.2 --locked
           cargo machete
-      - name: Verify production dependencies and release build
+      - name: Exclude fail from production dependencies
         run: |
-          cargo tree --locked --edges normal -p cntryl-midge --prefix none > target/package-compatibility/dependencies.txt
-          if grep -Eq '^fail v' target/package-compatibility/dependencies.txt; then
-            echo 'The default production dependency tree includes fail' >&2
-            exit 1
-          fi
-          cargo build --locked --release
+          cargo tree --locked --edges normal -p cntryl-midge --prefix none > "$RUNNER_TEMP/dependencies.txt"
+          ! grep '^fail v' "$RUNNER_TEMP/dependencies.txt"
+      - name: Release build
+        run: cargo build --locked --release
       - name: Verify the quick start and database compatibility
         run: |
           cargo run --locked --example documented_quick_start
@@ -57,11 +65,8 @@ jobs:
       - name: Verify workspace packages
         run: cargo package --workspace --locked
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
-          name: package-compatibility-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            target/package/*.crate
-            target/package-compatibility
+          name: qualification-package-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/package/*.crate
           if-no-files-found: error
           retention-days: 30

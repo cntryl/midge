@@ -10,10 +10,9 @@ and compatibility workflows individually:
 
 ```bash
 gh workflow run qualification-cloud.yml --ref <candidate-ref>
-gh workflow run qualification-macos.yml --ref <candidate-ref>
-gh workflow run qualification-windows.yml --ref <candidate-ref>
+gh workflow run qualification-platforms.yml --ref <candidate-ref>
 gh workflow run qualification-fuzz.yml --ref <candidate-ref>
-gh workflow run package-compatibility.yml --ref <candidate-ref>
+gh workflow run qualification-package.yml --ref <candidate-ref>
 ```
 
 `ci.yml` and GitHub-managed CodeQL provide the regular code-quality, Linux test,
@@ -22,16 +21,14 @@ verify CI and CodeQL again on the resulting `main` commit before publishing.
 
 | Workflow | Evidence |
 | --- | --- |
-| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | Sqrzl health and image identity, plus the serial all-feature suite in a clean Docker build. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
-| [macOS Qualification](../../.github/workflows/qualification-macos.yml) | Workspace tests with failpoints enabled on native macOS. Test executables run serially. |
-| [Windows Qualification](../../.github/workflows/qualification-windows.yml) | Workspace tests with failpoints enabled on native Windows, including platform-specific file and recovery paths. |
+| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | The serial all-feature suite against a `sqrzl:latest` service; the job log records the image digest. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
+| [Platform Qualification](../../.github/workflows/qualification-platforms.yml) | Workspace tests with failpoints enabled on native macOS and Windows, including platform-specific file and recovery paths. Test executables run serially. |
 | [Fuzz Qualification](../../.github/workflows/qualification-fuzz.yml) | Preserved inputs replay, bounded runs of every registered target, and a five-minute engine differential campaign with AddressSanitizer. |
-| [Package Compatibility](../../.github/workflows/package-compatibility.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
+| [Package Qualification](../../.github/workflows/qualification-package.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
 
 Review each run and its artifacts; separate successful runs do not imply a
-combined pass unless they all tested the same candidate SHA. Cloud logs/emulator
-identity, package metadata/crates, and fuzz corpus/failure artifacts are
-retained for 30 days. Preserve artifacts longer when the release needs them.
+combined pass unless they all tested the same candidate SHA. Packaged crates and fuzz
+corpus/failure artifacts are retained for 30 days. Preserve artifacts longer when the release needs them.
 
 `extended_minutes` optionally adds 30, 60, or 240 minutes of differential
 fuzzing after the bounded checks in `qualification-fuzz.yml`. It defaults to
@@ -57,7 +54,7 @@ mandatory qualification jobs remain required.
 ## Review promotion and release evidence
 
 - [ ] CI and GitHub-managed CodeQL pass on the candidate SHA
-- [ ] cloud, macOS, Windows, fuzz, and package-compatibility runs pass on that same SHA
+- [ ] cloud, platform, fuzz, and package qualification runs pass on that same SHA
 - [ ] the release PR is squash-merged and CI and CodeQL pass on the resulting `main` SHA
 - [ ] after publishing, the release tag points to the qualified commit on `main`
 

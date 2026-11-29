@@ -106,10 +106,10 @@ Use these GitHub Actions workflows on Ubuntu runners:
 
 | Workflow | Workloads | Trigger |
 | --- | --- | --- |
-| **Benchmark Tiers 1–3** (`bench-tiers.yml`) | Select one tier or all three. One Cargo target per job. | Manual or daily |
+| **Benchmark Tiers 1-3** (`bench-tiers.yml`) | Select one tier or all three. One Cargo target per job. | Manual or daily |
 | **Benchmark Tier 4 Integration** (`bench-integration.yml`) | One full-engine scenario per job. | Manual or weekly |
-| **Benchmark Endurance** (`bench-endurance.yml`) | One sustained pressure workload per job. | Manual or weekly |
-| **Benchmark Soak** (`bench-soak.yml`) | One mixed local or cloud workload per job. | Manual or monthly |
+| **Benchmark Tier 5 Endurance** (`bench-endurance.yml`) | One sustained pressure workload per job. | Manual or weekly |
+| **Benchmark Tier 6 Soak** (`bench-soak.yml`) | One mixed local or cloud workload per job. | Manual or monthly |
 | **Benchmark Source Overlay** (`bench-source-overlay.yml`) | Run a historical Tier 2 or Tier 4 benchmark source against another commit. | Manual |
 
 Manual dispatch defaults to `standard`. Scheduled Tiers 1–3, Integration, and Endurance runs use `standard`. Scheduled Soak uses `full`.

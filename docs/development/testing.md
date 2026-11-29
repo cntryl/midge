@@ -85,19 +85,26 @@ their failpoints are process-global. CI also runs on pushes to both branches,
 daily on the default branch, and by manual dispatch. Unresolved regression tests
 remain active and failing; tests must not use ignore attributes.
 
-Cloud, macOS, and Windows test qualifications run as separate workflows. The
-single `qualification-cloud.yml` workflow replaces the former provider-specific
-workflows. Its clean all-feature suite uses Sqrzl and covers provider contracts,
-engine recovery, WAL takeover, cloud discovery histories, and doctests.
-`qualification-macos.yml` and `qualification-windows.yml` run platform-specific
-workspace tests. These workflows are independently dispatchable and use relevant
-pull-request path filters.
+`qualification-cloud.yml` runs the all-feature suite against a Sqrzl service. It covers
+provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests.
+`qualification-platforms.yml` runs the workspace tests on macOS and Windows.
+`qualification-fuzz.yml` replays preserved inputs and runs bounded fuzzing.
+`qualification-package.yml` checks MSRV, feature combinations, release
+dependencies, the quick start, CLI behavior, and package contents.
 
-`qualification-fuzz.yml` runs bounded fuzz checks on its schedule and can be
-dispatched for a candidate. `package-compatibility.yml` checks MSRV, feature
-combinations, release dependencies, the quick start, CLI behavior, and package
-contents. Record each qualification run against the same source SHA for release
-evidence; there is no aggregate release workflow.
+| Workflow | Push to `main` | Pull request | Schedule |
+| --- | --- | --- | --- |
+| `ci.yml` | yes | every PR | nightly |
+| `qualification-cloud.yml` | | code changes | nightly |
+| `qualification-platforms.yml` | | code changes | weekly |
+| `qualification-package.yml` | | code changes | weekly |
+| `qualification-fuzz.yml` | | `fuzz/` changes | nightly |
+| benchmark workflows | | | per tier |
+
+Code changes means `crates/`, Cargo manifests, the lockfile, toolchain files, or
+the workflow itself. Every workflow can also be dispatched for a candidate.
+
+Record each qualification run against the same source SHA for release evidence; there is no aggregate release workflow.
 
 Path-filtered checks must not be unconditionally required by branch protection:
 a path-filtered workflow can leave its check pending for unrelated changes.

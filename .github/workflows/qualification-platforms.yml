@@ -1,29 +1,35 @@
-name: macOS qualification
+name: Platform Qualification
 
 on:
   workflow_dispatch:
   pull_request:
-    branches: [develop, main]
+    branches: [main]
     paths:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain*"
       - ".cargo/**"
-      - ".github/workflows/qualification-macos.yml"
+      - ".github/workflows/qualification-platforms.yml"
+  schedule:
+    - cron: "11 5 * * 0"
 
 permissions:
   contents: read
 
 concurrency:
-  group: qualification-macos-${{ github.ref }}
+  group: qualification-platforms-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   tests:
-    name: macOS tests
-    runs-on: macos-latest
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -32,6 +38,6 @@ jobs:
         run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qualification-macos
+          shared-key: qualification-${{ matrix.os }}
       - name: Run workspace tests
         run: cargo test --locked --workspace --features failpoints -- --test-threads=1

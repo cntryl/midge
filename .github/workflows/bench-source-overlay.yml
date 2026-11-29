@@ -45,7 +45,7 @@ on:
         default: false
 
 env:
-  STRESS_REQUIRE_QUIET_ENV: ${{ inputs.require_quiet_env }}
+  STRESS_REQUIRE_QUIET_ENV: ${{ inputs.require_quiet_env && 'true' || 'false' }}
   STRESS_OUTPUT_DIR: ${{ github.workspace }}/target/bench-reports/stress
   MIDGE_STRESS_ARTIFACT_DIR: ${{ github.workspace }}/target/bench-reports/midge-stress
 
