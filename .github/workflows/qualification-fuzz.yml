@@ -1,4 +1,4 @@
-name: Fuzz Qualification
+name: Fuzz qualification
 
 on:
   workflow_dispatch:
@@ -8,11 +8,16 @@ on:
         type: choice
         options: ["0", "30", "60", "240"]
         default: "0"
-  workflow_call:
-    inputs:
-      extended_minutes:
-        type: string
-        default: "0"
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - "fuzz/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - ".cargo/**"
+      - ".github/workflows/qualification-fuzz.yml"
   schedule:
     - cron: "23 4 * * 1"
 
@@ -20,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  group: qualification-fuzz-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -49,9 +54,9 @@ jobs:
 
       - name: Record source and toolchain
         run: |
-          mkdir -p fuzz/release-evidence
-          git rev-parse HEAD > fuzz/release-evidence/source.txt
-          rustc --version --verbose > fuzz/release-evidence/toolchain.txt
+          mkdir -p fuzz/qualification-evidence
+          git rev-parse HEAD > fuzz/qualification-evidence/source.txt
+          rustc --version --verbose > fuzz/qualification-evidence/toolchain.txt
 
       - name: Build every fuzz target
         run: cargo fuzz build
@@ -84,27 +89,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo fuzz list > fuzz/release-evidence/targets.txt
-          test -s fuzz/release-evidence/targets.txt
+          cargo fuzz list > fuzz/qualification-evidence/targets.txt
+          test -s fuzz/qualification-evidence/targets.txt
           while IFS= read -r target; do
             args=(-max_total_time=30 -timeout=10)
             if [ "$target" = engine_differential ]; then
               args=(-max_len=512 -max_total_time=300 -timeout=10)
             fi
-            cargo fuzz run "$target" -- "${args[@]}" 2>&1 | tee "fuzz/release-evidence/${target}.log"
-          done < fuzz/release-evidence/targets.txt
+            cargo fuzz run "$target" -- "${args[@]}" 2>&1 | tee "fuzz/qualification-evidence/${target}.log"
+          done < fuzz/qualification-evidence/targets.txt
 
       - name: Preserve fuzz corpus and failure artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-qualification-${{ github.sha }}-${{ github.run_attempt }}
+          name: qualification-fuzz-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             fuzz/corpus
             fuzz/artifacts
             fuzz/timeout-seed-corpus
             fuzz/timeout-regression-corpus
-            fuzz/release-evidence
+            fuzz/qualification-evidence
           if-no-files-found: ignore
           retention-days: 30
 
@@ -135,23 +140,23 @@ jobs:
           shared-key: fuzz-release
       - name: Record source and toolchain
         run: |
-          mkdir -p fuzz/release-evidence
-          git rev-parse HEAD > fuzz/release-evidence/source.txt
-          rustc --version --verbose > fuzz/release-evidence/toolchain.txt
+          mkdir -p fuzz/qualification-evidence
+          git rev-parse HEAD > fuzz/qualification-evidence/source.txt
+          rustc --version --verbose > fuzz/qualification-evidence/toolchain.txt
       - name: Run extended differential campaign
         shell: bash
         run: |
           set -euo pipefail
-          date -u > fuzz/release-evidence/started.txt
-          cargo fuzz run -s none engine_differential -- -max_len=512 -max_total_time="$((CAMPAIGN_MINUTES * 60))" -timeout=10 2>&1 | tee fuzz/release-evidence/campaign.log
-          date -u > fuzz/release-evidence/finished.txt
+          date -u > fuzz/qualification-evidence/started.txt
+          cargo fuzz run -s none engine_differential -- -max_len=512 -max_total_time="$((CAMPAIGN_MINUTES * 60))" -timeout=10 2>&1 | tee fuzz/qualification-evidence/campaign.log
+          date -u > fuzz/qualification-evidence/finished.txt
       - name: Preserve campaign evidence and corpus
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: release-fuzz-${{ github.sha }}-${{ github.run_attempt }}
+          name: fuzz-campaign-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            fuzz/release-evidence
+            fuzz/qualification-evidence
             fuzz/corpus
             fuzz/artifacts
           retention-days: 30

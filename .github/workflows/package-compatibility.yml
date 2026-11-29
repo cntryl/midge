@@ -1,7 +1,6 @@
-name: Release Package Checks
+name: Package Compatibility
 
 on:
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -19,16 +18,16 @@ jobs:
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-compatibility
+          shared-key: package-compatibility
       - name: Record source, package and toolchain
         run: |
-          mkdir -p target/release-qualification/package
-          git rev-parse HEAD > target/release-qualification/package/source.txt
-          rustc --version --verbose > target/release-qualification/package/toolchain.txt
-          cargo metadata --locked --no-deps --format-version 1 > target/release-qualification/package/metadata.json
+          mkdir -p target/package-compatibility
+          git rev-parse HEAD > target/package-compatibility/source.txt
+          rustc --version --verbose > target/package-compatibility/toolchain.txt
+          cargo metadata --locked --no-deps --format-version 1 > target/package-compatibility/metadata.json
       - name: Verify declared MSRV
         run: |
-          msrv="$(jq -er '.packages[] | select(.name == "cntryl-midge") | .rust_version' target/release-qualification/package/metadata.json)"
+          msrv="$(jq -er '.packages[] | select(.name == "cntryl-midge") | .rust_version' target/package-compatibility/metadata.json)"
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --locked --workspace --all-targets --all-features
       - name: Lint without default features
@@ -45,8 +44,8 @@ jobs:
           cargo machete
       - name: Verify production dependencies and release build
         run: |
-          cargo tree --locked --edges normal -p cntryl-midge --prefix none > target/release-qualification/package/dependencies.txt
-          if grep -Eq '^fail v' target/release-qualification/package/dependencies.txt; then
+          cargo tree --locked --edges normal -p cntryl-midge --prefix none > target/package-compatibility/dependencies.txt
+          if grep -Eq '^fail v' target/package-compatibility/dependencies.txt; then
             echo 'The default production dependency tree includes fail' >&2
             exit 1
           fi
@@ -60,9 +59,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: release-package-${{ github.sha }}-${{ github.run_attempt }}
+          name: package-compatibility-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             target/package/*.crate
-            target/release-qualification/package
+            target/package-compatibility
           if-no-files-found: error
           retention-days: 30

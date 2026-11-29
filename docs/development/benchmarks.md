@@ -106,10 +106,11 @@ Use these GitHub Actions workflows on Ubuntu runners:
 
 | Workflow | Workloads | Trigger |
 | --- | --- | --- |
-| **Benchmark Tiers 1–3** (`benchmark-tiers.yml`) | Select one tier or all three. One Cargo target per job. | Manual or daily |
-| **Benchmark Integration** (`benchmark-integration.yml`) | One full-engine scenario per job. | Manual or weekly |
-| **Benchmark Endurance** (`endurance.yml`) | One sustained pressure workload per job. | Manual or weekly |
-| **Benchmark Soak** (`soak.yml`) | One mixed local or cloud workload per job. | Manual or monthly |
+| **Benchmark Tiers 1–3** (`bench-tiers.yml`) | Select one tier or all three. One Cargo target per job. | Manual or daily |
+| **Benchmark Tier 4 Integration** (`bench-integration.yml`) | One full-engine scenario per job. | Manual or weekly |
+| **Benchmark Endurance** (`bench-endurance.yml`) | One sustained pressure workload per job. | Manual or weekly |
+| **Benchmark Soak** (`bench-soak.yml`) | One mixed local or cloud workload per job. | Manual or monthly |
+| **Benchmark Source Overlay** (`bench-source-overlay.yml`) | Run a historical Tier 2 or Tier 4 benchmark source against another commit. | Manual |
 
 Manual dispatch defaults to `standard`. Scheduled Tiers 1–3, Integration, and Endurance runs use `standard`. Scheduled Soak uses `full`.
 
@@ -119,9 +120,10 @@ Manual dispatch defaults to `standard`. Scheduled Tiers 1–3, Integration, and 
 | `standard` | `default` | 10 minutes | 10 minutes |
 | `full` | `lab` | 60 minutes | 60 minutes |
 
-Tiers and Integration expose sample counts and an optional
-`require_quiet_env` measurement gate. Integration full runs and all
-Endurance and Soak profiles use one measured sample without native warmup.
+Tier 2 and Tier 4 expose sample counts and an optional `require_quiet_env`
+measurement gate. Tier 1 and Tier 3 use their benchmark-defined sample counts.
+Tier 4 full runs and all Endurance and Soak profiles use one measured sample
+without native warmup.
 Existing Cargo target and workload names remain valid.
 
 For benchmarks with dedicated setup, use the direct procedures for
@@ -130,9 +132,10 @@ For benchmarks with dedicated setup, use the direct procedures for
 provider-backed durability lag diagnostic (`tier5_hybrid_durability_lag` with
 `--features stress-soak` and Sqrzl for cloud cases).
 
-Use **Benchmark Source Overlay** when a historical Tier 2 or Tier 4 checkout
-needs a benchmark file from a second commit. Select the tier, target, and
-workload, then supply the benchmark file's commit SHA in `benchmark_ref`.
+Use **Benchmark Source Overlay** (`bench-source-overlay.yml`) when a historical
+Tier 2 or Tier 4 checkout needs a benchmark file from a second commit. Select the
+tier, target, and workload, then supply the benchmark file's commit SHA in
+`benchmark_ref`.
 
 YCSB, streaming and backpressure keep one engine through the selected measured
 window. Fixed-count system cases repeat complete bounded cycles, retaining each
@@ -141,8 +144,8 @@ the window by the final cycle. Their SST footprint observations sum the final
 footprints of completed cycles. Smoke keeps the original timing boundaries and
 workload warmups.
 
-Tiers 5 and 6 call the same stress benchmark job. Cloud workloads wait for
-the Sqrzl service container to report readiness.
+Tiers 5 and 6 call the shared `bench-stress-workload.yml` workflow. Cloud
+workloads wait for the Sqrzl service container to report readiness.
 The container's request budget accommodates concurrent SST validation during
 recovery. All workflows run benchmarks through Cargo and attempt to upload
 reports and workload artifacts from `target/bench-reports/` even after failure.

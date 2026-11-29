@@ -1,4 +1,4 @@
-name: Run stress benchmark
+name: Benchmark Stress Workload
 
 on:
   workflow_call:

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Measurement profile (Tier 4 windows are short smoke, 10m standard, and 60m full)
+        description: Measurement profile (smoke, 10-minute standard, or 60-minute full)
         type: choice
         options: [smoke, standard, full]
         default: standard
@@ -30,14 +30,14 @@ on:
         type: string
         required: true
       samples:
-        description: Measured samples per workload except for Tier 4 full
+        description: Measured samples for Tier 2 and Tier 4; Tier 4 full uses one
         type: choice
-        options: [5, 10]
+        options: ['5', '10']
         default: "5"
       warmup_samples:
-        description: Warmup samples per workload except for Tier 4 full
+        description: Warmup samples for Tier 2 and Tier 4; Tier 4 full uses none
         type: choice
-        options: [1, 2]
+        options: ['1', '2']
         default: "1"
       require_quiet_env:
         description: Fail on host noise when qualifying performance measurements

@@ -1,0 +1,37 @@
+name: Windows qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - ".cargo/**"
+      - ".github/workflows/qualification-windows.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualification-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Windows tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Rust toolchain
+        run: rustup update stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qualification-windows
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --features failpoints -- --test-threads=1

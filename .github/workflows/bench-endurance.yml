@@ -1,4 +1,4 @@
-name: Benchmark Endurance
+name: Benchmark Tier 5 Endurance
 
 on:
   workflow_dispatch:
@@ -34,7 +34,7 @@ jobs:
           - tier5_write_pressure_azure
           - tier5_write_pressure_gcs_xml
           - tier5_write_pressure_gcs_json
-    uses: ./.github/workflows/run-stress-benchmark.yml
+    uses: ./.github/workflows/bench-stress-workload.yml
     with:
       bench: tier5_stress_workloads
       workload: ${{ matrix.workload }}

@@ -2,42 +2,40 @@
 
 Use this checklist before publishing a release candidate or stable release.
 
-## Run the automated qualification
+## Run the required checks
 
-In GitHub Actions, select **Release Qualification**, choose the candidate branch
-or tag, and click **Run workflow**. The default needs no inputs. From the CLI:
+There is no aggregate release workflow. Run each workflow on the candidate SHA
+and record its run link and tested SHA. For a candidate ref, dispatch the test
+and compatibility workflows individually:
 
 ```bash
-gh workflow run release-qualification.yml --ref <candidate-ref>
+gh workflow run qualification-cloud.yml --ref <candidate-ref>
+gh workflow run qualification-macos.yml --ref <candidate-ref>
+gh workflow run qualification-windows.yml --ref <candidate-ref>
+gh workflow run qualification-fuzz.yml --ref <candidate-ref>
+gh workflow run package-compatibility.yml --ref <candidate-ref>
 ```
 
-The workflow must first be present on the default branch to appear as a manual
-Actions entry. Each run checks the commit selected at dispatch, records its SHA,
-and uploads a `release-result-<sha>-<attempt>` summary. Run it again after changing
-the candidate, and qualify the resulting `main` commit before publication.
-Verify the regular Ubuntu CI and CodeQL runs on that same SHA for the Linux
-lint, build, workspace test, and serial fault-injection evidence. PRs that
-change the release workflows, fuzz workflow, or test Dockerfile also run
-Release Qualification against the proposed merge commit.
-
-The four required workflows run in parallel. You can also dispatch each one
-individually for focused verification.
+`ci.yml` and GitHub-managed CodeQL provide the regular code-quality, Linux test,
+and security checks. Verify those on the same candidate SHA. After merging,
+verify CI and CodeQL again on the resulting `main` commit before publishing.
 
 | Workflow | Evidence |
 | --- | --- |
-| [Release macOS Checks](../../.github/workflows/release-macos.yml) | Default-feature unit tests and doctests run on one runner. Integration tests and example builds run on another. Each test executable runs serially. |
-| [Release Cloud Checks](../../.github/workflows/release-cloud.yml) | Emulator health and resolved image digest, plus the full all-feature suite in a clean Docker build, including provider contracts, engine recovery, discovery histories and doc tests. The build stops after tests and retains the log. |
-| [Release Package Checks](../../.github/workflows/release-package.yml) | Declared MSRV, no-default-feature Clippy, isolated provider features, unused dependencies, production dependency tree, optimized build, quick start, CLI verification and crate packaging |
-| [Fuzz Qualification](../../.github/workflows/fuzz-qualification.yml) | Preserved inputs replay, parser targets run for 30 seconds each and the engine differential runs for five minutes with AddressSanitizer |
+| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | Sqrzl health and image identity, plus the serial all-feature suite in a clean Docker build. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
+| [macOS Qualification](../../.github/workflows/qualification-macos.yml) | Workspace tests with failpoints enabled on native macOS. Test executables run serially. |
+| [Windows Qualification](../../.github/workflows/qualification-windows.yml) | Workspace tests with failpoints enabled on native Windows, including platform-specific file and recovery paths. |
+| [Fuzz Qualification](../../.github/workflows/qualification-fuzz.yml) | Preserved inputs replay, bounded runs of every registered target, and a five-minute engine differential campaign with AddressSanitizer. |
+| [Package Compatibility](../../.github/workflows/package-compatibility.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
 
-**Qualification result** fails if any required job failed, was cancelled, or was
-skipped. Inspect failures and artifacts; a retry does not erase the previous
-result. Container logs/emulator identity, package metadata/crate, and fuzz
-corpus/failure artifacts are retained for 30 days. Attach the run link to the
-release evidence and preserve artifacts longer when the release needs them.
+Review each run and its artifacts; separate successful runs do not imply a
+combined pass unless they all tested the same candidate SHA. Cloud logs/emulator
+identity, package metadata/crates, and fuzz corpus/failure artifacts are
+retained for 30 days. Preserve artifacts longer when the release needs them.
 
-`extended_fuzz_minutes` optionally adds 30, 60, or 240 minutes of differential
-fuzzing after the bounded checks. It defaults to zero. The extended campaign
+`extended_minutes` optionally adds 30, 60, or 240 minutes of differential
+fuzzing after the bounded checks in `qualification-fuzz.yml`. It defaults to
+zero. The extended campaign
 disables AddressSanitizer to explore more histories; the mandatory bounded
 campaign retains it. If requested, an extended-campaign failure fails
 qualification. No fixed multi-hour campaign is required for routine releases;
@@ -58,16 +56,16 @@ mandatory qualification jobs remain required.
 
 ## Review promotion and release evidence
 
-- [ ] **Release Qualification** passed on the candidate SHA; run link and artifacts reviewed
-- [ ] the release PR has passing CI, Cloud, and GitHub-managed CodeQL checks on its current head
-- [ ] the release PR is squash-merged and ordinary CI and CodeQL pass on the qualified `main` SHA
+- [ ] CI and GitHub-managed CodeQL pass on the candidate SHA
+- [ ] cloud, macOS, Windows, fuzz, and package-compatibility runs pass on that same SHA
+- [ ] the release PR is squash-merged and CI and CodeQL pass on the resulting `main` SHA
 - [ ] after publishing, the release tag points to the qualified commit on `main`
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic`
 - [ ] `cargo clippy --workspace --all-targets --no-default-features -- -D warnings -D clippy::pedantic`
 - [ ] Rust 1.97 MSRV checks pass
-- [ ] Linux and macOS tests pass
+- [ ] Linux, macOS, and Windows tests pass
 - [ ] each provider-only feature check passes (`cloud-aws`, `cloud-azure`, `cloud-gcp`, `cloud-oci`)
 - [ ] `cargo test --workspace --all-features`
 - [ ] `cargo test --workspace --all-features --doc`
