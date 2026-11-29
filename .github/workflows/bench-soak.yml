@@ -1,4 +1,4 @@
-name: Benchmark Soak
+name: Benchmark Tier 6 Soak
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
           - tier6_mixed_workload_azure
           - tier6_mixed_workload_gcs_xml
           - tier6_mixed_workload_gcs_json
-    uses: ./.github/workflows/run-stress-benchmark.yml
+    uses: ./.github/workflows/bench-stress-workload.yml
     with:
       bench: tier6_mixed_workload_soak
       workload: ${{ matrix.workload }}

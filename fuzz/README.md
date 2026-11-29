@@ -13,5 +13,5 @@ rustup run nightly cargo fuzz list
 rustup run nightly cargo fuzz build
 ```
 
-See the [fuzz qualification workflow](../.github/workflows/fuzz-qualification.yml)
+See the [fuzz qualification workflow](../.github/workflows/qualification-fuzz.yml)
 for the sanitizer and corpus replay runs.

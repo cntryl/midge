@@ -79,40 +79,37 @@ cargo test --locked -p cntryl-midge --test cloud_provider_engine_qualification \
 ```
 
 Pull requests into `develop` and `main` run `ci.yml` on Ubuntu. It validates
-test conventions first, then runs formatting, strict Clippy, `cargo check`,
-`cargo build`, and `cargo test`. Tests enable failpoints, with the dedicated
-fault-injection target run serially because its failpoints are process-global.
-Sqrzl tests are selected by the `sqrzl-tests` feature and run in
-`integration-s3.yml`, `integration-azure.yml`, and `integration-gcs.yml`.
-Unresolved regression tests remain active and failing; tests must not use ignore
-attributes.
+test conventions, formatting, strict Clippy, `cargo check`, `cargo build`, and
+the workspace tests. A separate job runs fault-injection tests serially because
+their failpoints are process-global. CI also runs on pushes to both branches,
+daily on the default branch, and by manual dispatch. Unresolved regression tests
+remain active and failing; tests must not use ignore attributes.
 
-CI also runs on pushes to both branches, weekly on the default `develop`
-revision, and by manual dispatch. A manual dispatch can select `main` for
-release qualification. Each provider integration runs the complete existing
-Sqrzl suite: provider contracts (including OCI), engine qualification, cloud WAL
-takeover, and logical histories for S3, Azure, GCS XML and GCS JSON. The files
-repeat these commands deliberately; there are no test exclusions. Some deeper
-operational scenarios are implemented only for S3, so running the full existing
-suite does not establish equivalent operational coverage for Azure and GCS.
+`qualification-cloud.yml` runs the all-feature suite against a Sqrzl service. It covers
+provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests.
+`qualification-platforms.yml` runs the workspace tests on macOS and Windows.
+`qualification-fuzz.yml` replays preserved inputs and runs bounded fuzzing.
+`qualification-package.yml` checks MSRV, feature combinations, release
+dependencies, the quick start, CLI behavior, and package contents.
 
-Each provider workflow has one job and uses path filters on pull requests
-and pushes to both branches. Changes to a provider implementation or resolver
-run that provider's workflow; other Rust source, test fixtures, Cargo
-configuration, and emulator configuration conservatively run all three.
-Unrelated docs and benchmark changes do not trigger these workflows. Daily
-schedules and manual dispatch run the complete existing cloud suite without
-change filtering. GitHub manages Sqrzl as a service container; there are no
-result uploads or extra coordination jobs.
+| Workflow | Push to `main` | Pull request | Schedule |
+| --- | --- | --- | --- |
+| `ci.yml` | yes | every PR | nightly |
+| `qualification-cloud.yml` | | code changes | nightly |
+| `qualification-platforms.yml` | | code changes | weekly |
+| `qualification-package.yml` | | code changes | weekly |
+| `qualification-fuzz.yml` | | `fuzz/` changes | nightly |
+| benchmark workflows | | | per tier |
 
-These workflows use workflow-level path filters. Their checks must not be
-unconditionally required by branch protection: a path-filtered workflow can
-leave its required check pending for unrelated changes.
+Code changes means `crates/`, Cargo manifests, the lockfile, toolchain files, or
+the workflow itself. Every workflow can also be dispatched for a candidate.
 
-Promotion pull requests into `main` run CI, the applicable provider integrations,
-and GitHub-managed CodeQL.
-Reviewers verify that the PR head is this repository's `develop` branch.
-Documentation and packaging checks run in the tagged publish workflow.
+Record each qualification run against the same source SHA for release evidence; there is no aggregate release workflow.
+
+Path-filtered checks must not be unconditionally required by branch protection:
+a path-filtered workflow can leave its check pending for unrelated changes.
+GitHub-managed CodeQL runs alongside CI. Documentation and package checks are
+available before publication and are not deferred to the publish workflow.
 
 To check provider features independently when changing their dependencies:
 
@@ -138,28 +135,28 @@ input bytes (multi-key transactions, TTL, range deletes, snapshots, flushes,
 compactions, reopens, power-loss crashes) and checks every read against a
 `BTreeMap` model; the driver lives in `tests/support/differential.rs` and
 `tests/engine_differential.rs` runs it as a proptest with 256 cases
-(`PROPTEST_CASES` overrides) plus the corpus seeds. The manual **Release
-Qualification** workflow replays preserved failures, smokes every registered
-parser target for 30 seconds, and runs `engine_differential` for five minutes
-with AddressSanitizer, a 512-byte input bound and a 10-second per-input timeout.
-These are bounded checks, not a proof of exhaustive coverage. Inspect the
-execution/coverage progress and preserve failures and useful new corpus entries.
+(`PROPTEST_CASES` overrides) plus the corpus seeds. The **Fuzz Qualification**
+workflow replays preserved failures, smokes every registered parser target for
+30 seconds, and runs `engine_differential` for five minutes with AddressSanitizer,
+a 512-byte input bound, and a 10-second per-input timeout. These are bounded
+checks, not a proof of exhaustive coverage. Inspect execution/coverage progress
+and preserve failures and useful new corpus entries.
 
 An extra 30-, 60-, or 240-minute differential campaign can be selected with
-`extended_fuzz_minutes` in Release Qualification, or `extended_minutes` in
-**Fuzz Qualification**. It runs after the bounded checks with `-s none` for
-more history exploration and defaults to off. Longer campaigns are useful for
-storage/recovery changes and recent findings; a fixed four-hour duration is
-not a routine release gate. The weekly fuzz schedule runs the bounded checks.
+`extended_minutes` in **Fuzz Qualification**. It runs after the bounded checks
+with `-s none` for more history exploration and defaults to off. Longer
+campaigns are useful for storage/recovery changes and recent findings; a fixed
+four-hour duration is not a routine release gate. The weekly fuzz schedule runs
+the bounded checks.
 A finding is a `flea` with a regression test; the fuzzer is never left failing
 silently. See the [release checklist](../operations/release-checklist.md) for
 the manual workflow and artifact review.
 
 Sqrzl provider-engine tests require the `sqrzl-tests` feature. The
-provider integration workflows use GitHub-managed Sqrzl services and run tests
-through Cargo, without start, wait, or cleanup steps. Once selected,
-an unreachable emulator is a hard failure; there
-is no runtime skip that can be confused with a passing qualification.
+`qualification-cloud.yml` workflow uses a GitHub-managed Sqrzl service and runs
+the all-feature suite through Docker and Cargo. Once selected, an unreachable
+emulator is a hard failure; there is no runtime skip that can be confused with a
+passing qualification.
 The provider contract includes a zero-byte object PUT/HEAD/GET/DELETE lifecycle
 because empty authority documents occur in the WAL and metadata paths and some
 real providers require an explicit `Content-Length: 0`. Provider unit tests also
@@ -342,8 +339,9 @@ fn should_preserve_valid_prefix_given_truncated_wal_tail_when_recovering() {
 The [#808 regression inventory](wal-redesign-808.md) documents the named WAL
 audit baseline runner and its acceptance boundary. Its Sqrzl-only case,
 `predecessor-cache` in `tests/fault_injection/wal_authority_regressions.rs`, runs
-in `integration-s3.yml`; the baseline runner selects it with `--with-sqrzl`. All
-regressions are active in their Cargo targets, including unresolved failures.
+in `qualification-cloud.yml`; the baseline runner selects it with
+`--with-sqrzl`. All regressions are active in their Cargo targets, including
+unresolved failures.
 
 ## Watchdog contention qualification
 

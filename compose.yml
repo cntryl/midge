@@ -3,7 +3,7 @@ services:
   sqrzl:
     container_name: sqrzl
     hostname: sqrzl
-    image: ghcr.io/sqrzl/sqrzl-emulator:latest
+    image: ghcr.io/sqrzl/sqrzl:latest
     ports:
       - "9000:9000"
       - "9001:9001"

@@ -12,7 +12,9 @@ WORKDIR /workspace
 
 # Keep concurrent test linkers within ordinary development-builder memory.
 ENV CARGO_BUILD_JOBS=2 \
-    CARGO_INCREMENTAL=0
+    CARGO_INCREMENTAL=0 \
+    MIDGE_DISCOVERY_PROFILE=sqrzl \
+    SQRZL_SECRET_ACCESS_KEY=easy-peasy
 
 # Verify the crate in a clean Debian container.
 COPY . .
@@ -25,9 +27,13 @@ ARG MIDGE_DISCOVERY_SOURCE_DIRTY=true
 # Start the compose.yml Sqrzl fixture first and build with --network=host.
 # This disposable emulator credential matches that fixture, not a cloud account.
 # Failpoints are process-global, so the all-features suite must run serially.
-RUN SQRZL_SECRET_ACCESS_KEY=easy-peasy \
-    MIDGE_DISCOVERY_SOURCE_REVISION="${MIDGE_DISCOVERY_SOURCE_REVISION}" \
+# The Sqrzl profile exercises provider histories; fault_injection is test=false,
+# so run its cloud WAL takeover regression separately after the workspace suite.
+RUN MIDGE_DISCOVERY_SOURCE_REVISION="${MIDGE_DISCOVERY_SOURCE_REVISION}" \
     MIDGE_DISCOVERY_SOURCE_DIRTY="${MIDGE_DISCOVERY_SOURCE_DIRTY}" \
-    cargo test --workspace --all-features -- --test-threads=1
+    cargo test --locked --workspace --all-features -- --test-threads=1 \
+    && cargo test --locked --test fault_injection --features failpoints,sqrzl-tests \
+        wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache \
+        -- --exact --test-threads=1
 
 CMD ["bash"]

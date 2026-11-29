@@ -8,20 +8,20 @@ on:
         type: choice
         options: ["0", "30", "60", "240"]
         default: "0"
-  workflow_call:
-    inputs:
-      extended_minutes:
-        type: string
-        default: "0"
+  pull_request:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/qualification-fuzz.yml"
   schedule:
-    - cron: "23 4 * * 1"
+    - cron: "23 4 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: qualification-fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   bounded-smoke:
@@ -30,28 +30,21 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: 0
-      FUZZ_TOOLCHAIN: nightly-2026-07-01
-      RUSTUP_TOOLCHAIN: nightly-2026-07-01
+      RUSTUP_TOOLCHAIN: nightly
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned fuzz toolchain
+      - name: Install nightly fuzz toolchain
         run: |
-          rustup toolchain install "${FUZZ_TOOLCHAIN}" --profile minimal
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "fuzz"
-
-      - name: Record source and toolchain
-        run: |
-          mkdir -p fuzz/release-evidence
-          git rev-parse HEAD > fuzz/release-evidence/source.txt
-          rustc --version --verbose > fuzz/release-evidence/toolchain.txt
 
       - name: Build every fuzz target
         run: cargo fuzz build
@@ -81,30 +74,23 @@ jobs:
           cargo fuzz run intent_log_replay fuzz/timeout-regression-corpus -- -runs=2048 -timeout=10
 
       - name: Smoke every registered target with AddressSanitizer
-        shell: bash
         run: |
-          set -euo pipefail
-          cargo fuzz list > fuzz/release-evidence/targets.txt
-          test -s fuzz/release-evidence/targets.txt
-          while IFS= read -r target; do
-            args=(-max_total_time=30 -timeout=10)
-            if [ "$target" = engine_differential ]; then
-              args=(-max_len=512 -max_total_time=300 -timeout=10)
-            fi
-            cargo fuzz run "$target" -- "${args[@]}" 2>&1 | tee "fuzz/release-evidence/${target}.log"
-          done < fuzz/release-evidence/targets.txt
+          targets="$(cargo fuzz list)"
+          for target in $targets; do cargo fuzz run "$target" -- -max_total_time=30 -timeout=10; done
+
+      - name: Engine differential with AddressSanitizer
+        run: cargo fuzz run engine_differential -- -max_len=512 -max_total_time=300 -timeout=10
 
       - name: Preserve fuzz corpus and failure artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-qualification-${{ github.sha }}-${{ github.run_attempt }}
+          name: qualification-fuzz-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             fuzz/corpus
             fuzz/artifacts
             fuzz/timeout-seed-corpus
             fuzz/timeout-regression-corpus
-            fuzz/release-evidence
           if-no-files-found: ignore
           retention-days: 30
 
@@ -116,42 +102,25 @@ jobs:
     timeout-minutes: 330
     env:
       CARGO_INCREMENTAL: 0
-      RUSTUP_TOOLCHAIN: nightly-2026-07-01
+      RUSTUP_TOOLCHAIN: nightly
       CAMPAIGN_MINUTES: ${{ inputs.extended_minutes }}
     steps:
-      - name: Validate campaign duration
-        run: |
-          case "$CAMPAIGN_MINUTES" in
-            30|60|240) ;;
-            *) echo "Unsupported differential duration: $CAMPAIGN_MINUTES" >&2; exit 1 ;;
-          esac
       - uses: actions/checkout@v7
-      - name: Install pinned fuzz toolchain
+      - name: Install nightly fuzz toolchain
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: fuzz-release
-      - name: Record source and toolchain
-        run: |
-          mkdir -p fuzz/release-evidence
-          git rev-parse HEAD > fuzz/release-evidence/source.txt
-          rustc --version --verbose > fuzz/release-evidence/toolchain.txt
       - name: Run extended differential campaign
-        shell: bash
-        run: |
-          set -euo pipefail
-          date -u > fuzz/release-evidence/started.txt
-          cargo fuzz run -s none engine_differential -- -max_len=512 -max_total_time="$((CAMPAIGN_MINUTES * 60))" -timeout=10 2>&1 | tee fuzz/release-evidence/campaign.log
-          date -u > fuzz/release-evidence/finished.txt
-      - name: Preserve campaign evidence and corpus
+        run: cargo fuzz run -s none engine_differential -- -max_len=512 -max_total_time="$((CAMPAIGN_MINUTES * 60))" -timeout=10
+      - name: Preserve campaign corpus and failures
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: release-fuzz-${{ github.sha }}-${{ github.run_attempt }}
+          name: fuzz-campaign-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            fuzz/release-evidence
             fuzz/corpus
             fuzz/artifacts
           retention-days: 30

@@ -24,7 +24,7 @@ An iterator already exhausted or failed keeps its terminal state.
   and lease loss inside a synchronous read callback, including a row, missing
   SST error and end-of-range. This is a guard test, not native I/O scheduling.
 - `tests/cloud_provider_engine_qualification/authority_publication/read_fencing.rs`
-  uses native signed S3 against pinned Sqrzl with independent local caches. It
+  uses native signed S3 against the latest Sqrzl with independent local caches. It
   seeds strict acknowledged rows, confirms original SST PUT/GET success, freezes
   point/scan state, denies renewal transport, waits for real lease loss and lets
   a higher-epoch successor overwrite, flush and compact. Every original remote

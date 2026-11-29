@@ -5,7 +5,7 @@ The native regression in
 composes writer authority, immutable WAL upload, catalog publication, SST
 replacement, remote reclamation and cache-loss recovery. It addresses #757.
 
-Run the pinned local emulator and the fixture:
+Run the latest local Sqrzl emulator and the fixture:
 
 ```sh
 docker compose up -d sqrzl
@@ -15,7 +15,7 @@ SQRZL_SECRET_ACCESS_KEY=easy-peasy cargo test \
   -- --exact --nocapture
 ```
 
-The `integration-s3.yml` workflow includes it in the provider-engine suite.
+The `qualification-cloud.yml` workflow includes it in the provider-engine suite.
 `MIDGE_QUALIFICATION_ARTIFACT_DIR` overrides the default
 `crates/midge/target/authority-publication` receipt directory. Each case retains sanitized
 provider request observations, actual epochs/frontiers, the successor catalog,

@@ -1,4 +1,4 @@
-name: Run stress benchmark
+name: Benchmark Stress Workload
 
 on:
   workflow_call:
@@ -33,7 +33,7 @@ jobs:
         # Local workloads do not need an emulator.
         image: >-
           ${{
-            !endsWith(inputs.workload, '_local') && 'ghcr.io/sqrzl/sqrzl-emulator:latest'
+            !endsWith(inputs.workload, '_local') && 'ghcr.io/sqrzl/sqrzl:latest'
             || ''
           }}
         ports:
@@ -70,10 +70,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: bench-release-stress-soak
-
-      - name: Wait for Sqrzl readiness
-        if: ${{ !endsWith(inputs.workload, '_local') }}
-        run: curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 2 --max-time 5 http://127.0.0.1:9000/healthz
 
       - name: Run benchmarks
         run: cargo bench --locked --features stress-soak --bench "$BENCH_NAME" -- --workload "${BENCH_NAME}::${WORKLOAD_NAME}"

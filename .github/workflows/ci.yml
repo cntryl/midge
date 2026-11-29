@@ -2,13 +2,12 @@ name: CI
 
 on:
   workflow_dispatch:
-  workflow_call:
   schedule:
     - cron: "41 3 * * *"
   push:
-    branches: [develop, main]
+    branches: [main]
   pull_request:
-    branches: [develop, main]
+    branches: [main]
 
 permissions:
   contents: read
