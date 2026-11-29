@@ -49,8 +49,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic
 
-      - name: Build
-        run: cargo build --locked --workspace --all-targets --all-features
+      - name: Check
+        run: cargo check --locked --workspace --all-targets --all-features
 
   crate-tests:
     name: Tests (${{ matrix.package }})
