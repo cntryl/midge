@@ -266,6 +266,29 @@ mod tests {
     }
 
     #[test]
+    fn should_not_publish_staged_file_when_scope_was_cancelled() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("staged"), b"keep").unwrap();
+        let inner: Arc<dyn Fs> = Arc::new(crate::io::RealFs::new(directory.path()).unwrap());
+        let scope = active_scope();
+        let view = scope_fs(inner, scope.clone());
+        scope.cancel();
+
+        // Act
+        let result =
+            view.publish_immutable_if_absent(&FsPath::new("staged"), &FsPath::new("published"));
+
+        // Assert
+        assert!(matches!(result, Err(FsError::Timeout(_))));
+        assert_eq!(
+            std::fs::read(directory.path().join("staged")).unwrap(),
+            b"keep"
+        );
+        assert!(!directory.path().join("published").exists());
+    }
+
+    #[test]
     fn should_reject_reads_when_read_only_view_scope_was_cancelled() {
         // Arrange: a real file behind a scoped read-only view, opened while
         // the scope is still active.

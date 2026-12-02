@@ -8,6 +8,14 @@ use std::sync::mpsc;
 
 const BUDGET: Duration = Duration::from_secs(2);
 
+struct RevokedLock;
+
+impl FsLock for RevokedLock {
+    fn validate_held(&self) -> cntryl_midge_core::io::FsResult<()> {
+        Err(FsError::Io("native lock was revoked".into()))
+    }
+}
+
 #[test]
 fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock() {
     // Arrange: a predecessor has a committed lease and holds the mutation lock.
@@ -48,7 +56,8 @@ fn should_preserve_legacy_mutation_lock_when_native_guard_is_available() {
             },
         )
         .unwrap();
-    let legacy = FsLeaderStore::lock_contents("legacy", "legacy-owner", "old");
+    let legacy =
+        FsLeaderStore::lock_contents("legacy", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old");
     lock.write_at(0, bytes::Bytes::from(legacy.clone()))
         .unwrap();
     drop(lock);
@@ -83,6 +92,9 @@ fn should_preserve_existing_staged_file_when_lease_stage_collides() {
         .unwrap();
     drop(file);
     let store = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let native = fs
+        .try_lock_exclusive(&FsPath::new(LEADER_NATIVE_LOCK_FILE))
+        .unwrap();
 
     // Act
     let result = store.publish_native_lock(
@@ -91,6 +103,7 @@ fn should_preserve_existing_staged_file_when_lease_stage_collides() {
         &staged,
         &FsPath::new(LEADER_LOCK_FILE),
         Durability::Durable,
+        native.as_ref(),
     );
 
     // Assert
@@ -102,6 +115,87 @@ fn should_preserve_existing_staged_file_when_lease_stage_collides() {
         b"keep"
     );
     assert!(!fs.exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+}
+
+#[test]
+fn should_not_publish_lease_lock_when_native_guard_was_revoked() {
+    // Arrange: retain a process-owned native guard across a simulated crash.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let staged = FsPath::new("staged-lock");
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"partial"))
+        .unwrap();
+    drop(file);
+    let native = fs
+        .try_lock_exclusive(&FsPath::new(LEADER_NATIVE_LOCK_FILE))
+        .unwrap();
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+
+    // Act
+    let result = successor.publish_staged_lock(
+        &staged,
+        &FsPath::new(LEADER_LOCK_FILE),
+        Durability::Durable,
+        native.as_ref(),
+    );
+
+    // Assert
+    assert!(result.is_err());
+    assert!(!device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+    assert!(device.fs().exists(&staged).unwrap());
+}
+
+#[test]
+fn should_leave_owned_lock_when_native_guard_is_revoked_before_drop() {
+    // Arrange: the filesystem is still accessible but the native guard is no
+    // longer authoritative, so cleanup must not remove the lock name.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let path = FsPath::new(LEADER_LOCK_FILE);
+    let token = "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c";
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", token, "old")
+    );
+    let mut file = fs
+        .open(
+            &path,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from(payload.clone()))
+        .unwrap();
+    drop(file);
+    let guard = LockGuard::file(
+        &store,
+        token.to_string(),
+        path.clone(),
+        Durability::Durable,
+        Some(Box::new(RevokedLock)),
+    );
+
+    // Act
+    drop(guard);
+
+    // Assert
+    assert_eq!(store.read_lock_contents(&path).unwrap(), Some(payload));
 }
 
 #[test]
@@ -130,6 +224,67 @@ fn should_recover_when_lock_publication_succeeds_but_returns_an_error() {
 }
 
 #[test]
+fn should_recover_when_stage_write_fails_before_lock_publication() {
+    // Arrange: establish a committed predecessor before faulting the stage write.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let _ = device.inject(Fault {
+        op: FaultOp::Write,
+        path: String::new(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    assert!(first.acquire_lock("first").is_err());
+    assert!(!device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+
+    // Act: the process dies after the failed write, before publishing a lock.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert
+    assert!(acquired.epoch > previous.epoch);
+}
+
+#[test]
+fn should_recover_when_process_crashes_with_partial_unpublished_stage() {
+    // Arrange: a process has a committed epoch and dies with an unfinished
+    // staging file that was never linked to the shared lock name.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let staged = FsPath::new(".midge_leader.lock.interrupted.staged");
+    let fs = device.fs();
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"partial"))
+        .unwrap();
+
+    // Act
+    device.process_crash();
+    drop(file);
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert: an orphan stage cannot masquerade as the shared lock, and no
+    // unrelated file is deleted while establishing the new epoch.
+    assert!(acquired.epoch > previous.epoch);
+    assert!(device.fs().exists(&staged).unwrap());
+}
+
+#[test]
 fn should_recover_when_power_fails_after_lock_publication_is_synced() {
     // Arrange: start from a committed predecessor epoch, then interrupt the
     // directory sync immediately after it persisted the new lock name.
@@ -146,14 +301,18 @@ fn should_recover_when_power_fails_after_lock_publication_is_synced() {
     });
     assert!(first.acquire_lock("first").is_err());
 
-    // Act: lose the process and any uncommitted directory operations.
+    // Act: explore power-loss outcomes for the uncommitted directory operations.
     device.process_crash();
-    device.power_loss(0);
-    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
-    let acquired = successor.acquire_leadership("successor").unwrap();
+    for seed in 0..32 {
+        let fork = device.fork();
+        fork.power_loss(seed);
+        let successor =
+            FsLeaderStore::new(Arc::new(fork.fs()), super::super::LeaseClock::default());
+        let acquired = successor.acquire_leadership("successor").unwrap();
 
-    // Assert
-    assert!(acquired.epoch > previous.epoch);
+        // Assert
+        assert!(acquired.epoch > previous.epoch, "power-loss seed {seed}");
+    }
 }
 
 fn owner_store() -> (Arc<FsLeaderStore>, u64) {

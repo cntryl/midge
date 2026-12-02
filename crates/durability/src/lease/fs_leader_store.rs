@@ -519,17 +519,19 @@ impl FsLeaderStore {
             }
         };
         let owner_token = uuid::Uuid::new_v4().to_string();
-        let staged_path = FsPath::new(format!("{LEADER_LOCK_FILE}.{owner_token}.staged"));
+        let staged_path = FsPath::new(format!("{lock_path}.{owner_token}.staged"));
         let result = self.publish_native_lock(
             holder_id,
             &owner_token,
             &staged_path,
             &lock_path,
             durability,
+            native.as_ref(),
         );
         match result {
             Ok(()) => {
                 let guard = LockGuard::file(self, owner_token, lock_path, durability, Some(native));
+                guard.validate_native().map_err(LockAttemptError::Failed)?;
                 self.check_operation_scope("lease mutation lock admission")
                     .map_err(LockAttemptError::Failed)?;
                 Ok(guard)
@@ -549,6 +551,7 @@ impl FsLeaderStore {
         staged_path: &FsPath,
         lock_path: &FsPath,
         durability: Durability,
+        native: &dyn FsLock,
     ) -> Result<(), LockAttemptError> {
         let payload = format!(
             "{}{LEADER_NATIVE_LOCK_MARKER}\n",
@@ -576,7 +579,7 @@ impl FsLeaderStore {
             });
         drop(staged);
         let result = written.and_then(|()| {
-            self.publish_staged_lock(staged_path, lock_path, durability)?;
+            self.publish_staged_lock(staged_path, lock_path, durability, native)?;
             if durability == Durability::Durable {
                 self.cleanup_fs
                     .sync_dir(&FsPath::new("."), durability)
@@ -599,7 +602,9 @@ impl FsLeaderStore {
         staged_path: &FsPath,
         lock_path: &FsPath,
         durability: Durability,
+        native: &dyn FsLock,
     ) -> Result<(), LockAttemptError> {
+        Self::validate_native_mutation_lock(native)?;
         match self
             .cleanup_fs
             .publish_immutable_if_absent(staged_path, lock_path)
@@ -626,18 +631,29 @@ impl FsLeaderStore {
         }) else {
             return Err(LockAttemptError::Contended(lock_path.clone()));
         };
+        Self::validate_native_mutation_lock(native)?;
         if !self
             .remove_lock_if_owner(lock_path, token, durability)
             .map_err(LockAttemptError::Failed)?
         {
             return Err(LockAttemptError::Contended(lock_path.clone()));
         }
+        Self::validate_native_mutation_lock(native)?;
         self.cleanup_fs
             .publish_immutable_if_absent(staged_path, lock_path)
             .map_err(|error| match error {
                 FsError::AlreadyExists(_) => LockAttemptError::Contended(lock_path.clone()),
                 error => LockAttemptError::Failed(Self::fs_io_error("publish lease lock", error)),
             })
+    }
+
+    fn validate_native_mutation_lock(native: &dyn FsLock) -> Result<(), LockAttemptError> {
+        native.validate_held().map_err(|error| {
+            LockAttemptError::Failed(Self::fs_io_error(
+                "validate native lease mutation lock",
+                error,
+            ))
+        })
     }
 
     fn acquire_lock_at(
@@ -1033,7 +1049,21 @@ impl<'a> LockGuard<'a> {
         }
     }
 
+    fn validate_native(&self) -> Result<(), LeaseError> {
+        if let LockGuardKind::File {
+            _native: Some(native),
+            ..
+        } = &self.kind
+        {
+            native.validate_held().map_err(|error| {
+                FsLeaderStore::fs_io_error("validate native lease mutation lock", error)
+            })?;
+        }
+        Ok(())
+    }
+
     fn remove_file_lock_now(&self) -> Result<bool, LeaseError> {
+        self.validate_native()?;
         match &self.kind {
             LockGuardKind::File {
                 store,
@@ -1049,15 +1079,8 @@ impl<'a> LockGuard<'a> {
 
 impl Drop for LockGuard<'_> {
     fn drop(&mut self) {
-        if let LockGuardKind::File {
-            store,
-            owner_token,
-            lock_path,
-            durability,
-            ..
-        } = &self.kind
-        {
-            if let Err(error) = store.remove_lock_if_owner(lock_path, owner_token, *durability) {
+        if matches!(self.kind, LockGuardKind::File { .. }) {
+            if let Err(error) = self.remove_file_lock_now() {
                 tracing::warn!(%error, "failed to release lease lock");
             }
         }

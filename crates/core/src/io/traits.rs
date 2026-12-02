@@ -429,7 +429,8 @@ pub trait Fs: ReadFs {
     ///
     /// Returns `AlreadyExists` if `to` exists, `Unsupported` without changing
     /// either path when the backend cannot provide atomic no-replace
-    /// publication, or another filesystem error if publication fails.
+    /// publication, or another filesystem error. Other errors can be
+    /// indeterminate: the destination may already have been published.
     fn publish_immutable_if_absent(&self, _from: &FsPath, _to: &FsPath) -> FsResult<()> {
         Err(FsError::Unsupported(
             "atomic no-replace file publication is unavailable".into(),
