@@ -100,6 +100,12 @@ fn should_retain_replacement_when_unpublished_output_cleanup_consumes_original_g
         rx.recv().unwrap(),
         CloudEvent::Get { result: Ok(body), .. } if body == b"replacement"
     ));
+    // The completion adapter releases its reservation after forwarding the
+    // callback, so the receiver can observe completion before the thread exits.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while budget.used() != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
     assert_eq!(budget.used(), 0);
     Ok(())
 }
