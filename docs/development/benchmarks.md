@@ -106,24 +106,25 @@ Use these GitHub Actions workflows on Ubuntu runners:
 
 | Workflow | Workloads | Trigger |
 | --- | --- | --- |
-| **Benchmark Tiers 1-3** (`bench-tiers.yml`) | Select one tier or all three. One Cargo target per job. | Manual or daily |
-| **Benchmark Tier 4 Integration** (`bench-integration.yml`) | One full-engine scenario per job. | Manual or weekly |
-| **Benchmark Tier 5 Endurance** (`bench-endurance.yml`) | One sustained pressure workload per job. | Manual or weekly |
-| **Benchmark Tier 6 Soak** (`bench-soak.yml`) | One mixed local or cloud workload per job. | Manual or monthly |
+| **Benchmark Tiers 1-3** (`bench-tiers.yml`) | All three tiers, with one Cargo target per job. | Manual or daily |
+| **Benchmark Tier 4 Integration** (`bench-integration.yml`) | One full-engine scenario per job. | Manual or daily |
+| **Benchmark Tier 5 Endurance** (`bench-endurance.yml`) | One sustained pressure workload per job. | Manual or daily |
+| **Benchmark Tier 6 Soak** (`bench-soak.yml`) | One mixed local or cloud workload per job. | Manual or daily |
 | **Benchmark Source Overlay** (`bench-source-overlay.yml`) | Run a historical Tier 2 or Tier 4 benchmark source against another commit. | Manual |
 
-Manual dispatch defaults to `standard`. Scheduled Tiers 1–3, Integration, and Endurance runs use `standard`. Scheduled Soak uses `full`.
+Manual dispatch defaults to `standard`. All scheduled benchmark runs use `full`.
 
 | Profile | Tiers 1–3 native harness | Integration scenario | Endurance and Soak workload |
 | --- | --- | --- | --- |
 | `smoke` | `smoke` | Short window or complete system cycle | 60 seconds |
-| `standard` | `default` | 10 minutes | 10 minutes |
-| `full` | `lab` | 60 minutes | 60 minutes |
+| `standard` | `default` | 10-minute window where applicable | 10 minutes |
+| `full` | `lab` | 60-minute window where applicable | 60 minutes |
 
-Tier 2 and Tier 4 expose sample counts and an optional `require_quiet_env`
-measurement gate. Tier 1 and Tier 3 use their benchmark-defined sample counts.
-Tier 4 full runs and all Endurance and Soak profiles use one measured sample
-without native warmup.
+Tiers 1–3 use the native harness profile defaults, subject to individual
+benchmark settings. Integration uses one measured sample without native warmup
+for smoke and full, and five measured samples with one warmup for standard.
+All Endurance and Soak profiles also use one measured sample without native
+warmup.
 Existing Cargo target and workload names remain valid.
 
 For benchmarks with dedicated setup, use the direct procedures for
@@ -138,11 +139,20 @@ tier, target, and workload, then supply the benchmark file's commit SHA in
 `benchmark_ref`.
 
 YCSB, streaming and backpressure keep one engine through the selected measured
-window. Fixed-count system cases repeat complete bounded cycles, retaining each
-cycle's checks; their long-run clock includes setup and teardown and can exceed
-the window by the final cycle. Their SST footprint observations sum the final
-footprints of completed cycles. Smoke keeps the original timing boundaries and
-workload warmups.
+window. Profile-aware fixed-count system cases repeat complete bounded cycles,
+retaining each cycle's checks; their long-run clock includes setup and teardown
+and can exceed the window by the final cycle. Smoke keeps the original timing
+boundaries and workload warmups.
+
+Some integration diagnostics retain a fixed workload at every profile: the
+grandparent compaction cases, time-ordered ingest, cloud inventory recovery,
+and unflushed WAL replay. Their duration depends on the work performed, not the
+selected window. A single full-profile sample does not establish run-to-run
+variance; compare independent runs when assessing a performance change.
+
+Tier 5 divides its selected duration across its concurrency or family-count
+stages; Tier 6 runs one continuous stage. Sqrzl workloads exercise emulated
+provider protocols rather than live-provider capacity.
 
 Tiers 5 and 6 call the shared `bench-stress-workload.yml` workflow. Cloud
 workloads wait for the Sqrzl service container to report readiness.

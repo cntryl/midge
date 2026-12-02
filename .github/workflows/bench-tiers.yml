@@ -3,37 +3,17 @@ name: Benchmark Tiers 1-3
 on:
   workflow_dispatch:
     inputs:
-      tier:
-        description: Benchmark tier to run
-        type: choice
-        options: [all, tier1, tier2, tier3]
-        default: all
       profile:
         description: Measurement intensity (smoke, standard, full)
         type: choice
         options: [smoke, standard, full]
         default: standard
-      tier2_samples:
-        description: Tier 2 measured samples per workload
-        type: choice
-        options: ['5', '10']
-        default: "5"
-      tier2_warmup_samples:
-        description: Tier 2 warmup samples per workload
-        type: choice
-        options: ['1', '2']
-        default: "1"
-      require_quiet_env:
-        description: Fail on host noise when qualifying performance measurements
-        type: boolean
-        default: false
   schedule:
     - cron: "17 2 * * *"
 
 env:
   CARGO_INCREMENTAL: "0"
-  STRESS_PROFILE: ${{ inputs.profile == 'smoke' && 'smoke' || inputs.profile == 'full' && 'lab' || 'default' }}
-  STRESS_REQUIRE_QUIET_ENV: ${{ inputs.require_quiet_env && 'true' || 'false' }}
+  STRESS_PROFILE: ${{ inputs.profile == 'smoke' && 'smoke' || (inputs.profile || 'full') == 'full' && 'lab' || 'default' }}
   STRESS_OUTPUT_DIR: ${{ github.workspace }}/target/bench-reports/stress
   MIDGE_STRESS_ARTIFACT_DIR: ${{ github.workspace }}/target/bench-reports/midge-stress
 
@@ -46,9 +26,8 @@ concurrency:
 
 jobs:
   tier1:
-    if: github.event_name == 'schedule' || inputs.tier == 'all' || inputs.tier == 'tier1'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ (inputs.profile || 'full') == 'full' && 120 || 30 }}
 
     strategy:
       fail-fast: false
@@ -102,12 +81,8 @@ jobs:
           if-no-files-found: warn
 
   tier2:
-    if: github.event_name == 'schedule' || inputs.tier == 'all' || inputs.tier == 'tier2'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      STRESS_SAMPLES: ${{ inputs.tier2_samples || '5' }}
-      STRESS_WARMUP_SAMPLES: ${{ inputs.tier2_warmup_samples || '1' }}
+    timeout-minutes: ${{ (inputs.profile || 'full') == 'full' && 120 || 30 }}
 
     strategy:
       fail-fast: false
@@ -160,7 +135,7 @@ jobs:
           uptime
 
       - name: Run benchmark
-        run: cargo bench --locked -p '${{ matrix.package }}' --features '${{ matrix.features }}' --bench '${{ matrix.bench }}' -- --samples "$STRESS_SAMPLES" --warmup-samples "$STRESS_WARMUP_SAMPLES" --no-progress
+        run: cargo bench --locked -p '${{ matrix.package }}' --features '${{ matrix.features }}' --bench '${{ matrix.bench }}' -- --no-progress
 
       - name: Upload benchmark reports
         if: always()
@@ -171,9 +146,8 @@ jobs:
           if-no-files-found: warn
 
   tier3:
-    if: github.event_name == 'schedule' || inputs.tier == 'all' || inputs.tier == 'tier3'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ (inputs.profile || 'full') == 'full' && 120 || 30 }}
 
     strategy:
       fail-fast: false

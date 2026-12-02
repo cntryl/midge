@@ -29,23 +29,8 @@ on:
         description: Commit SHA supplying the benchmark source
         type: string
         required: true
-      samples:
-        description: Measured samples for Tier 2 and Tier 4; Tier 4 full uses one
-        type: choice
-        options: ['5', '10']
-        default: "5"
-      warmup_samples:
-        description: Warmup samples for Tier 2 and Tier 4; Tier 4 full uses none
-        type: choice
-        options: ['1', '2']
-        default: "1"
-      require_quiet_env:
-        description: Fail on host noise when qualifying performance measurements
-        type: boolean
-        default: false
 
 env:
-  STRESS_REQUIRE_QUIET_ENV: ${{ inputs.require_quiet_env && 'true' || 'false' }}
   STRESS_OUTPUT_DIR: ${{ github.workspace }}/target/bench-reports/stress
   MIDGE_STRESS_ARTIFACT_DIR: ${{ github.workspace }}/target/bench-reports/midge-stress
 
@@ -55,7 +40,7 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.tier == '2' && 30 || inputs.profile == 'standard' && 150 || 90 }}
+    timeout-minutes: ${{ inputs.tier == '2' && (inputs.profile == 'full' && 120 || 30) || inputs.profile == 'standard' && 150 || inputs.profile == 'full' && 120 || 90 }}
     env:
       CARGO_INCREMENTAL: "0"
       BENCHMARK_SOURCE_REF: ${{ inputs.benchmark_ref }}
@@ -111,7 +96,7 @@ jobs:
         if: inputs.tier == '2'
         env:
           STRESS_PROFILE: ${{ inputs.profile == 'smoke' && 'smoke' || inputs.profile == 'full' && 'lab' || 'default' }}
-        run: cargo bench --locked --workspace --features internal-testing --bench "$BENCH_NAME" -- --workload "${BENCH_NAME}::${WORKLOAD_NAME}" --samples '${{ inputs.samples }}' --warmup-samples '${{ inputs.warmup_samples }}' --no-progress
+        run: cargo bench --locked --workspace --features internal-testing --bench "$BENCH_NAME" -- --workload "${BENCH_NAME}::${WORKLOAD_NAME}" --no-progress
 
       - name: Run Tier 4 benchmark
         if: inputs.tier == '4'
@@ -120,9 +105,9 @@ jobs:
           MIDGE_BENCH_PROFILE: ${{ inputs.profile }}
           STRESS_PROFILE: smoke
           STRESS_SAMPLE_DURATION_MS: ${{ inputs.profile == 'smoke' && '10' || inputs.profile == 'full' && '3600000' || '600000' }}
-          STRESS_TIMEOUT_SECS: ${{ inputs.profile == 'standard' && '8100' || '4500' }}
-          STRESS_SAMPLES: ${{ inputs.profile == 'full' && '1' || inputs.samples }}
-          STRESS_WARMUP_SAMPLES: ${{ inputs.profile == 'full' && '0' || inputs.warmup_samples }}
+          STRESS_TIMEOUT_SECS: ${{ inputs.profile == 'standard' && '8100' || inputs.profile == 'full' && '5400' || '4500' }}
+          STRESS_SAMPLES: ${{ inputs.profile == 'standard' && '5' || '1' }}
+          STRESS_WARMUP_SAMPLES: ${{ inputs.profile == 'standard' && '1' || '0' }}
         run: cargo bench --locked --bench "$BENCH_NAME" -- --workload "${BENCH_NAME}::${WORKLOAD_NAME}" --samples "$STRESS_SAMPLES" --warmup-samples "$STRESS_WARMUP_SAMPLES" --no-progress
 
       - name: Upload benchmark reports
