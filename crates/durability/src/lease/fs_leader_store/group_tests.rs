@@ -16,6 +16,25 @@ impl FsLock for RevokedLock {
     }
 }
 
+struct RevokedAfterChecks {
+    checks: std::sync::atomic::AtomicUsize,
+    allowed: usize,
+}
+
+impl FsLock for RevokedAfterChecks {
+    fn validate_held(&self) -> cntryl_midge_core::io::FsResult<()> {
+        if self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            < self.allowed
+        {
+            Ok(())
+        } else {
+            Err(FsError::Io("native lock was revoked".into()))
+        }
+    }
+}
+
 #[test]
 fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock() {
     // Arrange: a predecessor has a committed lease and holds the mutation lock.
@@ -196,6 +215,93 @@ fn should_leave_owned_lock_when_native_guard_is_revoked_before_drop() {
 
     // Assert
     assert_eq!(store.read_lock_contents(&path).unwrap(), Some(payload));
+}
+
+#[test]
+fn should_preserve_existing_lock_when_native_guard_is_revoked_before_cleanup() {
+    // Arrange: an existing new-protocol lock has a valid token, but the
+    // caller's native guard is revoked after the initial publication attempt.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let existing = FsPath::new(LEADER_LOCK_FILE);
+    let staged = FsPath::new("staged");
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old")
+    );
+    for (path, bytes) in [
+        (&existing, payload.as_bytes()),
+        (&staged, b"replacement".as_slice()),
+    ] {
+        let mut file = fs
+            .open(
+                path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        file.write_at(0, bytes::Bytes::copy_from_slice(bytes))
+            .unwrap();
+    }
+    let native = RevokedAfterChecks {
+        checks: std::sync::atomic::AtomicUsize::new(0),
+        allowed: 1,
+    };
+
+    // Act
+    let result = store.publish_staged_lock(&staged, &existing, Durability::Durable, &native);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(store.read_lock_contents(&existing).unwrap(), Some(payload));
+}
+
+#[test]
+fn should_not_publish_replacement_when_native_guard_is_revoked_after_cleanup() {
+    // Arrange: the guard is valid through removal of the marked old lock and
+    // is revoked before the replacement can be published.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let existing = FsPath::new(LEADER_LOCK_FILE);
+    let staged = FsPath::new("staged");
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old")
+    );
+    for (path, bytes) in [
+        (&existing, payload.as_bytes()),
+        (&staged, b"replacement".as_slice()),
+    ] {
+        let mut file = fs
+            .open(
+                path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        file.write_at(0, bytes::Bytes::copy_from_slice(bytes))
+            .unwrap();
+    }
+    let native = RevokedAfterChecks {
+        checks: std::sync::atomic::AtomicUsize::new(0),
+        allowed: 2,
+    };
+
+    // Act
+    let result = store.publish_staged_lock(&staged, &existing, Durability::Durable, &native);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(!fs.exists(&existing).unwrap());
+    assert!(fs.exists(&staged).unwrap());
 }
 
 #[test]
