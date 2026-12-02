@@ -84,6 +84,10 @@ impl Fs for TransientReadFs {
     fn sync_dir(&self, path: &FsPath, durability: Durability) -> FsResult<()> {
         self.inner.sync_dir(path, durability)
     }
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        self.inner.publish_immutable_if_absent(from, to)
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         self.inner.rename_atomic(from, to)
     }

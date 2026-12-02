@@ -3,10 +3,423 @@
 use super::*;
 use crate::lease::scoped_leader_store;
 use cntryl_midge_core::common::{DeadlineScope, OperationDeadline};
-use cntryl_midge_core::io::MockFs;
+use cntryl_midge_core::io::{MockFs, ReadFs};
 use std::sync::mpsc;
 
 const BUDGET: Duration = Duration::from_secs(2);
+
+struct RevokedLock;
+
+impl FsLock for RevokedLock {
+    fn validate_held(&self) -> cntryl_midge_core::io::FsResult<()> {
+        Err(FsError::Io("native lock was revoked".into()))
+    }
+}
+
+struct RevokedAfterChecks {
+    checks: std::sync::atomic::AtomicUsize,
+    allowed: usize,
+}
+
+impl FsLock for RevokedAfterChecks {
+    fn validate_held(&self) -> cntryl_midge_core::io::FsResult<()> {
+        if self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            < self.allowed
+        {
+            Ok(())
+        } else {
+            Err(FsError::Io("native lock was revoked".into()))
+        }
+    }
+}
+
+#[test]
+fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock() {
+    // Arrange: a predecessor has a committed lease and holds the mutation lock.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let predecessor =
+        FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = predecessor.acquire_leadership("writer").unwrap();
+    let guard = predecessor.acquire_lock("writer").unwrap();
+
+    // Act: the process dies before its lock guard can remove the file.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor");
+
+    // Assert: the successor must advance the epoch; dropping the dead guard
+    // cannot remove any lock belonging to the successor.
+    assert!(acquired.unwrap().epoch > previous.epoch);
+    let successor_guard = successor.acquire_lock("successor").unwrap();
+    drop(guard);
+    assert!(device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+    drop(successor_guard);
+}
+
+#[test]
+fn should_preserve_legacy_mutation_lock_when_native_guard_is_available() {
+    // Arrange: a legacy writer may still be mutating while holding this file.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let path = FsPath::new(LEADER_LOCK_FILE);
+    let mut lock = fs
+        .open(
+            &path,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    let legacy =
+        FsLeaderStore::lock_contents("legacy", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old");
+    lock.write_at(0, bytes::Bytes::from(legacy.clone()))
+        .unwrap();
+    drop(lock);
+    let store = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+
+    // Act
+    let acquired = store.acquire_leadership("successor");
+
+    // Assert
+    assert!(matches!(acquired, Err(LeaseError::AcquisitionFailed(_))));
+    assert_eq!(store.read_lock_contents(&path).unwrap(), Some(legacy));
+}
+
+#[test]
+fn should_preserve_existing_staged_file_when_lease_stage_collides() {
+    // Arrange: an unrelated file already occupies the requested staging name.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let staged = FsPath::new("occupied.staged");
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"keep"))
+        .unwrap();
+    drop(file);
+    let store = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let native = fs
+        .try_lock_exclusive(&FsPath::new(LEADER_NATIVE_LOCK_FILE))
+        .unwrap();
+
+    // Act
+    let result = store.publish_native_lock(
+        "writer",
+        "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c",
+        &staged,
+        &FsPath::new(LEADER_LOCK_FILE),
+        Durability::Durable,
+        native.as_ref(),
+    );
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(
+        cntryl_midge_core::io::read_all(&fs, &staged)
+            .unwrap()
+            .as_ref(),
+        b"keep"
+    );
+    assert!(!fs.exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+}
+
+#[test]
+fn should_not_publish_lease_lock_when_native_guard_was_revoked() {
+    // Arrange: retain a process-owned native guard across a simulated crash.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let staged = FsPath::new("staged-lock");
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"partial"))
+        .unwrap();
+    drop(file);
+    let native = fs
+        .try_lock_exclusive(&FsPath::new(LEADER_NATIVE_LOCK_FILE))
+        .unwrap();
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+
+    // Act
+    let result = successor.publish_staged_lock(
+        &staged,
+        &FsPath::new(LEADER_LOCK_FILE),
+        Durability::Durable,
+        native.as_ref(),
+    );
+
+    // Assert
+    assert!(result.is_err());
+    assert!(!device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+    assert!(device.fs().exists(&staged).unwrap());
+}
+
+#[test]
+fn should_leave_owned_lock_when_native_guard_is_revoked_before_drop() {
+    // Arrange: the filesystem is still accessible but the native guard is no
+    // longer authoritative, so cleanup must not remove the lock name.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let path = FsPath::new(LEADER_LOCK_FILE);
+    let token = "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c";
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", token, "old")
+    );
+    let mut file = fs
+        .open(
+            &path,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from(payload.clone()))
+        .unwrap();
+    drop(file);
+    let guard = LockGuard::file(
+        &store,
+        token.to_string(),
+        path.clone(),
+        Durability::Durable,
+        Some(Box::new(RevokedLock)),
+    );
+
+    // Act
+    drop(guard);
+
+    // Assert
+    assert_eq!(store.read_lock_contents(&path).unwrap(), Some(payload));
+}
+
+#[test]
+fn should_preserve_existing_lock_when_native_guard_is_revoked_before_cleanup() {
+    // Arrange: an existing new-protocol lock has a valid token, but the
+    // caller's native guard is revoked after the initial publication attempt.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let existing = FsPath::new(LEADER_LOCK_FILE);
+    let staged = FsPath::new("staged");
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old")
+    );
+    for (path, bytes) in [
+        (&existing, payload.as_bytes()),
+        (&staged, b"replacement".as_slice()),
+    ] {
+        let mut file = fs
+            .open(
+                path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        file.write_at(0, bytes::Bytes::copy_from_slice(bytes))
+            .unwrap();
+    }
+    let native = RevokedAfterChecks {
+        checks: std::sync::atomic::AtomicUsize::new(0),
+        allowed: 1,
+    };
+
+    // Act
+    let result = store.publish_staged_lock(&staged, &existing, Durability::Durable, &native);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(store.read_lock_contents(&existing).unwrap(), Some(payload));
+}
+
+#[test]
+fn should_not_publish_replacement_when_native_guard_is_revoked_after_cleanup() {
+    // Arrange: the guard is valid through removal of the marked old lock and
+    // is revoked before the replacement can be published.
+    let fs = Arc::new(MockFs::new());
+    let store = FsLeaderStore::new(fs.clone(), super::super::LeaseClock::default());
+    let existing = FsPath::new(LEADER_LOCK_FILE);
+    let staged = FsPath::new("staged");
+    let payload = format!(
+        "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+        FsLeaderStore::lock_contents("writer", "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c", "old")
+    );
+    for (path, bytes) in [
+        (&existing, payload.as_bytes()),
+        (&staged, b"replacement".as_slice()),
+    ] {
+        let mut file = fs
+            .open(
+                path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        file.write_at(0, bytes::Bytes::copy_from_slice(bytes))
+            .unwrap();
+    }
+    let native = RevokedAfterChecks {
+        checks: std::sync::atomic::AtomicUsize::new(0),
+        allowed: 2,
+    };
+
+    // Act
+    let result = store.publish_staged_lock(&staged, &existing, Durability::Durable, &native);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(!fs.exists(&existing).unwrap());
+    assert!(fs.exists(&staged).unwrap());
+}
+
+#[test]
+fn should_recover_when_lock_publication_succeeds_but_returns_an_error() {
+    // Arrange: publication takes effect, but the first caller sees an error.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let _ = device.inject(Fault {
+        op: FaultOp::Publish,
+        path: LEADER_LOCK_FILE.to_string(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    assert!(first.acquire_leadership("first").is_err());
+
+    // Act: the failed process dies and a fresh process acquires the lease.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert
+    assert_eq!(acquired.epoch, 1);
+    assert_eq!(acquired.holder_id, "successor");
+}
+
+#[test]
+fn should_recover_when_stage_write_fails_before_lock_publication() {
+    // Arrange: establish a committed predecessor before faulting the stage write.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let _ = device.inject(Fault {
+        op: FaultOp::Write,
+        path: String::new(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    assert!(first.acquire_lock("first").is_err());
+    assert!(!device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+
+    // Act: the process dies after the failed write, before publishing a lock.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert
+    assert!(acquired.epoch > previous.epoch);
+}
+
+#[test]
+fn should_recover_when_process_crashes_with_partial_unpublished_stage() {
+    // Arrange: a process has a committed epoch and dies with an unfinished
+    // staging file that was never linked to the shared lock name.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let staged = FsPath::new(".midge_leader.lock.interrupted.staged");
+    let fs = device.fs();
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"partial"))
+        .unwrap();
+
+    // Act
+    device.process_crash();
+    drop(file);
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert: an orphan stage cannot masquerade as the shared lock, and no
+    // unrelated file is deleted while establishing the new epoch.
+    assert!(acquired.epoch > previous.epoch);
+    assert!(device.fs().exists(&staged).unwrap());
+}
+
+#[test]
+fn should_recover_when_power_fails_after_lock_publication_is_synced() {
+    // Arrange: start from a committed predecessor epoch, then interrupt the
+    // directory sync immediately after it persisted the new lock name.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let _ = device.inject(Fault {
+        op: FaultOp::SyncDir,
+        path: String::new(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    assert!(first.acquire_lock("first").is_err());
+
+    // Act: explore power-loss outcomes for the uncommitted directory operations.
+    device.process_crash();
+    for seed in 0..32 {
+        let fork = device.fork();
+        fork.power_loss(seed);
+        let successor =
+            FsLeaderStore::new(Arc::new(fork.fs()), super::super::LeaseClock::default());
+        let acquired = successor.acquire_leadership("successor").unwrap();
+
+        // Assert
+        assert!(acquired.epoch > previous.epoch, "power-loss seed {seed}");
+    }
+}
 
 fn owner_store() -> (Arc<FsLeaderStore>, u64) {
     let store = Arc::new(FsLeaderStore::new(

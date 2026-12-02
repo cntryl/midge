@@ -166,6 +166,12 @@ impl Fs for ScopedFs<dyn Fs> {
         })
     }
 
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        checked(&self.scope, "filesystem immutable publication", || {
+            self.inner.publish_immutable_if_absent(from, to)
+        })
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         checked(&self.scope, "filesystem rename", || {
             self.inner.rename_atomic(from, to)
@@ -257,6 +263,29 @@ mod tests {
         // Assert: cancellation prevents calling the create operation at all.
         assert!(matches!(result, Err(FsError::Timeout(_))));
         assert!(!directory.path().join("cancelled.wal").exists());
+    }
+
+    #[test]
+    fn should_not_publish_staged_file_when_scope_was_cancelled() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("staged"), b"keep").unwrap();
+        let inner: Arc<dyn Fs> = Arc::new(crate::io::RealFs::new(directory.path()).unwrap());
+        let scope = active_scope();
+        let view = scope_fs(inner, scope.clone());
+        scope.cancel();
+
+        // Act
+        let result =
+            view.publish_immutable_if_absent(&FsPath::new("staged"), &FsPath::new("published"));
+
+        // Assert
+        assert!(matches!(result, Err(FsError::Timeout(_))));
+        assert_eq!(
+            std::fs::read(directory.path().join("staged")).unwrap(),
+            b"keep"
+        );
+        assert!(!directory.path().join("published").exists());
     }
 
     #[test]

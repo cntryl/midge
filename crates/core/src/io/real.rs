@@ -401,6 +401,21 @@ impl Fs for RealFs {
         }
     }
 
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        let from_full = self.full_path(from)?;
+        let to_full = self.full_path(to)?;
+        fs::hard_link(&from_full, &to_full).map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                FsError::Unsupported(format!(
+                    "publish immutable file {}: {error}",
+                    to_full.display()
+                ))
+            } else {
+                file_op_err("publish immutable file", &to_full, &error)
+            }
+        })
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         let from_full = self.full_path(from)?;
         let to_full = self.full_path(to)?;
