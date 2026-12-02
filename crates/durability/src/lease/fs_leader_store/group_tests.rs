@@ -3,7 +3,7 @@
 use super::*;
 use crate::lease::scoped_leader_store;
 use cntryl_midge_core::common::{DeadlineScope, OperationDeadline};
-use cntryl_midge_core::io::MockFs;
+use cntryl_midge_core::io::{MockFs, ReadFs};
 use std::sync::mpsc;
 
 const BUDGET: Duration = Duration::from_secs(2);
@@ -12,7 +12,8 @@ const BUDGET: Duration = Duration::from_secs(2);
 fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock() {
     // Arrange: a predecessor has a committed lease and holds the mutation lock.
     let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
-    let predecessor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let predecessor =
+        FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
     let previous = predecessor.acquire_leadership("writer").unwrap();
     let guard = predecessor.acquire_lock("writer").unwrap();
 
@@ -24,7 +25,135 @@ fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock(
     // Assert: the successor must advance the epoch; dropping the dead guard
     // cannot remove any lock belonging to the successor.
     assert!(acquired.unwrap().epoch > previous.epoch);
+    let successor_guard = successor.acquire_lock("successor").unwrap();
     drop(guard);
+    assert!(device.fs().exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+    drop(successor_guard);
+}
+
+#[test]
+fn should_preserve_legacy_mutation_lock_when_native_guard_is_available() {
+    // Arrange: a legacy writer may still be mutating while holding this file.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let path = FsPath::new(LEADER_LOCK_FILE);
+    let mut lock = fs
+        .open(
+            &path,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    let legacy = FsLeaderStore::lock_contents("legacy", "legacy-owner", "old");
+    lock.write_at(0, bytes::Bytes::from(legacy.clone()))
+        .unwrap();
+    drop(lock);
+    let store = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+
+    // Act
+    let acquired = store.acquire_leadership("successor");
+
+    // Assert
+    assert!(matches!(acquired, Err(LeaseError::AcquisitionFailed(_))));
+    assert_eq!(store.read_lock_contents(&path).unwrap(), Some(legacy));
+}
+
+#[test]
+fn should_preserve_existing_staged_file_when_lease_stage_collides() {
+    // Arrange: an unrelated file already occupies the requested staging name.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let fs = device.fs();
+    let staged = FsPath::new("occupied.staged");
+    let mut file = fs
+        .open(
+            &staged,
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes::Bytes::from_static(b"keep"))
+        .unwrap();
+    drop(file);
+    let store = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+
+    // Act
+    let result = store.publish_native_lock(
+        "writer",
+        "1bdab2d5-7f76-44c8-b9a4-fb38b6d6a03c",
+        &staged,
+        &FsPath::new(LEADER_LOCK_FILE),
+        Durability::Durable,
+    );
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(
+        cntryl_midge_core::io::read_all(&fs, &staged)
+            .unwrap()
+            .as_ref(),
+        b"keep"
+    );
+    assert!(!fs.exists(&FsPath::new(LEADER_LOCK_FILE)).unwrap());
+}
+
+#[test]
+fn should_recover_when_lock_publication_succeeds_but_returns_an_error() {
+    // Arrange: publication takes effect, but the first caller sees an error.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let _ = device.inject(Fault {
+        op: FaultOp::Publish,
+        path: LEADER_LOCK_FILE.to_string(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    assert!(first.acquire_leadership("first").is_err());
+
+    // Act: the failed process dies and a fresh process acquires the lease.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert
+    assert_eq!(acquired.epoch, 1);
+    assert_eq!(acquired.holder_id, "successor");
+}
+
+#[test]
+fn should_recover_when_power_fails_after_lock_publication_is_synced() {
+    // Arrange: start from a committed predecessor epoch, then interrupt the
+    // directory sync immediately after it persisted the new lock name.
+    use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let first = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = first.acquire_leadership("first").unwrap();
+    let _ = device.inject(Fault {
+        op: FaultOp::SyncDir,
+        path: String::new(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+    assert!(first.acquire_lock("first").is_err());
+
+    // Act: lose the process and any uncommitted directory operations.
+    device.process_crash();
+    device.power_loss(0);
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor").unwrap();
+
+    // Assert
+    assert!(acquired.epoch > previous.epoch);
 }
 
 fn owner_store() -> (Arc<FsLeaderStore>, u64) {

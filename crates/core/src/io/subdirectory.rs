@@ -144,6 +144,11 @@ impl Fs for Subdirectory {
         self.inner.sync_dir(&self.path(path)?, dur)
     }
 
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        self.inner
+            .publish_immutable_if_absent(&self.path(from)?, &self.path(to)?)
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         self.inner.rename_atomic(&self.path(from)?, &self.path(to)?)
     }

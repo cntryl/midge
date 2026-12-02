@@ -420,6 +420,22 @@ pub trait Fs: ReadFs {
 
     // --- Atomicity ---
 
+    /// Atomically publish an already-written immutable file only if `to` does
+    /// not exist. The caller must not modify `from` after publication; the two
+    /// names may refer to the same file. Directory durability is the caller's
+    /// responsibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AlreadyExists` if `to` exists, `Unsupported` without changing
+    /// either path when the backend cannot provide atomic no-replace
+    /// publication, or another filesystem error if publication fails.
+    fn publish_immutable_if_absent(&self, _from: &FsPath, _to: &FsPath) -> FsResult<()> {
+        Err(FsError::Unsupported(
+            "atomic no-replace file publication is unavailable".into(),
+        ))
+    }
+
     /// Atomic rename (same filesystem/volume)
     ///
     /// # Errors

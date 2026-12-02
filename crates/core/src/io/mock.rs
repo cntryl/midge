@@ -268,6 +268,19 @@ impl Fs for MockFs {
         Ok(())
     }
 
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        let mut files = self.files.lock();
+        let data = files
+            .get(&from.0)
+            .cloned()
+            .ok_or_else(|| FsError::NotFound(from.0.clone()))?;
+        if files.contains_key(&to.0) {
+            return Err(FsError::AlreadyExists(to.0.clone()));
+        }
+        files.insert(to.0.clone(), data);
+        Ok(())
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         let mut files = self.files.lock();
         if let Some(data) = files.remove(&from.0) {

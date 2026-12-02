@@ -166,6 +166,12 @@ impl Fs for ScopedFs<dyn Fs> {
         })
     }
 
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        checked(&self.scope, "filesystem immutable publication", || {
+            self.inner.publish_immutable_if_absent(from, to)
+        })
+    }
+
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         checked(&self.scope, "filesystem rename", || {
             self.inner.rename_atomic(from, to)

@@ -446,6 +446,8 @@ pub enum FaultOp {
     CreateDirAll,
     ListDir,
     Rename,
+    /// Publish a staged immutable file under a previously absent name.
+    Publish,
     RemoveFile,
     RemoveDirAll,
     /// `exists`, `metadata` and a handle's `len`.
@@ -1390,6 +1392,23 @@ impl Fs for CrashFs {
             }
             Ok(())
         })
+    }
+
+    fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
+        let from_parts = Self::parts(from)?;
+        let to_parts = Self::parts(to)?;
+        self.state()?
+            .faulted(FaultOp::Publish, &[&from.0, &to.0], |state| {
+                let source = state.lookup(&from_parts)?;
+                if state.is_directory(source) {
+                    return Err(FsError::Io(format!("is a directory: {}", from.0)));
+                }
+                let (parent, name) = state.parent(&to_parts)?;
+                if state.directory(parent)?.live.contains_key(&name) {
+                    return Err(FsError::AlreadyExists(to.0.clone()));
+                }
+                state.link(parent, &name, source)
+            })
     }
 
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {

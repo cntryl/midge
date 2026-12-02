@@ -63,6 +63,78 @@ fn sorted_entries(mut entries: Vec<DirEntry>) -> Vec<(String, bool)> {
 }
 
 #[test]
+fn should_publish_complete_file_without_replacing_existing_destination() {
+    for_each_backend(|backend, fs| {
+        // Arrange
+        write_file(fs, "staged", b"complete");
+        write_file(fs, "occupied", b"existing");
+
+        // Act
+        fs.publish_immutable_if_absent(&FsPath::new("staged"), &FsPath::new("published"))
+            .unwrap_or_else(|error| panic!("{backend}: publish: {error:?}"));
+        let collision =
+            fs.publish_immutable_if_absent(&FsPath::new("staged"), &FsPath::new("occupied"));
+
+        // Assert
+        assert_eq!(
+            super::read_all(fs, &FsPath::new("published"))
+                .unwrap()
+                .as_ref(),
+            b"complete",
+            "{backend}"
+        );
+        assert!(
+            matches!(collision, Err(FsError::AlreadyExists(_))),
+            "{backend}: {collision:?}"
+        );
+        assert_eq!(
+            super::read_all(fs, &FsPath::new("occupied"))
+                .unwrap()
+                .as_ref(),
+            b"existing",
+            "{backend}"
+        );
+    });
+}
+
+#[test]
+fn should_admit_only_one_publisher_when_destinations_race() {
+    for_each_backend(|backend, fs| {
+        // Arrange
+        write_file(fs, "first", b"first");
+        write_file(fs, "second", b"second");
+        let start = std::sync::Barrier::new(2);
+
+        // Act
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                fs.publish_immutable_if_absent(&FsPath::new("first"), &FsPath::new("winner"))
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                fs.publish_immutable_if_absent(&FsPath::new("second"), &FsPath::new("winner"))
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        // Assert
+        assert_ne!(
+            first.is_ok(),
+            second.is_ok(),
+            "{backend}: {first:?}, {second:?}"
+        );
+        let loser = if first.is_err() { first } else { second };
+        assert!(
+            matches!(loser, Err(FsError::AlreadyExists(_))),
+            "{backend}: {loser:?}"
+        );
+        let published = super::read_all(fs, &FsPath::new("winner")).unwrap();
+        assert!(published.as_ref() == b"first" || published.as_ref() == b"second");
+    });
+}
+
+#[test]
 fn should_return_not_found_when_opening_missing_file_without_create() {
     for_each_backend(|backend, fs| {
         // Arrange

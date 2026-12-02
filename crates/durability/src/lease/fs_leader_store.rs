@@ -29,6 +29,8 @@ use std::time::Duration;
 /// Well-known filename for the leader record.
 const LEADER_RECORD_FILE: &str = ".midge_leader";
 const LEADER_LOCK_FILE: &str = ".midge_leader.lock";
+const LEADER_NATIVE_LOCK_FILE: &str = ".midge_leader.native.v2.lock";
+const LEADER_NATIVE_LOCK_MARKER: &str = "protocol=midge-native-v2";
 const WRITER_EFFECT_LOCK_FILE: &str = ".midge_writer_effect.v2.lock";
 const WRITER_EFFECT_FALLBACK_LOCK_FILE: &str = ".midge_writer_effect.v2.fallback.lock";
 /// This permanent marker blocks older create-new fallback clients. It is not
@@ -309,6 +311,9 @@ impl FsLeaderStore {
                     std::thread::sleep(deadline.remaining().min(Duration::from_millis(1)));
                 }
                 Err(LockAttemptError::Failed(error)) => return Err(error),
+                Err(LockAttemptError::Unsupported) => {
+                    return Err(LeaseError::IoError("native lock is unsupported".into()));
+                }
             }
         }
     }
@@ -320,6 +325,9 @@ impl FsLeaderStore {
                 "another writer storage effect is in progress for holder {holder_id} at {path}"
             )),
             LockAttemptError::Failed(error) => error,
+            LockAttemptError::Unsupported => {
+                LeaseError::IoError("native lock is unsupported".into())
+            }
         })
     }
 
@@ -426,11 +434,14 @@ impl FsLeaderStore {
                     std::thread::sleep(deadline.remaining().min(Duration::from_millis(1)));
                 }
                 Err(LockAttemptError::Failed(error)) => return Err(error),
+                Err(LockAttemptError::Unsupported) => {
+                    return Err(LeaseError::IoError("native lock is unsupported".into()));
+                }
             }
         }
     }
 
-    fn try_acquire_lock_file(
+    fn try_acquire_legacy_lock_file(
         &self,
         holder_id: &str,
         lock_path: FsPath,
@@ -468,7 +479,7 @@ impl FsLeaderStore {
                         "failed to initialize {purpose} lock {lock_path}: {error}"
                     ))));
                 }
-                let guard = LockGuard::file(self, owner_token, lock_path, durability);
+                let guard = LockGuard::file(self, owner_token, lock_path, durability, None);
                 self.check_operation_scope("lease mutation lock admission")
                     .map_err(LockAttemptError::Failed)?;
                 Ok(guard)
@@ -479,6 +490,154 @@ impl FsLeaderStore {
                 error,
             ))),
         }
+    }
+
+    fn try_acquire_lock_file(
+        &self,
+        holder_id: &str,
+        lock_path: FsPath,
+        purpose: &str,
+        durability: Durability,
+    ) -> Result<LockGuard<'_>, LockAttemptError> {
+        self.check_operation_scope("lease mutation lock creation")
+            .map_err(LockAttemptError::Failed)?;
+        let native = match self
+            .cleanup_fs
+            .try_lock_exclusive(&FsPath::new(LEADER_NATIVE_LOCK_FILE))
+        {
+            Ok(lock) => lock,
+            Err(FsError::Unsupported(_)) => {
+                return self
+                    .try_acquire_legacy_lock_file(holder_id, lock_path, purpose, durability);
+            }
+            Err(FsError::AlreadyExists(_)) => return Err(LockAttemptError::Contended(lock_path)),
+            Err(error) => {
+                return Err(LockAttemptError::Failed(Self::fs_io_error(
+                    "failed to acquire native lease mutation lock",
+                    error,
+                )));
+            }
+        };
+        let owner_token = uuid::Uuid::new_v4().to_string();
+        let staged_path = FsPath::new(format!("{LEADER_LOCK_FILE}.{owner_token}.staged"));
+        let result = self.publish_native_lock(
+            holder_id,
+            &owner_token,
+            &staged_path,
+            &lock_path,
+            durability,
+        );
+        match result {
+            Ok(()) => {
+                let guard = LockGuard::file(self, owner_token, lock_path, durability, Some(native));
+                self.check_operation_scope("lease mutation lock admission")
+                    .map_err(LockAttemptError::Failed)?;
+                Ok(guard)
+            }
+            Err(LockAttemptError::Unsupported) => {
+                drop(native);
+                self.try_acquire_legacy_lock_file(holder_id, lock_path, purpose, durability)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn publish_native_lock(
+        &self,
+        holder_id: &str,
+        owner_token: &str,
+        staged_path: &FsPath,
+        lock_path: &FsPath,
+        durability: Durability,
+    ) -> Result<(), LockAttemptError> {
+        let payload = format!(
+            "{}{LEADER_NATIVE_LOCK_MARKER}\n",
+            Self::lock_contents(holder_id, owner_token, &self.clock.now().to_rfc3339())
+        );
+        let mut staged = self
+            .cleanup_fs
+            .open(
+                staged_path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: true,
+                    truncate: false,
+                },
+            )
+            .map_err(|error| {
+                LockAttemptError::Failed(Self::fs_io_error("stage lease lock", error))
+            })?;
+        let written = staged
+            .write_at(0, bytes::Bytes::from(payload))
+            .and_then(|()| staged.sync(durability))
+            .map_err(|error| {
+                LockAttemptError::Failed(Self::fs_io_error("write staged lease lock", error))
+            });
+        drop(staged);
+        let result = written.and_then(|()| {
+            self.publish_staged_lock(staged_path, lock_path, durability)?;
+            if durability == Durability::Durable {
+                self.cleanup_fs
+                    .sync_dir(&FsPath::new("."), durability)
+                    .map_err(|error| {
+                        LockAttemptError::Failed(Self::fs_io_error("persist lease lock", error))
+                    })?;
+            }
+            Ok(())
+        });
+        if let Err(error) = self.cleanup_fs.remove_file(staged_path) {
+            if !matches!(error, FsError::NotFound(_)) {
+                tracing::warn!(path = %staged_path, %error, "failed to remove staged lease lock");
+            }
+        }
+        result
+    }
+
+    fn publish_staged_lock(
+        &self,
+        staged_path: &FsPath,
+        lock_path: &FsPath,
+        durability: Durability,
+    ) -> Result<(), LockAttemptError> {
+        match self
+            .cleanup_fs
+            .publish_immutable_if_absent(staged_path, lock_path)
+        {
+            Ok(()) => return Ok(()),
+            Err(FsError::Unsupported(_)) => return Err(LockAttemptError::Unsupported),
+            Err(FsError::AlreadyExists(_)) => {}
+            Err(error) => {
+                return Err(LockAttemptError::Failed(Self::fs_io_error(
+                    "publish lease lock",
+                    error,
+                )))
+            }
+        }
+        let existing = self
+            .read_lock_contents(lock_path)
+            .map_err(LockAttemptError::Failed)?;
+        let Some(content) = existing else {
+            return Err(LockAttemptError::Contended(lock_path.clone()));
+        };
+        let Some(token) = Self::parse_lock_owner_token(&content).filter(|token| {
+            uuid::Uuid::parse_str(token).is_ok()
+                && content.lines().last() == Some(LEADER_NATIVE_LOCK_MARKER)
+        }) else {
+            return Err(LockAttemptError::Contended(lock_path.clone()));
+        };
+        if !self
+            .remove_lock_if_owner(lock_path, token, durability)
+            .map_err(LockAttemptError::Failed)?
+        {
+            return Err(LockAttemptError::Contended(lock_path.clone()));
+        }
+        self.cleanup_fs
+            .publish_immutable_if_absent(staged_path, lock_path)
+            .map_err(|error| match error {
+                FsError::AlreadyExists(_) => LockAttemptError::Contended(lock_path.clone()),
+                error => LockAttemptError::Failed(Self::fs_io_error("publish lease lock", error)),
+            })
     }
 
     fn acquire_lock_at(
@@ -493,6 +652,9 @@ impl FsLeaderStore {
                 "another {purpose} is in progress at {path}; automatic stale-lock removal is unsafe because filesystem renames are not cancellable"
             ))),
             Err(LockAttemptError::Failed(error)) => Err(error),
+            Err(LockAttemptError::Unsupported) => Err(LeaseError::IoError(
+                "atomic lease lock publication is unsupported".into(),
+            )),
         }
     }
 }
@@ -500,6 +662,7 @@ impl FsLeaderStore {
 enum LockAttemptError {
     Contended(FsPath),
     Failed(LeaseError),
+    Unsupported,
 }
 
 mod handoff;
@@ -793,6 +956,7 @@ enum LockGuardKind<'a> {
         owner_token: String,
         lock_path: FsPath,
         durability: Durability,
+        _native: Option<Box<dyn FsLock>>,
     },
     Filesystem {
         _lock: Box<dyn FsLock>,
@@ -848,6 +1012,7 @@ impl<'a> LockGuard<'a> {
         owner_token: String,
         lock_path: FsPath,
         durability: Durability,
+        native: Option<Box<dyn FsLock>>,
     ) -> Self {
         Self {
             kind: LockGuardKind::File {
@@ -855,6 +1020,7 @@ impl<'a> LockGuard<'a> {
                 owner_token,
                 lock_path,
                 durability,
+                _native: native,
             },
             transition: None,
         }
@@ -874,6 +1040,7 @@ impl<'a> LockGuard<'a> {
                 owner_token,
                 lock_path,
                 durability,
+                ..
             } => store.remove_lock_if_owner(lock_path, owner_token, *durability),
             LockGuardKind::Filesystem { .. } => Ok(false),
         }
@@ -887,6 +1054,7 @@ impl Drop for LockGuard<'_> {
             owner_token,
             lock_path,
             durability,
+            ..
         } = &self.kind
         {
             if let Err(error) = store.remove_lock_if_owner(lock_path, owner_token, *durability) {
