@@ -8,6 +8,25 @@ use std::sync::mpsc;
 
 const BUDGET: Duration = Duration::from_secs(2);
 
+#[test]
+fn should_acquire_new_epoch_when_process_crashes_with_initialized_mutation_lock() {
+    // Arrange: a predecessor has a committed lease and holds the mutation lock.
+    let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+    let predecessor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let previous = predecessor.acquire_leadership("writer").unwrap();
+    let guard = predecessor.acquire_lock("writer").unwrap();
+
+    // Act: the process dies before its lock guard can remove the file.
+    device.process_crash();
+    let successor = FsLeaderStore::new(Arc::new(device.fs()), super::super::LeaseClock::default());
+    let acquired = successor.acquire_leadership("successor");
+
+    // Assert: the successor must advance the epoch; dropping the dead guard
+    // cannot remove any lock belonging to the successor.
+    assert!(acquired.unwrap().epoch > previous.epoch);
+    drop(guard);
+}
+
 fn owner_store() -> (Arc<FsLeaderStore>, u64) {
     let store = Arc::new(FsLeaderStore::new(
         Arc::new(MockFs::new()),
