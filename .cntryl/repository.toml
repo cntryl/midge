@@ -32,6 +32,25 @@ forbidden_text = [
   "delete the lock file",
 ]
 
+[benchmarks]
+documentation = [
+  "docs/development/benchmarks.md",
+  "docs/development/checkpoint-write-amplification.md",
+  "docs/development/bounded-compaction-qualification.md",
+  "docs/development/hybrid-lag-provider-qualification.md",
+]
+workflow = ".github/workflows/bench-tiers.yml"
+additional_workflows = [
+  ".github/workflows/bench-integration.yml",
+  ".github/workflows/bench-endurance.yml",
+  ".github/workflows/bench-soak.yml",
+]
+
+[benchmarks.manual_targets]
+tier4_system_checkpoint_write_amplification = "Specialized checkpoint campaign"
+tier4_bounded_compaction_qualification = "Requires dedicated resource qualification"
+tier5_hybrid_durability_lag = "Provider-backed durability diagnostic"
+
 [module_sizes]
 warn_lines = 1200
 max_lines = 1600

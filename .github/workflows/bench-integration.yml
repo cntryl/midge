@@ -2,7 +2,7 @@ name: Benchmark Tier 4 Integration
 
 on:
   schedule:
-    - cron: "31 13 * * 4"
+    - cron: "31 13 * * *"
   workflow_dispatch:
     inputs:
       profile:
@@ -10,24 +10,9 @@ on:
         type: choice
         options: [smoke, standard, full]
         default: standard
-      samples:
-        description: Tier 4 measured samples per workload; full profile uses one
-        type: choice
-        options: ['5', '10']
-        default: "5"
-      warmup_samples:
-        description: Tier 4 warmup samples per workload; full profile uses none
-        type: choice
-        options: ['1', '2']
-        default: "1"
-      require_quiet_env:
-        description: Fail on host noise when qualifying performance measurements
-        type: boolean
-        default: false
 
 env:
   CARGO_INCREMENTAL: "0"
-  STRESS_REQUIRE_QUIET_ENV: ${{ inputs.require_quiet_env && 'true' || 'false' }}
   STRESS_OUTPUT_DIR: ${{ github.workspace }}/target/bench-reports/stress
   MIDGE_STRESS_ARTIFACT_DIR: ${{ github.workspace }}/target/bench-reports/midge-stress
 
@@ -41,7 +26,7 @@ concurrency:
 jobs:
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.profile || 'standard') == 'standard' && 150 || 90 }}
+    timeout-minutes: ${{ (inputs.profile || 'full') == 'standard' && 150 || (inputs.profile || 'full') == 'full' && 120 || 90 }}
 
     strategy:
       fail-fast: false
@@ -218,12 +203,12 @@ jobs:
 
     env:
       # Full runs fit one hour-long sample within a hosted job.
-      MIDGE_BENCH_PROFILE: ${{ inputs.profile || 'standard' }}
+      MIDGE_BENCH_PROFILE: ${{ inputs.profile || 'full' }}
       STRESS_PROFILE: smoke
-      STRESS_SAMPLE_DURATION_MS: ${{ inputs.profile == 'smoke' && '10' || inputs.profile == 'full' && '3600000' || '600000' }}
-      STRESS_TIMEOUT_SECS: ${{ (inputs.profile || 'standard') == 'standard' && '8100' || '4500' }}
-      STRESS_SAMPLES: ${{ inputs.profile == 'full' && '1' || inputs.samples || '5' }}
-      STRESS_WARMUP_SAMPLES: ${{ inputs.profile == 'full' && '0' || inputs.warmup_samples || '1' }}
+      STRESS_SAMPLE_DURATION_MS: ${{ inputs.profile == 'smoke' && '10' || (inputs.profile || 'full') == 'full' && '3600000' || '600000' }}
+      STRESS_TIMEOUT_SECS: ${{ (inputs.profile || 'full') == 'standard' && '8100' || (inputs.profile || 'full') == 'full' && '5400' || '4500' }}
+      STRESS_SAMPLES: ${{ (inputs.profile || 'full') == 'standard' && '5' || '1' }}
+      STRESS_WARMUP_SAMPLES: ${{ (inputs.profile || 'full') == 'standard' && '1' || '0' }}
 
     steps:
       - name: Checkout repository
