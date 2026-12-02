@@ -378,12 +378,21 @@ fn should_record_floor_on_idle_tail_when_delay_elapses() -> MidgeResult<()> {
     // Arrange
     const DELAY: Duration = Duration::from_millis(40);
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let mut event_loop = loop_with_floor(window(1024 * 1024, DELAY))?;
+    let mut event_loop = loop_with_floor(window(1024 * 1024, Duration::from_secs(60)))?;
     silence_batched_sync(&mut event_loop);
     commit_strict(&mut event_loop, 95_700, b"warmup");
+    std::thread::sleep(DELAY + Duration::from_millis(10));
     commit_strict(&mut event_loop, 95_701, b"idle-tail");
     let len = open_segment_len(&event_loop)?;
     let ledger_syncs = ledger_file_syncs(&event_loop);
+    assert_eq!(
+        event_loop.actors.wal_actor.unrecorded_floor_for_test(),
+        Some((event_loop.state.wal.open_segment(), len))
+    );
+    event_loop
+        .actors
+        .wal_actor
+        .set_sync_floor(Some(window(1024 * 1024, DELAY)));
 
     // Act: once the delay has elapsed one idle pass records the exact end.
     std::thread::sleep(DELAY + Duration::from_millis(40));
