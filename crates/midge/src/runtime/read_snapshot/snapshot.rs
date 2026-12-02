@@ -148,8 +148,8 @@ impl ReadSnapshot {
             return resources.reader_for(file_meta);
         }
 
-        let sst_path = self.sst_path_prefix.join(&file_meta.name);
-        let path_str = sst_path.to_string_lossy().to_string();
+        let path_str =
+            super::super::read_resources::sst_read_path(&self.sst_path_prefix, &file_meta.name);
         self.diagnostics.sst_metrics().record_reader_cache_miss();
         Ok(Arc::new(
             cntryl_midge_table::sst::fs::SstFileIo::open(&path_str, Arc::clone(&self.sst_fs))?

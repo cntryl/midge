@@ -12,12 +12,20 @@ use dashmap::DashMap;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod admission;
 use admission::{OpenAdmission, OpenAttempt};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+
+/// Build an SST filesystem key without leaking host-specific separators.
+pub(super) fn sst_read_path(prefix: &Path, name: &str) -> String {
+    prefix
+        .join(name)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
 
 pub(crate) struct ReadResources {
     sst_fs: Arc<dyn Fs>,
@@ -257,8 +265,7 @@ impl ReadResources {
         file_meta: &FileMeta,
         cache_key: ReaderCacheKey,
     ) -> MidgeResult<Arc<SstFileIo>> {
-        let sst_path = self.sst_path_prefix.join(&file_meta.name);
-        let path_str = sst_path.to_string_lossy().to_string();
+        let path_str = sst_read_path(&self.sst_path_prefix, &file_meta.name);
         let opened = loop {
             match SstFileIo::open_for_compaction(
                 &path_str,
@@ -415,6 +422,38 @@ mod tests {
             largest_seq: Some(7),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn should_read_sst_from_portable_filesystem_when_prefix_is_nested() -> MidgeResult<()> {
+        // Arrange: the writer publishes a portable key under the SST directory.
+        let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::new();
+        let root: Arc<dyn Fs> = Arc::new(device.fs());
+        let sst = cntryl_midge_core::io::subdirectory(Arc::clone(&root), "sst");
+        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(sst, 4096);
+        let mut writer = factory.create()?;
+        writer.add_with_meta(b"key", Some(b"value"), 7, EntryType::Put, None)?;
+        cntryl_midge_table::sst::fs::finish_writer_to_path(
+            writer,
+            std::path::Path::new("portable.sst"),
+        )?;
+        let meta = FileMeta {
+            name: "portable.sst".to_string(),
+            ..Default::default()
+        };
+        let resources =
+            ReadResources::new(root, PathBuf::from("sst"), 64 * 1024, CachePolicyType::Lru);
+
+        // Act: the production reader resolves the manifest name under the SST prefix.
+        let reader = resources.reader_for(&meta)?;
+
+        // Assert
+        assert!(matches!(
+            reader.get_state_at(b"key", u64::MAX)?,
+            cntryl_midge_core::types::KeyState::Value(value, 7, None, EntryType::Put)
+                if value.as_ref() == b"value"
+        ));
+        Ok(())
     }
 
     #[test]
