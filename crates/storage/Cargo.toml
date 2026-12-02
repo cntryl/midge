@@ -59,6 +59,9 @@ url = "2.5"
 urlencoding = { version = "2.1", optional = true }
 uuid = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+winapi.workspace = true
+
 [dev-dependencies]
 cntryl-midge-core = { workspace = true, features = ["internal-testing"] }
 tempfile.workspace = true
