@@ -45,7 +45,7 @@ pub(super) fn range_file_metadata(
 ) -> Result<StorageObjectMetadata, crate::StorageError> {
     #[cfg(windows)]
     {
-        windows::range_metadata(file)
+        super::windows::range_metadata(file)
     }
     #[cfg(not(windows))]
     {
