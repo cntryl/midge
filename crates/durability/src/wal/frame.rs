@@ -267,6 +267,40 @@ mod tests {
     }
 
     #[test]
+    fn should_classify_zeros_to_page_end_before_later_data_as_incomplete_tail() {
+        // Arrange: unsynced appends crossed a page boundary; the next page and
+        // the file size persisted but the old page's new tail did not.
+        let mut data = framed_put(b"a", 1);
+        let hole_start = data.len();
+        data.resize(4096, 0);
+        data.extend_from_slice(&framed_put(b"b", 2));
+
+        // Act
+        let step = step_at(&data, hole_start as u64, FrameLimits::default());
+
+        // Assert
+        assert!(step.err().is_some_and(|error| error.is_incomplete_tail()));
+    }
+
+    #[test]
+    fn should_classify_zeros_ending_inside_page_before_data_as_corrupt() {
+        // Arrange: the zero run stops short of the page boundary, so no
+        // page-granular writeback explains it.
+        let mut data = framed_put(b"a", 1);
+        let hole_start = data.len();
+        data.resize(4095, 0);
+        data.extend_from_slice(&framed_put(b"b", 2));
+
+        // Act
+        let step = step_at(&data, hole_start as u64, FrameLimits::default());
+
+        // Assert
+        // (The zero header frames an empty payload, which the record decoder
+        // rejects as corruption.)
+        assert!(!matches!(step, Err(error) if error.is_incomplete_tail()));
+    }
+
+    #[test]
     fn should_classify_overrun_that_hides_a_later_frame_as_corrupt() {
         // Arrange: a length that runs past EOF while a verified frame still
         // follows it would discard durable data if treated as a torn tail.
@@ -566,12 +600,25 @@ pub(crate) fn next_frame<S: FrameBytes>(
 
     let header = source.read(pos, header_len).map_err(FrameError::Corrupt)?;
     let payload_start = pos + header_len;
-    if header.iter().all(|byte| *byte == 0)
-        && zero_filled_to_end(source, payload_start, file_len, limits)?
-    {
-        return Err(FrameError::IncompleteTail(MidgeError::Corruption(format!(
-            "Zero-filled WAL tail at pos {pos} in {context}"
-        ))));
+    if header.iter().all(|byte| *byte == 0) {
+        if zero_filled_to_end(source, payload_start, file_len, limits)? {
+            return Err(FrameError::IncompleteTail(MidgeError::Corruption(format!(
+                "Zero-filled WAL tail at pos {pos} in {context}"
+            ))));
+        }
+        // Invariant that makes this safe to truncate at: bytes at or below the
+        // synced frontier are never behind such a hole, because fsync persists
+        // every earlier byte of the file. Recovery drops an incomplete tail
+        // only in the final active segment and only at or above the ledger's
+        // persisted sync floor (`open_tail_action`), so a hole below it fails
+        // instead. Cloud upload reads only sealed segments, whose footer sync
+        // precedes enqueue (`finish_cloud_seal_upload`), so no remote object
+        // or catalog entry holds bytes past a local hole.
+        if zeros_cover_rest_of_page(source, pos, file_len)? {
+            return Err(FrameError::IncompleteTail(MidgeError::Corruption(format!(
+                "Unwritten page tail at pos {pos} in {context}"
+            ))));
+        }
     }
 
     let (payload_len, expected_crc) = decode_frame_header(&header).map_err(FrameError::Corrupt)?;
@@ -621,6 +668,34 @@ pub(crate) fn next_frame<S: FrameBytes>(
         frame: VerifiedFrame { header, payload },
         next_pos: payload_end,
     })
+}
+
+/// Page size at which unsynced appended data reaches the device.
+const WRITEBACK_PAGE_BYTES: u64 = 4096;
+
+/// Whether the zeros at `pos` run through the end of the page `pos` lands in,
+/// with data after them.
+///
+/// Writeback is per page: unsynced appends that fill the tail of an allocated
+/// page and continue into a new one can persist the new page and the file
+/// size without the old page's new tail, which then reads as zeros. An fsync
+/// persists every earlier byte, so nothing behind such a hole was
+/// acknowledged. Callers accept this as a torn tail only for the final active
+/// segment, the one place unsynced appends can exist. A zero run that stops
+/// inside the page is not this shape.
+fn zeros_cover_rest_of_page<S: FrameBytes>(
+    source: &S,
+    pos: u64,
+    file_len: u64,
+) -> Result<bool, FrameError> {
+    let page_end = (pos / WRITEBACK_PAGE_BYTES + 1) * WRITEBACK_PAGE_BYTES;
+    if file_len <= page_end {
+        return Ok(false);
+    }
+    let hole = source
+        .read(pos, page_end - pos)
+        .map_err(FrameError::Corrupt)?;
+    Ok(hole.iter().all(|byte| *byte == 0))
 }
 
 /// Whether every byte from `pos` to the end (or the configured scan bound)
