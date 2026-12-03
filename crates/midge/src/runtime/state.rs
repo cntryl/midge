@@ -313,7 +313,23 @@ pub struct RecoveryStatus {
     /// resolved. The event loop reads this instead of matching the phrase
     /// "DDL authority is ambiguous" in an error message.
     pub ddl_authority_ambiguous: bool,
+    /// Families whose committed drop is visible in memory but absent from the
+    /// local journal. Reclamation would journal an edit that replay rejects.
+    pub unjournaled_family_drops: std::collections::BTreeSet<u32>,
     pub metadata: MetadataSync,
+}
+
+impl RecoveryStatus {
+    fn new(policy: cntryl_midge_durability::RecoveryPolicy, opened_in_salvage_mode: bool) -> Self {
+        Self {
+            policy,
+            opened_in_salvage_mode,
+            persistence_anomaly_detected: false,
+            ddl_authority_ambiguous: false,
+            unjournaled_family_drops: std::collections::BTreeSet::new(),
+            metadata: MetadataSync::Current,
+        }
+    }
 }
 
 /// Whether the in-memory manifest and intent log match disk.

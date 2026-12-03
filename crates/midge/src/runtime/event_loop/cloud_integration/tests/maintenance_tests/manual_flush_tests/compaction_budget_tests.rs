@@ -573,7 +573,12 @@ impl BudgetFixture {
             .drain_metadata_mirror_within(&OperationDeadline::from_budget(FIXTURE_WAIT))?;
         let uploads = self.backend.inner.get_uploads();
         assert!(
-            !self.el.actors.cloud_coordinator.metadata_mirror.is_running(),
+            !self
+                .el
+                .actors
+                .cloud_coordinator
+                .metadata_mirror
+                .is_running(),
             "authority baseline must follow every independently owned mirror"
         );
         let storage = self.el.actors.cloud_coordinator.hybrid_storage.clone();
