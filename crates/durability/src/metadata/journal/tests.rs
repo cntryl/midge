@@ -1667,3 +1667,121 @@ fn should_stop_at_durable_prefix_when_salvaging_a_damaged_final_marker_length() 
     assert_eq!(replay.edits.len(), 1);
     assert!(replay.corruption.is_some(), "salvage reports the damage");
 }
+
+/// One complete fsync marker record, as the writer appends after an edit.
+fn fsync_marker_record() -> Vec<u8> {
+    encode_journal_record(
+        FSYNC_MARKER_TYPE,
+        &FsyncMarker {
+            last_persisted_sequence: 3,
+            ts_millis: 0,
+        },
+    )
+    .expect("encode marker")
+}
+
+/// The journal of two durable edits, then `zeros` zero bytes, then `data_len`
+/// bytes of non-zero garbage, then each of `trailing` records.
+fn write_journal_with_zero_gap(
+    zeros: usize,
+    data_len: usize,
+    trailing: &[Vec<u8>],
+) -> tempfile::TempDir {
+    let (td, _) = write_two_durable_edits();
+    let mut bytes = std::fs::read(td.path().join(JOURNAL_FILE)).expect("read journal");
+    bytes.resize(bytes.len() + zeros, 0);
+    bytes.resize(bytes.len() + data_len, 0xAB);
+    for record in trailing {
+        bytes.extend_from_slice(record);
+    }
+    write_and_sync_test_journal(td.path(), &bytes);
+    td
+}
+
+fn page_tail_len() -> usize {
+    let (probe, _) = write_two_durable_edits();
+    let len = std::fs::metadata(probe.path().join(JOURNAL_FILE))
+        .expect("journal metadata")
+        .len();
+    4096 - usize::try_from(len).expect("journal length fits usize")
+}
+
+#[test]
+fn should_treat_unwritten_tail_of_page_before_later_page_as_torn_append_when_replaying() {
+    // Arrange: an unsynced append filled the rest of page 0 and continued into
+    // page 1. Power loss persisted page 1 and the file size but not page 0's
+    // new tail, which reads as zeros up to the page boundary.
+    let td = write_journal_with_zero_gap(page_tail_len(), 100, &[]);
+
+    // Act
+    let edits = replay_journal(td.path()).expect("an unwritten page tail is a torn append");
+
+    // Assert: both durable edits survive, nothing after them is applied.
+    assert_eq!(edits.len(), 2);
+}
+
+#[test]
+fn should_treat_unwritten_page_tail_as_torn_append_when_its_own_marker_persisted() {
+    // Arrange: the interrupted append's edit tail and its fsync marker both
+    // landed in page 1 and the marker ends the file.
+    let td = write_journal_with_zero_gap(page_tail_len(), 100, &[fsync_marker_record()]);
+
+    // Act
+    let edits = replay_journal(td.path()).expect("the unsynced append's marker is not durable");
+
+    // Assert
+    assert_eq!(edits.len(), 2);
+}
+
+#[test]
+fn should_reject_unwritten_page_tail_as_corruption_when_more_than_one_marker_follows() {
+    // Arrange: two verified markers behind the zeros prove durable data
+    // follows them.
+    let marker = fsync_marker_record();
+    let td = write_journal_with_zero_gap(page_tail_len(), 100, &[marker.clone(), marker]);
+
+    // Act
+    let result = replay_journal(td.path());
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(cntryl_midge_core::common::MidgeError::Corruption(_))
+    ));
+}
+
+#[test]
+fn should_reject_unwritten_page_tail_as_corruption_when_data_follows_the_marker() {
+    // Arrange: a marker that is not the last record cannot belong to a single
+    // interrupted append.
+    let td = write_journal_with_zero_gap(
+        page_tail_len(),
+        100,
+        &[fsync_marker_record(), vec![0xCD; 32]],
+    );
+
+    // Act
+    let result = replay_journal(td.path());
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(cntryl_midge_core::common::MidgeError::Corruption(_))
+    ));
+}
+
+#[test]
+fn should_reject_zero_region_ending_inside_page_before_data_as_corruption() {
+    // Arrange: the same shape, but the zero run stops short of the page
+    // boundary, so no page-granular writeback explains it.
+    let td = write_journal_with_zero_gap(page_tail_len() - 1, 100, &[]);
+
+    // Act
+    let result = replay_journal(td.path());
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(cntryl_midge_core::common::MidgeError::Corruption(_))
+    ));
+}
