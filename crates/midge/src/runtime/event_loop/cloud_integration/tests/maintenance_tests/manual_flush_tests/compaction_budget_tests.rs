@@ -31,6 +31,7 @@ const CALLER_BUDGET: Duration = Duration::from_secs(5);
 const PROVIDER_CAP: Duration = Duration::from_secs(8);
 const FIXTURE_WAIT: Duration = Duration::from_secs(8);
 const MANUAL_REQUEST: u64 = 92_400;
+const COMMITTED_POINTER_KEY: &str = "metadata/committed-pointer.v1";
 
 #[derive(Clone, Copy, Debug)]
 struct MetadataHold {
@@ -62,6 +63,11 @@ struct CasEvidence {
     lease_after: Vec<u8>,
 }
 
+struct HeldRetentionRead {
+    callback: CloudCallback,
+    event: CloudEvent,
+}
+
 #[derive(Default)]
 struct PhasedMetadataBackend {
     inner: MockCloudBackend,
@@ -70,6 +76,7 @@ struct PhasedMetadataBackend {
     observations: Mutex<Vec<MetadataIoEvidence>>,
     cas_hold: Mutex<Option<Instant>>,
     cas_writes: Mutex<Vec<CasEvidence>>,
+    retention_read: Mutex<Option<crossbeam::channel::Sender<HeldRetentionRead>>>,
 }
 
 impl PhasedMetadataBackend {
@@ -100,7 +107,7 @@ impl PhasedMetadataBackend {
         callback: CloudCallback,
     ) {
         if key.starts_with("manifest/")
-            || (key.starts_with("metadata/") && key != "metadata/committed-pointer.v1")
+            || (key.starts_with("metadata/") && key != COMMITTED_POINTER_KEY)
         {
             if let Some(hold) = self.hold.lock().unwrap().take() {
                 self.held_metadata_put(key, data, headers, &callback, hold);
@@ -112,7 +119,7 @@ impl PhasedMetadataBackend {
                 .eq_ignore_ascii_case("if-match")
                 .then(|| value.clone())
         });
-        let hold = if key == "metadata/committed-pointer.v1" && condition.is_some() {
+        let hold = if key == COMMITTED_POINTER_KEY && condition.is_some() {
             self.cas_hold.lock().unwrap().take()
         } else {
             None
@@ -218,6 +225,19 @@ impl PhasedMetadataBackend {
             .recv_timeout(PROVIDER_CAP)
             .expect("actual delegated metadata read");
         let _ = timeout;
+        if key == COMMITTED_POINTER_KEY
+            && std::thread::current().name() == Some("midge-metadata-mirror")
+        {
+            if let Some(entered) = self.retention_read.lock().unwrap().take() {
+                // Transfer the real provider result without completing the
+                // worker's read. Dropping the callback also unblocks teardown.
+                let _ = entered.send(HeldRetentionRead {
+                    callback: callback.clone(),
+                    event,
+                });
+                return;
+            }
+        }
         // Forward the unchanged real result. Production checks the absolute
         // deadline after synchronous submission before crediting a late reply.
         let _ = callback.send(event);
@@ -539,20 +559,69 @@ impl BudgetFixture {
                 }
                 Err(crossbeam::channel::TryRecvError::Empty) => {}
             }
-            // Preserve actual dispatch/fairness ordering. A retirement turn
-            // can own the publication gate after phase three; the next manual
-            // turn completes only after its genuine storage events are drained.
-            while let Ok(message) = self.compute.try_recv() {
-                self.el.process_one(message, &messages);
-            }
-            if let Some(message) = self.el.routing.pending_msg.take() {
-                self.el.process_restored_one(message, &messages);
-            }
-            self.el.run_request_fairness_slot();
+            self.drive_settlement_turn(&messages);
             if Instant::now() >= until {
                 return Err(crossbeam::channel::RecvTimeoutError::Timeout);
             }
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn drive_settlement_turn(&mut self, messages: &crossbeam::channel::Receiver<RuntimeMsg>) {
+        // Dispatch restored control work before offering a background turn.
+        while let Ok(message) = self.compute.try_recv() {
+            self.el.process_one(message, messages);
+        }
+        if let Some(message) = self.el.routing.pending_msg.take() {
+            self.el.process_restored_one(message, messages);
+        }
+        self.el.run_request_fairness_slot();
+    }
+
+    fn reach_retention_read(
+        &mut self,
+        mut release_prune: controlled_storage::ProviderRelease,
+    ) -> HeldRetentionRead {
+        let (entered, read) = crossbeam::channel::bounded(1);
+        assert!(self
+            .backend
+            .retention_read
+            .lock()
+            .unwrap()
+            .replace(entered)
+            .is_none());
+        self.el.make_metadata_retention_due_for_test();
+        let (_, messages) = crossbeam::channel::unbounded();
+        self.drive_settlement_turn(&messages);
+        assert!(!self
+            .el
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .is_running());
+        release_prune.release();
+
+        // The dispatcher reaps the owner and retries the still-due retention
+        // timer. Observe that read before taking the manual reply, which the
+        // same turn may already have queued.
+        let deadline = OperationDeadline::from_budget(FIXTURE_WAIT);
+        loop {
+            self.drive_settlement_turn(&messages);
+            match read.recv_timeout(deadline.remaining().min(Duration::from_millis(1))) {
+                Ok(held) => {
+                    assert!(matches!(
+                        &held.event,
+                        CloudEvent::GetWithMetadata { key, result: Ok(_) }
+                            if key == COMMITTED_POINTER_KEY
+                    ));
+                    return held;
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) if !deadline.is_expired() => {}
+                Err(error) => panic!(
+                    "due retention did not read the committed pointer: {error}; {}",
+                    describe_settle_state(&self.el)
+                ),
+            }
         }
     }
 
@@ -566,9 +635,7 @@ impl BudgetFixture {
             .el
             .state
             .has_compaction_publication_intent(&inputs, &self.outputs));
-        // An independently scheduled retention mirror may still own its
-        // already authorized pointer commit when the caller settles. Let it
-        // finish under that authority so the baseline excludes it.
+        // Settle independently owned retention before taking the upload baseline.
         self.el
             .drain_metadata_mirror_within(&OperationDeadline::from_budget(FIXTURE_WAIT))?;
         let uploads = self.backend.inner.get_uploads();
@@ -722,6 +789,12 @@ fn complete_manual_case() -> MidgeResult<()> {
 fn complete_manual_case_with(retention_due: bool) -> MidgeResult<()> {
     // Arrange: actual remote metadata and compute fixture precede caller time.
     let mut fixture = BudgetFixture::new()?;
+    let retirement = if retention_due {
+        let (_, release, reached) = controlled_storage::install(&mut fixture.el, true, false)?;
+        Some((release, reached))
+    } else {
+        None
+    };
     let (started, response) = fixture.start_manual();
 
     // Act: drive only actual worker messages, including all three durable phases.
@@ -732,15 +805,19 @@ fn complete_manual_case_with(retention_due: bool) -> MidgeResult<()> {
     }
     let rows = fixture.exact_output_rows();
     let committed = fixture.committed_manifest();
-    if retention_due {
-        // Hold the retention mirror's immutable manifest PUT so it is still
-        // owned when the caller settles, as a slow host would leave it.
-        fixture.backend.arm(
-            CompactionPublishPhase::IntentCleared,
-            Instant::now() + Duration::from_millis(400),
+    let held = retirement.map(|(release, reached)| {
+        reached
+            .recv_timeout(FIXTURE_WAIT)
+            .expect("WAL retirement must hold its provider read after intent clear");
+        assert!(
+            response.is_empty(),
+            "the held retirement must precede the manual reply"
         );
-        fixture.el.make_metadata_retention_due_for_test();
-        fixture.el.run_request_fairness_slot();
+        fixture.reach_retention_read(release)
+    });
+    let outcome = fixture.drive_manual_response(&response);
+    let route_state = describe_settle_state(&fixture.el);
+    if let Some(held) = held {
         assert!(
             fixture
                 .el
@@ -748,11 +825,12 @@ fn complete_manual_case_with(retention_due: bool) -> MidgeResult<()> {
                 .cloud_coordinator
                 .metadata_mirror
                 .is_running(),
-            "retention mirror must still own its held metadata PUT"
+            "the retention read must still be in flight at caller settlement"
         );
+        held.callback
+            .send(held.event)
+            .expect("release retention read");
     }
-    let outcome = fixture.drive_manual_response(&response);
-    let route_state = describe_settle_state(&fixture.el);
     fixture.drain_retired_inputs_after_clear()?;
     fixture.el.actors.gc_actor.shutdown_workers();
     let input_retired: Vec<_> = fixture
