@@ -11,6 +11,26 @@ compatibility and recovery tests, and keep a verified application-level
 backup before changing binaries. Use the applicable release transition below
 before upgrading an existing database.
 
+## 0.7.0 to 0.8.0
+
+Stop writers, complete `engine.shutdown(timeout)`, and preserve the database
+and any cloud prefix before replacing the binary or dependency. Existing
+FORMAT 9 and FORMAT 10 databases open without a format migration.
+
+Applications using `telemetry` or `telemetry-otlp` can keep those feature names
+or switch to `otel`. Configure the subscriber, tracer and meter providers,
+and any exporters in the host before opening the engine. For OTLP, install the
+exporter through the host's OpenTelemetry SDK, move the endpoint to its
+configuration, set sampling on the tracer provider, and shut down the providers
+when the host exits. See the
+[OpenTelemetry guide](opentelemetry.md).
+
+Rollback to 0.7.0 is supported with constraints. If the 0.8.0 writer crashed,
+reopen with 0.8.0 and let recovery complete before downgrading. Then stop the
+writer cleanly, replace the binary or dependency, and restore the previous
+application telemetry configuration. If recovery fails, restore a verified
+backup instead of attempting recovery with 0.7.0.
+
 ## 0.5.3 to 0.6.0
 
 An existing FORMAT 9 database opens under 0.6.0 without migration. The default

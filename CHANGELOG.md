@@ -9,10 +9,37 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Added
 
 - `EngineApi`, `TransactionApi`, `EngineAdministration` and `TransactionConditions` traits, implemented by `Engine` and `Transaction`, so consumers can substitute a test double. `ErasedEngine` adapts any implementation to the object-safe `DynEngine` for runtime selection, and `ScanIterator::from_iter` lets alternative transactions return scans. Existing code is unaffected.
 - `PreparedReplacement::cancel(timeout)` confirms that an abandoned handoff attempt is terminal, so the next higher-generation candidate can prepare immediately instead of waiting for the attempt to expire (#1187).
+
+### Changed
+
+- The opt-in `otel` feature emits OpenTelemetry spans and metrics. The
+  `telemetry` and `telemetry-otlp` aliases still enable instrumentation.
+  Applications configure their own subscriber, providers, and exporters
+  (#1200). See the [OpenTelemetry guide](docs/operations/opentelemetry.md).
+- Wake the runtime when a local WAL receipt completes to reduce acknowledgment
+  latency (#1197).
+
+### Fixed
+
+- Recover page-granular torn appends at the end of the active manifest
+  journal and WAL segment (#1191, #1192).
+- Recover atomically published filesystem lease locks after a crash (#1188).
+- Keep admitted column-family drops replayable after the caller loses the
+  response (#1193).
+- Judge writer handoff attempt expiry using the lease clock (#1195).
+- Use portable SST paths for filesystem readers (#1185).
+
+### Compatibility and rollback
+
+- Rollback to 0.7.0 is supported with constraints. Stop the 0.8.0 writer
+  cleanly after recovery and restore the prior application's telemetry
+  configuration. See the [migration guide](docs/operations/migration-guide.md#070-to-080).
 
 ## [0.7.0] - 2026-11-28
 
@@ -809,7 +836,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/cntryl/midge/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/cntryl/midge/compare/v0.6.2...v0.7.0
 [0.6.1]: https://github.com/cntryl/midge/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/cntryl/midge/compare/v0.5.3...v0.6.0
 [0.3.0]: https://github.com/cntryl/midge/compare/v0.2.0...v0.3.0
