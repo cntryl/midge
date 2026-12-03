@@ -46,7 +46,13 @@ struct ScanLatencyObserver {
 }
 
 impl<'a> Iterator<'a> {
-    pub(crate) fn from_iter<I>(iterator: I, direction: Direction) -> Self
+    /// Wrap a fallible iterator with Midge's scan state and sticky error behavior.
+    ///
+    /// This also lets alternative [`TransactionApi`](crate::TransactionApi)
+    /// implementations provide scan results to generic consumers.
+    /// Midge does not reorder or validate the rows: the caller yields them in
+    /// key order for `direction`.
+    pub fn from_iter<I>(iterator: I, direction: Direction) -> Self
     where
         I: std::iter::Iterator<Item = MidgeResult<(Bytes, Bytes)>> + 'a,
     {

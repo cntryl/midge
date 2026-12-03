@@ -192,6 +192,18 @@ impl RuntimeHandle {
             .register_while_acquired(snapshot_id, sequence, pinned_sst_names)
     }
 
+    /// Queue at most one snapshot-release GC retry. A burst of releases while
+    /// the event loop is busy would otherwise fill the bounded queue and make
+    /// unrelated requests (DDL, writes) fail with `WriteStall`.
+    fn queue_gc_retry(&self) {
+        if !self.snapshot_pins.claim_gc_retry_slot() {
+            return;
+        }
+        if self.msg_tx.try_send(RuntimeMsg::RetryGc).is_err() {
+            self.snapshot_pins.begin_queued_gc_retry();
+        }
+    }
+
     pub(crate) fn unregister_snapshot_pin(&self, snapshot_id: u64) -> bool {
         let (removed, released_last_sst_pin) =
             self.snapshot_pins.unregister_with_gc_hint(snapshot_id);
@@ -199,7 +211,7 @@ impl RuntimeHandle {
             // Snapshot release must never block transaction drop, especially
             // after shutdown has entered Closing. Maintenance can retry GC on
             // its normal cadence if this bounded queue is currently full.
-            let _ = self.msg_tx.try_send(RuntimeMsg::RetryGc);
+            self.queue_gc_retry();
         }
         removed
     }
@@ -873,7 +885,7 @@ impl Drop for RuntimeSnapshotAcquisition<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         if self.handle.snapshot_pins.take_gc_deferred() {
-            let _ = self.handle.msg_tx.try_send(RuntimeMsg::RetryGc);
+            self.handle.queue_gc_retry();
         }
     }
 }

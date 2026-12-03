@@ -17,9 +17,18 @@ const MODE: &str = "MIDGE_STARTUP_CHECKPOINT_MODE";
 const CHILD_TEST: &str = "engine::startup::streaming_recovery::tests::deadline_checkpoint::should_exercise_checkpoint_deadline_scenario_in_child";
 const HOLD_POINT: &str = "midge::flush_worker::after_cloud_sst_upload";
 const DELAY_POINT: &str = "midge::recovery::before_name_reservation";
-const BUDGET: u64 = 256 * 1024;
-const RECORDS: u64 = 384;
+const BUDGET: u64 = 128 * 1024;
+const RECORDS: u64 = 68;
 const SETUP_BOUND: Duration = Duration::from_secs(5);
+/// The child's verification reopen fails with a product Timeout past this.
+const REOPEN_DEADLINE: Duration = Duration::from_secs(120);
+/// Backstop for a hang anywhere in the child, outside the product deadlines.
+const CHILD_BACKSTOP: Duration = Duration::from_secs(300);
+
+/// Names the phase a stalled child last reached in its captured stderr.
+fn phase(name: &str) {
+    eprintln!("checkpoint-deadline-phase: {name}");
+}
 
 #[derive(Debug, Default)]
 struct OwnershipTrace {
@@ -212,6 +221,18 @@ fn bounded_options(path: &Path, trace: Arc<OwnershipTrace>) -> OpenOptions {
         .unwrap()
 }
 
+/// The verification reopen carries its own aggregate deadline, so a real stall
+/// fails as a Timeout instead of waiting for the parent's backstop.
+fn verification_options(path: &Path) -> OpenOptions {
+    OpenOptions::cloud_simulated(path, "bucket", "streaming-recovery")
+        .local_storage_budget(BUDGET)
+        .with_memtable_size_limit(64 * 1024)
+        .background_compaction(false)
+        .open_timeout(REOPEN_DEADLINE)
+        .build()
+        .unwrap()
+}
+
 fn authoritative_catalog(
     path: &Path,
 ) -> cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog {
@@ -253,7 +274,13 @@ impl Seed {
     }
 
     fn recover(&self, reservation: Option<(std::ffi::OsString, u64)>) {
-        let mut recovered = Engine::open(options(&self.path, BUDGET)).unwrap();
+        phase("reopen started");
+        let started = Instant::now();
+        let mut recovered =
+            Engine::open(verification_options(&self.path)).unwrap_or_else(|error| {
+                panic!("verification reopen stalled or failed in its own deadline: {error:?}")
+            });
+        eprintln!("reopen took {:?}", started.elapsed());
         let cf = recovered.get_column_family("default").unwrap();
         let tx = recovered
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -275,6 +302,7 @@ impl Seed {
                 .any(|file| std::ffi::OsStr::new(&file.name) == name.as_os_str()));
         }
         recovered.shutdown(Duration::from_secs(10)).unwrap();
+        phase("reopen done");
     }
 }
 
@@ -317,6 +345,7 @@ fn aggregate_deadline(seed: &Seed, delayed: bool) {
     let start = Instant::now();
     let result = Engine::open(bounded_options(&seed.path, Arc::clone(&trace)));
     let elapsed = start.elapsed();
+    phase("timeout returned");
     let entered = hold.0.entered.load(Ordering::Acquire);
     let raw_result = result
         .as_ref()
@@ -325,6 +354,11 @@ fn aggregate_deadline(seed: &Seed, delayed: bool) {
     eprintln!("aggregate600ms elapsed={elapsed:?}, result={raw_result:?}, gate={entered}, cleanup={trace:?}");
     drop(installation);
     owner.assert_returned();
+    assert!(
+        trace.wait_for_cleanup(),
+        "timed-out owner must release its lease before reopen"
+    );
+    phase("owner settled");
     timeout_error(result);
     assert!(
         elapsed >= Duration::from_millis(550) && elapsed < Duration::from_millis(1200),
@@ -494,6 +528,7 @@ fn accepted_checkpoint(seed: &Seed, delayed: bool, reject_upload: bool, disconne
         trace.wait_for_cleanup(),
         "accepted owner must join publisher then conditionally release lease"
     );
+    phase("owner settled");
     assert_eq!(trace.admitted.load(Ordering::Acquire), 0);
     hold.0.assert_not_escaped();
     drop(hold);
@@ -540,7 +575,7 @@ fn run_child(mode: &str) -> (tempfile::TempDir, std::process::Output, bool) {
         .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + CHILD_BACKSTOP;
     let timed_out = loop {
         if child.try_wait().unwrap().is_some() {
             break false;

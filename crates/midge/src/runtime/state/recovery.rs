@@ -292,14 +292,10 @@ impl RuntimeState {
                 read_only: false,
                 persistence,
             },
-            recovery: RecoveryStatus {
-                policy: recovery_policy,
-                opened_in_salvage_mode: opened_in_salvage_mode
-                    || wal_recovery.opened_in_salvage_mode,
-                persistence_anomaly_detected: false,
-                ddl_authority_ambiguous: false,
-                metadata: super::MetadataSync::Current,
-            },
+            recovery: RecoveryStatus::new(
+                recovery_policy,
+                opened_in_salvage_mode || wal_recovery.opened_in_salvage_mode,
+            ),
             intent_log,
             next_flush_id: 1,
             writer_epoch: 0,
