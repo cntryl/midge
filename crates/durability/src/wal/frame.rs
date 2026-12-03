@@ -606,6 +606,14 @@ pub(crate) fn next_frame<S: FrameBytes>(
                 "Zero-filled WAL tail at pos {pos} in {context}"
             ))));
         }
+        // Invariant that makes this safe to truncate at: bytes at or below the
+        // synced frontier are never behind such a hole, because fsync persists
+        // every earlier byte of the file. Recovery drops an incomplete tail
+        // only in the final active segment and only at or above the ledger's
+        // persisted sync floor (`open_tail_action`), so a hole below it fails
+        // instead. Cloud upload reads only sealed segments, whose footer sync
+        // precedes enqueue (`finish_cloud_seal_upload`), so no remote object
+        // or catalog entry holds bytes past a local hole.
         if zeros_cover_rest_of_page(source, pos, file_len)? {
             return Err(FrameError::IncompleteTail(MidgeError::Corruption(format!(
                 "Unwritten page tail at pos {pos} in {context}"

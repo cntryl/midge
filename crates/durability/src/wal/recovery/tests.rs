@@ -192,6 +192,38 @@ fn should_not_tolerate_generic_corruption_based_on_incomplete_tail_error_text() 
 }
 
 #[test]
+fn should_not_tolerate_incomplete_tail_that_starts_below_the_persisted_sync_floor() {
+    // Arrange: the ledger recorded 4096 bytes as synced, so a hole that starts
+    // at byte 300 would drop acknowledged frames.
+    let replay_file = ReplayFile {
+        id: 1,
+        path: FsPath::new(crate::wal::segment_file_name(1)),
+        kind: ReplayFileKind::FinalActive,
+        expect: super::Expectation::Member {
+            member: crate::wal::ledger::Member {
+                open: crate::wal::format::OpenFacts {
+                    id: 1,
+                    epoch: 0,
+                    first_seq: 1,
+                    prev: crate::wal::format::ChainLink::GENESIS,
+                },
+                sealed: None,
+                durable_bytes: Some(4096),
+            },
+            holder: crate::wal::format::segment::FIXTURE_HOLDER,
+        },
+    };
+    let failure =
+        ReplayFailure::IncompleteTail(MidgeError::Corruption("Unwritten page tail".to_string()));
+
+    // Act
+    let action = replay_error_action(&replay_file, ReplayPolicy::Strict, &failure, 300);
+
+    // Assert
+    assert_eq!(action, ReplayErrorAction::Fail);
+}
+
+#[test]
 fn should_return_empty_stats_when_no_segment_is_replayed() {
     // Arrange
     let mut memtables = HashMap::new();
