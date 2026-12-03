@@ -26,6 +26,12 @@ impl EventLoop {
         )
     }
 
+    /// Elapse the periodic retention timer without waiting out its interval.
+    #[cfg(test)]
+    pub(in crate::runtime::event_loop) fn make_metadata_retention_due_for_test(&mut self) {
+        self.actors.cloud_coordinator.metadata_mirror.retention_due = Instant::now();
+    }
+
     pub(in crate::runtime::event_loop) fn schedule_metadata_retention_if_due(&mut self) {
         if self.metadata_retention_timeout() != Some(Duration::ZERO) {
             return;

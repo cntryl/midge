@@ -566,7 +566,16 @@ impl BudgetFixture {
             .el
             .state
             .has_compaction_publication_intent(&inputs, &self.outputs));
+        // An independently scheduled retention mirror may still own its
+        // already authorized pointer commit when the caller settles. Let it
+        // finish under that authority so the baseline excludes it.
+        self.el
+            .drain_metadata_mirror_within(&OperationDeadline::from_budget(FIXTURE_WAIT))?;
         let uploads = self.backend.inner.get_uploads();
+        assert!(
+            !self.el.actors.cloud_coordinator.metadata_mirror.is_running(),
+            "authority baseline must follow every independently owned mirror"
+        );
         let storage = self.el.actors.cloud_coordinator.hybrid_storage.clone();
         eprintln!(
             "post-clear GC: captures={}, publication={}, compacting={:?}",
@@ -692,7 +701,20 @@ fn should_complete_manual_compaction_when_all_real_phases_fit_one_budget() -> Mi
     cntryl_midge_core::failpoints::with_read_gate(complete_manual_case)
 }
 
+#[test]
+fn should_complete_manual_compaction_when_periodic_retention_mirror_is_due_during_settlement(
+) -> MidgeResult<()> {
+    // Arrange: a loaded host can elapse the independent 30 s retention timer.
+    // Act: force that timer due while the production loop settles the caller.
+    // Assert: the retention mirror it starts is never mistaken for GC renewal.
+    cntryl_midge_core::failpoints::with_read_gate(|| complete_manual_case_with(true))
+}
+
 fn complete_manual_case() -> MidgeResult<()> {
+    complete_manual_case_with(false)
+}
+
+fn complete_manual_case_with(retention_due: bool) -> MidgeResult<()> {
     // Arrange: actual remote metadata and compute fixture precede caller time.
     let mut fixture = BudgetFixture::new()?;
     let (started, response) = fixture.start_manual();
@@ -705,6 +727,25 @@ fn complete_manual_case() -> MidgeResult<()> {
     }
     let rows = fixture.exact_output_rows();
     let committed = fixture.committed_manifest();
+    if retention_due {
+        // Hold the retention mirror's immutable manifest PUT so it is still
+        // owned when the caller settles, as a slow host would leave it.
+        fixture.backend.arm(
+            CompactionPublishPhase::IntentCleared,
+            Instant::now() + Duration::from_millis(400),
+        );
+        fixture.el.make_metadata_retention_due_for_test();
+        fixture.el.run_request_fairness_slot();
+        assert!(
+            fixture
+                .el
+                .actors
+                .cloud_coordinator
+                .metadata_mirror
+                .is_running(),
+            "retention mirror must still own its held metadata PUT"
+        );
+    }
     let outcome = fixture.drive_manual_response(&response);
     let route_state = describe_settle_state(&fixture.el);
     fixture.drain_retired_inputs_after_clear()?;
