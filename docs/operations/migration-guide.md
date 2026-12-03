@@ -19,8 +19,10 @@ FORMAT 9 and FORMAT 10 databases open without a format migration.
 
 Applications using `telemetry` or `telemetry-otlp` can keep those feature names
 or switch to `otel`. Configure the subscriber, tracer and meter providers,
-and any exporters in the host before opening the engine. Configure sampling
-and the OTLP endpoint on those providers and exporters. See the
+and any exporters in the host before opening the engine. For OTLP, install the
+exporter through the host's OpenTelemetry SDK, move the endpoint to its
+configuration, set sampling on the tracer provider, and shut down the providers
+when the host exits. See the
 [OpenTelemetry guide](opentelemetry.md).
 
 Rollback to 0.7.0 is supported with constraints. If the 0.8.0 writer crashed,
