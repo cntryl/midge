@@ -16,6 +16,13 @@ use std::time::Instant;
 
 const CALLER_WAIT: Duration = Duration::from_millis(200);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
+// Fencing tests keep the publication held for the whole observation, so every
+// timeout the caller could legitimately wait on is far beyond `HANG_BOUND`.
+// A fenced flush that returns inside the bound therefore cannot have waited on
+// the held publication; the bound only detects a hang and never decides timing.
+const HANG_BOUND: Duration = Duration::from_secs(30);
+const HELD_STORAGE_TIMEOUT: Duration = Duration::from_secs(120);
+const HELD_RUNTIME_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Clone, Debug)]
 struct Publication {
@@ -142,14 +149,22 @@ struct RetryFixture {
 
 impl RetryFixture {
     fn new() -> MidgeResult<Self> {
+        Self::with_timeouts(WORKER_WAIT, WORKER_WAIT * 2)
+    }
+
+    fn with_held_timeouts() -> MidgeResult<Self> {
+        Self::with_timeouts(HELD_STORAGE_TIMEOUT, HELD_RUNTIME_TIMEOUT)
+    }
+
+    fn with_timeouts(storage_io: Duration, runtime_response: Duration) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
         let options = OpenOptions::cloud_simulated(directory.path(), "flush-retry", "db")
             .background_compaction(false)
-            .storage_io_timeout(WORKER_WAIT)
-            .runtime_response_timeout(WORKER_WAIT * 2)
+            .storage_io_timeout(storage_io)
+            .runtime_response_timeout(runtime_response)
             .build()?;
         let gate = Arc::new(PublicationGate::default());
-        let (storage, events) = fixture_storage(directory.path(), &gate)?;
+        let (storage, events) = fixture_storage(directory.path(), &gate, storage_io)?;
         let state = RuntimeState::try_new(directory.path(), false, options.recovery_policy())?;
         let created = create_lease_with_validity_and_timeout_and_ttl(
             options.storage(),
@@ -276,6 +291,7 @@ fn fixture_metadata_storage(
 fn fixture_storage(
     directory: &std::path::Path,
     gate: &Arc<PublicationGate>,
+    storage_io: Duration,
 ) -> MidgeResult<(
     Arc<cntryl_midge_storage::HybridStorage>,
     crossbeam::channel::Receiver<StorageEvent>,
@@ -297,7 +313,7 @@ fn fixture_storage(
             sst,
             cloud,
             sender,
-            WORKER_WAIT,
+            storage_io,
         ),
     );
     storage.enable_ephemeral_sst_cache(64 * 1024 * 1024);
@@ -535,7 +551,7 @@ fn lose_lease(engine: &Engine, expire_validity: bool) -> bool {
 }
 
 fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
-    let mut fixture = RetryFixture::new()?;
+    let mut fixture = RetryFixture::with_held_timeouts()?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     acknowledge_rows(&fixture.engine, &cf)?;
     abandon_accepted_flush(&fixture, &cf);
@@ -547,7 +563,7 @@ fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
         scope.spawn(move || {
             let _ = sender.send(engine.flush_cf(cf));
         });
-        let prompt = receiver.recv_timeout(CALLER_WAIT);
+        let prompt = receiver.recv_timeout(HANG_BOUND);
         let completed = fixture.gate.publications()[0].completed;
         let held_manifest = fixture.manifest();
         // Release and join even on RED, before assertions or propagated errors.
@@ -581,7 +597,7 @@ fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
 }
 
 fn assert_accepted_flush_fences_after_lease_loss(expire_validity: bool) -> MidgeResult<()> {
-    let mut fixture = RetryFixture::new()?;
+    let mut fixture = RetryFixture::with_held_timeouts()?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     acknowledge_rows(&fixture.engine, &cf)?;
     let (accepted, was_healthy, prompt, terminal, completed, held_manifest) =
@@ -595,7 +611,7 @@ fn assert_accepted_flush_fences_after_lease_loss(expire_validity: bool) -> Midge
             // This real write starts only after the healthy barrier is registered.
             let accepted = fixture.gate.wait_for_start();
             let was_healthy = accepted && lose_lease(&fixture.engine, expire_validity);
-            let prompt = receiver.recv_timeout(CALLER_WAIT);
+            let prompt = receiver.recv_timeout(HANG_BOUND);
             let completed = fixture
                 .gate
                 .publications()
