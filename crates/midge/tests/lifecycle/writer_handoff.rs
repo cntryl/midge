@@ -599,7 +599,7 @@ fn should_select_one_higher_generation_when_candidates_compete() {
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_keep_the_incumbent_and_block_candidates_when_cancellation_is_unresolved() {
+fn should_refuse_competing_candidates_when_cancellation_is_unresolved() {
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
