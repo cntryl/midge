@@ -1607,6 +1607,39 @@ fn should_not_block_snapshot_release_when_closing_queue_is_full() {
     drop(runtime);
 }
 
+#[test]
+fn should_coalesce_gc_retries_when_snapshots_release_while_event_loop_is_busy() {
+    // Arrange: nothing drains the queue, as when the event loop is busy with a
+    // slow request, and every snapshot holds a distinct last SST pin.
+    let (_runtime, mut handle) = Runtime::new();
+    let (tx, rx) = crossbeam::channel::bounded(RUNTIME_QUEUE_CAPACITY);
+    handle.msg_tx = tx;
+    let releases = RUNTIME_QUEUE_CAPACITY as u64 * 2;
+    for id in 0..releases {
+        assert!(handle
+            .snapshot_pins
+            .register(id, 1, vec![format!("{id}.sst")]));
+    }
+
+    // Act
+    for id in 0..releases {
+        assert!(handle.unregister_snapshot_pin(id));
+    }
+
+    // Assert: releases cannot starve unrelated requests of queue capacity.
+    assert_eq!(rx.len(), 1, "one queued retry covers every release");
+    assert!(handle.send(RuntimeMsg::RetryGc).is_ok());
+    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
+
+    // Act: once the event loop starts the retry, a later release queues again.
+    handle.snapshot_pins.begin_queued_gc_retry();
+    assert!(handle
+        .snapshot_pins
+        .register(releases, 1, vec!["late.sst".into()]));
+    assert!(handle.unregister_snapshot_pin(releases));
+    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
+}
+
 // =========== next_request_id Tests ===========
 
 #[test]

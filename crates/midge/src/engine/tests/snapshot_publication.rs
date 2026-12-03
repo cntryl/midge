@@ -109,21 +109,6 @@ fn wait_for_capture(count: &std::sync::atomic::AtomicUsize, description: &str) {
     }
 }
 
-fn retry_queue_full<T>(mut operation: impl FnMut() -> MidgeResult<T>) -> MidgeResult<T> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match operation() {
-            Err(MidgeError::WriteStall(message))
-                if message == "runtime request queue is full"
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            result => return result,
-        }
-    }
-}
-
 fn write_and_flush_generation(
     engine: &Engine,
     family: &ColumnFamilyHandle,
@@ -269,13 +254,15 @@ fn should_capture_only_the_live_generation_during_family_recreation() -> MidgeRe
 
         start_reader.wait();
         wait_for_capture(&old_captures, "reader captured old family");
-        retry_queue_full(|| engine.drop_column_family(old_id))
+        engine
+            .drop_column_family(old_id)
             .expect("drop old family while captures are in flight");
         rejected_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reader observes removal before recreation");
 
-        let new_family = retry_queue_full(|| engine.create_column_family("racing-generation"))
+        let new_family = engine
+            .create_column_family("racing-generation")
             .expect("recreate family with a fresh ID");
         let new_id = new_family.id();
         assert_ne!(old_id, new_id);
