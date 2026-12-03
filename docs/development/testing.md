@@ -78,12 +78,12 @@ cargo test --locked -p cntryl-midge --test cloud_provider_engine_qualification \
   --features sqrzl-tests,failpoints -- --test-threads=1
 ```
 
-Pull requests into `develop` and `main` run `ci.yml` on Ubuntu. It validates
-test conventions, formatting, strict Clippy, `cargo check`, `cargo build`, and
-the workspace tests. A separate job runs fault-injection tests serially because
-their failpoints are process-global. CI also runs on pushes to both branches,
-daily on the default branch, and by manual dispatch. Unresolved regression tests
-remain active and failing; tests must not use ignore attributes.
+Pull requests into `main` run `ci.yml` on Ubuntu. It validates test conventions,
+formatting, strict Clippy, and compilation. Workspace tests run on native Linux
+amd64 and arm64. The `fault_injection` target runs separately on both
+architectures, with one test thread because failpoints are process-global.
+CI also runs on pushes to `main`, nightly, and by manual dispatch. Unresolved
+regression tests remain active and failing; tests must not use ignore attributes.
 
 `qualification-cloud.yml` runs the all-feature suite against a Sqrzl service. It covers
 provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests.
