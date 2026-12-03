@@ -183,7 +183,10 @@ impl RuntimeDispatcher {
         cf_id: u32,
         caller: cntryl_midge_core::telemetry::CallerSpan,
     ) -> HandleOutcome {
+        #[cfg(feature = "otel")]
         event_loop.state.note_flush_caller(caller);
+        #[cfg(not(feature = "otel"))]
+        let _ = caller;
         FlushCoordinator::flush_memtable(event_loop, request_id, cf_id)
     }
 
@@ -203,7 +206,10 @@ impl RuntimeDispatcher {
                 response_tx,
                 caller_span,
             } => {
+                #[cfg(feature = "otel")]
                 event_loop.state.note_flush_caller(caller_span);
+                #[cfg(not(feature = "otel"))]
+                let _ = caller_span;
                 WalCoordinator::apply_transaction(
                     event_loop,
                     msg_rx,
@@ -229,7 +235,10 @@ impl RuntimeDispatcher {
                 response_tx,
                 caller_span,
             } => {
+                #[cfg(feature = "otel")]
                 event_loop.state.note_flush_caller(caller_span);
+                #[cfg(not(feature = "otel"))]
+                let _ = caller_span;
                 WalCoordinator::apply_spilled_transaction(
                     event_loop,
                     msg_rx,

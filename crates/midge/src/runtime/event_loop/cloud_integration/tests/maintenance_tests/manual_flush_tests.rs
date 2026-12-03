@@ -76,7 +76,7 @@ fn submit_acknowledge_put(
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: None,
-            caller_span: Default::default(),
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         &messages,
     );
@@ -116,7 +116,7 @@ fn submit_manual_flush(
         RuntimeMsg::FlushMemtable {
             request_id,
             cf_id,
-            caller_span: Default::default(),
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         &messages,
     );

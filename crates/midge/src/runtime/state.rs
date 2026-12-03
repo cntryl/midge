@@ -117,13 +117,11 @@ impl FlushRuntimeMetrics {
 }
 
 impl RuntimeState {
+    #[cfg(feature = "otel")]
     pub(crate) fn note_flush_caller(&mut self, caller: cntryl_midge_core::telemetry::CallerSpan) {
-        #[cfg(feature = "otel")]
         if !self.is_memory_mode() {
             self.flush_metrics.note_caller(caller);
         }
-        #[cfg(not(feature = "otel"))]
-        let _ = caller;
     }
 }
 

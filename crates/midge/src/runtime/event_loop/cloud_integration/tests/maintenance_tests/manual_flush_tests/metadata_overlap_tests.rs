@@ -418,7 +418,7 @@ impl Fixture {
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
                 response_tx: None,
-                caller_span: Default::default(),
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             },
             &self.messages,
         );
@@ -910,7 +910,7 @@ fn exercise_held_publication(
             RuntimeMsg::FlushMemtable {
                 request_id: 91_951,
                 cf_id: 0,
-                caller_span: Default::default(),
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             },
             &fixture.messages,
         );

@@ -330,7 +330,7 @@ mod tests {
                         start_sequence: fallback.then_some(0),
                         conflict_policy: ConflictPolicy::LastWriteWins,
                         response_tx: Some(follower_response),
-                        caller_span: Default::default(),
+                        caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
                     })
                     .unwrap();
                 let (first_response, first_rx) = crossbeam::channel::bounded(1);
@@ -413,7 +413,7 @@ mod tests {
                     start_sequence: None,
                     conflict_policy: ConflictPolicy::LastWriteWins,
                     response_tx: None,
-                    caller_span: Default::default(),
+                    caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
                 })
                 .unwrap();
 
@@ -489,7 +489,7 @@ mod tests {
                     start_sequence: None,
                     conflict_policy: ConflictPolicy::LastWriteWins,
                     response_tx: None,
-                    caller_span: Default::default(),
+                    caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
                 })
                 .unwrap();
 
@@ -575,7 +575,7 @@ mod tests {
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
                 response_tx: None,
-                caller_span: Default::default(),
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             })
             .unwrap();
 

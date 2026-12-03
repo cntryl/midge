@@ -8,6 +8,7 @@
 /// With it, capturing is one thread-local read, and nothing is retained when
 /// the caller has no enabled span.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "otel"), derive(Copy))]
 pub struct CallerSpan {
     #[cfg(feature = "otel")]
     span: Option<tracing::Span>,

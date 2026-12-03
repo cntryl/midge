@@ -257,7 +257,10 @@ impl EventLoop {
                 response_tx,
                 caller_span,
             }) => {
+                #[cfg(feature = "otel")]
                 self.state.note_flush_caller(caller_span);
+                #[cfg(not(feature = "otel"))]
+                let _ = caller_span;
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }
@@ -470,7 +473,10 @@ impl EventLoop {
                 response_tx,
                 caller_span,
             } => {
+                #[cfg(feature = "otel")]
                 self.state.note_flush_caller(caller_span);
+                #[cfg(not(feature = "otel"))]
+                let _ = caller_span;
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }
