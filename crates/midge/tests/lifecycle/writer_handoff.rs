@@ -600,6 +600,9 @@ fn should_select_one_higher_generation_when_candidates_compete() {
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_refuse_competing_candidates_when_cancellation_is_unresolved() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
@@ -612,16 +615,26 @@ fn should_refuse_competing_candidates_when_cancellation_is_unresolved() {
     };
     let old = Engine::open(opts(5)).unwrap();
     let mut first = Engine::prepare_replacement(opts(6), TIMEOUT).unwrap();
-    fail::cfg("midge::handoff::cancel_transition_unavailable", "return").unwrap();
+    let cancel_budget = Duration::from_secs(1);
+    let reached_transition = Arc::new(AtomicBool::new(false));
+    let reached = Arc::clone(&reached_transition);
+    fail::cfg_callback("midge::handoff::cancel_transition_unavailable", move || {
+        reached.store(true, Ordering::Release);
+        // Exhaust the full caller budget after the mailbox read. No upper
+        // bound on elapsed time is needed to exercise the write admission.
+        std::thread::sleep(cancel_budget);
+    })
+    .unwrap();
 
     // Act
-    let unresolved = first.cancel(TIMEOUT);
+    let unresolved = first.cancel(cancel_budget);
     let blocked = Engine::prepare_replacement(opts(7), TIMEOUT);
     fail::remove("midge::handoff::cancel_transition_unavailable");
     let confirmed = first.cancel(TIMEOUT);
     let next = Engine::prepare_replacement(opts(7), TIMEOUT);
 
     // Assert
+    assert!(reached_transition.load(Ordering::Acquire));
     assert!(matches!(unresolved, Err(MidgeError::LeaseIndeterminate(_))));
     assert!(matches!(blocked, Err(MidgeError::LeaseHeld(_))));
     assert!(confirmed.is_ok());
