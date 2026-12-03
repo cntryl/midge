@@ -240,11 +240,11 @@ fn should_join_owned_wal_retirement_head_before_acknowledging_shutdown(
         let inherited = cntryl_midge_core::failpoints::worker_gate();
         let shutdown =
             std::thread::spawn(move || inherited.run(|| run_owned_retirement_shutdown(control)));
-        let response = response_ready
-            .recv_timeout(Duration::from_secs(10))
-            .expect("shutdown fixture initialized");
+        // Positive waits block on the event itself (a dropped sender reports a
+        // panicked fixture), so scheduler load cannot turn them into timeouts.
+        let response = response_ready.recv().expect("shutdown fixture initialized");
         started
-            .recv_timeout(Duration::from_secs(1))
+            .recv()
             .expect("the owned retirement entered its target HEAD");
         begin_shutdown
             .send(())
@@ -253,7 +253,7 @@ fn should_join_owned_wal_retirement_head_before_acknowledging_shutdown(
         // Act: the negative receive is bounded coordination with a deliberately
         // held provider callback, not an assertion about provider throughput.
         shutdown_entered
-            .recv_timeout(Duration::from_secs(1))
+            .recv()
             .expect("shutdown entered the owned preflight join");
         let premature_response = response.recv_timeout(Duration::from_millis(100));
         release.send(()).expect("finish the owned provider read");

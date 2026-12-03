@@ -45,7 +45,10 @@ fn should_reclaim_bounded_backlog_on_idle_turns_without_new_metadata_writes() ->
         .cloud_metadata_storage
         .clone()
         .unwrap();
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(3));
+    // The test's own reads carry no wall-clock budget; a stranded backlog is
+    // detected by the bounded pass count below, which scheduler load cannot
+    // shorten.
+    let deadline = OperationDeadline::unbounded();
     let selected_before = event_loop
         .authority
         .fencing
@@ -55,21 +58,26 @@ fn should_reclaim_bounded_backlog_on_idle_turns_without_new_metadata_writes() ->
         .read_committed_metadata(deadline.remaining())?;
 
     // Act: only production background progress and its actual idle wakeups run.
-    loop {
+    // Twenty-five snapshots need a handful of bounded passes; far more idle
+    // turns than that without convergence means retention stranded the backlog.
+    for _ in 0..1_000 {
         event_loop.background_progress(None);
         let keys = BlockingCloud::new(&cloud, &deadline).list("manifest/")?;
         if keys.len() <= 4 {
             break;
         }
-        assert!(
-            !deadline.is_expired(),
-            "idle metadata retention stranded its backlog"
-        );
         let wait = event_loop
             .idle_progress_timeout()
             .expect("retention has an idle wakeup");
         std::thread::sleep(wait.min(interval));
     }
+    assert!(
+        BlockingCloud::new(&cloud, &deadline)
+            .list("manifest/")?
+            .len()
+            <= 4,
+        "idle metadata retention stranded its backlog"
+    );
     event_loop.drain_metadata_mirror_within(&deadline)?;
 
     // Assert: multiple bounded passes completed, and selected recovery bytes
