@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// OTLP exporter configuration
+/// OTLP exporter configuration.
+///
+/// Retained for compatibility and no longer acted upon: the library does not
+/// own an exporter. Export through the host's own `tracing-opentelemetry`
+/// layer and meter provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtlpConfig {
     /// OTLP collector endpoint (e.g., "<http://localhost:4317>")
@@ -12,10 +16,10 @@ pub struct OtlpConfig {
 /// Telemetry configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryFeatures {
-    /// Enable structured logging
+    /// Retained for compatibility; the library no longer installs a subscriber.
     pub enable_logging: bool,
 
-    /// Enable tracing spans
+    /// Retained for compatibility; the library no longer installs a subscriber.
     pub enable_tracing: bool,
 
     /// Enable metrics collection

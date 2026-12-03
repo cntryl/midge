@@ -353,6 +353,7 @@ impl Engine {
             .send_and_wait(RuntimeMsg::FlushMemtable {
                 request_id: next_request_id()?,
                 cf_id: cf.id(),
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(cf.id()),
             })?;
 
         Self::finish_flush_response(response)
@@ -369,6 +370,7 @@ impl Engine {
             RuntimeMsg::FlushMemtable {
                 request_id,
                 cf_id: cf.id(),
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(cf.id()),
             },
             timeout,
         )?;

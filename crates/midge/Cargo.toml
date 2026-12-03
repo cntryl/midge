@@ -34,6 +34,7 @@ fail = { workspace = true, optional = true }
 hex.workspace = true
 # Optional global allocator; see `docs/operations/performance-tuning.md`
 mimalloc = { version = "0.1", optional = true }
+opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["metrics"] }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -57,6 +58,10 @@ hdrhistogram = "7.6"
 hmac.workspace = true
 md5.workspace = true
 num_cpus = "1.17"
+# In-memory exporters for the `otel` instrumentation tests; never normal dependencies.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "trace", "testing"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 proptest.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -81,7 +86,12 @@ failpoints = [
 # Installs mimalloc as the global allocator of the `midge` binary. The library
 # never installs an allocator; embedding applications choose their own.
 alloc-mimalloc = ["dep:mimalloc"]
-telemetry = ["cloud-common", "cntryl-midge-core/telemetry"]
+# Library-level OpenTelemetry spans (through `tracing`) and metrics (through
+# the `opentelemetry` API). midge never installs a subscriber, provider or
+# exporter; see docs/operations/opentelemetry.md.
+otel = ["cntryl-midge-core/otel", "dep:opentelemetry"]
+# Compatibility aliases for the pre-`otel` feature names.
+telemetry = ["cloud-common", "otel", "cntryl-midge-core/telemetry"]
 telemetry-otlp = ["telemetry", "cntryl-midge-core/telemetry-otlp"]
 
 # Cloud storage backends, enabled by default for current deployment profiles.

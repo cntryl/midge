@@ -122,6 +122,7 @@ fn should_settle_parked_strict_group_before_shutdown_wal_barrier(
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         },
         &crossbeam::channel::never(),
     );
@@ -878,6 +879,7 @@ fn should_leave_later_write_queued_when_destructively_dropping_column_family() {
             start_sequence: None,
             conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         })
         .expect("queue later write");
 
@@ -2114,6 +2116,7 @@ fn should_publish_all_flushable_cfs_given_local_write_burst_without_further_writ
         start_sequence: None,
         conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: Default::default(),
     };
     let burst = vec![
         burst_write(1, 0, b"default-1"),
@@ -3615,6 +3618,7 @@ fn should_not_prune_reader_cache_when_publishing_after_plain_write() {
             start_sequence: None,
             conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         };
         event_loop.process_wake_msg(msg, &msg_rx, 16);
     }
@@ -3670,6 +3674,7 @@ fn should_retain_untouched_family_sources_when_one_family_commits(
             start_sequence: None,
             conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         },
         &receiver,
         16,

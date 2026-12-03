@@ -255,7 +255,9 @@ impl EventLoop {
                 start_sequence,
                 conflict_policy,
                 response_tx,
+                caller_span,
             }) => {
+                self.state.note_flush_caller(caller_span);
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }
@@ -466,7 +468,9 @@ impl EventLoop {
                 start_sequence,
                 conflict_policy,
                 response_tx,
+                caller_span,
             } => {
+                self.state.note_flush_caller(caller_span);
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }

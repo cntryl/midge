@@ -68,6 +68,8 @@ pub struct Transaction {
     read_snapshot: Option<Arc<crate::runtime::ReadSnapshot>>,
     /// True when opened against cloud-backed storage.
     cloud_mode: bool,
+    #[cfg(feature = "otel")]
+    memory_mode: bool,
     /// Owns the active snapshot registration for this transaction.
     snapshot_pin: SnapshotPinGuard,
     /// Keeps the runtime alive until this transaction is fully dropped.
@@ -156,6 +158,24 @@ impl CommitTiming {
             timing.sample.succeeded = succeeded;
             crate::diagnostics::record_transaction_commit_timing(timing.sample);
         }
+    }
+}
+
+/// The durability a commit asked for, for latency attribution and spans.
+fn durability_kind(
+    opts: crate::engine::api::WriteOptions,
+) -> cntryl_midge_core::telemetry::metrics::CommitDurabilityKind {
+    use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
+    if opts.is_cloud_strict() {
+        CommitDurabilityKind::CloudStrict
+    } else if opts.is_cloud_async() {
+        CommitDurabilityKind::CloudAsync
+    } else if opts.is_best_effort() {
+        CommitDurabilityKind::BestEffort
+    } else if opts.is_sync() {
+        CommitDurabilityKind::Sync
+    } else {
+        CommitDurabilityKind::Buffered
     }
 }
 
@@ -426,6 +446,8 @@ impl Transaction {
             memory_pool: init.transaction_memory_pool,
             start_sequence: init.start_sequence,
             read_snapshot: init.read_snapshot,
+            #[cfg(feature = "otel")]
+            memory_mode: init.memory_mode,
             cloud_mode: init.cloud_mode,
             snapshot_pin: SnapshotPinGuard::new(runtime_handle, init.id),
             runtime_transaction_guard: init.runtime_transaction_guard,
@@ -637,16 +659,45 @@ impl Transaction {
     /// # Errors
     ///
     /// See [`Self::commit`].
-    #[tracing::instrument(
-        name = "commit",
-        level = "debug",
-        skip_all,
-        fields(sync = opts.is_sync(), cloud_strict = opts.is_cloud_strict())
+    #[cfg_attr(
+        not(feature = "otel"),
+        tracing::instrument(
+            name = "commit",
+            level = "debug",
+            skip_all,
+            fields(sync = opts.is_sync(), cloud_strict = opts.is_cloud_strict())
+        )
     )]
-    pub fn commit_with_sequence(
-        mut self,
-        opts: crate::engine::api::WriteOptions,
-    ) -> MidgeResult<u64> {
+    pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
+        #[cfg(feature = "otel")]
+        {
+            let span = tracing::info_span!(
+                "midge.commit",
+                midge.durability = durability_kind(opts).as_str(),
+                midge.batch.operations = self.write_set.operation_count(),
+                midge.batch.bytes = self.write_set.operation_bytes(),
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            );
+            let record_sync = !span.is_disabled()
+                && !self.memory_mode
+                && self.has_writes()
+                && (opts.is_sync() || opts.is_cloud_strict());
+            let result = span.in_scope(|| {
+                let result = self.commit_inner(opts);
+                if record_sync && result.is_ok() {
+                    tracing::event!(name: "midge.wal.fsync", tracing::Level::INFO, {});
+                }
+                result
+            });
+            cntryl_midge_core::telemetry::spans::record_result(&span, &result);
+            result
+        }
+        #[cfg(not(feature = "otel"))]
+        self.commit_inner(opts)
+    }
+
+    fn commit_inner(mut self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         self.runtime_transaction_guard.release_application_hold();
         let mut timing = CommitTiming::maybe_start();
         let commit_started = Instant::now();
@@ -703,6 +754,9 @@ impl Transaction {
                     durability_policy,
                     start_sequence: self.start_sequence(),
                     conflict_policy,
+                    caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
+                        self.cf_id,
+                    ),
                 },
                 collect_submit_timing,
             )
@@ -784,18 +838,7 @@ impl Transaction {
     /// caller waited for them; commits rejected before any engine work (an
     /// invalid option combination, a missing snapshot) are not timed.
     fn record_commit_latency(&self, opts: crate::engine::api::WriteOptions, started: Instant) {
-        use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
-        let kind = if opts.is_cloud_strict() {
-            CommitDurabilityKind::CloudStrict
-        } else if opts.is_cloud_async() {
-            CommitDurabilityKind::CloudAsync
-        } else if opts.is_best_effort() {
-            CommitDurabilityKind::BestEffort
-        } else if opts.is_sync() {
-            CommitDurabilityKind::Sync
-        } else {
-            CommitDurabilityKind::Buffered
-        };
+        let kind = durability_kind(opts);
         let elapsed = started.elapsed();
         self.runtime_handle
             .diagnostics

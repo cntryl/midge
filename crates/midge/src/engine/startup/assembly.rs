@@ -49,6 +49,26 @@ impl StartedRuntime {
 }
 
 impl FacadeAssembly {
+    /// Point this engine's OpenTelemetry instruments at the host's meter.
+    #[cfg(feature = "otel")]
+    fn attach_otel(
+        opts: &OpenOptions,
+        handle: &crate::runtime::RuntimeHandle,
+        write_buffer: &Arc<crate::runtime::transaction_spill::TransactionMemoryPool>,
+    ) {
+        handle
+            .diagnostics
+            .memory_pools()
+            .register_write_buffer(write_buffer);
+        crate::otel::attach(opts.otel_meter(), &handle.diagnostics);
+        crate::otel::attach_runtime_gauges(
+            opts.otel_meter(),
+            &handle.diagnostics,
+            &handle.write_admission,
+            &handle.pending_cloud_uploads,
+        );
+    }
+
     fn assemble(
         opts: &OpenOptions,
         storage_path: StartupStoragePath,
@@ -101,6 +121,13 @@ impl FacadeAssembly {
         };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
+        let transaction_memory_pool = Arc::new(
+            crate::runtime::transaction_spill::TransactionMemoryPool::new(
+                opts.transaction_memory_pool_size(),
+            ),
+        );
+        #[cfg(feature = "otel")]
+        Self::attach_otel(opts, &started.runtime_handle, &transaction_memory_pool);
 
         let root_host_directory = storage_path
             .root
@@ -131,11 +158,7 @@ impl FacadeAssembly {
             next_snapshot_id: std::sync::atomic::AtomicU64::new(1),
             lease_state: LeaseState::new(lease, lease_guard, lease_heartbeat, hybrid_storage),
             ingest_coordinators,
-            transaction_memory_pool: Arc::new(
-                crate::runtime::transaction_spill::TransactionMemoryPool::new(
-                    opts.transaction_memory_pool_size(),
-                ),
-            ),
+            transaction_memory_pool,
             ttl_clock: opts.ttl_clock(),
             drop_transaction_wait_timeout: opts.drop_transaction_wait_timeout(),
         })
@@ -230,20 +253,29 @@ impl EngineStartup {
             }
         })?;
         check_scope(scope, "storage materialization")?;
-        let recovered = super::timing::measure("replay_and_repair", || {
-            if let Some(scope) = scope {
-                RuntimeRecoveryMaterialization::replay_and_repair_within(
-                    materialized,
-                    opts.recovery_policy(),
-                    scope,
-                )
-            } else {
-                RuntimeRecoveryMaterialization::replay_and_repair(
-                    materialized,
-                    opts.recovery_policy(),
-                )
-            }
-        })?;
+        let recovery_span = tracing::info_span!(
+            "midge.recovery",
+            error.type = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let recovered = recovery_span.in_scope(|| {
+            super::timing::measure("replay_and_repair", || {
+                if let Some(scope) = scope {
+                    RuntimeRecoveryMaterialization::replay_and_repair_within(
+                        materialized,
+                        opts.recovery_policy(),
+                        scope,
+                    )
+                } else {
+                    RuntimeRecoveryMaterialization::replay_and_repair(
+                        materialized,
+                        opts.recovery_policy(),
+                    )
+                }
+            })
+        });
+        cntryl_midge_core::telemetry::spans::record_result(&recovery_span, &recovered);
+        let recovered = recovered?;
         check_scope(scope, "replay and repair")?;
         startup_lease.ensure_healthy("before runtime creation")?;
         let started = super::timing::measure("runtime_start", || {

@@ -30,8 +30,9 @@ Use `OpenOptions::in_memory()` for ephemeral data, `OpenOptions::local(path)`
 for disk-backed storage, and `OpenOptions::cloud(...)` for provider-backed
 storage. Default features enable AWS S3, Azure Blob Storage, Google Cloud
 Storage, and OCI. For memory or local storage only, set
-`default-features = false` in your dependency. Use `telemetry` for tracing
-integration or `telemetry-otlp` for OTLP export.
+`default-features = false` in your dependency. Enable `otel` for spans and
+metrics exported by your application's OpenTelemetry pipeline. See the
+[OpenTelemetry guide](../../docs/operations/opentelemetry.md).
 
 The `midge` binary verifies an existing database with
 `midge verify [--json] <db-path>`.

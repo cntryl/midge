@@ -337,7 +337,6 @@ impl CacheShard {
     ///
     /// Each entry charges its payload plus
     /// [`crate::sst::cache::value::ENTRY_OVERHEAD_BYTES`].
-    #[cfg(any(test, feature = "internal-testing"))]
     pub fn size_bytes(&self) -> u64 {
         self.metrics.memory_bytes()
     }

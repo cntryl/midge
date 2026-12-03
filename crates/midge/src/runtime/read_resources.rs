@@ -188,15 +188,18 @@ impl ReadResources {
         let sst_fs = sst_fs
             .with_read_observer(diagnostics.clone())
             .unwrap_or(sst_fs);
+        let block_cache_bytes =
+            u64::try_from(block_cache_size.saturating_sub(block_cache_size / 4))
+                .unwrap_or(u64::MAX);
+        let block_cache = Arc::new(BlockCache::new(block_cache_bytes, 16, block_cache_policy));
+        #[cfg(feature = "otel")]
+        diagnostics
+            .memory_pools()
+            .register_block_cache(&block_cache, block_cache_bytes);
         Self {
             sst_fs,
             sst_path_prefix,
-            block_cache: Arc::new(BlockCache::new(
-                u64::try_from(block_cache_size.saturating_sub(block_cache_size / 4))
-                    .unwrap_or(u64::MAX),
-                16,
-                block_cache_policy,
-            )),
+            block_cache,
             readers: DashMap::new(),
             block_cache_ids: Mutex::new(HashMap::new()),
             metadata_budget: ResourceBudget::new(block_cache_size / 4),

@@ -91,9 +91,11 @@ impl RuntimeDispatcher {
             | RuntimeMsg::ApplySpilledTransaction { .. }) => {
                 Self::apply_transaction(event_loop, msg, msg_rx)
             }
-            RuntimeMsg::FlushMemtable { request_id, cf_id } => {
-                FlushCoordinator::flush_memtable(event_loop, request_id, cf_id)
-            }
+            RuntimeMsg::FlushMemtable {
+                request_id,
+                cf_id,
+                caller_span,
+            } => Self::flush_memtable(event_loop, request_id, cf_id, caller_span),
             RuntimeMsg::CompactionComplete {
                 request_id,
                 input_ssts,
@@ -175,6 +177,16 @@ impl RuntimeDispatcher {
         })
     }
 
+    fn flush_memtable(
+        event_loop: &mut EventLoop,
+        request_id: u64,
+        cf_id: u32,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
+    ) -> HandleOutcome {
+        event_loop.state.note_flush_caller(caller);
+        FlushCoordinator::flush_memtable(event_loop, request_id, cf_id)
+    }
+
     fn apply_transaction(
         event_loop: &mut EventLoop,
         msg: RuntimeMsg,
@@ -189,20 +201,24 @@ impl RuntimeDispatcher {
                 start_sequence,
                 conflict_policy,
                 response_tx,
-            } => WalCoordinator::apply_transaction(
-                event_loop,
-                msg_rx,
-                ApplyTransactionRequest {
-                    request_id,
-                    ops,
-                    assertions,
-                    durability_policy,
-                    start_sequence,
-                    conflict_policy,
-                    validation: None,
-                },
-                response_tx,
-            ),
+                caller_span,
+            } => {
+                event_loop.state.note_flush_caller(caller_span);
+                WalCoordinator::apply_transaction(
+                    event_loop,
+                    msg_rx,
+                    ApplyTransactionRequest {
+                        request_id,
+                        ops,
+                        assertions,
+                        durability_policy,
+                        start_sequence,
+                        conflict_policy,
+                        validation: None,
+                    },
+                    response_tx,
+                )
+            }
             RuntimeMsg::ApplySpilledTransaction {
                 request_id,
                 source,
@@ -211,20 +227,24 @@ impl RuntimeDispatcher {
                 start_sequence,
                 conflict_policy,
                 response_tx,
-            } => WalCoordinator::apply_spilled_transaction(
-                event_loop,
-                msg_rx,
-                SpilledTransactionRequest {
-                    request_id,
-                    source,
-                    assertions,
-                    durability_policy,
-                    start_sequence,
-                    conflict_policy,
-                    validation: None,
-                },
-                response_tx,
-            ),
+                caller_span,
+            } => {
+                event_loop.state.note_flush_caller(caller_span);
+                WalCoordinator::apply_spilled_transaction(
+                    event_loop,
+                    msg_rx,
+                    SpilledTransactionRequest {
+                        request_id,
+                        source,
+                        assertions,
+                        durability_policy,
+                        start_sequence,
+                        conflict_policy,
+                        validation: None,
+                    },
+                    response_tx,
+                )
+            }
             _ => unreachable!("non-transaction message routed to apply_transaction"),
         }
     }

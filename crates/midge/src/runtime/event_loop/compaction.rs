@@ -1664,6 +1664,15 @@ impl CompactionCoordinator {
             .added
             .iter()
             .try_fold(0_u64, |sum, file| sum.checked_add(file.size_bytes));
+        if let Some(span) = event_loop.actors.compaction_actor.active_span() {
+            span.record(
+                "midge.compaction.trivial_move",
+                !pending.move_sources.is_empty(),
+            );
+            if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
+                span.record("midge.compaction.bytes_written", bytes);
+            }
+        }
         if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
             event_loop
                 .state

@@ -116,6 +116,7 @@ pub(crate) struct SpilledTransactionSubmission {
     pub durability_policy: Option<DurabilityPolicy>,
     pub start_sequence: u64,
     pub conflict_policy: ConflictPolicy,
+    pub caller_span: cntryl_midge_core::telemetry::CallerSpan,
 }
 
 /// Where a runtime message stands relative to an active storage-verification
@@ -150,6 +151,8 @@ pub enum RuntimeMsg {
     FlushMemtable {
         request_id: u64,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        /// The caller's span, so the flush links back to it.
+        caller_span: cntryl_midge_core::telemetry::CallerSpan,
     },
 
     // === Compaction Actor ===
@@ -179,6 +182,9 @@ pub enum RuntimeMsg {
         start_sequence: Option<u64>,
         conflict_policy: ConflictPolicy,
         response_tx: Option<Sender<RuntimeResponse>>,
+        /// The committing caller's span, so background work this commit
+        /// triggers links back to it.
+        caller_span: cntryl_midge_core::telemetry::CallerSpan,
     },
     /// Apply a transaction from bounded engine-private spill runs.
     ///
@@ -192,6 +198,7 @@ pub enum RuntimeMsg {
         start_sequence: u64,
         conflict_policy: ConflictPolicy,
         response_tx: Option<Sender<RuntimeResponse>>,
+        caller_span: cntryl_midge_core::telemetry::CallerSpan,
     },
     /// Sync WAL to disk.
     WalSync { request_id: u64 },

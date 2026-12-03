@@ -6,8 +6,8 @@ Core provides the primitives shared by Midge's engine and storage crates.
 - `io` defines the filesystem interfaces and host-backed and simulated I/O.
 - `codec`, `types`, and `cloud_layout` define shared compression, record types,
   and cloud object names.
-- `telemetry` defines shared instrumentation. The optional `telemetry` feature
-  enables tracing integration, and `telemetry-otlp` adds OTLP export.
+- `telemetry` defines shared instrumentation. The optional `otel` feature
+  enables the OpenTelemetry metrics API and tracing integration.
 
 Core has no default features. It provides building blocks for the other Midge
 crates. Applications embedding the database use [cntryl-midge](../midge/README.md).

@@ -75,6 +75,16 @@ impl TransactionMemoryPool {
         }
     }
 
+    #[cfg(feature = "otel")]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(feature = "otel")]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.resident.load(Ordering::Acquire)
+    }
+
     pub(crate) fn try_reserve(&self, bytes: usize) -> bool {
         let mut current = self.resident.load(Ordering::Acquire);
         loop {
@@ -330,6 +340,8 @@ pub(crate) struct TransactionWriteSet {
     resident_bytes: usize,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
+    #[cfg(feature = "otel")]
+    operation_bytes: usize,
     disk_budget: Option<SpillDiskBudget>,
     lookup_work: AtomicU64,
 }
@@ -354,6 +366,8 @@ impl TransactionWriteSet {
             resident_bytes: 0,
             runs: Vec::new(),
             next_ordinal: 0,
+            #[cfg(feature = "otel")]
+            operation_bytes: 0,
             disk_budget: None,
             lookup_work: AtomicU64::new(0),
         }
@@ -375,6 +389,20 @@ impl TransactionWriteSet {
     #[must_use]
     pub(crate) fn has_spills(&self) -> bool {
         !self.runs.is_empty()
+    }
+
+    /// Operations staged so far, resident and spilled.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub(crate) fn operation_count(&self) -> u64 {
+        self.next_ordinal
+    }
+
+    /// Estimated bytes staged, including operations that spilled.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub(crate) fn operation_bytes(&self) -> u64 {
+        u64::try_from(self.operation_bytes).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn push(&mut self, op: TransactionOp) -> MidgeResult<()> {
@@ -435,7 +463,7 @@ impl TransactionWriteSet {
             &self.reader_cache,
         )?;
         self.runs.push(run);
-        self.next_ordinal = self.next_ordinal.saturating_add(1);
+        self.record_staged_operation(bytes);
         Ok(())
     }
 
@@ -443,7 +471,17 @@ impl TransactionWriteSet {
         self.resident_bytes = self.resident_bytes.saturating_add(bytes);
         self.resident_index.record(&ordinal_op);
         self.resident.push(ordinal_op);
+        self.record_staged_operation(bytes);
+    }
+
+    fn record_staged_operation(&mut self, bytes: usize) {
         self.next_ordinal = self.next_ordinal.saturating_add(1);
+        #[cfg(feature = "otel")]
+        {
+            self.operation_bytes = self.operation_bytes.saturating_add(bytes);
+        }
+        #[cfg(not(feature = "otel"))]
+        let _ = bytes;
     }
 
     fn spill_resident(&mut self, spill_root: &SpillRoot) -> MidgeResult<()> {
@@ -512,6 +550,10 @@ impl TransactionWriteSet {
         self.pool.release(self.resident_bytes);
         self.resident_bytes = 0;
         self.next_ordinal = 0;
+        #[cfg(feature = "otel")]
+        {
+            self.operation_bytes = 0;
+        }
         ops
     }
 

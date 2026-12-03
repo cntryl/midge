@@ -76,6 +76,7 @@ fn submit_acknowledge_put(
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         },
         &messages,
     );
@@ -111,7 +112,14 @@ fn submit_manual_flush(
 ) -> crossbeam::channel::Receiver<RuntimeResponse> {
     let response = el.routing.router.register(request_id, "FlushMemtable");
     let (_, messages) = crossbeam::channel::unbounded();
-    el.handle_runtime_msg(RuntimeMsg::FlushMemtable { request_id, cf_id }, &messages);
+    el.handle_runtime_msg(
+        RuntimeMsg::FlushMemtable {
+            request_id,
+            cf_id,
+            caller_span: Default::default(),
+        },
+        &messages,
+    );
     response
 }
 

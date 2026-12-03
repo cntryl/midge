@@ -388,9 +388,10 @@ impl RuntimeState {
         {
             // A previous failed checkpoint cannot allow another journal edit
             // to grow the deferred tail. Preserve authority and backpressure.
-            let checkpoint = self
-                .manifest_store
-                .save_snapshot_for(origin, &self.manifest)?;
+            let checkpoint = cntryl_midge_core::telemetry::spans::checkpoint(|| {
+                self.manifest_store
+                    .save_snapshot_for(origin, &self.manifest)
+            })?;
             if !checkpoint.caller_was_current {
                 self.fence_metadata_until_reloaded();
                 return Err(cntryl_midge_core::common::MidgeError::Fenced(
@@ -406,10 +407,10 @@ impl RuntimeState {
         &mut self,
         publication: FlushManifestPublication<'_>,
     ) -> MidgeResult<()> {
-        match self
-            .manifest_store
-            .save_snapshot_for(publication.origin, &self.manifest)
-        {
+        match cntryl_midge_core::telemetry::spans::checkpoint(|| {
+            self.manifest_store
+                .save_snapshot_for(publication.origin, &self.manifest)
+        }) {
             Ok(written) => self.manifest.adopt_checkpoint(written),
             Err(error) if !publication.require_snapshot => {
                 self.mark_persistence_anomaly();
@@ -769,9 +770,10 @@ impl RuntimeState {
         }
         self.retry_metadata_reload()?;
 
-        let checkpoint = self
-            .manifest_store
-            .save_snapshot_for(Origin::Recovery, &self.manifest)?;
+        let checkpoint = cntryl_midge_core::telemetry::spans::checkpoint(|| {
+            self.manifest_store
+                .save_snapshot_for(Origin::Recovery, &self.manifest)
+        })?;
         self.manifest.adopt_checkpoint(checkpoint);
         Ok(())
     }

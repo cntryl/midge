@@ -341,6 +341,7 @@ fn apply_cloud_async_put(
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: Default::default(),
     })?;
     Ok(match write.recv_timeout(Duration::from_secs(5)) {
         Ok(RuntimeResponse::TransactionApplied { last_sequence, .. }) => last_sequence,
@@ -588,6 +589,7 @@ fn spilled_strict_message(
         start_sequence: 0,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: Default::default(),
     }
 }
 
@@ -687,6 +689,7 @@ fn should_progress_control_while_spilled_strict_sync_is_held(
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: Default::default(),
     })?;
     assert!(strict.try_recv().is_err(), "strict write waits for fsync");
     assert!(
@@ -952,6 +955,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
             durability_policy: Some(DurabilityPolicy::Strict),
             start_sequence: 0,
             conflict_policy: ConflictPolicy::LastWriteWins,
+            caller_span: Default::default(),
         },
     );
     assert!(matches!(spilled, Err(MidgeError::WriteStall(_))));
@@ -1242,6 +1246,7 @@ fn verify_shutdown_during_continuous_write_flood() {
                     start_sequence: None,
                     conflict_policy: ConflictPolicy::LastWriteWins,
                     response_tx: None,
+                    caller_span: Default::default(),
                 });
                 match result {
                     Ok(()) => {
@@ -1784,6 +1789,7 @@ fn write_side_request_response_messages() -> Vec<RuntimeMsg> {
         RuntimeMsg::FlushMemtable {
             request_id: 1,
             cf_id: 0,
+            caller_span: Default::default(),
         },
         RuntimeMsg::Test(TestRuntimeMsg::FlushComplete {
             request_id: 2,
@@ -2450,6 +2456,7 @@ fn should_defer_layout_mutating_messages_when_publication_gate_classifies() {
         RuntimeMsg::FlushMemtable {
             request_id: 7,
             cf_id: 0,
+            caller_span: Default::default(),
         },
         RuntimeMsg::GetRuntimeMetrics { request_id: 8 },
         RuntimeMsg::BeginTransaction {
@@ -2525,10 +2532,12 @@ fn should_classify_messages_when_verification_barrier_is_active() {
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: Default::default(),
         },
         RuntimeMsg::FlushMemtable {
             request_id: 2,
             cf_id: 0,
+            caller_span: Default::default(),
         },
         RuntimeMsg::WalSync { request_id: 3 },
         RuntimeMsg::SealWalForCloud {
