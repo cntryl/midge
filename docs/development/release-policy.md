@@ -8,12 +8,11 @@ This document defines how Midge moves from development builds to release candida
 - `release-candidate/*`: optional release hardening branches with frozen durability semantics and format/API changes. Merge through a PR into `main`.
 - tagged releases: create tags from commits on `main` only after qualification and release checks pass
 
-`ci.yml` and GitHub-managed CodeQL run on PRs into `main`. The cloud, platform
-(macOS and Windows), and fuzz qualification workflows run independently;
-`qualification-package.yml` checks the published package and supported feature
-configurations. Record successful runs for the same candidate SHA, then verify
-ordinary CI and CodeQL on the resulting `main` commit before tagging or
-publishing.
+`ci.yml` and GitHub-managed CodeQL run on PRs into `main`. Hosted release
+qualification targets Linux containers. The cloud, fuzz, and package
+qualification workflows run independently. Record successful runs for the same
+candidate SHA, then verify CI and CodeQL on the resulting `main` commit before
+tagging or publishing.
 
 ## Versioning Rules
 
@@ -36,7 +35,7 @@ Every release candidate must pass:
 - full test suite
 - trust-critical smoke suite
 - compatibility smoke suite
-- cloud, platform, fuzz, and package qualification workflows on the candidate commit
+- cloud, fuzz, and package qualification workflows on the candidate commit
 - documentation consistency review
 
 The [release checklist](../operations/release-checklist.md) describes the

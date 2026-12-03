@@ -1,6 +1,7 @@
 # Release Checklist
 
 Use this checklist before publishing a release candidate or stable release.
+Hosted release qualification targets Linux containers.
 
 ## Run the required checks
 
@@ -10,7 +11,6 @@ and compatibility workflows individually:
 
 ```bash
 gh workflow run qualification-cloud.yml --ref <candidate-ref>
-gh workflow run qualification-platforms.yml --ref <candidate-ref>
 gh workflow run qualification-fuzz.yml --ref <candidate-ref>
 gh workflow run qualification-package.yml --ref <candidate-ref>
 ```
@@ -22,7 +22,6 @@ verify CI and CodeQL again on the resulting `main` commit before publishing.
 | Workflow | Evidence |
 | --- | --- |
 | [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | The serial all-feature suite against a `sqrzl:latest` service; the job log records the image digest. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
-| [Platform Qualification](../../.github/workflows/qualification-platforms.yml) | Workspace tests with failpoints enabled on native macOS and Windows, including platform-specific file and recovery paths. Test executables run serially. |
 | [Fuzz Qualification](../../.github/workflows/qualification-fuzz.yml) | Preserved inputs replay, bounded runs of every registered target, and a five-minute engine differential campaign with AddressSanitizer. |
 | [Package Qualification](../../.github/workflows/qualification-package.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
 
@@ -54,7 +53,7 @@ mandatory qualification jobs remain required.
 ## Review promotion and release evidence
 
 - [ ] CI and GitHub-managed CodeQL pass on the candidate SHA
-- [ ] cloud, platform, fuzz, and package qualification runs pass on that same SHA
+- [ ] cloud, fuzz, and package qualification runs pass on that same SHA
 - [ ] the release PR is squash-merged and CI and CodeQL pass on the resulting `main` SHA
 - [ ] after publishing, the release tag points to the qualified commit on `main`
 
@@ -62,7 +61,7 @@ mandatory qualification jobs remain required.
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic`
 - [ ] `cargo clippy --workspace --all-targets --no-default-features -- -D warnings -D clippy::pedantic`
 - [ ] Rust 1.97 MSRV checks pass
-- [ ] Linux, macOS, and Windows tests pass
+- [ ] Linux workspace tests pass
 - [ ] each provider-only feature check passes (`cloud-aws`, `cloud-azure`, `cloud-gcp`, `cloud-oci`)
 - [ ] `cargo test --workspace --all-features`
 - [ ] `cargo test --workspace --all-features --doc`

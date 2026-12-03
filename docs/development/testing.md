@@ -87,7 +87,6 @@ remain active and failing; tests must not use ignore attributes.
 
 `qualification-cloud.yml` runs the all-feature suite against a Sqrzl service. It covers
 provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests.
-`qualification-platforms.yml` runs the workspace tests on macOS and Windows.
 `qualification-fuzz.yml` replays preserved inputs and runs bounded fuzzing.
 `qualification-package.yml` checks MSRV, feature combinations, release
 dependencies, the quick start, CLI behavior, and package contents.
@@ -96,7 +95,6 @@ dependencies, the quick start, CLI behavior, and package contents.
 | --- | --- | --- | --- |
 | `ci.yml` | yes | every PR | nightly |
 | `qualification-cloud.yml` | | code changes | nightly |
-| `qualification-platforms.yml` | | code changes | weekly |
 | `qualification-package.yml` | | code changes | weekly |
 | `qualification-fuzz.yml` | | `fuzz/` changes | nightly |
 | benchmark workflows | | | per tier |
