@@ -12,6 +12,7 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 ### Added
 
 - `EngineApi`, `TransactionApi`, `EngineAdministration` and `TransactionConditions` traits, implemented by `Engine` and `Transaction`, so consumers can substitute a test double. `ErasedEngine` adapts any implementation to the object-safe `DynEngine` for runtime selection, and `ScanIterator::from_iter` lets alternative transactions return scans. Existing code is unaffected.
+- `PreparedReplacement::cancel(timeout)` confirms that an abandoned handoff attempt is terminal, so the next higher-generation candidate can prepare immediately instead of waiting for the attempt to expire (#1187).
 
 ## [0.7.0] - 2026-11-28
 

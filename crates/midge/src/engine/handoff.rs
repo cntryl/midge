@@ -7,7 +7,7 @@ pub(super) mod recovery;
 
 use super::{Engine, OpenOptions};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore};
+use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore, LeaseClock};
 pub(super) use incumbent::{Control, Incumbent};
 pub(crate) use private_cache::{PrivateCache, PRIVATE_CACHE_LOCK};
 use serde::{Deserialize, Serialize};
@@ -114,11 +114,14 @@ struct Record {
 }
 
 impl Record {
-    fn expired(&self) -> bool {
-        self.expires_ms <= chrono::Utc::now().timestamp_millis()
+    /// Expiry is judged by the lease clock, like the lease it protects, so a
+    /// test can step a process past an abandoned attempt without waiting.
+    fn expired(&self, clock: &LeaseClock) -> bool {
+        self.expires_ms <= clock.now().timestamp_millis()
     }
-    fn expires_in(&mut self, duration: Duration) {
-        self.expires_ms = chrono::Utc::now()
+    fn expires_in(&mut self, duration: Duration, clock: &LeaseClock) {
+        self.expires_ms = clock
+            .now()
             .timestamp_millis()
             .saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
     }
@@ -273,7 +276,7 @@ impl Engine {
         let old = mailbox.read(remaining(&deadline)?)?;
         if old.as_ref().is_some_and(|r| {
             r.epoch == owner.epoch
-                && !r.expired()
+                && !r.expired(&opts.lease_clock())
                 && !matches!(
                     r.phase,
                     Phase::Deferred | Phase::Cancelled | Phase::Failed | Phase::Incompatible
@@ -295,7 +298,7 @@ impl Engine {
             expires_ms: 0,
             point: None,
         };
-        record.expires_in(remaining(&deadline)?);
+        record.expires_in(remaining(&deadline)?, &opts.lease_clock());
         if !mailbox.replace(old.as_ref(), &record, remaining(&deadline)?)? {
             return Err(MidgeError::LeaseHeld(
                 "another replacement won preparation".into(),
@@ -391,7 +394,7 @@ impl PreparedReplacement {
             cache.retire_prior_wal()?;
         }
         request.phase = Phase::Request;
-        request.expires_in(remaining(&deadline)?);
+        request.expires_in(remaining(&deadline)?, &self.opts.lease_clock());
         if !self
             .mailbox
             .replace(Some(&self.record), &request, remaining(&deadline)?)?
@@ -510,7 +513,10 @@ impl PreparedReplacement {
         if matches!(error, MidgeError::Busy(_) | MidgeError::LeaseHeld(_)) {
             return error;
         }
-        if self.cancel().unwrap_or(false) {
+        if self
+            .cancel_once(&self.best_effort_cancel_deadline())
+            .unwrap_or(false)
+        {
             error
         } else {
             MidgeError::LeaseIndeterminate(format!(
@@ -520,28 +526,77 @@ impl PreparedReplacement {
         }
     }
 
-    fn cancel(&self) -> MidgeResult<bool> {
-        let budget = self
-            .opts
-            .storage_io_timeout()
-            .min(Duration::from_millis(100));
-        let Some(current) = self.mailbox.read(budget)? else {
+    fn best_effort_cancel_deadline(&self) -> OperationDeadline {
+        OperationDeadline::from_budget(
+            self.opts
+                .storage_io_timeout()
+                .min(Duration::from_millis(100)),
+        )
+    }
+
+    /// Cancel the attempt and wait until the mailbox shows it is terminal.
+    ///
+    /// Returning `Ok` means this attempt can no longer be promoted and no
+    /// longer prevents a later candidate from preparing. Writer ownership
+    /// remains with the current lease holder.
+    ///
+    /// # Errors
+    /// Returns `LeaseIndeterminate` when the mailbox does not show a terminal
+    /// state within `timeout`, or when consent was already given and the
+    /// attempt can no longer be cancelled. An unresolved attempt may still
+    /// block competing candidates, and `cancel` may be called again.
+    pub fn cancel(&mut self, timeout: Duration) -> MidgeResult<()> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        loop {
+            match self.cancel_once(&deadline) {
+                Ok(true) => {
+                    remaining(&deadline).map_err(|error| self.unresolved_cancel(&error))?;
+                    self.record.phase = Phase::Cancelled;
+                    return Ok(());
+                }
+                // The conditional transition lost a race; re-read and decide again.
+                Ok(false) => {}
+                Err(error) => return Err(self.unresolved_cancel(&error)),
+            }
+        }
+    }
+
+    fn unresolved_cancel(&self, cause: &dyn std::fmt::Display) -> MidgeError {
+        MidgeError::LeaseIndeterminate(format!(
+            "writer handoff cancellation unresolved at epoch {}: {cause}",
+            self.record.epoch
+        ))
+    }
+
+    fn cancel_once(&self, deadline: &OperationDeadline) -> MidgeResult<bool> {
+        let Some(current) = self.mailbox.read(remaining(deadline)?)? else {
             return Ok(true);
         };
         if current.candidate != self.record.candidate || current.phase == Phase::Deferred {
             return Ok(true);
         }
-        if !current.is_cancellable() {
-            return Ok(false);
+        if matches!(
+            current.phase,
+            Phase::Cancelled | Phase::Failed | Phase::Incompatible
+        ) {
+            return Ok(true);
         }
-        self.mailbox.transition(&current, Phase::Cancelled, budget)
+        if !current.is_cancellable() {
+            return Err(MidgeError::Busy("attempt is not cancellable".into()));
+        }
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::handoff::cancel_transition_unavailable",
+            |_| Err(MidgeError::Timeout("injected cancellation failure".into()))
+        );
+        self.mailbox
+            .transition(&current, Phase::Cancelled, remaining(deadline)?)
     }
 }
 
 impl Drop for PreparedReplacement {
     fn drop(&mut self) {
         if self.record.is_cancellable() {
-            let _ = self.cancel();
+            let _ = self.cancel_once(&self.best_effort_cancel_deadline());
         }
     }
 }
