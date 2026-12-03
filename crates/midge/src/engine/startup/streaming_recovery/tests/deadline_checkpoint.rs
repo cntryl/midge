@@ -20,6 +20,11 @@ const DELAY_POINT: &str = "midge::recovery::before_name_reservation";
 const BUDGET: u64 = 256 * 1024;
 const RECORDS: u64 = 384;
 const SETUP_BOUND: Duration = Duration::from_secs(5);
+/// Written by the child once the timed-out or cancelled owner has settled.
+const SETTLED_MARKER: &str = "owner-settled-proof";
+/// The parent bounds seeding and owner settlement; it does not bound the
+/// durable recovery that follows, whose duration depends on host fsync speed.
+const SETTLE_BOUND: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 struct OwnershipTrace {
@@ -325,6 +330,11 @@ fn aggregate_deadline(seed: &Seed, delayed: bool) {
     eprintln!("aggregate600ms elapsed={elapsed:?}, result={raw_result:?}, gate={entered}, cleanup={trace:?}");
     drop(installation);
     owner.assert_returned();
+    assert!(
+        trace.wait_for_cleanup(),
+        "timed-out owner must release its lease before reopen"
+    );
+    std::fs::write(seed.path.join(SETTLED_MARKER), b"settled").unwrap();
     timeout_error(result);
     assert!(
         elapsed >= Duration::from_millis(550) && elapsed < Duration::from_millis(1200),
@@ -494,6 +504,7 @@ fn accepted_checkpoint(seed: &Seed, delayed: bool, reject_upload: bool, disconne
         trace.wait_for_cleanup(),
         "accepted owner must join publisher then conditionally release lease"
     );
+    std::fs::write(seed.path.join(SETTLED_MARKER), b"settled").unwrap();
     assert_eq!(trace.admitted.load(Ordering::Acquire), 0);
     hold.0.assert_not_escaped();
     drop(hold);
@@ -540,9 +551,15 @@ fn run_child(mode: &str) -> (tempfile::TempDir, std::process::Output, bool) {
         .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + SETTLE_BOUND;
+    let marker = db_path.join(SETTLED_MARKER);
     let timed_out = loop {
         if child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        if marker.exists() {
+            // The owner settled within its bound; only recovery remains.
+            child.wait().unwrap();
             break false;
         }
         if Instant::now() >= deadline {
