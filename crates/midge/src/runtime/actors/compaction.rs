@@ -1181,27 +1181,31 @@ impl CompactionJobActor {
 
     /// Open a root span linked to the work that triggered this admission.
     fn open_span(&self, plan: &crate::compaction::CompactionPlan) -> tracing::Span {
-        let bytes_read: u64 = self
-            .active_input_metadata
-            .iter()
-            .map(|file| file.size_bytes)
-            .sum();
-        cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| tracing::info_span!(
+        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| tracing::info_span!(
             parent: None,
             "midge.compaction",
             midge.compaction.job_id = tracing::field::Empty,
             midge.column_family.id = plan.cf_id,
             midge.compaction.target_level = plan.target_level,
             midge.compaction.input_files = u64::try_from(plan.input_files.len()).unwrap_or(u64::MAX),
-            midge.compaction.bytes_read = bytes_read,
+            midge.compaction.bytes_read = tracing::field::Empty,
             midge.compaction.bytes_written = tracing::field::Empty,
             midge.compaction.trivial_move = tracing::field::Empty,
             error.type = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
-        ))
+        ));
+        if !span.is_disabled() {
+            let bytes_read = self
+                .active_input_metadata
+                .iter()
+                .fold(0_u64, |sum, file| sum.saturating_add(file.size_bytes));
+            span.record("midge.compaction.bytes_read", bytes_read);
+        }
+        span
     }
 
     /// The active job's span, for recording its outcome at publication.
+    #[cfg(feature = "otel")]
     pub(crate) fn active_span(&self) -> Option<&tracing::Span> {
         self.active_span.as_ref()
     }

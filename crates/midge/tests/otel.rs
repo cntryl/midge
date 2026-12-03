@@ -30,6 +30,15 @@ fn put(engine: &Engine, cf: u32, key: &[u8], value: Vec<u8>) -> MidgeResult<()> 
     tx.commit(WriteOptions::sync())
 }
 
+fn seed_compaction(engine: &Engine) -> MidgeResult<()> {
+    let cf = engine.get_column_family("default").expect("default family");
+    for version in 1_u8..=3 {
+        put(engine, cf.id(), b"overlap", vec![version])?;
+        engine.flush_cf(&cf)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn should_use_the_host_meter_provider_when_opening_without_an_explicit_meter() -> MidgeResult<()> {
     // Arrange
@@ -163,6 +172,7 @@ fn should_export_memory_pressure_when_a_write_stalls() -> MidgeResult<()> {
 #[test]
 fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<()> {
     // Arrange
+    let trace = traces();
     let metrics = MetricsHost::new();
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
@@ -171,11 +181,7 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
             .otel_meter(metrics.meter())
             .build()?,
     )?;
-    let cf = engine.get_column_family("default").expect("default family");
-    for version in 1_u8..=3 {
-        put(&engine, cf.id(), b"overlap", vec![version])?;
-        engine.flush_cf(&cf)?;
-    }
+    seed_compaction(&engine)?;
 
     // Act
     engine.compact_all()?;
@@ -188,6 +194,51 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
     assert!(points
         .iter()
         .any(|point| point.name == "midge.compaction.bytes_rewritten" && point.value > 0.0));
+    let spans = trace.finished();
+    assert!(
+        spans.iter().any(|span| {
+            span.name == "midge.compaction"
+                && attribute(span, "midge.compaction.trivial_move").as_deref() == Some("false")
+                && attribute(span, "midge.compaction.bytes_written")
+                    .and_then(|bytes| bytes.parse::<u64>().ok())
+                    .is_some_and(|bytes| bytes > 0)
+        }),
+        "the compaction span must include its published output"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeResult<()> {
+    // Arrange
+    let trace = traces();
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )?;
+    seed_compaction(&engine)?;
+    let scenario = fail::FailScenario::setup();
+    fail::cfg(
+        "midge::compaction::inject_failure_after_manifest_batch",
+        "return",
+    )
+    .expect("inject failure after the manifest batch");
+
+    // Act
+    let result = engine.compact_all();
+    scenario.teardown();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Internal(_))), "{result:?}");
+    assert!(trace.finished().iter().any(|span| {
+        span.name == "midge.compaction"
+            && matches!(span.status, Status::Error { .. })
+            && attribute(span, "error.type").as_deref() == Some("internal")
+    }));
     Ok(())
 }
 

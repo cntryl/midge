@@ -290,7 +290,9 @@ impl Worker {
                     RuntimeMsg::FlushMemtable {
                         request_id: next_request_id()?,
                         cf_id,
-                        caller_span: cntryl_midge_core::telemetry::CallerSpan::capture(),
+                        caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
+                            cf_id,
+                        ),
                     },
                     remaining(deadline)?,
                 )?
