@@ -1,0 +1,295 @@
+//! Interfaces for using Midge through a consumer-provided implementation.
+//!
+//! Generic callers use static dispatch; implementing these traits does not
+//! require boxing an engine or transaction.
+
+mod dynamic;
+pub use dynamic::{DynEngine, DynTransaction, ErasedEngine};
+
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use crate::{
+    ColumnFamilyHandle, ColumnFamilyId, ConflictPolicy, Engine, MidgeResult, Query, ScanIterator,
+    Transaction, TransactionMode, WriteOptions, WriterState,
+};
+
+/// The operational interface of an open Midge engine.
+///
+/// [`Engine`] is the production implementation. Consumers can implement
+/// this trait and [`TransactionApi`] to supply a test double without starting an
+/// engine. Constructors, backup, verification, and metrics remain operations
+/// of the concrete engine and their respective concrete types.
+pub trait EngineApi {
+    /// The transaction returned by this engine.
+    type Transaction: TransactionApi;
+
+    /// Find a column family by name.
+    fn get_column_family(&self, name: &str) -> Option<ColumnFamilyHandle>;
+
+    /// Start a transaction on a column family.
+    ///
+    /// # Errors
+    /// Returns an error when the transaction cannot be started.
+    fn begin_tx(
+        &self,
+        cf_id: ColumnFamilyId,
+        mode: TransactionMode,
+    ) -> MidgeResult<Self::Transaction>;
+}
+
+/// Administrative and durability operations for an open engine.
+///
+/// Consumers that only read and write data need implement only [`EngineApi`].
+pub trait EngineAdministration: EngineApi {
+    /// Create a column family.
+    ///
+    /// # Errors
+    /// Returns an error when creation fails.
+    fn create_column_family(&self, name: &str) -> MidgeResult<ColumnFamilyHandle>;
+
+    /// Drop a column family without discarding unflushed committed data.
+    ///
+    /// # Errors
+    /// Returns an error when the family cannot be dropped safely.
+    fn drop_column_family(&self, cf_id: ColumnFamilyId) -> MidgeResult<()>;
+
+    /// Drop a column family, allowing unflushed committed data to be discarded.
+    ///
+    /// # Errors
+    /// Returns an error when the family cannot be dropped.
+    fn drop_column_family_discarding_unflushed(&self, cf_id: ColumnFamilyId) -> MidgeResult<()>;
+
+    /// List the current column families.
+    ///
+    /// # Errors
+    /// Returns an error when the engine is unavailable.
+    fn list_column_families(&self) -> MidgeResult<Vec<ColumnFamilyHandle>>;
+
+    /// Flush a column family.
+    ///
+    /// # Errors
+    /// Returns an error when the flush fails.
+    fn flush_cf(&self, cf: &ColumnFamilyHandle) -> MidgeResult<()>;
+
+    /// Request compaction of all column families.
+    ///
+    /// # Errors
+    /// Returns an error when compaction cannot be requested.
+    fn compact_all(&self) -> MidgeResult<()>;
+
+    /// Return the latest cloud-durable sequence.
+    ///
+    /// # Errors
+    /// Returns an error when cloud durability is unavailable.
+    fn cloud_durable_sequence(&self) -> MidgeResult<u64>;
+
+    /// Wait for a sequence to become cloud durable.
+    ///
+    /// # Errors
+    /// Returns an error when the wait cannot be completed.
+    fn wait_cloud_durable(&self, sequence: u64, timeout: Duration) -> MidgeResult<bool>;
+
+    /// Wait for a column family's write stall to clear.
+    ///
+    /// # Errors
+    /// Returns an error when the wait cannot be completed.
+    fn wait_for_write_stall_clear(
+        &self,
+        cf_id: ColumnFamilyId,
+        timeout: Duration,
+    ) -> MidgeResult<bool>;
+
+    /// Whether the primary lease is healthy.
+    fn is_primary_lease_healthy(&self) -> bool;
+
+    /// Return the current writer handoff state.
+    fn writer_state(&self) -> WriterState;
+
+    /// Shut down the engine within the supplied timeout.
+    ///
+    /// # Errors
+    /// Returns an error when shutdown fails or times out.
+    fn shutdown(&mut self, timeout: Duration) -> MidgeResult<()>;
+}
+
+/// An isolated Midge transaction.
+///
+/// Commit and rollback consume the transaction, as on [`Transaction`].
+pub trait TransactionApi: Sized {
+    /// Add or replace a value.
+    ///
+    /// # Errors
+    /// Returns an error when the write cannot be staged.
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>, ttl_seconds: Option<u64>) -> MidgeResult<()>;
+
+    /// Delete a key.
+    ///
+    /// # Errors
+    /// Returns an error when the deletion cannot be staged.
+    fn delete(&mut self, key: Vec<u8>) -> MidgeResult<()>;
+
+    /// Read a key, including this transaction's writes.
+    ///
+    /// # Errors
+    /// Returns an error when the read fails.
+    fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>>;
+
+    /// Scan this transaction's snapshot, including its writes.
+    ///
+    /// # Errors
+    /// Returns an error when the scan cannot be started. Iteration can also fail.
+    fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>>;
+
+    /// Commit with the requested durability.
+    ///
+    /// # Errors
+    /// Returns an error when the commit fails or its outcome is unknown.
+    fn commit(self, opts: WriteOptions) -> MidgeResult<()>;
+
+    /// Commit and return the sequence used by cloud durability waits.
+    ///
+    /// # Errors
+    /// Returns an error when the commit fails or its outcome is unknown.
+    fn commit_with_sequence(self, opts: WriteOptions) -> MidgeResult<u64>;
+
+    /// Discard the transaction.
+    ///
+    /// # Errors
+    /// Returns an error when rollback cannot be completed.
+    fn rollback(self) -> MidgeResult<()>;
+}
+
+/// Conditional writes, range deletion, and conflict policy for a transaction.
+pub trait TransactionConditions: TransactionApi {
+    /// Add a value only if the key does not exist.
+    ///
+    /// # Errors
+    /// Returns an error when the write cannot be staged.
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>, ttl_seconds: Option<u64>)
+        -> MidgeResult<()>;
+
+    /// Delete a half-open key range.
+    ///
+    /// # Errors
+    /// Returns an error when the range or transaction is invalid.
+    fn delete_range(&mut self, start_key: Vec<u8>, end_key: Vec<u8>) -> MidgeResult<()>;
+
+    /// Assert the value observed at commit time.
+    ///
+    /// # Errors
+    /// Returns an error when the assertion cannot be staged.
+    fn assert_value(&mut self, key: Vec<u8>, expected: Option<Vec<u8>>) -> MidgeResult<()>;
+
+    /// Return the conflict policy.
+    fn conflict_policy(&self) -> ConflictPolicy;
+
+    /// Set the conflict policy.
+    fn set_conflict_policy(&mut self, conflict_policy: ConflictPolicy);
+}
+
+impl EngineApi for Engine {
+    type Transaction = Transaction;
+
+    fn get_column_family(&self, name: &str) -> Option<ColumnFamilyHandle> {
+        Self::get_column_family(self, name)
+    }
+    fn begin_tx(
+        &self,
+        cf_id: ColumnFamilyId,
+        mode: TransactionMode,
+    ) -> MidgeResult<Self::Transaction> {
+        Self::begin_tx(self, cf_id, mode)
+    }
+}
+
+impl EngineAdministration for Engine {
+    fn create_column_family(&self, name: &str) -> MidgeResult<ColumnFamilyHandle> {
+        Self::create_column_family(self, name)
+    }
+    fn drop_column_family(&self, cf_id: ColumnFamilyId) -> MidgeResult<()> {
+        Self::drop_column_family(self, cf_id)
+    }
+    fn drop_column_family_discarding_unflushed(&self, cf_id: ColumnFamilyId) -> MidgeResult<()> {
+        Self::drop_column_family_discarding_unflushed(self, cf_id)
+    }
+    fn list_column_families(&self) -> MidgeResult<Vec<ColumnFamilyHandle>> {
+        Self::list_column_families(self)
+    }
+    fn flush_cf(&self, cf: &ColumnFamilyHandle) -> MidgeResult<()> {
+        Self::flush_cf(self, cf)
+    }
+    fn compact_all(&self) -> MidgeResult<()> {
+        Self::compact_all(self)
+    }
+    fn cloud_durable_sequence(&self) -> MidgeResult<u64> {
+        Self::cloud_durable_sequence(self)
+    }
+    fn wait_cloud_durable(&self, sequence: u64, timeout: Duration) -> MidgeResult<bool> {
+        Self::wait_cloud_durable(self, sequence, timeout)
+    }
+    fn wait_for_write_stall_clear(
+        &self,
+        cf_id: ColumnFamilyId,
+        timeout: Duration,
+    ) -> MidgeResult<bool> {
+        Self::wait_for_write_stall_clear(self, cf_id, timeout)
+    }
+    fn is_primary_lease_healthy(&self) -> bool {
+        Self::is_primary_lease_healthy(self)
+    }
+    fn writer_state(&self) -> WriterState {
+        Self::writer_state(self)
+    }
+    fn shutdown(&mut self, timeout: Duration) -> MidgeResult<()> {
+        Self::shutdown(self, timeout)
+    }
+}
+
+impl TransactionApi for Transaction {
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>, ttl_seconds: Option<u64>) -> MidgeResult<()> {
+        Self::put(self, key, value, ttl_seconds)
+    }
+    fn delete(&mut self, key: Vec<u8>) -> MidgeResult<()> {
+        Self::delete(self, key)
+    }
+    fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>> {
+        Self::get(self, key)
+    }
+    fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {
+        Self::scan(self, query)
+    }
+    fn commit(self, opts: WriteOptions) -> MidgeResult<()> {
+        Self::commit(self, opts)
+    }
+    fn commit_with_sequence(self, opts: WriteOptions) -> MidgeResult<u64> {
+        Self::commit_with_sequence(self, opts)
+    }
+    fn rollback(self) -> MidgeResult<()> {
+        Self::rollback(self)
+    }
+}
+
+impl TransactionConditions for Transaction {
+    fn insert(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        ttl_seconds: Option<u64>,
+    ) -> MidgeResult<()> {
+        Self::insert(self, key, value, ttl_seconds)
+    }
+    fn delete_range(&mut self, start_key: Vec<u8>, end_key: Vec<u8>) -> MidgeResult<()> {
+        Self::delete_range(self, start_key, end_key)
+    }
+    fn assert_value(&mut self, key: Vec<u8>, expected: Option<Vec<u8>>) -> MidgeResult<()> {
+        Self::assert_value(self, key, expected)
+    }
+    fn conflict_policy(&self) -> ConflictPolicy {
+        Self::conflict_policy(self)
+    }
+    fn set_conflict_policy(&mut self, conflict_policy: ConflictPolicy) {
+        Self::set_conflict_policy(self, conflict_policy);
+    }
+}

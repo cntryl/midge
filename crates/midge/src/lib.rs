@@ -37,6 +37,7 @@ mod runtime;
 
 // Main engine (canonical public API — re-exported below)
 mod engine;
+mod interfaces;
 
 // The history oracle spans the engine and its simulators.
 #[cfg(any(test, feature = "internal-testing"))]
@@ -318,6 +319,10 @@ pub use engine::{
     BackupManifest, BackupObject, BackupStorageKind, ColumnFamilyHandle, ConflictPolicy, Engine,
     EngineMetrics, PreparationStatus, PreparedReplacement, StorageVerifier, Transaction,
     TransactionMode, WriterHandoffConfig, WriterState, WriterStateChange,
+};
+pub use interfaces::{
+    DynEngine, DynTransaction, EngineAdministration, EngineApi, ErasedEngine, TransactionApi,
+    TransactionConditions,
 };
 
 // Scan API

@@ -5,6 +5,34 @@ root. The [Rust API documentation](https://docs.rs/cntryl-midge) and executable
 [quick-start example](../../crates/midge/examples/documented_quick_start.rs) are the most
 precise references.
 
+## Mockable interfaces
+
+`Engine` and `Transaction` remain the concrete production types. Code that
+accepts an `E: EngineApi` can use either a real `Engine` or a consumer-defined
+mock; `E::Transaction` implements `TransactionApi`. Generic calls use static
+dispatch. Implement `EngineAdministration` or `TransactionConditions` only when
+the consumer needs those operations. Alternative transactions can build scan
+results with `ScanIterator::from_iter`; the implementation supplies rows in the
+requested direction and order.
+
+```rust
+use cntryl_midge::{EngineApi, MidgeResult, TransactionApi, TransactionMode};
+
+fn read_default<E: EngineApi>(engine: &E, key: &[u8]) -> MidgeResult<Option<cntryl_midge::Bytes>> {
+    let family = engine.get_column_family("default").expect("default family");
+    let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    let value = tx.get(key)?;
+    tx.rollback()?;
+    Ok(value)
+}
+```
+
+For runtime selection, wrap an engine in `ErasedEngine::new(engine)` and accept
+`&dyn DynEngine` or `Box<dyn DynEngine>`. The adapter supports any `EngineApi`
+whose transaction type is `Send + 'static`; it boxes each transaction and covers
+only data operations (column family lookup and transactions). Use the generic
+interface for administration, conditional writes, or non-`Send` transactions.
+
 ## Open and close
 
 ```rust
