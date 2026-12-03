@@ -293,6 +293,9 @@ pub(super) fn read_journal_record(
         if rest.iter().all(|byte| *byte == 0) {
             return Ok(JournalRecordStatus::PartialHeader { record_start });
         }
+        if has_durable_history && is_torn_page_hole(&rest, record_start) {
+            return Ok(JournalRecordStatus::PartialPayload { record_start });
+        }
     }
     if let Err(error) = validate_journal_record_type(typ, record_start) {
         // Torn only when all three hold, otherwise corruption:
@@ -389,6 +392,37 @@ fn record_frames_complete_extent(
     Ok(offset + 5 + len + 4 <= file_len)
 }
 
+/// Page size at which unsynced appended data reaches the device.
+const WRITEBACK_PAGE_BYTES: u64 = 4096;
+
+/// Whether `rest`, the bytes from a record boundary to EOF, are the debris of
+/// one unsynced append that writeback persisted out of order.
+///
+/// Writeback is per page: an append that fills the tail of an already
+/// allocated page and continues into a new one can persist the new page, and
+/// the file size, without the old page's new tail. The old page then reads as
+/// zeros up to its end, followed by the new page's data. A zero run that stops
+/// inside the page is not that shape and stays corruption.
+///
+/// The writer appends an edit and its fsync marker, then syncs, so the
+/// interrupted append may have left its own marker at EOF. That is the only
+/// verified marker a torn tail can hold; any other proves later durable data
+/// sits behind the zeros, which is damage.
+fn is_torn_page_hole(rest: &[u8], record_start: u64) -> bool {
+    let page_end = (record_start / WRITEBACK_PAGE_BYTES + 1) * WRITEBACK_PAGE_BYTES;
+    let Ok(hole) = usize::try_from(page_end - record_start) else {
+        return false;
+    };
+    if rest.len() <= hole || !rest[..hole].iter().all(|byte| *byte == 0) {
+        return false;
+    }
+    match verified_fsync_marker_ends(&rest[hole..]).as_slice() {
+        [] => true,
+        [end] => hole + end == rest.len(),
+        _ => false,
+    }
+}
+
 /// Whether the bytes at the start of `after_header` are a complete inner
 /// marker frame followed by its matching outer CRC32C, wherever the record
 /// ends. The inner frame announces its own extent, so only the outer length
@@ -410,8 +444,14 @@ fn marker_frame_verifies(after_header: &[u8]) -> bool {
 /// Whether `bytes` contain a complete, CRC-valid fsync marker record. Every
 /// durable append ends with one, so finding one proves durable data follows.
 fn contains_verified_fsync_marker(bytes: &[u8]) -> bool {
+    !verified_fsync_marker_ends(bytes).is_empty()
+}
+
+/// The end offset of every complete, CRC-valid fsync marker record in `bytes`.
+fn verified_fsync_marker_ends(bytes: &[u8]) -> Vec<usize> {
     const HEADER_LEN: usize = 5;
     const CRC_LEN: usize = 4;
+    let mut ends = Vec::new();
     let mut start = 0;
     while let Some(found) = bytes[start..]
         .iter()
@@ -420,7 +460,7 @@ fn contains_verified_fsync_marker(bytes: &[u8]) -> bool {
         let record_start = start + found;
         start = record_start + 1;
         let Some(len_bytes) = bytes.get(record_start + 1..record_start + HEADER_LEN) else {
-            return false;
+            break;
         };
         let len =
             u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
@@ -439,10 +479,10 @@ fn contains_verified_fsync_marker(bytes: &[u8]) -> bool {
         if crc32c::crc32c(payload) == expected
             && journal_deserialize::<FsyncMarker>(payload).is_ok()
         {
-            return true;
+            ends.push(crc_start + CRC_LEN);
         }
     }
-    false
+    ends
 }
 
 fn validate_journal_record_type(record_type: u8, record_start: u64) -> MidgeResult<()> {
