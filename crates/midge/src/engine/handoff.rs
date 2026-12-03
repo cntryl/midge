@@ -7,7 +7,7 @@ pub(super) mod recovery;
 
 use super::{Engine, OpenOptions};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore};
+use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore, LeaseClock};
 pub(super) use incumbent::{Control, Incumbent};
 pub(crate) use private_cache::{PrivateCache, PRIVATE_CACHE_LOCK};
 use serde::{Deserialize, Serialize};
@@ -114,11 +114,14 @@ struct Record {
 }
 
 impl Record {
-    fn expired(&self) -> bool {
-        self.expires_ms <= chrono::Utc::now().timestamp_millis()
+    /// Expiry is judged by the lease clock, like the lease it protects, so a
+    /// test can step a process past an abandoned attempt without waiting.
+    fn expired(&self, clock: &LeaseClock) -> bool {
+        self.expires_ms <= clock.now().timestamp_millis()
     }
-    fn expires_in(&mut self, duration: Duration) {
-        self.expires_ms = chrono::Utc::now()
+    fn expires_in(&mut self, duration: Duration, clock: &LeaseClock) {
+        self.expires_ms = clock
+            .now()
             .timestamp_millis()
             .saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
     }
@@ -273,7 +276,7 @@ impl Engine {
         let old = mailbox.read(remaining(&deadline)?)?;
         if old.as_ref().is_some_and(|r| {
             r.epoch == owner.epoch
-                && !r.expired()
+                && !r.expired(&opts.lease_clock())
                 && !matches!(
                     r.phase,
                     Phase::Deferred | Phase::Cancelled | Phase::Failed | Phase::Incompatible
@@ -295,7 +298,7 @@ impl Engine {
             expires_ms: 0,
             point: None,
         };
-        record.expires_in(remaining(&deadline)?);
+        record.expires_in(remaining(&deadline)?, &opts.lease_clock());
         if !mailbox.replace(old.as_ref(), &record, remaining(&deadline)?)? {
             return Err(MidgeError::LeaseHeld(
                 "another replacement won preparation".into(),
@@ -391,7 +394,7 @@ impl PreparedReplacement {
             cache.retire_prior_wal()?;
         }
         request.phase = Phase::Request;
-        request.expires_in(remaining(&deadline)?);
+        request.expires_in(remaining(&deadline)?, &self.opts.lease_clock());
         if !self
             .mailbox
             .replace(Some(&self.record), &request, remaining(&deadline)?)?

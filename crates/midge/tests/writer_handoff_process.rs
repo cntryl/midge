@@ -94,18 +94,28 @@ fn should_admit_exactly_one_writer_when_replacement_processes_race() {
 
 #[test]
 fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
+    use cntryl_midge::__internal::simulation::SimulatedClock;
     use std::io::{BufRead, Write};
     const ROLE: &str = "MIDGE_TEST_HANDOFF_PROCESS";
-    fn options(path: &std::path::Path, generation: u64) -> OpenOptions {
+    const STEP: &str = "MIDGE_TEST_HANDOFF_CLOCK_STEP_MS";
+    const LEASE_TTL: Duration = Duration::from_secs(30);
+    // Every lease and attempt expiry is judged by an injected clock that only
+    // moves when this test moves it, so CPU load cannot expire anything.
+    fn options(path: &std::path::Path, generation: u64, clock: &SimulatedClock) -> OpenOptions {
         OpenOptions::local(path)
-            .lease_ttl(Duration::from_millis(700))
+            .lease_ttl(LEASE_TTL)
+            .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
             .lease_clock_skew_tolerance(Duration::ZERO)
             .writer_handoff(WriterHandoffConfig::new(generation))
             .build()
             .unwrap()
     }
     if let Some(root) = std::env::var_os(ROLE) {
-        let prepared = Engine::prepare_replacement(options(root.as_ref(), 2), TIMEOUT).unwrap();
+        let clock = SimulatedClock::new();
+        let step = std::env::var(STEP).unwrap().parse().unwrap();
+        clock.advance(Duration::from_millis(step));
+        let prepared =
+            Engine::prepare_replacement(options(root.as_ref(), 2, &clock), TIMEOUT).unwrap();
         println!("candidate prepared");
         std::io::stdout().flush().unwrap();
         let command = std::io::stdin().lock().lines().next().unwrap().unwrap();
@@ -120,11 +130,13 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
 
     // Arrange
     let root = tempfile::tempdir().unwrap();
-    let incumbent = Engine::open(options(root.path(), 1)).unwrap();
+    let clock = SimulatedClock::new();
+    let incumbent = Engine::open(options(root.path(), 1, &clock)).unwrap();
     let mut tx = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
     tx.put(b"before".to_vec(), b"first".to_vec(), None).unwrap();
     tx.commit(WriteOptions::buffered()).unwrap();
-    let launch = || {
+    let past_expiry = LEASE_TTL + Duration::from_secs(1);
+    let launch = |step: Duration| {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -132,6 +144,7 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
                 "--nocapture",
             ])
             .env(ROLE, root.path())
+            .env(STEP, step.as_millis().to_string())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -142,29 +155,33 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
     };
 
     // Act
-    let mut abandoned = launch();
+    let mut abandoned = launch(Duration::ZERO);
     assert!(matches!(
-        Engine::prepare_replacement(options(root.path(), 3), TIMEOUT),
+        Engine::prepare_replacement(options(root.path(), 3, &clock), TIMEOUT),
         Err(MidgeError::LeaseHeld(_))
     ));
     abandoned.kill().unwrap();
     abandoned.wait().unwrap();
     assert!(incumbent.begin_tx(0, TransactionMode::ReadWrite).is_ok());
-    std::thread::sleep(Duration::from_millis(850));
-    let mut assigned = launch();
+    // Time passes everywhere: the abandoned attempt expires, and the
+    // replacement and the incumbent both read the later time.
+    clock.advance(past_expiry);
+    let mut assigned = launch(past_expiry);
     writeln!(assigned.stdin.take().unwrap(), "promote").unwrap();
     assert!(assigned.wait().unwrap().success());
     assert_eq!(incumbent.writer_state(), WriterState::Retired);
     drop(incumbent);
-    std::thread::sleep(Duration::from_millis(850));
-    let recovered = Engine::open(options(root.path(), 2)).unwrap();
+    // The exited writer never released its lease; a new process takes it over
+    // once its TTL has passed.
+    clock.advance(past_expiry * 2);
+    let recovered = Engine::open(options(root.path(), 2, &clock)).unwrap();
 
     // Assert
     let tx = recovered.begin_tx(0, TransactionMode::ReadOnly).unwrap();
     assert_eq!(tx.get(b"before").unwrap().unwrap().as_ref(), b"first");
     assert_eq!(tx.get(b"after").unwrap().unwrap().as_ref(), b"second");
     assert!(matches!(
-        Engine::open(options(root.path(), 4)),
+        Engine::open(options(root.path(), 4, &clock)),
         Err(MidgeError::LeaseHeld(_))
     ));
 }

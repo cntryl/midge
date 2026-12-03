@@ -5,7 +5,7 @@ use super::{
 };
 use crate::engine::verification::VerificationBarrierGuard;
 use crate::runtime::{next_request_id, RuntimeHandle, RuntimeMsg};
-use cntryl_midge_durability::lease::LeaseHeartbeat;
+use cntryl_midge_durability::lease::{LeaseClock, LeaseHeartbeat};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -181,7 +181,7 @@ impl Worker {
                         && super::writer_generation(&r.candidate).is_some_and(|generation| {
                             generation > self.control.config.generation
                         })
-                        && !r.expired() =>
+                        && !r.expired(&self.opts.lease_clock()) =>
                 {
                     let result = match r.phase {
                         Phase::Prepare => {
@@ -348,7 +348,7 @@ impl Worker {
     }
 
     fn prepare(&mut self, record: &Record) -> MidgeResult<()> {
-        let deadline = attempt_deadline(record);
+        let deadline = attempt_deadline(record, &self.opts.lease_clock());
         if record.topology != recovery::topology(&self.opts) {
             self.mailbox
                 .transition(record, Phase::Incompatible, remaining(&deadline)?)?;
@@ -368,7 +368,7 @@ impl Worker {
         let mut ready = record.clone();
         ready.point = Some(self.capture(&deadline)?);
         ready.phase = Phase::Prepared;
-        ready.expires_in(self.opts.lease_ttl());
+        ready.expires_in(self.opts.lease_ttl(), &self.opts.lease_clock());
         self.mailbox
             .replace(Some(record), &ready, remaining(&deadline)?)?;
         Ok(())
@@ -408,7 +408,7 @@ impl Worker {
 
     fn drain(&self, record: &Record) -> MidgeResult<()> {
         let deadline = OperationDeadline::from_budget(
-            attempt_deadline(record)
+            attempt_deadline(record, &self.opts.lease_clock())
                 .remaining()
                 .min(self.opts.runtime_response_timeout()),
         );
@@ -630,7 +630,7 @@ impl Worker {
                 .filter(|r| r.candidate == attempt.candidate && r.epoch == attempt.epoch)
                 .ok_or_else(|| MidgeError::Busy("replacement withdrew before transfer".into()))?;
             if self.control.stopping.load(Ordering::Acquire)
-                || record.expired()
+                || record.expired(&self.opts.lease_clock())
                 || record.phase == Phase::Cancelled
             {
                 return Err(MidgeError::Busy("writer handoff cancelled".into()));
@@ -644,12 +644,12 @@ impl Worker {
     }
 }
 
-fn attempt_deadline(record: &Record) -> OperationDeadline {
+fn attempt_deadline(record: &Record, clock: &LeaseClock) -> OperationDeadline {
     OperationDeadline::from_budget(Duration::from_millis(
         u64::try_from(
             record
                 .expires_ms
-                .saturating_sub(chrono::Utc::now().timestamp_millis()),
+                .saturating_sub(clock.now().timestamp_millis()),
         )
         .unwrap_or(0),
     ))
