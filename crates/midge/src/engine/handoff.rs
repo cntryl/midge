@@ -510,7 +510,7 @@ impl PreparedReplacement {
         if matches!(error, MidgeError::Busy(_) | MidgeError::LeaseHeld(_)) {
             return error;
         }
-        if self.cancel().unwrap_or(false) {
+        if self.cancel_once(self.best_effort_budget()).unwrap_or(false) {
             error
         } else {
             MidgeError::LeaseIndeterminate(format!(
@@ -520,20 +520,81 @@ impl PreparedReplacement {
         }
     }
 
-    fn cancel(&self) -> MidgeResult<bool> {
-        let budget = self
-            .opts
+    fn best_effort_budget(&self) -> Duration {
+        self.opts
             .storage_io_timeout()
-            .min(Duration::from_millis(100));
+            .min(Duration::from_millis(100))
+    }
+
+    /// Cancel the attempt and wait until the mailbox shows it is terminal.
+    ///
+    /// Returning `Ok` means this attempt can no longer be promoted, so a
+    /// later candidate may prepare immediately. The incumbent keeps serving.
+    ///
+    /// # Errors
+    /// Returns `LeaseIndeterminate` when the mailbox does not show a terminal
+    /// state within `timeout`, or when consent was already given and the
+    /// attempt can no longer be cancelled. The attempt stays active until its
+    /// expiry in that case, competing candidates are refused, and `cancel`
+    /// may be called again.
+    pub fn cancel(&mut self, timeout: Duration) -> MidgeResult<()> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        loop {
+            let budget = remaining(&deadline).map_err(|error| self.unresolved_cancel(&error))?;
+            match self.cancel_once(budget) {
+                Ok(true) => {
+                    self.record.phase = Phase::Cancelled;
+                    return Ok(());
+                }
+                // The conditional transition lost a race; re-read and decide again.
+                Ok(false) if self.cancel_blocked(budget) => {
+                    return Err(self.unresolved_cancel(&"attempt is not cancellable"));
+                }
+                Ok(false) => {}
+                Err(error) => return Err(self.unresolved_cancel(&error)),
+            }
+        }
+    }
+
+    fn unresolved_cancel(&self, cause: &dyn std::fmt::Display) -> MidgeError {
+        MidgeError::LeaseIndeterminate(format!(
+            "writer handoff cancellation unresolved at epoch {}: {cause}",
+            self.record.epoch
+        ))
+    }
+
+    /// True when a fresh read shows the attempt cannot be cancelled (or
+    /// cannot be read), as opposed to a lost compare-and-swap worth retrying.
+    fn cancel_blocked(&self, budget: Duration) -> bool {
+        match self.mailbox.read(budget) {
+            Ok(Some(current)) => {
+                current.candidate == self.record.candidate && current.phase == Phase::Ready
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    fn cancel_once(&self, budget: Duration) -> MidgeResult<bool> {
         let Some(current) = self.mailbox.read(budget)? else {
             return Ok(true);
         };
         if current.candidate != self.record.candidate || current.phase == Phase::Deferred {
             return Ok(true);
         }
+        if matches!(
+            current.phase,
+            Phase::Cancelled | Phase::Failed | Phase::Incompatible
+        ) {
+            return Ok(true);
+        }
         if !current.is_cancellable() {
             return Ok(false);
         }
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::handoff::cancel_transition_unavailable",
+            |_| Err(MidgeError::Timeout("injected cancellation failure".into()))
+        );
         self.mailbox.transition(&current, Phase::Cancelled, budget)
     }
 }
@@ -541,7 +602,7 @@ impl PreparedReplacement {
 impl Drop for PreparedReplacement {
     fn drop(&mut self) {
         if self.record.is_cancellable() {
-            let _ = self.cancel();
+            let _ = self.cancel_once(self.best_effort_budget());
         }
     }
 }

@@ -580,6 +580,8 @@ fn should_select_one_higher_generation_when_candidates_compete() {
         Engine::prepare_replacement(opts(7), TIMEOUT),
         Err(MidgeError::LeaseHeld(_))
     ));
+    let mut first = first;
+    first.cancel(TIMEOUT).unwrap();
     drop(first);
     let next = Engine::prepare_replacement(opts(7), TIMEOUT)
         .unwrap()
@@ -593,6 +595,41 @@ fn should_select_one_higher_generation_when_candidates_compete() {
         Err(MidgeError::LeaseHeld(_))
     ));
     assert!(next.begin_tx(0, TransactionMode::ReadWrite).is_ok());
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_keep_the_incumbent_and_block_candidates_when_cancellation_is_unresolved() {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = |generation: u64| {
+        OpenOptions::local(dir.path())
+            .writer_handoff(WriterHandoffConfig::new(generation))
+            .build()
+            .unwrap()
+    };
+    let old = Engine::open(opts(5)).unwrap();
+    let mut first = Engine::prepare_replacement(opts(6), TIMEOUT).unwrap();
+    fail::cfg("midge::handoff::cancel_transition_unavailable", "return").unwrap();
+
+    // Act
+    let unresolved = first.cancel(TIMEOUT);
+    let blocked = Engine::prepare_replacement(opts(7), TIMEOUT);
+    fail::remove("midge::handoff::cancel_transition_unavailable");
+    let confirmed = first.cancel(TIMEOUT);
+    let next = Engine::prepare_replacement(opts(7), TIMEOUT);
+
+    // Assert
+    assert!(matches!(unresolved, Err(MidgeError::LeaseIndeterminate(_))));
+    assert!(matches!(blocked, Err(MidgeError::LeaseHeld(_))));
+    assert!(confirmed.is_ok());
+    assert_eq!(old.writer_state(), WriterState::Serving);
+    assert!(old.begin_tx(0, TransactionMode::ReadWrite).is_ok());
+    let successor = next.unwrap().promote(TIMEOUT).unwrap();
+    assert_eq!(old.writer_state(), WriterState::Retired);
+    assert!(successor.begin_tx(0, TransactionMode::ReadWrite).is_ok());
 }
 
 #[test]
