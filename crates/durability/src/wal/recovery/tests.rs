@@ -2020,6 +2020,73 @@ fn replay_fixture_with_policy(
     replay_wal_with_frontiers_within(storage, &segments, memtables, policy, &frontiers, None)
 }
 
+#[test]
+fn should_tolerate_unwritten_page_tail_before_later_page_in_final_active_wal_given_strict_recovery()
+{
+    // Arrange: unsynced appends filled the rest of page 0 and continued into
+    // page 1. Power loss kept page 1 and the file size, but not page 0's new
+    // tail, which reads as zeros up to the page boundary.
+    let dir = TempDir::new().unwrap();
+    let wal_subdir = dir.path().join("wal");
+    std::fs::create_dir(&wal_subdir).unwrap();
+    let storage = RealFs::new(dir.path()).unwrap();
+    let wal_dir = FsPath::new("wal");
+    let wal_path = wal_subdir.join(crate::wal::segment_file_name(1));
+    let durable = encode_frame(&put_record(b"prefix", 1));
+    append_raw_bytes(&wal_path, &durable);
+    append_raw_bytes(&wal_path, &vec![0_u8; 4096 - durable.len()]);
+    append_raw_bytes(&wal_path, &[0xAB_u8; 100]);
+    let mut memtables = HashMap::new();
+
+    // Act
+    let stats = replay_fixture_with_policy(
+        &storage,
+        &crate::wal::recovery::fixture::segments(&wal_dir, &[], Some(1)),
+        &mut memtables,
+        ReplayPolicy::Strict,
+    )
+    .expect("strict recovery must accept an unwritten page tail in the active WAL");
+
+    // Assert
+    assert_eq!(stats.record_count, 1);
+    assert_eq!(
+        memtables[&0].get(b"prefix").unwrap(),
+        Some(b"value".to_vec())
+    );
+}
+
+#[test]
+fn should_reject_unwritten_page_tail_in_sealed_wal_segment_given_strict_recovery() {
+    // Arrange: the same page hole, but in a segment that is not the final
+    // active one. Sealed segments were synced, so a hole there is damage.
+    let dir = TempDir::new().unwrap();
+    let wal_subdir = dir.path().join("wal");
+    std::fs::create_dir(&wal_subdir).unwrap();
+    let storage = RealFs::new(dir.path()).unwrap();
+    let wal_dir = FsPath::new("wal");
+    let sealed_path = wal_subdir.join(crate::wal::segment_file_name(1));
+    let durable = encode_frame(&put_record(b"prefix", 1));
+    append_raw_bytes(&sealed_path, &durable);
+    append_raw_bytes(&sealed_path, &vec![0_u8; 4096 - durable.len()]);
+    append_raw_bytes(&sealed_path, &[0xAB_u8; 100]);
+    append_raw_bytes(
+        &wal_subdir.join(crate::wal::segment_file_name(2)),
+        &encode_frame(&put_record(b"next", 2)),
+    );
+    let mut memtables = HashMap::new();
+
+    // Act
+    let result = replay_fixture_with_policy(
+        &storage,
+        &crate::wal::recovery::fixture::segments(&wal_dir, &[1], Some(2)),
+        &mut memtables,
+        ReplayPolicy::Strict,
+    );
+
+    // Assert
+    assert!(result.is_err(), "a hole in a sealed segment is corruption");
+}
+
 fn replay_fixture(
     storage: &dyn Fs,
     segments: &ReplaySegments,
