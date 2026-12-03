@@ -5,6 +5,7 @@
 use crate::wal::format::{SealedFacts, SegmentTail};
 use crate::wal::types::{WalPos, WalRecord};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use crossbeam::channel::{Receiver, RecvTimeoutError, Select, TryRecvError};
 use std::time::Duration;
 
 /// Failed append with an operation-specific proof that no bytes remain.
@@ -71,7 +72,7 @@ pub struct WalSyncCompletion {
 /// admitted storage effect; the native root remains owned until settlement.
 #[doc(hidden)]
 pub struct WalPendingSync {
-    response: std::sync::mpsc::Receiver<MidgeResult<WalSyncCompletion>>,
+    response: Receiver<MidgeResult<WalSyncCompletion>>,
     failure: std::sync::Arc<dyn Fn() -> Option<MidgeError> + Send + Sync>,
     _root: Option<crate::lease::WriterEffectGroup>,
     settled: std::cell::Cell<bool>,
@@ -79,7 +80,7 @@ pub struct WalPendingSync {
 
 impl WalPendingSync {
     pub(crate) fn new(
-        response: std::sync::mpsc::Receiver<MidgeResult<WalSyncCompletion>>,
+        response: Receiver<MidgeResult<WalSyncCompletion>>,
         failure: std::sync::Arc<dyn Fn() -> Option<MidgeError> + Send + Sync>,
         root: Option<crate::lease::WriterEffectGroup>,
     ) -> Self {
@@ -91,6 +92,11 @@ impl WalPendingSync {
         }
     }
 
+    /// Register for readiness. Consume the result through the completion methods.
+    pub fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> usize {
+        select.recv(&self.response)
+    }
+
     /// Poll without blocking the runtime thread.
     pub fn try_complete(&self) -> Option<MidgeResult<WalSyncCompletion>> {
         if self.settled.get() {
@@ -98,11 +104,10 @@ impl WalPendingSync {
         }
         let result = match self.response.try_recv() {
             Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err((self.failure)()
-                .unwrap_or_else(|| {
-                    MidgeError::Internal("WAL writer exited before sync completion".into())
-                }))),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err((self.failure)().unwrap_or_else(|| {
+                MidgeError::Internal("WAL writer exited before sync completion".into())
+            }))),
         };
         if result.is_some() {
             self.settled.set(true);
@@ -120,15 +125,14 @@ impl WalPendingSync {
         }
         let result = match self.response.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(RecvTimeoutError::Timeout) => {
                 return Err(MidgeError::Timeout(
                     "WAL sync completion deadline expired".into(),
                 ))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err((self.failure)()
-                .unwrap_or_else(|| {
-                    MidgeError::Internal("WAL writer exited before sync completion".into())
-                })),
+            Err(RecvTimeoutError::Disconnected) => Err((self.failure)().unwrap_or_else(|| {
+                MidgeError::Internal("WAL writer exited before sync completion".into())
+            })),
         };
         self.settled.set(true);
         result

@@ -2,7 +2,7 @@ use super::compaction::CompactionCoordinator;
 use super::dispatch::RuntimeDispatcher;
 use super::{EventLoop, HandleOutcome, HYBRID_STORAGE_POLL_INTERVAL};
 use crate::runtime::RuntimeMsg;
-use crossbeam::channel::{Receiver, TryRecvError};
+use crossbeam::channel::{Receiver, Select, TryRecvError};
 use std::time::Duration;
 
 enum EventLoopWait {
@@ -11,11 +11,20 @@ enum EventLoopWait {
     Closed,
 }
 
+impl EventLoopWait {
+    fn receive_ready_message(rx: &Receiver<RuntimeMsg>) -> Self {
+        match rx.try_recv() {
+            Ok(message) => Self::Message(message),
+            Err(TryRecvError::Empty) => Self::Continue,
+            Err(TryRecvError::Disconnected) => Self::Closed,
+        }
+    }
+}
+
 impl EventLoop {
     pub(super) fn has_actionable_work(&self) -> bool {
         if self.wal_group_in_flight() {
-            return self.pipeline.wal_commits.has_ready_work()
-                || self.pipeline.memtable_apply.is_ready()
+            return self.pipeline.memtable_apply.is_ready()
                 || (self.routing.pending_msg.is_some() && !self.pending_message_waits_for_wal());
         }
         if CompactionCoordinator::manual_compaction_wait_timeout(self) == Some(Duration::ZERO) {
@@ -140,6 +149,15 @@ impl EventLoop {
     }
 
     pub(super) fn idle_progress_timeout(&self) -> Option<Duration> {
+        if self.pipeline.wal_commits.has_pending_group() {
+            return [
+                self.pipeline.wal_commits.receipt_wait_timeout(),
+                CompactionCoordinator::manual_compaction_wait_timeout(self),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+        }
         if self.wal_group_in_flight() {
             return Some(Duration::from_millis(1));
         }
@@ -536,6 +554,9 @@ impl EventLoop {
         let validation_rx = self
             .validation_completion_receiver()
             .unwrap_or_else(crossbeam::channel::never);
+        if self.pipeline.wal_commits.has_pending_group() {
+            return self.wait_for_strict_wal_event(msg_rx, worker_msg_rx, &validation_rx, timeout);
+        }
         let storage_rx = (!self.wal_group_in_flight())
             .then(|| self.actors.cloud_coordinator.hybrid_storage_events.clone())
             .flatten();
@@ -616,6 +637,46 @@ impl EventLoop {
                 recv(msg_rx) -> msg => {
                     msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
                 }
+            }
+        }
+    }
+
+    fn wait_for_strict_wal_event(
+        &mut self,
+        msg_rx: &Receiver<RuntimeMsg>,
+        worker_msg_rx: &Receiver<RuntimeMsg>,
+        validation_rx: &Receiver<super::validation::ValidationCompletion>,
+        timeout: Option<Duration>,
+    ) -> EventLoopWait {
+        let mut select = Select::new();
+        let receipt = self
+            .pipeline
+            .wal_commits
+            .register_receipt(&mut select)
+            .expect("pending WAL stage");
+        let validation = select.recv(validation_rx);
+        let worker = select.recv(worker_msg_rx);
+        let request = select.recv(msg_rx);
+        // Readiness includes disconnect and leaves the receipt for progress_wal_pipeline.
+        let ready = match timeout {
+            Some(timeout) => select.ready_timeout(timeout),
+            None => Ok(select.ready()),
+        };
+        drop(select);
+        match ready {
+            Ok(index) if index == receipt => EventLoopWait::Continue,
+            Ok(index) if index == validation => {
+                if let Ok(completion) = validation_rx.try_recv() {
+                    self.handle_validation_completion(completion, msg_rx);
+                }
+                EventLoopWait::Continue
+            }
+            Ok(index) if index == worker => EventLoopWait::receive_ready_message(worker_msg_rx),
+            Ok(index) if index == request => EventLoopWait::receive_ready_message(msg_rx),
+            Ok(_) => unreachable!("unregistered runtime event"),
+            Err(_) => {
+                self.progress_pass(msg_rx);
+                EventLoopWait::Continue
             }
         }
     }

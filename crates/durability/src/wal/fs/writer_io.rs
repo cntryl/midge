@@ -730,7 +730,7 @@ impl FsWalWriterIo {
         }
         let authority = self.write_authority.read().clone();
         let (effect, root) = PendingWriterEffect::admit(authority, group, timeout)?;
-        let (sender, response) = std::sync::mpsc::sync_channel(1);
+        let (sender, response) = crossbeam::channel::bounded(1);
         {
             let _queue = self.queue.lock();
             let mut state = self.sync_state.lock();
@@ -875,7 +875,7 @@ impl FsWalWriterIo {
                 tail.last_seq.unwrap_or(self.header.prev.last_seq),
             )
         };
-        let (sender, response) = std::sync::mpsc::sync_channel(1);
+        let (sender, response) = crossbeam::channel::bounded(1);
         let my_sync_id = {
             let _queue = self.queue.lock();
             let mut s = self.sync_state.lock();

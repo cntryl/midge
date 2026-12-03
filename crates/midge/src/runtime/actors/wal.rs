@@ -180,10 +180,6 @@ impl PendingStrictAppend {
     ) -> Option<cntryl_midge_durability::wal::append_completion::AppendResult> {
         self.physical.try_complete()
     }
-
-    pub(crate) fn deadline_expired(&self) -> bool {
-        self.deadline.is_expired()
-    }
 }
 
 impl PendingStrictSync {
@@ -191,10 +187,6 @@ impl PendingStrictSync {
         &self,
     ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::WalSyncCompletion>> {
         self.physical.try_complete()
-    }
-
-    pub(crate) fn deadline_expired(&self) -> bool {
-        self.deadline.is_expired()
     }
 }
 
@@ -216,10 +208,20 @@ impl PendingStrictIo {
         }
     }
 
-    pub(crate) fn deadline_expired(&self) -> bool {
+    pub(crate) fn deadline(&self) -> cntryl_midge_core::common::OperationDeadline {
         match self {
-            Self::Append(append) => append.deadline_expired(),
-            Self::Sync(sync) => sync.deadline_expired(),
+            Self::Append(append) => append.deadline,
+            Self::Sync(sync) => sync.deadline,
+        }
+    }
+
+    pub(crate) fn register_receipt<'a>(
+        &'a self,
+        select: &mut crossbeam::channel::Select<'a>,
+    ) -> usize {
+        match self {
+            Self::Append(append) => append.physical.register_receipt(select),
+            Self::Sync(sync) => sync.physical.register_receipt(select),
         }
     }
 }

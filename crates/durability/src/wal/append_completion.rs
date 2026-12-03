@@ -2,8 +2,9 @@
 
 use super::traits::WalAppendError;
 use cntryl_midge_core::common::MidgeError;
+use crossbeam::channel::{Receiver, Select, TryRecvError};
 use std::cell::Cell;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +34,7 @@ type AcknowledgeAppend = Box<dyn Fn(&WalAppendCompletion) -> Result<(), MidgeErr
 /// A deadline observed by the caller does not cancel admitted physical work.
 #[doc(hidden)]
 pub struct WalPendingAppend {
-    response: mpsc::Receiver<AppendResult>,
+    response: Receiver<AppendResult>,
     failure: Arc<dyn Fn() -> Option<MidgeError> + Send + Sync>,
     _root: Option<crate::lease::WriterEffectGroup>,
     settled: Cell<bool>,
@@ -42,7 +43,7 @@ pub struct WalPendingAppend {
 
 impl WalPendingAppend {
     pub(crate) fn new(
-        response: mpsc::Receiver<AppendResult>,
+        response: Receiver<AppendResult>,
         failure: Arc<dyn Fn() -> Option<MidgeError> + Send + Sync>,
         root: Option<crate::lease::WriterEffectGroup>,
         acknowledge: AcknowledgeAppend,
@@ -56,14 +57,19 @@ impl WalPendingAppend {
         }
     }
 
+    /// Register for readiness. Consume the result through `try_complete`.
+    pub fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> usize {
+        select.recv(&self.response)
+    }
+
     pub fn try_complete(&self) -> Option<AppendResult> {
         if self.settled.get() {
             return None;
         }
         let result = match self.response.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
                 Err(WalAppendError::unknown((self.failure)().unwrap_or_else(
                     || MidgeError::Internal("WAL writer exited before append completion".into()),
                 )))
