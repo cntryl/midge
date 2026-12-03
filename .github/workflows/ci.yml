@@ -52,20 +52,15 @@ jobs:
       - name: Check
         run: cargo check --locked --workspace --all-targets --all-features
 
-  crate-tests:
-    name: Tests (${{ matrix.package }})
-    runs-on: ubuntu-latest
+  workspace-tests:
+    name: Workspace tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        package:
-          - cntryl-midge-core
-          - cntryl-midge-durability
-          - cntryl-midge-storage
-          - cntryl-midge-table
-          - cntryl-midge
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
@@ -77,15 +72,19 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "ci-${{ matrix.package }}"
+          shared-key: "ci-workspace-tests"
 
-      - name: Test crate
-        run: cargo test --locked -p '${{ matrix.package }}' --features failpoints
+      - name: Test workspace
+        run: cargo test --locked --workspace --features failpoints --no-fail-fast
 
   fault-injection:
-    name: Serial fault injection
-    runs-on: ubuntu-latest
+    name: Serial fault injection (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - name: Checkout repository
@@ -100,4 +99,5 @@ jobs:
           shared-key: "ci-fault-injection"
 
       - name: Fault injection tests
-        run: cargo test --locked --test fault_injection --features failpoints -- --test-threads=1
+        # Cargo excludes this target from the workspace run.
+        run: cargo test --locked -p cntryl-midge --test fault_injection --features failpoints -- --test-threads=1
