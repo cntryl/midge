@@ -45,7 +45,7 @@ impl FsWalWriterIo {
             .map(|unit| (unit.last_sequence(), unit.cf_id()))
             .collect::<Vec<_>>();
         let expected_start = self.current_pos();
-        let (sender, response) = std::sync::mpsc::sync_channel(1);
+        let (sender, response) = crossbeam::channel::bounded(1);
         {
             let mut queue = self.queue.lock();
             let mut state = self.sync_state.lock();

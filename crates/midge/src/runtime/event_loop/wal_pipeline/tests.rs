@@ -169,10 +169,192 @@ pub(in crate::runtime::event_loop) fn settle(
 }
 
 fn applied_cut(event_loop: &mut EventLoop, response: &Receiver<RuntimeResponse>) -> u64 {
-    match settle(event_loop, response) {
+    applied_sequence(settle(event_loop, response))
+}
+
+fn applied_sequence(response: RuntimeResponse) -> u64 {
+    match response {
         RuntimeResponse::TransactionApplied { last_sequence, .. } => last_sequence,
         response => panic!("transaction failed: {response:?}"),
     }
+}
+
+const RECEIPT_WATCHDOG: Duration = Duration::from_secs(10);
+
+fn run_with_idle_client(
+    event_loop: &mut EventLoop,
+    client: impl FnOnce(Sender<RuntimeMsg>) + Send,
+) {
+    event_loop.pipeline.inline_flush_worker = false;
+    let (requests, incoming) = crossbeam::channel::unbounded();
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || client(requests));
+        event_loop.run(&incoming, &crossbeam::channel::never());
+        client.join().expect("join WAL receipt test client");
+    });
+}
+
+#[test]
+fn should_settle_strict_writes_when_idle_runtime_receives_wal_completions() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let db_path = event_loop.state.db_path.clone();
+    let append = HeldSync::at("midge::wal::before_writer_encode");
+    let sync = HeldSync::at("midge::wal::before_physical_sync");
+    let first = event_loop.routing.router.register(1, "held strict write");
+    let second = event_loop.routing.router.register(2, "later strict write");
+    let noop = event_loop.routing.router.register(3, "queue drained");
+
+    // Act
+    run_with_idle_client(&mut event_loop, move |requests| {
+        requests.send(write(1, &[b"first"], true)).unwrap();
+        append.reached.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        requests.send(write(2, &[b"second"], true)).unwrap();
+        requests
+            .send(RuntimeMsg::Test(TestRuntimeMsg::Noop { request_id: 3 }))
+            .unwrap();
+        noop.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        append.release.send(()).unwrap();
+        sync.reached.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        assert!(first.try_recv().is_err());
+        assert!(second.try_recv().is_err());
+        sync.release.send(()).unwrap();
+
+        // Each stage was released with no new request to wake the runtime.
+        let first = applied_sequence(first.recv_timeout(RECEIPT_WATCHDOG).unwrap());
+        let second = applied_sequence(second.recv_timeout(RECEIPT_WATCHDOG).unwrap());
+        assert!(first < second);
+    });
+
+    // Assert: reopen from the exact recovery boundary without a final sync.
+    drop(event_loop);
+    let recovered = crate::runtime::state::RuntimeState::try_new(
+        db_path,
+        false,
+        cntryl_midge_durability::RecoveryPolicy::Strict,
+    )?;
+    let family = recovered.get_cf(0).unwrap();
+    for key in [b"first".as_slice(), b"second"] {
+        assert_eq!(family.memtable.get(key)?, Some(b"value".to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_fence_expired_sync_until_late_receipt_releases_writer() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::runtime::state::RuntimeState::new(directory.path().to_path_buf(), false);
+    let router = Arc::new(crate::runtime::ResponseRouter::new());
+    let mut event_loop = EventLoop::new(
+        state,
+        false,
+        Arc::clone(&router),
+        crate::runtime::RuntimeConfig {
+            storage_io_timeout: Duration::from_secs(2),
+            ..crate::runtime::RuntimeConfig::default()
+        },
+        super::super::FlushWorkerMode::Inline,
+    )?;
+    let sync = HeldSync::at("midge::wal::before_physical_sync");
+    let first = router.register(1, "expiring write");
+    let second = router.register(2, "fenced write");
+    let shutdown = router.register(3, "shutdown requires terminal receipt");
+    let noop = router.register(4, "shutdown is queued");
+    let floor = event_loop
+        .state
+        .wal
+        .history
+        .ledger()
+        .open_member()
+        .durable_bytes;
+
+    // Act
+    run_with_idle_client(&mut event_loop, move |requests| {
+        requests.send(write(1, &[b"late"], true)).unwrap();
+        sync.reached.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        let result = first.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        assert!(
+            matches!(result, RuntimeResponse::Error { error: MidgeError::OutcomeUnknown(ref cause), .. }
+            if cause.contains("strict WAL synchronization expired")),
+            "{result:?}"
+        );
+        requests.send(write(2, &[b"fenced"], true)).unwrap();
+        assert!(matches!(
+            second.recv_timeout(RECEIPT_WATCHDOG).unwrap(),
+            RuntimeResponse::Error {
+                error: MidgeError::Fenced(_),
+                ..
+            }
+        ));
+
+        requests
+            .send(RuntimeMsg::ShutdownWithResponse { request_id: 3 })
+            .unwrap();
+        requests
+            .send(RuntimeMsg::Test(TestRuntimeMsg::Noop { request_id: 4 }))
+            .unwrap();
+        noop.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+        assert!(shutdown.try_recv().is_err());
+        sync.release.send(()).unwrap();
+        shutdown
+            .recv_timeout(RECEIPT_WATCHDOG)
+            .expect("late receipt unblocks shutdown");
+    });
+
+    // Assert
+    assert!(!event_loop.wal_group_in_flight());
+    assert!(event_loop.actors.wal_actor.is_fenced());
+    assert_eq!(event_loop.state.applied_sequence, 0);
+    assert_eq!(
+        event_loop
+            .state
+            .wal
+            .history
+            .ledger()
+            .open_member()
+            .durable_bytes,
+        floor
+    );
+    let family = event_loop.state.get_cf(0).unwrap();
+    assert_eq!(family.memtable.get(b"late")?, None);
+    assert_eq!(family.memtable.get(b"fenced")?, None);
+    Ok(())
+}
+
+#[test]
+fn should_settle_strict_write_when_writer_exits_without_receipt() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    for (hook, stage) in [
+        ("midge::wal::before_writer_encode", "append"),
+        ("midge::wal::before_physical_sync", "sync"),
+    ] {
+        // Arrange
+        let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+        let first = event_loop.routing.router.register(1, "writer exits");
+        fail::cfg(hook, "1*panic").expect("exit WAL writer during the stage");
+
+        // Act
+        run_with_idle_client(&mut event_loop, move |requests| {
+            requests.send(write(1, &[b"lost-receipt"], true)).unwrap();
+            let result = first.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+            assert!(
+                matches!(result, RuntimeResponse::Error { error: MidgeError::OutcomeUnknown(ref cause), .. }
+                    if cause.contains("WAL worker stopped before request completion")
+                        || cause.contains(&format!("WAL writer exited before {stage} completion"))),
+                "{result:?}"
+            );
+        });
+
+        // Assert
+        fail::remove(hook);
+        assert!(!event_loop.wal_group_in_flight());
+        assert!(event_loop.actors.wal_actor.is_fenced());
+        assert_eq!(event_loop.state.applied_sequence, 0);
+    }
+    Ok(())
 }
 
 pub(in crate::runtime::event_loop) fn begin_snapshot(

@@ -34,7 +34,7 @@ pub(crate) struct PendingSync {
 
 pub(crate) struct PendingSyncCompletion {
     pub(crate) prefix: crate::wal::traits::WalSyncPrefix,
-    pub(crate) sender: std::sync::mpsc::SyncSender<
+    pub(crate) sender: crossbeam::channel::Sender<
         cntryl_midge_core::common::MidgeResult<crate::wal::traits::WalSyncCompletion>,
     >,
 }
@@ -97,7 +97,7 @@ enum WriteAcknowledgement {
     Legacy(std::sync::mpsc::SyncSender<Result<u64, WalAppendError>>),
     Sequenced {
         prefix: crate::wal::append_completion::WalAppendPrefix,
-        sender: std::sync::mpsc::SyncSender<crate::wal::append_completion::AppendResult>,
+        sender: crossbeam::channel::Sender<crate::wal::append_completion::AppendResult>,
     },
     Footer {
         prefix: crate::wal::footer_completion::WalFooterPrefix,
@@ -143,7 +143,7 @@ impl QueuedWrite {
         units: Vec<crate::wal::sequenced::SequencedWalUnit>,
         completion: (
             crate::wal::append_completion::WalAppendPrefix,
-            std::sync::mpsc::SyncSender<crate::wal::append_completion::AppendResult>,
+            crossbeam::channel::Sender<crate::wal::append_completion::AppendResult>,
         ),
         effect: PendingWriterEffect,
         id: u64,

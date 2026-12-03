@@ -9,7 +9,7 @@ use crate::runtime::wal_transition::WalSyncTicket;
 use crate::runtime::{RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use std::cell::RefCell;
+use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -23,7 +23,6 @@ struct PendingGroup {
     ticket: WalSyncTicket,
     generation: u64,
     next_generation: Option<u64>,
-    ready: RefCell<Option<StrictIoCompletion>>,
     failed: bool,
     reservation: ResourceReservation,
 }
@@ -40,22 +39,6 @@ struct StartedGroup {
     generation: u64,
     next_generation: Option<u64>,
     reservation: ResourceReservation,
-}
-
-impl PendingGroup {
-    fn ready(&self) -> bool {
-        let mut ready = self.ready.borrow_mut();
-        if ready.is_none() {
-            *ready = self.io.as_ref().and_then(PendingStrictIo::poll);
-        }
-        ready.is_some() || (!self.failed && self.deadline_expired())
-    }
-
-    fn deadline_expired(&self) -> bool {
-        self.io
-            .as_ref()
-            .is_some_and(PendingStrictIo::deadline_expired)
-    }
 }
 
 struct DeferredMutation {
@@ -88,8 +71,22 @@ impl WalCommitPipeline {
         self.pending.is_some()
     }
 
-    pub(super) fn has_ready_work(&self) -> bool {
-        self.pending.as_ref().is_some_and(PendingGroup::ready)
+    pub(super) fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> Option<usize> {
+        let io = self.pending.as_ref()?.io.as_ref()?;
+        Some(io.register_receipt(select))
+    }
+
+    pub(super) fn receipt_wait_timeout(&self) -> Option<Duration> {
+        let group = self.pending.as_ref()?;
+        // After fencing, the group still owns its writer until terminal completion.
+        (!group.failed).then(|| {
+            group
+                .io
+                .as_ref()
+                .expect("pending WAL stage")
+                .deadline()
+                .remaining()
+        })
     }
 
     pub(super) fn release_admitting(&mut self) {
@@ -356,7 +353,6 @@ impl EventLoop {
                     ticket,
                     generation,
                     next_generation,
-                    ready: RefCell::new(None),
                     failed: false,
                     reservation,
                 });
@@ -460,7 +456,6 @@ impl EventLoop {
             ticket,
             generation,
             next_generation,
-            ready: RefCell::new(None),
             failed: false,
             reservation,
         });
@@ -519,12 +514,9 @@ impl EventLoop {
             self.restore_wal_pipeline_message();
             return;
         };
-        let completion = group
-            .ready
-            .borrow_mut()
-            .take()
-            .or_else(|| group.io.as_ref().and_then(PendingStrictIo::poll));
-        if !group.failed && group.deadline_expired() {
+        let io = group.io.as_ref().expect("pending WAL stage");
+        let completion = io.poll();
+        if !group.failed && io.deadline().is_expired() {
             let error = MidgeError::OutcomeUnknown("strict WAL synchronization expired; admitted storage effects remain owned until completion".into());
             self.fence_wal_transition(&error, None);
             self.fail_coalesced_transaction_responses(&group.batch, &error);
