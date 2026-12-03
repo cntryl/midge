@@ -966,6 +966,7 @@ impl EventLoop {
     }
 
     pub(super) fn retry_gc(&mut self) -> HandleOutcome {
+        self.state.snapshot_pins.begin_queued_gc_retry();
         let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
             self.routing.runtime_response_timeout,
         );

@@ -74,6 +74,10 @@ pub(crate) struct SnapshotPinRegistry {
     /// Set while GC is deferred behind an in-flight acquisition, so the
     /// acquisition's owner can request a retry once it has finished.
     gc_deferred: AtomicBool,
+    /// Set while a snapshot-release `RetryGc` is queued and not yet started by
+    /// the event loop, so releases coalesce into one queued message instead of
+    /// filling the bounded runtime queue.
+    gc_retry_queued: AtomicBool,
     /// Test-only count of per-SST-name membership probes performed while
     /// releasing pins, so regression tests can assert that releasing a pin
     /// whose generation is still held stays independent of the pinned count.
@@ -302,6 +306,20 @@ impl SnapshotPinRegistry {
         let generations = self.sample_pinned_generations(&guard, max_lifetime);
         drop(guard);
         Some(Self::union_generations(&generations))
+    }
+
+    /// Claim the single queued GC-retry slot. Returns `true` only to the caller
+    /// that must enqueue the message; later callers are covered by it until the
+    /// event loop calls [`Self::begin_queued_gc_retry`].
+    pub(crate) fn claim_gc_retry_slot(&self) -> bool {
+        !self.gc_retry_queued.swap(true, Ordering::SeqCst)
+    }
+
+    /// Release the GC-retry slot, either because enqueueing failed or because
+    /// the event loop is starting the retry. Clearing before the pass samples
+    /// pins guarantees a release racing with it queues a fresh retry.
+    pub(crate) fn begin_queued_gc_retry(&self) {
+        self.gc_retry_queued.store(false, Ordering::SeqCst);
     }
 
     /// Return whether GC deferred behind an acquisition, clearing the flag.

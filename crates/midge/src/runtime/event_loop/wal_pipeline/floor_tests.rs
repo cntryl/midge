@@ -375,13 +375,12 @@ fn should_not_report_floor_deadline_when_the_transition_is_not_ready() -> MidgeR
 
 #[test]
 fn should_record_floor_on_idle_tail_when_delay_elapses() -> MidgeResult<()> {
-    // Arrange
-    const DELAY: Duration = Duration::from_millis(40);
+    // Arrange: a delay far beyond the test keeps the acknowledgement deferred
+    // however slowly the commits run.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut event_loop = loop_with_floor(window(1024 * 1024, Duration::from_secs(60)))?;
     silence_batched_sync(&mut event_loop);
     commit_strict(&mut event_loop, 95_700, b"warmup");
-    std::thread::sleep(DELAY + Duration::from_millis(10));
     commit_strict(&mut event_loop, 95_701, b"idle-tail");
     let len = open_segment_len(&event_loop)?;
     let ledger_syncs = ledger_file_syncs(&event_loop);
@@ -392,10 +391,10 @@ fn should_record_floor_on_idle_tail_when_delay_elapses() -> MidgeResult<()> {
     event_loop
         .actors
         .wal_actor
-        .set_sync_floor(Some(window(1024 * 1024, DELAY)));
+        .set_sync_floor(Some(window(1024 * 1024, Duration::ZERO)));
 
-    // Act: once the delay has elapsed one idle pass records the exact end.
-    std::thread::sleep(DELAY + Duration::from_millis(40));
+    // Act: with the delay bound reached (it is zero, so no clock is involved),
+    // one idle pass records the exact end.
     let actionable = event_loop.has_actionable_work();
     event_loop.progress_pass(&crossbeam::channel::never());
 
