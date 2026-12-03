@@ -68,6 +68,22 @@ struct HeldRetentionRead {
     event: CloudEvent,
 }
 
+impl HeldRetentionRead {
+    fn release(self, event_loop: &EventLoop) {
+        assert!(
+            event_loop
+                .actors
+                .cloud_coordinator
+                .metadata_mirror
+                .is_running(),
+            "the retention read must still be in flight at caller settlement"
+        );
+        self.callback
+            .send(self.event)
+            .expect("release retention read");
+    }
+}
+
 #[derive(Default)]
 struct PhasedMetadataBackend {
     inner: MockCloudBackend,
@@ -818,18 +834,7 @@ fn complete_manual_case_with(retention_due: bool) -> MidgeResult<()> {
     let outcome = fixture.drive_manual_response(&response);
     let route_state = describe_settle_state(&fixture.el);
     if let Some(held) = held {
-        assert!(
-            fixture
-                .el
-                .actors
-                .cloud_coordinator
-                .metadata_mirror
-                .is_running(),
-            "the retention read must still be in flight at caller settlement"
-        );
-        held.callback
-            .send(held.event)
-            .expect("release retention read");
+        held.release(&fixture.el);
     }
     fixture.drain_retired_inputs_after_clear()?;
     fixture.el.actors.gc_actor.shutdown_workers();
