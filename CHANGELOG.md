@@ -9,6 +9,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Added
+
+- `PreparedReplacement::cancel(timeout)` confirms that an abandoned handoff attempt is terminal, so the next higher-generation candidate can prepare immediately instead of waiting for the attempt to expire (#1187).
+
 ## [0.7.0] - 2026-11-28
 
 ### Added
