@@ -69,10 +69,16 @@ fn should_open_one_span_per_public_operation_given_scoped_subscriber_when_api_is
 
     // Assert: each public operation opened its span on the caller's thread.
     let names = names.lock().unwrap();
-    for expected in ["commit", "flush_cf", "compact_all"] {
-        assert!(
-            names.contains(&expected),
-            "missing span {expected:?}; recorded: {names:?}"
+    let commit_span = if cfg!(feature = "otel") {
+        "midge.commit"
+    } else {
+        "commit"
+    };
+    for expected in [commit_span, "flush_cf", "compact_all"] {
+        assert_eq!(
+            names.iter().filter(|&&name| name == expected).count(),
+            1,
+            "expected one span named {expected:?}; recorded: {names:?}"
         );
     }
 }

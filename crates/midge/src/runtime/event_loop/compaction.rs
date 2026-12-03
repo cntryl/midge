@@ -449,6 +449,9 @@ pub(super) struct CompactionCompleteRequest {
 #[derive(Clone)]
 pub(crate) struct PendingCompactionPublication {
     capture_retry: Option<CaptureRetry>,
+    /// The actor can release the job before the final intent clear settles.
+    #[cfg(feature = "otel")]
+    span: Option<tracing::Span>,
     move_sources: Vec<cntryl_midge_durability::metadata::FileMeta>,
     manual_deadline: Option<OperationDeadline>,
     token: CompactionPublicationToken,
@@ -812,6 +815,8 @@ impl CompactionCoordinator {
             };
         let pending = PendingCompactionPublication {
             capture_retry: None,
+            #[cfg(feature = "otel")]
+            span: event_loop.actors.compaction_actor.active_span().cloned(),
             move_sources,
             manual_deadline,
             token,
@@ -1664,6 +1669,14 @@ impl CompactionCoordinator {
             .added
             .iter()
             .try_fold(0_u64, |sum, file| sum.checked_add(file.size_bytes));
+        #[cfg(feature = "otel")]
+        if let Some(span) = &pending.span {
+            let moved = !pending.move_sources.is_empty();
+            span.record("midge.compaction.trivial_move", moved);
+            if let Some(bytes) = if moved { Some(0) } else { output_bytes } {
+                span.record("midge.compaction.bytes_written", bytes);
+            }
+        }
         if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
             event_loop
                 .state
@@ -1701,6 +1714,10 @@ impl CompactionCoordinator {
         output_ssts: &[String],
         error: &cntryl_midge_core::common::MidgeError,
     ) {
+        #[cfg(feature = "otel")]
+        if let Some(span) = event_loop.actors.compaction_actor.active_span() {
+            cntryl_midge_core::telemetry::spans::record_failure(span, error);
+        }
         let repair = event_loop
             .actors
             .compaction_actor
@@ -1750,6 +1767,10 @@ impl CompactionCoordinator {
             tracing::warn!(%error, "compaction publication failed without pending state");
             return;
         };
+        #[cfg(feature = "otel")]
+        if let Some(span) = &pending.span {
+            cntryl_midge_core::telemetry::spans::record_failure(span, error);
+        }
         if pending.expected_phase == CompactionPublishPhase::IntentCleared {
             Self::finish_failed_intent_clear(event_loop, error);
             return;

@@ -215,10 +215,10 @@ impl EventLoop {
         }
         match completion.result {
             Ok(delta) => {
-                let frozen_at = self
+                let frozen = self
                     .state
                     .immutable_flush_by_id(completion.identity.flush_id)
-                    .map(|(_, flush)| flush.started_at);
+                    .map(|(_, flush)| (flush.started_at, flush.span.clone()));
                 if let Err(error) = self.commit_flush_metadata(&delta) {
                     self.state.fence_metadata_until_reloaded();
                     self.fail_flush_pipeline(
@@ -228,10 +228,16 @@ impl EventLoop {
                     );
                     return true;
                 }
-                if let Some(frozen_at) = frozen_at {
+                if let Some((frozen_at, span)) = frozen {
+                    span.record("midge.flush.bytes", delta.file_meta.size_bytes);
+                    span.record("midge.sst.files_written", 1_u64);
                     self.state
                         .diagnostics
                         .record(|m| m.record_flush_latency(frozen_at.elapsed()));
+                    #[cfg(feature = "otel")]
+                    self.state
+                        .diagnostics
+                        .record(|m| m.record_flush_bytes(delta.file_meta.size_bytes));
                 }
                 if let Err(error) = self.submit_flush_mirror(delta, completion.reservation) {
                     self.fail_flush_pipeline(
@@ -464,6 +470,8 @@ impl EventLoop {
             return;
         };
         let accounting = flush.accounting;
+        #[cfg(feature = "otel")]
+        let flush_origin = cntryl_midge_core::telemetry::CallerSpan::from_span(flush.span.clone());
         let frozen = Arc::clone(&flush.memtable);
         let observed_attempt = self
             .state
@@ -511,6 +519,10 @@ impl EventLoop {
         self.refresh_write_stall_timing();
         self.wake_write_stall_waiters();
         self.complete_flush_waiters(cf_id);
+        #[cfg(feature = "otel")]
+        flush_origin
+            .in_scope(|| self.schedule_compaction_after_flush_publication(&delta.file_meta.name));
+        #[cfg(not(feature = "otel"))]
         self.schedule_compaction_after_flush_publication(&delta.file_meta.name);
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_wal_prune");
         if cloud_metadata_published {

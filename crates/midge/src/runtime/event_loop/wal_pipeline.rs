@@ -207,6 +207,7 @@ impl EventLoop {
             start_sequence: request.start_sequence,
             conflict_policy: request.conflict_policy,
             response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         });
         None
     }

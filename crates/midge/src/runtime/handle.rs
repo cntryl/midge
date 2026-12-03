@@ -668,6 +668,17 @@ impl RuntimeHandle {
         let response_rx =
             self.router
                 .register_with_deadline(request_id, "ApplyTransaction", started, deadline);
+        #[cfg(feature = "otel")]
+        let caller_span = submission.ops.first().map_or_else(
+            cntryl_midge_core::telemetry::CallerSpan::default,
+            |op| {
+                cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
+                    super::transaction_spill::op_cf_id(op),
+                )
+            },
+        );
+        #[cfg(not(feature = "otel"))]
+        let caller_span = cntryl_midge_core::telemetry::CallerSpan::default();
         if let Err(error) = self.msg_tx.try_send(RuntimeMsg::ApplyTransaction {
             request_id,
             ops: submission.ops,
@@ -676,6 +687,7 @@ impl RuntimeHandle {
             start_sequence: submission.start_sequence,
             conflict_policy: submission.conflict_policy,
             response_tx: None,
+            caller_span,
         }) {
             self.router.cancel(request_id);
             return Err(self.map_submission_error(error));
@@ -717,6 +729,7 @@ impl RuntimeHandle {
             start_sequence: submission.start_sequence,
             conflict_policy: submission.conflict_policy,
             response_tx: None,
+            caller_span: submission.caller_span,
         }) {
             self.router.cancel(request_id);
             return Err(self.map_submission_error(error));
@@ -769,7 +782,14 @@ impl RuntimeHandle {
             }
             Ok(())
         })();
-        self.write_admission.record_delay(started.elapsed());
+        let elapsed = started.elapsed();
+        self.write_admission.record_delay(elapsed);
+        #[cfg(feature = "otel")]
+        tracing::event!(
+            name: "midge.write.stall.wait",
+            tracing::Level::INFO,
+            midge.wait_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        );
         result
     }
 

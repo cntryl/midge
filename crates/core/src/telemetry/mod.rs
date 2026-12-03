@@ -1,14 +1,24 @@
-//! OpenTelemetry instrumentation for Midge
+//! Telemetry for Midge
 //!
-//! Provides tracing, metrics, and structured logging with semantic attributes.
-//! Fully configurable and low-overhead on hot paths.
+//! Operational counters and latency histograms, plus (behind the `otel`
+//! feature) OpenTelemetry instruments and span-context capture. The library
+//! never installs a `tracing` subscriber, tracer or meter provider, or an
+//! exporter; the embedding host owns all of them.
 
 pub mod config;
 pub mod metrics;
+pub mod names;
+#[cfg(feature = "otel")]
+mod otel;
+pub mod propagation;
 pub mod recovery_progress;
+pub mod spans;
 
 pub use config::TelemetryConfig;
 pub use metrics::Metrics;
+#[cfg(feature = "otel")]
+pub use otel::global_meter;
+pub use propagation::CallerSpan;
 
 #[cfg(any(test, feature = "internal-testing"))]
 use std::sync::Mutex;
@@ -91,10 +101,8 @@ impl Telemetry {
     pub(crate) fn init(config: &TelemetryConfig) -> Result<(), TelemetryInitError> {
         config.validate()?;
 
-        // Subscriber installation and publication of the telemetry singleton
-        // are one initialization transaction. Without this gate, a repeated
-        // or concurrent enabled call can try to install the process-global
-        // tracing subscriber before observing that telemetry already exists.
+        // Publication of the telemetry singleton is one initialization
+        // transaction, so a repeated or concurrent call observes it whole.
         let _init_guard = TELEMETRY_INIT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -104,11 +112,6 @@ impl Telemetry {
 
         let enabled = config.enabled;
         let metrics = Metrics::new(config);
-
-        #[cfg(feature = "telemetry")]
-        if enabled && (config.features.enable_logging || config.features.enable_tracing) {
-            Self::setup_tracing(config)?;
-        }
 
         let telemetry = Arc::new(Telemetry { metrics });
 
@@ -127,66 +130,6 @@ impl Telemetry {
     /// Get metrics collector
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
-    }
-
-    #[cfg(feature = "telemetry")]
-    fn setup_tracing(config: &TelemetryConfig) -> crate::common::MidgeResult<()> {
-        #[cfg(feature = "telemetry-otlp")]
-        use opentelemetry::global;
-        #[cfg(feature = "telemetry-otlp")]
-        use opentelemetry::trace::TracerProvider as _;
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::util::SubscriberInitExt;
-        use tracing_subscriber::Layer;
-
-        let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            );
-
-        let registry = tracing_subscriber::registry().with(fmt_layer);
-
-        #[cfg(not(feature = "telemetry-otlp"))]
-        let _ = config;
-
-        #[cfg(feature = "telemetry-otlp")]
-        if let Some(otel_config) = &config.otlp_config {
-            use opentelemetry_otlp::WithExportConfig;
-
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
-                .with_tonic()
-                .with_endpoint(&otel_config.endpoint)
-                .build()
-                .map_err(|e| {
-                    crate::common::MidgeError::Internal(format!(
-                        "Failed to initialize OTLP exporter: {e}"
-                    ))
-                })?;
-
-            let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                .with_batch_exporter(exporter)
-                .build();
-            let tracer = tracer_provider.tracer("midge");
-            registry
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .try_init()
-                .map_err(|error| {
-                    crate::common::MidgeError::Internal(format!(
-                        "Failed to install telemetry subscriber: {error}"
-                    ))
-                })?;
-            global::set_tracer_provider(tracer_provider);
-            return Ok(());
-        }
-
-        registry.try_init().map_err(|error| {
-            crate::common::MidgeError::Internal(format!(
-                "Failed to install telemetry subscriber: {error}"
-            ))
-        })?;
-        Ok(())
     }
 }
 

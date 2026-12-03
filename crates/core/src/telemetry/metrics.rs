@@ -22,6 +22,20 @@ pub enum CommitDurabilityKind {
     CloudStrict,
 }
 
+impl CommitDurabilityKind {
+    /// The `midge.durability` attribute value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Buffered => "buffered",
+            Self::BestEffort => "best_effort",
+            Self::CloudAsync => "cloud_async",
+            Self::CloudStrict => "cloud_strict",
+        }
+    }
+}
+
 trait AtomicU64SaturatingAdd {
     fn saturating_add(&self, value: u64, ordering: Ordering);
 }
@@ -35,7 +49,7 @@ impl AtomicU64SaturatingAdd for AtomicU64 {
 }
 
 /// Metric counters (atomic, zero-copy)
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Metrics {
     // Write operations
     #[cfg(test)]
@@ -177,6 +191,10 @@ pub struct Metrics {
     pub event_loop_batch_total: Arc<AtomicU64>,
     pub event_loop_write_service_ns_total: Arc<AtomicU64>,
 
+    /// Push-style OpenTelemetry instruments, set once by the host's meter.
+    #[cfg(feature = "otel")]
+    otel: std::sync::OnceLock<crate::telemetry::otel::Instruments>,
+
     enabled: bool,
 }
 
@@ -185,110 +203,52 @@ impl Metrics {
     #[must_use]
     pub fn new(config: &TelemetryConfig) -> Self {
         Self {
-            #[cfg(test)]
-            puts: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            deletes: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            merges: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            gets: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            range_scans: Arc::new(AtomicU64::new(0)),
-            commit_latency_sync: AtomicLatencyHistogram::default(),
-            commit_latency_buffered: AtomicLatencyHistogram::default(),
-            commit_latency_best_effort: AtomicLatencyHistogram::default(),
-            commit_latency_cloud_async: AtomicLatencyHistogram::default(),
-            commit_latency_cloud_strict: AtomicLatencyHistogram::default(),
-            point_read_latency: AtomicLatencyHistogram::default(),
-            scan_latency: AtomicLatencyHistogram::default(),
-            flush_latency: AtomicLatencyHistogram::default(),
-            compaction_latency: AtomicLatencyHistogram::default(),
-            wal_fsync_latency: AtomicLatencyHistogram::default(),
-            cloud_wal_upload_latency: AtomicLatencyHistogram::default(),
-            cloud_metadata_mirror_latency: AtomicLatencyHistogram::default(),
-            wal_appends: Arc::new(AtomicU64::new(0)),
-            wal_syncs: Arc::new(AtomicU64::new(0)),
-            wal_bytes_written: Arc::new(AtomicU64::new(0)),
-
-            wal_append_count: Arc::new(AtomicU64::new(0)),
-            wal_flush_count: Arc::new(AtomicU64::new(0)),
-            wal_fsync_count: Arc::new(AtomicU64::new(0)),
-            wal_append_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_fsync_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_fsync_ns_max: Arc::new(AtomicU64::new(0)),
-            wal_sync_writer_queue_count: Arc::new(AtomicU64::new(0)),
-            wal_sync_writer_queue_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_sync_receipt_delivery_count: Arc::new(AtomicU64::new(0)),
-            wal_sync_receipt_delivery_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_sync_ledger_proof_count: Arc::new(AtomicU64::new(0)),
-            wal_sync_ledger_proof_ns_total: Arc::new(AtomicU64::new(0)),
-
-            wal_recovery_records_replayed: Arc::new(AtomicU64::new(0)),
-            wal_recovery_bytes_replayed: Arc::new(AtomicU64::new(0)),
-            intent_log_replay_runs: Arc::new(AtomicU64::new(0)),
-            intent_log_entries_replayed: Arc::new(AtomicU64::new(0)),
-
-            wal_encode_count: Arc::new(AtomicU64::new(0)),
-            wal_encode_ns_total: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            wal_lock_wait_count: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            wal_lock_wait_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_write_syscall_count: Arc::new(AtomicU64::new(0)),
-            wal_write_syscall_ns_total: Arc::new(AtomicU64::new(0)),
-            wal_backpressure_wait_count: Arc::new(AtomicU64::new(0)),
-            wal_backpressure_wait_attempts_total: Arc::new(AtomicU64::new(0)),
-            wal_buffer_pool_overflow_count: Arc::new(AtomicU64::new(0)),
-            thread_spawn_failures: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            sst_created: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            sst_loaded: Arc::new(AtomicU64::new(0)),
-            compactions_run: Arc::new(AtomicU64::new(0)),
-            compaction_bytes_rewritten: Arc::new(AtomicU64::new(0)),
-            compaction_failures: Arc::new(AtomicU64::new(0)),
-            cloud_uploads: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            cloud_downloads: Arc::new(AtomicU64::new(0)),
-            cloud_bytes_uploaded: Arc::new(AtomicU64::new(0)),
-            cloud_orphan_list_attempts: Arc::new(AtomicU64::new(0)),
-            cloud_orphan_probes: Arc::new(AtomicU64::new(0)),
-            cloud_orphan_delete_attempts: Arc::new(AtomicU64::new(0)),
-            cloud_orphan_retained: Arc::new(AtomicU64::new(0)),
-            cloud_orphan_inventory_unavailable: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            cloud_bytes_downloaded: Arc::new(AtomicU64::new(0)),
-
-            cloud_async_wal_segments_sealed: Arc::new(AtomicU64::new(0)),
-            cloud_async_wal_bytes_sealed: Arc::new(AtomicU64::new(0)),
-            cloud_async_wal_seal_latency_us: Arc::new(AtomicU64::new(0)),
-
-            cloud_async_wal_uploads_started: Arc::new(AtomicU64::new(0)),
-            cloud_async_wal_uploads_completed: Arc::new(AtomicU64::new(0)),
-            cloud_async_wal_uploads_failed: Arc::new(AtomicU64::new(0)),
-            cloud_async_wal_upload_latency_us: Arc::new(AtomicU64::new(0)),
-
-            cloud_async_wal_ack_latency_us: Arc::new(AtomicU64::new(0)),
-            cache_hits: Arc::new(AtomicU64::new(0)),
-            cache_misses: Arc::new(AtomicU64::new(0)),
-            write_stalls: Arc::new(AtomicU64::new(0)),
-            write_stalls_memory: Arc::new(AtomicU64::new(0)),
-            write_stalls_compaction: Arc::new(AtomicU64::new(0)),
-            write_stalls_cloud: Arc::new(AtomicU64::new(0)),
-            write_stalls_no_space: Arc::new(AtomicU64::new(0)),
-            no_space_events: Arc::new(AtomicU64::new(0)),
-            write_conflicts: Arc::new(AtomicU64::new(0)),
-            write_conflicts_point: Arc::new(AtomicU64::new(0)),
-            write_conflicts_range: Arc::new(AtomicU64::new(0)),
-            pending_txn_started: Arc::new(AtomicU64::new(0)),
-            pending_txn_duration_ms_total: Arc::new(AtomicU64::new(0)),
-            pending_txn_duration_ms_max: Arc::new(AtomicU64::new(0)),
-            event_loop_wakes: Arc::new(AtomicU64::new(0)),
-            event_loop_batch_total: Arc::new(AtomicU64::new(0)),
-            event_loop_write_service_ns_total: Arc::new(AtomicU64::new(0)),
             enabled: config.enabled && config.features.enable_metrics,
+            ..Self::default()
         }
+    }
+
+    /// Record latencies and sizes into `meter` from now on. Only the first
+    /// attachment takes effect; returns whether this call attached.
+    #[cfg(feature = "otel")]
+    pub fn attach_otel(&self, meter: &opentelemetry::metrics::Meter) -> bool {
+        self.otel
+            .set(crate::telemetry::otel::Instruments::new(meter))
+            .is_ok()
+    }
+
+    /// Run `record` against the attached OpenTelemetry instruments, if any.
+    #[cfg(feature = "otel")]
+    #[inline]
+    fn push(&self, record: impl FnOnce(&crate::telemetry::otel::Instruments)) {
+        if self.enabled {
+            if let Some(instruments) = self.otel.get() {
+                record(instruments);
+            }
+        }
+    }
+
+    /// Record the SST files one completed point read probed.
+    #[cfg(feature = "otel")]
+    #[inline]
+    pub fn record_read_sst_probes(&self, probes: u64) {
+        self.push(|instruments| instruments.sst_probes(probes));
+    }
+
+    /// Record the SST bytes one flush published.
+    #[cfg(feature = "otel")]
+    pub fn record_flush_bytes(&self, bytes: u64) {
+        self.push(|instruments| instruments.flush_bytes(bytes));
+    }
+
+    /// Record how long one write stall lasted.
+    #[cfg(feature = "otel")]
+    pub fn record_write_stall_duration(
+        &self,
+        reason: crate::telemetry::names::StallReason,
+        elapsed: Duration,
+    ) {
+        self.push(|instruments| instruments.stall(reason, elapsed));
     }
 
     #[inline]
@@ -409,6 +369,8 @@ impl Metrics {
             };
             histogram.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.commit(kind, elapsed));
     }
 
     /// Record one sampled point read's latency, write set and snapshot
@@ -418,6 +380,8 @@ impl Metrics {
         if self.enabled {
             self.point_read_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.point_read(elapsed));
     }
 
     /// Record one scan's latency from construction to drop.
@@ -426,6 +390,8 @@ impl Metrics {
         if self.enabled {
             self.scan_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.scan(elapsed));
     }
 
     /// Record one flush from memtable freeze to local manifest publication.
@@ -434,6 +400,8 @@ impl Metrics {
         if self.enabled {
             self.flush_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.flush(elapsed));
     }
 
     /// Record one compaction from worker start to publication.
@@ -442,6 +410,8 @@ impl Metrics {
         if self.enabled {
             self.compaction_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.compaction(elapsed));
     }
 
     /// Record one logical WAL sync wait as seen by the runtime.
@@ -450,6 +420,8 @@ impl Metrics {
         if self.enabled {
             self.wal_fsync_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.wal_fsync(elapsed));
     }
 
     /// Record one strict sync phase duration as an exact count and nanosecond total.
@@ -494,6 +466,8 @@ impl Metrics {
         if self.enabled {
             self.cloud_wal_upload_latency.record(elapsed);
         }
+        #[cfg(feature = "otel")]
+        self.push(|instruments| instruments.cloud_upload(elapsed));
     }
 
     /// Record one cloud metadata mirror, successful or not.

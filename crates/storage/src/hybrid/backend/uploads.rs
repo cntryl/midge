@@ -470,12 +470,28 @@ impl HybridStorage {
         admission: &UploadAttemptAdmission,
         verified_uploads: &VerifiedUploads,
     ) {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::process_wal_upload(counters, upload, cloud, admission, verified_uploads)
-        }));
+        let span = tracing::info_span!(
+            parent: None,
+            "midge.cloud.upload",
+            midge.cloud.object_kind = "wal",
+            midge.cloud.bytes = upload.size_bytes,
+            error.type = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let result = span.in_scope(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::process_wal_upload(counters, upload, cloud, admission, verified_uploads)
+            }))
+        });
         let terminal_event = if let Ok(event) = result {
+            if !matches!(event, StorageEvent::CloudAck { .. }) {
+                span.record("otel.status_code", "ERROR");
+                span.record("error.type", "upload_failed");
+            }
             event
         } else {
+            span.record("otel.status_code", "ERROR");
+            span.record("error.type", "panic");
             counters.record(|m| {
                 m.record_cloud_async_wal_upload_failed();
             });

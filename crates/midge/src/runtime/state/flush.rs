@@ -33,10 +33,30 @@ impl RuntimeState {
         self.next_flush_id = self.next_flush_id.checked_add(1)?;
         let cf_state = self.column_families.get_mut(&cf_id)?;
         cf_state.immutable_memtables.push(Arc::clone(&memtable));
+        #[cfg(feature = "otel")]
+        let caller = self
+            .flush_metrics
+            .callers
+            .remove(&cf_id)
+            .unwrap_or_default();
+        #[cfg(not(feature = "otel"))]
+        let caller = cntryl_midge_core::telemetry::CallerSpan::default();
+        let span = caller.linked_span(|| {
+            tracing::info_span!(
+                parent: None,
+                "midge.flush",
+                midge.column_family.id = cf_id,
+                midge.flush.bytes = tracing::field::Empty,
+                midge.sst.files_written = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        });
         let flush = ImmutableFlush {
             flush_id,
             started_at: std::time::Instant::now(),
             accounting: super::FlushPublicationAccounting::new(origin),
+            span,
             writer_epoch: self.writer_epoch,
             memtable,
             sst_name: None,
@@ -231,7 +251,7 @@ impl RuntimeState {
         self.total_memtable_bytes.saturating_sub(held) >= self.total_memtable_hard_limit()
     }
 
-    fn total_memtable_hard_limit(&self) -> usize {
+    pub(crate) fn total_memtable_hard_limit(&self) -> usize {
         self.limits.memtable_flush_threshold.saturating_mul(2)
     }
 
@@ -379,6 +399,32 @@ impl RuntimeState {
         self.column_families.keys().any(|cf_id| {
             self.l0_write_slot_unavailable(*cf_id) || self.is_immutable_memtable_queue_full(*cf_id)
         })
+    }
+
+    /// Why writes are hard-stalled right now, for the `midge.stall.reason`
+    /// attribute. Memory pressure is reported ahead of compaction debt, and
+    /// an externally set stall (cloud admission) last.
+    pub(crate) fn hard_write_stall_reason(
+        &self,
+    ) -> Option<cntryl_midge_core::telemetry::names::StallReason> {
+        use cntryl_midge_core::telemetry::names::StallReason;
+        if self.is_total_memtable_hard_limit_exceeded()
+            || self
+                .column_families
+                .keys()
+                .any(|cf_id| self.is_immutable_memtable_queue_full(*cf_id))
+        {
+            return Some(StallReason::Memory);
+        }
+        if self.write_pressure.admission.hard_pending_limit()
+            || self
+                .column_families
+                .keys()
+                .any(|cf_id| self.l0_write_slot_unavailable(*cf_id))
+        {
+            return Some(StallReason::Compaction);
+        }
+        self.write_pressure.stalled.then_some(StallReason::Cloud)
     }
 
     /// Compatibility wrapper for write-admission callsites.

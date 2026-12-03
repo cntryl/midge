@@ -441,6 +441,7 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
                 start_sequence: checked.start_sequence,
                 conflict_policy: checked.conflict_policy,
                 response_tx: None,
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             })
             .expect("submit checked transaction to event loop");
         let result = response.recv_timeout(Duration::from_secs(10));

@@ -33,6 +33,8 @@ mod config;
 mod compaction;
 #[doc(hidden)]
 mod diagnostics;
+#[cfg(feature = "otel")]
+mod otel;
 mod runtime;
 
 // Main engine (canonical public API — re-exported below)

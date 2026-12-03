@@ -284,12 +284,14 @@ impl Worker {
             .keys()
             .filter(|id| unlogged.as_ref().is_none_or(|dirty| dirty.contains(*id)))
         {
+            let caller_span = cntryl_midge_core::telemetry::CallerSpan::capture_for_family(cf_id);
             let response = self
                 .runtime
                 .send_and_wait_timeout(
                     RuntimeMsg::FlushMemtable {
                         request_id: next_request_id()?,
                         cf_id,
+                        caller_span,
                     },
                     remaining(deadline)?,
                 )?

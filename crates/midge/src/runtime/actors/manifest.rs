@@ -206,9 +206,11 @@ impl ManifestActor {
 
         // Publish a crash-safe snapshot before truncating the journal. Recovery
         // can therefore replay only edits newer than the checkpoint horizon.
-        let checkpoint = state
-            .manifest_store
-            .save_snapshot_for(origin, &state.manifest)?;
+        let checkpoint = cntryl_midge_core::telemetry::spans::checkpoint(|| {
+            state
+                .manifest_store
+                .save_snapshot_for(origin, &state.manifest)
+        })?;
         state.manifest.adopt_checkpoint(checkpoint);
 
         tracing::debug!("Manifest persisted");

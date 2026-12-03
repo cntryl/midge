@@ -434,6 +434,9 @@ pub struct CompactionJobActor {
     /// When the active worker started; the compaction latency histogram
     /// measures from here to manifest publication.
     active_started_at: Option<std::time::Instant>,
+    /// The `midge.compaction` span of the active job, from acceptance to the
+    /// terminal publication result.
+    active_span: Option<tracing::Span>,
     /// Captured only by the initiating manual generation; joining waiters
     /// never change an accepted worker's origin or callerless ownership.
     active_manual_deadline: Option<OperationDeadline>,
@@ -520,6 +523,7 @@ impl CompactionJobActor {
             active_source_fragmentation: None,
             active_output_generation: None,
             active_started_at: None,
+            active_span: None,
             active_manual_deadline: None,
             worker_cancel: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
@@ -1171,7 +1175,39 @@ impl CompactionJobActor {
         self.active_source_fragmentation = None;
         self.active_manual_deadline = None;
         self.active_started_at = None;
+        self.active_span = None;
         self.compaction_running = false;
+    }
+
+    /// Open a root span linked to the work that triggered this admission.
+    fn open_span(&self, plan: &crate::compaction::CompactionPlan) -> tracing::Span {
+        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| tracing::info_span!(
+            parent: None,
+            "midge.compaction",
+            midge.compaction.job_id = tracing::field::Empty,
+            midge.column_family.id = plan.cf_id,
+            midge.compaction.target_level = plan.target_level,
+            midge.compaction.input_files = u64::try_from(plan.input_files.len()).unwrap_or(u64::MAX),
+            midge.compaction.bytes_read = tracing::field::Empty,
+            midge.compaction.bytes_written = tracing::field::Empty,
+            midge.compaction.trivial_move = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        ));
+        if !span.is_disabled() {
+            let bytes_read = self
+                .active_input_metadata
+                .iter()
+                .fold(0_u64, |sum, file| sum.saturating_add(file.size_bytes));
+            span.record("midge.compaction.bytes_read", bytes_read);
+        }
+        span
+    }
+
+    /// The active job's span, for recording its outcome at publication.
+    #[cfg(feature = "otel")]
+    pub(crate) fn active_span(&self) -> Option<&tracing::Span> {
+        self.active_span.as_ref()
     }
 
     fn prepare_compaction(
@@ -1219,6 +1255,7 @@ impl CompactionJobActor {
             .filter(|file| plan.input_files.contains(&file.name))
             .cloned()
             .collect();
+        self.active_span = Some(self.open_span(plan));
         self.active_operation = if matches!(
             plan.purpose,
             crate::compaction::strategy::CompactionPurpose::Repair
@@ -1447,6 +1484,8 @@ impl CompactionJobActor {
         store_compaction_worker_error(&worker_error, None);
         let job_id = next_request_id()?;
         self.active_job_id = Some(job_id);
+        let job_span = self.active_span.clone().unwrap_or_else(tracing::Span::none);
+        job_span.record("midge.compaction.job_id", job_id);
 
         let pool = if let Some(pool) = &self.worker_pool {
             Arc::clone(pool)
@@ -1456,14 +1495,7 @@ impl CompactionJobActor {
             pool
         };
         let worker = pool.submit(move || {
-            let _span = tracing::debug_span!(
-                "compaction_job",
-                job_id,
-                cf_id = plan_clone.cf_id,
-                target_level = plan_clone.target_level,
-                inputs = plan_clone.input_files.len()
-            )
-            .entered();
+            let _span = job_span.clone().entered();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cntryl_midge_core::failpoints::fail_point!("midge::compaction::before_compute");
                 let abort_check = || worker_cancel.load(Ordering::Acquire);
@@ -1487,6 +1519,7 @@ impl CompactionJobActor {
                 let (output_ssts, error) = match result {
                     Ok(v) => (v, None),
                     Err(e) => {
+                        cntryl_midge_core::telemetry::spans::record_failure(&job_span, &e);
                         tracing::warn!(
                             component = "compaction",
                             job_id = job_id,

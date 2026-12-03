@@ -160,6 +160,42 @@ pub enum Severity {
 }
 
 impl MidgeError {
+    /// A low-cardinality name for this failure's variant, for the
+    /// `error.type` span attribute. It never includes the message, which can
+    /// name keys, paths or provider details.
+    ///
+    /// Exhaustive by construction: a new variant will not compile until it is
+    /// named here.
+    #[must_use]
+    pub fn error_type(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::NotFound => "not_found",
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::Corruption(_) => "corruption",
+            Self::NotSupported(_) => "not_supported",
+            Self::Internal(_) => "internal",
+            Self::InvalidPath => "invalid_path",
+            Self::NoSpace(_) => "no_space",
+            Self::RecoveryFailed(_) => "recovery_failed",
+            Self::CompatibilityError(_) => "compatibility",
+            Self::WriteStall(_) => "write_stall",
+            Self::MemoryModeViolation(_) => "memory_mode_violation",
+            Self::Fenced(_) => "fenced",
+            Self::LeaseHeld(_) => "lease_held",
+            Self::LeaseUnavailable(_) => "lease_unavailable",
+            Self::LeaseIndeterminate(_) => "lease_indeterminate",
+            Self::LeaseEpochExhausted => "lease_epoch_exhausted",
+            Self::WriteConflict(_) => "write_conflict",
+            Self::Aborted(_) => "aborted",
+            Self::Busy(_) => "busy",
+            Self::Timeout(_) => "timeout",
+            Self::OutcomeUnknown(_) => "outcome_unknown",
+            Self::ResourceLimit(_) => "resource_limit",
+            Self::UnflushedDataPresent { .. } => "unflushed_data_present",
+        }
+    }
+
     /// Whether salvage may drop data because of this error. Only proven
     /// corruption qualifies: a transient I/O error, timeout or provider
     /// failure says nothing about the bytes, so dropping them would destroy

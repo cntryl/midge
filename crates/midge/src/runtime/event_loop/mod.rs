@@ -440,6 +440,12 @@ impl EventLoop {
             self.published_frontiers = frontiers;
         }
 
+        #[cfg(feature = "otel")]
+        self.state.diagnostics.memory_pools().publish_memtable(
+            self.state.total_memtable_bytes,
+            self.state.total_memtable_hard_limit(),
+        );
+
         let pending_cloud_uploads = self.state.cloud.pending_uploads.len();
         if force_publish || pending_cloud_uploads != self.published_pending_cloud_uploads {
             self.observed_pending_cloud_uploads

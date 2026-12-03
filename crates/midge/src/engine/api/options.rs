@@ -196,6 +196,8 @@ pub struct OpenOptions {
     io_timeouts: IoTimeouts<Duration>,
     open_timeout: Option<Duration>,
     startup_observer: Option<Arc<dyn crate::runtime::StartupObserver>>,
+    #[cfg(feature = "otel")]
+    otel_meter: Option<opentelemetry::metrics::Meter>,
     #[cfg(feature = "internal-testing")]
     filesystem: Option<InjectedFilesystem>,
     #[cfg(feature = "internal-testing")]
@@ -231,6 +233,8 @@ pub struct OpenOptionsBuilder {
     io_timeouts: IoTimeouts<Option<Duration>>,
     open_timeout: Option<Duration>,
     startup_observer: Option<Arc<dyn crate::runtime::StartupObserver>>,
+    #[cfg(feature = "otel")]
+    otel_meter: Option<opentelemetry::metrics::Meter>,
     #[cfg(feature = "internal-testing")]
     filesystem: Option<InjectedFilesystem>,
     #[cfg(feature = "internal-testing")]
@@ -476,6 +480,14 @@ impl OpenOptions {
         self.open_timeout
     }
 
+    /// The meter the engine records OpenTelemetry metrics into, when the host
+    /// supplied one. Without it the engine uses the host's global meter.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn otel_meter(&self) -> Option<&opentelemetry::metrics::Meter> {
+        self.otel_meter.as_ref()
+    }
+
     pub(crate) fn startup_observer(&self) -> Option<Arc<dyn crate::runtime::StartupObserver>> {
         self.startup_observer.clone()
     }
@@ -697,6 +709,8 @@ impl OpenOptionsBuilder {
             handoff: None,
             open_timeout: None,
             startup_observer: None,
+            #[cfg(feature = "otel")]
+            otel_meter: None,
             #[cfg(feature = "internal-testing")]
             filesystem: None,
             #[cfg(feature = "internal-testing")]
@@ -830,6 +844,21 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn open_timeout(mut self, timeout: Duration) -> Self {
         self.open_timeout = Some(timeout);
+        self
+    }
+
+    /// Record this engine's OpenTelemetry metrics into `meter`.
+    ///
+    /// The engine never installs a meter provider: the host owns the provider
+    /// and its exporters. Without this setting the engine records into the
+    /// host's global meter, scoped to `cntryl-midge` and this crate's version.
+    /// Several engines in one process share instrument names, so give each
+    /// engine its own meter (for example with distinguishing scope
+    /// attributes) when their metrics must stay apart.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn otel_meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
+        self.otel_meter = Some(meter);
         self
     }
 
@@ -1148,6 +1177,8 @@ impl OpenOptionsBuilder {
             },
             open_timeout: self.open_timeout,
             startup_observer: self.startup_observer,
+            #[cfg(feature = "otel")]
+            otel_meter: self.otel_meter,
             #[cfg(feature = "internal-testing")]
             filesystem: self.filesystem,
             #[cfg(feature = "internal-testing")]

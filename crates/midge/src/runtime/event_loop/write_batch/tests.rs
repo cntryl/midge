@@ -147,6 +147,7 @@ fn txn_msg(
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 
@@ -165,6 +166,7 @@ fn inline_txn_msg(
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: Some(response_tx),
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         response_rx,
     )
@@ -882,6 +884,7 @@ fn should_leave_control_message_queued_when_pending_slot_is_occupied_during_coal
         .send(RuntimeMsg::FlushMemtable {
             request_id: 43,
             cf_id: 0,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         })
         .expect("queue control request behind occupied pending slot");
 
@@ -908,6 +911,7 @@ fn should_leave_control_message_queued_when_pending_slot_is_occupied_during_coal
         Ok(RuntimeMsg::FlushMemtable {
             request_id: 43,
             cf_id: 0,
+            ..
         })
     ));
 
@@ -1068,6 +1072,7 @@ fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -
             start_sequence: Some(0),
             conflict_policy: ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         })
         .expect("queue asserting transaction");
 
@@ -1118,6 +1123,7 @@ fn should_fall_back_when_strict_transactions_have_different_ordering_contracts()
             start_sequence: Some(0),
             conflict_policy: ConflictPolicy::AbortOnWriteConflict,
             response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         })
         .expect("queue differently ordered strict transaction");
 
@@ -2846,6 +2852,7 @@ fn should_answer_not_applied_to_fallback_request_when_its_group_fails() -> Midge
                 start_sequence: Some(0),
                 conflict_policy: ConflictPolicy::AbortOnWriteConflict,
                 response_tx: None,
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             })
             .expect("queue fallback transaction");
         lapse_lease_at(
@@ -2965,6 +2972,7 @@ fn should_reject_conflicting_follower_when_staged_point_or_range_intersects_its_
                 start_sequence: Some(0),
                 conflict_policy: ConflictPolicy::AbortOnWriteConflict,
                 response_tx: None,
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             })
             .expect("queue conflicting unit");
 

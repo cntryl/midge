@@ -16,28 +16,25 @@ bench = false
 default = []
 failpoints = ["dep:fail"]
 internal-testing = []
-telemetry = [
-    "dep:tracing-subscriber",
-    "dep:opentelemetry",
-    "dep:tracing-opentelemetry",
-    "dep:opentelemetry_sdk",
-]
-telemetry-otlp = ["telemetry", "dep:opentelemetry-otlp"]
+# Library-level OpenTelemetry instrumentation: metrics through the
+# `opentelemetry` API crate and span-context propagation. The library never
+# installs a subscriber, provider or exporter; the host owns those.
+otel = ["dep:opentelemetry"]
+# Compatibility aliases. The library no longer owns a subscriber or an OTLP
+# exporter, so these only turn on `otel`.
+telemetry = ["otel"]
+telemetry-otlp = ["telemetry"]
 
 [dependencies]
 bytes.workspace = true
 crc32c.workspace = true
 fail = { workspace = true, optional = true }
 lz4_flex = "0.14"
-opentelemetry = { version = "0.33", optional = true }
-opentelemetry-otlp = { version = "0.33", optional = true, features = ["grpc-tonic"] }
-opentelemetry_sdk = { version = "0.33", optional = true, features = ["rt-tokio"] }
+opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["metrics"] }
 parking_lot.workspace = true
 serde.workspace = true
 thiserror = "2.0"
 tracing.workspace = true
-tracing-opentelemetry = { version = "0.34", optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 zstd = "0.14"
 
 [dev-dependencies]

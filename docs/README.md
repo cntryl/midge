@@ -13,7 +13,7 @@ Midge is an embedded Rust LSM key-value engine. See the [support matrix](develop
 
 ## By audience
 
-- Operations: [operator runbook](operations/operator-runbook.md), [storage verification](user-guides/verification.md), [cloud setup](operations/cloud-setup.md), [troubleshooting](user-guides/troubleshooting.md).
+- Operations: [operator runbook](operations/operator-runbook.md), [storage verification](user-guides/verification.md), [cloud setup](operations/cloud-setup.md), [OpenTelemetry](operations/opentelemetry.md), [troubleshooting](user-guides/troubleshooting.md).
 - Storage contributors: [architecture](development/architecture.md), [system invariant catalog and gap analysis](development/invariant-catalog.md), [storage invariants](development/storage-invariants.md), [recovery](development/recovery-internals.md), [testing](development/testing.md), [cloud qualification](development/cloud-qualification-policy.md).
 - Release evidence: [support matrix](development/support-matrix.md), [format compatibility](development/format-compatibility.md), [release policy](development/release-policy.md), [release checklist](operations/release-checklist.md), [performance baseline procedure](development/baseline-procedure.md).
 

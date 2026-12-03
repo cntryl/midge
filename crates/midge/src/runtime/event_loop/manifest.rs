@@ -343,6 +343,8 @@ impl ManifestCoordinator {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) {
+        #[cfg(feature = "otel")]
+        event_loop.state.flush_metrics.clear_caller(cf_id);
         Self::cancel_column_family_pending_work(event_loop, cf_id);
         event_loop.publish_snapshot();
         event_loop.publish_family_catalog();

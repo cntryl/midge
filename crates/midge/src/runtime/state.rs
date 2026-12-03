@@ -57,6 +57,9 @@ pub(crate) struct ImmutableFlush {
     /// from here to local manifest publication.
     pub started_at: Instant,
     pub(crate) accounting: FlushPublicationAccounting,
+    /// The `midge.flush` span: opened at freeze, closed when the flush is
+    /// retired, linked to the caller whose work triggered it.
+    pub span: tracing::Span,
     pub writer_epoch: u64,
     /// Earliest WAL segment that can contain this generation's records.
     /// Missing provenance must veto retirement until the generation publishes.
@@ -85,6 +88,41 @@ pub(crate) struct FlushRuntimeMetrics {
     pub write_stall_ns_total: u64,
     pub write_stall_ns_max: u64,
     pub write_stall_started_at: Option<Instant>,
+    /// Most recent operation that can trigger a flush of each active family.
+    #[cfg(feature = "otel")]
+    callers: HashMap<u32, cntryl_midge_core::telemetry::CallerSpan>,
+    /// The open `midge.write.stall` span and its reason, while stalled.
+    pub write_stall_span: Option<(
+        tracing::Span,
+        cntryl_midge_core::telemetry::names::StallReason,
+    )>,
+}
+
+impl FlushRuntimeMetrics {
+    #[cfg(feature = "otel")]
+    fn note_caller(&mut self, caller: cntryl_midge_core::telemetry::CallerSpan) {
+        if let Some(cf_id) = caller.family() {
+            if caller.is_captured() {
+                self.callers.insert(cf_id, caller);
+            } else {
+                self.callers.remove(&cf_id);
+            }
+        }
+    }
+
+    #[cfg(feature = "otel")]
+    pub(crate) fn clear_caller(&mut self, cf_id: u32) {
+        self.callers.remove(&cf_id);
+    }
+}
+
+impl RuntimeState {
+    #[cfg(feature = "otel")]
+    pub(crate) fn note_flush_caller(&mut self, caller: cntryl_midge_core::telemetry::CallerSpan) {
+        if !self.is_memory_mode() {
+            self.flush_metrics.note_caller(caller);
+        }
+    }
 }
 
 /// Column family state

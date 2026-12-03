@@ -182,7 +182,6 @@ impl BlockCache {
     /// Each entry charges its payload plus
     /// [`value::ENTRY_OVERHEAD_BYTES`], so this is the memory the cache
     /// accounts for rather than the sum of the cached payloads.
-    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn size_bytes(&self) -> u64 {
         self.shards.iter().map(|s| s.size_bytes()).sum()

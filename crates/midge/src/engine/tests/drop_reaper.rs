@@ -106,6 +106,7 @@ fn should_retain_writer_authority_after_drop_wait_until_admitted_wal_effect_drai
             start_sequence: None,
             conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
             response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         })
     });
     waiting

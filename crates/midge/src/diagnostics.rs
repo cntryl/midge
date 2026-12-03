@@ -116,6 +116,82 @@ pub(crate) struct RuntimeDiagnostics {
     snapshot_unregister_count: AtomicU64,
     sst: cntryl_midge_table::sst::read_path_metrics::SstReadMetrics,
     read_amp: cntryl_midge_table::sst::ReadAmpMetrics,
+    #[cfg(feature = "otel")]
+    memory: MemoryPools,
+}
+
+/// Memory pools the `midge.memory.*` gauges read. The runtime publishes the
+/// memtable figures; the block cache and the transaction write buffer are
+/// registered where they are built and read through weak references, so the
+/// gauges never keep a pool alive.
+#[cfg(feature = "otel")]
+#[derive(Debug, Default)]
+pub(crate) struct MemoryPools {
+    memtable_usage: AtomicU64,
+    memtable_limit: AtomicU64,
+    block_cache: OnceLock<(
+        std::sync::Weak<cntryl_midge_table::sst::cache::BlockCache>,
+        u64,
+    )>,
+    write_buffer:
+        OnceLock<std::sync::Weak<crate::runtime::transaction_spill::TransactionMemoryPool>>,
+}
+
+/// One memory pool's usage and limit in bytes.
+#[cfg(feature = "otel")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolReading {
+    pub(crate) usage: u64,
+    pub(crate) limit: u64,
+}
+
+#[cfg(feature = "otel")]
+impl MemoryPools {
+    pub(crate) fn publish_memtable(&self, usage: usize, limit: usize) {
+        self.memtable_usage
+            .store(u64::try_from(usage).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.memtable_limit
+            .store(u64::try_from(limit).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(crate) fn register_block_cache(
+        &self,
+        cache: &Arc<cntryl_midge_table::sst::cache::BlockCache>,
+        limit: u64,
+    ) {
+        let _ = self.block_cache.set((Arc::downgrade(cache), limit));
+    }
+
+    pub(crate) fn register_write_buffer(
+        &self,
+        pool: &Arc<crate::runtime::transaction_spill::TransactionMemoryPool>,
+    ) {
+        let _ = self.write_buffer.set(Arc::downgrade(pool));
+    }
+
+    pub(crate) fn memtable(&self) -> PoolReading {
+        PoolReading {
+            usage: self.memtable_usage.load(Ordering::Relaxed),
+            limit: self.memtable_limit.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn block_cache(&self) -> Option<PoolReading> {
+        let (cache, limit) = self.block_cache.get()?;
+        let cache = cache.upgrade()?;
+        Some(PoolReading {
+            usage: cache.size_bytes(),
+            limit: *limit,
+        })
+    }
+
+    pub(crate) fn write_buffer(&self) -> Option<PoolReading> {
+        let pool = self.write_buffer.get()?.upgrade()?;
+        Some(PoolReading {
+            usage: u64::try_from(pool.resident_bytes()).unwrap_or(u64::MAX),
+            limit: u64::try_from(pool.capacity_bytes()).unwrap_or(u64::MAX),
+        })
+    }
 }
 
 impl cntryl_midge_table::sst::read_path_metrics::SstReadObserver for RuntimeDiagnostics {
@@ -257,6 +333,18 @@ impl RuntimeDiagnostics {
     /// Point a component's sink at this engine's counters.
     pub(crate) fn attach(&self, sink: &cntryl_midge_core::telemetry::CounterSink) {
         sink.attach(Arc::clone(&self.counters.0));
+    }
+
+    /// This engine's operational counters, for registering OpenTelemetry
+    /// instruments over them.
+    #[cfg(feature = "otel")]
+    pub(crate) fn engine_counters(&self) -> &Arc<cntryl_midge_core::telemetry::Metrics> {
+        &self.counters.0
+    }
+
+    #[cfg(feature = "otel")]
+    pub(crate) fn memory_pools(&self) -> &MemoryPools {
+        &self.memory
     }
 
     pub(crate) fn snapshot(&self) -> ReadPathDiagnosticsSnapshot {

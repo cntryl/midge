@@ -117,6 +117,7 @@ pub(in crate::runtime::event_loop) fn write(
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 
@@ -149,6 +150,7 @@ fn spill_write(
         start_sequence: 0,
         conflict_policy: ConflictPolicy::LastWriteWins,
         response_tx: None,
+        caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
     })
 }
 
@@ -765,6 +767,7 @@ fn should_reject_conflicting_follower_after_held_strict_group_applies() -> Midge
             start_sequence: Some(observed_cut),
             conflict_policy: ConflictPolicy::AbortOnWriteConflict,
             response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         &empty,
     );

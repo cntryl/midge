@@ -62,6 +62,7 @@ impl WalCoordinator {
                 start_sequence,
                 conflict_policy,
                 response_tx,
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
             });
             return HandleOutcome::Continue;
         }

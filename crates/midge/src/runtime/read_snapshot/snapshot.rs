@@ -178,6 +178,14 @@ impl ReadSnapshot {
             walk.l0_ssts_touched,
             walk.blocks_read,
         );
+        // Reads a memtable decides probe no SST and stay off the histogram, so
+        // the memtable-hit path costs nothing extra.
+        #[cfg(feature = "otel")]
+        if walk.ssts_touched > 0 {
+            self.diagnostics
+                .engine_counters()
+                .record_read_sst_probes(walk.ssts_touched);
+        }
         #[cfg(any(test, feature = "internal-testing"))]
         self.audit_point_walk(key, seq, &walk)?;
         Ok(walk.resolve(self.read_time_millis))

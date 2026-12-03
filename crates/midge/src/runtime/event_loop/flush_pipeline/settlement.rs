@@ -88,6 +88,9 @@ impl EventLoop {
         self.publication.publication_gate.release(
             &crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id },
         );
+        if let Some((_, flush)) = self.state.immutable_flush_by_id(flush_id) {
+            cntryl_midge_core::telemetry::spans::record_failure(&flush.span, error);
+        }
         let retry_after = self.state.mark_immutable_flush_failed(flush_id);
         tracing::warn!(flush_id, ?retry_after, %error, "flush pipeline failed; immutable retained");
         if let Some((cf_id, sequence)) = identity {
@@ -249,7 +252,12 @@ impl EventLoop {
         if self.wal_group_in_flight() {
             return 0;
         }
-        if self.state.is_memory_mode() || self.shutdown.shutting_down {
+        if self.shutdown.shutting_down {
+            return 0;
+        }
+        if self.state.is_memory_mode() {
+            #[cfg(feature = "otel")]
+            self.refresh_write_stall_timing();
             return 0;
         }
         let mut frozen_count = match self.freeze_cloud_memtables_near_staging_limit() {
@@ -306,13 +314,53 @@ impl EventLoop {
         }
     }
 
+    /// Open the `midge.write.stall` span, linked to the caller whose work
+    /// was admitted last, for the stall that just began.
+    fn open_write_stall_span(&mut self) {
+        let reason = self
+            .state
+            .hard_write_stall_reason()
+            .unwrap_or(cntryl_midge_core::telemetry::names::StallReason::Memory);
+        #[cfg(feature = "otel")]
+        if self.state.is_memory_mode()
+            && reason == cntryl_midge_core::telemetry::names::StallReason::Memory
+        {
+            // Memory engines cannot reach the flush queue's stall accounting.
+            self.state
+                .diagnostics
+                .record(cntryl_midge_core::telemetry::Metrics::record_write_stall_memory);
+        }
+        let span = tracing::info_span!(
+            parent: None,
+            "midge.write.stall",
+            midge.stall.reason = reason.as_str(),
+        );
+        self.state.flush_metrics.write_stall_span = Some((span, reason));
+    }
+
+    /// Close the stall's span and record its duration under its reason.
+    fn close_write_stall_span(&mut self, elapsed: std::time::Duration) {
+        let Some((span, reason)) = self.state.flush_metrics.write_stall_span.take() else {
+            return;
+        };
+        drop(span);
+        #[cfg(feature = "otel")]
+        self.state
+            .diagnostics
+            .record(|m| m.record_write_stall_duration(reason, elapsed));
+        #[cfg(not(feature = "otel"))]
+        let _ = (reason, elapsed);
+    }
+
     pub(in crate::runtime::event_loop) fn refresh_write_stall_timing(&mut self) {
         let stalled = self.state.has_any_hard_write_stall();
         match (stalled, self.state.flush_metrics.write_stall_started_at) {
             (true, None) => {
                 self.state.flush_metrics.write_stall_started_at = Some(std::time::Instant::now());
+                self.open_write_stall_span();
             }
             (false, Some(started)) => {
+                self.close_write_stall_span(started.elapsed());
                 let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 self.state.flush_metrics.write_stall_ns_total = self
                     .state
