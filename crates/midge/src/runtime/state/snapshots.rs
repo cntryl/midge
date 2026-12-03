@@ -74,9 +74,12 @@ impl RuntimeState {
     /// are safe for the GC actor to delete only after the caller publishes the
     /// updated manifest to any remote authority.
     pub fn reclaim_dropped_column_families(&mut self) -> MidgeResult<Vec<String>> {
-        let candidates = self
+        let mut candidates = self
             .manifest
             .reclaimable_column_family_files(self.oldest_active_snapshot_sequence());
+        // Journaling a reclaim for a family whose drop never reached the
+        // journal would make replay fail; leaking its files is safe.
+        candidates.retain(|(cf_id, _)| !self.recovery.unjournaled_family_drops.contains(cf_id));
         let edits = candidates
             .iter()
             .map(|(cf_id, names)| {

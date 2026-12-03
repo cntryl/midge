@@ -586,6 +586,11 @@ fn apply_remote_committed_visibility(
         return Ok(());
     }
     state.manifest.apply_edit(edit)?;
+    if let ManifestEdit::DropColumnFamilyAt { id, .. } = edit {
+        // The local journal lacks this drop until restart reconciliation
+        // replays it; retain the family's files until then.
+        state.recovery.unjournaled_family_drops.insert(*id);
+    }
     apply_family_visibility(state, edit);
     Ok(())
 }
