@@ -24,10 +24,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  bounded-smoke:
-    name: Fuzz corpus replay and bounded smoke
+  fuzz-targets:
+    name: Fuzz qualification (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - engine_differential
+          - intent_log_replay
+          - manifest_journal_replay
+          - sst_block_decode
+          - sst_data_block_decode
+          - sst_filter_decode
+          - sst_index_decode
+          - wal_frame_recovery
     env:
       CARGO_INCREMENTAL: 0
       RUSTUP_TOOLCHAIN: nightly
@@ -46,22 +58,23 @@ jobs:
         with:
           shared-key: "fuzz"
 
-      - name: Build every fuzz target
-        run: cargo fuzz build
-
       - name: Replay preserved intent timeout under sanitizers
+        if: matrix.target == 'intent_log_replay'
         run: cargo fuzz run intent_log_replay crates/midge/tests/fixtures/fuzz/intent_timeout_18.bin -- -runs=32 -timeout=10
 
       - name: Replay preserved one-byte intent timeout under sanitizers
+        if: matrix.target == 'intent_log_replay'
         run: cargo fuzz run intent_log_replay crates/midge/tests/fixtures/fuzz/intent_timeout_1.bin -- -runs=128 -timeout=10
 
       - name: Replay original intent mutation seed under sanitizers
+        if: matrix.target == 'intent_log_replay'
         run: |
           mkdir -p fuzz/timeout-seed-corpus
           cp fuzz/corpus/intent_log_replay/seed0 fuzz/timeout-seed-corpus/
           cargo fuzz run intent_log_replay fuzz/timeout-seed-corpus -- -seed=1504688986 -max_total_time=30 -timeout=10
 
       - name: Replay preserved intent failure corpus under sanitizers
+        if: matrix.target == 'intent_log_replay'
         run: |
           ruby -rjson -rfileutils -e '
             destination = "fuzz/timeout-regression-corpus"
@@ -73,22 +86,23 @@ jobs:
           '
           cargo fuzz run intent_log_replay fuzz/timeout-regression-corpus -- -runs=2048 -timeout=10
 
-      - name: Smoke every registered target with AddressSanitizer
-        run: |
-          targets="$(cargo fuzz list)"
-          for target in $targets; do cargo fuzz run "$target" -- -max_total_time=30 -timeout=10; done
+      - name: Smoke target with AddressSanitizer
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: cargo fuzz run "$FUZZ_TARGET" -- -max_total_time=30 -timeout=10
 
-      - name: Engine differential with AddressSanitizer
+      - name: Run bounded engine differential campaign under AddressSanitizer
+        if: matrix.target == 'engine_differential'
         run: cargo fuzz run engine_differential -- -max_len=512 -max_total_time=300 -timeout=10
 
       - name: Preserve fuzz corpus and failure artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qualification-fuzz-${{ github.sha }}-${{ github.run_attempt }}
+          name: qualification-fuzz-${{ github.sha }}-${{ github.run_attempt }}-${{ matrix.target }}
           path: |
-            fuzz/corpus
-            fuzz/artifacts
+            fuzz/corpus/${{ matrix.target }}
+            fuzz/artifacts/${{ matrix.target }}
             fuzz/timeout-seed-corpus
             fuzz/timeout-regression-corpus
           if-no-files-found: ignore
@@ -97,7 +111,7 @@ jobs:
   extended-campaign:
     name: Extended engine differential
     if: inputs.extended_minutes != '' && inputs.extended_minutes != '0'
-    needs: bounded-smoke
+    needs: fuzz-targets
     runs-on: ubuntu-latest
     timeout-minutes: 330
     env:
