@@ -682,6 +682,7 @@ impl RuntimeHandle {
         if let Err(error) = self.msg_tx.try_send(RuntimeMsg::ApplyTransaction {
             request_id,
             ops: submission.ops,
+            charge: submission.charge,
             assertions: submission.assertions,
             durability_policy: submission.durability_policy,
             start_sequence: submission.start_sequence,

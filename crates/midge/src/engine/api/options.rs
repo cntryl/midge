@@ -91,6 +91,40 @@ pub enum MemoryBudget {
     Bytes(usize),
 }
 
+/// An application-owned ceiling shared by the engines that opt into it.
+#[derive(Debug, Clone)]
+pub struct SharedMemoryBudget {
+    pub(crate) pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
+}
+
+impl SharedMemoryBudget {
+    /// Create a shared ceiling in bytes.
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            pool: cntryl_midge_core::common::resource_budget::ResourceBudget::new(bytes),
+        }
+    }
+
+    /// The application's configured ceiling in bytes.
+    #[must_use]
+    pub fn limit_bytes(&self) -> usize {
+        self.pool.limit()
+    }
+
+    /// The bytes currently charged by attached engines.
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.pool.used()
+    }
+
+    /// The high-water mark of admitted reservations since this handle was created.
+    #[must_use]
+    pub fn peak_bytes(&self) -> usize {
+        self.pool.peak()
+    }
+}
+
 /// Workload profile for optimizing derived parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkloadProfile {
@@ -185,6 +219,7 @@ pub struct OpenOptions {
     storage: Storage,
     goal: Goal,
     memory_budget: MemoryBudget,
+    shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
     recovery_policy: RecoveryPolicy,
     derived_memory_budget: usize,
@@ -223,6 +258,7 @@ pub struct OpenOptionsBuilder {
     storage: Storage,
     goal: Goal,
     memory_budget: MemoryBudget,
+    shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
     recovery_policy: RecoveryPolicy,
     memtable: MemtableConfigInput,
@@ -380,6 +416,16 @@ impl OpenOptions {
     #[must_use]
     pub fn memory_budget_bytes(&self) -> usize {
         self.derived_memory_budget
+    }
+
+    pub(crate) fn engine_memory_pool(
+        &self,
+    ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
+        use cntryl_midge_core::common::resource_budget::ResourceBudget;
+        self.shared_memory_budget.as_ref().map_or_else(
+            || ResourceBudget::new(self.derived_memory_budget),
+            |shared| shared.pool.child(self.derived_memory_budget),
+        )
     }
 
     // A flush target is not an atomic transaction limit. Match the existing
@@ -689,6 +735,7 @@ impl OpenOptionsBuilder {
             storage,
             goal: Goal::default(),
             memory_budget: MemoryBudget::default(),
+            shared_memory_budget: None,
             workload: WorkloadProfile::default(),
             recovery_policy: RecoveryPolicy::default(),
             memtable: MemtableConfigInput::default(),
@@ -734,6 +781,13 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn memory_budget(mut self, budget: MemoryBudget) -> Self {
         self.memory_budget = budget;
+        self
+    }
+
+    /// Opt into an application-wide ceiling while keeping this engine's own cap.
+    #[must_use]
+    pub fn shared_memory_budget(mut self, budget: SharedMemoryBudget) -> Self {
+        self.shared_memory_budget = Some(budget);
         self
     }
 
@@ -1153,6 +1207,7 @@ impl OpenOptionsBuilder {
             storage: self.storage,
             goal: self.goal,
             memory_budget: self.memory_budget,
+            shared_memory_budget: self.shared_memory_budget,
             workload: self.workload,
             recovery_policy: self.recovery_policy,
             derived_memory_budget: total_memory,
@@ -1227,7 +1282,12 @@ impl OpenOptionsBuilder {
 
     fn resolve_total_memory(&self) -> MidgeResult<usize> {
         let total_memory = match self.memory_budget {
-            MemoryBudget::Auto => memory::auto_memory_budget_bytes().unwrap_or(512 * 1024 * 1024),
+            MemoryBudget::Auto => {
+                let detected = memory::auto_memory_budget_bytes().unwrap_or(512 * 1024 * 1024);
+                self.shared_memory_budget
+                    .as_ref()
+                    .map_or(detected, |shared| detected.min(shared.limit_bytes()))
+            }
             MemoryBudget::Bytes(bytes) => bytes,
         };
         if total_memory < 3 {

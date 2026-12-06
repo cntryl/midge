@@ -93,6 +93,7 @@ fn should_retain_writer_authority_after_drop_wait_until_admitted_wal_effect_drai
     .expect("hold admitted WAL unit");
     let worker = std::thread::spawn(move || {
         handle.send_and_wait(RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: next_request_id().expect("request id"),
             ops: vec![crate::runtime::TransactionOp::Put {
                 cf_id: 0,

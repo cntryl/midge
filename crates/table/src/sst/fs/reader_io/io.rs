@@ -387,8 +387,19 @@ impl SstFileIo {
 
     pub(super) fn read_block(&self, handle: &BlockHandle) -> MidgeResult<bytes::Bytes> {
         Self::validate_block_handle(*handle, self.block_region_end, "referenced")?;
+        self.with_block_file(None, |file| self.read_block_from(file, handle))
+    }
+
+    pub(super) fn with_block_file<T>(
+        &self,
+        file: Option<&dyn File>,
+        read: impl FnOnce(&dyn File) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        if let Some(file) = file {
+            return read(file);
+        }
         if let Some(file) = &self.handle {
-            return self.read_block_from(file.as_ref(), handle);
+            return read(file.as_ref());
         }
         let file = self
             .fs
@@ -403,7 +414,53 @@ impl SstFileIo {
             )
             .map_err(FsError::into_midge)?;
 
-        self.read_block_from(file.as_ref(), handle)
+        read(file.as_ref())
+    }
+
+    pub(super) fn read_data_block(
+        &self,
+        handle: &BlockHandle,
+        file: Option<&dyn File>,
+    ) -> MidgeResult<bytes::Bytes> {
+        self.with_block_file(file, |file| {
+            let compressed = self
+                .data_budget
+                .as_ref()
+                .map(|budget| (budget, "SST block frame"));
+            let (bytes, charge) = self.read_framed_block(file, handle, compressed, |size| {
+                self.reserve_decoded_data(size)
+            })?;
+            Ok(Self::retain_data_bytes(bytes, charge))
+        })
+    }
+
+    pub(super) fn reserve_decoded_data(
+        &self,
+        size: usize,
+    ) -> MidgeResult<Option<super::ResourceReservation>> {
+        self.data_budget
+            .as_ref()
+            .map(|budget| {
+                budget.reserve(
+                    crate::sst::cache::CacheValue::charged_bytes(size),
+                    "decoded SST block",
+                )
+            })
+            .transpose()
+    }
+
+    pub(super) fn retain_data_bytes(
+        bytes: bytes::Bytes,
+        charge: Option<super::ResourceReservation>,
+    ) -> bytes::Bytes {
+        if let Some(charge) = charge {
+            bytes::Bytes::from_owner(ChargedBytes {
+                bytes,
+                _charge: charge,
+            })
+        } else {
+            bytes
+        }
     }
 
     pub(super) fn read_metadata_block(
@@ -502,6 +559,7 @@ impl SstFileIo {
             .read_at(handle.offset, handle.size)
             .map_err(FsError::into_midge)?;
         let result = Self::decode_framed_block(&buffer, reserve_decoded);
+        drop(buffer);
         drop(compressed_reservation);
         result
     }
@@ -557,6 +615,17 @@ impl SstFileIo {
             ));
         }
         Ok(shared_len)
+    }
+}
+
+struct ChargedBytes {
+    bytes: bytes::Bytes,
+    _charge: super::ResourceReservation,
+}
+
+impl AsRef<[u8]> for ChargedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
     }
 }
 

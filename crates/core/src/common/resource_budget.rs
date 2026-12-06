@@ -211,7 +211,6 @@ impl ResourceBudget {
         self.inner.current.load(Ordering::Acquire)
     }
 
-    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn peak(&self) -> usize {
         self.inner.peak.load(Ordering::Acquire)
@@ -344,6 +343,21 @@ impl ResourceReservation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Transfer another owned reservation in this pool into this one.
+    pub fn merge(&mut self, mut other: Self) -> MidgeResult<()> {
+        if !Arc::ptr_eq(&self.budget.inner, &other.budget.inner)
+            || self.credit_claimed.load(Ordering::Acquire)
+            || other.credit_claimed.load(Ordering::Acquire)
+            || other.shared_credit.is_some()
+        {
+            return Err(MidgeError::InvalidArgument(
+                "resource reservations cannot merge across pools or move lent credit".into(),
+            ));
+        }
+        self.absorb(&mut other);
+        Ok(())
     }
 
     pub fn limit(&self) -> usize {

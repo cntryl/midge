@@ -16,6 +16,7 @@ fn should_never_submit_after_deadline_expires_during_caller_slowdown() {
         });
     handle.write_admission.update_family(0, 1, 0);
     let submission = TransactionSubmission {
+        charge: None,
         ops: vec![crate::runtime::TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"k"),

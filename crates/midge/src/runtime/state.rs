@@ -153,8 +153,16 @@ pub(crate) const SALVAGE_RETAINED_DIR: &str = "salvage-retained";
 
 impl ColumnFamilyState {
     pub fn new(_id: u32, _name: String) -> Self {
+        Self::with_memtable(SkipListMemtable::new())
+    }
+
+    pub(crate) fn in_memory() -> Self {
+        Self::with_memtable(SkipListMemtable::with_version_reclamation())
+    }
+
+    fn with_memtable(memtable: SkipListMemtable) -> Self {
         Self {
-            memtable: Arc::new(SkipListMemtable::new()),
+            memtable: Arc::new(memtable),
             immutable_memtables: Vec::new(),
             immutable_flushes: Vec::new(),
             active_memtable_started_in_segment: 1,
@@ -556,6 +564,7 @@ impl std::ops::Deref for ManifestRuntimeState {
     }
 }
 
+#[derive(Default)]
 pub struct WritePressureState {
     pub stalled: bool,
     pub(crate) admission: Arc<crate::runtime::write_admission::WriteAdmission>,
@@ -653,8 +662,11 @@ pub struct RuntimeState {
     /// Deterministic intent log for recovery and replay
     pub intent_log: Vec<IntentLogEntry>,
     pub write_pressure: WritePressureState,
-    /// Total size of all memtables (in-memory)
+    /// Total size of runtime-owned active and immutable memtables.
     pub total_memtable_bytes: usize,
+    pub(crate) retired_memtables: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    pub(crate) memory: Option<super::memory::EngineMemory>,
+    pub(crate) memtable_admission_blocked: bool,
     /// Next process-local flush identity. Flush identities are stable for the
     /// lifetime of an immutable and are never inferred from SST sequence state.
     pub(crate) next_flush_id: u64,
@@ -843,6 +855,11 @@ impl RuntimeState {
             active_memtables: gauges.active_memtables,
             immutable_memtables: gauges.immutable_memtables,
             total_memtable_bytes: self.total_memtable_bytes,
+            retired_memtable_bytes: self.retired_memtables.used(),
+            memory_budget: self
+                .memory
+                .as_ref()
+                .map(super::memory::EngineMemory::snapshot),
             memtable_size_limit: self.limits.memtable_size_limit,
             memtable_flush_threshold: self.limits.memtable_flush_threshold,
             max_memtable_wal_segment_gap: self.max_memtable_wal_segment_gap(),

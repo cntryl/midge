@@ -326,6 +326,7 @@ fn should_keep_foreground_progress_available_while_metadata_provider_is_held() -
         &mut event_loop,
         &messages,
         ApplyTransactionRequest {
+            charge: None,
             request_id: 90702,
             validation: None,
             ops: vec![TransactionOp::Put {

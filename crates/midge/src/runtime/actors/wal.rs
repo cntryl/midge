@@ -120,6 +120,7 @@ pub(crate) struct PreparedTransactionAppend {
     apply_ops: Vec<TransactionApplyOp>,
     wal_batch: TxnWalBatch,
     effective_durability: DurabilityPolicy,
+    memory_growth: Option<crate::runtime::memory::MemtableGrowth>,
 }
 
 /// A streamed transaction whose WAL records are appended but whose durable
@@ -133,6 +134,7 @@ pub(crate) struct PreparedSpilledAppend {
     sequence_plan: TxnSequencePlan,
     pub(crate) commit_time_millis: u64,
     pub(crate) logged: bool,
+    _memory_growth: Option<crate::runtime::memory::MemtableGrowth>,
 }
 
 /// Result returned after a prepared transaction has been appended and applied.

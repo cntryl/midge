@@ -559,18 +559,21 @@ fn local_edit_matches(state: &RuntimeState, edit: &ManifestEdit) -> bool {
 fn apply_family_visibility(state: &mut RuntimeState, edit: &ManifestEdit) {
     match edit {
         ManifestEdit::CreateColumnFamily { id, name, .. } => {
+            let memory_mode = state.is_memory_mode();
             state.column_families.entry(*id).or_insert_with(|| {
-                crate::runtime::state::ColumnFamilyState::new(*id, name.clone())
+                if memory_mode {
+                    crate::runtime::state::ColumnFamilyState::in_memory()
+                } else {
+                    crate::runtime::state::ColumnFamilyState::new(*id, name.clone())
+                }
             });
         }
         ManifestEdit::DropColumnFamilyAt { id, .. } => {
             if let Some(family) = state.column_families.remove(id) {
-                let bytes = family
-                    .immutable_memtables
-                    .iter()
-                    .fold(family.memtable.size_bytes(), |total, memtable| {
-                        total.saturating_add(memtable.size_bytes())
-                    });
+                let bytes = family.immutable_memtables.iter().fold(
+                    state.charge_retired_memtable(&family.memtable),
+                    |total, memtable| total.saturating_add(state.charge_retired_memtable(memtable)),
+                );
                 state.total_memtable_bytes = state.total_memtable_bytes.saturating_sub(bytes);
             }
         }

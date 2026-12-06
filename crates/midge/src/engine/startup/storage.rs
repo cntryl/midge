@@ -944,30 +944,24 @@ impl RuntimeStorageMaterialization {
         Ok(CloudClassStores { wal, sst, metadata })
     }
 
+    #[cfg(test)]
     pub(super) fn materialize(
         opts: &OpenOptions,
         storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
     ) -> MidgeResult<Self> {
-        Self::materialize_scoped(opts, storage_path, startup_lease, None)
+        let memory = crate::runtime::memory::EngineMemory::new(opts);
+        Self::materialize_scoped(opts, storage_path, startup_lease, &memory, None)
     }
 
-    pub(super) fn materialize_within(
+    pub(super) fn materialize_scoped(
         opts: &OpenOptions,
         storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
-        scope: &DeadlineScope,
-    ) -> MidgeResult<Self> {
-        scope.check("storage materialization")?;
-        Self::materialize_scoped(opts, storage_path, startup_lease, Some(scope))
-    }
-
-    fn materialize_scoped(
-        opts: &OpenOptions,
-        storage_path: &StartupStoragePath,
-        startup_lease: &StartupLease,
+        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
+        check_startup_scope(scope, "storage materialization")?;
         let cloud_runtime_policy = opts.cloud_runtime_policy();
 
         match opts.storage() {
@@ -976,6 +970,7 @@ impl RuntimeStorageMaterialization {
                 storage_path,
                 startup_lease,
                 cloud_runtime_policy,
+                memory,
                 scope,
             ),
             Storage::Cloud { topology, .. } => Self::materialize_cloud(
@@ -984,6 +979,7 @@ impl RuntimeStorageMaterialization {
                 startup_lease,
                 cloud_runtime_policy,
                 topology,
+                memory,
                 scope,
             ),
             _ => Self::materialize_local(
@@ -1070,6 +1066,7 @@ impl RuntimeStorageMaterialization {
         storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
+        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let location = cntryl_midge_storage::simulated::SimulatedCloud::locate(
@@ -1087,7 +1084,7 @@ impl RuntimeStorageMaterialization {
         CloudStartupRecovery::reject_cloud_wal_without_catalog(store.as_ref(), scope)?;
         cloud
             .hybrid_storage
-            .configure_maintenance_memory(opts.compaction_memory_pool_size());
+            .bind_maintenance_memory(memory.compaction.clone());
         let wal_catalog =
             startup_lease.fence_recovery_stores(opts, &cloud.hybrid_storage, scope)?;
 
@@ -1210,7 +1207,6 @@ impl RuntimeStorageMaterialization {
         // The remote block cache holds its share outside this ledger (#938).
         let budget = opts.local_storage_budget_bytes();
         hybrid_storage.enable_ephemeral_sst_cache(budget - remote_block_cache_share(budget));
-        hybrid_storage.configure_maintenance_memory(opts.compaction_memory_pool_size());
         (hybrid_storage, rx)
     }
 
@@ -1240,6 +1236,7 @@ impl RuntimeStorageMaterialization {
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
         topology: &cntryl_midge_storage::config::CloudStorageTopology,
+        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let stores = Self::build_cloud_class_stores(opts, topology, scope)?;
@@ -1249,6 +1246,7 @@ impl RuntimeStorageMaterialization {
 
         let (hybrid_storage, rx) =
             Self::build_hybrid_storage(opts, &wal_storage, &sst_storage, &metadata_storage);
+        hybrid_storage.bind_maintenance_memory(memory.compaction.clone());
         startup_lease.reconcile_cloud_format(
             &metadata_storage,
             opts.storage_io_timeout(),

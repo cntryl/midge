@@ -61,6 +61,7 @@ impl Drop for HeldCallback {
 
 fn request(request_id: u64, key: &'static [u8], checked: bool) -> ApplyTransactionRequest {
     ApplyTransactionRequest {
+        charge: None,
         request_id,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
@@ -434,6 +435,7 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
         let response = client_router.register(94_601, "detached validation completion select");
         msg_tx
             .send(RuntimeMsg::ApplyTransaction {
+                charge: None,
                 request_id: checked.request_id,
                 ops: checked.ops,
                 assertions: checked.assertions,

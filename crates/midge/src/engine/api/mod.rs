@@ -19,7 +19,7 @@ pub use iterator::{Direction, Iterator as ScanIterator, IteratorState};
 pub use kv::{Key, Value};
 pub use options::{
     BlockCachePolicy, CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
-    RecoveryPolicy, Storage, WorkloadProfile,
+    RecoveryPolicy, SharedMemoryBudget, Storage, WorkloadProfile,
 };
 pub use query::Query;
 pub(crate) use transaction::TransactionInit;

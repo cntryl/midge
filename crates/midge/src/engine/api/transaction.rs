@@ -60,7 +60,7 @@ pub struct Transaction {
     /// Value assertions checked before a transaction is submitted. Assertions
     /// never enter the write set and therefore do not create write conflicts.
     assertions: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    assertion_bytes: usize,
+    assertion_charge: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     memory_pool: Arc<TransactionMemoryPool>,
     /// Start sequence number (snapshot point)
     start_sequence: u64,
@@ -442,7 +442,7 @@ impl Transaction {
             )
             .with_storage_budget(runtime_handle.storage_budget.clone()),
             assertions: Vec::new(),
-            assertion_bytes: 0,
+            assertion_charge: None,
             memory_pool: init.transaction_memory_pool,
             start_sequence: init.start_sequence,
             read_snapshot: init.read_snapshot,
@@ -589,19 +589,14 @@ impl Transaction {
             .len()
             .saturating_add(expected_bytes)
             .saturating_add(ASSERTION_ACCOUNTING_OVERHEAD);
-        if !self.memory_pool.try_reserve(bytes) {
-            return Err(MidgeError::ResourceLimit(format!(
-                "transaction memory pool cannot admit {bytes} assertion bytes"
-            )));
-        }
         if let Err(error) = self.assertions.try_reserve(1) {
-            self.memory_pool.release(bytes);
             return Err(MidgeError::ResourceLimit(format!(
                 "cannot allocate transaction assertion: {error}"
             )));
         }
+        self.memory_pool
+            .grow(&mut self.assertion_charge, bytes, "transaction assertions")?;
         self.assertions.push((key, expected));
-        self.assertion_bytes = self.assertion_bytes.saturating_add(bytes);
         Ok(())
     }
 
@@ -738,42 +733,17 @@ impl Transaction {
         let durability_policy = Some(effective_wal_durability_policy(self.cloud_mode, opts)?);
         self.track_unlogged_submission(had_writes, opts);
         let submit_started_at = CommitTiming::phase_start(timing.as_ref());
-        let collect_submit_timing = timing.is_some();
         // An assertion-only commit (no writes) still carries a non-empty
         // `key_assertions` here, and is validated server-side — at the same
         // pre-sequence-allocation serialization point as write-conflict
         // detection — without ever allocating a sequence, appending to the
         // WAL, or touching a memtable.
-        let commit_result = if self.write_set.has_spills() {
-            let source = self.write_set.take_source();
-            self.coordinator.submit_spilled_ops(
-                &self.runtime_handle,
-                crate::runtime::SpilledTransactionSubmission {
-                    source,
-                    assertions: key_assertions,
-                    durability_policy,
-                    start_sequence: self.start_sequence(),
-                    conflict_policy,
-                    caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
-                        self.cf_id,
-                    ),
-                },
-                collect_submit_timing,
-            )
-        } else {
-            let runtime_ops = self.write_set.take_in_memory_ops();
-            self.coordinator.submit_ops(
-                &self.runtime_handle,
-                crate::runtime::TransactionSubmission {
-                    ops: runtime_ops,
-                    assertions: key_assertions,
-                    durability_policy,
-                    start_sequence: Some(self.start_sequence()),
-                    conflict_policy,
-                },
-                collect_submit_timing,
-            )
-        };
+        let commit_result = self.submit_prepared_intents(
+            key_assertions,
+            durability_policy,
+            conflict_policy,
+            timing.is_some(),
+        );
         CommitTiming::record_submit(&mut timing, submit_started_at);
 
         let result = match commit_result {
@@ -810,6 +780,48 @@ impl Transaction {
         CommitTiming::finish(timing, result.is_ok());
         self.record_commit_latency(opts, commit_started);
         result
+    }
+
+    fn submit_prepared_intents(
+        &mut self,
+        key_assertions: Vec<crate::runtime::KeyAssertion>,
+        durability_policy: Option<cntryl_midge_durability::wal::DurabilityPolicy>,
+        conflict_policy: crate::runtime::ConflictPolicy,
+        collect_submit_timing: bool,
+    ) -> MidgeResult<u64> {
+        if self.write_set.has_spills() {
+            let source = self.write_set.take_source();
+            self.coordinator.submit_spilled_ops(
+                &self.runtime_handle,
+                crate::runtime::SpilledTransactionSubmission {
+                    source,
+                    assertions: key_assertions,
+                    durability_policy,
+                    start_sequence: self.start_sequence(),
+                    conflict_policy,
+                    caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
+                        self.cf_id,
+                    ),
+                },
+                collect_submit_timing,
+            )
+        } else {
+            let (runtime_ops, charge) = self
+                .write_set
+                .take_in_memory_ops(self.assertion_charge.take());
+            self.coordinator.submit_ops(
+                &self.runtime_handle,
+                crate::runtime::TransactionSubmission {
+                    ops: runtime_ops,
+                    charge: Some(Box::new(charge)),
+                    assertions: key_assertions,
+                    durability_policy,
+                    start_sequence: Some(self.start_sequence()),
+                    conflict_policy,
+                },
+                collect_submit_timing,
+            )
+        }
     }
 
     fn track_unlogged_submission(&self, had_writes: bool, opts: crate::WriteOptions) {
@@ -1070,7 +1082,6 @@ impl Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         self.unregister_snapshot();
-        self.memory_pool.release(self.assertion_bytes);
     }
 }
 

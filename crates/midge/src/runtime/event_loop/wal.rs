@@ -10,6 +10,7 @@ pub(super) struct WalCoordinator;
 pub(super) struct ApplyTransactionRequest {
     pub request_id: u64,
     pub ops: Vec<TransactionOp>,
+    pub charge: Option<Box<crate::runtime::transaction_spill::TransactionMemoryCharge>>,
     pub assertions: Vec<KeyAssertion>,
     pub durability_policy: Option<DurabilityPolicy>,
     pub start_sequence: Option<u64>,
@@ -209,6 +210,7 @@ impl WalCoordinator {
         let ApplyTransactionRequest {
             request_id,
             ops,
+            charge,
             assertions,
             durability_policy,
             start_sequence,
@@ -227,6 +229,7 @@ impl WalCoordinator {
                 ApplyTransactionRequest {
                     request_id,
                     ops,
+                    charge,
                     assertions,
                     durability_policy,
                     start_sequence,
@@ -265,6 +268,7 @@ impl WalCoordinator {
                     event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
                 }
             }
+            drop(charge);
         }
 
         if !event_loop.actors.wal_actor.is_cloud_async() {

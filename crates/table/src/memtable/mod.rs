@@ -43,10 +43,11 @@ use crate::memtable::range_tombstone_index::FragmentedRangeTombstones;
 use crate::memtable::skiplist::{OpType, SkipList};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
-use parking_lot::RwLock;
-use std::sync::Arc;
+use parking_lot::{Mutex, RwLock};
+use std::sync::{Arc, OnceLock};
 
 /// The SST entry type for a memtable version.
 ///
@@ -80,6 +81,9 @@ pub struct SkipListMemtable {
     /// lookup cost (#921).
     #[cfg(test)]
     tombstones_examined: std::sync::atomic::AtomicUsize,
+    /// Outlives publication when a snapshot still owns the retired table.
+    retired_charge: OnceLock<ResourceReservation>,
+    memory_charge: Mutex<Option<ResourceReservation>>,
 }
 
 /// The fragmented index for a tombstone count; `index` is `None` when the
@@ -93,8 +97,18 @@ struct TombstoneIndexCache {
 impl SkipListMemtable {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_skiplist(SkipList::new())
+    }
+
+    /// Build a table for an engine that keeps its data in memory.
+    #[must_use]
+    pub fn with_version_reclamation() -> Self {
+        Self::with_skiplist(SkipList::new().with_version_reclamation())
+    }
+
+    fn with_skiplist(skiplist: SkipList) -> Self {
         Self {
-            skiplist: Arc::new(SkipList::new()),
+            skiplist: Arc::new(skiplist),
             size_bytes: std::sync::atomic::AtomicUsize::new(0),
             encoded_size_bound: std::sync::atomic::AtomicUsize::new(size_bound::FIXED_SST_BYTES),
             range_tombstone_count: std::sync::atomic::AtomicUsize::new(0),
@@ -102,7 +116,71 @@ impl SkipListMemtable {
             range_tombstone_index: ArcSwapOption::empty(),
             #[cfg(test)]
             tombstones_examined: std::sync::atomic::AtomicUsize::new(0),
+            retired_charge: OnceLock::new(),
+            memory_charge: Mutex::new(None),
         }
+    }
+
+    /// Keep a retired generation accounted until its last owner drops it.
+    pub fn retain_retired_charge(&self, charge: ResourceReservation) {
+        let result = self.retired_charge.set(charge);
+        debug_assert!(result.is_ok(), "memtable retired more than once");
+    }
+
+    /// Upper bound for inserting a point version and, if absent, its key.
+    #[must_use]
+    pub fn point_growth_bound(key_len: usize, value_len: usize) -> usize {
+        SkipList::point_growth_bound(key_len, value_len)
+    }
+
+    /// Upper bound for a burst of new range tombstones and their vector growth.
+    #[must_use]
+    pub fn range_growth_bound(&self, count: usize, endpoint_bytes: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        endpoint_bytes.saturating_add(
+            self.range_tombstones
+                .read()
+                .capacity()
+                .saturating_add(count.saturating_mul(4))
+                .saturating_mul(std::mem::size_of::<RangeTombstone>()),
+        )
+    }
+
+    /// Settle a pre-admitted write. Multiple detached units can update the
+    /// same table. Each permit transfers at most its own bytes, and the table's
+    /// already retained charge is subtracted under the same lock.
+    pub fn retain_applied_memory(&self, mut admitted: ResourceReservation) {
+        let mut retained = self.memory_charge.lock();
+        let previously_held = retained.as_ref().map_or(0, ResourceReservation::bytes);
+        let appended = self
+            .size_bytes()
+            .saturating_sub(previously_held)
+            .min(admitted.bytes());
+        admitted
+            .resize(appended, "settled memtable bytes")
+            .expect("shrinking admitted memory");
+        if let Some(retained) = &mut *retained {
+            retained.merge(admitted).expect("memtable uses one pool");
+        } else if appended > 0 {
+            *retained = Some(admitted);
+        }
+    }
+
+    /// Reclaim point versions older than the version visible at `horizon`.
+    /// The engine must provide a nondecreasing horizon no newer than any
+    /// current or future reader of this table.
+    pub fn reclaim_versions(&self, horizon: u64) -> usize {
+        let freed = self.skiplist.reclaim_versions(horizon);
+        if freed > 0 {
+            if let Some(charge) = self.memory_charge.lock().as_mut() {
+                charge
+                    .resize(charge.bytes().min(self.size_bytes()), "reclaimed memtable")
+                    .expect("shrinking admitted memory");
+            }
+        }
+        freed
     }
 
     #[cfg(test)]

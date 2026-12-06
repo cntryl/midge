@@ -405,6 +405,7 @@ impl Fixture {
         let response = self.el.routing.router.register(91_950, "ApplyTransaction");
         self.el.handle_runtime_msg(
             RuntimeMsg::ApplyTransaction {
+                charge: None,
                 request_id: 91_950,
                 ops: vec![crate::runtime::TransactionOp::Put {
                     cf_id: 0,

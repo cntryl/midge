@@ -204,10 +204,7 @@ impl SstFileIo {
             } else {
                 read_metrics.record_block_cache_miss();
                 self.diagnostics.record_block_cache_lookup(false);
-                let bytes = file.map_or_else(
-                    || self.read_block(handle),
-                    |file| self.read_block_from(file, handle),
-                )?;
+                let bytes = self.read_data_block(handle, file)?;
                 // Immutable cached blocks carry a checked restart directory.
                 // Cache hits need only constant framing and binary key probes.
                 crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
@@ -218,10 +215,7 @@ impl SstFileIo {
                 Ok(bytes)
             }
         } else {
-            let bytes = file.map_or_else(
-                || self.read_block(handle),
-                |file| self.read_block_from(file, handle),
-            )?;
+            let bytes = self.read_data_block(handle, file)?;
             crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
             read_metrics.record_data_block_read();
             Ok(bytes)
@@ -261,14 +255,30 @@ impl SstFileIo {
         let frame = if let Some(frame) = window.as_ref().and_then(|window| window.frame(handle)) {
             frame
         } else {
-            let fetched = self.read_window(file, handle, reverse, span)?;
+            *window = None;
+            let Some(fetched) = self.try_read_window(file, handle, reverse, span)? else {
+                return self.read_data_block(handle, Some(file)).and_then(|block| {
+                    crate::sst::data_block::DataBlockLayout::parse(&block)?;
+                    read_metrics.record_data_block_read();
+                    Ok(block)
+                });
+            };
             let frame = fetched
                 .frame(handle)
                 .ok_or_else(|| MidgeError::Internal("read window misses its block".into()))?;
             *window = Some(fetched);
             frame
         };
-        let (block, ()) = Self::decode_framed_block(&frame, |_| Ok(()))?;
+        let decoded = Self::decode_framed_block(&frame, |size| self.reserve_decoded_data(size));
+        drop(frame);
+        let block = match decoded {
+            Ok((block, charge)) => Self::retain_data_bytes(block, charge),
+            Err(MidgeError::ResourceLimit(_)) => {
+                *window = None;
+                self.read_data_block(handle, Some(file))?
+            }
+            Err(error) => return Err(error),
+        };
         crate::sst::data_block::DataBlockLayout::parse(&block)?;
         read_metrics.record_data_block_read();
         Ok(block)
@@ -277,31 +287,67 @@ impl SstFileIo {
     /// Fetch the window that starts at `handle` going forward, or ends at it
     /// going backward, clipped to `span`: the byte range of the blocks the scan
     /// can still visit, so a narrow range scan never reads past its own end.
+    fn try_read_window(
+        &self,
+        file: &dyn File,
+        handle: &BlockHandle,
+        reverse: bool,
+        span: &std::ops::Range<u64>,
+    ) -> MidgeResult<Option<ReadWindow>> {
+        for desired in [READAHEAD_BYTES, READAHEAD_BYTES / 4] {
+            if let Some(window) = self.read_window(file, handle, reverse, span, desired)? {
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+
     fn read_window(
         &self,
         file: &dyn File,
         handle: &BlockHandle,
         reverse: bool,
         span: &std::ops::Range<u64>,
-    ) -> MidgeResult<ReadWindow> {
+        desired: u64,
+    ) -> MidgeResult<Option<ReadWindow>> {
         let block_end = handle.offset.saturating_add(handle.size);
         let (offset, len) = if reverse {
             let offset = block_end
-                .saturating_sub(READAHEAD_BYTES.max(handle.size))
+                .saturating_sub(desired.max(handle.size))
                 .max(span.start.min(handle.offset));
             (offset, block_end - offset)
         } else {
             let end = handle
                 .offset
-                .saturating_add(READAHEAD_BYTES.max(handle.size))
+                .saturating_add(desired.max(handle.size))
                 .min(span.end.max(block_end))
                 .min(self.block_region_end);
             (handle.offset, end - handle.offset)
         };
+        let charge = if let Some(budget) = &self.data_budget {
+            let len = usize::try_from(len).map_err(|_| {
+                MidgeError::ResourceLimit("SST read window exceeds addressable memory".into())
+            })?;
+            // Leave room to decode the current block. A tight budget can
+            // shrink the window further or fall back to reading one frame.
+            if len > budget.limit().saturating_sub(budget.used()) / 2 {
+                return Ok(None);
+            }
+            match budget.reserve(len, "SST scan readahead") {
+                Ok(charge) => Some(charge),
+                Err(MidgeError::ResourceLimit(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let bytes = file
             .read_at(offset, len)
             .map_err(cntryl_midge_core::io::FsError::into_midge)?;
-        Ok(ReadWindow { offset, bytes })
+        Ok(Some(ReadWindow {
+            offset,
+            bytes: Self::retain_data_bytes(bytes, charge),
+        }))
     }
 }
 

@@ -333,9 +333,9 @@ pub use engine::{Direction, IteratorState, Query, ScanIterator};
 
 // Observability and diagnostics
 pub use cntryl_midge_core::types::{
-    DurabilityFrontiersSnapshot, ReadAmpMetricsSnapshot, RecoveryMetricsSnapshot,
-    RuntimeLatencySummaries, RuntimeMetricsSnapshot, SnapshotPinSnapshot, StorageFileLayout,
-    StorageLayoutLevel, StorageLayoutSnapshot, StorageVerificationReport,
+    DurabilityFrontiersSnapshot, EngineMemorySnapshot, ReadAmpMetricsSnapshot,
+    RecoveryMetricsSnapshot, RuntimeLatencySummaries, RuntimeMetricsSnapshot, SnapshotPinSnapshot,
+    StorageFileLayout, StorageLayoutLevel, StorageLayoutSnapshot, StorageVerificationReport,
     WalSyncPhaseMetricsSnapshot,
 };
 pub use cntryl_midge_core::types::{
@@ -356,7 +356,7 @@ pub use config::WriteBackpressureConfig;
 // Configuration
 pub use engine::{
     BlockCachePolicy, CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions,
-    OpenOptionsBuilder, RecoveryPolicy, Storage, WorkloadProfile, WriteOptions,
+    OpenOptionsBuilder, RecoveryPolicy, SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
 };
 
 // Key/value types

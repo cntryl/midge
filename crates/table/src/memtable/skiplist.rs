@@ -1,7 +1,7 @@
 //! Lock-Free Multi-Version Memtable Skiplist
 //!
-//! - Lock-free inserts and non-blocking readers.
-//! - Append-only ownership: published allocations live until the list is dropped.
+//! - Persistent tables have lock-free inserts and non-blocking readers.
+//! - Published key nodes live until the list is dropped.
 //! - Supports MVCC-style visibility via sequence numbers (LSM snapshot semantics).
 //! - Designed for LSM memtable use: no physical deletion, tombstones only.
 //!
@@ -9,6 +9,7 @@
 //!   - A version is visible to a snapshot if `vn.seq <= snapshot_seq`.
 
 use bytes::Bytes;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::cmp::Ordering;
 use std::ptr;
 use std::sync::Arc;
@@ -182,15 +183,16 @@ impl Node {
 
 /// Lock-free skiplist with multi-version concurrency control.
 ///
-/// Published nodes and versions are never removed. Acquire loads therefore
-/// remain valid for the lifetime of `&self`; the final `Drop` has exclusive
-/// access and reclaims the level-zero node chain and each version chain.
+/// Published key nodes are never removed. Version links in an in-memory table
+/// can be pruned under the exclusive reclamation guard. Traversal and insertion
+/// hold its shared guard so every version they reach stays allocated.
 pub struct SkipList {
     head: Arc<Node>,
     /// Highest level currently in use (1-based).
     top_level: AtomicUsize,
     seed: u64,
     retained_bytes: AtomicUsize,
+    reclamation: Option<RwLock<u64>>,
     /// Nodes visited by range scans, so tests can pin a scan's cost (#920).
     #[cfg(any(test, feature = "internal-testing"))]
     nodes_visited: AtomicUsize,
@@ -220,9 +222,49 @@ impl SkipList {
             top_level: AtomicUsize::new(1),
             seed,
             retained_bytes: AtomicUsize::new(0),
+            reclamation: None,
             #[cfg(any(test, feature = "internal-testing"))]
             nodes_visited: AtomicUsize::new(0),
         }
+    }
+
+    pub(super) fn with_version_reclamation(mut self) -> Self {
+        self.reclamation = Some(RwLock::new(0));
+        self
+    }
+
+    fn protect_versions(&self) -> Option<RwLockReadGuard<'_, u64>> {
+        self.reclamation.as_ref().map(RwLock::read)
+    }
+
+    pub(super) fn reclaim_versions(&self, horizon: u64) -> usize {
+        let Some(mut previous) = self.reclamation.as_ref().and_then(RwLock::try_write) else {
+            return 0;
+        };
+        if horizon <= *previous {
+            return 0;
+        }
+        let mut freed = 0;
+        let mut current = self.head.next.load(AO::Acquire);
+        // SAFETY: key nodes remain published until list drop. The exclusive
+        // guard prevents version traversal and insertion during reclamation.
+        while let Some(node) = unsafe { current.as_ref() } {
+            if let Some(anchor) = Self::visible_version(&node.versions_head, horizon) {
+                let mut obsolete = anchor.next.swap(ptr::null_mut(), AO::Relaxed);
+                // Only the detached chain is ours to free. The anchor remains
+                // visible to the oldest snapshot, even for deletes and TTLs.
+                while let Some(version) = unsafe { obsolete.as_ref() } {
+                    let next = version.next.load(AO::Relaxed);
+                    freed += Self::version_retained_bytes(version.val.as_ref());
+                    unsafe { drop(Box::from_raw(obsolete)) };
+                    obsolete = next;
+                }
+            }
+            current = node.next.load(AO::Acquire);
+        }
+        self.retained_bytes.fetch_sub(freed, AO::Relaxed);
+        *previous = horizon;
+        freed
     }
 
     #[cfg(any(test, feature = "internal-testing"))]
@@ -331,8 +373,8 @@ impl SkipList {
         snapshot_seq: u64,
     ) -> Option<&VersionNode> {
         let mut v = versions_head.load(AO::Acquire);
-        // SAFETY: v was loaded with Acquire. Version nodes
-        // are never physically freed while the list is shared.
+        // SAFETY: the guard held by the caller excludes physical reclamation
+        // for a reclaimable list. Other lists retain all published versions.
         while let Some(vn) = unsafe { v.as_ref() } {
             if vn.seq <= snapshot_seq {
                 return Some(vn);
@@ -352,6 +394,7 @@ impl SkipList {
     #[cfg(test)]
     #[must_use]
     pub fn get(&self, key: &[u8], snapshot_seq: u64) -> Option<Bytes> {
+        let _versions = self.protect_versions();
         let node_ptr = self.find_node(key);
 
         // SAFETY: node_ptr was returned by find_node.
@@ -379,6 +422,7 @@ impl SkipList {
         key: &[u8],
         snapshot_seq: u64,
     ) -> Option<Option<(Bytes, Option<u64>)>> {
+        let _versions = self.protect_versions();
         let node_ptr = self.find_node(key);
 
         // SAFETY: node_ptr was returned by find_node.
@@ -404,6 +448,7 @@ impl SkipList {
         key: &[u8],
         snapshot_seq: u64,
     ) -> Option<SkipListVisibleEntry> {
+        let _versions = self.protect_versions();
         let node_ptr = self.find_node(key);
 
         // SAFETY: node_ptr was returned by find_node.
@@ -427,6 +472,7 @@ impl SkipList {
     /// Return whether `key` already has a version with exactly `sequence`.
     #[must_use]
     pub fn contains_sequence(&self, key: &[u8], sequence: u64) -> bool {
+        let _versions = self.protect_versions();
         let node_ptr = self.find_node(key);
         let Some(node) = (unsafe { node_ptr.as_ref() }) else {
             return false;
@@ -471,6 +517,7 @@ impl SkipList {
     /// - If the key exists, insert the version in descending sequence order.
     /// - If the key is absent, insert a new node at its seeded hash-derived level.
     fn upsert_exp_internal(&self, version: UpsertVersion) -> bool {
+        let _versions = self.protect_versions();
         let UpsertVersion {
             key,
             value,
@@ -681,6 +728,14 @@ impl SkipList {
         std::mem::size_of::<VersionNode>().saturating_add(value.map_or(0, Bytes::len))
     }
 
+    pub(super) fn point_growth_bound(key_len: usize, value_len: usize) -> usize {
+        std::mem::size_of::<Node>()
+            .saturating_add((MAX_LEVEL - 1) * std::mem::size_of::<AtomicPtr<Node>>())
+            .saturating_add(std::mem::size_of::<VersionNode>())
+            .saturating_add(key_len)
+            .saturating_add(value_len)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.retained_bytes.load(AO::Relaxed)
     }
@@ -709,6 +764,7 @@ impl SkipList {
         end: Option<&[u8]>,
         snapshot_seq: u64,
     ) -> Vec<(Bytes, Bytes)> {
+        let _versions = self.protect_versions();
         // Find starting point.
         let start_key = start.unwrap_or(&[]);
         let mut preds = [self.head.as_ref(); MAX_LEVEL];
@@ -752,6 +808,7 @@ impl SkipList {
         end: Option<&[u8]>,
         snapshot_seq: u64,
     ) -> Vec<Bytes> {
+        let _versions = self.protect_versions();
         let start_key = start.unwrap_or(&[]);
         let mut preds = [self.head.as_ref(); MAX_LEVEL];
         let mut succs: [*mut Node; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
@@ -800,11 +857,12 @@ impl SkipList {
         let mut current = self.head.next.load(AO::Acquire);
         while let Some(node) = unsafe { current.as_ref() } {
             let (entries, following, _charge) = {
+                let _versions = self.protect_versions();
                 // SAFETY: All nodes and versions are acquired through Acquire loads;
                 // only owned Bytes references cross the callback boundary.
                 let mut count = 0_usize;
                 let mut version = node.versions_head.load(AO::Acquire);
-                // SAFETY: Published versions live until exclusive list drop.
+                // SAFETY: reclamation is excluded by the shared guard.
                 while let Some(value) = unsafe { version.as_ref() } {
                     count = count.saturating_add(1);
                     version = value.next.load(AO::Acquire);
@@ -852,6 +910,7 @@ impl SkipList {
     #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn drain_with_meta_with_exp(&self) -> Vec<SkipListEntryWithExp> {
+        let _versions = self.protect_versions();
         let mut out = Vec::with_capacity(256);
 
         let mut curr = self.head.next.load(AO::Acquire);
@@ -954,9 +1013,8 @@ impl SkipList {
 
 // SAFETY: `SkipList` is Send + Sync because payload fields are initialized
 // before Release publication and never mutated afterward; all mutable links
-// and counters are atomic. Published raw pointers remain allocated until the
-// last owning `Arc` is dropped, when `Drop` has exclusive access to reclaim
-// the level-zero node chain and each owned version chain.
+// and counters are atomic. Key nodes remain allocated until list drop.
+// Version reclamation requires exclusive access to the reclamation guard.
 unsafe impl Send for SkipList {}
 unsafe impl Sync for SkipList {}
 

@@ -425,6 +425,14 @@ impl HybridStorage {
             .clone()
     }
 
+    /// Use the engine's existing ledger for maintenance and its callbacks.
+    pub fn bind_maintenance_memory(
+        &self,
+        pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) {
+        let _ = self.maintenance_memory.set(pool);
+    }
+
     pub fn maintenance_memory(
         &self,
     ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget> {

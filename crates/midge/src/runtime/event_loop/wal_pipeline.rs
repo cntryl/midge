@@ -56,17 +56,24 @@ pub(super) struct WalCommitPipeline {
 
 impl Default for WalCommitPipeline {
     fn default() -> Self {
-        Self {
-            pending: None,
-            deferred: VecDeque::new(),
-            memory: ResourceBudget::new(MAX_INFLIGHT_GROUP_BYTES),
-            queued_memory: ResourceBudget::new(MAX_INFLIGHT_GROUP_BYTES),
-            admitting: Vec::new(),
-        }
+        Self::with_budgets(
+            ResourceBudget::new(MAX_INFLIGHT_GROUP_BYTES),
+            ResourceBudget::new(MAX_INFLIGHT_GROUP_BYTES),
+        )
     }
 }
 
 impl WalCommitPipeline {
+    pub(super) fn with_budgets(memory: ResourceBudget, queued_memory: ResourceBudget) -> Self {
+        Self {
+            pending: None,
+            deferred: VecDeque::new(),
+            memory,
+            queued_memory,
+            admitting: Vec::new(),
+        }
+    }
+
     pub(super) fn has_pending_group(&self) -> bool {
         self.pending.is_some()
     }
@@ -202,6 +209,7 @@ impl EventLoop {
         self.defer_wal_pipeline_message(RuntimeMsg::ApplyTransaction {
             request_id: request.request_id,
             ops: request.ops,
+            charge: request.charge,
             assertions: request.assertions,
             durability_policy: request.durability_policy,
             start_sequence: request.start_sequence,
@@ -384,7 +392,10 @@ impl EventLoop {
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
     ) {
         let workspace = match source.streaming_memory_bound() {
-            Ok(bound) => ResourceBudget::new(bound),
+            Ok(bound) => self.state.memory.as_ref().map_or_else(
+                || ResourceBudget::new(bound),
+                |memory| memory.wal.child(bound),
+            ),
             Err(error) => {
                 let batch = CoalescedTransactionBatch::spilled_pipeline_placeholder(
                     request_id,

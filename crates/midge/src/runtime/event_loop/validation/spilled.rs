@@ -175,7 +175,11 @@ impl EventLoop {
             )?);
             snapshots.insert(cf_id, Arc::new(snapshot));
         }
-        let memory = ResourceBudget::new(request.source.streaming_memory_bound()?);
+        let bound = request.source.streaming_memory_bound()?;
+        let memory = self.state.memory.as_ref().map_or_else(
+            || ResourceBudget::new(bound),
+            |memory| memory.foreground.child(bound),
+        );
         let deadline = self.registered_request_deadline(request.request_id);
         Ok(SpilledValidationJob {
             request,

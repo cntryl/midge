@@ -26,13 +26,16 @@ impl EventLoop {
     }
 
     pub(super) fn handle_check_write_stall(
-        &self,
+        &mut self,
         request_id: u64,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) {
         if let Err(error) = self.check_lease_health() {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
+        }
+        if self.state.is_memory_mode() && !self.wal_group_in_flight() {
+            self.reclaim_in_memory_versions();
         }
         let is_stalled = self.should_stall_writes(cf_id);
         self.respond(

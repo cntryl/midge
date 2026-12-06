@@ -171,6 +171,10 @@ impl CompactionActor {
         }
     }
 
+    pub(crate) fn attach_memory(&mut self, memory: ResourceBudget) {
+        self.memory = memory;
+    }
+
     pub(crate) fn compaction_memory_limit(&self) -> usize {
         self.global_memory_limit / self.slots.len()
     }

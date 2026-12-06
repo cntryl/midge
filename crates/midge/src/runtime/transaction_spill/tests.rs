@@ -123,7 +123,7 @@ fn should_reject_oversized_range_before_staging_or_spilling() -> MidgeResult<()>
         let pool = Arc::new(TransactionMemoryPool::new(1024));
         let mut writes = TransactionWriteSet::new(pool.clone(), &root_at(dir.path()), false, 1);
         writes.push(put(b"safe", b"value"))?;
-        let reserved = pool.resident.load(Ordering::Acquire);
+        let reserved = pool.budget.used();
         // Act
         let result = writes.push(TransactionOp::DeleteRange {
             cf_id: 0,
@@ -137,7 +137,7 @@ fn should_reject_oversized_range_before_staging_or_spilling() -> MidgeResult<()>
         );
         assert_eq!(writes.next_ordinal, 1);
         assert!(!writes.has_spills());
-        assert_eq!(pool.resident.load(Ordering::Acquire), reserved);
+        assert_eq!(pool.budget.used(), reserved);
         assert!(
             matches!(writes.latest_for_key(b"safe")?, Some(IntentLookup::Present(value)) if value.as_ref() == b"value")
         );
@@ -516,7 +516,7 @@ fn should_bound_live_file_handles_when_scanning_spilled_runs() -> MidgeResult<()
     // per run on top of the run's cached data and range handles.
     let dir = tempfile::tempdir()?;
     let pool = Arc::new(TransactionMemoryPool::new(4096));
-    assert!(pool.try_reserve(4096));
+    let charge = pool.reserve(4096, "held transaction pool").unwrap();
     let mut writes = TransactionWriteSet::new(Arc::clone(&pool), &root_at(dir.path()), false, 1);
     for index in 0_u32..32 {
         writes.push(put(format!("key-{index:04}").as_bytes(), b"value"))?;
@@ -538,7 +538,7 @@ fn should_bound_live_file_handles_when_scanning_spilled_runs() -> MidgeResult<()
     );
     assert_eq!(sparse_index_decodes(), 0);
     drop(writes);
-    pool.release(4096);
+    drop(charge);
     Ok(())
 }
 
@@ -550,7 +550,7 @@ fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_p
     // transactions, so a refused write must not stay in memory outside it.
     let dir = tempfile::tempdir()?;
     let pool = Arc::new(TransactionMemoryPool::new(64 * 1024));
-    assert!(pool.try_reserve(64 * 1024));
+    let charge = pool.reserve(64 * 1024, "held transaction pool").unwrap();
     let mut writes = TransactionWriteSet::new(Arc::clone(&pool), &root_at(dir.path()), false, 2);
 
     // Act
@@ -575,7 +575,7 @@ fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_p
         );
     }
     drop(writes);
-    pool.release(64 * 1024);
+    drop(charge);
     Ok(())
 }
 
@@ -609,7 +609,7 @@ fn should_look_up_spilled_key_when_pool_cannot_charge_sparse_index() -> MidgeRes
     assert!(
         matches!(latest, Some((37, IntentLookup::Present(value))) if value.as_ref() == b"value")
     );
-    assert_eq!(pool.resident.load(Ordering::Acquire), 0);
+    assert_eq!(pool.budget.used(), 0);
     assert_eq!(
         sparse_index_decodes(),
         0,

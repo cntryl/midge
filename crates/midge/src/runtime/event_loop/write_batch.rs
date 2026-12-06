@@ -8,6 +8,7 @@ use super::durability_sync::AppliedTransaction;
 use super::wal::ApplyTransactionRequest;
 use super::EventLoop;
 use crate::runtime::actors::wal::StagedWriteOverlay;
+use crate::runtime::transaction_spill::TransactionMemoryCharge;
 use cntryl_midge_core::common::MidgeError;
 use crossbeam::channel::{Receiver, TryRecvError};
 use std::collections::{HashMap, HashSet};
@@ -139,6 +140,13 @@ impl EventLoop {
             )));
         }
         for cf_id in cf_ids {
+            if self.state.retired_memtables.used() != 0
+                && self.state.is_total_memtable_hard_limit_exceeded()
+            {
+                return Err(MidgeError::WriteStall(
+                    "memtable memory is held by retired generations".into(),
+                ));
+            }
             if self.state.l0_write_slot_unavailable(*cf_id) {
                 self.state.diagnostics.record_write_admission_rejection(
                     crate::diagnostics::WriteAdmissionRejection::L0,
@@ -250,6 +258,7 @@ impl EventLoop {
             Ok(RuntimeMsg::ApplyTransaction {
                 request_id,
                 ops,
+                charge,
                 assertions,
                 durability_policy,
                 start_sequence,
@@ -270,6 +279,7 @@ impl EventLoop {
                     ApplyTransactionRequest {
                         request_id,
                         ops,
+                        charge,
                         assertions,
                         durability_policy,
                         start_sequence,
@@ -340,8 +350,9 @@ impl EventLoop {
                 request_id,
                 prepared_transaction,
                 touched_cfs,
+                charge,
             } => {
-                batch.push_prepared(request_id, *prepared_transaction, touched_cfs);
+                batch.push_prepared(request_id, *prepared_transaction, touched_cfs, charge);
             }
             PrepareOutcome::Fallback(request) => {
                 self.apply_single_transaction_request(request);
@@ -466,6 +477,7 @@ impl EventLoop {
             RuntimeMsg::ApplyTransaction {
                 request_id,
                 ops,
+                charge,
                 assertions,
                 durability_policy,
                 start_sequence,
@@ -484,6 +496,7 @@ impl EventLoop {
                 let request = ApplyTransactionRequest {
                     request_id,
                     ops,
+                    charge,
                     assertions,
                     durability_policy,
                     start_sequence,
@@ -501,8 +514,9 @@ impl EventLoop {
                         request_id,
                         prepared_transaction,
                         touched_cfs,
+                        charge,
                     } => {
-                        batch.push_prepared(request_id, *prepared_transaction, touched_cfs);
+                        batch.push_prepared(request_id, *prepared_transaction, touched_cfs, charge);
                         true
                     }
                     PrepareOutcome::Fallback(request) => {
@@ -561,6 +575,7 @@ impl EventLoop {
             staged_writes: _,
             staged_growth: _,
             prepared: _,
+            charges,
             mut touched_cfs,
             request_ids,
             mut handled,
@@ -571,6 +586,7 @@ impl EventLoop {
         // with the batch. Release their admission charge before a fallback
         // starts another group; it must not contend with a settled prefix.
         drop(retained);
+        drop(charges);
         self.pipeline.wal_commits.release_admitting();
 
         let (applied, failure) = match outcome {
@@ -744,6 +760,7 @@ impl EventLoop {
                     request_id,
                     prepared_transaction: Box::new(prepared_transaction),
                     touched_cfs,
+                    charge: request.charge,
                 }
             }
             Err(error) => PrepareOutcome::Error { request_id, error },
@@ -793,6 +810,7 @@ impl EventLoop {
         let ApplyTransactionRequest {
             request_id,
             ops,
+            charge,
             assertions,
             durability_policy,
             start_sequence,
@@ -820,6 +838,7 @@ impl EventLoop {
                 deferred,
                 touched_cfs,
             });
+        drop(charge);
         self.finish_drained_write(request_id, result);
     }
 
@@ -850,7 +869,7 @@ impl EventLoop {
         match prepared {
             Ok(prepared) => {
                 let mut batch = CoalescedTransactionBatch::new(key);
-                batch.push_prepared(request_id, prepared, touched_cfs);
+                batch.push_prepared(request_id, prepared, touched_cfs, request.charge);
                 self.finish_coalesced_transaction_batch(batch);
             }
             Err(error) => self.finish_drained_write(request_id, Err(error)),
@@ -955,6 +974,7 @@ enum PrepareOutcome {
         request_id: u64,
         prepared_transaction: Box<crate::runtime::actors::wal::PreparedTransactionAppend>,
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
+        charge: Option<Box<TransactionMemoryCharge>>,
     },
     Fallback(ApplyTransactionRequest),
     Error {
@@ -968,6 +988,7 @@ pub(super) struct CoalescedTransactionBatch {
     staged_writes: StagedWriteOverlay,
     staged_growth: HashMap<u32, usize>,
     pub(super) prepared: Vec<crate::runtime::actors::wal::PreparedTransactionAppend>,
+    charges: Vec<TransactionMemoryCharge>,
     touched_cfs: HashMap<u64, Vec<cntryl_midge_core::types::ColumnFamilyId>>,
     request_ids: Vec<u64>,
     handled: usize,
@@ -987,6 +1008,7 @@ impl CoalescedTransactionBatch {
             staged_writes: StagedWriteOverlay::default(),
             staged_growth: HashMap::new(),
             prepared: Vec::new(),
+            charges: Vec::new(),
             touched_cfs: HashMap::new(),
             request_ids: Vec::new(),
             handled: 0,
@@ -1015,10 +1037,12 @@ impl CoalescedTransactionBatch {
         request_id: u64,
         prepared_transaction: crate::runtime::actors::wal::PreparedTransactionAppend,
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
+        charge: Option<Box<TransactionMemoryCharge>>,
     ) {
         self.request_ids.push(request_id);
         self.touched_cfs.insert(request_id, touched_cfs);
         self.prepared.push(prepared_transaction);
+        self.charges.extend(charge.map(|charge| *charge));
         self.handled += 1;
     }
 }

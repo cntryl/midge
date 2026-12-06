@@ -256,6 +256,7 @@ impl EventLoop {
             return 0;
         }
         if self.state.is_memory_mode() {
+            self.reclaim_in_memory_versions();
             #[cfg(feature = "otel")]
             self.refresh_write_stall_timing();
             return 0;
@@ -296,7 +297,9 @@ impl EventLoop {
         // Resident pressure can stall admission even when cloud staging and
         // WAL gaps are below their flush thresholds.
         if let Some(cf_id) = self.state.aggregate_pressure_flush_family(&attempted_cfs) {
-            frozen_count = frozen_count.saturating_add(self.try_auto_freeze(cf_id));
+            let frozen = self.try_auto_freeze(cf_id);
+            self.state.memtable_admission_blocked &= frozen == 0;
+            frozen_count = frozen_count.saturating_add(frozen);
         }
         self.schedule_next_flush_worker();
         self.drain_inline_flush_worker();

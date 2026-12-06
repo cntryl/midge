@@ -175,16 +175,24 @@ pub(super) struct ValidationCoordinator {
 
 impl Default for ValidationCoordinator {
     fn default() -> Self {
-        Self {
-            worker: None,
-            pending: 0,
-            callers: HashSet::new(),
-            memory: ResourceBudget::new(VALIDATION_MEMORY_BYTES),
-        }
+        Self::with_memory(ResourceBudget::new(VALIDATION_MEMORY_BYTES))
     }
 }
 
 impl ValidationCoordinator {
+    pub(super) fn from_foreground(memory: &ResourceBudget) -> Self {
+        Self::with_memory(memory.child(VALIDATION_MEMORY_BYTES))
+    }
+
+    fn with_memory(memory: ResourceBudget) -> Self {
+        Self {
+            worker: None,
+            pending: 0,
+            callers: HashSet::new(),
+            memory,
+        }
+    }
+
     pub(super) fn has_ready_result(&self) -> bool {
         self.worker
             .as_ref()

@@ -176,12 +176,20 @@ impl RuntimeState {
             .iter()
             .position(|candidate| Arc::ptr_eq(candidate, memtable))?;
         cf_state.immutable_flushes.remove(flush_index);
-        Some(
-            cf_state
-                .immutable_memtables
-                .remove(memtable_index)
-                .size_bytes(),
-        )
+        let retired = cf_state.immutable_memtables.remove(memtable_index);
+        Some(self.charge_retired_memtable(&retired))
+    }
+
+    pub(crate) fn charge_retired_memtable(&self, table: &Arc<SkipListMemtable>) -> usize {
+        let bytes = table.size_bytes();
+        if bytes > 0 && Arc::strong_count(table) > 1 {
+            let charge = self
+                .retired_memtables
+                .reserve(bytes, "retired memtable")
+                .expect("the accounting pool can represent every live memtable");
+            table.retain_retired_charge(charge);
+        }
+        bytes
     }
 
     pub(crate) fn has_due_immutable_flush(&self) -> bool {
@@ -248,7 +256,10 @@ impl RuntimeState {
             .filter(|cf| cf.partially_applied_commit().is_some())
             .map(|cf| cf.memtable.size_bytes())
             .fold(0_usize, usize::saturating_add);
-        self.total_memtable_bytes.saturating_sub(held) >= self.total_memtable_hard_limit()
+        self.total_memtable_bytes
+            .saturating_sub(held)
+            .saturating_add(self.retired_memtables.used())
+            >= self.total_memtable_hard_limit()
     }
 
     pub(crate) fn total_memtable_hard_limit(&self) -> usize {
@@ -260,7 +271,7 @@ impl RuntimeState {
         attempted_cfs: &HashSet<u32>,
     ) -> Option<u32> {
         let limit = self.total_memtable_hard_limit();
-        if self.total_memtable_bytes < limit {
+        if self.total_memtable_bytes < limit && !self.memtable_admission_blocked {
             return None;
         }
 
@@ -283,7 +294,14 @@ impl RuntimeState {
             }
         }
         largest
-            .filter(|_| active_bytes >= limit)
+            .filter(|_| {
+                active_bytes >= limit
+                    || (self.memtable_admission_blocked
+                        && self
+                            .column_families
+                            .values()
+                            .all(|family| family.immutable_flushes.is_empty()))
+            })
             .map(|(_, std::cmp::Reverse(cf_id))| cf_id)
     }
 

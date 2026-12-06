@@ -359,6 +359,7 @@ fn should_release_wal_disk_budget_only_after_local_segment_removal(
 
 fn assertion_only_cloud_request(request_id: u64, start_sequence: u64) -> ApplyTransactionRequest {
     ApplyTransactionRequest {
+        charge: None,
         validation: None,
         request_id,
         ops: Vec::new(),
@@ -7192,6 +7193,7 @@ fn should_reject_later_write_when_cloud_seal_cannot_find_leader_record(
         &mut event_loop,
         &msg_rx,
         ApplyTransactionRequest {
+            charge: None,
             validation: None,
             request_id: 91_001,
             ops: vec![crate::runtime::TransactionOp::Put {
@@ -10160,6 +10162,7 @@ fn should_reconcile_cloud_publication_only_under_current_authority(
             &mut el,
             &receiver,
             ApplyTransactionRequest {
+                charge: None,
                 request_id: 98_907,
                 validation: None,
                 ops: vec![crate::runtime::TransactionOp::Put {

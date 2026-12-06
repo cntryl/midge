@@ -190,6 +190,15 @@ impl WalActor {
             overlay,
             proof,
         )?;
+        let memory_growth = if state.memory.is_some() {
+            let mut growth = crate::runtime::memory::MemtableGrowthBound::default();
+            for operation in &ops {
+                growth.add(operation);
+            }
+            growth.reserve(state, cf_id)?
+        } else {
+            None
+        };
         let sequence_plan = Self::allocate_transaction_sequences(state, ops.len(), cf_id)?;
         let (apply_ops, wal_batch) = match self.build_transaction_wal_batch(
             state,
@@ -217,6 +226,7 @@ impl WalActor {
             apply_ops,
             wal_batch,
             effective_durability,
+            memory_growth,
         })
     }
 
@@ -325,6 +335,7 @@ impl WalActor {
                 sequence_plan,
                 apply_ops,
                 effective_durability,
+                memory_growth,
                 ..
             } = prepared;
             let last_sequence = sequence_plan.commit_seq;
@@ -336,6 +347,7 @@ impl WalActor {
                 last_sequence,
                 apply_op_count,
             );
+            drop(memory_growth);
             state.applied_sequence = last_sequence;
 
             tracing::trace!(
@@ -369,6 +381,22 @@ impl WalActor {
         prepared: &[PreparedTransactionAppend],
         strict: bool,
     ) -> MidgeResult<()> {
+        let _workspace = if self.writer().is_some() {
+            state
+                .memory
+                .as_ref()
+                .map(|memory| {
+                    let bytes = prepared.iter().fold(0usize, |total, unit| {
+                        total.saturating_add(unit.wal_batch.total_wal_bytes)
+                    });
+                    memory
+                        .wal
+                        .reserve(bytes.saturating_mul(2), "WAL serialization buffers")
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let group = if strict {
             self.begin_strict_writer_group(state)?
         } else {

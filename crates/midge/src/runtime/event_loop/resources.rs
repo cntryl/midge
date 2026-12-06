@@ -36,13 +36,21 @@ pub(super) fn assemble_sst_resources(
         None
     } else {
         let sst_path_prefix = std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR);
-        Some(Arc::new(ReadResources::new_with_diagnostics(
+        let memory = state.memory.as_ref().map_or_else(
+            || {
+                cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                    config.block_cache_size,
+                )
+            },
+            |memory| memory.reads.clone(),
+        );
+        Some(Arc::new(ReadResources::with_budget(
             config
                 .sst_read_fs
                 .clone()
                 .unwrap_or_else(|| Arc::clone(&state.fs)),
             sst_path_prefix,
-            config.block_cache_size,
+            &memory,
             config.block_cache_policy,
             Arc::clone(&state.diagnostics),
         )))

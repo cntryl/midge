@@ -322,7 +322,7 @@ impl EventLoop {
             flush_worker_mode.is_inline(),
             flush_worker_mode.worker_msg_tx(),
         );
-        let (memory_mode, initial_segment_id) = (state.is_memory_mode(), state.wal.open_segment());
+        let memory_mode = state.is_memory_mode();
         let recovered_cloud_wal = RecoveredCloudWalConfig::with_sealed_tail(&config, sealed_tail);
         Self::apply_runtime_state_config(&mut state, &config)?;
 
@@ -339,52 +339,28 @@ impl EventLoop {
         let (compaction_publish_actor, compaction_publish_result_rx) =
             Self::create_compaction_publish_actor(inline_flush_worker)?;
 
-        // Create actors - they handle memory_mode internally
-        let flush_actor = FlushActor::new_with_worker_count(
-            &state.fs,
-            memory_mode,
-            &config.compression_policy,
+        let (actors, durability) = Self::create_actors(
+            &state,
+            &config,
+            sst_factory,
+            read_resources.as_ref(),
             &flush_completion_tx,
-            config.flush_memory_limit,
-            state.write_pressure.admission.limiter().as_ref(),
-            config.flush_concurrency,
+            compaction_publish_actor,
+            worker_msg_tx.clone(),
         )?;
-        let wal_actor =
-            Self::open_and_configure_wal_actor(&state, &config, read_resources.as_ref())?;
-
-        // CloudAsync waiters are keyed by segment id. Local waiters start at
-        // generation zero; the durability coordinator is the sole owner of
-        // that logical generation.
-        let mut gc_actor = GcActor::with_retry_policy(config.retry_policy);
-        gc_actor.set_retry_notifier(worker_msg_tx.clone());
-        gc_actor.set_metadata_publication_lock(config.metadata_publication_lock.clone());
-        let durability =
-            Self::create_durability_coordinator(&wal_actor, initial_segment_id, &config);
         let mut background_compaction_schedule = crate::runtime::retry_schedule::RetrySchedule::new(
             BACKGROUND_COMPACTION_CHECK_INTERVAL,
         );
         background_compaction_schedule.defer();
 
-        let grandparent_overlap_rolls = state.diagnostics.grandparent_overlap_roll_counter();
+        let (wal_commits, validation) = Self::coordinators(state.memory.as_ref());
         let mut event_loop = Self {
             state,
             observed_frontiers,
             observed_pending_cloud_uploads,
             published_frontiers: cntryl_midge_core::types::DurabilityFrontiersSnapshot::default(),
             published_pending_cloud_uploads: 0,
-            actors: EventLoopActors {
-                flush_actor,
-                compaction_actor: Self::create_compaction_actor(
-                    sst_factory,
-                    &config,
-                    grandparent_overlap_rolls,
-                )?,
-                compaction_publish_actor,
-                wal_actor,
-                gc_actor,
-                manifest_actor: ManifestActor::new(),
-                cloud_coordinator: CloudCoordinator::new(&config),
-            },
+            actors,
             routing: RequestRouting::new(router, config.runtime_response_timeout),
             publication: PublicationCoordination {
                 metadata_publication_lock: config.metadata_publication_lock.clone(),
@@ -396,9 +372,9 @@ impl EventLoop {
                 flush_barrier_waiters: HashMap::new(),
             },
             pipeline: PipelineCoordination {
-                wal_commits: wal_pipeline::WalCommitPipeline::default(),
+                wal_commits,
                 memtable_apply: memtable_apply::MemtableApplyCoordinator::default(),
-                validation: validation::ValidationCoordinator::default(),
+                validation,
                 durability,
                 wal_transition: crate::runtime::wal_transition::WalTransitionProtocol::new(),
                 pending_cloud_seal: None,
@@ -420,13 +396,84 @@ impl EventLoop {
 
         event_loop.finish_initialization(
             config.hybrid_storage,
-            config.compaction_memory_limit,
             &recovered_cloud_wal,
             config.startup_scope.as_ref(),
         )?;
         event_loop.publish_progress_snapshots(true);
 
         Ok(event_loop)
+    }
+
+    fn create_actors(
+        state: &RuntimeState,
+        config: &super::RuntimeConfig,
+        factory: Arc<dyn cntryl_midge_table::sst::SstFactory>,
+        read_resources: Option<&Arc<ReadResources>>,
+        flush_completion: &crossbeam::channel::Sender<FlushWorkerResult>,
+        compaction_publish_actor: CompactionPublishActor,
+        worker_msg_tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
+    ) -> cntryl_midge_core::common::MidgeResult<(EventLoopActors, DurabilityCoordinator)> {
+        let flush_memory = state.memory.as_ref().map_or_else(
+            || {
+                cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                    config.flush_memory_limit,
+                )
+            },
+            |memory| memory.flush.clone(),
+        );
+        let flush_actor = FlushActor::new_with_worker_count(
+            &state.fs,
+            state.is_memory_mode(),
+            &config.compression_policy,
+            flush_completion,
+            &flush_memory,
+            state.write_pressure.admission.limiter().as_ref(),
+            config.flush_concurrency,
+        )?;
+        let wal_actor = Self::open_and_configure_wal_actor(state, config, read_resources)?;
+        let mut gc_actor = GcActor::with_retry_policy(config.retry_policy);
+        gc_actor.set_retry_notifier(worker_msg_tx);
+        gc_actor.set_metadata_publication_lock(config.metadata_publication_lock.clone());
+        let durability =
+            Self::create_durability_coordinator(&wal_actor, state.wal.open_segment(), config);
+        let compaction_actor = Self::create_compaction_actor(
+            factory,
+            config,
+            state.diagnostics.grandparent_overlap_roll_counter(),
+            state.memory.as_ref(),
+        )?;
+        Ok((
+            EventLoopActors {
+                flush_actor,
+                compaction_actor,
+                compaction_publish_actor,
+                wal_actor,
+                gc_actor,
+                manifest_actor: ManifestActor::new(),
+                cloud_coordinator: CloudCoordinator::new(config),
+            },
+            durability,
+        ))
+    }
+
+    fn coordinators(
+        memory: Option<&crate::runtime::memory::EngineMemory>,
+    ) -> (
+        wal_pipeline::WalCommitPipeline,
+        validation::ValidationCoordinator,
+    ) {
+        let Some(memory) = memory else {
+            return Default::default();
+        };
+        (
+            wal_pipeline::WalCommitPipeline::with_budgets(
+                memory.wal.child(wal_pipeline::MAX_INFLIGHT_GROUP_BYTES),
+                memory
+                    .foreground
+                    .child(wal_pipeline::MAX_INFLIGHT_GROUP_BYTES),
+            ),
+            validation::ValidationCoordinator::from_foreground(&memory.foreground),
+        )
     }
 
     fn publish_progress_snapshots(&mut self, force_publish: bool) {
@@ -457,12 +504,10 @@ impl EventLoop {
     fn finish_initialization(
         &mut self,
         hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-        compaction_memory_limit: usize,
         recovered_cloud_wal: &RecoveredCloudWalConfig,
         startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(storage) = hybrid_storage {
-            storage.configure_maintenance_memory(compaction_memory_limit);
             self.set_hybrid_storage(storage);
         }
         self.initialize_recovered_cloud_wal(recovered_cloud_wal, startup_scope)?;
@@ -513,6 +558,7 @@ impl EventLoop {
         sst_factory: Arc<dyn cntryl_midge_table::sst::SstFactory>,
         config: &super::RuntimeConfig,
         grandparent_overlap_rolls: Arc<std::sync::atomic::AtomicU64>,
+        memory: Option<&crate::runtime::memory::EngineMemory>,
     ) -> cntryl_midge_core::common::MidgeResult<CompactionActor> {
         let mut compaction_config = crate::compaction::LeveledCompactionConfig {
             l0_file_count_threshold: config.l0_compaction_trigger.max(1),
@@ -522,6 +568,9 @@ impl EventLoop {
         let mut actor = CompactionActor::new_with_config(sst_factory, compaction_config);
         actor.set_grandparent_overlap_roll_counter(grandparent_overlap_rolls);
         actor.set_execution_limits(config.target_sst_size, config.compaction_memory_limit);
+        if let Some(memory) = memory {
+            actor.attach_memory(memory.compaction.clone());
+        }
         actor.configure_concurrency(config.compaction_concurrency)?;
         actor.configure_work_target(config.hybrid_storage.as_ref().map(|storage| {
             storage.as_ref() as &dyn crate::runtime::actors::compaction::CompactionStorage
