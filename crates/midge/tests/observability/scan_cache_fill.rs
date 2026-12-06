@@ -78,17 +78,18 @@ fn should_keep_hot_block_cached_given_full_scan_when_scan_completes() {
     let tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin scan");
-    let rows = tx
+    let row_count = tx
         .scan(&Query::new())
         .expect("scan")
-        .try_collect()
+        .map(|row| row.map(|_| 1))
+        .sum::<cntryl_midge::MidgeResult<usize>>()
         .expect("scan rows");
     let misses_before = block_cache_misses(&engine);
     point_read(&engine, &cf, 0);
     let misses_after = block_cache_misses(&engine);
 
     // Assert: the scan did not evict the hot block.
-    assert_eq!(rows.len(), SST_COUNT * KEYS_PER_SST);
+    assert_eq!(row_count, SST_COUNT * KEYS_PER_SST);
     assert_eq!(
         misses_after, misses_before,
         "the hot key's block was evicted by the scan"
@@ -106,17 +107,18 @@ fn should_cache_scanned_blocks_given_normal_fill_when_scan_completes() {
     let tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin scan");
-    let rows = tx
+    let row_count = tx
         .scan(&Query::new().cache_fill(cntryl_midge::CacheFill::Normal))
         .expect("scan")
-        .try_collect()
+        .map(|row| row.map(|_| 1))
+        .sum::<cntryl_midge::MidgeResult<usize>>()
         .expect("scan rows");
     let misses_before = block_cache_misses(&engine);
     point_read(&engine, &cf, last_key);
     let misses_after = block_cache_misses(&engine);
 
     // Assert: the block the scan read last is still cached.
-    assert_eq!(rows.len(), SST_COUNT * KEYS_PER_SST);
+    assert_eq!(row_count, SST_COUNT * KEYS_PER_SST);
     assert_eq!(
         misses_after, misses_before,
         "the scan did not fill the cache"

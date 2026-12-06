@@ -126,15 +126,19 @@ impl ResourceBudget {
         bytes: usize,
         resource: &'static str,
     ) -> MidgeResult<ResourceReservation> {
-        self.reserve_leaving(bytes, resource, 0)
+        self.charge(bytes, resource, 0)?;
+        Ok(ResourceReservation {
+            budget: self.clone(),
+            bytes,
+            shared_credit: None,
+            credit_claimed: AtomicBool::new(false),
+        })
     }
 
-    fn reserve_leaving(
-        &self,
-        bytes: usize,
-        resource: &'static str,
-        headroom: usize,
-    ) -> MidgeResult<ResourceReservation> {
+    fn charge(&self, bytes: usize, resource: &'static str, headroom: usize) -> MidgeResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let limit = self.inner.limit.saturating_sub(headroom);
         let mut current = self.inner.current.load(Ordering::Acquire);
         loop {
@@ -165,30 +169,31 @@ impl ResourceBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.inner.peak.fetch_max(next, Ordering::AcqRel);
-                    let mut reservation = ResourceReservation {
-                        budget: self.clone(),
-                        bytes,
-                        parent: None,
-                        shared_credit: None,
-                        credit_claimed: AtomicBool::new(false),
-                    };
-                    // Charge the parent only after this level succeeded, so the
-                    // level that rejects is the level named in the error. If the
-                    // parent rejects, `reservation` is dropped on the early
-                    // return and releases this level's charge — no manual
-                    // unwind, and no path that leaks a partial admission.
+                    // Each recursive attempt rolls back its own level if
+                    // an ancestor refuses the reservation.
                     if let Some(parent) = &self.inner.parent {
-                        reservation.parent = Some(Box::new(parent.reserve_leaving(
-                            bytes,
-                            resource,
-                            self.inner.parent_headroom,
-                        )?));
+                        if let Err(error) =
+                            parent.charge(bytes, resource, self.inner.parent_headroom)
+                        {
+                            self.inner.current.fetch_sub(bytes, Ordering::AcqRel);
+                            return Err(error);
+                        }
                     }
-                    return Ok(reservation);
+                    self.inner.peak.fetch_max(next, Ordering::AcqRel);
+                    return Ok(());
                 }
                 Err(observed) => current = observed,
             }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.inner.current.fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(parent) = &self.inner.parent {
+            parent.release(bytes);
         }
     }
 
@@ -310,9 +315,6 @@ impl std::fmt::Display for ResourceContention {
 pub struct ResourceReservation {
     budget: ResourceBudget,
     bytes: usize,
-    // Matching charge held against the enclosing pool. Declared after `budget`
-    // and `bytes` so this level is released before its parent.
-    parent: Option<Box<ResourceReservation>>,
     shared_credit: Option<SharedReservationCredit>,
     credit_claimed: AtomicBool,
 }
@@ -347,16 +349,10 @@ impl ResourceReservation {
                 "resource reservation cannot split its owned charge".into(),
             ));
         }
-        let parent = self
-            .parent
-            .as_mut()
-            .map(|parent| parent.split(bytes).map(Box::new))
-            .transpose()?;
         self.bytes -= bytes;
         Ok(Self {
             budget: self.budget.clone(),
             bytes,
-            parent,
             shared_credit: None,
             credit_claimed: AtomicBool::new(false),
         })
@@ -388,17 +384,11 @@ impl ResourceReservation {
         self.budget.limit()
     }
 
-    /// Payload retained by this reservation and its owned parent Boxes.
+    /// Payload retained by this reservation.
     /// The caller accounts for its outer Arc header separately. Shared pool
     /// objects and borrowed-credit allocations already have separate owners.
     pub fn allocation_bytes(&self) -> usize {
-        let mut bytes = std::mem::size_of::<Self>();
-        let mut parent = self.parent.as_deref();
-        while let Some(reservation) = parent {
-            bytes = bytes.saturating_add(std::mem::size_of::<Self>());
-            parent = reservation.parent.as_deref();
-        }
-        bytes
+        std::mem::size_of_val(self)
     }
 
     /// Hold `bytes` of independent charge. Growth is admitted like a new
@@ -423,29 +413,17 @@ impl ResourceReservation {
     // for level. The emptied reservation then releases nothing on drop.
     fn absorb(&mut self, other: &mut Self) {
         self.bytes += std::mem::take(&mut other.bytes);
-        if let (Some(parent), Some(other)) = (self.parent.as_mut(), other.parent.as_mut()) {
-            parent.absorb(other);
-        }
     }
 
     fn release_to(&mut self, bytes: usize) {
-        self.budget
-            .inner
-            .current
-            .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes - bytes);
         self.bytes = bytes;
-        if let Some(parent) = self.parent.as_mut() {
-            parent.release_to(bytes);
-        }
     }
 }
 
 impl Drop for ResourceReservation {
     fn drop(&mut self) {
-        self.budget
-            .inner
-            .current
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes);
     }
 }
 

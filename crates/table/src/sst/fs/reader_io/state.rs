@@ -93,9 +93,7 @@ impl SstFileIo {
                 )
             })
             .transpose()?;
-        let mut keys_charge = budget
-            .map(|budget| budget.reserve(64, "SST scan keys"))
-            .transpose()?;
+        let mut keys_charge = None;
         let mut entries = if budget.is_some() {
             Vec::with_capacity(interval_entries)
         } else {
@@ -118,10 +116,16 @@ impl SstFileIo {
                 (None, _) => None,
             };
             let key_start = keys.len();
-            if let Some(charge) = &mut keys_charge {
-                let next_size = key_start.saturating_add(decoder.key().len());
-                charge.resize(next_size.saturating_add(64), "SST scan keys")?;
-                keys.reserve_exact(decoder.key().len());
+            let required = key_start.saturating_add(decoder.key().len());
+            if let Some(budget) = budget.filter(|_| required > keys.capacity()) {
+                let target = required.max(128).max(keys.capacity().saturating_mul(2));
+                let charge = budget
+                    .reserve(target.saturating_add(64), "SST scan keys")
+                    .or_else(|_| budget.reserve(required.saturating_add(64), "SST scan keys"))?;
+                let mut grown = Vec::with_capacity(charge.bytes() - 64);
+                grown.extend_from_slice(&keys);
+                keys = grown;
+                keys_charge = Some(charge);
             }
             keys.extend_from_slice(decoder.key());
             entries.push(ScanEntryMeta {

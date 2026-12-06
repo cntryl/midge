@@ -317,7 +317,7 @@ impl BlockEntryDecoder {
             .ok_or_else(|| {
                 MidgeError::Corruption("SST reconstructed key length overflow".into())
             })?;
-        if let Some(budget) = budget {
+        if let Some(budget) = budget.filter(|_| key_len > self.previous_key.capacity()) {
             let reservation = budget.reserve(key_len, resource)?;
             let mut key = Vec::with_capacity(key_len);
             key.extend_from_slice(&self.previous_key[..shared_len]);

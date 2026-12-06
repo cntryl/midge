@@ -38,6 +38,9 @@ under `memory_budget`, including pending writes, memtables, WAL and flush
 workspace, and compaction. Retired memtable bytes remain visible while snapshots
 hold old generations. SST values can retain a decoded block after cache eviction.
 Dropping a completed scan or an unused snapshot releases the work it still owns.
+Consume large scans incrementally to release each row's backing buffer as you go.
+Collecting or retaining rows can reach the read allowance and return a resource
+limit.
 
 ## Build profile
 
