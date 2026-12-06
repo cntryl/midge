@@ -1,27 +1,17 @@
-use super::format::{previous_sparse_offset, read_op_primary_key_frame, RunFile, RunHeader};
+use super::format::{read_op_primary_key_frame, read_sparse_chunk_start, RunFile, RunHeader};
 use super::range::{read_ordered_range, RangeEntry, RangeHeader, RangeOrder};
 use super::{lookup_run_points, IntentLookup, SpillRun, TransactionWriteSet, RUN_HEADER_LEN};
 use crate::runtime::range_cover::RangeCoverSweep;
 use bytes::Bytes;
-use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-
-enum ReverseChunkSource {
-    Materialized {
-        chunks: Vec<(u64, u64)>,
-        next: usize,
-        _charge: ResourceReservation,
-    },
-    Streaming {
-        header: RunHeader,
-        next_end: u64,
-    },
-}
 
 enum RunKeyDirection {
     Forward,
     Reverse {
-        chunks: ReverseChunkSource,
+        header: RunHeader,
+        chunks_remaining: usize,
+        next_end: u64,
         keys: std::vec::IntoIter<Bytes>,
     },
 }
@@ -29,6 +19,8 @@ enum RunKeyDirection {
 pub(super) struct RunKeyCursor {
     root: super::SpillRoot,
     path: cntryl_midge_core::io::FsPath,
+    budget: ResourceBudget,
+    frame_limit: usize,
     cursor: u64,
     data_end: u64,
     start: Option<Vec<u8>>,
@@ -45,37 +37,14 @@ impl RunKeyCursor {
         end: Option<&[u8]>,
         reverse: bool,
     ) -> MidgeResult<Self> {
-        // The reader cache supplies the header and any admitted sparse index.
-        // Reverse scans separately reserve their chunk table, then stream the
-        // sparse frames when the transaction pool refuses that reservation.
         let header = run.header()?;
         let (cursor, direction) = if reverse {
-            let charge = header
-                .sparse_count
-                .checked_mul(size_of::<(u64, u64)>())
-                .ok_or_else(|| {
-                    MidgeError::Corruption(
-                        "transaction spill sparse chunk reservation overflow".to_string(),
-                    )
-                })?;
-            let chunks =
-                if let Ok(charge) = run.pool.reserve(charge, "transaction spill reverse chunks") {
-                    let chunks = run.sparse_chunks()?;
-                    ReverseChunkSource::Materialized {
-                        next: chunks.len(),
-                        chunks,
-                        _charge: charge,
-                    }
-                } else {
-                    ReverseChunkSource::Streaming {
-                        header,
-                        next_end: header.ordinal_table_offset,
-                    }
-                };
             (
                 RUN_HEADER_LEN as u64,
                 RunKeyDirection::Reverse {
-                    chunks,
+                    header,
+                    chunks_remaining: header.sparse_count,
+                    next_end: header.ordinal_table_offset,
                     keys: Vec::new().into_iter(),
                 },
             )
@@ -86,6 +55,8 @@ impl RunKeyCursor {
         Ok(Self {
             root: run.root.clone(),
             path: run.path.clone(),
+            budget: run.pool.spill_memory.clone(),
+            frame_limit: run.frame_limit,
             cursor,
             data_end: header.ordinal_table_offset,
             start: start.map(<[u8]>::to_vec),
@@ -102,7 +73,12 @@ impl RunKeyCursor {
     }
 
     fn next_forward_key(&mut self) -> MidgeResult<Option<Bytes>> {
-        let mut file = RunFile::open(&*self.root, &self.path)?;
+        let mut file = RunFile::open_bounded(
+            &*self.root,
+            &self.path,
+            Some(&self.budget),
+            self.frame_limit,
+        )?;
         while self.cursor < self.data_end {
             file.seek_to(self.cursor)?;
             let (key, next_cursor) = read_op_primary_key_frame(&mut file)?;
@@ -132,32 +108,34 @@ impl RunKeyCursor {
     }
 
     fn load_reverse_chunk(&mut self) -> MidgeResult<bool> {
-        let mut file = RunFile::open(&*self.root, &self.path)?;
-        let (chunk_start, chunk_end) = {
-            let RunKeyDirection::Reverse { chunks, .. } = &mut self.direction else {
-                return Ok(false);
-            };
-            match chunks {
-                ReverseChunkSource::Materialized { chunks, next, .. } => {
-                    if *next == 0 {
-                        self.exhausted = true;
-                        return Ok(false);
-                    }
-                    *next -= 1;
-                    chunks[*next]
-                }
-                ReverseChunkSource::Streaming { header, next_end } => {
-                    let Some(chunk_start) = previous_sparse_offset(&mut file, header, *next_end)?
-                    else {
-                        self.exhausted = true;
-                        return Ok(false);
-                    };
-                    let chunk_end = *next_end;
-                    *next_end = chunk_start;
-                    (chunk_start, chunk_end)
-                }
-            }
+        let RunKeyDirection::Reverse {
+            header,
+            chunks_remaining,
+            next_end,
+            keys,
+        } = &mut self.direction
+        else {
+            return Ok(false);
         };
+        let Some(index) = chunks_remaining.checked_sub(1) else {
+            self.exhausted = true;
+            return Ok(false);
+        };
+        let mut file = RunFile::open_bounded(
+            &*self.root,
+            &self.path,
+            Some(&self.budget),
+            self.frame_limit,
+        )?;
+        let chunk_start = read_sparse_chunk_start(&mut file, header, index)?;
+        let chunk_end = *next_end;
+        if chunk_start >= chunk_end {
+            return Err(MidgeError::Corruption(
+                "transaction spill sparse offsets are not increasing".into(),
+            ));
+        }
+        *chunks_remaining = index;
+        *next_end = chunk_start;
         let mut cursor = chunk_start;
         let mut chunk_keys: Vec<Bytes> = Vec::new();
         while cursor < chunk_end {
@@ -169,15 +147,18 @@ impl RunKeyCursor {
                 ));
             }
             cursor = next_cursor;
-            if self.key_in_bounds(&key) {
+            if self
+                .start
+                .as_deref()
+                .is_none_or(|start| key.as_ref() >= start)
+                && self.end.as_deref().is_none_or(|end| key.as_ref() < end)
+            {
                 chunk_keys.push(key);
             }
         }
         chunk_keys.dedup();
         chunk_keys.reverse();
-        if let RunKeyDirection::Reverse { keys, .. } = &mut self.direction {
-            *keys = chunk_keys.into_iter();
-        }
+        *keys = chunk_keys.into_iter();
         Ok(true)
     }
 
@@ -276,6 +257,8 @@ impl Ord for HeadEntry {
 struct RunRangeCursor {
     root: super::SpillRoot,
     path: cntryl_midge_core::io::FsPath,
+    budget: ResourceBudget,
+    frame_limit: usize,
     header: RangeHeader,
     order: RangeOrder,
     /// Forward cursors count up from `0`; reverse cursors count down from
@@ -296,6 +279,8 @@ impl RunRangeCursor {
         Ok(Self {
             root: run.root.clone(),
             path: run.range_path.clone(),
+            budget: run.pool.spill_memory.clone(),
+            frame_limit: run.frame_limit,
             header,
             order: if reverse {
                 RangeOrder::End
@@ -326,7 +311,12 @@ impl RunRangeCursor {
                 self.position
             };
             if file.is_none() {
-                file = Some(RunFile::open(&*self.root, &self.path)?);
+                file = Some(RunFile::open_bounded(
+                    &*self.root,
+                    &self.path,
+                    Some(&self.budget),
+                    self.frame_limit,
+                )?);
             }
             let file = file.as_mut().expect("opened above");
             let entry = read_ordered_range(file, &self.header, self.order, position)?;

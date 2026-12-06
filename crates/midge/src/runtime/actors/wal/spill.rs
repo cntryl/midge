@@ -219,9 +219,10 @@ impl WalActor {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, Some(memory))?)?;
         }
         let memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, Some(memory))?;
+        let (_append_reservation, append_memory) = source.reserve_append_workspace(memory)?;
         let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
-        source.for_each_bounded(Some(memory), |ordinal, op| {
+        source.for_each_bounded(Some(&append_memory), |ordinal, op| {
             let sequence = sequence_plan
                 .first_op_seq
                 .checked_add(ordinal)
@@ -240,7 +241,7 @@ impl WalActor {
             &sequence_plan,
             effective_durability,
             commit_time_millis,
-            Some(memory),
+            Some(&append_memory),
         )?;
         let previous_position = self
             .writer()
@@ -253,7 +254,7 @@ impl WalActor {
                 sequence_plan: &sequence_plan,
                 effective_durability,
                 commit_time_millis,
-                memory: Some(memory),
+                memory: Some(&append_memory),
             },
             &mut wal_may_have_changed,
             group,

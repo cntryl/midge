@@ -125,8 +125,12 @@ fn mutation_bytes(message: &RuntimeMsg) -> usize {
                     .saturating_add(std::mem::size_of_val(assertion))
                     .saturating_add(assertion.key.len())
             })),
-        RuntimeMsg::ApplySpilledTransaction { source, .. } => {
-            base.saturating_add(source.retained_memory_bytes())
+        RuntimeMsg::ApplySpilledTransaction { assertions, .. } => {
+            assertions.iter().fold(base, |total, assertion| {
+                total
+                    .saturating_add(std::mem::size_of_val(assertion))
+                    .saturating_add(assertion.key.len())
+            })
         }
         _ => base,
     }
@@ -405,9 +409,9 @@ impl EventLoop {
                 return;
             }
         };
-        let retained = source
-            .retained_memory_bytes()
-            .saturating_add(std::mem::size_of::<PendingSpilledCommit>());
+        // The source continues to own its original transaction reservation
+        // through the receipt and apply. Reserve only incremental ownership.
+        let retained = std::mem::size_of::<PendingSpilledCommit>();
         let batch =
             CoalescedTransactionBatch::spilled_pipeline_placeholder(request_id, touched_cfs);
         let reservation = match self

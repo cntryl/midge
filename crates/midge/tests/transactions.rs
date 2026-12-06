@@ -1634,7 +1634,7 @@ mod transaction_conflicts {
     }
 
     #[test]
-    fn should_spill_write_intent_when_assertion_consumes_shared_pool_in_local_mode() {
+    fn should_batch_spill_when_an_assertion_consumes_the_shared_pool_in_local_mode() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let opts = cntryl_midge::OpenOptions::local(temp_dir.path())
@@ -1657,7 +1657,14 @@ mod transaction_conflicts {
 
         // Act
         let admitted = writer.put(b"spilled".to_vec(), b"value".to_vec(), None);
-        let spill_runs = std::fs::read_dir(temp_dir.path().join("txn"))
+        let scratch = temp_dir.path().join("txn");
+        let buffered_before_batch_is_full = !scratch.exists();
+        for key in [b"extra-1", b"extra-2", b"extra-3"] {
+            writer
+                .put(key.to_vec(), b"value".to_vec(), None)
+                .expect("fill spill staging");
+        }
+        let spill_runs = std::fs::read_dir(scratch)
             .expect("open transaction spill directory")
             .map(|entry| entry.expect("read spill directory entry"))
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "run"))
@@ -1667,15 +1674,16 @@ mod transaction_conflicts {
         // Assert
         assert!(
             admitted.is_ok(),
-            "local transactions must spill when assertion pressure prevents resident admission"
+            "assertion pressure must admit the first write into spill staging"
         );
+        assert!(buffered_before_batch_is_full);
         assert!(
             spill_runs > 0,
-            "assertion pressure must create a transaction spill run before commit"
+            "a full staging batch must create a transaction spill run before commit"
         );
         assert!(
             committed.is_ok(),
-            "the directly spilled write must remain committable: {committed:?}"
+            "the staged batch must remain committable: {committed:?}"
         );
         let current = engine
             .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
@@ -5885,6 +5893,162 @@ mod transaction_spill {
     use crate::common::*;
     use bytes::Bytes;
     use cntryl_midge::Query;
+
+    #[test]
+    fn should_reject_local_transaction_spill_before_creating_files_when_disk_budget_is_full() {
+        // Arrange
+        use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+        let directory = tempfile::tempdir().unwrap();
+        let options = OpenOptions::local(directory.path())
+            .transaction_memory_pool_size(1024)
+            .local_storage_budget(2048)
+            .build()
+            .unwrap();
+        let engine = Engine::open(options).unwrap();
+        let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+
+        // Act
+        let rejected = writer.put(b"oversized".to_vec(), vec![7; 4 * 1024], None);
+        let scratch_created = directory.path().join("txn").exists();
+        writer.put(b"admitted".to_vec(), vec![8; 32], None).unwrap();
+        writer.commit(WriteOptions::sync()).unwrap();
+        let reader = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+
+        // Assert
+        assert!(
+            matches!(rejected, Err(MidgeError::NoSpace(_))),
+            "{rejected:?}"
+        );
+        assert!(!scratch_created);
+        assert!(reader.get(b"oversized").unwrap().is_none());
+        assert_eq!(reader.get(b"admitted").unwrap().unwrap().as_ref(), [8; 32]);
+    }
+
+    #[test]
+    fn should_recover_local_sync_values_when_a_spill_has_a_large_resident_tail() {
+        // Arrange
+        use cntryl_midge::{Engine, MemoryBudget, OpenOptions, TransactionMode, WriteOptions};
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+        const MIB: usize = 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let options = OpenOptions::local(directory.path())
+            .memory_budget(MemoryBudget::Bytes(256 * MIB))
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let mut random = StdRng::seed_from_u64(1217);
+        let mut spilled = vec![0; 14 * MIB];
+        let mut tail = vec![0; 17 * MIB];
+        random.fill(spilled.as_mut_slice());
+        random.fill(tail.as_mut_slice());
+        let mut control = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        control
+            .put(b"control".to_vec(), tail.clone(), None)
+            .unwrap();
+        control.commit(WriteOptions::sync()).unwrap();
+        let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        writer
+            .put(b"spilled".to_vec(), spilled.clone(), None)
+            .unwrap();
+        writer.put(b"tail".to_vec(), tail.clone(), None).unwrap();
+        assert!(directory
+            .path()
+            .join("txn")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some());
+        let staged = engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .memory_budget
+            .unwrap();
+        assert!((17 * MIB..18 * MIB).contains(&staged.transaction_bytes));
+
+        // Act
+        writer
+            .commit(WriteOptions::sync())
+            .expect("admit the already charged resident tail");
+        let peak = engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .memory_budget
+            .unwrap();
+        engine.shutdown(std::time::Duration::from_secs(10)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        let reader = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+
+        // Assert
+        assert!(peak.peak_bytes <= peak.limit_bytes);
+        assert_eq!(reader.get(b"spilled").unwrap().unwrap().as_ref(), spilled);
+        assert_eq!(reader.get(b"tail").unwrap().unwrap().as_ref(), tail);
+        assert_eq!(reader.get(b"control").unwrap().unwrap().as_ref(), tail);
+    }
+
+    #[test]
+    fn should_reject_contended_spill_workspace_before_assigning_local_sync_sequences() {
+        // Arrange
+        use cntryl_midge::{
+            Engine, MemoryBudget, MidgeError, OpenOptions, SharedMemoryBudget, TransactionMode,
+            WriteOptions,
+        };
+        const MIB: usize = 1024 * 1024;
+        let shared = SharedMemoryBudget::new(144 * MIB);
+        let contending_engine = Engine::open(
+            OpenOptions::in_memory()
+                .memory_budget(MemoryBudget::Bytes(256 * MIB))
+                .shared_memory_budget(shared.clone())
+                .transaction_memory_pool_size(96 * MIB)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut held = contending_engine
+            .begin_tx(0, TransactionMode::ReadWrite)
+            .unwrap();
+        for key in [1, 2] {
+            held.put(vec![key], vec![key; 34 * MIB], None).unwrap();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            OpenOptions::local(directory.path())
+                .memory_budget(MemoryBudget::Bytes(256 * MIB))
+                .shared_memory_budget(shared)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let commit = || {
+            let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+            writer.put(b"spill".to_vec(), vec![3; 14 * MIB], None)?;
+            writer.put(b"tail".to_vec(), vec![4; 17 * MIB], None)?;
+            writer.commit(WriteOptions::sync())
+        };
+
+        // Act
+        let blocked = commit();
+        let sequence = engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .current_sequence;
+        drop(held);
+        let resumed = commit();
+
+        // Assert
+        assert!(
+            matches!(blocked, Err(MidgeError::ResourceLimit(message)) if message.contains("spill WAL append workspace"))
+        );
+        assert_eq!(sequence, 0);
+        resumed.unwrap();
+        let reader = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        assert_eq!(reader.get(b"tail").unwrap().unwrap().len(), 17 * MIB);
+    }
 
     // ============================================================================
     // TRANSACTION SPILL TESTS

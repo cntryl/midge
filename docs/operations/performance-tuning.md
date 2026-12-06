@@ -42,6 +42,12 @@ Consume large scans incrementally to release each row's backing buffer as you go
 Collecting or retaining rows can reach the read allowance and return a resource
 limit.
 
+On persistent engines, transactions can batch spill writes while the resident
+transaction pool is occupied. Midge charges staging, run ownership, and reader
+buffers to the engine memory ledger. `local_storage_budget` bounds temporary
+spill files on local disks and includes them in the working-storage budget on
+cloud engines.
+
 ## Build profile
 
 The crate's `release` and `bench` profiles enable thin link-time optimization

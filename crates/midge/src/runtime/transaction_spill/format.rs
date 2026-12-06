@@ -18,6 +18,8 @@ use std::sync::Arc;
 /// costs several syscalls per field. The window stays small because the reader
 /// cache bounds how many runs can retain handles at once.
 const RUN_READ_BUFFER_BYTES: usize = 16 * 1024;
+const SPARSE_SLOT_BYTES: usize = 20;
+const ORDINAL_FRAME_BYTES: u64 = 24;
 
 fn spill_frame_limit(ops: &[OrdinalOp]) -> MidgeResult<usize> {
     // Range-tree nodes may repeat an end key from another operation. Twice
@@ -39,6 +41,7 @@ thread_local! {
         std::cell::RefCell::new(None)
     };
     static SPARSE_INDEX_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPARSE_INDEX_FRAME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -88,6 +91,11 @@ pub(super) fn sparse_index_decodes() -> usize {
     SPARSE_INDEX_DECODES.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+pub(super) fn take_sparse_index_frame_reads() -> usize {
+    SPARSE_INDEX_FRAME_READS.with(|reads| reads.replace(0))
+}
+
 /// Buffered, position-tracking reader over one immutable spill file.
 ///
 /// Every read path used to seek by absolute offset and then ask the kernel for
@@ -120,6 +128,7 @@ fn spill_file_error(error: FsError) -> MidgeError {
 }
 
 impl RunFile {
+    #[cfg(test)]
     pub(super) fn open(root: &dyn Fs, path: &FsPath) -> MidgeResult<Self> {
         Self::open_bounded(root, path, None, MAX_FRAME_BYTES)
     }
@@ -130,6 +139,19 @@ impl RunFile {
         budget: Option<&ResourceBudget>,
         frame_limit: usize,
     ) -> MidgeResult<Self> {
+        Self::open_with_budgets(root, path, budget, budget, frame_limit)
+    }
+
+    fn open_with_budgets(
+        root: &dyn Fs,
+        path: &FsPath,
+        decode_budget: Option<&ResourceBudget>,
+        file_budget: Option<&ResourceBudget>,
+        frame_limit: usize,
+    ) -> MidgeResult<Self> {
+        let read_buffer = file_budget
+            .map(|budget| budget.reserve(RUN_READ_BUFFER_BYTES, "spill reader and buffer"))
+            .transpose()?;
         let file = cntryl_midge_core::io::open_persistent_handle(
             root,
             path,
@@ -142,9 +164,6 @@ impl RunFile {
         )
         .map_err(spill_file_error)?;
         let file = FileReader::new(file)?;
-        let read_buffer = budget
-            .map(|budget| budget.reserve(RUN_READ_BUFFER_BYTES, "spill read buffer"))
-            .transpose()?;
         #[cfg(test)]
         let tracker = RUN_FILE_TRACKER.with(|tracker| tracker.borrow().clone());
         #[cfg(test)]
@@ -154,7 +173,7 @@ impl RunFile {
         Ok(Self {
             reader: BufReader::with_capacity(RUN_READ_BUFFER_BYTES, file),
             position: 0,
-            decode_budget: budget.cloned(),
+            decode_budget: decode_budget.cloned(),
             frame_limit,
             _read_buffer: read_buffer,
             #[cfg(test)]
@@ -237,22 +256,34 @@ impl RunReader {
         run: &SpillRun,
         budget: Option<&ResourceBudget>,
     ) -> MidgeResult<Self> {
-        let mut data = RunFile::open_bounded(&*run.root, &run.path, budget, run.frame_limit)?;
+        let file_budget = Some(budget.unwrap_or(&run.pool.spill_memory));
+        let mut data = RunFile::open_with_budgets(
+            &*run.root,
+            &run.path,
+            budget,
+            file_budget,
+            run.frame_limit,
+        )?;
         let header = read_header(&mut data)?;
         if header.record_count != run.record_count {
             return Err(MidgeError::Corruption(
                 "transaction spill record count changed".to_string(),
             ));
         }
-        let mut range =
-            RunFile::open_bounded(&*run.root, &run.range_path, budget, run.frame_limit)?;
+        let mut range = RunFile::open_with_budgets(
+            &*run.root,
+            &run.range_path,
+            budget,
+            file_budget,
+            run.frame_limit,
+        )?;
         let range_header = read_range_header(&mut range)?;
         if range_header.node_count() != run.range_count {
             return Err(MidgeError::Corruption(
                 "transaction spill range count changed".into(),
             ));
         }
-        let charge = sparse_charge_upper_bound(&data, &header)?;
+        let charge = sparse_charge_upper_bound(&header)?;
         let sparse_charge = if budget.is_none() {
             run.pool
                 .reserve(charge, "transaction spill sparse index")
@@ -284,21 +315,11 @@ impl RunReader {
         }
         sparse_start_for_key(&mut self.data, &self.header, target)
     }
-
-    pub(super) fn sparse_chunks(&mut self) -> MidgeResult<Vec<(u64, u64)>> {
-        if let Some(entries) = &self.sparse {
-            return Ok(sparse_chunks_from_entries(
-                entries,
-                self.header.ordinal_table_offset,
-            ));
-        }
-        read_sparse_chunks(&mut self.data, &self.header)
-    }
 }
 
-fn sparse_charge_upper_bound(file: &RunFile, header: &RunHeader) -> MidgeResult<usize> {
-    let encoded_bytes = file
-        .len()
+fn sparse_charge_upper_bound(header: &RunHeader) -> MidgeResult<usize> {
+    let encoded_bytes = header
+        .sparse_directory_offset
         .checked_sub(header.sparse_index_offset)
         .ok_or_else(|| {
             MidgeError::Corruption(
@@ -333,19 +354,6 @@ fn sparse_start_in(entries: &[(Bytes, u64)], target: Option<&[u8]>) -> u64 {
     } else {
         entries[index - 1].1
     }
-}
-
-fn sparse_chunks_from_entries(entries: &[(Bytes, u64)], data_end: u64) -> Vec<(u64, u64)> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, (_, chunk_start))| {
-            let chunk_end = entries
-                .get(index + 1)
-                .map_or(data_end, |(_, offset)| *offset);
-            (*chunk_start, chunk_end)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -399,24 +407,34 @@ pub(super) fn write_run_with_reader_cache(
     let temp_path = super::spill_path(&format!("{name}.run.tmp"));
     let range_path = super::spill_path(&format!("{name}.ranges"));
     let range_temp_path = super::spill_path(&format!("{name}.ranges.tmp"));
-    let owned_paths = Arc::new(super::OwnedSpillPaths::default());
-    let disk_charge = budget
-        .map(|budget| {
-            let bytes = spill_size_bound(ops)?;
-            budget.0.admit_local_scratch_bytes(bytes)?;
-            Ok::<_, MidgeError>(std::sync::Arc::new(SpillDiskCharge {
-                budget: budget.clone(),
-                bytes,
-                root: root.clone(),
-                owned_paths: Arc::clone(&owned_paths),
-            }))
-        })
-        .transpose()?;
+    let max_key_bytes = ops
+        .iter()
+        .map(|op| op.primary_key().len())
+        .max()
+        .unwrap_or(0);
+    let descriptor_bytes = (2 * size_of::<SpillRun>())
+        .saturating_add(2 * size_of::<super::OwnedSpillPaths>())
+        .saturating_add(range_temp_path.0.len().saturating_mul(8))
+        .saturating_add(max_key_bytes.saturating_mul(2));
+    let descriptor_charge = pool
+        .spill_memory
+        .reserve(descriptor_bytes, "transaction spill run ownership")?;
+    let frame_limit = spill_frame_limit(ops)?;
+    let budget = budget.unwrap_or(&pool.local_disk);
+    let bytes = spill_size_bound(ops)?;
+    budget.admit(bytes)?;
+    let disk_charge = SpillDiskCharge {
+        budget: budget.clone(),
+        bytes,
+        root: root.clone(),
+        owned_paths: super::OwnedSpillPaths::default(),
+    };
+    let owned_paths = &disk_charge.owned_paths;
     root.create_dir_all(&FsPath::new(super::SPILL_DIR))
         .map_err(FsError::into_midge)?;
-    let result = (|| {
-        write_run_file(&**root, &temp_path, ops, &owned_paths)?;
-        write_range_index_file(&**root, &range_temp_path, ops, &owned_paths)?;
+    let result: MidgeResult<()> = (|| {
+        write_run_file(&**root, &temp_path, ops, owned_paths)?;
+        write_range_index_file(&**root, &range_temp_path, ops, owned_paths)?;
 
         // Reserve the final names with create_new before replacement renames.
         // A collision must never let rename_atomic replace another run.
@@ -437,10 +455,7 @@ pub(super) fn write_run_with_reader_cache(
         // durability boundary, so no parent-directory fsync is required.
         Ok(())
     })();
-    if let Err(error) = result {
-        owned_paths.remove_all(&**root);
-        return Err(error);
-    }
+    result?;
     Ok(SpillRun {
         root: root.clone(),
         path,
@@ -451,7 +466,7 @@ pub(super) fn write_run_with_reader_cache(
             .map(|entry| op_heap_bytes(&entry.op))
             .max()
             .unwrap_or(0),
-        frame_limit: spill_frame_limit(ops)?,
+        frame_limit,
         key_bounds: ops.first().zip(ops.last()).map(|(first, last)| {
             (
                 op_primary_key_bytes(&first.op),
@@ -464,6 +479,7 @@ pub(super) fn write_run_with_reader_cache(
             .count(),
         pool: Arc::clone(pool),
         reader_cache: Arc::clone(reader_cache),
+        _descriptor_charge: descriptor_charge,
         _disk_charge: disk_charge,
     })
 }
@@ -482,7 +498,7 @@ fn spill_size_bound(ops: &[OrdinalOp]) -> MidgeResult<u64> {
         // Data frame, ordinal frame, and a sparse frame for every entry
         // conservatively cover any key ordering selected by run sorting.
         let mut fields = [
-            82,
+            82 + SPARSE_SLOT_BYTES,
             op_heap_bytes(&entry.op),
             entry.primary_key().len(),
             0,
@@ -545,7 +561,13 @@ fn write_run_file(
         write_op_frame(&mut file, ordinal_op)?;
         ordinal_offsets.push((ordinal_op.ordinal, offset));
         if index % SPARSE_INDEX_STRIDE == 0 {
-            sparse_entries.push((op_primary_key_bytes(&ordinal_op.op), offset));
+            sparse_entries.push((
+                op_primary_key_bytes(&ordinal_op.op),
+                SparseSlot {
+                    frame_offset: 0,
+                    data_offset: offset,
+                },
+            ));
         }
     }
 
@@ -559,8 +581,13 @@ fn write_run_file(
     }
 
     let sparse_index_offset = file.stream_position()?;
-    for (key, offset) in &sparse_entries {
-        write_sparse_frame(&mut file, key, *offset)?;
+    for (key, slot) in &mut sparse_entries {
+        slot.frame_offset = file.stream_position()?;
+        write_sparse_frame(&mut file, key, slot.data_offset)?;
+    }
+    let sparse_directory_offset = file.stream_position()?;
+    for (index, (_, slot)) in sparse_entries.iter().enumerate() {
+        file.write_all(&slot.encode(usize_to_u64(index)?))?;
     }
 
     let header = encode_header(
@@ -568,6 +595,7 @@ fn write_run_file(
         ordinal_table_offset,
         sparse_index_offset,
         sparse_entries.len(),
+        sparse_directory_offset,
     )?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header)?;
@@ -582,6 +610,7 @@ fn encode_header(
     ordinal_table_offset: u64,
     sparse_index_offset: u64,
     sparse_count: usize,
+    sparse_directory_offset: u64,
 ) -> MidgeResult<[u8; RUN_HEADER_LEN]> {
     let mut header = [0_u8; RUN_HEADER_LEN];
     header[..8].copy_from_slice(RUN_MAGIC);
@@ -590,8 +619,9 @@ fn encode_header(
     header[20..28].copy_from_slice(&ordinal_table_offset.to_le_bytes());
     header[28..36].copy_from_slice(&sparse_index_offset.to_le_bytes());
     header[36..44].copy_from_slice(&usize_to_u64(sparse_count)?.to_le_bytes());
-    let crc = crc32c::crc32c(&header[..44]);
-    header[44..48].copy_from_slice(&crc.to_le_bytes());
+    header[44..52].copy_from_slice(&sparse_directory_offset.to_le_bytes());
+    let crc = crc32c::crc32c(&header[..52]);
+    header[52..56].copy_from_slice(&crc.to_le_bytes());
     Ok(header)
 }
 
@@ -601,6 +631,88 @@ pub(super) struct RunHeader {
     pub(super) ordinal_table_offset: u64,
     pub(super) sparse_index_offset: u64,
     pub(super) sparse_count: usize,
+    pub(super) sparse_directory_offset: u64,
+}
+
+impl RunHeader {
+    fn validate_sections(&self, file_len: u64) -> MidgeResult<()> {
+        let ordinal_end = usize_to_u64(self.record_count)?
+            .checked_mul(ORDINAL_FRAME_BYTES)
+            .and_then(|bytes| self.ordinal_table_offset.checked_add(bytes));
+        let directory_end = usize_to_u64(self.sparse_count)?
+            .checked_mul(SPARSE_SLOT_BYTES as u64)
+            .and_then(|bytes| self.sparse_directory_offset.checked_add(bytes));
+        if self.ordinal_table_offset < RUN_HEADER_LEN as u64
+            || ordinal_end != Some(self.sparse_index_offset)
+            || self.sparse_index_offset > self.sparse_directory_offset
+            || self.sparse_count != self.record_count.div_ceil(SPARSE_INDEX_STRIDE)
+            || directory_end != Some(file_len)
+        {
+            return Err(MidgeError::Corruption(
+                "transaction spill run sections are out of bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SparseSlot {
+    frame_offset: u64,
+    data_offset: u64,
+}
+
+impl SparseSlot {
+    fn encode(self, index: u64) -> [u8; SPARSE_SLOT_BYTES] {
+        let mut bytes = [0; SPARSE_SLOT_BYTES];
+        bytes[..8].copy_from_slice(&self.frame_offset.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.data_offset.to_le_bytes());
+        let crc = Self::checksum(index, &bytes[..16]);
+        bytes[16..].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    fn checksum(index: u64, bytes: &[u8]) -> u32 {
+        crc32c::crc32c_append(crc32c::crc32c(&index.to_le_bytes()), bytes)
+    }
+
+    fn read(file: &mut RunFile, header: &RunHeader, index: usize) -> MidgeResult<Self> {
+        if index >= header.sparse_count {
+            return Err(MidgeError::Corruption(
+                "transaction spill sparse slot is out of bounds".into(),
+            ));
+        }
+        let index = usize_to_u64(index)?;
+        // Header validation bounds the entire directory inside the file.
+        file.seek_to(header.sparse_directory_offset + index * SPARSE_SLOT_BYTES as u64)?;
+        let mut bytes = [0; SPARSE_SLOT_BYTES];
+        file.read_exact(&mut bytes)?;
+        #[cfg(test)]
+        SPARSE_INDEX_FRAME_READS.with(|reads| reads.set(reads.get() + 1));
+        let slot = Self {
+            frame_offset: read_u64_at(&bytes, 0)?,
+            data_offset: read_u64_at(&bytes, 8)?,
+        };
+        if Self::checksum(index, &bytes[..16]) != read_u32_at(&bytes, 16)?
+            || !(header.sparse_index_offset..header.sparse_directory_offset)
+                .contains(&slot.frame_offset)
+            || !(RUN_HEADER_LEN as u64..header.ordinal_table_offset).contains(&slot.data_offset)
+            || (index == 0 && slot.data_offset != RUN_HEADER_LEN as u64)
+        {
+            return Err(MidgeError::Corruption(
+                "transaction spill sparse directory entry is corrupt".into(),
+            ));
+        }
+        Ok(slot)
+    }
+}
+
+pub(super) fn read_sparse_chunk_start(
+    file: &mut RunFile,
+    header: &RunHeader,
+    index: usize,
+) -> MidgeResult<u64> {
+    Ok(SparseSlot::read(file, header, index)?.data_offset)
 }
 
 pub(super) fn read_header(file: &mut RunFile) -> MidgeResult<RunHeader> {
@@ -618,18 +730,21 @@ pub(super) fn read_header(file: &mut RunFile) -> MidgeResult<RunHeader> {
             "unsupported transaction spill version {version}"
         )));
     }
-    let expected_crc = read_u32_at(&header, 44)?;
-    if crc32c::crc32c(&header[..44]) != expected_crc {
+    let expected_crc = read_u32_at(&header, 52)?;
+    if crc32c::crc32c(&header[..52]) != expected_crc {
         return Err(MidgeError::Corruption(
             "transaction spill header checksum mismatch".to_string(),
         ));
     }
-    Ok(RunHeader {
+    let header = RunHeader {
         record_count: u64_to_usize(read_u64_at(&header, 12)?)?,
         ordinal_table_offset: read_u64_at(&header, 20)?,
         sparse_index_offset: read_u64_at(&header, 28)?,
         sparse_count: u64_to_usize(read_u64_at(&header, 36)?)?,
-    })
+        sparse_directory_offset: read_u64_at(&header, 44)?,
+    };
+    header.validate_sections(file.len())?;
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -689,10 +804,7 @@ fn validate_sparse_index(file: &mut RunFile, header: &RunHeader) -> MidgeResult<
     for_each_sparse_entry(file, header, |_, _| {})
 }
 
-/// Decode and validate every sparse-index frame exactly once.
-///
-/// All three sparse readers share this walk so that the checksum, ordering, and
-/// bounds checks cannot drift apart between the cached and uncached paths.
+/// Decode and validate each frame when loading the full index or preparing WAL.
 fn for_each_sparse_entry<F>(
     file: &mut RunFile,
     header: &RunHeader,
@@ -705,25 +817,14 @@ where
     let mut previous_key: Option<Bytes> = None;
     let mut previous_offset: Option<u64> = None;
     for index in 0..header.sparse_count {
-        file.seek_to(cursor)?;
-        let (payload, next_cursor) = read_frame(file)?;
+        let slot = SparseSlot::read(file, header, index)?;
+        if slot.frame_offset != cursor {
+            return Err(MidgeError::Corruption(
+                "transaction spill sparse directory does not cover its frames".into(),
+            ));
+        }
+        let (key, next_cursor) = read_sparse_key(file, header, slot)?;
         cursor = next_cursor;
-        if payload.len() < 12 {
-            return Err(MidgeError::Corruption(
-                "transaction spill sparse index entry is truncated".to_string(),
-            ));
-        }
-        let key_len = read_u32_at(&payload, 0)? as usize;
-        let key_end = 4_usize.checked_add(key_len).ok_or_else(|| {
-            MidgeError::Corruption("transaction spill sparse key length overflow".to_string())
-        })?;
-        if key_end.checked_add(8) != Some(payload.len()) {
-            return Err(MidgeError::Corruption(
-                "transaction spill sparse index entry has invalid length".to_string(),
-            ));
-        }
-        let record_offset = read_u64_at(&payload, key_end)?;
-        let key = payload.slice(4..key_end);
         if previous_key
             .as_ref()
             .is_some_and(|previous| previous > &key)
@@ -732,28 +833,18 @@ where
                 "transaction spill sparse index is not sorted".to_string(),
             ));
         }
-        if record_offset < RUN_HEADER_LEN as u64 || record_offset >= header.ordinal_table_offset {
-            return Err(MidgeError::Corruption(
-                "transaction spill sparse index offset is out of bounds".to_string(),
-            ));
-        }
-        if previous_offset.is_some_and(|previous| previous >= record_offset) {
+        if previous_offset.is_some_and(|previous| previous >= slot.data_offset) {
             return Err(MidgeError::Corruption(
                 "transaction spill sparse offsets are not increasing".to_string(),
             ));
         }
-        if index == 0 && record_offset != RUN_HEADER_LEN as u64 {
-            return Err(MidgeError::Corruption(
-                "transaction spill sparse index does not cover the first record".to_string(),
-            ));
-        }
-        visitor(&key, record_offset);
+        visitor(&key, slot.data_offset);
         previous_key = Some(key);
-        previous_offset = Some(record_offset);
+        previous_offset = Some(slot.data_offset);
     }
-    if header.record_count != 0 && previous_offset.is_none() {
+    if cursor != header.sparse_directory_offset {
         return Err(MidgeError::Corruption(
-            "transaction spill sparse index does not cover the first record".to_string(),
+            "transaction spill sparse directory does not cover its frames".into(),
         ));
     }
     Ok(())
@@ -769,33 +860,32 @@ fn read_sparse_entries(file: &mut RunFile, header: &RunHeader) -> MidgeResult<Ve
     Ok(entries)
 }
 
-fn read_sparse_chunks(file: &mut RunFile, header: &RunHeader) -> MidgeResult<Vec<(u64, u64)>> {
-    let mut chunks = Vec::with_capacity(header.sparse_count);
-    let mut previous = None;
-    for_each_sparse_entry(file, header, |_, offset| {
-        if let Some(chunk_start) = previous {
-            chunks.push((chunk_start, offset));
-        }
-        previous = Some(offset);
-    })?;
-    if let Some(chunk_start) = previous {
-        chunks.push((chunk_start, header.ordinal_table_offset));
-    }
-    Ok(chunks)
-}
-
-pub(super) fn previous_sparse_offset(
+fn read_sparse_key(
     file: &mut RunFile,
     header: &RunHeader,
-    before: u64,
-) -> MidgeResult<Option<u64>> {
-    let mut previous = None;
-    for_each_sparse_entry(file, header, |_, offset| {
-        if offset < before {
-            previous = Some(offset);
-        }
+    slot: SparseSlot,
+) -> MidgeResult<(Bytes, u64)> {
+    file.seek_to(slot.frame_offset)?;
+    let (payload, next_cursor) = read_frame(file)?;
+    #[cfg(test)]
+    SPARSE_INDEX_FRAME_READS.with(|reads| reads.set(reads.get() + 1));
+    if payload.len() < 12 || next_cursor > header.sparse_directory_offset {
+        return Err(MidgeError::Corruption(
+            "transaction spill sparse frame exceeds its section".into(),
+        ));
+    }
+    let key_len = read_u32_at(&payload, 0)? as usize;
+    let key_end = 4_usize.checked_add(key_len).ok_or_else(|| {
+        MidgeError::Corruption("transaction spill sparse key length overflow".into())
     })?;
-    Ok(previous)
+    if key_end.checked_add(8) != Some(payload.len())
+        || read_u64_at(&payload, key_end)? != slot.data_offset
+    {
+        return Err(MidgeError::Corruption(
+            "transaction spill sparse frame does not match its directory entry".into(),
+        ));
+    }
+    Ok((payload.slice(4..key_end), next_cursor))
 }
 
 pub(super) fn sparse_start_for_key(
@@ -807,11 +897,21 @@ pub(super) fn sparse_start_for_key(
     // target. Runs are sorted by key, so every record for the target lies at
     // or after it, however many index strides those records span.
     let mut selected_offset = RUN_HEADER_LEN as u64;
-    for_each_sparse_entry(file, header, |key, offset| {
-        if target.is_some_and(|target| key.as_ref() < target) {
-            selected_offset = offset;
+    let Some(target) = target else {
+        return Ok(selected_offset);
+    };
+    let (mut left, mut right) = (0, header.sparse_count);
+    while left < right {
+        let middle = left + (right - left) / 2;
+        let slot = SparseSlot::read(file, header, middle)?;
+        let (key, _) = read_sparse_key(file, header, slot)?;
+        if key.as_ref() < target {
+            selected_offset = slot.data_offset;
+            left = middle + 1;
+        } else {
+            right = middle;
         }
-    })?;
+    }
     Ok(selected_offset)
 }
 
@@ -1277,13 +1377,4 @@ pub(super) fn u64_to_usize(value: u64) -> MidgeResult<usize> {
     usize::try_from(value).map_err(|_| {
         MidgeError::Corruption("transaction spill count exceeds platform size".to_string())
     })
-}
-
-pub(super) fn remove_run(root: &dyn Fs, path: &FsPath) {
-    match root.remove_file(path) {
-        Ok(()) | Err(FsError::NotFound(_)) => {}
-        Err(error) => {
-            tracing::warn!(path = path.0, %error, "failed to remove transaction spill run");
-        }
-    }
 }

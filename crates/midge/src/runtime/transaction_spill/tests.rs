@@ -152,7 +152,7 @@ fn should_cover_range_tree_endpoint_duplication_with_spill_disk_reservation() ->
     let setup =
         cntryl_midge_storage::simulated::host_simulated_cloud(dir.path(), Some(1024 * 1024))?;
     setup.hybrid_storage.enable_ephemeral_sst_cache(1024 * 1024);
-    let budget = SpillDiskBudget(Arc::clone(&setup.hybrid_storage));
+    let budget = SpillDiskBudget::Cloud(Arc::clone(&setup.hybrid_storage));
     let mut ops = (0_u64..64)
         .map(|ordinal| OrdinalOp {
             ordinal,
@@ -320,6 +320,39 @@ fn should_reject_corrupt_sparse_index_when_reading_spill_run() -> MidgeResult<()
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    Ok(())
+}
+
+#[test]
+fn should_reject_a_corrupt_sparse_directory_entry_when_scanning_in_reverse() -> MidgeResult<()> {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let pool = Arc::new(TransactionMemoryPool::new(0));
+    let mut ops: Vec<_> = (0_u64..32)
+        .map(|ordinal| OrdinalOp {
+            ordinal,
+            op: put(format!("key-{ordinal:02}").as_bytes(), b"value"),
+        })
+        .collect();
+    let run = write_run_with_budget(
+        &SpillRoot(root_at(temp.path())),
+        1,
+        0,
+        &mut ops,
+        None,
+        &pool,
+    )?;
+    let path = host_path(&run.root, &run.path);
+    let mut bytes = std::fs::read(&path)?;
+    *bytes.last_mut().expect("last directory checksum byte") ^= 0x55;
+    std::fs::write(path, bytes)?;
+
+    // Act
+    let mut cursor = RunKeyCursor::new(&run, None, None, true)?;
+    let first = cursor.next();
+
+    // Assert
+    assert!(matches!(first, Some(Err(MidgeError::Corruption(_)))));
     Ok(())
 }
 
@@ -511,18 +544,16 @@ fn should_find_earliest_same_key_intent_when_key_spans_many_sparse_index_strides
 
 #[test]
 fn should_bound_live_file_handles_when_scanning_spilled_runs() -> MidgeResult<()> {
-    // Arrange: another transaction holds the pool, forcing every intent into
-    // its own run. An eager scan cursor used to retain one additional handle
-    // per run on top of the run's cached data and range handles.
+    // Arrange: another transaction holds the pool. The writer must bound the
+    // number of physical runs, and the scan must bound live file handles.
     let dir = tempfile::tempdir()?;
     let pool = Arc::new(TransactionMemoryPool::new(4096));
     let charge = pool.reserve(4096, "held transaction pool").unwrap();
     let mut writes = TransactionWriteSet::new(Arc::clone(&pool), &root_at(dir.path()), false, 1);
-    for index in 0_u32..32 {
+    for index in 0_u32..256 {
         writes.push(put(format!("key-{index:04}").as_bytes(), b"value"))?;
     }
-    let runs = writes.runs.len();
-    assert_eq!(runs, 32, "each refused intent must become its own run");
+    let files = dir.path().join(SPILL_DIR).read_dir()?.count();
     reset_peak_run_files();
     reset_sparse_index_decodes();
 
@@ -531,23 +562,92 @@ fn should_bound_live_file_handles_when_scanning_spilled_runs() -> MidgeResult<()
     let peak = peak_run_files();
 
     // Assert
-    assert_eq!(keys.len(), 32);
+    assert_eq!(keys.len(), 256);
+    assert!((1..=64).contains(&files), "created {files} scratch files");
     assert!(
         peak <= MAX_CACHED_SPILL_READERS * 2 + 1,
         "{peak} spill handles were live for a cache limit of {MAX_CACHED_SPILL_READERS}"
     );
     assert_eq!(sparse_index_decodes(), 0);
     drop(writes);
+    assert_eq!(dir.path().join(SPILL_DIR).read_dir()?.count(), 0);
+    assert!(
+        pool.spill_memory.used() > 0,
+        "retained scan keys still own their backing memory"
+    );
+    drop(keys);
+    assert_eq!(pool.spill_memory.used(), 0);
     drop(charge);
+    Ok(())
+}
+
+fn read_spill_index_with_scans_and_points(count: u32) -> MidgeResult<usize> {
+    let temp = tempfile::tempdir()?;
+    let pool = Arc::new(TransactionMemoryPool::new(4096));
+    let _held = pool.reserve(4096, "held transaction pool")?;
+    let keys: Vec<_> = (0..count)
+        .map(|n| Bytes::from(format!("key-{n:04}")))
+        .collect();
+    let mut ops: Vec<_> = keys
+        .iter()
+        .zip(0_u64..)
+        .map(|(key, ordinal)| OrdinalOp {
+            ordinal,
+            op: put(key, b"value"),
+        })
+        .collect();
+    let run = write_run_with_budget(
+        &SpillRoot(root_at(temp.path())),
+        1,
+        0,
+        &mut ops,
+        None,
+        &pool,
+    )?;
+    format::take_sparse_index_frame_reads();
+    let start = keys[1].as_ref();
+    let end = keys[keys.len() - 1].as_ref();
+    let forward =
+        RunKeyCursor::new(&run, Some(start), Some(end), false)?.collect::<MidgeResult<Vec<_>>>()?;
+    let reverse =
+        RunKeyCursor::new(&run, Some(start), Some(end), true)?.collect::<MidgeResult<Vec<_>>>()?;
+    assert_eq!(forward, keys[1..keys.len() - 1]);
+    assert!(reverse.iter().eq(forward.iter().rev()));
+    for key in keys {
+        let mut latest = None;
+        lookup_run_key(&run, &key, u64::MAX, &mut latest)?;
+        assert!(
+            matches!(latest, Some((_, IntentLookup::Present(value))) if value.as_ref() == b"value")
+        );
+    }
+    Ok(format::take_sparse_index_frame_reads())
+}
+
+#[test]
+fn should_bound_sparse_index_reads_when_a_spilled_scan_doubles_under_pool_pressure(
+) -> MidgeResult<()> {
+    // Arrange
+    let small = 512;
+    let large = 2 * small;
+
+    // Act
+    let small_reads = read_spill_index_with_scans_and_points(small)?;
+    let large_reads = read_spill_index_with_scans_and_points(large)?;
+
+    // Assert
+    assert!(small_reads > 0, "the cursors must use the physical index");
+    assert!(
+        large_reads * 5 < small_reads * 12,
+        "index reads grew from {small_reads} to {large_reads}"
+    );
     Ok(())
 }
 
 #[test]
 fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_pool(
 ) -> MidgeResult<()> {
-    // Arrange: another transaction holds the whole pool, so every push below is
-    // refused admission. The pool is what bounds resident bytes across all
-    // transactions, so a refused write must not stay in memory outside it.
+    // Arrange: another transaction holds the resident pool. The short tail
+    // can remain visible only while charged to the separate staging allowance.
     let dir = tempfile::tempdir()?;
     let pool = Arc::new(TransactionMemoryPool::new(64 * 1024));
     let charge = pool.reserve(64 * 1024, "held transaction pool").unwrap();
@@ -559,10 +659,11 @@ fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_p
     }
 
     // Assert
-    assert!(
-        writes.resident.is_empty(),
-        "{} refused intents were held in memory outside the pool",
-        writes.resident.len()
+    assert_eq!(pool.budget.used(), 64 * 1024);
+    assert!(writes.resident_from_spill_allowance);
+    assert_eq!(
+        pool.spill_staging.used(),
+        writes.resident_charge.as_ref().unwrap().bytes()
     );
     for index in 0_u32..8 {
         let key = format!("key-{index:04}");
@@ -575,6 +676,7 @@ fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_p
         );
     }
     drop(writes);
+    assert_eq!(pool.spill_staging.used(), 0);
     drop(charge);
     Ok(())
 }

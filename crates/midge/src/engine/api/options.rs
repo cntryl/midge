@@ -601,7 +601,7 @@ impl OpenOptions {
         self.cloud.local_storage_budget_bytes
     }
 
-    /// Maximum local working storage for cloud persistence, in bytes.
+    /// Maximum local working storage for cloud persistence or local transaction spill, in bytes.
     #[must_use]
     pub fn local_storage_budget_bytes(&self) -> u64 {
         self.cloud.local_storage_budget_bytes.unwrap_or_else(|| {
@@ -1089,8 +1089,8 @@ impl OpenOptionsBuilder {
         self
     }
 
-    /// Set the local working-storage budget for cloud persistence. Published
-    /// cloud SSTs do not need a permanent local copy.
+    /// Bound the local working storage for cloud persistence or local
+    /// transaction spill. Published cloud SSTs do not need a permanent copy.
     #[must_use]
     pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         self.cloud.local_storage_budget_bytes = Some(bytes);

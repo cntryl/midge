@@ -10,6 +10,7 @@ pub(crate) struct EngineMemory {
     pub(crate) root: ResourceBudget,
     pub(crate) foreground: ResourceBudget,
     pub(crate) transactions: ResourceBudget,
+    pub(crate) transaction_spill: ResourceBudget,
     pub(crate) wal: ResourceBudget,
     pub(crate) flush: ResourceBudget,
     pub(crate) compaction: ResourceBudget,
@@ -24,7 +25,10 @@ impl EngineMemory {
             used_bytes: self.root.used(),
             peak_bytes: self.root.peak(),
             foreground_bytes: self.foreground.used(),
-            transaction_bytes: self.transactions.used(),
+            transaction_bytes: self
+                .transactions
+                .used()
+                .saturating_add(self.transaction_spill.used()),
             compaction_bytes: self.compaction.used(),
             read_bytes: self.reads.used(),
             wal_bytes: self.wal.used(),
@@ -51,12 +55,15 @@ impl EngineMemory {
         let foreground = work.child(work.limit() - wal_headroom);
         Self {
             transactions: foreground.child(options.transaction_memory_pool_size()),
+            transaction_spill: foreground.child(foreground.limit()),
             compaction: foreground.child(options.compaction_memory_pool_size()),
             reads: foreground.child(options.block_cache_size()),
             memtables: foreground.child(foreground.limit()),
             // Ordinary work leaves a flush allowance idle. Large flush
             // publications can borrow idle capacity while protecting WAL.
-            wal: work.child(work.limit().min(32 * 1024 * 1024)),
+            // A large WAL frame can use idle foreground bytes. The work
+            // parent keeps the independent flush allowance available.
+            wal: work.child(work.limit()),
             flush: root.child_with_parent_headroom(
                 if persistent {
                     options.flush_memory_limit()
