@@ -54,10 +54,14 @@ impl EngineMemory {
             compaction: foreground.child(options.compaction_memory_pool_size()),
             reads: foreground.child(options.block_cache_size()),
             memtables: foreground.child(foreground.limit()),
-            // WAL can borrow unused foreground capacity. Neither lane can
-            // consume the capacity reserved for the other to make progress.
+            // Ordinary work leaves a flush allowance idle. Large flush
+            // publications can borrow idle capacity under the engine ceiling.
             wal: work.child(work.limit().min(32 * 1024 * 1024)),
-            flush: root.child(flush_headroom),
+            flush: root.child(if persistent {
+                options.flush_memory_limit().min(total - wal_headroom)
+            } else {
+                0
+            }),
             root,
             foreground,
         }
