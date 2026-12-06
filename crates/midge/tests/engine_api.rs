@@ -946,7 +946,8 @@ mod engine_ttl {
         let spill_dir = tempfile::TempDir::new().expect("spill directory");
         let spilled = Engine::open(
             OpenOptions::local(spill_dir.path())
-                .memory_budget(MemoryBudget::Bytes(128 * 1024))
+                .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
+                .transaction_memory_pool_size(12 * 1024)
                 .ttl_clock(clock.clone())
                 .build()
                 .expect("build spill options"),
@@ -964,6 +965,15 @@ mod engine_ttl {
                         Some(1),
                     )
                     .expect("put");
+            }
+            if count > 1 {
+                assert!(
+                    std::fs::read_dir(spill_dir.path().join("txn"))
+                        .expect("transaction spill directory")
+                        .next()
+                        .is_some(),
+                    "the larger transaction must exercise the spilled path"
+                );
             }
             transaction
                 .commit(WriteOptions::buffered())

@@ -25,6 +25,7 @@ struct ResourceBudgetInner {
     /// escaping the total it was carved from. Never cyclic: a child is only
     /// ever created from an existing parent.
     parent: Option<ResourceBudget>,
+    parent_headroom: usize,
 }
 
 /// Measure serialized output without allocating a staging buffer.
@@ -61,6 +62,7 @@ impl ResourceBudget {
                 current: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
                 parent: None,
+                parent_headroom: 0,
             }),
             report_contention: false,
         }
@@ -77,6 +79,14 @@ impl ResourceBudget {
     /// propagating it would change the errors unrelated callers observe.
     #[must_use]
     pub fn child(&self, limit: usize) -> Self {
+        self.child_with_parent_headroom(limit, 0)
+    }
+
+    /// Allow borrowing inside the parent while keeping room for its other
+    /// children. Every charge from this child leaves `headroom` unused at
+    /// the parent at its admission point.
+    #[must_use]
+    pub fn child_with_parent_headroom(&self, limit: usize, headroom: usize) -> Self {
         Self {
             inner: Arc::new(ResourceBudgetInner {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -84,6 +94,7 @@ impl ResourceBudget {
                 current: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
                 parent: Some(self.clone()),
+                parent_headroom: headroom,
             }),
             report_contention: false,
         }
@@ -115,6 +126,16 @@ impl ResourceBudget {
         bytes: usize,
         resource: &'static str,
     ) -> MidgeResult<ResourceReservation> {
+        self.reserve_leaving(bytes, resource, 0)
+    }
+
+    fn reserve_leaving(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+        headroom: usize,
+    ) -> MidgeResult<ResourceReservation> {
+        let limit = self.inner.limit.saturating_sub(headroom);
         let mut current = self.inner.current.load(Ordering::Acquire);
         loop {
             let Some(next) = current.checked_add(bytes) else {
@@ -122,18 +143,17 @@ impl ResourceBudget {
                     "{resource} reservation overflowed the byte counter"
                 )));
             };
-            if next > self.inner.limit {
+            if next > limit {
                 let message = format!(
-                    "{resource} requires {bytes} bytes with {current} of {} bytes already reserved",
-                    self.inner.limit
+                    "{resource} requires {bytes} bytes with {current} of {limit} bytes already reserved"
                 );
-                if bytes <= self.inner.limit && self.report_contention {
+                if bytes <= limit && self.report_contention {
                     // Provenance is part of this attempt's own error. There is
                     // no shared slot for a sibling reservation to clear.
                     return Err(MidgeError::ResourceLimit(format!(
                         "{message}{CONTENTION_MARKER}{} release={}]",
                         self.inner.id,
-                        next - self.inner.limit
+                        next - limit
                     )));
                 }
                 return Err(MidgeError::ResourceLimit(message));
@@ -159,7 +179,11 @@ impl ResourceBudget {
                     // return and releases this level's charge — no manual
                     // unwind, and no path that leaks a partial admission.
                     if let Some(parent) = &self.inner.parent {
-                        reservation.parent = Some(Box::new(parent.reserve(bytes, resource)?));
+                        reservation.parent = Some(Box::new(parent.reserve_leaving(
+                            bytes,
+                            resource,
+                            self.inner.parent_headroom,
+                        )?));
                     }
                     return Ok(reservation);
                 }
@@ -428,6 +452,26 @@ impl Drop for ResourceReservation {
 #[cfg(test)]
 mod hierarchy_tests {
     use super::*;
+
+    #[test]
+    fn should_keep_wal_headroom_when_a_flush_uses_idle_foreground_capacity() {
+        // Arrange
+        let engine = ResourceBudget::new(100);
+        let work = engine.child(75);
+        let foreground = work.child(60);
+        let flush = engine.child_with_parent_headroom(85, 15);
+        let wal = work.child(32);
+        let _ordinary = foreground.reserve(30, "foreground").unwrap();
+
+        // Act
+        let _borrowed = flush.reserve(55, "flush publication").unwrap();
+        let rejected = flush.reserve(1, "extra flush publication");
+        let _progress = wal.reserve(15, "WAL progress").unwrap();
+
+        // Assert
+        assert!(matches!(rejected, Err(MidgeError::ResourceLimit(_))));
+        assert_eq!(engine.used(), engine.limit());
+    }
 
     #[test]
     fn should_charge_parent_when_child_reservation_is_admitted() {

@@ -55,13 +55,16 @@ impl EngineMemory {
             reads: foreground.child(options.block_cache_size()),
             memtables: foreground.child(foreground.limit()),
             // Ordinary work leaves a flush allowance idle. Large flush
-            // publications can borrow idle capacity under the engine ceiling.
+            // publications can borrow idle capacity while protecting WAL.
             wal: work.child(work.limit().min(32 * 1024 * 1024)),
-            flush: root.child(if persistent {
-                options.flush_memory_limit().min(total - wal_headroom)
-            } else {
-                0
-            }),
+            flush: root.child_with_parent_headroom(
+                if persistent {
+                    options.flush_memory_limit()
+                } else {
+                    0
+                },
+                wal_headroom,
+            ),
             root,
             foreground,
         }

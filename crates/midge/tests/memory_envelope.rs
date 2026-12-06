@@ -254,3 +254,39 @@ fn should_reuse_a_wide_sst_block_during_point_reads() {
     assert_eq!(first.as_ref(), value);
     assert_eq!(second, first);
 }
+
+#[test]
+fn should_reject_an_indivisible_spilled_commit_above_the_engine_budget() {
+    // Arrange
+    let dir = tempfile::tempdir().unwrap();
+    let options = OpenOptions::local(dir.path())
+        .memory_budget(MemoryBudget::Bytes(128 * 1024))
+        .build()
+        .unwrap();
+    let mut engine = Engine::open(options.clone()).unwrap();
+    let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+    for byte in 0..160 {
+        transaction.put(vec![byte], vec![byte; 1024], None).unwrap();
+    }
+
+    // Act
+    let result = transaction.commit(WriteOptions::buffered());
+    let sequence = engine
+        .metrics()
+        .get_runtime_metrics()
+        .unwrap()
+        .current_sequence;
+    engine.shutdown(std::time::Duration::from_secs(5)).unwrap();
+    drop(engine);
+    let reopened = Engine::open(options).unwrap();
+    let reader = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(
+        sequence, 0,
+        "admission failed before reserving WAL sequences"
+    );
+    assert_eq!(reader.get(&[0]).unwrap(), None);
+    assert_eq!(reader.get(&[159]).unwrap(), None);
+}
