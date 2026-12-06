@@ -523,26 +523,42 @@ impl TransactionWriteSet {
         if bytes <= self.pool.spill_staging.limit() {
             // Keep a short charged tail when another transaction holds the
             // resident pool. Once full, it freezes as a single run.
-            grow_reservation(
+            match grow_reservation(
                 &self.pool.spill_staging,
                 &mut self.resident_charge,
                 bytes,
                 "transaction spill staging",
-            )?;
-            self.resident_from_spill_allowance = true;
-            self.admit_resident(ordinal_op, bytes);
-            return Ok(());
+            ) {
+                Ok(()) => {
+                    self.resident_from_spill_allowance = true;
+                    self.admit_resident(ordinal_op, bytes);
+                    return Ok(());
+                }
+                Err(error) if !self.is_empty() => return Err(error),
+                // A new writer can make progress with one direct spill while
+                // both pools are held. Further small writes require staging.
+                Err(_) => {}
+            }
         }
 
-        // A single value wider than the staging allowance is streamed to its
-        // own run, with its input and transient index workspace admitted.
+        self.spill_operation(&spill_root, ordinal_op, bytes)
+    }
+
+    fn spill_operation(
+        &mut self,
+        spill_root: &SpillRoot,
+        ordinal_op: OrdinalOp,
+        bytes: usize,
+    ) -> MidgeResult<()> {
+        // Stream an individual value to its own run with its input and
+        // temporary index workspace admitted.
         let _direct_charge = self
             .pool
             .spill_memory
-            .reserve(bytes, "wide transaction spill operation")?;
+            .reserve(bytes, "direct transaction spill operation")?;
         let mut direct = [ordinal_op];
         let run = write_run_with_reader_cache(
-            &spill_root,
+            spill_root,
             self.txn_id,
             self.runs.len(),
             &mut direct,

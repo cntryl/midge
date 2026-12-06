@@ -682,6 +682,38 @@ fn should_hold_no_uncharged_intents_in_memory_when_other_transactions_hold_the_p
 }
 
 #[test]
+fn should_admit_one_direct_spill_for_a_new_transaction_when_both_pools_are_full() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let pool = Arc::new(TransactionMemoryPool::new(4096));
+    let _resident = pool.reserve(4096, "another transaction owns the resident pool")?;
+    let staging = pool
+        .spill_staging
+        .reserve(4096, "another transaction owns spill staging")?;
+    let mut writer =
+        TransactionWriteSet::new(Arc::clone(&pool), &root_at(directory.path()), false, 1);
+
+    // Act
+    writer.push(put(b"first", b"value"))?;
+    let blocked = writer.push(put(b"second", b"value"));
+    let files = directory.path().join(SPILL_DIR).read_dir()?.count();
+    drop(staging);
+    writer.push(put(b"second", b"after-release"))?;
+
+    // Assert
+    assert!(matches!(blocked, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(files, 2, "the first spill owns one run and its sidecar");
+    assert!(
+        matches!(writer.latest_for_key(b"first")?, Some(IntentLookup::Present(value)) if value.as_ref() == b"value")
+    );
+    assert!(
+        matches!(writer.latest_for_key(b"second")?, Some(IntentLookup::Present(value)) if value.as_ref() == b"after-release")
+    );
+    Ok(())
+}
+
+#[test]
 fn should_look_up_spilled_key_when_pool_cannot_charge_sparse_index() -> MidgeResult<()> {
     // Arrange: a pool with no capacity refuses the cached index, so the reader
     // must fall back to walking the index in the file.
