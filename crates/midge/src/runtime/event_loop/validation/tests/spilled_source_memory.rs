@@ -60,7 +60,7 @@ fn should_keep_owned_large_spill_tail_charged_to_original_transaction_pool() -> 
     held.reached
         .recv_timeout(Duration::from_secs(10))
         .expect("large source remains owned");
-    assert!(!pool.try_reserve(2 * 1024 * 1024));
+    assert!(pool.reserve(2 * 1024 * 1024, "held spill source").is_err());
     assert!(event_loop.pipeline.validation.memory.used() < 8 * 1024 * 1024);
     held.release.send(()).expect("complete retained source");
     let result = settle_validation_request(&mut event_loop, &response);
@@ -82,7 +82,8 @@ fn should_keep_owned_large_spill_tail_charged_to_original_transaction_pool() -> 
     let stored = snapshot.get_bytes(b"n", 9)?.expect("whole resident tail");
     assert_eq!(stored.len(), 8 * 1024 * 1024 + 1);
     assert_eq!(crc32c::crc32c(&stored), checksum);
-    assert!(pool.try_reserve(9 * 1024 * 1024));
-    pool.release(9 * 1024 * 1024);
+    assert!(pool
+        .reserve(9 * 1024 * 1024, "released spill source")
+        .is_ok());
     Ok(())
 }

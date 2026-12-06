@@ -366,6 +366,10 @@ pub struct RuntimeMetricsSnapshot {
     pub active_memtables: usize,
     pub immutable_memtables: usize,
     pub total_memtable_bytes: usize,
+    /// Flushed or dropped generations still held by runtime readers.
+    pub retired_memtable_bytes: usize,
+    /// Current and peak engine-owned reservations under the configured ceiling.
+    pub memory_budget: Option<EngineMemorySnapshot>,
     pub memtable_size_limit: usize,
     pub memtable_flush_threshold: usize,
     pub max_memtable_wal_segment_gap: u64,
@@ -497,6 +501,21 @@ pub struct RuntimeMetricsSnapshot {
     pub wal_recovery_bytes_replayed: u64,
     pub intent_log_replay_runs: u64,
     pub intent_log_entries_replayed: u64,
+}
+
+/// Byte reservations observed by an engine's memory ledger.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct EngineMemorySnapshot {
+    pub limit_bytes: usize,
+    pub used_bytes: usize,
+    pub peak_bytes: usize,
+    pub foreground_bytes: usize,
+    pub transaction_bytes: usize,
+    pub compaction_bytes: usize,
+    pub read_bytes: usize,
+    pub wal_bytes: usize,
+    pub flush_bytes: usize,
+    pub memtable_bytes: usize,
 }
 
 /// Active snapshot pin observed by the runtime.

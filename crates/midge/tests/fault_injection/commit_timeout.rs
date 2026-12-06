@@ -5,6 +5,74 @@ use cntryl_midge::{Engine, MidgeError, OpenOptions, Severity, TransactionMode, W
 use std::time::Duration;
 
 #[test]
+fn should_keep_a_queued_commit_charged_after_its_caller_times_out() {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let mut engine = Engine::open(
+        OpenOptions::in_memory()
+            .transaction_memory_pool_size(96 * 1024)
+            .storage_io_timeout(Duration::from_millis(500))
+            .runtime_response_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let family = engine.get_column_family("default").unwrap().id();
+    let mut first = engine.begin_tx(family, TransactionMode::ReadWrite).unwrap();
+    first
+        .put(b"queued".to_vec(), vec![1; 64 * 1024], None)
+        .unwrap();
+    let mut second = engine.begin_tx(family, TransactionMode::ReadWrite).unwrap();
+    let mut resumed = engine.begin_tx(family, TransactionMode::ReadWrite).unwrap();
+    let (entered, entry) = std::sync::mpsc::sync_channel(1);
+    let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let dispatcher = release.clone();
+    let pause = "midge::runtime::before_get_runtime_metrics_response";
+    fail::cfg_callback(pause, move || {
+        entered.send(()).unwrap();
+        dispatcher.wait();
+    })
+    .unwrap();
+
+    // Act
+    let (commit, while_queued) = std::thread::scope(|scope| {
+        let metrics = scope.spawn(|| engine.metrics().get_runtime_metrics());
+        entry.recv_timeout(Duration::from_secs(5)).unwrap();
+        let commit = first.commit(WriteOptions::buffered());
+        let blocked = second.put(b"overlap".to_vec(), vec![2; 64 * 1024], None);
+        fail::remove(pause);
+        release.wait();
+        let _ = metrics.join().unwrap();
+        (commit, blocked)
+    });
+    drop(second);
+    // This request passes the queued commit on the dispatcher before admission
+    // is tried again on the API thread.
+    engine.metrics().get_runtime_metrics().unwrap();
+    resumed
+        .put(b"resumed".to_vec(), vec![3; 64 * 1024], None)
+        .unwrap();
+    resumed.commit(WriteOptions::buffered()).unwrap();
+
+    // Assert
+    assert!(matches!(
+        commit,
+        Err(MidgeError::Timeout(_) | MidgeError::OutcomeUnknown(_))
+    ));
+    assert!(
+        matches!(while_queued, Err(MidgeError::ResourceLimit(_))),
+        "{while_queued:?}"
+    );
+    let read = engine.begin_tx(family, TransactionMode::ReadOnly).unwrap();
+    assert_eq!(
+        read.get(b"resumed").unwrap().unwrap().as_ref(),
+        vec![3; 64 * 1024]
+    );
+    drop(read);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
 fn should_keep_timeout_given_provably_unchanged_failure_when_commit_is_submitted() {
     for pool_size in [1024, 16 * 1024] {
         // Arrange: the small pool exercises the spilled route; both requests

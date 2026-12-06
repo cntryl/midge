@@ -348,7 +348,7 @@ impl FlushActor {
             memory_mode,
             compression_policy,
             completion_tx,
-            memory_bytes,
+            &cntryl_midge_core::common::resource_budget::ResourceBudget::new(memory_bytes),
             limiter,
             1,
         )
@@ -359,7 +359,7 @@ impl FlushActor {
         memory_mode: bool,
         compression_policy: &cntryl_midge_core::codec::CompressionPolicy,
         completion_tx: &crossbeam::channel::Sender<FlushWorkerResult>,
-        memory_bytes: usize,
+        budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
         limiter: Option<&Arc<cntryl_midge_core::common::write_rate::BackgroundWriteLimiter>>,
         workers: usize,
     ) -> MidgeResult<Self> {
@@ -381,7 +381,6 @@ impl FlushActor {
         }
         let (task_tx, task_rx) = crossbeam::channel::bounded::<SubmittedFlushTask>(workers);
         actor.task_tx = Some(task_tx);
-        let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(memory_bytes);
         for index in 0..workers {
             // Scratch cleanup belongs to this worker, while memory and write
             // throttling share their original engine-wide admission ledgers.

@@ -20,6 +20,28 @@ benchmark [contract](../development/benchmarks.md) describes the repository's
 evidence requirements. Avoid turning one machine's timing into a product
 guarantee.
 
+## Memory budgets
+
+`MemoryBudget::Auto` uses roughly half of the effective system limit. On Linux,
+Midge reads the process's cgroup and its visible ancestors, then uses the lower
+of the cgroup limit and host RAM. `MemoryBudget::Bytes` sets the engine's
+admission ceiling directly.
+
+Create a `SharedMemoryBudget::new(bytes)` and pass a clone to
+`OpenOptionsBuilder::shared_memory_budget` for each engine in an embedding
+process. The shared ceiling applies in addition to each engine's ceiling. Use
+the application's allocation after allowing for its own memory and for storage
+provider, allocator, and process overhead.
+
+`Engine::metrics().get_runtime_metrics()` reports current and peak reservations
+under `memory_budget`, including pending writes, memtables, WAL and flush
+workspace, and compaction. Retired memtable bytes remain visible while snapshots
+hold old generations. SST values can retain a decoded block after cache eviction.
+Dropping a completed scan or an unused snapshot releases the work it still owns.
+Consume large scans incrementally to release each row's backing buffer as you go.
+Collecting or retaining rows can reach the read allowance and return a resource
+limit.
+
 ## Build profile
 
 The crate's `release` and `bench` profiles enable thin link-time optimization
@@ -55,7 +77,7 @@ win.
 
 Each cached SST reader holds one open file descriptor for its lifetime. The
 reader cache is bounded in bytes, not in readers: it keeps reader metadata
-within a quarter of the block-cache size and evicts idle readers only when that
+within a quarter of the SST read allowance and evicts idle readers only when that
 budget is exhausted, so the number of cached readers, and therefore of open
 descriptors, is that budget divided by a reader's metadata reservation (about
 1 KiB for a small SST, more for large indexes). Readers evicted while a read or

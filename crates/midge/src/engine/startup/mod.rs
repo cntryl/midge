@@ -66,6 +66,7 @@ struct RuntimeRecoveryMaterialization {
 }
 
 struct StartedRuntime {
+    memory: crate::runtime::memory::EngineMemory,
     #[cfg(feature = "internal-testing")]
     metadata_accounting: cntryl_midge_durability::metadata::accounting::MetricsHandle,
     runtime: Runtime,

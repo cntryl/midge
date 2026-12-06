@@ -27,6 +27,7 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
     };
     let (mut runtime, handle) = runtime.start_with_config(state, config)?;
     let submission = |key: &'static [u8]| TransactionSubmission {
+        charge: None,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(key),
@@ -328,6 +329,7 @@ fn apply_cloud_async_put(
         .router
         .register(request_id, "CloudAsync test write");
     fixture.handle.send(RuntimeMsg::ApplyTransaction {
+        charge: None,
         request_id,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
@@ -676,6 +678,7 @@ fn should_progress_control_while_spilled_strict_sync_is_held(
         .router
         .register(96_103, "later BestEffort commit");
     fixture.handle.send(RuntimeMsg::ApplyTransaction {
+        charge: None,
         request_id: 96_103,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
@@ -914,6 +917,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
         insert_only: false,
     };
     let submission = || TransactionSubmission {
+        charge: None,
         ops: vec![op.clone()],
         assertions: Vec::new(),
         durability_policy: Some(DurabilityPolicy::Strict),
@@ -1233,6 +1237,7 @@ fn verify_shutdown_during_continuous_write_flood() {
             while !writer_stop.load(std::sync::atomic::Ordering::Acquire) {
                 let request_id = next_request_id().expect("allocate write request id");
                 let result = writer_handle.send(RuntimeMsg::ApplyTransaction {
+                    charge: None,
                     request_id,
                     ops: vec![TransactionOp::Put {
                         cf_id: 0,
@@ -1389,6 +1394,7 @@ fn should_answer_outcome_unknown_for_pending_apply_transaction_given_event_loop_
         .start_with_config(state, config)
         .expect("start runtime");
     let submission = TransactionSubmission {
+        charge: None,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"panic-key"),
@@ -1470,6 +1476,7 @@ fn should_finish_accepted_transaction_given_caller_times_out_before_event_loop_r
     let caller_handle = handle.clone();
     let request_id = next_request_id().expect("allocate transaction request id");
     let submission = TransactionSubmission {
+        charge: None,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"accepted-timeout-key"),
@@ -2219,6 +2226,7 @@ fn should_bound_routed_transaction_response_when_runtime_accepts_without_respond
     handle.lifecycle.mark_running();
     let request_id = next_request_id().expect("allocate request id");
     let submission = TransactionSubmission {
+        charge: None,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"deadline-key"),
@@ -2387,6 +2395,7 @@ fn should_count_abandoned_request_given_routed_transaction_when_caller_times_out
     handle.lifecycle.mark_running();
     let request_id = next_request_id().expect("allocate request id");
     let submission = TransactionSubmission {
+        charge: None,
         ops: vec![TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"abandoned-key"),
@@ -2525,6 +2534,7 @@ fn should_classify_messages_when_verification_barrier_is_active() {
     // Arrange
     let rejected = vec![
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 1,
             ops: Vec::new(),
             assertions: Vec::new(),

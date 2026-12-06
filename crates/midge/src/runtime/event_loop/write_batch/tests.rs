@@ -106,6 +106,7 @@ fn txn_request(
     durability_policy: Option<DurabilityPolicy>,
 ) -> ApplyTransactionRequest {
     ApplyTransactionRequest {
+        charge: None,
         validation: None,
         request_id,
         ops,
@@ -124,6 +125,7 @@ fn ordered_txn_request(
     conflict_policy: ConflictPolicy,
 ) -> ApplyTransactionRequest {
     ApplyTransactionRequest {
+        charge: None,
         validation: None,
         request_id,
         ops,
@@ -140,6 +142,7 @@ fn txn_msg(
     durability_policy: Option<DurabilityPolicy>,
 ) -> RuntimeMsg {
     RuntimeMsg::ApplyTransaction {
+        charge: None,
         request_id,
         ops,
         assertions: Vec::new(),
@@ -159,6 +162,7 @@ fn inline_txn_msg(
     let (response_tx, response_rx) = crossbeam::channel::bounded(1);
     (
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id,
             ops,
             assertions: Vec::new(),
@@ -1062,6 +1066,7 @@ fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -
     let asserting_rx = fixture.register(61);
     msg_tx
         .send(RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 61,
             ops: vec![put_op(0, b"assert-coalesce-unrelated", b"value-b")],
             assertions: vec![crate::runtime::KeyAssertion {
@@ -1116,6 +1121,7 @@ fn should_fall_back_when_strict_transactions_have_different_ordering_contracts()
     let second_rx = fixture.register(55);
     msg_tx
         .send(RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 55,
             ops: vec![put_op(0, b"ordered-b", b"value-b")],
             assertions: Vec::new(),
@@ -2845,6 +2851,7 @@ fn should_answer_not_applied_to_fallback_request_when_its_group_fails() -> Midge
         let fallback_rx = fixture.register(75);
         msg_tx
             .send(RuntimeMsg::ApplyTransaction {
+                charge: None,
                 request_id: 75,
                 ops: vec![put_op(0, b"shared", b"fallback-value")],
                 assertions: Vec::new(),
@@ -2965,6 +2972,7 @@ fn should_reject_conflicting_follower_when_staged_point_or_range_intersects_its_
         let second = fixture.register(9_947);
         sender
             .send(RuntimeMsg::ApplyTransaction {
+                charge: None,
                 request_id: 9_947,
                 ops: second_ops,
                 assertions: Vec::new(),

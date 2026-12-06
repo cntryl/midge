@@ -199,6 +199,7 @@ impl RuntimeDispatcher {
             RuntimeMsg::ApplyTransaction {
                 request_id,
                 ops,
+                charge,
                 assertions,
                 durability_policy,
                 start_sequence,
@@ -216,6 +217,7 @@ impl RuntimeDispatcher {
                     ApplyTransactionRequest {
                         request_id,
                         ops,
+                        charge,
                         assertions,
                         durability_policy,
                         start_sequence,

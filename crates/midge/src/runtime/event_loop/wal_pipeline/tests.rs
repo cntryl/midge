@@ -97,6 +97,7 @@ pub(in crate::runtime::event_loop) fn write(
     strict: bool,
 ) -> RuntimeMsg {
     RuntimeMsg::ApplyTransaction {
+        charge: None,
         request_id,
         ops: keys
             .iter()
@@ -745,6 +746,7 @@ fn should_reject_conflicting_follower_after_held_strict_group_applies() -> Midge
     wait_for_hold(&mut event_loop, &held);
     event_loop.process_one(
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 94_006,
             ops: vec![
                 TransactionOp::Put {

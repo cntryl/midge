@@ -108,6 +108,7 @@ impl Iterator for VisibleCursor {
                 break;
             }
             let following = self.step(node);
+            let _versions = self.list.protect_versions();
             if let Some(vn) = SkipList::visible_version(&node.versions_head, self.snapshot_seq) {
                 self.position = Position::At(following);
                 return Some((

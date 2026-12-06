@@ -18,6 +18,7 @@ pub mod event_loop;
 pub mod frontiers;
 pub(crate) mod hybrid_persistence;
 pub(crate) mod keyed_group_commit;
+pub(crate) mod memory;
 pub(crate) mod prepared_recovery;
 pub(crate) mod range_cover;
 pub(crate) mod read_resources;

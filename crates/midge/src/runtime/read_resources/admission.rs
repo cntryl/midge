@@ -40,7 +40,12 @@ fn copy_result(result: &OpenResult) -> OpenResult {
 }
 
 impl OpenAdmission {
+    #[cfg(test)]
     pub(super) fn new(metadata_bytes: usize) -> Self {
+        Self::with_budget(metadata_bytes, ResourceBudget::new(metadata_bytes / 8))
+    }
+
+    pub(super) fn with_budget(metadata_bytes: usize, coordination_budget: ResourceBudget) -> Self {
         // Keep provider fan-out finite and leave at least seven eighths of the
         // pool for actual reader metadata during active opens. Completed shared
         // results retain their actual metadata charge until the last waiter
@@ -52,7 +57,7 @@ impl OpenAdmission {
             pending: Mutex::new(HashMap::new()),
             available: Condvar::new(),
             max_owners,
-            coordination_budget: ResourceBudget::new(metadata_bytes / 8),
+            coordination_budget,
         }
     }
 

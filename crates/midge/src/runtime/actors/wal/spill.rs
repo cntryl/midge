@@ -18,6 +18,23 @@ struct SpilledTransactionContext<'a> {
 }
 
 impl WalActor {
+    fn reserve_spilled_memtable(
+        state: &mut RuntimeState,
+        source: &crate::runtime::transaction_spill::TransactionOpSource,
+        family: u32,
+        memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+    ) -> MidgeResult<Option<crate::runtime::memory::MemtableGrowth>> {
+        if state.memory.is_none() {
+            return Ok(None);
+        }
+        let mut growth = crate::runtime::memory::MemtableGrowthBound::default();
+        source.for_each_bounded(memory, |_, operation| {
+            growth.add(&operation);
+            Ok(())
+        })?;
+        growth.reserve(state, family)
+    }
+
     /// Replay buffer bytes a split-marker transaction needs, charged with the
     /// same accounting streaming replay uses.
     fn spilled_replay_bytes(
@@ -82,6 +99,7 @@ impl WalActor {
         if self.max_replayable_txn_bytes.is_some() {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, None)?)?;
         }
+        let _memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, None)?;
         let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         source.for_each(|ordinal, op| {
@@ -200,6 +218,7 @@ impl WalActor {
         if self.max_replayable_txn_bytes.is_some() {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, Some(memory))?)?;
         }
+        let memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, Some(memory))?;
         let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         source.for_each_bounded(Some(memory), |ordinal, op| {
@@ -270,6 +289,7 @@ impl WalActor {
             sequence_plan,
             commit_time_millis,
             logged: wal_records > 0,
+            _memory_growth: memory_growth,
         })
     }
 

@@ -5,11 +5,11 @@
 //! reconstructing its complete write set in memory.
 use super::TransactionOp;
 use bytes::Bytes;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod format;
@@ -62,57 +62,58 @@ const INTENT_ACCOUNTING_OVERHEAD: usize = 256;
 /// One bounded pool shared by every transaction opened by an engine.
 #[derive(Debug)]
 pub(crate) struct TransactionMemoryPool {
-    capacity: usize,
-    resident: AtomicUsize,
+    budget: ResourceBudget,
 }
 
 impl TransactionMemoryPool {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            resident: AtomicUsize::new(0),
-        }
+        Self::with_budget(ResourceBudget::new(capacity))
+    }
+
+    pub(crate) fn with_budget(budget: ResourceBudget) -> Self {
+        Self { budget }
     }
 
     #[cfg(feature = "otel")]
     pub(crate) fn capacity_bytes(&self) -> usize {
-        self.capacity
+        self.budget.limit()
     }
 
     #[cfg(feature = "otel")]
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.resident.load(Ordering::Acquire)
+        self.budget.used()
     }
 
-    pub(crate) fn try_reserve(&self, bytes: usize) -> bool {
-        let mut current = self.resident.load(Ordering::Acquire);
-        loop {
-            let Some(next) = current.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.capacity {
-                return false;
-            }
-            match self.resident.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
-            }
-        }
+    pub(crate) fn reserve(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+    ) -> MidgeResult<ResourceReservation> {
+        self.budget.reserve(bytes, resource)
     }
 
-    pub(crate) fn release(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
+    pub(crate) fn grow(
+        &self,
+        charge: &mut Option<ResourceReservation>,
+        bytes: usize,
+        resource: &'static str,
+    ) -> MidgeResult<()> {
+        if let Some(charge) = charge {
+            charge.resize(charge.bytes().saturating_add(bytes), resource)
+        } else {
+            *charge = Some(self.reserve(bytes, resource)?);
+            Ok(())
         }
-        let previous = self.resident.fetch_sub(bytes, Ordering::AcqRel);
-        debug_assert!(previous >= bytes, "transaction pool accounting underflow");
     }
+}
+
+/// A resident commit's existing staging charge, transferred with its payload.
+#[derive(Debug)]
+pub struct TransactionMemoryCharge {
+    _resident: Option<ResourceReservation>,
+    _assertions: Option<ResourceReservation>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,7 +338,7 @@ pub(crate) struct TransactionWriteSet {
     txn_id: u64,
     resident: Vec<OrdinalOp>,
     resident_index: ResidentIndex,
-    resident_bytes: usize,
+    resident_charge: Option<ResourceReservation>,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
     #[cfg(feature = "otel")]
@@ -363,7 +364,7 @@ impl TransactionWriteSet {
             txn_id,
             resident: Vec::new(),
             resident_index: ResidentIndex::default(),
-            resident_bytes: 0,
+            resident_charge: None,
             runs: Vec::new(),
             next_ordinal: 0,
             #[cfg(feature = "otel")]
@@ -429,7 +430,11 @@ impl TransactionWriteSet {
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
-        if self.pool.try_reserve(bytes) {
+        if self
+            .pool
+            .grow(&mut self.resident_charge, bytes, "transaction write set")
+            .is_ok()
+        {
             self.admit_resident(ordinal_op, bytes);
             return Ok(());
         }
@@ -442,7 +447,11 @@ impl TransactionWriteSet {
         // Freezing this write set's pool-charged intents is what frees pool
         // space, so try admission again afterwards.
         self.spill_resident(&spill_root)?;
-        if self.pool.try_reserve(bytes) {
+        if self
+            .pool
+            .grow(&mut self.resident_charge, bytes, "transaction write set")
+            .is_ok()
+        {
             self.admit_resident(ordinal_op, bytes);
             return Ok(());
         }
@@ -468,7 +477,6 @@ impl TransactionWriteSet {
     }
 
     fn admit_resident(&mut self, ordinal_op: OrdinalOp, bytes: usize) {
-        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
         self.resident_index.record(&ordinal_op);
         self.resident.push(ordinal_op);
         self.record_staged_operation(bytes);
@@ -498,10 +506,7 @@ impl TransactionWriteSet {
             &self.reader_cache,
         )?;
         self.runs.push(run);
-        self.resident.clear();
-        self.resident_index.clear();
-        self.pool.release(self.resident_bytes);
-        self.resident_bytes = 0;
+        self.release_resident();
         Ok(())
     }
 
@@ -539,7 +544,10 @@ impl TransactionWriteSet {
         IntentKeyScan::new(self, start, end, reverse)
     }
 
-    pub(crate) fn take_in_memory_ops(&mut self) -> Vec<TransactionOp> {
+    pub(crate) fn take_in_memory_ops(
+        &mut self,
+        assertions: Option<ResourceReservation>,
+    ) -> (Vec<TransactionOp>, TransactionMemoryCharge) {
         debug_assert!(self.runs.is_empty());
         self.resident_index.clear();
         self.resident.sort_unstable_by_key(|entry| entry.ordinal);
@@ -547,14 +555,16 @@ impl TransactionWriteSet {
             .into_iter()
             .map(|entry| entry.op)
             .collect();
-        self.pool.release(self.resident_bytes);
-        self.resident_bytes = 0;
+        let charge = TransactionMemoryCharge {
+            _resident: self.resident_charge.take(),
+            _assertions: assertions,
+        };
         self.next_ordinal = 0;
         #[cfg(feature = "otel")]
         {
             self.operation_bytes = 0;
         }
-        ops
+        (ops, charge)
     }
 
     pub(crate) fn take_source(&mut self) -> TransactionOpSource {
@@ -562,8 +572,7 @@ impl TransactionWriteSet {
         let source = TransactionOpSource {
             runs: std::mem::take(&mut self.runs),
             resident: std::mem::take(&mut self.resident),
-            resident_pool: Arc::clone(&self.pool),
-            resident_bytes: std::mem::take(&mut self.resident_bytes),
+            resident_charge: self.resident_charge.take().map(Box::new),
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
         };
         self.next_ordinal = 0;
@@ -571,16 +580,19 @@ impl TransactionWriteSet {
     }
 
     fn cleanup(&mut self) {
-        self.pool.release(self.resident_bytes);
-        self.resident_bytes = 0;
-        self.resident.clear();
-        self.resident_index.clear();
+        self.release_resident();
         for run in self.runs.drain(..) {
             run.close_reader();
             remove_run(&*run.root, &run.path);
             remove_run(&*run.root, &run.range_path);
         }
         self.next_ordinal = 0;
+    }
+
+    fn release_resident(&mut self) {
+        self.resident = Vec::new();
+        self.resident_index = ResidentIndex::default();
+        self.resident_charge = None;
     }
 }
 
@@ -595,8 +607,7 @@ impl Drop for TransactionWriteSet {
 pub(crate) struct TransactionOpSource {
     runs: Vec<SpillRun>,
     resident: Vec<OrdinalOp>,
-    resident_pool: Arc<TransactionMemoryPool>,
-    resident_bytes: usize,
+    resident_charge: Option<Box<ResourceReservation>>,
     op_count: usize,
 }
 
@@ -622,7 +633,9 @@ impl TransactionOpSource {
     }
 
     pub(crate) fn retained_memory_bytes(&self) -> usize {
-        self.resident_bytes
+        self.resident_charge
+            .as_deref()
+            .map_or(0, ResourceReservation::bytes)
             .saturating_add(self.runs.iter().fold(0usize, |total, run| {
                 total
                     .saturating_add(std::mem::size_of::<SpillRun>())
@@ -718,8 +731,6 @@ impl TransactionOpSource {
 
 impl Drop for TransactionOpSource {
     fn drop(&mut self) {
-        self.resident_pool.release(self.resident_bytes);
-        self.resident_bytes = 0;
         for run in self.runs.drain(..) {
             run.close_reader();
             remove_run(&*run.root, &run.path);

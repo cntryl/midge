@@ -25,6 +25,7 @@ struct ResourceBudgetInner {
     /// escaping the total it was carved from. Never cyclic: a child is only
     /// ever created from an existing parent.
     parent: Option<ResourceBudget>,
+    parent_headroom: usize,
 }
 
 /// Measure serialized output without allocating a staging buffer.
@@ -61,6 +62,7 @@ impl ResourceBudget {
                 current: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
                 parent: None,
+                parent_headroom: 0,
             }),
             report_contention: false,
         }
@@ -77,6 +79,14 @@ impl ResourceBudget {
     /// propagating it would change the errors unrelated callers observe.
     #[must_use]
     pub fn child(&self, limit: usize) -> Self {
+        self.child_with_parent_headroom(limit, 0)
+    }
+
+    /// Allow borrowing inside the parent while keeping room for its other
+    /// children. Every charge from this child leaves `headroom` unused at
+    /// the parent at its admission point.
+    #[must_use]
+    pub fn child_with_parent_headroom(&self, limit: usize, headroom: usize) -> Self {
         Self {
             inner: Arc::new(ResourceBudgetInner {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -84,6 +94,7 @@ impl ResourceBudget {
                 current: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
                 parent: Some(self.clone()),
+                parent_headroom: headroom,
             }),
             report_contention: false,
         }
@@ -115,6 +126,20 @@ impl ResourceBudget {
         bytes: usize,
         resource: &'static str,
     ) -> MidgeResult<ResourceReservation> {
+        self.charge(bytes, resource, 0)?;
+        Ok(ResourceReservation {
+            budget: self.clone(),
+            bytes,
+            shared_credit: None,
+            credit_claimed: AtomicBool::new(false),
+        })
+    }
+
+    fn charge(&self, bytes: usize, resource: &'static str, headroom: usize) -> MidgeResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let limit = self.inner.limit.saturating_sub(headroom);
         let mut current = self.inner.current.load(Ordering::Acquire);
         loop {
             let Some(next) = current.checked_add(bytes) else {
@@ -122,18 +147,17 @@ impl ResourceBudget {
                     "{resource} reservation overflowed the byte counter"
                 )));
             };
-            if next > self.inner.limit {
+            if next > limit {
                 let message = format!(
-                    "{resource} requires {bytes} bytes with {current} of {} bytes already reserved",
-                    self.inner.limit
+                    "{resource} requires {bytes} bytes with {current} of {limit} bytes already reserved"
                 );
-                if bytes <= self.inner.limit && self.report_contention {
+                if bytes <= limit && self.report_contention {
                     // Provenance is part of this attempt's own error. There is
                     // no shared slot for a sibling reservation to clear.
                     return Err(MidgeError::ResourceLimit(format!(
                         "{message}{CONTENTION_MARKER}{} release={}]",
                         self.inner.id,
-                        next - self.inner.limit
+                        next - limit
                     )));
                 }
                 return Err(MidgeError::ResourceLimit(message));
@@ -145,26 +169,31 @@ impl ResourceBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.inner.peak.fetch_max(next, Ordering::AcqRel);
-                    let mut reservation = ResourceReservation {
-                        budget: self.clone(),
-                        bytes,
-                        parent: None,
-                        shared_credit: None,
-                        credit_claimed: AtomicBool::new(false),
-                    };
-                    // Charge the parent only after this level succeeded, so the
-                    // level that rejects is the level named in the error. If the
-                    // parent rejects, `reservation` is dropped on the early
-                    // return and releases this level's charge — no manual
-                    // unwind, and no path that leaks a partial admission.
+                    // Each recursive attempt rolls back its own level if
+                    // an ancestor refuses the reservation.
                     if let Some(parent) = &self.inner.parent {
-                        reservation.parent = Some(Box::new(parent.reserve(bytes, resource)?));
+                        if let Err(error) =
+                            parent.charge(bytes, resource, self.inner.parent_headroom)
+                        {
+                            self.inner.current.fetch_sub(bytes, Ordering::AcqRel);
+                            return Err(error);
+                        }
                     }
-                    return Ok(reservation);
+                    self.inner.peak.fetch_max(next, Ordering::AcqRel);
+                    return Ok(());
                 }
                 Err(observed) => current = observed,
             }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.inner.current.fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(parent) = &self.inner.parent {
+            parent.release(bytes);
         }
     }
 
@@ -211,7 +240,6 @@ impl ResourceBudget {
         self.inner.current.load(Ordering::Acquire)
     }
 
-    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn peak(&self) -> usize {
         self.inner.peak.load(Ordering::Acquire)
@@ -287,9 +315,6 @@ impl std::fmt::Display for ResourceContention {
 pub struct ResourceReservation {
     budget: ResourceBudget,
     bytes: usize,
-    // Matching charge held against the enclosing pool. Declared after `budget`
-    // and `bytes` so this level is released before its parent.
-    parent: Option<Box<ResourceReservation>>,
     shared_credit: Option<SharedReservationCredit>,
     credit_claimed: AtomicBool,
 }
@@ -324,16 +349,10 @@ impl ResourceReservation {
                 "resource reservation cannot split its owned charge".into(),
             ));
         }
-        let parent = self
-            .parent
-            .as_mut()
-            .map(|parent| parent.split(bytes).map(Box::new))
-            .transpose()?;
         self.bytes -= bytes;
         Ok(Self {
             budget: self.budget.clone(),
             bytes,
-            parent,
             shared_credit: None,
             credit_claimed: AtomicBool::new(false),
         })
@@ -346,21 +365,30 @@ impl ResourceReservation {
         self.bytes
     }
 
+    /// Transfer another owned reservation in this pool into this one.
+    pub fn merge(&mut self, mut other: Self) -> MidgeResult<()> {
+        if !Arc::ptr_eq(&self.budget.inner, &other.budget.inner)
+            || self.credit_claimed.load(Ordering::Acquire)
+            || other.credit_claimed.load(Ordering::Acquire)
+            || other.shared_credit.is_some()
+        {
+            return Err(MidgeError::InvalidArgument(
+                "resource reservations cannot merge across pools or move lent credit".into(),
+            ));
+        }
+        self.absorb(&mut other);
+        Ok(())
+    }
+
     pub fn limit(&self) -> usize {
         self.budget.limit()
     }
 
-    /// Payload retained by this reservation and its owned parent Boxes.
+    /// Payload retained by this reservation.
     /// The caller accounts for its outer Arc header separately. Shared pool
     /// objects and borrowed-credit allocations already have separate owners.
     pub fn allocation_bytes(&self) -> usize {
-        let mut bytes = std::mem::size_of::<Self>();
-        let mut parent = self.parent.as_deref();
-        while let Some(reservation) = parent {
-            bytes = bytes.saturating_add(std::mem::size_of::<Self>());
-            parent = reservation.parent.as_deref();
-        }
-        bytes
+        std::mem::size_of_val(self)
     }
 
     /// Hold `bytes` of independent charge. Growth is admitted like a new
@@ -385,35 +413,43 @@ impl ResourceReservation {
     // for level. The emptied reservation then releases nothing on drop.
     fn absorb(&mut self, other: &mut Self) {
         self.bytes += std::mem::take(&mut other.bytes);
-        if let (Some(parent), Some(other)) = (self.parent.as_mut(), other.parent.as_mut()) {
-            parent.absorb(other);
-        }
     }
 
     fn release_to(&mut self, bytes: usize) {
-        self.budget
-            .inner
-            .current
-            .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes - bytes);
         self.bytes = bytes;
-        if let Some(parent) = self.parent.as_mut() {
-            parent.release_to(bytes);
-        }
     }
 }
 
 impl Drop for ResourceReservation {
     fn drop(&mut self) {
-        self.budget
-            .inner
-            .current
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes);
     }
 }
 
 #[cfg(test)]
 mod hierarchy_tests {
     use super::*;
+
+    #[test]
+    fn should_keep_wal_headroom_when_a_flush_uses_idle_foreground_capacity() {
+        // Arrange
+        let engine = ResourceBudget::new(100);
+        let work = engine.child(75);
+        let foreground = work.child(60);
+        let flush = engine.child_with_parent_headroom(85, 15);
+        let wal = work.child(32);
+        let _ordinary = foreground.reserve(30, "foreground").unwrap();
+
+        // Act
+        let _borrowed = flush.reserve(55, "flush publication").unwrap();
+        let rejected = flush.reserve(1, "extra flush publication");
+        let _progress = wal.reserve(15, "WAL progress").unwrap();
+
+        // Assert
+        assert!(matches!(rejected, Err(MidgeError::ResourceLimit(_))));
+        assert_eq!(engine.used(), engine.limit());
+    }
 
     #[test]
     fn should_charge_parent_when_child_reservation_is_admitted() {

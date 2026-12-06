@@ -240,6 +240,11 @@ impl RuntimeState {
             Self::manifest_compaction_output_generation_floor(&manifest)
                 .max(wal_recovery.recovered_sequence);
         let sst_names = super::SstNameAllocation::recovered(&manifest);
+        let recovery_stats = super::RecoveryStats {
+            wal_recovery_records_replayed: wal_recovery.records_replayed,
+            wal_recovery_bytes_replayed: wal_recovery.bytes_replayed,
+            ..Default::default()
+        };
 
         let accounting = cntryl_midge_durability::metadata::accounting::Owner::new();
         let accounting_medium = if persistence.is_memory() {
@@ -300,17 +305,14 @@ impl RuntimeState {
             next_flush_id: 1,
             writer_epoch: 0,
             flush_metrics: super::FlushRuntimeMetrics::default(),
-            write_pressure: WritePressureState {
-                stalled: false,
-                admission: Arc::default(),
-            },
+            write_pressure: WritePressureState::default(),
             total_memtable_bytes: recovered_memtable_bytes,
-            recovery_stats: super::RecoveryStats {
-                wal_recovery_records_replayed: wal_recovery.records_replayed,
-                wal_recovery_bytes_replayed: wal_recovery.bytes_replayed,
-                intent_log_replay_runs: 0,
-                intent_log_entries_replayed: 0,
-            },
+            retired_memtables: cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                usize::MAX,
+            ),
+            memory: None,
+            memtable_admission_blocked: false,
+            recovery_stats,
             active_compactions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_compaction_waits: std::collections::BTreeMap::new(),
         };
@@ -351,7 +353,7 @@ impl RuntimeState {
         } else {
             Self::load_recovery_state(db_path, persistence.is_memory(), recovery_policy, fs, scope)?
         };
-        let column_families = Self::bootstrap_column_families(&manifest);
+        let column_families = Self::bootstrap_column_families(&manifest, persistence.is_memory());
         let wal_recovery = match wal {
             RecoveryWal::Replay { writer_epoch }
             | RecoveryWal::PreparedLocal { writer_epoch, .. } => Self::recover_wal_state(
@@ -553,15 +555,22 @@ impl RuntimeState {
         }
     }
 
-    fn bootstrap_column_families(manifest: &Manifest) -> HashMap<u32, ColumnFamilyState> {
+    fn bootstrap_column_families(
+        manifest: &Manifest,
+        memory_mode: bool,
+    ) -> HashMap<u32, ColumnFamilyState> {
+        let new_family = |id, name| {
+            if memory_mode {
+                ColumnFamilyState::in_memory()
+            } else {
+                ColumnFamilyState::new(id, name)
+            }
+        };
         let mut column_families = HashMap::new();
-        column_families.insert(0, ColumnFamilyState::new(0, "default".into()));
+        column_families.insert(0, new_family(0, "default".into()));
         for cf_meta in &manifest.column_families {
             if cf_meta.id != 0 && cf_meta.deleted_at.is_none() {
-                column_families.insert(
-                    cf_meta.id,
-                    ColumnFamilyState::new(cf_meta.id, cf_meta.name.clone()),
-                );
+                column_families.insert(cf_meta.id, new_family(cf_meta.id, cf_meta.name.clone()));
             }
         }
         column_families

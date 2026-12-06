@@ -319,6 +319,7 @@ mod tests {
                 let (follower_response, follower_rx) = crossbeam::channel::bounded(1);
                 messages
                     .send(RuntimeMsg::ApplyTransaction {
+                        charge: None,
                         request_id: 7202,
                         ops: vec![put(
                             other,
@@ -340,6 +341,7 @@ mod tests {
                     &mut event_loop,
                     &message_rx,
                     ApplyTransactionRequest {
+                        charge: None,
                         validation: None,
                         request_id: 7201,
                         ops: vec![put(0, b"accepted", 8)],
@@ -406,6 +408,7 @@ mod tests {
             let second_rx = event_loop.routing.router.register(7302, "ApplyTransaction");
             messages
                 .send(RuntimeMsg::ApplyTransaction {
+                    charge: None,
                     request_id: 7302,
                     ops: vec![put(b"second")],
                     assertions: Vec::new(),
@@ -421,6 +424,7 @@ mod tests {
             event_loop.apply_transaction_with_coalescing(
                 &message_rx,
                 ApplyTransactionRequest {
+                    charge: None,
                     validation: None,
                     request_id: 7301,
                     ops: vec![put(b"first")],
@@ -482,6 +486,7 @@ mod tests {
             let second_rx = event_loop.routing.router.register(7402, "ApplyTransaction");
             messages
                 .send(RuntimeMsg::ApplyTransaction {
+                    charge: None,
                     request_id: 7402,
                     ops: vec![put(b"second")],
                     assertions: Vec::new(),
@@ -497,6 +502,7 @@ mod tests {
             event_loop.apply_transaction_with_coalescing(
                 &message_rx,
                 ApplyTransactionRequest {
+                    charge: None,
                     validation: None,
                     request_id: 7401,
                     ops: vec![put(b"first")],
@@ -562,6 +568,7 @@ mod tests {
         let second_rx = event_loop.routing.router.register(7502, "ApplyTransaction");
         messages
             .send(RuntimeMsg::ApplyTransaction {
+                charge: None,
                 request_id: 7502,
                 ops: vec![TransactionOp::Put {
                     cf_id: 0,
@@ -583,6 +590,7 @@ mod tests {
         event_loop.apply_transaction_with_coalescing(
             &message_rx,
             ApplyTransactionRequest {
+                charge: None,
                 validation: None,
                 request_id: 7501,
                 ops: vec![TransactionOp::DeleteRange {
@@ -718,6 +726,7 @@ mod tests {
             }]
         };
         let request = |request_id| super::super::wal::ApplyTransactionRequest {
+            charge: None,
             validation: None,
             request_id,
             ops: ops(),

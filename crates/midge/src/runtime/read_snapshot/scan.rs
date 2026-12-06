@@ -1,7 +1,8 @@
 use super::{
     Arc, FileMeta, KeyState, LevelRangeCandidates, MidgeError, MidgeResult, RangeCandidates,
-    RangeCoverSweep, RangeTombstone, ReadSnapshot, SstFileIo, SstStateReader, SstStateScan,
+    RangeCoverSweep, RangeTombstone, ReadSnapshot, SstFileIo, SstStateScan,
 };
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_table::memtable::SkipListMemtable;
 use cntryl_midge_table::sst::cache::CacheFill;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
@@ -45,7 +46,7 @@ struct SstLevelStateIterator {
     /// front: bounds of ordered files include their tombstone extents, and
     /// the cursor opens files in key order, so every file whose tombstone can
     /// cover a key has been opened before that key is merged (#390).
-    opened_tombstones: Vec<RangeTombstone>,
+    opened_tombstones: Vec<ScanTombstone>,
     /// False for fallback files, whose untrusted bounds force their
     /// tombstones to be collected up front instead.
     collect_tombstones: bool,
@@ -104,25 +105,8 @@ impl SstLevelStateIterator {
                 Ok(reader) => reader,
                 Err(error) => return Some(Err(error)),
             };
-            let tombstones = if self.collect_tombstones {
-                reader.range_tombstones()
-            } else {
-                Vec::new()
-            };
-            for tombstone in tombstones {
-                self.snapshot
-                    .diagnostics
-                    .sst_metrics()
-                    .record_range_tombstone_scan();
-                if tombstone.visible_at(self.sequence)
-                    && ReadSnapshot::range_tombstone_overlaps_query(
-                        &tombstone,
-                        self.start.as_deref(),
-                        self.end.as_deref(),
-                    )
-                {
-                    self.opened_tombstones.push(tombstone);
-                }
+            if let Err(error) = self.collect_tombstones(&reader) {
+                return Some(Err(error));
             }
             self.current = Some(reader.raw_state_scan(
                 self.start.clone(),
@@ -132,6 +116,29 @@ impl SstLevelStateIterator {
                 self.cache_fill,
             ));
         }
+    }
+
+    fn collect_tombstones(&mut self, reader: &SstFileIo) -> MidgeResult<()> {
+        if !self.collect_tombstones {
+            return Ok(());
+        }
+        for tombstone in reader.range_tombstones_ref() {
+            self.snapshot
+                .diagnostics
+                .sst_metrics()
+                .record_range_tombstone_scan();
+            if tombstone.visible_at(self.sequence)
+                && ReadSnapshot::range_tombstone_overlaps_query(
+                    tombstone,
+                    self.start.as_deref(),
+                    self.end.as_deref(),
+                )
+            {
+                self.opened_tombstones
+                    .push(ScanTombstone::new(&self.snapshot, tombstone)?);
+            }
+        }
+        Ok(())
     }
 
     fn next(&mut self) -> Option<MidgeResult<(bytes::Bytes, KeyState)>> {
@@ -193,10 +200,14 @@ impl SnapshotStateSource {
 
     /// Moves tombstones of level files opened while computing heads into
     /// `into`; see `SstLevelStateIterator::opened_tombstones`.
-    fn drain_opened_tombstones(&mut self, into: &mut RangeCoverSweep) {
+    fn drain_opened_tombstones(
+        &mut self,
+        into: &mut RangeCoverSweep,
+        charges: &mut Vec<ResourceReservation>,
+    ) {
         if let SnapshotStateIterator::SstLevel(level) = &mut self.iterator {
-            for tombstone in level.opened_tombstones.drain(..) {
-                into.insert(tombstone.start, tombstone.end, tombstone.seq);
+            for tombstone in std::mem::take(&mut level.opened_tombstones) {
+                tombstone.insert(into, charges);
             }
         }
     }
@@ -205,6 +216,39 @@ impl SnapshotStateSource {
         let head = self.head.take();
         self.needs_advance = head.is_some();
         head
+    }
+}
+
+struct ScanTombstone {
+    range: RangeTombstone,
+    charge: Option<ResourceReservation>,
+}
+
+impl ScanTombstone {
+    fn new(snapshot: &ReadSnapshot, tombstone: &RangeTombstone) -> MidgeResult<Self> {
+        // Covers both endpoints and growth in the pending and active heaps.
+        // Heap capacities can stay high after entries are removed, so the
+        // charge follows the sweep until it closes.
+        let bytes = tombstone
+            .start
+            .len()
+            .saturating_add(tombstone.end.len())
+            .saturating_add(4 * std::mem::size_of::<Self>());
+        let charge = snapshot
+            .read_resources
+            .as_ref()
+            .map(|reads| reads.data_budget().reserve(bytes, "SST scan range sweep"))
+            .transpose()?;
+        Ok(Self {
+            range: tombstone.clone(),
+            charge,
+        })
+    }
+
+    fn insert(self, sweep: &mut RangeCoverSweep, charges: &mut Vec<ResourceReservation>) {
+        let Self { range, charge } = self;
+        sweep.insert(range.start, range.end, range.seq);
+        charges.extend(charge);
     }
 }
 
@@ -220,6 +264,7 @@ pub(crate) struct SnapshotScan {
     lifecycle: SnapshotScanLifecycle,
     sources: Vec<SnapshotStateSource>,
     range_cover: RangeCoverSweep,
+    range_charges: Vec<ResourceReservation>,
 }
 
 enum SnapshotScanLifecycle {
@@ -248,6 +293,7 @@ impl SnapshotScan {
             lifecycle: SnapshotScanLifecycle::Active,
             sources: Vec::new(),
             range_cover: RangeCoverSweep::new(reverse),
+            range_charges: Vec::new(),
         }
     }
 
@@ -276,16 +322,16 @@ impl SnapshotScan {
         end: Option<&[u8]>,
     ) -> MidgeResult<Arc<SstFileIo>> {
         let reader = self.snapshot.sst_reader(file_meta)?;
-        for tombstone in reader.range_tombstones() {
+        for tombstone in reader.range_tombstones_ref() {
             self.snapshot
                 .diagnostics
                 .sst_metrics()
                 .record_range_tombstone_scan();
             if tombstone.visible_at(self.sequence)
-                && ReadSnapshot::range_tombstone_overlaps_query(&tombstone, start, end)
+                && ReadSnapshot::range_tombstone_overlaps_query(tombstone, start, end)
             {
-                self.range_cover
-                    .insert(tombstone.start, tombstone.end, tombstone.seq);
+                ScanTombstone::new(&self.snapshot, tombstone)?
+                    .insert(&mut self.range_cover, &mut self.range_charges);
             }
         }
         Ok(reader)
@@ -488,7 +534,7 @@ impl SnapshotScan {
                 // before any key is checked against them. (The level cursor
                 // also reads one entry ahead, which opens files a round early;
                 // draining here does not rely on that.)
-                source.drain_opened_tombstones(&mut self.range_cover);
+                source.drain_opened_tombstones(&mut self.range_cover, &mut self.range_charges);
             }
             if let Some(error) = self.take_source_error() {
                 return Err(error);
@@ -539,6 +585,12 @@ impl SnapshotScan {
             }
         }
     }
+
+    fn release_working_memory(&mut self) {
+        self.sources = Vec::new();
+        self.range_cover = RangeCoverSweep::new(self.reverse);
+        self.range_charges = Vec::new();
+    }
 }
 
 impl std::iter::Iterator for SnapshotScan {
@@ -553,10 +605,12 @@ impl std::iter::Iterator for SnapshotScan {
         match self.next_visible() {
             Ok(Some(row)) => Some(Ok(row)),
             Ok(None) => {
+                self.release_working_memory();
                 self.lifecycle = SnapshotScanLifecycle::Exhausted;
                 None
             }
             Err(error) => {
+                self.release_working_memory();
                 self.lifecycle = SnapshotScanLifecycle::Failed(error);
                 match &self.lifecycle {
                     SnapshotScanLifecycle::Failed(error) => Some(Err(error.replay())),

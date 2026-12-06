@@ -63,6 +63,7 @@ fn submit_acknowledge_put(
     let (_, messages) = crossbeam::channel::unbounded();
     el.handle_runtime_msg(
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id,
             ops: vec![crate::runtime::TransactionOp::Put {
                 cf_id,

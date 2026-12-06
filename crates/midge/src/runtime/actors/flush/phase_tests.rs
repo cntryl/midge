@@ -167,7 +167,7 @@ fn should_retain_cf_owner_until_its_exact_physical_completion() -> MidgeResult<(
         false,
         &cntryl_midge_core::codec::CompressionPolicy::default(),
         &completed,
-        16 * 1024 * 1024,
+        &cntryl_midge_core::common::resource_budget::ResourceBudget::new(16 * 1024 * 1024),
         None,
         1,
     )?;

@@ -5,6 +5,7 @@
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use std::sync::Arc;
 
 use crate::sst::bloom::BlockBloomFilter;
@@ -40,7 +41,7 @@ pub fn validate_data_block(data: &[u8]) -> MidgeResult<()> {
         let _ = layout.seek_interval(key)?;
     }
     for reverse in [false, true] {
-        let mut cursor = BlockEntryCursor::new(block.clone(), SST_FORMAT_V5, reverse)?;
+        let mut cursor = BlockEntryCursor::new(block.clone(), SST_FORMAT_V5, reverse, None)?;
         while cursor.next()?.is_some() {}
     }
     Ok(())
@@ -102,6 +103,7 @@ pub struct SstFileIo {
     block_bloom_filter: Option<BlockBloomFilter>,
     trie_reader: Option<Arc<TrieReader>>,
     block_cache: Option<Arc<BlockCache>>,
+    data_budget: Option<ResourceBudget>,
     /// Where read-path activity is reported. Standalone readers count into a
     /// detached observer until a runtime attaches its own.
     diagnostics: Arc<dyn crate::sst::read_path_metrics::SstReadObserver>,
@@ -138,6 +140,7 @@ pub struct DecoderFixtureBlocks {
 /// Walks one decoded block's entries in either direction without copying.
 struct BlockEntryCursor {
     encoded: Bytes,
+    data_budget: Option<ResourceBudget>,
     format_version: u32,
     block: Option<state::DecodedScanBlock>,
     /// Entries handed out so far, counted from the walk's starting end.
@@ -148,10 +151,16 @@ struct BlockEntryCursor {
 }
 
 impl BlockEntryCursor {
-    fn new(encoded: Bytes, format_version: u32, reverse: bool) -> MidgeResult<Self> {
+    fn new(
+        encoded: Bytes,
+        format_version: u32,
+        reverse: bool,
+        data_budget: Option<ResourceBudget>,
+    ) -> MidgeResult<Self> {
         let count = crate::sst::data_block::DataBlockLayout::read(&encoded)?.restart_count;
         Ok(Self {
             encoded,
+            data_budget,
             format_version,
             block: None,
             taken: 0,
@@ -175,6 +184,7 @@ impl BlockEntryCursor {
                 &self.encoded,
                 self.format_version,
                 self.next_interval,
+                self.data_budget.as_ref(),
             )?);
             self.remaining_intervals -= 1;
             self.next_interval = if self.reverse {
@@ -307,7 +317,7 @@ impl BlockEntryDecoder {
             .ok_or_else(|| {
                 MidgeError::Corruption("SST reconstructed key length overflow".into())
             })?;
-        if let Some(budget) = budget {
+        if let Some(budget) = budget.filter(|_| key_len > self.previous_key.capacity()) {
             let reservation = budget.reserve(key_len, resource)?;
             let mut key = Vec::with_capacity(key_len);
             key.extend_from_slice(&self.previous_key[..shared_len]);
@@ -735,6 +745,7 @@ impl SstStateScan {
             block,
             self.reader.format_version,
             self.reverse,
+            self.reader.data_budget.clone(),
         )?);
         Ok(true)
     }
@@ -880,6 +891,7 @@ impl SstFileIo {
             block_bloom_filter: None,
             trie_reader: None,
             block_cache: None,
+            data_budget: None,
             diagnostics: Arc::new(
                 crate::sst::read_path_metrics::DetachedSstReadObserver::default(),
             ),
@@ -1030,6 +1042,19 @@ impl SstFileIo {
         self.sst_id = sst_id;
         self.block_cache = Some(cache);
         self
+    }
+
+    /// Use the engine's working memory budget for decoded data reads.
+    #[must_use]
+    pub fn with_data_budget(mut self, budget: ResourceBudget) -> Self {
+        self.data_budget = Some(budget);
+        self
+    }
+
+    /// Borrow validated range tombstones without allocating a second copy.
+    #[must_use]
+    pub fn range_tombstones_ref(&self) -> &[RangeTombstone] {
+        &self.range_tombstones
     }
 
     /// The identity this reader's blocks are cached under.

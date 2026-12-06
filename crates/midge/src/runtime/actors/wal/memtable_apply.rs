@@ -37,6 +37,7 @@ pub(crate) struct MemtableApplyPlan {
     ranges: Vec<(u32, Bytes, Bytes, u64)>,
     open_segment: u64,
     wal_bytes: u64,
+    memory_growth: Vec<crate::runtime::memory::MemtableGrowth>,
 }
 
 impl MemtableApplyJob {
@@ -96,6 +97,7 @@ impl WalActor {
             ranges: Vec::new(),
             open_segment: state.wal.open_segment(),
             wal_bytes: state.wal.appended_bytes,
+            memory_growth: Vec::new(),
         };
         for (ordinal, unit) in prepared.into_iter().enumerate() {
             let cf_id = unit.sequence_plan.cf_id;
@@ -131,6 +133,7 @@ impl WalActor {
                 target: Arc::clone(&family.memtable),
                 operations: unit.apply_ops,
             });
+            plan.memory_growth.extend(unit.memory_growth);
         }
         Ok(plan)
     }

@@ -3,15 +3,14 @@ use super::range::{read_ordered_range, RangeEntry, RangeHeader, RangeOrder};
 use super::{lookup_run_points, IntentLookup, SpillRun, TransactionWriteSet, RUN_HEADER_LEN};
 use crate::runtime::range_cover::RangeCoverSweep;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use std::sync::Arc;
 
 enum ReverseChunkSource {
     Materialized {
         chunks: Vec<(u64, u64)>,
         next: usize,
-        pool: Arc<super::TransactionMemoryPool>,
-        charge: usize,
+        _charge: ResourceReservation,
     },
     Streaming {
         header: RunHeader,
@@ -59,25 +58,20 @@ impl RunKeyCursor {
                         "transaction spill sparse chunk reservation overflow".to_string(),
                     )
                 })?;
-            let chunks = if run.pool.try_reserve(charge) {
-                match run.sparse_chunks() {
-                    Ok(chunks) => ReverseChunkSource::Materialized {
+            let chunks =
+                if let Ok(charge) = run.pool.reserve(charge, "transaction spill reverse chunks") {
+                    let chunks = run.sparse_chunks()?;
+                    ReverseChunkSource::Materialized {
                         next: chunks.len(),
                         chunks,
-                        pool: Arc::clone(&run.pool),
-                        charge,
-                    },
-                    Err(error) => {
-                        run.pool.release(charge);
-                        return Err(error);
+                        _charge: charge,
                     }
-                }
-            } else {
-                ReverseChunkSource::Streaming {
-                    header,
-                    next_end: header.ordinal_table_offset,
-                }
-            };
+                } else {
+                    ReverseChunkSource::Streaming {
+                        header,
+                        next_end: header.ordinal_table_offset,
+                    }
+                };
             (
                 RUN_HEADER_LEN as u64,
                 RunKeyDirection::Reverse {
@@ -207,19 +201,6 @@ impl RunKeyCursor {
             if !self.load_reverse_chunk()? {
                 return Ok(None);
             }
-        }
-    }
-}
-
-impl Drop for RunKeyCursor {
-    fn drop(&mut self) {
-        if let RunKeyDirection::Reverse {
-            chunks: ReverseChunkSource::Materialized { pool, charge, .. },
-            ..
-        } = &mut self.direction
-        {
-            pool.release(*charge);
-            *charge = 0;
         }
     }
 }

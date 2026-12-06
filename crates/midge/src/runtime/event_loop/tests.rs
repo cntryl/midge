@@ -109,6 +109,7 @@ fn should_settle_parked_strict_group_before_shutdown_wal_barrier(
     let shutdown = event_loop.routing.router.register(94_051, "shutdown");
     event_loop.process_one(
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 94_050,
             ops: vec![TransactionOp::Put {
                 cf_id: 0,
@@ -866,6 +867,7 @@ fn should_leave_later_write_queued_when_destructively_dropping_column_family() {
     let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
     msg_tx
         .send(RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: write_request_id,
             ops: vec![crate::runtime::TransactionOp::Put {
                 cf_id,
@@ -2103,6 +2105,7 @@ fn should_publish_all_flushable_cfs_given_local_write_burst_without_further_writ
     let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
     let payload = bytes::Bytes::from(vec![0xA5; 1536]);
     let burst_write = |request_id: u64, cf_id, key: &'static [u8]| RuntimeMsg::ApplyTransaction {
+        charge: None,
         request_id,
         ops: vec![crate::runtime::TransactionOp::Put {
             cf_id,
@@ -3605,6 +3608,7 @@ fn should_not_prune_reader_cache_when_publishing_after_plain_write() {
     // Act
     for i in 0..1000_u64 {
         let msg = RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: i,
             ops: vec![crate::runtime::TransactionOp::Put {
                 cf_id: 0,
@@ -3661,6 +3665,7 @@ fn should_retain_untouched_family_sources_when_one_family_commits(
     // Act
     event_loop.process_wake_msg(
         RuntimeMsg::ApplyTransaction {
+            charge: None,
             request_id: 98_924,
             ops: vec![crate::runtime::TransactionOp::Put {
                 cf_id: 0,
@@ -3767,7 +3772,7 @@ fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_
 
         // Act
         let actor =
-            EventLoop::create_compaction_actor(factory, &config, Arc::new(AtomicU64::new(0)))
+            EventLoop::create_compaction_actor(factory, &config, Arc::new(AtomicU64::new(0)), None)
                 .expect("compaction actor");
 
         // Assert

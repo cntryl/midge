@@ -1006,6 +1006,53 @@ fn should_stream_raw_versions_in_compaction_order_across_blocks() -> MidgeResult
 }
 
 #[test]
+fn should_keep_point_read_bytes_charged_after_cache_eviction() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    write_marked_key_sst(&directory, "first.sst", b'a')?;
+    write_marked_key_sst(&directory, "second.sst", b'b')?;
+    let fs: Arc<dyn Fs> = Arc::new(
+        cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
+    );
+    let first = SstFileIo::open("first.sst", Arc::clone(&fs))?;
+    let handle = first.index_entries()?.handle(0);
+    let decoded_len = first.read_block(&handle)?.len();
+    let frame_len = usize::try_from(handle.size).unwrap();
+    let budget = ResourceBudget::new(decoded_len + frame_len + 256);
+    let cache = Arc::new(BlockCache::new(
+        8 * 1024,
+        1,
+        crate::sst::cache::CachePolicyType::Lru,
+    ));
+    let first = first
+        .with_block_cache(Arc::clone(&cache), 1)
+        .with_data_budget(budget.clone());
+    let second = SstFileIo::open("second.sst", fs)?.with_data_budget(budget.clone());
+    let KeyState::Value(held, ..) = first.get_state_at(b"key_0000", u64::MAX)? else {
+        panic!("missing first value");
+    };
+    cache.clear();
+
+    // Act
+    let charged = budget.used();
+    let blocked = second.get_state_at(b"key_0000", u64::MAX);
+    assert_eq!(held.as_ref(), &[b'a'; 256]);
+    drop(held);
+    let released = budget.used();
+    let resumed = second.get_state_at(b"key_0000", u64::MAX)?;
+
+    // Assert
+    assert!(
+        charged >= decoded_len,
+        "the returned value pins the full decoded block"
+    );
+    assert!(matches!(blocked, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(released, 0);
+    assert!(matches!(resumed, KeyState::Value(value, ..) if value.as_ref() == [b'b'; 256]));
+    Ok(())
+}
+
+#[test]
 fn should_fail_raw_cursor_before_decoded_block_exceeds_compaction_pool() -> MidgeResult<()> {
     // Arrange
     let temp_dir = tempfile::tempdir()?;

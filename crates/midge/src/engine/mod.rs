@@ -46,7 +46,8 @@ mod verification;
 pub use api::{
     BlockCachePolicy, CloudWritePolicy, ConflictPolicy, Direction, DurabilityPolicy, Goal,
     IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, RecoveryPolicy,
-    ScanIterator, Storage, Transaction, TransactionMode, Value, WorkloadProfile, WriteOptions,
+    ScanIterator, SharedMemoryBudget, Storage, Transaction, TransactionMode, Value,
+    WorkloadProfile, WriteOptions,
 };
 pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;

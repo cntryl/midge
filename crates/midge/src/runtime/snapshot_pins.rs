@@ -400,6 +400,21 @@ impl SnapshotPinRegistry {
 
     pub(crate) fn oldest_sequence(&self) -> Option<u64> {
         let _guard = self.acquisition.read();
+        self.sample_oldest_sequence()
+    }
+
+    /// Sample the horizon while excluding acquisition-to-registration
+    /// transitions. Future acquisitions start at or beyond the published
+    /// frontier. An acquiring reader may be waiting on the dispatcher.
+    pub(crate) fn try_reclamation_horizon(&self, published: u64) -> Option<u64> {
+        let _guard = self.acquisition.try_write()?;
+        Some(
+            self.sample_oldest_sequence()
+                .map_or(published, |oldest| oldest.min(published)),
+        )
+    }
+
+    fn sample_oldest_sequence(&self) -> Option<u64> {
         let pinned = self.active.iter().map(|entry| entry.value().sequence);
         let inflight = self.inflight_floors.iter().map(|entry| *entry.value());
         pinned.chain(inflight).min()

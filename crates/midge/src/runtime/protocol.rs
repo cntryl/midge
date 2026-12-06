@@ -101,6 +101,7 @@ pub struct KeyAssertion {
 /// that assertions ride alongside the write set.
 pub(crate) struct TransactionSubmission {
     pub ops: Vec<TransactionOp>,
+    pub charge: Option<Box<super::transaction_spill::TransactionMemoryCharge>>,
     pub assertions: Vec<KeyAssertion>,
     pub durability_policy: Option<DurabilityPolicy>,
     pub start_sequence: Option<u64>,
@@ -177,6 +178,7 @@ pub enum RuntimeMsg {
     ApplyTransaction {
         request_id: u64,
         ops: Vec<TransactionOp>,
+        charge: Option<Box<super::transaction_spill::TransactionMemoryCharge>>,
         assertions: Vec<KeyAssertion>,
         durability_policy: Option<DurabilityPolicy>,
         start_sequence: Option<u64>,

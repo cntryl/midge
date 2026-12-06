@@ -14,6 +14,7 @@ impl StartedRuntime {
     fn start(
         opts: &OpenOptions,
         mut recovered: RuntimeRecoveryMaterialization,
+        memory: crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let recovered_sequence = recovered.recovered_sequence;
@@ -21,6 +22,8 @@ impl StartedRuntime {
         let (runtime_inst, _) = Runtime::new();
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
+        memory.account_recovered_tables(&recovered.state)?;
+        recovered.state.memory = Some(memory.clone());
         #[cfg(feature = "internal-testing")]
         let metadata_accounting = recovered.state.checkpoint_metrics();
         let (runtime, runtime_handle, admission) = if let Some(scope) = scope {
@@ -37,6 +40,7 @@ impl StartedRuntime {
         };
 
         Ok(Self {
+            memory,
             #[cfg(feature = "internal-testing")]
             metadata_accounting,
             runtime,
@@ -122,8 +126,8 @@ impl FacadeAssembly {
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
         let transaction_memory_pool = Arc::new(
-            crate::runtime::transaction_spill::TransactionMemoryPool::new(
-                opts.transaction_memory_pool_size(),
+            crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
+                started.memory.transactions.clone(),
             ),
         );
         #[cfg(feature = "otel")]
@@ -203,6 +207,7 @@ impl EngineStartup {
         start: std::time::Instant,
     ) -> MidgeResult<(Engine, Option<crate::runtime::StartupAdmission>)> {
         check_scope(scope, "startup entry")?;
+        let memory = crate::runtime::memory::EngineMemory::new(opts);
         Self::trace_open(opts);
         let storage_path = StartupStoragePath::resolve(opts)?;
         check_scope(scope, "storage path preparation")?;
@@ -241,16 +246,13 @@ impl EngineStartup {
         }
         check_scope(scope, "orphaned spill cleanup")?;
         let materialized = super::timing::measure("storage_materialization", || {
-            if let Some(scope) = scope {
-                RuntimeStorageMaterialization::materialize_within(
-                    opts,
-                    &storage_path,
-                    &startup_lease,
-                    scope,
-                )
-            } else {
-                RuntimeStorageMaterialization::materialize(opts, &storage_path, &startup_lease)
-            }
+            RuntimeStorageMaterialization::materialize_scoped(
+                opts,
+                &storage_path,
+                &startup_lease,
+                &memory,
+                scope,
+            )
         })?;
         check_scope(scope, "storage materialization")?;
         let recovery_span = tracing::info_span!(
@@ -279,7 +281,7 @@ impl EngineStartup {
         check_scope(scope, "replay and repair")?;
         startup_lease.ensure_healthy("before runtime creation")?;
         let started = super::timing::measure("runtime_start", || {
-            StartedRuntime::start(opts, recovered, scope)
+            StartedRuntime::start(opts, recovered, memory, scope)
         })?;
         check_scope(scope, "runtime preparation")?;
         let admission = started.admission.clone();

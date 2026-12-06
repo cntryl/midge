@@ -221,8 +221,7 @@ pub(super) struct RunReader {
     header: RunHeader,
     range_header: RangeHeader,
     sparse: Option<Vec<(Bytes, u64)>>,
-    charged_bytes: usize,
-    pool: Arc<TransactionMemoryPool>,
+    _sparse_charge: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
 }
 
 impl RunReader {
@@ -254,29 +253,24 @@ impl RunReader {
             ));
         }
         let charge = sparse_charge_upper_bound(&data, &header)?;
-        let (sparse, charged_bytes) = if budget.is_none() && run.pool.try_reserve(charge) {
-            // The reservation covers the Vec allocation and every copied key
-            // before decoding materializes either of them.
-            match read_sparse_entries(&mut data, &header) {
-                Ok(entries) => (Some(entries), charge),
-                Err(error) => {
-                    run.pool.release(charge);
-                    return Err(error);
-                }
-            }
+        let sparse_charge = if budget.is_none() {
+            run.pool
+                .reserve(charge, "transaction spill sparse index")
+                .ok()
         } else {
-            // The pool is the memory bound the transaction agreed to. Fall back
-            // to reading the index from the file rather than exceeding it.
-            (None, 0)
+            None
         };
+        let sparse = sparse_charge
+            .as_ref()
+            .map(|_| read_sparse_entries(&mut data, &header))
+            .transpose()?;
         Ok(Self {
             data,
             range,
             header,
             range_header,
             sparse,
-            charged_bytes,
-            pool: Arc::clone(&run.pool),
+            _sparse_charge: sparse_charge,
         })
     }
 
@@ -299,13 +293,6 @@ impl RunReader {
             ));
         }
         read_sparse_chunks(&mut self.data, &self.header)
-    }
-}
-
-impl Drop for RunReader {
-    fn drop(&mut self) {
-        self.pool.release(self.charged_bytes);
-        self.charged_bytes = 0;
     }
 }
 

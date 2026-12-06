@@ -19,6 +19,10 @@ mod admission;
 use admission::{OpenAdmission, OpenAttempt};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
+// Small cache allocations use fewer shards so a wide decoded block can be
+// reused without making one shard consume the entire read allowance.
+const MIN_BLOCK_CACHE_SHARD_BYTES: usize = 2 * 1024 * 1024;
+
 /// Build an SST filesystem key without leaking host-specific separators.
 pub(super) fn sst_read_path(prefix: &Path, name: &str) -> String {
     prefix
@@ -41,6 +45,7 @@ pub(crate) struct ReadResources {
     /// metadata pressure.
     block_cache_ids: Mutex<HashMap<ReaderCacheKey, u64>>,
     metadata_budget: ResourceBudget,
+    data_budget: ResourceBudget,
     reader_admission: OpenAdmission,
     access_clock: std::sync::atomic::AtomicU64,
     /// Source of block-cache identities: an entry takes the next value the
@@ -178,6 +183,7 @@ impl ReadResources {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_diagnostics(
         sst_fs: Arc<dyn Fs>,
         sst_path_prefix: PathBuf,
@@ -185,13 +191,35 @@ impl ReadResources {
         block_cache_policy: CachePolicyType,
         diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
     ) -> Self {
+        Self::with_budget(
+            sst_fs,
+            sst_path_prefix,
+            &ResourceBudget::new(block_cache_size),
+            block_cache_policy,
+            diagnostics,
+        )
+    }
+
+    pub(crate) fn with_budget(
+        sst_fs: Arc<dyn Fs>,
+        sst_path_prefix: PathBuf,
+        memory: &ResourceBudget,
+        block_cache_policy: CachePolicyType,
+        diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
+    ) -> Self {
         let sst_fs = sst_fs
             .with_read_observer(diagnostics.clone())
             .unwrap_or(sst_fs);
-        let block_cache_bytes =
-            u64::try_from(block_cache_size.saturating_sub(block_cache_size / 4))
-                .unwrap_or(u64::MAX);
-        let block_cache = Arc::new(BlockCache::new(block_cache_bytes, 16, block_cache_policy));
+        let metadata_bytes = memory.limit() / 4;
+        let data_bytes = memory.limit() - metadata_bytes;
+        let resident_bytes = data_bytes / 2;
+        let shards = (resident_bytes / MIN_BLOCK_CACHE_SHARD_BYTES).clamp(1, 16);
+        let block_cache_bytes = u64::try_from(resident_bytes).unwrap_or(u64::MAX);
+        let block_cache = Arc::new(BlockCache::new(
+            block_cache_bytes,
+            shards,
+            block_cache_policy,
+        ));
         #[cfg(feature = "otel")]
         diagnostics
             .memory_pools()
@@ -202,8 +230,12 @@ impl ReadResources {
             block_cache,
             readers: DashMap::new(),
             block_cache_ids: Mutex::new(HashMap::new()),
-            metadata_budget: ResourceBudget::new(block_cache_size / 4),
-            reader_admission: OpenAdmission::new(block_cache_size / 4),
+            metadata_budget: memory.child(metadata_bytes),
+            data_budget: memory.child(data_bytes),
+            reader_admission: OpenAdmission::with_budget(
+                metadata_bytes,
+                memory.child(metadata_bytes / 8),
+            ),
             access_clock: std::sync::atomic::AtomicU64::new(0),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             diagnostics,
@@ -214,6 +246,10 @@ impl ReadResources {
 
     pub(crate) fn diagnostics(&self) -> Arc<crate::diagnostics::RuntimeDiagnostics> {
         Arc::clone(&self.diagnostics)
+    }
+
+    pub(crate) fn data_budget(&self) -> &ResourceBudget {
+        &self.data_budget
     }
 
     pub(crate) fn reader_for(&self, file_meta: &FileMeta) -> MidgeResult<Arc<SstFileIo>> {
@@ -303,6 +339,7 @@ impl ReadResources {
         let reader = Arc::new(
             opened
                 .with_block_cache(Arc::clone(&self.block_cache), sst_id)
+                .with_data_budget(self.data_budget.clone())
                 .with_read_path_diagnostics(self.diagnostics.clone()),
         );
         self.readers.insert(

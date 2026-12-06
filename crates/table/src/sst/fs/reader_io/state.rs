@@ -10,6 +10,7 @@ use cntryl_midge_core::types::EntryType;
 pub(super) struct DecodedScanBlock {
     keys: Bytes,
     entries: Vec<ScanEntryMeta>,
+    _entries_charge: Option<super::ResourceReservation>,
 }
 
 struct ScanEntryMeta {
@@ -53,13 +54,14 @@ impl SstFileIo {
     /// to one arena and the entries index into it, so handing a key to the
     /// scan is a slice of the shared arena rather than a copy per key (#945).
     pub(super) fn decode_scan_block(&self, block_data: &Bytes) -> MidgeResult<DecodedScanBlock> {
-        Self::decode_scan_extent(block_data, self.format_version, 0, None)
+        Self::decode_scan_extent(block_data, self.format_version, 0, None, None)
     }
 
     pub(super) fn decode_scan_interval(
         block_data: &Bytes,
         format_version: u32,
         restart: usize,
+        budget: Option<&super::ResourceBudget>,
     ) -> MidgeResult<DecodedScanBlock> {
         let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
         Self::decode_scan_extent(
@@ -67,6 +69,7 @@ impl SstFileIo {
             format_version,
             restart,
             Some(layout.interval_end(restart)?),
+            budget,
         )
     }
 
@@ -75,16 +78,31 @@ impl SstFileIo {
         format_version: u32,
         restart: usize,
         stop: Option<usize>,
+        budget: Option<&super::ResourceBudget>,
     ) -> MidgeResult<DecodedScanBlock> {
         // The block is sliced once per value; cloning it first promotes the
         // buffer to a shared one so every later slice is a reference count.
         let block = block_data.clone();
         let mut keys = Vec::new();
-        let mut entries = Vec::new();
+        let interval_entries = crate::sst::data_block::RESTART_INTERVAL;
+        let entries_charge = budget
+            .map(|budget| {
+                budget.reserve(
+                    interval_entries * std::mem::size_of::<ScanEntryMeta>(),
+                    "SST scan entries",
+                )
+            })
+            .transpose()?;
+        let mut keys_charge = None;
+        let mut entries = if budget.is_some() {
+            Vec::with_capacity(interval_entries)
+        } else {
+            Vec::new()
+        };
         let mut decoder = BlockEntryDecoder::at_restart(&block, restart)?;
 
         while stop.is_none_or(|stop| decoder.offset < stop) {
-            let Some(entry) = decoder.next(&block, format_version, None, "range decoder key")?
+            let Some(entry) = decoder.next(&block, format_version, budget, "range decoder key")?
             else {
                 break;
             };
@@ -98,6 +116,17 @@ impl SstFileIo {
                 (None, _) => None,
             };
             let key_start = keys.len();
+            let required = key_start.saturating_add(decoder.key().len());
+            if let Some(budget) = budget.filter(|_| required > keys.capacity()) {
+                let target = required.max(128).max(keys.capacity().saturating_mul(2));
+                let charge = budget
+                    .reserve(target.saturating_add(64), "SST scan keys")
+                    .or_else(|_| budget.reserve(required.saturating_add(64), "SST scan keys"))?;
+                let mut grown = Vec::with_capacity(charge.bytes() - 64);
+                grown.extend_from_slice(&keys);
+                keys = grown;
+                keys_charge = Some(charge);
+            }
             keys.extend_from_slice(decoder.key());
             entries.push(ScanEntryMeta {
                 key_start,
@@ -110,8 +139,9 @@ impl SstFileIo {
         }
 
         Ok(DecodedScanBlock {
-            keys: Bytes::from(keys),
+            keys: Self::retain_data_bytes(Bytes::from(keys), keys_charge),
             entries,
+            _entries_charge: entries_charge,
         })
     }
 
@@ -241,8 +271,12 @@ impl SstFileIo {
                 }
                 interval = next_interval;
             }
-            let Some(entry) =
-                decoder.next(block_data, self.format_version, None, "point decoder key")?
+            let Some(entry) = decoder.next(
+                block_data,
+                self.format_version,
+                self.data_budget.as_ref(),
+                "point decoder key",
+            )?
             else {
                 return Ok((entries_decoded, false));
             };
