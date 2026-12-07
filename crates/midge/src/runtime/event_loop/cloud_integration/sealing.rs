@@ -855,7 +855,7 @@ impl EventLoop {
 
 impl EventLoop {
     pub(crate) fn maybe_flush_cloud_async_wal(&mut self) {
-        if !self.actors.wal_actor.is_cloud_async() {
+        if !self.actors.wal_actor.is_cloud_async() || self.wal_group_in_flight() {
             return;
         }
         if self.actors.cloud_coordinator.hybrid_storage.is_none() {

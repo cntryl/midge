@@ -11,7 +11,6 @@ struct HeldCallback {
     release: Sender<()>,
     reached: Receiver<()>,
     calls: Arc<AtomicUsize>,
-    worker_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
     hook: &'static str,
 }
 
@@ -21,13 +20,8 @@ impl HeldCallback {
         let (release, released) = crossbeam::channel::unbounded();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
-        let worker_thread = Arc::new(std::sync::Mutex::new(None));
-        let observed_thread = Arc::clone(&worker_thread);
         fail::cfg_callback(hook, move || {
             if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-                *observed_thread
-                    .lock()
-                    .expect("validation worker thread lock") = Some(std::thread::current().id());
                 let _ = entered.send(());
                 released
                     .recv_timeout(Duration::from_secs(30))
@@ -39,16 +33,8 @@ impl HeldCallback {
             release,
             reached,
             calls,
-            worker_thread,
             hook,
         }
-    }
-
-    fn worker_thread(&self) -> std::thread::ThreadId {
-        self.worker_thread
-            .lock()
-            .expect("validation worker thread lock")
-            .expect("validation failpoint records its worker thread")
     }
 }
 
@@ -117,10 +103,8 @@ fn apply_and_flush_family(
 struct SstReadOpenCounter {
     inner: cntryl_midge_core::io::RealFs,
     event_loop_thread: std::thread::ThreadId,
-    validation_worker_thread: std::sync::Mutex<Option<std::thread::ThreadId>>,
     event_loop_opens: AtomicUsize,
     worker_opens: AtomicUsize,
-    unrelated_opens: AtomicUsize,
 }
 
 impl cntryl_midge_core::io::ReadFs for SstReadOpenCounter {
@@ -165,20 +149,16 @@ impl SstReadOpenCounter {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
         {
-            let current_thread = std::thread::current().id();
-            let opens = if current_thread == self.event_loop_thread {
-                &self.event_loop_opens
-            } else if self
-                .validation_worker_thread
-                .lock()
-                .expect("validation worker thread lock")
-                .is_some_and(|worker| worker == current_thread)
+            let current = std::thread::current();
+            if current.id() == self.event_loop_thread {
+                self.event_loop_opens.fetch_add(1, Ordering::SeqCst);
+            } else if current
+                .name()
+                .is_some_and(|name| name.starts_with("midge-commit-validation-"))
             {
-                &self.worker_opens
-            } else {
-                &self.unrelated_opens
-            };
-            opens.fetch_add(1, Ordering::SeqCst);
+                self.worker_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            cntryl_midge_core::failpoints::fail_point!("midge::validation_test::sst_open");
         }
     }
 }
@@ -263,10 +243,8 @@ fn create_counted_event_loop(
         inner: cntryl_midge_core::io::RealFs::new(directory.path())
             .map_err(cntryl_midge_core::io::FsError::into_midge)?,
         event_loop_thread: std::thread::current().id(),
-        validation_worker_thread: std::sync::Mutex::new(None),
         event_loop_opens: AtomicUsize::new(0),
         worker_opens: AtomicUsize::new(0),
-        unrelated_opens: AtomicUsize::new(0),
     });
     let mut state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
     state.fs = fs.clone();
@@ -470,6 +448,87 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
 }
 
 #[test]
+fn should_complete_other_family_validation_and_reuse_proof_when_sst_read_is_held() -> MidgeResult<()>
+{
+    // Arrange: both families have a real SST that their checked writes must read.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let (_directory, mut event_loop, _) = create_counted_event_loop()?;
+    let other = event_loop.state.create_cf("other".into())?;
+    apply_and_flush(&mut event_loop, request(94_610, b"seed", false));
+    apply_and_flush_family(&mut event_loop, family_request(94_611, other, false), other);
+    let held = HeldCallback::first("midge::validation_test::sst_open");
+    let passes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&passes);
+    fail::cfg_callback("midge::validation::before_snapshot_reads", move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    let first = start_family_validation(&mut event_loop, 94_612, 0);
+    held.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Act: keep the first validation in the SST open while another family writes and validates.
+    let messages = crossbeam::channel::never();
+    let blind = event_loop
+        .routing
+        .router
+        .register(94_613, "unrelated blind write");
+    let mut blind_request = family_request(94_613, other, false);
+    if let TransactionOp::Put { key, .. } = &mut blind_request.ops[0] {
+        *key = Bytes::from_static(b"blind");
+    }
+    WalCoordinator::apply_transaction(&mut event_loop, &messages, blind_request, None);
+    let blind = blind.recv_timeout(Duration::from_secs(5));
+    let second = start_family_validation(&mut event_loop, 94_614, other);
+    let other_completion = event_loop
+        .validation_completion_receiver()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2));
+    let other_result = other_completion.ok().map(|completion| {
+        event_loop.handle_validation_completion(completion, &messages);
+        second.try_recv()
+    });
+    held.release.send(()).unwrap();
+    let first_result = settle_validation_request(&mut event_loop, &first);
+
+    // Assert: the second lane finished first, and each request read its snapshot once.
+    assert!(matches!(
+        blind,
+        Ok(RuntimeResponse::TransactionApplied { .. })
+    ));
+    assert!(matches!(
+        other_result,
+        Some(Ok(RuntimeResponse::TransactionApplied { .. }))
+    ));
+    assert!(matches!(
+        first_result,
+        RuntimeResponse::TransactionApplied { .. }
+    ));
+    assert_eq!(passes.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+fn family_request(request_id: u64, family: u32, checked: bool) -> ApplyTransactionRequest {
+    let mut request = request(request_id, b"seed", checked);
+    if let TransactionOp::Put { cf_id, .. } = &mut request.ops[0] {
+        *cf_id = family;
+    }
+    request
+}
+
+fn start_family_validation(
+    event_loop: &mut EventLoop,
+    id: u64,
+    family: u32,
+) -> Receiver<RuntimeResponse> {
+    let mut request = family_request(id, family, true);
+    request.start_sequence = Some(event_loop.state.applied_sequence);
+    let response = event_loop.routing.router.register(id, "family validation");
+    WalCoordinator::apply_transaction(event_loop, &crossbeam::channel::never(), request, None);
+    response
+}
+
+#[test]
 fn should_keep_resident_validation_worker_running_between_completed_jobs() -> MidgeResult<()> {
     // Arrange
     let (_directory, mut event_loop, _) = create_counted_event_loop()?;
@@ -488,7 +547,8 @@ fn should_keep_resident_validation_worker_running_between_completed_jobs() -> Mi
         .reserve(1024, "resident validation worker test")?;
     let second = event_loop
         .capture_validation_job(request(94_621, b"second-key", true), second_reservation)?;
-    let worker = ValidationWorker::new()?;
+    let (completed, completions) = crossbeam::channel::unbounded();
+    let worker = ValidationWorker::new(&completed, 1, "commit")?;
     let requests = worker.requests.as_ref().expect("validation worker open");
     requests
         .send(ValidationTask::Resident(first))
@@ -498,12 +558,10 @@ fn should_keep_resident_validation_worker_running_between_completed_jobs() -> Mi
         .expect("send second resident validation");
 
     // Act: leave the first completion unread while the worker processes the second job.
-    let first = worker
-        .completions
+    let first = completions
         .recv_timeout(Duration::from_secs(5))
         .expect("first resident validation completion");
-    let second = worker
-        .completions
+    let second = completions
         .recv_timeout(Duration::from_secs(5))
         .expect("resident worker continues without a completion acknowledgement");
 
@@ -589,10 +647,6 @@ fn assert_intervening_flushed_write_is_seen(
     held.reached
         .recv_timeout(Duration::from_secs(10))
         .expect("read worker reached hold");
-    *sst_opens
-        .validation_worker_thread
-        .lock()
-        .expect("validation worker thread lock") = Some(held.worker_thread());
     assert_eq!(
         sst_opens.event_loop_opens.load(Ordering::SeqCst),
         0,

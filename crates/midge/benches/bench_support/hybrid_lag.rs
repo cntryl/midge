@@ -17,11 +17,12 @@
 mod provider_observation;
 #[path = "../stress_config.rs"]
 mod stress_config;
+#[path = "hybrid_lag/workload.rs"]
+mod workload;
 
 use cntryl_midge::__internal::simulation::{Operation, Schedule, SimulatedObjectStore};
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, ColumnFamilyId, Engine, OpenOptions,
-    TransactionMode, WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, ColumnFamilyId, Engine, OpenOptions, WriteOptions,
 };
 use cntryl_stress::{
     LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome, StressContext,
@@ -29,6 +30,8 @@ use cntryl_stress::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub(crate) use workload::WriteWorkload;
+use workload::{commit_value, dispatcher_cpu_ns};
 
 const TRANSACTIONS: usize = 2_048;
 const VALUE_SIZE: usize = 128;
@@ -88,6 +91,8 @@ struct LagSample {
     frontier_advances: u64,
     /// Time from a probe commit's return until the cloud frontier covered it.
     probe_wait_us: Vec<u64>,
+    cloud_durable_commit_us: Vec<u64>,
+    dispatcher_cpu_ns: Option<u64>,
     probe_timeouts: u64,
     /// Write stalls the client waited through; their time is inside the
     /// commit latencies.
@@ -105,6 +110,7 @@ struct LagSample {
 struct ClientSample {
     commit_latencies_us: Vec<u64>,
     probe_wait_us: Vec<u64>,
+    cloud_durable_commit_us: Vec<u64>,
     probe_timeouts: u64,
     write_stalls: u64,
     last_sequence: u64,
@@ -277,46 +283,13 @@ fn spawn_sampler(
     })
 }
 
-/// Commit one value, waiting out write stalls like a production caller would.
-/// Returns the assigned sequence and how many stalls the commit waited through;
-/// the stall time stays inside the measured commit latency.
-fn commit_value(
-    engine: &Engine,
-    cf_id: ColumnFamilyId,
-    ordinal: usize,
-    mode: CommitMode,
-) -> (u64, u64) {
-    let key = format!("{ordinal:0KEY_SIZE$}").into_bytes();
-    let value = vec![u8::try_from(ordinal % 251).expect("value byte fits in u8"); VALUE_SIZE];
-    let mut stalls = 0_u64;
-    loop {
-        let mut tx = engine
-            .begin_tx(cf_id, TransactionMode::ReadWrite)
-            .expect("begin hybrid lag transaction");
-        tx.put(key.clone(), value.clone(), None)
-            .expect("put hybrid lag value");
-        match tx.commit_with_sequence(mode.write_options()) {
-            Ok(sequence) => return (sequence, stalls),
-            Err(cntryl_midge::MidgeError::WriteStall(_)) => {
-                stalls += 1;
-                assert!(
-                    engine
-                        .wait_for_write_stall_clear(cf_id, Duration::from_secs(30))
-                        .expect("wait for hybrid lag write stall"),
-                    "hybrid lag write stall did not clear"
-                );
-            }
-            Err(error) => panic!("commit hybrid lag value: {error}"),
-        }
-    }
-}
-
 fn execute_writers(
     engine: &Arc<Engine>,
-    cf_id: ColumnFamilyId,
+    families: &[ColumnFamilyId],
     mode: CommitMode,
-    writers: usize,
+    workload: WriteWorkload,
 ) -> Vec<ClientSample> {
+    let writers = workload.writers;
     assert!(writers > 0, "hybrid lag rows need at least one writer");
     assert_eq!(
         TRANSACTIONS % writers,
@@ -332,6 +305,7 @@ fn execute_writers(
                     let mut sample = ClientSample {
                         commit_latencies_us: Vec::with_capacity(transactions_per_writer),
                         probe_wait_us: Vec::new(),
+                        cloud_durable_commit_us: Vec::new(),
                         probe_timeouts: 0,
                         write_stalls: 0,
                         last_sequence: 0,
@@ -339,7 +313,9 @@ fn execute_writers(
                     for offset in 0..transactions_per_writer {
                         let ordinal = writer * transactions_per_writer + offset;
                         let started = Instant::now();
-                        let (sequence, stalls) = commit_value(&engine, cf_id, ordinal, mode);
+                        let cf_id = families[ordinal % families.len()];
+                        let (sequence, stalls) =
+                            commit_value(&engine, cf_id, ordinal, mode, workload.rows);
                         sample.last_sequence = sample.last_sequence.max(sequence);
                         sample.write_stalls += stalls;
                         sample
@@ -350,9 +326,14 @@ fn execute_writers(
                         {
                             let wait_started = Instant::now();
                             match engine.wait_cloud_durable(sample.last_sequence, PROBE_TIMEOUT) {
-                                Ok(true) => sample
-                                    .probe_wait_us
-                                    .push(duration_micros(wait_started.elapsed())),
+                                Ok(true) => {
+                                    sample
+                                        .probe_wait_us
+                                        .push(duration_micros(wait_started.elapsed()));
+                                    sample
+                                        .cloud_durable_commit_us
+                                        .push(duration_micros(started.elapsed()));
+                                }
                                 Ok(false) => sample.probe_timeouts += 1,
                                 Err(error) => panic!("hybrid lag probe wait failed: {error}"),
                             }
@@ -385,40 +366,60 @@ fn execute_case(mode: CommitMode, writers: usize) -> LagSample {
     let cache = tempfile::tempdir().expect("local cache directory");
     let store = SimulatedObjectStore::new(Schedule::Eager);
     let engine = Arc::new(open_engine(mode, &store, &cache));
-    execute_open_engine(mode, engine, false, writers, || Traffic {
-        requests: store.request_counts().values().copied().sum(),
-        puts: put_count(&store),
-        bytes: wal_bytes(&store),
-        ..Default::default()
-    })
+    execute_open_engine(
+        mode,
+        engine,
+        false,
+        WriteWorkload::single_row(writers),
+        || Traffic {
+            requests: store.request_counts().values().copied().sum(),
+            puts: put_count(&store),
+            bytes: wal_bytes(&store),
+            ..Default::default()
+        },
+    )
 }
 
 fn execute_open_engine(
     mode: CommitMode,
     engine: Arc<Engine>,
     native: bool,
-    writers: usize,
+    workload: WriteWorkload,
     counters: impl Fn() -> Traffic,
 ) -> LagSample {
-    let cf_id = engine
-        .create_column_family("hybrid-lag")
-        .expect("create hybrid lag column family")
-        .id();
+    let families = (0..workload.families)
+        .map(|id| {
+            let name = if id == 0 {
+                "hybrid-lag".to_string()
+            } else {
+                format!("hybrid-lag-{id}")
+            };
+            engine
+                .create_column_family(&name)
+                .expect("create hybrid lag column family")
+                .id()
+        })
+        .collect::<Vec<_>>();
     let before = counters();
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = mode.is_cloud().then(|| spawn_sampler(&engine, &stop));
 
+    let dispatcher_start = (workload.families > 1).then(dispatcher_cpu_ns).flatten();
     let started_at = Instant::now();
-    let client_samples = execute_writers(&engine, cf_id, mode, writers);
+    let client_samples = execute_writers(&engine, &families, mode, workload);
     let elapsed = started_at.elapsed();
+    let dispatcher_cpu_ns =
+        dispatcher_start.and_then(|before| dispatcher_cpu_ns()?.checked_sub(before));
     let mut commit_latencies_us = Vec::with_capacity(TRANSACTIONS);
     let mut probe_wait_us = Vec::new();
+    let mut cloud_durable_commit_us = Vec::new();
     let mut probe_timeouts = 0_u64;
     let mut write_stalls = 0_u64;
     let mut last_sequence = 0_u64;
     for sample in client_samples {
         commit_latencies_us.extend(sample.commit_latencies_us);
         probe_wait_us.extend(sample.probe_wait_us);
+        cloud_durable_commit_us.extend(sample.cloud_durable_commit_us);
         probe_timeouts += sample.probe_timeouts;
         write_stalls += sample.write_stalls;
         last_sequence = last_sequence.max(sample.last_sequence);
@@ -465,11 +466,13 @@ fn execute_open_engine(
         frontier_advance_intervals_us: sampler.frontier_advance_intervals_us,
         frontier_advances: sampler.frontier_advances,
         probe_wait_us,
+        cloud_durable_commit_us,
+        dispatcher_cpu_ns,
         probe_timeouts,
         write_stalls,
         provider_puts: traffic.puts,
         upload_bytes: traffic.bytes,
-        committed_bytes: u64::try_from(TRANSACTIONS * (KEY_SIZE + VALUE_SIZE))
+        committed_bytes: u64::try_from(TRANSACTIONS * workload.rows * (KEY_SIZE + VALUE_SIZE))
             .expect("committed bytes fit in u64"),
         sampler_ticks: sampler.ticks,
         sampler_max_gap_ms: sampler.max_gap_ms,
@@ -648,7 +651,7 @@ pub(crate) fn run_case_with_writers(
         ctx,
         scenario,
         mode,
-        writers,
+        WriteWorkload::single_row(writers),
         if mode.is_cloud() {
             "simulated_cloud"
         } else {
@@ -676,17 +679,34 @@ pub(crate) fn run_provider_case_with_writers(
     options: OpenOptions,
     writers: usize,
 ) {
+    run_provider_workload(
+        ctx,
+        scenario,
+        mode,
+        options,
+        WriteWorkload::single_row(writers),
+    );
+}
+
+#[cfg(feature = "stress-soak")]
+pub(crate) fn run_provider_workload(
+    ctx: &mut StressContext,
+    scenario: &'static str,
+    mode: CommitMode,
+    options: OpenOptions,
+    workload: WriteWorkload,
+) {
     let counters = provider_observation::install();
     let window = counters.begin();
     run_measured_case(
         ctx,
         scenario,
         mode,
-        writers,
+        workload,
         if mode.is_cloud() { "sqrzl_s3" } else { "local" },
         || {
             let engine = Arc::new(Engine::open(options).expect("open provider lag engine"));
-            execute_open_engine(mode, engine, mode.is_cloud(), writers, || {
+            execute_open_engine(mode, engine, mode.is_cloud(), workload, || {
                 counters.snapshot()
             })
         },
@@ -698,7 +718,7 @@ fn run_measured_case(
     ctx: &mut StressContext,
     scenario: &'static str,
     mode: CommitMode,
-    writers: usize,
+    workload: WriteWorkload,
     storage: &'static str,
     execute: impl FnOnce() -> LagSample,
 ) {
@@ -716,13 +736,16 @@ fn run_measured_case(
         },
     );
     ctx.parameter("commit_mode", mode.label());
-    ctx.parameter("writers", writers);
-    ctx.parameter("transactions_per_writer", TRANSACTIONS / writers);
+    ctx.parameter("writers", workload.writers);
+    ctx.parameter("transactions_per_writer", TRANSACTIONS / workload.writers);
+    ctx.parameter("rows_per_commit", workload.rows);
+    ctx.parameter("column_families", workload.families);
     ctx.parameter("value_size_bytes", VALUE_SIZE);
     ctx.parameter("sample_interval_ms", SAMPLE_INTERVAL.as_millis());
     record_cloud_measurement_parameters(ctx, mode);
     ctx.parameter("probe_every_commits", PROBE_EVERY);
     let sample = execute();
+    record_commit_scaling(ctx, &sample, workload);
     let period_ms = if mode.is_cloud() {
         sampler_period_ms(&sample)
     } else {
@@ -793,6 +816,27 @@ fn run_measured_case(
         assert_eq!(
             traffic.cancelled, 0,
             "provider attempts did not settle; row is inconclusive"
+        );
+    }
+}
+
+fn record_commit_scaling(ctx: &mut StressContext, sample: &LagSample, workload: WriteWorkload) {
+    if let Some(cpu_ns) = sample.dispatcher_cpu_ns {
+        ctx.record_observation(
+            "dispatcher_cpu_us",
+            u64_to_f64(cpu_ns) / 1_000.0,
+            ObservationUnit::Microseconds,
+            ObservationDirection::LowerIsBetter,
+        );
+    } else if cfg!(target_os = "linux") && workload.families > 1 {
+        panic!("cannot measure midge-runtime scheduler CPU time");
+    }
+    if !sample.cloud_durable_commit_us.is_empty() {
+        ctx.record_observation(
+            "cloud_durable_commit_p99_us",
+            u64_to_f64(percentile(&sample.cloud_durable_commit_us, 99, 100)),
+            ObservationUnit::Microseconds,
+            ObservationDirection::LowerIsBetter,
         );
     }
 }

@@ -10,15 +10,35 @@ use std::sync::Arc;
 type PointProofs = HashMap<u32, HashMap<Bytes, ValidationPointState>>;
 type RangeProofs = HashMap<u32, HashMap<Bytes, HashMap<Bytes, Option<u64>>>>;
 
-pub(crate) struct CommitValidationProof {
+#[derive(Clone)]
+pub(crate) struct ValidationCut {
     pub(crate) applied_sequence: u64,
+    pub(crate) revisions: Arc<[(u32, u64)]>,
+}
+
+impl ValidationCut {
+    pub(crate) fn is_current(&self, state: &crate::runtime::RuntimeState) -> bool {
+        self.revisions.iter().all(|&(cf_id, revision)| {
+            state
+                .get_cf(cf_id)
+                .is_some_and(|cf| cf.applied_revision == revision)
+        })
+    }
+}
+
+pub(crate) struct CommitValidationProof {
+    cut: ValidationCut,
     points: PointProofs,
     ranges: RangeProofs,
 }
 
 impl CommitValidationProof {
+    pub(crate) fn is_current(&self, state: &crate::runtime::RuntimeState) -> bool {
+        self.cut.is_current(state)
+    }
+
     pub(crate) fn read(
-        applied_sequence: u64,
+        cut: ValidationCut,
         snapshots: &HashMap<u32, Arc<ReadSnapshot>>,
         ops: &[TransactionOp],
         assertions: &[KeyAssertion],
@@ -27,7 +47,7 @@ impl CommitValidationProof {
         deadline: cntryl_midge_core::common::OperationDeadline,
     ) -> MidgeResult<Self> {
         let mut proof = Self {
-            applied_sequence,
+            cut,
             points: HashMap::new(),
             ranges: HashMap::new(),
         };
@@ -103,7 +123,7 @@ impl CommitValidationProof {
         let points = self.points.entry(cf_id).or_default();
         if !points.contains_key(key) {
             let state = Self::snapshot(snapshots, cf_id)?
-                .validation_point_state(key, self.applied_sequence)?;
+                .validation_point_state(key, self.cut.applied_sequence)?;
             points.insert(key.clone(), state);
         }
         Ok(())

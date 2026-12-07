@@ -29,6 +29,43 @@ fn provider_case_with_writers(
     hybrid_lag::run_provider_case_with_writers(ctx, scenario, mode, options, writers);
 }
 
+fn cloud_async_commit_comparison(ctx: &mut StressContext, scenario: &'static str, rows: usize) {
+    let writers = std::env::var("MIDGE_STRESS_COMPARISON_CLIENTS")
+        .map_or(1, |value| value.parse().expect("comparison client count"));
+    assert!(
+        [1, 2, 4, 8].contains(&writers),
+        "comparison needs 1, 2, 4, or 8 clients"
+    );
+    let cache = tempfile::tempdir().expect("provider lag cache");
+    let namespace = stress_scenarios::unique_namespace(scenario);
+    stress_scenarios::ensure_namespace("s3", &namespace).expect("create comparison namespace");
+    hybrid_lag::run_provider_workload(
+        ctx,
+        scenario,
+        CommitMode::CloudAsync,
+        hybrid_lag::sqrzl_options(cache.path(), &namespace),
+        hybrid_lag::WriteWorkload {
+            writers,
+            rows,
+            families: 4,
+        },
+    );
+}
+
+#[stress(tier = 5, role = "diagnostic")]
+fn tier5_sqrzl_cloud_async_commit_comparison_one_row(ctx: &mut StressContext) {
+    cloud_async_commit_comparison(ctx, "tier5_sqrzl_cloud_async_commit_comparison_one_row", 1);
+}
+
+#[stress(tier = 5, role = "diagnostic")]
+fn tier5_sqrzl_cloud_async_commit_comparison_128_rows(ctx: &mut StressContext) {
+    cloud_async_commit_comparison(
+        ctx,
+        "tier5_sqrzl_cloud_async_commit_comparison_128_rows",
+        128,
+    );
+}
+
 #[stress(tier = 5, role = "diagnostic")]
 fn tier5_sqrzl_cloud_async_commit_vs_durable_lag_1_client(ctx: &mut StressContext) {
     provider_case(

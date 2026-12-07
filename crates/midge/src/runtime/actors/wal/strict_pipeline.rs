@@ -69,12 +69,15 @@ impl WalActor {
         self.preflight_prepared_group(state, prepared)?;
         let root = self.begin_strict_writer_group(state)?;
         let prevalidated = root.is_some() || self.validate_writer_admission(state)?;
-        if self
-            .writer()
-            .is_some_and(cntryl_midge_durability::wal::WalWriter::supports_sequenced_submission)
-        {
+        if self.supports_sequenced_submission() {
             return self
-                .begin_sequenced_group_append(state, prepared, ticket, root, prevalidated)
+                .begin_sequenced_group_append(
+                    state,
+                    prepared,
+                    ticket.generation(),
+                    root,
+                    prevalidated,
+                )
                 .map(PendingStrictIo::Append);
         }
         self.append_prepared_transaction_batches(state, prepared, root.as_ref())?;

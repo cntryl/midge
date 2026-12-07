@@ -595,7 +595,7 @@ impl EventLoop {
                 continue;
             }
 
-            if let Some(retry_after) = self.state.flush_retry_deadline_timeout() {
+            if let Some(retry_after) = self.flush_retry_timeout(true) {
                 let sleep_for = deadline.remaining().min(retry_after);
                 if !sleep_for.is_zero() {
                     std::thread::sleep(sleep_for);

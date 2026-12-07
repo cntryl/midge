@@ -5,7 +5,7 @@ use super::{
     WalTransitionOperation,
 };
 use crate::runtime::state::RuntimeState;
-use crate::runtime::wal_transition::WalSyncTicket;
+use crate::runtime::wal_transition::{WalAppendTicket, WalSyncTicket};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::append_completion::{AppendResult, WalAppendPrefix};
@@ -13,11 +13,47 @@ use cntryl_midge_durability::wal::sequenced::SequencedWalUnit;
 use std::time::Instant;
 
 impl WalActor {
+    pub(crate) fn supports_sequenced_submission(&self) -> bool {
+        self.writer()
+            .is_some_and(cntryl_midge_durability::wal::WalWriter::supports_sequenced_submission)
+    }
+
+    pub(crate) fn begin_cloud_group_append(
+        &mut self,
+        state: &mut RuntimeState,
+        prepared: &[PreparedTransactionAppend],
+        ticket: &WalAppendTicket,
+    ) -> MidgeResult<PendingStrictAppend> {
+        if prepared.is_empty()
+            || prepared.iter().any(|unit| {
+                unit.effective_durability
+                    != cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
+            })
+            || ticket.segment_id() != state.wal.open_segment()
+        {
+            return Err(MidgeError::Internal(
+                "CloudAsync append does not match its admitted WAL segment and policy".into(),
+            ));
+        }
+        self.preflight_prepared_group(state, prepared)?;
+        self.begin_sequenced_group_append(state, prepared, ticket.operation_id(), None, false)
+    }
+
+    pub(crate) fn finish_cloud_group_append(
+        &mut self,
+        state: &mut RuntimeState,
+        pending: &PendingStrictAppend,
+        ticket: &WalAppendTicket,
+        completion: AppendResult,
+    ) -> MidgeResult<()> {
+        self.commit_sequenced_append(state, pending, ticket.operation_id(), completion)
+    }
+
     pub(super) fn begin_sequenced_group_append(
         &mut self,
         state: &mut RuntimeState,
         prepared: &[PreparedTransactionAppend],
-        ticket: &WalSyncTicket,
+        operation_id: u64,
         root: Option<cntryl_midge_durability::lease::WriterEffectGroup>,
         authority_prevalidated: bool,
     ) -> MidgeResult<PendingStrictAppend> {
@@ -38,7 +74,7 @@ impl WalActor {
             .map(|unit| unit.wal_batch.pending_wal_records)
             .sum();
         let expected = WalAppendPrefix {
-            barrier_id: ticket.generation(),
+            barrier_id: operation_id,
             writer_epoch: self.current_epoch,
             segment_id: state.wal.open_segment(),
             first_sequence: prepared
@@ -128,7 +164,9 @@ impl WalActor {
         ticket: &WalSyncTicket,
         completion: AppendResult,
     ) -> MidgeResult<PendingStrictSync> {
-        if let Err(error) = self.commit_sequenced_append(state, &pending, ticket, completion) {
+        if let Err(error) =
+            self.commit_sequenced_append(state, &pending, ticket.generation(), completion)
+        {
             self.fence_transition(state, format!("sequenced WAL append failed: {error}"));
             return Err(error);
         }
@@ -154,7 +192,7 @@ impl WalActor {
         &mut self,
         state: &mut RuntimeState,
         pending: &PendingStrictAppend,
-        ticket: &WalSyncTicket,
+        operation_id: u64,
         completion: AppendResult,
     ) -> MidgeResult<()> {
         let receipt = match completion {
@@ -162,7 +200,7 @@ impl WalActor {
             Err(failure) => return Err(self.settle_failed_wal_append(pending.admitted, failure)),
         };
         if receipt.prefix != pending.expected
-            || receipt.prefix.barrier_id != ticket.generation()
+            || receipt.prefix.barrier_id != operation_id
             || receipt.start_offset != pending.previous_position
             || receipt.end_offset
                 != self

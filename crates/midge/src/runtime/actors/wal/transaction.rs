@@ -138,7 +138,7 @@ impl WalActor {
         overlay: &super::StagedWriteOverlay,
         proof: Option<&super::CommitValidationProof>,
     ) -> MidgeResult<PreparedTransactionAppend> {
-        if proof.is_some_and(|proof| proof.applied_sequence != state.applied_sequence) {
+        if proof.is_some_and(|proof| !proof.is_current(state)) {
             return Err(MidgeError::Internal(
                 "detached transaction validation has a stale applied cut".into(),
             ));
@@ -348,7 +348,7 @@ impl WalActor {
                 apply_op_count,
             );
             drop(memory_growth);
-            state.applied_sequence = last_sequence;
+            state.record_applied_transaction(sequence_plan.cf_id, last_sequence);
 
             tracing::trace!(
                 txn_id = sequence_plan.txn_id,

@@ -1655,7 +1655,7 @@ fn should_not_report_local_batch_work_given_pending_cloud_async_wal() -> MidgeRe
 }
 
 #[test]
-fn should_only_coalesce_supported_local_transaction_appends() -> MidgeResult<()> {
+fn should_coalesce_only_compatible_logged_transaction_appends() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
     let actor = |directory: &str, policy, memory_mode| {
@@ -1685,6 +1685,8 @@ fn should_only_coalesce_supported_local_transaction_appends() -> MidgeResult<()>
         Some(DurabilityPolicy::Strict)
     );
     assert!(!cloud_actor.can_coalesce_transaction_append(Some(DurabilityPolicy::Batched)));
+    assert!(cloud_actor.can_coalesce_transaction_append(Some(DurabilityPolicy::CloudAsync)));
+    assert!(cloud_actor.can_coalesce_transaction_append(None));
     assert!(!memory_actor.can_coalesce_transaction_append(Some(DurabilityPolicy::Batched)));
     assert!(!memory_actor.can_coalesce_transaction_append(Some(DurabilityPolicy::Strict)));
 

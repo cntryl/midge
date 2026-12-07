@@ -64,6 +64,12 @@ impl MetadataMirrorPipeline {
             .as_ref()
             .is_some_and(|job| !job.result.is_empty() || job.worker.is_finished())
     }
+
+    pub(super) fn register_completion<'a>(&'a self, select: &mut crossbeam::channel::Select<'a>) {
+        if let Some(job) = &self.running {
+            select.recv(&job.result);
+        }
+    }
 }
 
 impl Drop for MetadataMirrorPipeline {

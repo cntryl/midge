@@ -68,6 +68,23 @@ impl WalSyncTicket {
     }
 }
 
+/// An admitted append that preserves the open segment and durability generation.
+#[derive(Debug)]
+pub(crate) struct WalAppendTicket {
+    operation_id: u64,
+    segment_id: u64,
+}
+
+impl WalAppendTicket {
+    pub(crate) fn operation_id(&self) -> u64 {
+        self.operation_id
+    }
+
+    pub(crate) fn segment_id(&self) -> u64 {
+        self.segment_id
+    }
+}
+
 /// Proof that the transition protocol installed `Sealing` and registered the
 /// segment obligation for `segment_id`.
 ///
@@ -151,6 +168,9 @@ struct SegmentObligation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WalLifecyclePhase {
     Ready,
+    Appending {
+        operation_id: u64,
+    },
     Syncing {
         generation: u64,
     },
@@ -228,6 +248,35 @@ impl WalTransitionProtocol {
         self.ensure_ready()?;
         self.phase = WalLifecyclePhase::Syncing { generation };
         Ok(WalSyncTicket { generation })
+    }
+
+    pub(crate) fn begin_append(&mut self, segment_id: u64) -> MidgeResult<WalAppendTicket> {
+        self.ensure_ready()?;
+        let operation_id = self.next_operation_id;
+        self.next_operation_id = operation_id.checked_add(1).ok_or_else(|| {
+            MidgeError::ResourceLimit("WAL append operation ids exhausted".into())
+        })?;
+        self.phase = WalLifecyclePhase::Appending { operation_id };
+        Ok(WalAppendTicket {
+            operation_id,
+            segment_id,
+        })
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // Consuming the ticket closes the linear transition.
+    pub(crate) fn finish_append(&mut self, ticket: WalAppendTicket) -> MidgeResult<()> {
+        match self.phase {
+            WalLifecyclePhase::Appending { operation_id }
+                if operation_id == ticket.operation_id =>
+            {
+                self.phase = WalLifecyclePhase::Ready;
+                Ok(())
+            }
+            _ => Err(self.phase_error(format!(
+                "WAL append operation {} cannot commit from phase {:?}",
+                ticket.operation_id, self.phase
+            ))),
+        }
     }
 
     pub(crate) fn begin_seal(

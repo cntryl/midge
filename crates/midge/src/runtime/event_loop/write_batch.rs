@@ -387,7 +387,14 @@ impl EventLoop {
                 "midge::runtime::strict_group_before_collect"
             );
         }
-        self.collect_coalesced_transaction_batch(msg_rx, max, &mut batch, collect_window);
+        let limit = if coalescing_key.durability_policy
+            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
+        {
+            max.min(EXPLICIT_TRANSACTION_COALESCE_TARGET)
+        } else {
+            max
+        };
+        self.collect_coalesced_transaction_batch(msg_rx, limit, &mut batch, collect_window);
         self.finish_coalesced_transaction_batch(batch)
     }
 
@@ -547,12 +554,11 @@ impl EventLoop {
     ) -> usize {
         let retained =
             crate::runtime::actors::wal::WalActor::prepared_retained_bytes(&batch.prepared);
-        if batch.coalescing_key.durability_policy
-            == cntryl_midge_durability::wal::DurabilityPolicy::Strict
-            && self.actors.wal_actor.supports_sync_submission()
+        let policy = batch.coalescing_key.durability_policy;
+        if self.supports_detached_commit(policy)
             && retained <= super::wal_pipeline::MAX_INFLIGHT_GROUP_BYTES
         {
-            return self.start_strict_pipeline_batch(batch, retained);
+            return self.start_wal_pipeline_batch(batch, retained, policy);
         }
         let prepared = std::mem::take(&mut batch.prepared);
         let outcome = self
@@ -571,7 +577,7 @@ impl EventLoop {
         retained: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     ) -> usize {
         let CoalescedTransactionBatch {
-            coalescing_key: _,
+            coalescing_key,
             staged_writes: _,
             staged_growth: _,
             prepared: _,
@@ -637,6 +643,15 @@ impl EventLoop {
                     touched_cfs,
                 }),
             );
+        }
+
+        if coalescing_key.durability_policy
+            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
+            && failure.is_none()
+        {
+            // A continuously queued writer must still yield at a cloud seal boundary.
+            self.drain_auto_flush_memtables();
+            self.maybe_flush_cloud_async_wal();
         }
 
         match failure {
@@ -774,7 +789,20 @@ impl EventLoop {
         touched_cfs: &[cntryl_midge_core::types::ColumnFamilyId],
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         self.check_lease_health()?;
+        self.check_cloud_wal_admission()?;
         self.ensure_l0_write_admission(touched_cfs)
+    }
+
+    fn supports_detached_commit(
+        &self,
+        policy: cntryl_midge_durability::wal::DurabilityPolicy,
+    ) -> bool {
+        use cntryl_midge_durability::wal::DurabilityPolicy;
+        match policy {
+            DurabilityPolicy::Strict => self.actors.wal_actor.supports_sync_submission(),
+            DurabilityPolicy::CloudAsync => self.actors.wal_actor.supports_sequenced_submission(),
+            _ => false,
+        }
     }
 
     fn apply_single_transaction_request(&mut self, request: ApplyTransactionRequest) {
@@ -796,16 +824,13 @@ impl EventLoop {
         let Some(request) = self.prepare_detached_validation(request) else {
             return;
         };
-        if !request.ops.is_empty()
-            && self.actors.wal_actor.supports_sync_submission()
-            && self
-                .actors
-                .wal_actor
-                .coalesced_transaction_durability(request.durability_policy)
-                == Some(cntryl_midge_durability::wal::DurabilityPolicy::Strict)
-        {
-            self.prepare_single_strict_pipeline_request(request, touched_cfs);
-            return;
+        if !request.ops.is_empty() {
+            if let Some(key) = self.transaction_coalescing_key(&request) {
+                if self.supports_detached_commit(key.durability_policy) {
+                    self.prepare_single_pipeline_request(request, touched_cfs, key);
+                    return;
+                }
+            }
         }
         let ApplyTransactionRequest {
             request_id,
@@ -842,16 +867,12 @@ impl EventLoop {
         self.finish_drained_write(request_id, result);
     }
 
-    fn prepare_single_strict_pipeline_request(
+    fn prepare_single_pipeline_request(
         &mut self,
         request: ApplyTransactionRequest,
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
+        key: TransactionCoalescingKey,
     ) {
-        let key = TransactionCoalescingKey {
-            durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::Strict,
-            has_start_sequence: request.start_sequence.is_some(),
-            conflict_policy: request.conflict_policy,
-        };
         let request_id = request.request_id;
         let prepared = self.actors.wal_actor.prepare_transaction_append_with_proof(
             &mut self.state,

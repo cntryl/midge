@@ -207,9 +207,14 @@ impl RuntimeState {
         })
     }
 
-    pub(crate) fn flush_retry_deadline_timeout(&self) -> Option<Duration> {
+    pub(crate) fn flush_retry_deadline_timeout(
+        &self,
+        eligible: impl Fn(u32, u64) -> bool,
+    ) -> Option<Duration> {
         self.immutable_flush_heads()
-            .filter(|(_, flush)| flush.phase == ImmutableFlushPhase::RetryPending)
+            .filter(|(cf, flush)| {
+                flush.phase == ImmutableFlushPhase::RetryPending && eligible(*cf, flush.flush_id)
+            })
             .filter_map(|(_, flush)| flush.retry.remaining())
             .min()
     }

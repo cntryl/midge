@@ -77,6 +77,10 @@ impl CompactionPool {
 }
 
 impl CompactionTask {
+    pub(super) fn register_completion<'a>(&'a self, select: &mut crossbeam::channel::Select<'a>) {
+        select.recv(&self.completed);
+    }
+
     pub(super) fn is_ready(&self) -> bool {
         !self.completed.is_empty()
     }

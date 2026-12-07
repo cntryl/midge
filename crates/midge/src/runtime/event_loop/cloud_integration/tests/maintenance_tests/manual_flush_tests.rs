@@ -18,19 +18,6 @@ const TEST_WAIT: Duration = Duration::from_secs(3);
 
 fn acknowledge_put(el: &mut EventLoop, cf_id: u32, request_id: u64) -> MidgeResult<u64> {
     let response = submit_acknowledge_put(el, cf_id, request_id);
-    decode_acknowledged_put(response.recv_timeout(TEST_WAIT).map_err(|error| {
-        MidgeError::Internal(format!(
-            "expected actual transaction acknowledgement: {error:?}"
-        ))
-    })?)
-}
-
-fn acknowledge_put_with_progress(
-    el: &mut EventLoop,
-    cf_id: u32,
-    request_id: u64,
-) -> MidgeResult<u64> {
-    let response = submit_acknowledge_put(el, cf_id, request_id);
     let (_, messages) = crossbeam::channel::unbounded();
     let deadline = Instant::now() + TEST_WAIT;
     loop {

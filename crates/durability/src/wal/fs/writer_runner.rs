@@ -412,6 +412,14 @@ impl WriterRunner {
         for entry in batch {
             entry.service_elapsed = elapsed;
         }
+        cntryl_midge_core::failpoints::fail_point!("midge::wal::before_append_receipt", |_| {
+            Err(WriteFailure {
+                error: cntryl_midge_core::common::MidgeError::Internal(
+                    "injected failure after physical WAL append".into(),
+                ),
+                unchanged: false,
+            })
+        });
         Ok(start_pos)
     }
 
