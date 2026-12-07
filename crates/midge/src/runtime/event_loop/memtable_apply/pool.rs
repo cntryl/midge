@@ -23,13 +23,13 @@ pub(super) struct ApplyPool {
 }
 
 impl ApplyPool {
-    pub(super) fn new() -> MidgeResult<Self> {
-        let (requests, incoming) = crossbeam::channel::bounded::<ApplyWork>(2);
+    pub(super) fn new(workers: usize) -> MidgeResult<Self> {
+        let (requests, incoming) = crossbeam::channel::bounded::<ApplyWork>(workers);
         let mut pool = Self {
             requests: Some(requests),
             workers: Vec::new(),
         };
-        for ordinal in 0..2 {
+        for ordinal in 0..workers {
             let incoming = incoming.clone();
             let gate = cntryl_midge_core::failpoints::worker_gate();
             let handle = std::thread::Builder::new()

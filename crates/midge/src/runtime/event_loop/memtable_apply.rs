@@ -29,14 +29,23 @@ struct ApplyingGroup {
     reservation: ResourceReservation,
 }
 
-#[derive(Default)]
 pub(super) struct MemtableApplyCoordinator {
+    workers: usize,
     pool: Option<ApplyPool>,
     pending: Option<ApplyingGroup>,
     terminal_prefix: bool,
 }
 
 impl MemtableApplyCoordinator {
+    pub(super) fn new(workers: usize) -> Self {
+        Self {
+            workers,
+            pool: None,
+            pending: None,
+            terminal_prefix: false,
+        }
+    }
+
     pub(super) fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -79,7 +88,7 @@ impl EventLoop {
         reservation: ResourceReservation,
     ) {
         if self.pipeline.memtable_apply.pool.is_none() {
-            match ApplyPool::new() {
+            match ApplyPool::new(self.pipeline.memtable_apply.workers) {
                 Ok(pool) => self.pipeline.memtable_apply.pool = Some(pool),
                 Err(error) => {
                     self.fail_unstarted_memtable_apply(batch, reservation, &error);

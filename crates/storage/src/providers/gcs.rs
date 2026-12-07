@@ -88,6 +88,22 @@ impl GcsProvider {
         token: String,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::with_bearer_token_workers(
+            bucket,
+            project_id,
+            token,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn with_bearer_token_workers(
+        bucket: String,
+        project_id: String,
+        token: String,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         #[cfg(test)]
         let credential = GcsCredential::BearerToken {
             token: token.clone(),
@@ -100,7 +116,7 @@ impl GcsProvider {
         drop(project_id);
         let signer: Option<Arc<dyn CloudSigner>> =
             Some(Arc::new(BearerTokenSigner::new_static(token)));
-        let executor = CloudExecutor::new(signer)?;
+        let executor = CloudExecutor::with_workers(signer, workers)?;
         let backend = Arc::new(GcsBackend::json(backend_bucket, endpoint, executor));
         Ok(Self {
             backend,
@@ -113,11 +129,12 @@ impl GcsProvider {
         })
     }
 
-    pub(crate) fn with_bearer_credential_endpoint(
+    pub(super) fn with_bearer_credential_workers(
         bucket: String,
         project_id: String,
         source: &crate::config::GcsCredentialSource,
         endpoint: Option<String>,
+        workers: usize,
     ) -> MidgeResult<Self> {
         let provider = GcsTokenProvider::from_source(source)?;
         #[cfg(test)]
@@ -132,7 +149,7 @@ impl GcsProvider {
         drop(project_id);
         let signer: Option<Arc<dyn CloudSigner>> =
             Some(Arc::new(BearerTokenSigner::new_provider(provider)));
-        let executor = CloudExecutor::new(signer)?;
+        let executor = CloudExecutor::with_workers(signer, workers)?;
         let backend = Arc::new(GcsBackend::json(backend_bucket, endpoint, executor));
         Ok(Self {
             backend,
@@ -164,6 +181,24 @@ impl GcsProvider {
         secret: String,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::with_hmac_key_xml_workers(
+            bucket,
+            project_id,
+            access_id,
+            secret,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn with_hmac_key_xml_workers(
+        bucket: String,
+        project_id: String,
+        access_id: String,
+        secret: String,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         #[cfg(test)]
         let credential = GcsCredential::HmacKey {
             access_id: access_id.clone(),
@@ -177,7 +212,7 @@ impl GcsProvider {
         drop(project_id);
         let signer: Option<Arc<dyn CloudSigner>> =
             Some(Arc::new(Goog1HmacSigner::new(access_id, secret)));
-        let executor = CloudExecutor::new(signer)?;
+        let executor = CloudExecutor::with_workers(signer, workers)?;
         let backend = Arc::new(GcsBackend::xml(backend_bucket, endpoint, executor));
         Ok(Self {
             backend,

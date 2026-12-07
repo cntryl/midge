@@ -52,14 +52,26 @@ pub(super) fn configured_lease(
     root: &Arc<dyn Fs>,
     timeout: Duration,
 ) -> Result<CreatedLease, LeaseError> {
-    if let (Storage::Cloud { topology, .. }, Some(stores)) = (opts.storage(), &opts.handoff_cloud) {
+    if let Storage::Cloud { topology, .. } = opts.storage() {
         let control = topology.control();
+        let cloud = if let Some(stores) = &opts.handoff_cloud {
+            Arc::clone(&stores.control)
+        } else {
+            providers::build_class_store_with_workers(
+                control.provider(),
+                control.prefix(),
+                timeout,
+                opts.injected_object_store(),
+                opts.provider_workers(),
+            )
+            .map_err(|error| LeaseError::IoError(format!("cloud lease backend: {error}")))?
+        };
         return Ok(cloud_lease(
             CloudLeaseConfig {
                 bucket: control.provider().bucket_or_container().into(),
                 prefix: control.prefix().into(),
             },
-            Arc::clone(&stores.control),
+            cloud,
             opts.lease_clock_skew_tolerance(),
             opts.lease_ttl(),
             &opts.lease_clock(),

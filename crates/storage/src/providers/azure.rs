@@ -183,11 +183,28 @@ impl AzureProvider {
         account_key: &str,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::with_shared_key_workers(
+            account_name,
+            container,
+            account_key,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn with_shared_key_workers(
+        account_name: String,
+        container: String,
+        account_key: &str,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         Self::with_shared_key_and_azure_endpoint(
             account_name,
             container,
             account_key,
             endpoint.map(AzureEndpoint::path_style),
+            workers,
         )
     }
 
@@ -196,6 +213,7 @@ impl AzureProvider {
         container: String,
         account_key: &str,
         endpoint: Option<AzureEndpoint>,
+        workers: usize,
     ) -> MidgeResult<Self> {
         #[cfg(test)]
         let credential = AzureCredential::SharedKey {
@@ -210,7 +228,7 @@ impl AzureProvider {
         #[cfg(not(test))]
         let backend_container = container;
         let signer = SharedKeySigner::new(backend_account_name.clone(), account_key);
-        let executor = CloudExecutor::new(Some(Arc::new(signer)))?;
+        let executor = CloudExecutor::with_workers(Some(Arc::new(signer)), workers)?;
         let backend = Arc::new(AzureBackend::new(
             backend_account_name,
             backend_container,
@@ -248,11 +266,28 @@ impl AzureProvider {
         sas_token: &str,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::with_sas_token_workers(
+            account_name,
+            container,
+            sas_token,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn with_sas_token_workers(
+        account_name: String,
+        container: String,
+        sas_token: &str,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         Self::with_sas_token_and_azure_endpoint(
             account_name,
             container,
             sas_token,
             endpoint.map(AzureEndpoint::path_style),
+            workers,
         )
     }
 
@@ -261,6 +296,7 @@ impl AzureProvider {
         container: String,
         sas_token: &str,
         endpoint: Option<AzureEndpoint>,
+        workers: usize,
     ) -> MidgeResult<Self> {
         // Normalise: strip leading '?' if present.
         let token = sas_token.strip_prefix('?').unwrap_or(sas_token).to_string();
@@ -276,7 +312,7 @@ impl AzureProvider {
         let backend_container = container.clone();
         #[cfg(not(test))]
         let backend_container = container;
-        let executor = CloudExecutor::new(None)?; // SAS goes on the URL, no signer
+        let executor = CloudExecutor::with_workers(None, workers)?; // SAS goes on the URL, no signer
         let backend = Arc::new(AzureBackend::new(
             backend_account_name,
             backend_container,
@@ -321,14 +357,37 @@ impl AzureProvider {
         Self::with_managed_identity_and_endpoint(account_name, container, client_id, None)
     }
 
+    #[cfg(test)]
     pub(super) fn with_managed_identity_and_endpoint(
         account_name: String,
         container: String,
         client_id: Option<String>,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::with_managed_identity_workers(
+            account_name,
+            container,
+            client_id,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn with_managed_identity_workers(
+        account_name: String,
+        container: String,
+        client_id: Option<String>,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         let endpoint = identity_blob_endpoint(endpoint)?;
-        Self::with_managed_identity_and_azure_endpoint(account_name, container, client_id, endpoint)
+        Self::with_managed_identity_and_azure_endpoint(
+            account_name,
+            container,
+            client_id,
+            endpoint,
+            workers,
+        )
     }
 
     fn with_managed_identity_and_azure_endpoint(
@@ -336,6 +395,7 @@ impl AzureProvider {
         container: String,
         client_id: Option<String>,
         endpoint: Option<AzureEndpoint>,
+        workers: usize,
     ) -> MidgeResult<Self> {
         // Determine client_id: explicit arg > env var > None (system-assigned)
         let effective_client_id = client_id
@@ -358,7 +418,7 @@ impl AzureProvider {
         let backend_container = container.clone();
         #[cfg(not(test))]
         let backend_container = container;
-        let executor = CloudExecutor::new(Some(signer))?;
+        let executor = CloudExecutor::with_workers(Some(signer), workers)?;
         let backend = Arc::new(AzureBackend::new(
             backend_account_name,
             backend_container,
@@ -410,9 +470,25 @@ impl AzureProvider {
         container: String,
         endpoint: Option<String>,
     ) -> MidgeResult<Self> {
+        Self::from_env_with_workers(
+            account_name,
+            container,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn from_env_with_workers(
+        account_name: String,
+        container: String,
+        endpoint: Option<String>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         // Try connection string first
         if let Ok(conn_str) = std::env::var("AZURE_STORAGE_CONNECTION_STRING") {
-            return Self::from_connection_string_and_endpoint(&conn_str, container, endpoint);
+            return Self::from_connection_string_with_workers(
+                &conn_str, container, endpoint, workers,
+            );
         }
 
         let account_name = if account_name.trim().is_empty() {
@@ -431,16 +507,16 @@ impl AzureProvider {
 
         // Try explicit storage key
         if let Ok(key) = std::env::var("AZURE_STORAGE_KEY") {
-            return Self::with_shared_key_and_endpoint(account_name, container, &key, endpoint);
+            return Self::with_shared_key_workers(account_name, container, &key, endpoint, workers);
         }
 
         // Try SAS token
         if let Ok(sas) = std::env::var("AZURE_STORAGE_SAS_TOKEN") {
-            return Self::with_sas_token_and_endpoint(account_name, container, &sas, endpoint);
+            return Self::with_sas_token_workers(account_name, container, &sas, endpoint, workers);
         }
 
         // Default to managed identity (checks AZURE_CLIENT_ID internally)
-        Self::with_managed_identity_and_endpoint(account_name, container, None, endpoint)
+        Self::with_managed_identity_workers(account_name, container, None, endpoint, workers)
     }
 
     /// Create provider from Azure Storage connection string.
@@ -451,6 +527,20 @@ impl AzureProvider {
         conn_str: &str,
         container: String,
         endpoint: Option<String>,
+    ) -> MidgeResult<Self> {
+        Self::from_connection_string_with_workers(
+            conn_str,
+            container,
+            endpoint,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn from_connection_string_with_workers(
+        conn_str: &str,
+        container: String,
+        endpoint: Option<String>,
+        workers: usize,
     ) -> MidgeResult<Self> {
         let parts = AzureConnectionString::parse(conn_str);
 
@@ -466,6 +556,7 @@ impl AzureProvider {
                 container,
                 key,
                 resolved_endpoint,
+                workers,
             );
         }
 
@@ -485,6 +576,7 @@ impl AzureProvider {
                 container,
                 sas,
                 resolved_endpoint,
+                workers,
             );
         }
 
@@ -499,6 +591,22 @@ impl AzureProvider {
         endpoint: Option<String>,
         source: crate::config::AzureCredentialSource,
     ) -> MidgeResult<Self> {
+        Self::from_lightweight_credential_with_workers(
+            account_name,
+            container,
+            endpoint,
+            source,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn from_lightweight_credential_with_workers(
+        account_name: String,
+        container: String,
+        endpoint: Option<String>,
+        source: crate::config::AzureCredentialSource,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         let endpoint = identity_blob_endpoint(endpoint)?;
         match source {
             crate::config::AzureCredentialSource::EnvironmentClientSecret => {
@@ -508,6 +616,7 @@ impl AzureProvider {
                     endpoint,
                     AzureOAuthProvider::from_environment_client_secret()?,
                     "environment-client-secret",
+                    workers,
                 )
             }
             crate::config::AzureCredentialSource::WorkloadIdentity {
@@ -520,6 +629,7 @@ impl AzureProvider {
                 endpoint,
                 AzureOAuthProvider::from_workload_identity(tenant_id, client_id, token_file)?,
                 "workload-identity",
+                workers,
             ),
             crate::config::AzureCredentialSource::LightweightDefaultChain => {
                 if AzureOAuthProvider::has_environment_client_secret() {
@@ -529,6 +639,7 @@ impl AzureProvider {
                         endpoint,
                         AzureOAuthProvider::from_environment_client_secret()?,
                         "environment-client-secret",
+                        workers,
                     );
                 }
                 if AzureOAuthProvider::has_workload_identity() {
@@ -538,6 +649,7 @@ impl AzureProvider {
                         endpoint,
                         AzureOAuthProvider::from_workload_identity(None, None, None)?,
                         "workload-identity",
+                        workers,
                     );
                 }
                 Self::with_managed_identity_and_azure_endpoint(
@@ -545,6 +657,7 @@ impl AzureProvider {
                     container,
                     None,
                     endpoint,
+                    workers,
                 )
             }
             crate::config::AzureCredentialSource::ManagedIdentity { client_id } => {
@@ -553,6 +666,7 @@ impl AzureProvider {
                     container,
                     client_id,
                     endpoint,
+                    workers,
                 )
             }
             other => Err(MidgeError::InvalidArgument(format!(
@@ -567,6 +681,7 @@ impl AzureProvider {
         endpoint: Option<AzureEndpoint>,
         provider: AzureOAuthProvider,
         source_name: &str,
+        workers: usize,
     ) -> MidgeResult<Self> {
         #[cfg(not(test))]
         tracing::trace!(source = source_name, "Azure OAuth provider configured");
@@ -581,7 +696,7 @@ impl AzureProvider {
         let backend_container = container.clone();
         #[cfg(not(test))]
         let backend_container = container;
-        let executor = CloudExecutor::new(Some(signer))?;
+        let executor = CloudExecutor::with_workers(Some(signer), workers)?;
         let backend = Arc::new(AzureBackend::new(
             backend_account_name,
             backend_container,

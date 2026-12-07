@@ -641,12 +641,56 @@ fn should_reject_conflicting_reserved_span_while_an_independent_job_publishes() 
 }
 
 #[test]
+fn should_admit_large_rewrite_when_a_sibling_uses_little_shared_memory() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange: the large job needs more than half the pool, but can share
+    // it with the second job's much smaller working set.
+    let mut fixture = ConcurrentFixture::new(1024 * 1024, false)?;
+    let value = vec![7; 256 * 1024];
+    let large = fixture.file(1, 1, b"a", &value, 1)?;
+    let small = fixture.file(3, 2, b"z", b"small", 2)?;
+    fixture.persist()?;
+    let held = HeldComputes::new();
+    fixture
+        .event_loop
+        .launch_compaction(fixture.plan(&large, 1, 2))?;
+    fixture
+        .event_loop
+        .launch_compaction(fixture.plan(&small, 3, 4))?;
+    held.enter();
+    held.enter();
+
+    // Act
+    held.release.send(()).unwrap();
+    held.release.send(()).unwrap();
+    fixture.drain();
+
+    // Assert
+    let files = &fixture.event_loop.state.manifest.files;
+    assert!(files
+        .iter()
+        .all(|file| file.name != large && file.name != small));
+    let (_, peak) = fixture
+        .event_loop
+        .actors
+        .compaction_actor
+        .shared_memory_usage();
+    assert!((512 * 1024..=1024 * 1024).contains(&peak));
+    fail::remove("midge::compaction::before_compute");
+    drop(held);
+    fixture.restart(&[(b"a", &value), (b"z", b"small")])?;
+    scenario.teardown();
+    Ok(())
+}
+
+#[test]
 fn should_retain_oversized_input_while_sibling_job_uses_the_shared_memory_pool() -> MidgeResult<()>
 {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
-    // Arrange: one complete entry exceeds its 256KiB child quota; the sibling
-    // uses the same 512KiB total pool and remains independently admissible.
+    // Arrange: merging this entry exceeds the entire 512KiB pool. The
+    // sibling uses a small working set and remains independently admissible.
     let mut fixture = ConcurrentFixture::new(512 * 1024, false)?;
     let large_value = vec![7; 256 * 1024];
     let oversized = fixture.file(1, 1, b"a", &large_value, 1)?;

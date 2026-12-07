@@ -4,17 +4,21 @@ use super::{AzureCredentialSource, CloudProviderConfig};
 use crate::cloud::CloudBackend;
 use cntryl_midge_core::{MidgeError, MidgeResult};
 
-pub(super) fn try_resolve(
+pub(super) fn try_resolve_with_workers(
     provider: &CloudProviderConfig,
+    workers: usize,
 ) -> MidgeResult<Option<Arc<dyn CloudBackend>>> {
     let CloudProviderConfig::AzureBlob(_) = provider else {
         return Ok(None);
     };
 
-    Ok(Some(resolve_azure(provider)?))
+    Ok(Some(resolve_azure(provider, workers)?))
 }
 
-fn resolve_azure(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+fn resolve_azure(
+    provider: &CloudProviderConfig,
+    workers: usize,
+) -> MidgeResult<Arc<dyn CloudBackend>> {
     let CloudProviderConfig::AzureBlob(config) = provider else {
         return Err(MidgeError::InvalidArgument(
             "expected an Azure provider".to_string(),
@@ -23,51 +27,57 @@ fn resolve_azure(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBac
 
     let provider = match &config.credential {
         AzureCredentialSource::SharedKey { account_key } => {
-            super::azure::AzureProvider::with_shared_key_and_endpoint(
+            super::azure::AzureProvider::with_shared_key_workers(
                 config.account.clone(),
                 config.container.clone(),
                 account_key,
                 config.endpoint.clone(),
+                workers,
             )?
         }
         AzureCredentialSource::SasToken { token } => {
-            super::azure::AzureProvider::with_sas_token_and_endpoint(
+            super::azure::AzureProvider::with_sas_token_workers(
                 config.account.clone(),
                 config.container.clone(),
                 token,
                 config.endpoint.clone(),
+                workers,
             )?
         }
         AzureCredentialSource::ConnectionString { connection_string } => {
-            super::azure::AzureProvider::from_connection_string_and_endpoint(
+            super::azure::AzureProvider::from_connection_string_with_workers(
                 connection_string,
                 config.container.clone(),
                 config.endpoint.clone(),
+                workers,
             )?
         }
         AzureCredentialSource::StorageEnvironment => {
-            super::azure::AzureProvider::from_env_and_endpoint(
+            super::azure::AzureProvider::from_env_with_workers(
                 config.account.clone(),
                 config.container.clone(),
                 config.endpoint.clone(),
+                workers,
             )?
         }
         AzureCredentialSource::ManagedIdentity { client_id } => {
-            super::azure::AzureProvider::with_managed_identity_and_endpoint(
+            super::azure::AzureProvider::with_managed_identity_workers(
                 config.account.clone(),
                 config.container.clone(),
                 client_id.clone(),
                 config.endpoint.clone(),
+                workers,
             )?
         }
         AzureCredentialSource::EnvironmentClientSecret
         | AzureCredentialSource::WorkloadIdentity { .. }
         | AzureCredentialSource::LightweightDefaultChain => {
-            super::azure::AzureProvider::from_lightweight_credential_source(
+            super::azure::AzureProvider::from_lightweight_credential_with_workers(
                 config.account.clone(),
                 config.container.clone(),
                 config.endpoint.clone(),
                 config.credential.clone(),
+                workers,
             )?
         }
     };
@@ -94,8 +104,8 @@ mod tests {
             .expect("Azure endpoint override");
 
         // Act
-        let secure_result = resolve_azure(&secure);
-        let insecure_result = resolve_azure(&insecure);
+        let secure_result = resolve_azure(&secure, 1);
+        let insecure_result = resolve_azure(&insecure, 1);
 
         // Assert: only the HTTPS sovereign identity endpoint resolves; the same origin over
         // plain HTTP must be rejected, proving the accept path is actually discriminating on
@@ -133,8 +143,8 @@ mod tests {
             .expect("Azure endpoint override");
 
         // Act
-        let secure_result = resolve_azure(&secure);
-        let insecure_result = resolve_azure(&insecure);
+        let secure_result = resolve_azure(&secure, 1);
+        let insecure_result = resolve_azure(&insecure, 1);
 
         // Assert: same discrimination as the managed-identity case, exercised through the
         // workload-identity branch of resolve_azure.
@@ -159,7 +169,7 @@ mod tests {
             .expect("Azure endpoint override");
 
         // Act
-        let result = resolve_azure(&provider);
+        let result = resolve_azure(&provider, 1);
 
         // Assert
         assert!(matches!(
@@ -181,7 +191,7 @@ mod tests {
             .into();
 
         // Act
-        let backend = resolve_azure(&provider).expect("shared-key HTTP endpoint must resolve");
+        let backend = resolve_azure(&provider, 1).expect("shared-key HTTP endpoint must resolve");
         let (sender, receiver) = std::sync::mpsc::channel();
         backend.submit_put("blob", b"value".to_vec(), Vec::new(), sender);
         let _ = receiver.recv_timeout(std::time::Duration::from_secs(5));

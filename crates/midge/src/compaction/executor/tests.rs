@@ -121,7 +121,10 @@ fn should_fail_partition_when_output_metadata_cannot_be_read() -> MidgeResult<()
         },
         std::path::Path::new("output"),
         None,
-        Some(usize::MAX),
+        crate::compaction::CompactionStaging {
+            output_size_limit: Some(usize::MAX),
+            ..Default::default()
+        },
         &fs,
     );
 
@@ -707,7 +710,7 @@ fn should_roll_only_after_a_written_partition_reaches_its_boundary() -> MidgeRes
         },
         1,
         &budget,
-        None,
+        crate::compaction::CompactionStaging::default(),
     )?;
     let tracker = RangeTombstoneTracker::new();
     let first = mk_version("a", 1, false, Some("first"), None);

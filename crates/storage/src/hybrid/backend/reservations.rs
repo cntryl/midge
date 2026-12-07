@@ -178,8 +178,30 @@ impl HybridStorage {
         &self,
         bytes: u64,
     ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
+        if bytes == 0 {
+            return self
+                .budget_actor
+                .lock()
+                .reserve_compaction_staging_with_token(0);
+        }
         self.observe_admission(StorageAdmissionKind::Compaction, bytes, |actor| {
             actor.reserve_compaction_staging_with_token(bytes)
+        })
+    }
+
+    /// Set the WAL growth capacity that new compaction staging must leave free.
+    pub fn set_compaction_wal_headroom(&self, bytes: u64) {
+        self.budget_actor.lock().set_compaction_wal_headroom(bytes);
+    }
+
+    /// Increase an active staging claim before writing additional local bytes.
+    pub fn grow_compaction_staging(
+        &self,
+        token: actor::StorageReservationToken,
+        required: u64,
+    ) -> Result<(), actor::ReservationResult> {
+        self.observe_admission(StorageAdmissionKind::Compaction, required, |actor| {
+            actor.grow_compaction_staging(token, required)
         })
     }
 

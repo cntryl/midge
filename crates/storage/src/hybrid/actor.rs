@@ -53,6 +53,8 @@ pub struct StorageBudgetActor {
     flush_headroom_target: u64,
     /// Compaction reservations indexed by their operation identity.
     compaction_reservations: HashMap<StorageReservationToken, CompactionReservation>,
+    /// Free space compaction staging leaves available for WAL growth.
+    compaction_wal_headroom: u64,
     /// Next opaque reservation identity.
     next_reservation_id: u64,
     /// Cloud inputs can be absent locally; only confirmed local deletion
@@ -82,6 +84,7 @@ impl StorageBudgetActor {
             flush_headroom: None,
             flush_headroom_target: 0,
             compaction_reservations: HashMap::new(),
+            compaction_wal_headroom: 0,
             next_reservation_id: 1,
             ephemeral_sst_cache: false,
             last_watermark_state: WatermarkState::Normal,
@@ -356,16 +359,16 @@ impl StorageBudgetActor {
         true
     }
 
-    /// Reserve a fixed reusable compaction staging window. Remote input size
-    /// and total output count do not contribute to resident disk usage.
+    pub(crate) fn set_compaction_wal_headroom(&mut self, bytes: u64) {
+        self.compaction_wal_headroom = bytes;
+    }
+
+    /// Reserve reusable local staging. Cloud-only inputs do not need space.
     pub(crate) fn reserve_compaction_staging_with_token(
         &mut self,
         bytes: u64,
     ) -> Result<StorageReservationToken, ReservationResult> {
-        self.resize_flush_headroom(self.flush_headroom_target)?;
-        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
-            return Err(ReservationResult::RejectNoSpace);
-        }
+        self.check_compaction_staging_growth(bytes)?;
         let token = self.next_token();
         self.disk_state.compaction_reserve =
             self.disk_state.compaction_reserve.saturating_add(bytes);
@@ -378,6 +381,44 @@ impl StorageBudgetActor {
         );
         self.check_watermarks();
         Ok(token)
+    }
+
+    /// Increase one live reservation before its owner creates more bytes.
+    pub(crate) fn grow_compaction_staging(
+        &mut self,
+        token: StorageReservationToken,
+        required: u64,
+    ) -> Result<(), ReservationResult> {
+        let reservation = self
+            .compaction_reservations
+            .get(&token)
+            .ok_or(ReservationResult::RejectNoSpace)?;
+        let additional = required.saturating_sub(reservation.estimated_output_bytes);
+        if additional > 0 {
+            self.check_compaction_staging_growth(additional)?;
+            self.compaction_reservations
+                .get_mut(&token)
+                .expect("checked compaction token remains live")
+                .estimated_output_bytes = required;
+            self.disk_state.compaction_reserve += additional;
+            self.check_watermarks();
+        }
+        Ok(())
+    }
+
+    fn check_compaction_staging_growth(&mut self, bytes: u64) -> Result<(), ReservationResult> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.resize_flush_headroom(self.flush_headroom_target)?;
+        let available = self
+            .disk_state
+            .free_bytes(self.policy.max_local_bytes)
+            .saturating_sub(self.compaction_wal_headroom);
+        if bytes > available {
+            return Err(ReservationResult::RejectNoSpace);
+        }
+        Ok(())
     }
 
     /// Plan a compaction and return the reservation that must settle it.
@@ -665,6 +706,35 @@ mod tests {
         assert!(actor.abort_compaction_for(allowed));
         actor.release_local_scratch_bytes(300);
         assert_eq!(actor.disk_state().total_committed(), 200);
+    }
+
+    #[test]
+    fn should_preserve_write_headroom_when_compaction_claims_grow() {
+        // Arrange
+        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
+        actor.enable_ephemeral_sst_cache(1_000);
+        actor.set_compaction_wal_headroom(100);
+        actor.admit_local_wal_bytes(100).unwrap();
+        actor.set_flush_headroom(100).unwrap();
+        let first = actor.reserve_compaction_staging_with_token(0).unwrap();
+        let second = actor.reserve_compaction_staging_with_token(0).unwrap();
+
+        // Act
+        actor.grow_compaction_staging(first, 300).unwrap();
+        actor.grow_compaction_staging(second, 400).unwrap();
+        let rejected = actor.grow_compaction_staging(second, 401);
+
+        // Assert
+        assert_eq!(rejected, Err(ReservationResult::RejectNoSpace));
+        assert_eq!(actor.disk_state().compaction_reserve, 700);
+        assert_eq!(actor.usage_snapshot().flush_headroom_reserved_bytes, 100);
+        actor
+            .admit_local_wal_bytes(100)
+            .expect("preserved WAL headroom");
+        assert!(actor.abort_compaction_for(first));
+        actor.grow_compaction_staging(second, 600).unwrap();
+        assert_eq!(actor.disk_state().compaction_reserve, 600);
+        assert_eq!(actor.disk_state().total_committed(), 900);
     }
 
     #[test]

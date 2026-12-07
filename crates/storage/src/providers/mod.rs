@@ -406,6 +406,14 @@ use crate::config::{GcsApiStyle, GcsCredentialSource};
 pub(crate) fn build_cloud_backend(
     provider: &CloudProviderConfig,
 ) -> MidgeResult<Arc<dyn CloudBackend>> {
+    build_cloud_backend_with_workers(provider, crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS)
+}
+
+#[cfg(feature = "cloud-common")]
+fn build_cloud_backend_with_workers(
+    provider: &CloudProviderConfig,
+    workers: usize,
+) -> MidgeResult<Arc<dyn CloudBackend>> {
     #[cfg(any(
         feature = "cloud-aws",
         feature = "cloud-azure",
@@ -414,7 +422,7 @@ pub(crate) fn build_cloud_backend(
     ))]
     validate_cloud_provider_config(provider)?;
 
-    factory::CloudProviderFactory::build_backend(provider)
+    factory::CloudProviderFactory::build_backend_with_workers(provider, workers)
 }
 
 #[cfg(any(
@@ -572,13 +580,36 @@ pub fn build_class_store(
     timeout: std::time::Duration,
     injected: Option<Arc<dyn CloudBackend>>,
 ) -> MidgeResult<Arc<CloudStorage>> {
+    build_class_store_with_workers(provider, prefix, timeout, injected, 4)
+}
+
+pub fn build_class_store_with_workers(
+    provider: &CloudProviderConfig,
+    prefix: &str,
+    timeout: std::time::Duration,
+    injected: Option<Arc<dyn CloudBackend>>,
+    workers: usize,
+) -> MidgeResult<Arc<CloudStorage>> {
     match injected {
         Some(backend) => Ok(Arc::new(CloudStorage::new_with_timeout(
             backend,
             validated_cloud_prefix(prefix)?,
             timeout,
         ))),
-        None => build_cloud_storage_with_timeout(provider, prefix, timeout),
+        #[cfg(feature = "cloud-common")]
+        None => {
+            let namespace = validated_cloud_prefix(prefix)?;
+            let backend = build_cloud_backend_with_workers(provider, workers)?;
+            backend.set_request_timeout(timeout);
+            Ok(Arc::new(CloudStorage::new_with_timeout(
+                backend, namespace, timeout,
+            )))
+        }
+        #[cfg(not(feature = "cloud-common"))]
+        None => {
+            let _ = workers;
+            build_cloud_storage_with_timeout(provider, prefix, timeout)
+        }
     }
 }
 

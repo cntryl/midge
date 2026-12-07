@@ -15,7 +15,7 @@ impl EventLoop {
             .hybrid_storage
             .as_ref()
             .filter(|storage| storage.ephemeral_sst_cache_enabled())
-            // The other half remains available to compaction staging.
+            // Leave room for the WAL and concurrent local staging.
             .map(|storage| storage.budget_snapshot().max_local_bytes / 2)
     }
 

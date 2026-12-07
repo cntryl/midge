@@ -69,8 +69,7 @@ impl EventLoop {
         plan: crate::compaction::CompactionPlan,
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        self.available_compaction_memory()?;
-        let memory_limit = self.actors.compaction_actor.memory_limit_for_plan(&plan);
+        let memory_limit = self.available_compaction_memory()?;
         let mut plan = self.assign_compaction_output_sequence_within(plan, manual_deadline)?;
         plan.snapshot_horizon = self.state.oldest_active_snapshot_sequence();
         let grandparent_level = plan.target_level.saturating_add(1);
@@ -733,8 +732,16 @@ impl CompactionCoordinator {
                 .compaction_actor
                 .settle_compaction_error_reservation(hybrid.as_ref(), token, Some(&error));
         }
-        let completion_error = error.replay();
-        Self::complete_pending_waits(event_loop, false, Some(&completion_error));
+        if matches!(
+            error,
+            MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
+        ) {
+            // Report admission pressure before another accepted job or name
+            // reservation can cause CompactAll to retry until its deadline.
+            Self::fail_pending_compaction_waits(event_loop, &error);
+        } else {
+            Self::complete_pending_waits(event_loop, false, Some(&error));
+        }
         event_loop.drain_auto_flush_memtables();
         event_loop.wake_write_stall_waiters();
     }

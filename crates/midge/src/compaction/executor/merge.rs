@@ -1,5 +1,5 @@
 use super::{ensure_compaction_not_aborted, CompactionVersion};
-use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::{MidgeError, MidgeResult};
 #[cfg(test)]
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
@@ -474,6 +474,7 @@ pub(crate) fn merge_repair_inputs_to_run(
     budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     byte_limit: usize,
     abort_check: Option<&dyn Fn() -> bool>,
+    staging: crate::compaction::CompactionStaging<'_>,
 ) -> MidgeResult<()> {
     let inputs =
         collect_compaction_stream_inputs(sst_factory, sources, &[], 1, true, budget, abort_check)?;
@@ -491,6 +492,9 @@ pub(crate) fn merge_repair_inputs_to_run(
             ensure_compaction_not_aborted(abort_check)?;
         }
         seen = seen.saturating_add(1);
+        if staging.reserve.is_some() {
+            staging.reserve_output(repair_run_size_after(&*writer, &event)?)?;
+        }
         match event {
             CompactionEvent::Version(version) => writer.add_sorted_with_meta(
                 &version.key,
@@ -523,5 +527,31 @@ pub(crate) fn merge_repair_inputs_to_run(
         ));
     }
     ensure_compaction_not_aborted(abort_check)?;
+    if staging.reserve.is_some() {
+        staging.reserve_output(writer.encoded_size_upper_bound().ok_or_else(|| {
+            MidgeError::ResourceLimit("repair writer cannot bound its local output".into())
+        })?)?;
+    }
     writer.finish_to_path(path)
+}
+
+fn repair_run_size_after(
+    writer: &dyn cntryl_midge_table::sst::traits::DynSstWriter,
+    event: &CompactionEvent,
+) -> MidgeResult<usize> {
+    let size = match event {
+        CompactionEvent::Version(version) => writer
+            .encoded_size_upper_bound_after_sorted_entry(&version.key, version.value.as_deref()),
+        CompactionEvent::RangeStart(range) => writer.encoded_size_upper_bound().and_then(|size| {
+            writer
+                .additional_range_tombstone_size_upper_bound(&range.start, &range.end)
+                .map(|growth| size.saturating_add(growth))
+        }),
+        CompactionEvent::RangeEnd(_) | CompactionEvent::Boundary(_) => {
+            writer.encoded_size_upper_bound()
+        }
+    };
+    size.ok_or_else(|| {
+        MidgeError::ResourceLimit("repair writer cannot bound its next local output".into())
+    })
 }

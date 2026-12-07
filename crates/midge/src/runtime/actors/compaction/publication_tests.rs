@@ -719,6 +719,7 @@ fn should_roll_over_remote_compaction_outputs_to_leave_room_for_upload_workspace
         let prepared = PreparedCompactionOutputs::default();
         let compaction_storage: Arc<dyn CompactionStorage> = hybrid.clone();
         let grandparent_overlap_rolls = Arc::new(std::sync::atomic::AtomicU64::default());
+        let staging_token = ephemeral.then(|| compaction_storage.open_staging().unwrap());
 
         // Act
         let outputs = CompactionJobActor::execute_with_storage(
@@ -733,6 +734,7 @@ fn should_roll_over_remote_compaction_outputs_to_leave_room_for_upload_workspace
                 manual_deadline: None,
                 budget: None,
                 grandparent_overlap_rolls: &grandparent_overlap_rolls,
+                staging_token,
             },
         )?;
 

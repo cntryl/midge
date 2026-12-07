@@ -54,11 +54,12 @@ impl StartupEpochFloor {
                 let wal = if let Some(stores) = &opts.handoff_cloud {
                     Arc::clone(&stores.wal)
                 } else {
-                    cntryl_midge_storage::providers::build_class_store(
+                    cntryl_midge_storage::providers::build_class_store_with_workers(
                         topology.wal().provider(),
                         topology.wal().prefix(),
                         opts.storage_io_timeout(),
                         opts.injected_object_store(),
+                        opts.provider_workers(),
                     )?
                 };
                 let wal = scope.map_or_else(

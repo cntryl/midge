@@ -199,9 +199,10 @@ impl RuntimeRecoveryMaterialization {
 
         materialized.state.replay_intent_log()?;
         if let Some(store) = materialized.sst_inventory.clone() {
-            CloudStartupRecovery::validate_manifest_ssts_in_store(
+            CloudStartupRecovery::validate_manifest_ssts_with_probes(
                 &mut materialized.state,
                 store.as_ref(),
+                materialized.runtime_config.startup_sst_probes,
             )?;
         }
         if let Some(metadata_storage) = materialized.cloud_metadata_storage_for_mirror.as_deref() {

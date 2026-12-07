@@ -444,17 +444,25 @@ impl CloudStartupRecovery {
     /// Check every manifest SST against the object store by size alone.
     /// SST metadata and data blocks are checked when a reader requests them;
     /// ordinary startup must not scan or copy the object-store dataset.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn validate_manifest_ssts_in_store(
         state: &mut RuntimeState,
         store: &dyn cntryl_midge_storage::inventory::ObjectInventory,
     ) -> MidgeResult<()> {
-        const INVENTORY_CONCURRENCY: usize = 32;
+        Self::validate_manifest_ssts_with_probes(state, store, 32)
+    }
+
+    pub(crate) fn validate_manifest_ssts_with_probes(
+        state: &mut RuntimeState,
+        store: &dyn cntryl_midge_storage::inventory::ObjectInventory,
+        probes: usize,
+    ) -> MidgeResult<()> {
         let files = state.manifest.files.clone();
         let scope = state.startup_scope.clone();
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let (completed, results) = std::sync::mpsc::sync_channel(INVENTORY_CONCURRENCY);
+        let (completed, results) = std::sync::mpsc::sync_channel(probes);
         std::thread::scope(|workers| {
-            for _ in 0..files.len().min(INVENTORY_CONCURRENCY) {
+            for _ in 0..files.len().min(probes) {
                 let completed = completed.clone();
                 let files = &files;
                 let scope = scope.as_ref();

@@ -4,22 +4,36 @@ use super::{CloudProviderConfig, S3CredentialSource};
 use crate::cloud::CloudBackend;
 use cntryl_midge_core::{MidgeError, MidgeResult};
 
+#[cfg(any(test, feature = "internal-testing"))]
 pub fn try_resolve(provider: &CloudProviderConfig) -> MidgeResult<Option<Arc<dyn CloudBackend>>> {
+    try_resolve_with_workers(provider, crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS)
+}
+
+pub fn try_resolve_with_workers(
+    provider: &CloudProviderConfig,
+    workers: usize,
+) -> MidgeResult<Option<Arc<dyn CloudBackend>>> {
     match provider {
         CloudProviderConfig::AwsS3(_)
         | CloudProviderConfig::S3Compatible(_)
-        | CloudProviderConfig::OciObjectStorage(_) => Ok(Some(resolve_s3_family(provider)?)),
+        | CloudProviderConfig::OciObjectStorage(_) => {
+            Ok(Some(resolve_s3_family(provider, workers)?))
+        }
         CloudProviderConfig::AzureBlob(_) | CloudProviderConfig::Gcs(_) => Ok(None),
     }
 }
 
-fn resolve_s3_family(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+fn resolve_s3_family(
+    provider: &CloudProviderConfig,
+    workers: usize,
+) -> MidgeResult<Arc<dyn CloudBackend>> {
     match provider {
         CloudProviderConfig::AwsS3(config) => match &config.credentials {
             S3CredentialSource::AwsDefaultChain => {
-                let provider = super::s3::S3Provider::aws_default(
+                let provider = super::s3::S3Provider::aws_default_with_workers(
                     config.bucket.clone(),
                     config.region.clone(),
+                    workers,
                 )?;
                 Ok(provider.backend())
             }
@@ -27,10 +41,11 @@ fn resolve_s3_family(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn Clou
             | S3CredentialSource::Environment
             | S3CredentialSource::SharedProfile { .. } => {
                 let creds = resolve_s3_credentials(&config.credentials, &config.region, true)?;
-                let provider = super::s3::S3Provider::aws(
+                let provider = super::s3::S3Provider::aws_with_workers(
                     config.bucket.clone(),
                     config.region.clone(),
                     creds,
+                    workers,
                 )?;
                 Ok(provider.backend())
             }
@@ -44,7 +59,7 @@ fn resolve_s3_family(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn Clou
                 config.path_style,
             )
             .with_checksum_receipts(config.checksum_receipts);
-            let provider = super::s3::S3Provider::custom_with_credentials(config, creds)?;
+            let provider = super::s3::S3Provider::custom_with_credentials(config, creds, workers)?;
             Ok(provider.backend())
         }
         CloudProviderConfig::OciObjectStorage(config) => {
@@ -56,7 +71,7 @@ fn resolve_s3_family(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn Clou
                 true,
             )
             .with_checksum_receipts(config.checksum_receipts);
-            Ok(super::s3::S3Provider::custom_with_credentials(s3, credentials)?.backend())
+            Ok(super::s3::S3Provider::custom_with_credentials(s3, credentials, workers)?.backend())
         }
         CloudProviderConfig::AzureBlob(_) | CloudProviderConfig::Gcs(_) => Err(
             MidgeError::InvalidArgument("expected an S3-family provider".to_string()),

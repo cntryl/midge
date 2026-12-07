@@ -86,6 +86,7 @@ impl RepairScratch {
         fan_in: usize,
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
         abort_check: Option<&dyn Fn() -> bool>,
+        staging: super::CompactionStaging<'_>,
     ) -> MidgeResult<Vec<String>> {
         if fan_in < 2 {
             return Err(MidgeError::ResourceLimit(
@@ -115,6 +116,10 @@ impl RepairScratch {
                     budget,
                     self.admitted_bytes.saturating_sub(self.used_bytes),
                     abort_check,
+                    super::CompactionStaging {
+                        resident_scratch: self.used_bytes,
+                        ..staging
+                    },
                 )?;
                 let size = self.fs.metadata(&key).map_err(FsError::into_midge)?.len;
                 let size = usize::try_from(size).map_err(|_| {
@@ -136,6 +141,10 @@ impl RepairScratch {
             runs = next;
         }
         Ok(runs)
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes
     }
 
     fn retire_consumed(&mut self, inputs: &[String]) -> MidgeResult<()> {
