@@ -7,7 +7,9 @@
 //! - Oracle Cloud Infrastructure (OCI S3 compatibility)
 //! - Any other S3-compatible service
 
-use super::super::cloud::{CloudBackend, CloudExecutor, CloudRequest, CloudResponse, CloudSigner};
+use super::super::cloud::{
+    CloudBackend, CloudExecutor, CloudRequest, CloudRequestOptions, CloudResponse, CloudSigner,
+};
 use super::super::cloud::{CloudCallback, CloudError, CloudEvent, CloudOutcome};
 use super::rest::{
     conditional_range_request, current_unix_secs, finish_paged_list, map_response,
@@ -20,6 +22,7 @@ use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
 };
 use chrono::Utc;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::{MidgeError, MidgeResult};
 use hex;
 use hmac::{Hmac, KeyInit, Mac};
@@ -1156,68 +1159,77 @@ impl S3Backend {
     fn submit_get_request(
         &self,
         key: &str,
-        timeout: Option<std::time::Duration>,
         headers: Vec<(String, String)>,
+        timeout: Option<std::time::Duration>,
+        include_metadata: bool,
+        reservation: Option<Arc<ResourceReservation>>,
         callback: CloudCallback,
     ) {
         let conditional_read = super::rest::has_read_precondition(&headers);
         let key = key.to_string();
-        let url = self.object_url(&key);
-        let mut request = CloudRequest::new(Method::GET, url);
+        let mut request =
+            CloudRequest::new(Method::GET, self.object_url(&key)).with_reservation(reservation);
         request.timeout = timeout;
-        let Some(request) = Self::read_request_headers(request, headers, &key, false, &callback)
+        let Some(request) =
+            Self::read_request_headers(request, headers, &key, include_metadata, &callback)
         else {
             return;
         };
-        let mapper = move |ctx: String, result: MidgeResult<CloudResponse>| CloudEvent::Get {
-            key: ctx,
-            result: map_response(
-                result,
-                |status| status == 200,
-                |resp| Ok(resp.body),
-                |resp| s3_response_error(resp, "S3 GET", conditional_read),
-            ),
+        let mapper = move |key: String, result: MidgeResult<CloudResponse>| {
+            let error =
+                |response: &CloudResponse| s3_response_error(response, "S3 GET", conditional_read);
+            if include_metadata {
+                CloudEvent::GetWithMetadata {
+                    key,
+                    result: map_response(
+                        result,
+                        |status| status == 200,
+                        |resp| {
+                            object_metadata_from_response(
+                                &resp,
+                                Some(u64::try_from(resp.body.len()).unwrap_or(u64::MAX)),
+                                "S3",
+                            )
+                            .map(|metadata| (resp.body, metadata))
+                        },
+                        error,
+                    ),
+                }
+            } else {
+                CloudEvent::Get {
+                    key,
+                    result: map_response(
+                        result,
+                        |status| status == 200,
+                        |resp| Ok(resp.body),
+                        error,
+                    ),
+                }
+            }
         };
-        self.executor.spawn_request(request, key, callback, mapper);
-    }
-
-    fn submit_get_with_metadata_request(
-        &self,
-        key: &str,
-        timeout: Option<std::time::Duration>,
-        headers: Vec<(String, String)>,
-        callback: CloudCallback,
-    ) {
-        let conditional_read = super::rest::has_read_precondition(&headers);
-        let key = key.to_string();
-        let mut request = CloudRequest::new(Method::GET, self.object_url(&key));
-        request.timeout = timeout;
-        let Some(request) = Self::read_request_headers(request, headers, &key, true, &callback)
-        else {
-            return;
-        };
-        let mapper =
-            move |ctx: String, result: MidgeResult<CloudResponse>| CloudEvent::GetWithMetadata {
-                key: ctx,
-                result: map_response(
-                    result,
-                    |status| status == 200,
-                    |resp| {
-                        object_metadata_from_response(
-                            &resp,
-                            Some(u64::try_from(resp.body.len()).unwrap_or(u64::MAX)),
-                            "S3",
-                        )
-                        .map(|metadata| (resp.body, metadata))
-                    },
-                    |resp| s3_response_error(resp, "S3 GET", conditional_read),
-                ),
-            };
         self.executor.spawn_request(request, key, callback, mapper);
     }
 }
 
 impl crate::cloud::CloudReadCapability for S3Backend {
+    fn submit_get_with_request(
+        &self,
+        key: &str,
+        include_metadata: bool,
+        options: CloudRequestOptions,
+        callback: CloudCallback,
+    ) {
+        let timeout = options.timeout();
+        self.submit_get_request(
+            key,
+            options.headers,
+            timeout,
+            include_metadata,
+            options.reservation,
+            callback,
+        );
+    }
+
     fn submit_get_with_headers(
         &self,
         key: &str,
@@ -1226,15 +1238,11 @@ impl crate::cloud::CloudReadCapability for S3Backend {
         include_metadata: bool,
         callback: CloudCallback,
     ) {
-        if include_metadata {
-            self.submit_get_with_metadata_request(key, timeout, headers, callback);
-        } else {
-            self.submit_get_request(key, timeout, headers, callback);
-        }
+        self.submit_get_request(key, headers, timeout, include_metadata, None, callback);
     }
 
     fn submit_get(&self, key: &str, callback: CloudCallback) {
-        self.submit_get_request(key, None, Vec::new(), callback);
+        self.submit_get_with_headers(key, Vec::new(), None, false, callback);
     }
 
     fn submit_get_with_timeout(
@@ -1243,11 +1251,11 @@ impl crate::cloud::CloudReadCapability for S3Backend {
         timeout: std::time::Duration,
         callback: CloudCallback,
     ) {
-        self.submit_get_request(key, Some(timeout), Vec::new(), callback);
+        self.submit_get_with_headers(key, Vec::new(), Some(timeout), false, callback);
     }
 
     fn submit_get_with_metadata(&self, key: &str, callback: CloudCallback) {
-        self.submit_get_with_metadata_request(key, None, Vec::new(), callback);
+        self.submit_get_with_headers(key, Vec::new(), None, true, callback);
     }
 
     fn submit_get_with_metadata_with_timeout(
@@ -1256,7 +1264,7 @@ impl crate::cloud::CloudReadCapability for S3Backend {
         timeout: std::time::Duration,
         callback: CloudCallback,
     ) {
-        self.submit_get_with_metadata_request(key, Some(timeout), Vec::new(), callback);
+        self.submit_get_with_headers(key, Vec::new(), Some(timeout), true, callback);
     }
 
     fn submit_get_range_with_identity(
@@ -2526,6 +2534,43 @@ mod tests {
                 if message.contains("AccessDenied")
         ));
         assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn should_read_s3_manifest_when_other_work_holds_the_remaining_pool() {
+        use crate::cloud::CloudReadOptions;
+        use cntryl_midge_core::common::resource_budget::ResourceBudget;
+
+        // Arrange
+        let bytes = b"published manifest";
+        let server = spawn_recording_http_server(Vec::new(), bytes.to_vec());
+        let backend = recording_backend(server.endpoint.clone());
+        let memory = ResourceBudget::new(128 * 1024).with_contention_errors();
+        let manifest = memory.reserve(4096, "admitted manifest readback").unwrap();
+        let _compaction = memory
+            .reserve(memory.limit() - manifest.bytes(), "concurrent compaction")
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        // Act
+        backend.read(
+            "manifest/123",
+            CloudReadOptions::default().with_request_options(
+                CloudRequestOptions::default().with_reservation(Some(Arc::new(manifest))),
+            ),
+            sender,
+        );
+        let event = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("receive S3 manifest readback");
+
+        // Assert
+        assert!(
+            matches!(&event, CloudEvent::Get { key, result: Ok(body) }
+                if key == "manifest/123" && body == bytes),
+            "expected exact manifest readback, got {event:?}"
+        );
+        assert_eq!(server.finish().method, "GET");
     }
 
     #[test]
