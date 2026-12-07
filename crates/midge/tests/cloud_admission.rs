@@ -535,31 +535,36 @@ mod cloud_many_families {
     //! Shared staging must keep accepted work flushable across small column families.
 
     use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
-    use std::path::Path;
-    use std::time::Duration;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
-    fn file_bytes(path: &Path) -> u64 {
+    fn collect_file_sizes(path: &Path, files: &mut BTreeMap<PathBuf, u64>) {
         let entries = match std::fs::read_dir(path) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => panic!("observe file bytes in {}: {error}", path.display()),
         };
-        entries
-            .map(|entry| {
-                let entry = entry.expect("observed directory entry");
-                let path = entry.path();
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
-                    Err(error) => panic!("observe {}: {error}", path.display()),
-                };
-                if metadata.is_dir() {
-                    file_bytes(&path)
-                } else {
-                    metadata.len()
-                }
-            })
-            .sum()
+        for entry in entries {
+            let entry = entry.expect("observed directory entry");
+            let path = entry.path();
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("observe {}: {error}", path.display()),
+            };
+            if metadata.is_dir() {
+                collect_file_sizes(&path, files);
+            } else {
+                files.insert(path, metadata.len());
+            }
+        }
+    }
+
+    fn file_bytes(path: &Path) -> u64 {
+        let mut files = BTreeMap::new();
+        collect_file_sizes(path, &mut files);
+        files.values().sum()
     }
 
     fn working_bytes(path: &Path) -> u64 {
@@ -567,6 +572,30 @@ mod cloud_many_families {
             .iter()
             .map(|name| file_bytes(&path.join(name)))
             .sum()
+    }
+
+    fn stable_working_bytes(path: &Path) -> u64 {
+        let scan = || {
+            let mut files = BTreeMap::new();
+            for directory in ["wal", "sst", "staging"] {
+                collect_file_sizes(&path.join(directory), &mut files);
+            }
+            files
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut previous = scan();
+        loop {
+            let current = scan();
+            if previous == current {
+                return current.values().sum();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "working files remained in motion"
+            );
+            previous = current;
+            std::thread::yield_now();
+        }
     }
 
     fn capture_lease_diagnostics() {
@@ -604,6 +633,7 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(db_path, "bucket", "many-small-families")
             .local_storage_budget(limit)
+            .flush_concurrency(2)
             .background_compaction(false)
             .build()
             .expect("options");
@@ -661,10 +691,16 @@ mod cloud_many_families {
                 committed,
                 "family {index} must make progress after flushing accepted work"
             );
-            assert!(
-                working_bytes(directory.path()) <= limit,
-                "physical working files must stay inside shared budget"
-            );
+            let observed_bytes = working_bytes(directory.path());
+            if observed_bytes > limit {
+                // WAL retirement can return space to a flush while an
+                // unlocked directory walk still includes the retired bytes.
+                let stable_bytes = stable_working_bytes(directory.path());
+                assert!(
+                    stable_bytes <= limit,
+                    "physical working files at family {index} exceeded budget: {stable_bytes} > {limit}; initial scan {observed_bytes}"
+                );
+            }
         }
         for family in &families {
             engine.flush_cf(family).expect("flush accepted family");
