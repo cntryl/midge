@@ -228,6 +228,7 @@ impl PublishedObject<'_> {
         let mut entries = catalog.entries().iter();
         let concurrency = entries.len().min(HEAD_CONCURRENCY);
         let mut sources = BTreeMap::new();
+        let gate = cntryl_midge_core::failpoints::worker_gate();
         std::thread::scope(|threads| {
             let (jobs, requests) = crossbeam::channel::bounded::<(
                 &CatalogEntry,
@@ -236,9 +237,11 @@ impl PublishedObject<'_> {
             for _ in 0..concurrency {
                 let requests = requests.clone();
                 std::thread::Builder::new().spawn_scoped(threads, move || {
-                    for (entry, complete) in requests {
-                        let _ = complete.send(self.head(entry));
-                    }
+                    gate.run(|| {
+                        for (entry, complete) in requests {
+                            let _ = complete.send(self.head(entry));
+                        }
+                    });
                 })?;
             }
             drop(requests);
