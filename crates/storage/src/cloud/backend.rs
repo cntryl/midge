@@ -327,20 +327,30 @@ pub trait CloudReadCapability: Send + Sync {
             return;
         }
 
-        let Some(callback) = retain_read_callback(
-            key,
-            options.include_metadata,
-            options.request.reservation.take(),
-            callback,
-        ) else {
+        self.submit_get_with_request(key, options.include_metadata, options.request, callback);
+    }
+
+    /// Whole-object read with the caller's deadline and buffer reservation.
+    /// An override that submits directly must hold the reservation until
+    /// the physical read completes, even if the caller stops waiting.
+    fn submit_get_with_request(
+        &self,
+        key: &str,
+        include_metadata: bool,
+        mut request: CloudRequestOptions,
+        callback: CloudCallback,
+    ) {
+        let Some(callback) =
+            retain_read_callback(key, include_metadata, request.reservation.take(), callback)
+        else {
             return;
         };
 
-        let request_timeout = options.request.timeout();
+        let request_timeout = request.timeout();
         if request_timeout.is_some_and(|timeout| timeout.is_zero()) {
             let _ = callback.send(read_failure_event(
                 key,
-                options.include_metadata,
+                include_metadata,
                 operation_timeout_error("GET admission"),
             ));
             return;
@@ -348,9 +358,9 @@ pub trait CloudReadCapability: Send + Sync {
 
         self.submit_get_with_headers(
             key,
-            options.request.headers,
+            request.headers,
             request_timeout,
-            options.include_metadata,
+            include_metadata,
             callback,
         );
     }
