@@ -76,37 +76,6 @@ impl RuntimeRecoveryMaterialization {
 
     /// Bytes held by every file below `directory` in `root`; a missing
     /// directory holds none.
-    pub(super) fn local_directory_bytes_within(
-        root: &dyn cntryl_midge_core::io::Fs,
-        directory: &str,
-        scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<u64> {
-        check_scope(scope, "startup storage accounting")?;
-        let path = cntryl_midge_core::io::FsPath::new(directory);
-        if !root.exists(&path).map_err(FsError::into_midge)? {
-            return Ok(0);
-        }
-        let mut total = 0_u64;
-        for entry in root.list_dir(&path).map_err(FsError::into_midge)? {
-            check_scope(scope, "startup storage accounting entry")?;
-            let child = format!("{directory}/{}", entry.name);
-            let bytes = if entry.is_dir {
-                Self::local_directory_bytes_within(root, &child, scope)?
-            } else {
-                root.metadata(&cntryl_midge_core::io::FsPath::new(&child))
-                    .map_err(FsError::into_midge)?
-                    .len
-            };
-            total = total.checked_add(bytes).ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
-                    "local storage accounting overflow".into(),
-                )
-            })?;
-        }
-        check_scope(scope, "startup storage accounting completion")?;
-        Ok(total)
-    }
-
     fn prepare_storage_for_wal_replay(
         materialized: &mut RuntimeStorageMaterialization,
     ) -> MidgeResult<()> {
@@ -257,10 +226,6 @@ impl RuntimeRecoveryMaterialization {
             recovered_cf_metas,
         })
     }
-}
-
-fn check_scope(scope: Option<&DeadlineScope>, context: &str) -> MidgeResult<()> {
-    scope.map_or(Ok(()), |scope| scope.check(context))
 }
 
 fn reconcile_cloud_ddl_within(

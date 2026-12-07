@@ -87,12 +87,38 @@ impl HybridStorage {
         self.emit_reservation_result(actor::ReservationResult::Ok);
     }
 
-    /// Settle a successful append to its measured physical growth. This is
-    /// ordinary accounting and does not emit a backpressure event per write.
+    /// Release the part of a WAL write's charge that is no longer on disk.
+    /// Ordinary accounting does not emit a backpressure event per write.
     pub fn settle_local_wal_admission(&self, admitted: u64, actual: u64) {
         self.budget_actor
             .lock()
             .release_local_wal_bytes(admitted.saturating_sub(actual));
+    }
+
+    /// Reserve room for WAL rotation and journal updates while serving writes.
+    pub fn set_wal_control_headroom(&self, bytes: u64) {
+        self.budget_actor.lock().set_wal_control_headroom(bytes);
+    }
+
+    pub fn wal_control_headroom(&self) -> u64 {
+        self.budget_actor.lock().wal_control_headroom()
+    }
+
+    /// Charge segment headers, footers and journal files before writing them.
+    pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
+        self.observe_admission(StorageAdmissionKind::Wal, bytes, |actor| {
+            actor.admit_wal_control_bytes(bytes)
+        })
+        .map_err(|_| {
+            cntryl_midge_core::MidgeError::NoSpace(
+                "ephemeral local disk budget cannot advance WAL history".into(),
+            )
+        })
+    }
+
+    /// Refresh WAL bytes after startup finishes mutating files and before admission begins.
+    pub fn reconcile_wal_bytes(&self, bytes: u64) {
+        self.budget_actor.lock().reconcile_wal_bytes(bytes);
     }
 
     /// Configure an engine whose reads can fetch missing SST blocks from

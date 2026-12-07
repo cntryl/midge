@@ -20,10 +20,11 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions, ReadFs};
 use cntryl_midge_durability::lease::LeaderStore;
 use cntryl_midge_durability::wal::format::{
-    holds_no_records, ChainLink, SealedFacts, SegmentHeader, SegmentScan,
+    holds_no_records, ChainLink, SealedFacts, SegmentHeader, SegmentScan, HEADER_LEN,
 };
 use cntryl_midge_durability::wal::ledger::{HolderId, LedgerEdit, OpenFacts, SegmentId, WalLedger};
 use cntryl_midge_durability::wal::ledger_store::{LedgerStore, LEDGER_FILE};
+use cntryl_midge_storage::HybridStorage;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +89,8 @@ fn with_writer_fence<T>(
 
 /// Where a [`WalHistory`] persists its ledger edits.
 pub(crate) trait LedgerJournal: Send {
+    fn set_storage_budget(&mut self, _storage: Arc<HybridStorage>) {}
+
     fn sync_counts(&self) -> cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot {
         cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot::default()
     }
@@ -103,6 +106,10 @@ pub(crate) trait LedgerJournal: Send {
 }
 
 impl LedgerJournal for LedgerStore {
+    fn set_storage_budget(&mut self, storage: Arc<HybridStorage>) {
+        LedgerStore::set_storage_budget(self, storage);
+    }
+
     fn sync_counts(&self) -> cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot {
         LedgerStore::sync_counts(self)
     }
@@ -149,6 +156,7 @@ pub(crate) struct WalHistory {
     journal: Box<dyn LedgerJournal>,
     epoch: u64,
     fence: Option<WalHistoryFence>,
+    storage_budget: Option<Arc<HybridStorage>>,
 }
 
 impl std::fmt::Debug for WalHistory {
@@ -264,6 +272,7 @@ impl WalHistory {
             journal: Box::new(store),
             epoch,
             fence,
+            storage_budget: None,
         };
         history.sweep_orphans()?;
         Ok(Some(history))
@@ -358,6 +367,7 @@ impl WalHistory {
             journal: Box::new(store),
             epoch,
             fence,
+            storage_budget: None,
         };
         history.sweep_orphans()?;
         Ok(history)
@@ -379,11 +389,21 @@ impl WalHistory {
             journal: Box::new(MemoryJournal { ledger }),
             epoch,
             fence: None,
+            storage_budget: None,
         }
     }
 
     pub(crate) fn ledger(&self) -> &WalLedger {
         self.journal.ledger()
+    }
+
+    pub(crate) fn set_storage_budget(&mut self, storage: Arc<HybridStorage>) {
+        self.journal.set_storage_budget(Arc::clone(&storage));
+        self.storage_budget = Some(storage);
+    }
+
+    pub(crate) fn storage_budget(&self) -> Option<&HybridStorage> {
+        self.storage_budget.as_deref()
     }
 
     /// The WAL directory this history governs; `None` in memory mode.
@@ -425,10 +445,11 @@ impl WalHistory {
     /// Create segment `open` with its header, synced, when segment files
     /// back this history.
     fn create(&self, open: &OpenFacts) -> MidgeResult<()> {
-        match &self.segments {
-            Some(wal) => create_segment(wal.as_ref(), &open.header(self.ledger().holder().bytes())),
-            None => Ok(()),
-        }
+        let Some(wal) = &self.segments else {
+            return Ok(());
+        };
+        let header = open.header(self.ledger().holder().bytes());
+        create_segment_with_budget(wal.as_ref(), &header, self.storage_budget())
     }
 
     /// The reversible half of a rotation: republish the ledger if an earlier
@@ -981,16 +1002,49 @@ fn unused_aside_directory(wal: &dyn Fs) -> MidgeResult<FsPath> {
 /// the header synced, then its directory entry. A file holding no record
 /// that an earlier crash left is rewritten.
 fn create_segment(wal: &dyn Fs, header: &SegmentHeader) -> MidgeResult<()> {
+    create_segment_with_budget(wal, header, None)
+}
+
+fn create_segment_with_budget(
+    wal: &dyn Fs,
+    header: &SegmentHeader,
+    storage: Option<&HybridStorage>,
+) -> MidgeResult<()> {
     let name = cntryl_midge_durability::wal::segment_file_name(header.id);
     let path = FsPath::new(&name);
-    if wal.exists(&path).map_err(FsError::into_midge)? && !holds_no_records_named(wal, &name)? {
+    let original = segment_len(wal, &path)?;
+    if !holds_no_records(original) {
         return Err(MidgeError::Corruption(format!(
             "WAL segment {name} already holds records the WAL ledger never recorded"
         )));
     }
+    let header_len = HEADER_LEN as u64;
+    if let Some(storage) = storage {
+        storage.admit_wal_control_bytes(header_len - original)?;
+    }
+    let result = write_segment_header(wal, &path, header);
+    if result.is_err() {
+        if let Some(storage) = storage {
+            if let Ok(actual) = segment_len(wal, &path) {
+                storage.settle_local_wal_admission(header_len, actual);
+            }
+        }
+    }
+    result
+}
+
+fn segment_len(wal: &dyn ReadFs, path: &FsPath) -> MidgeResult<u64> {
+    match wal.metadata(path) {
+        Ok(metadata) => Ok(metadata.len),
+        Err(FsError::NotFound(_)) => Ok(0),
+        Err(error) => Err(error.into_midge()),
+    }
+}
+
+fn write_segment_header(wal: &dyn Fs, path: &FsPath, header: &SegmentHeader) -> MidgeResult<()> {
     let mut file = wal
         .open(
-            &path,
+            path,
             OpenOptions {
                 mode: OpenMode::ReadWrite,
                 create: true,

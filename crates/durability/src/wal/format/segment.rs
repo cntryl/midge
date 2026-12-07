@@ -41,6 +41,8 @@ const HEADER_CHECKED_LEN: usize = HEADER_LEN - 4;
 const HEADER_RESERVED: std::ops::Range<usize> = 84..HEADER_CHECKED_LEN;
 const FOOTER_MAGIC: [u8; 2] = *b"MF";
 const FOOTER_VERSION: u8 = 1;
+const FOOTER_FIXED_BYTES: usize = FOOTER_MAGIC.len() + 1 + 5 * 8 + 4 + 16;
+const FOOTER_FAMILY_BYTES: usize = 4 + 8;
 
 /// Whether a segment file of `len` bytes holds no record: it is at most a
 /// header, as a creation that crashed or nothing appended leaves it.
@@ -224,6 +226,15 @@ pub struct SealedFacts {
     pub max_seq_per_cf: Vec<(u32, u64)>,
 }
 
+impl SealedFacts {
+    /// Length of the complete on-disk footer frame for these facts.
+    #[must_use]
+    pub fn footer_frame_bytes(&self) -> u64 {
+        let bytes = FOOTER_FIXED_BYTES + crate::wal::frame::WAL_FRAME_HEADER_LEN;
+        bytes as u64 + self.max_seq_per_cf.len() as u64 * FOOTER_FAMILY_BYTES as u64
+    }
+}
+
 /// The digest of a segment's bytes before its footer, header first, in the
 /// order they were written (#843): what its footer and chain link seal. Its
 /// writer extends it with each write that lands, a scan with each frame.
@@ -313,7 +324,9 @@ impl Footer {
     }
 
     fn encode_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(64 + self.max_seq_per_cf.len() * 12);
+        let mut payload = Vec::with_capacity(
+            FOOTER_FIXED_BYTES + self.max_seq_per_cf.len() * FOOTER_FAMILY_BYTES,
+        );
         payload.extend_from_slice(&FOOTER_MAGIC);
         payload.push(FOOTER_VERSION);
         for value in [

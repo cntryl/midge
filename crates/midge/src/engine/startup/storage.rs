@@ -38,6 +38,16 @@ pub(crate) fn remote_block_cache_share(local_budget_bytes: u64) -> u64 {
     }
 }
 
+fn enable_ephemeral_working_storage(
+    storage: &cntryl_midge_storage::HybridStorage,
+    working_bytes: u64,
+) {
+    storage.enable_ephemeral_sst_cache(working_bytes);
+    // Leave room for WAL rotation and a staged ledger checkpoint even when
+    // ordinary writes and SST work use all their capacity.
+    storage.set_wal_control_headroom((working_bytes / 8).clamp(1, 1024 * 1024));
+}
+
 fn remote_block_cache(
     local_budget_bytes: u64,
     path: &StartupStoragePath,
@@ -1048,9 +1058,8 @@ impl RuntimeStorageMaterialization {
             .simulated_cloud_local_storage_budget_bytes()
             .unwrap_or_else(|| opts.local_storage_budget_bytes());
         // The remote block cache holds its share outside this ledger (#938).
-        cloud
-            .hybrid_storage
-            .enable_ephemeral_sst_cache(budget - remote_block_cache_share(budget));
+        let working_bytes = budget - remote_block_cache_share(budget);
+        enable_ephemeral_working_storage(&cloud.hybrid_storage, working_bytes);
         cloud
     }
 
@@ -1217,7 +1226,7 @@ impl RuntimeStorageMaterialization {
         // The remote block cache holds its share outside this ledger (#938).
         let budget = opts.local_storage_budget_bytes();
         let working_bytes = budget - remote_block_cache_share(budget);
-        hybrid_storage.enable_ephemeral_sst_cache(working_bytes);
+        enable_ephemeral_working_storage(&hybrid_storage, working_bytes);
         // Leave a WAL growth turn available while rewrites hold staging.
         let seal_target = opts.cloud_runtime_policy().wal_seal.min_segment_bytes;
         hybrid_storage.set_compaction_wal_headroom(

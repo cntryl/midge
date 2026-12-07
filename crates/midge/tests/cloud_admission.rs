@@ -625,6 +625,40 @@ mod cloud_many_families {
     }
 
     #[test]
+    fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let options =
+            OpenOptions::cloud_simulated(directory.path(), "bucket", "wal-rotation-budget")
+                .local_storage_budget(256 * 1024)
+                .background_compaction(false)
+                .build()
+                .unwrap();
+        let engine = Engine::open(options).unwrap();
+        let initial = engine.metrics().get_runtime_metrics().unwrap();
+
+        // Act
+        for byte in 0..48 {
+            let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+            transaction.put(vec![byte], vec![byte; 512], None).unwrap();
+            transaction.commit(WriteOptions::cloud_strict()).unwrap();
+        }
+        let observed = engine.metrics().get_runtime_metrics().unwrap();
+        let mut files = BTreeMap::new();
+        collect_file_sizes(&directory.path().join("wal"), &mut files);
+
+        // Assert
+        assert!(observed.wal_current_segment_id > initial.wal_current_segment_id);
+        assert!(observed.wal_ledger_directory_syncs > initial.wal_ledger_directory_syncs);
+        let physical: u64 = files.values().sum();
+        assert!(
+            observed.local_storage.unwrap().usage.wal_bytes >= physical,
+            "WAL growth must remain charged through rotation: {files:?}, {:?}",
+            observed.local_storage
+        );
+    }
+
+    #[test]
     fn should_flush_many_small_cloud_families_without_exhausting_shared_wal_staging() {
         // Arrange
         capture_lease_diagnostics();

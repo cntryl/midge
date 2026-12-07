@@ -510,6 +510,16 @@ impl EventLoop {
         startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(storage) = hybrid_storage {
+            if storage.wal_control_headroom() != 0 {
+                let bytes = self
+                    .state
+                    .local_directory_bytes_within(cntryl_midge_durability::wal::WAL_DIR)?;
+                storage.reconcile_wal_bytes(bytes);
+                self.state
+                    .wal
+                    .history
+                    .set_storage_budget(Arc::clone(&storage));
+            }
             self.set_hybrid_storage(storage);
         }
         self.initialize_recovered_cloud_wal(recovered_cloud_wal, startup_scope)?;

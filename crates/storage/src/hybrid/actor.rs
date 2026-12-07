@@ -55,6 +55,8 @@ pub struct StorageBudgetActor {
     compaction_reservations: HashMap<StorageReservationToken, CompactionReservation>,
     /// Free space compaction staging leaves available for WAL growth.
     compaction_wal_headroom: u64,
+    /// Space ordinary writes leave available to seal, journal, and retire WAL.
+    wal_control_headroom: u64,
     /// Next opaque reservation identity.
     next_reservation_id: u64,
     /// Cloud inputs can be absent locally; only confirmed local deletion
@@ -85,6 +87,7 @@ impl StorageBudgetActor {
             flush_headroom_target: 0,
             compaction_reservations: HashMap::new(),
             compaction_wal_headroom: 0,
+            wal_control_headroom: 0,
             next_reservation_id: 1,
             ephemeral_sst_cache: false,
             last_watermark_state: WatermarkState::Normal,
@@ -163,7 +166,7 @@ impl StorageBudgetActor {
             return Ok(());
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
-        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
+        if bytes > self.free_for_work() {
             return Err(ReservationResult::RejectNoSpace);
         }
         self.disk_state.scratch_bytes = self.disk_state.scratch_bytes.saturating_add(bytes);
@@ -183,12 +186,40 @@ impl StorageBudgetActor {
             return Ok(());
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
-        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
+        if bytes > self.free_for_work() {
             return Err(ReservationResult::RejectNoSpace);
         }
         self.disk_state.wal_bytes = self.disk_state.wal_bytes.saturating_add(bytes);
         self.check_watermarks();
         Ok(())
+    }
+
+    pub(crate) fn admit_wal_control_bytes(&mut self, bytes: u64) -> Result<(), ReservationResult> {
+        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
+            return Err(ReservationResult::RejectNoSpace);
+        }
+        self.disk_state.wal_bytes += bytes;
+        self.check_watermarks();
+        Ok(())
+    }
+
+    pub(crate) fn set_wal_control_headroom(&mut self, bytes: u64) {
+        self.wal_control_headroom = bytes;
+    }
+
+    pub(crate) fn wal_control_headroom(&self) -> u64 {
+        self.wal_control_headroom
+    }
+
+    pub(crate) fn reconcile_wal_bytes(&mut self, bytes: u64) {
+        self.disk_state.wal_bytes = bytes;
+        self.check_watermarks();
+    }
+
+    fn free_for_work(&self) -> u64 {
+        self.disk_state
+            .free_bytes(self.policy.max_local_bytes)
+            .saturating_sub(self.wal_control_headroom)
     }
 
     pub(crate) fn release_local_wal_bytes(&mut self, bytes: u64) {
@@ -225,7 +256,7 @@ impl StorageBudgetActor {
         if held == required {
             return Ok(());
         }
-        if required.saturating_sub(held) > self.disk_state.free_bytes(self.policy.max_local_bytes) {
+        if required.saturating_sub(held) > self.free_for_work() {
             return Err(ReservationResult::RejectNoSpace);
         }
         if let Some(token) = self.flush_headroom.take() {
@@ -262,9 +293,7 @@ impl StorageBudgetActor {
                 .copied()
                 .unwrap_or(0);
             let transferred = held.min(est_size);
-            if est_size.saturating_sub(transferred)
-                > self.disk_state.free_bytes(self.policy.max_local_bytes)
-            {
+            if est_size.saturating_sub(transferred) > self.free_for_work() {
                 return Err(ReservationResult::RejectNoSpace);
             }
             if let Some(token) = self.flush_headroom {
@@ -412,8 +441,7 @@ impl StorageBudgetActor {
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
         let available = self
-            .disk_state
-            .free_bytes(self.policy.max_local_bytes)
+            .free_for_work()
             .saturating_sub(self.compaction_wal_headroom);
         if bytes > available {
             return Err(ReservationResult::RejectNoSpace);

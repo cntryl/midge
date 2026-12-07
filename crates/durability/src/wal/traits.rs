@@ -206,6 +206,7 @@ pub trait WalWriter: Send + Sync {
 
     /// Append an immutable segment footer on the writer worker without
     /// waiting. A separate exact-prefix sync establishes its durability.
+    /// A rejected submission does not enqueue a footer write.
     fn submit_footer(
         &self,
         _operation_id: u64,

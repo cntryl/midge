@@ -15,6 +15,36 @@ fn check_scope(scope: Option<&DeadlineScope>, context: &str) -> MidgeResult<()> 
     scope.map_or(Ok(()), |scope| scope.check(context))
 }
 
+impl RuntimeState {
+    pub(crate) fn local_directory_bytes_within(&self, directory: &str) -> MidgeResult<u64> {
+        use cntryl_midge_core::io::FsPath;
+
+        self.check_startup_scope("startup storage accounting")?;
+        let path = FsPath::new(directory);
+        if !self.fs.exists(&path).map_err(FsError::into_midge)? {
+            return Ok(0);
+        }
+        let mut total = 0_u64;
+        for entry in self.fs.list_dir(&path).map_err(FsError::into_midge)? {
+            self.check_startup_scope("startup storage accounting entry")?;
+            let child = format!("{directory}/{}", entry.name);
+            let bytes = if entry.is_dir {
+                self.local_directory_bytes_within(&child)?
+            } else {
+                self.fs
+                    .metadata(&FsPath::new(&child))
+                    .map_err(FsError::into_midge)?
+                    .len
+            };
+            total = total.checked_add(bytes).ok_or_else(|| {
+                MidgeError::ResourceLimit("local storage accounting overflow".into())
+            })?;
+        }
+        self.check_startup_scope("startup storage accounting completion")?;
+        Ok(total)
+    }
+}
+
 fn preserve_timeout(error: MidgeError, context: &str) -> MidgeError {
     match error {
         error @ MidgeError::Timeout(_) => error,
