@@ -1,14 +1,15 @@
-//! Ordered strict synchronization. A later write never publishes across an
+//! Ordered WAL append and strict synchronization. A later write never publishes across an
 //! unapplied earlier group, including an explicitly `BestEffort` write.
 
 use super::durability_sync::CompletionSource;
 use super::write_batch::CoalescedTransactionBatch;
 use super::EventLoop;
 use crate::runtime::actors::wal::{PendingStrictIo, StrictIoCompletion};
-use crate::runtime::wal_transition::WalSyncTicket;
+use crate::runtime::wal_transition::{WalAppendTicket, WalSyncTicket};
 use crate::runtime::{RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_durability::wal::DurabilityPolicy;
 use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -20,9 +21,7 @@ struct PendingGroup {
     batch: CoalescedTransactionBatch,
     spill: Option<PendingSpilledCommit>,
     io: Option<PendingStrictIo>,
-    ticket: WalSyncTicket,
-    generation: u64,
-    next_generation: Option<u64>,
+    transition: GroupTransition,
     failed: bool,
     reservation: ResourceReservation,
 }
@@ -35,10 +34,17 @@ struct PendingSpilledCommit {
 
 struct StartedGroup {
     io: PendingStrictIo,
-    ticket: WalSyncTicket,
-    generation: u64,
-    next_generation: Option<u64>,
+    transition: GroupTransition,
     reservation: ResourceReservation,
+}
+
+enum GroupTransition {
+    Strict {
+        ticket: WalSyncTicket,
+        generation: u64,
+        next_generation: Option<u64>,
+    },
+    CloudAppend(WalAppendTicket),
 }
 
 struct DeferredMutation {
@@ -344,28 +350,25 @@ impl EventLoop {
         }
     }
 
-    pub(super) fn start_strict_pipeline_batch(
+    pub(super) fn start_wal_pipeline_batch(
         &mut self,
         batch: CoalescedTransactionBatch,
         retained: usize,
+        policy: DurabilityPolicy,
     ) -> usize {
         let handled = batch.accepted_request_count();
-        let result = self.start_strict_pipeline_io(&batch, retained);
+        let result = self.start_wal_pipeline_io(&batch, retained, policy);
         match result {
             Ok(StartedGroup {
                 io,
-                ticket,
-                generation,
-                next_generation,
+                transition,
                 reservation,
             }) => {
                 self.pipeline.wal_commits.pending = Some(PendingGroup {
                     batch,
                     spill: None,
                     io: Some(io),
-                    ticket,
-                    generation,
-                    next_generation,
+                    transition,
                     failed: false,
                     reservation,
                 });
@@ -469,9 +472,11 @@ impl EventLoop {
                 workspace,
             }),
             io: Some(PendingStrictIo::Sync(sync)),
-            ticket,
-            generation,
-            next_generation,
+            transition: GroupTransition::Strict {
+                ticket,
+                generation,
+                next_generation,
+            },
             failed: false,
             reservation,
         });
@@ -485,16 +490,42 @@ impl EventLoop {
         }
     }
 
-    fn start_strict_pipeline_io(
+    fn start_wal_pipeline_io(
         &mut self,
         batch: &CoalescedTransactionBatch,
         retained: usize,
+        policy: DurabilityPolicy,
     ) -> MidgeResult<StartedGroup> {
         let reservation = self
             .pipeline
             .wal_commits
             .memory
-            .reserve(retained, "strict WAL in-flight group")?;
+            .reserve(retained, "in-flight WAL commit group")?;
+        if policy == DurabilityPolicy::CloudAsync {
+            let ticket = self
+                .pipeline
+                .wal_transition
+                .begin_append(self.state.wal.open_segment())?;
+            return match self.actors.wal_actor.begin_cloud_group_append(
+                &mut self.state,
+                &batch.prepared,
+                &ticket,
+            ) {
+                Ok(append) => Ok(StartedGroup {
+                    io: PendingStrictIo::Append(append),
+                    transition: GroupTransition::CloudAppend(ticket),
+                    reservation,
+                }),
+                Err(error) => {
+                    if self.actors.wal_actor.is_fenced() {
+                        self.fence_wal_transition(&error, None);
+                    } else if let Err(finish) = self.pipeline.wal_transition.finish_append(ticket) {
+                        self.fence_wal_transition(&finish, None);
+                    }
+                    Err(error)
+                }
+            };
+        }
         let generation = self.pipeline.durability.current_key();
         let next_generation = self.next_wal_generation(generation)?;
         let ticket = self.pipeline.wal_transition.begin_sync(generation)?;
@@ -505,9 +536,11 @@ impl EventLoop {
         ) {
             Ok(io) => Ok(StartedGroup {
                 io,
-                ticket,
-                generation,
-                next_generation,
+                transition: GroupTransition::Strict {
+                    ticket,
+                    generation,
+                    next_generation,
+                },
                 reservation,
             }),
             Err(error) => {
@@ -533,7 +566,13 @@ impl EventLoop {
         let io = group.io.as_ref().expect("pending WAL stage");
         let completion = io.poll();
         if !group.failed && io.deadline().is_expired() {
-            let error = MidgeError::OutcomeUnknown("strict WAL synchronization expired; admitted storage effects remain owned until completion".into());
+            let stage = match group.transition {
+                GroupTransition::Strict { .. } => "strict WAL synchronization",
+                GroupTransition::CloudAppend(_) => "CloudAsync WAL append receipt",
+            };
+            let error = MidgeError::OutcomeUnknown(format!(
+                "{stage} expired; admitted storage effects remain owned until completion"
+            ));
             self.fence_wal_transition(&error, None);
             self.fail_coalesced_transaction_responses(&group.batch, &error);
             let deferred = std::mem::take(&mut self.pipeline.wal_commits.deferred);
@@ -542,7 +581,7 @@ impl EventLoop {
                     self.reject_pipeline_message(
                         &pending.message,
                         MidgeError::Fenced(
-                            "strict WAL prefix failed before this write was admitted".into(),
+                            "WAL prefix failed before this write was admitted".into(),
                         ),
                     );
                 } else {
@@ -563,6 +602,13 @@ impl EventLoop {
             self.restore_wal_pipeline_message();
             return;
         }
+        if matches!(group.transition, GroupTransition::CloudAppend(_)) {
+            self.complete_cloud_append_group(group, completion);
+            return;
+        }
+        let GroupTransition::Strict { ticket, .. } = &group.transition else {
+            unreachable!()
+        };
         let receipt = match completion {
             StrictIoCompletion::Append(completion) => {
                 let Some(PendingStrictIo::Append(append)) = group.io.take() else {
@@ -571,7 +617,7 @@ impl EventLoop {
                 match self.actors.wal_actor.finish_sequenced_group_append(
                     &mut self.state,
                     append,
-                    &group.ticket,
+                    ticket,
                     completion,
                 ) {
                     Ok(sync) => {
@@ -589,7 +635,7 @@ impl EventLoop {
                 self.actors.wal_actor.finish_strict_group_submission(
                     &mut self.state,
                     sync,
-                    &group.ticket,
+                    ticket,
                     completion,
                 )
             }
@@ -597,28 +643,70 @@ impl EventLoop {
         self.complete_wal_pipeline_group(group, receipt);
     }
 
+    fn complete_cloud_append_group(&mut self, group: PendingGroup, completion: StrictIoCompletion) {
+        let PendingGroup {
+            batch,
+            io: Some(PendingStrictIo::Append(append)),
+            transition: GroupTransition::CloudAppend(ticket),
+            reservation,
+            ..
+        } = group
+        else {
+            unreachable!("cloud commit owns an append receipt")
+        };
+        let StrictIoCompletion::Append(completion) = completion else {
+            unreachable!("cloud append cannot produce a sync receipt")
+        };
+        let applied = self
+            .actors
+            .wal_actor
+            .finish_cloud_group_append(&mut self.state, &append, &ticket, completion)
+            .and_then(|()| {
+                self.pipeline
+                    .wal_transition
+                    .finish_append(ticket)
+                    .map_err(|error| {
+                        cntryl_midge_core::common::error::classify_commit_error(error, false)
+                    })
+            });
+        drop(append);
+        match applied {
+            Ok(()) => self.begin_memtable_apply_group(batch, reservation),
+            Err(error) => self.fence_finished_commit_group(batch, error, reservation),
+        }
+    }
+
     fn complete_wal_pipeline_group(
         &mut self,
         group: PendingGroup,
         receipt: MidgeResult<crate::runtime::actors::wal::WalSyncReceipt>,
     ) {
-        let completed = receipt.and_then(|receipt| {
-            self.commit_synced_generation(
-                CompletionSource::WalSync,
-                group.generation,
-                group.next_generation,
-                group.ticket,
-                receipt,
-            )
-            .map_err(|error| cntryl_midge_core::common::error::classify_commit_error(error, false))
-        });
         let PendingGroup {
             batch,
             spill,
             io,
             reservation,
+            transition,
             ..
         } = group;
+        let GroupTransition::Strict {
+            ticket,
+            generation,
+            next_generation,
+        } = transition
+        else {
+            unreachable!()
+        };
+        let completed = receipt.and_then(|receipt| {
+            self.commit_synced_generation(
+                CompletionSource::WalSync,
+                generation,
+                next_generation,
+                ticket,
+                receipt,
+            )
+            .map_err(|error| cntryl_midge_core::common::error::classify_commit_error(error, false))
+        });
         drop(io); // release lexical native root before apply/transitions
         if let Some(spill) = spill {
             let request_id = spill.prepared.request_id;
@@ -658,13 +746,18 @@ impl EventLoop {
             }
             return;
         }
-        let error = match completed {
-            Ok(()) => {
-                self.begin_memtable_apply_group(batch, reservation);
-                return;
-            }
-            Err(error) => error,
-        };
+        match completed {
+            Ok(()) => self.begin_memtable_apply_group(batch, reservation),
+            Err(error) => self.fence_finished_commit_group(batch, error, reservation),
+        }
+    }
+
+    fn fence_finished_commit_group(
+        &mut self,
+        batch: CoalescedTransactionBatch,
+        error: MidgeError,
+        reservation: ResourceReservation,
+    ) {
         self.fence_wal_transition(&error, None);
         self.actors
             .wal_actor

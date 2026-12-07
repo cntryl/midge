@@ -28,6 +28,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> MidgeResult<Self> {
+        Self::with_workers(2)
+    }
+
+    fn with_workers(flush_concurrency: usize) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
         let mut state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
         let other = state.create_cf("other".into())?;
@@ -41,7 +45,7 @@ impl Fixture {
             Arc::new(crate::runtime::ResponseRouter::new()),
             crate::runtime::RuntimeConfig {
                 background_compaction: false,
-                flush_concurrency: 2,
+                flush_concurrency,
                 ..crate::runtime::RuntimeConfig::default()
             },
             crate::runtime::event_loop::FlushWorkerMode::Inline,
@@ -121,6 +125,69 @@ impl Fixture {
 }
 
 #[test]
+fn should_wait_for_flush_capacity_when_retained_retry_is_due() -> MidgeResult<()> {
+    // Arrange: fail a real publication and let another family take the only slot.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let mut fixture = Fixture::with_workers(1)?;
+    let clock = Arc::new(HeldRetryClock(Mutex::new(Instant::now())));
+    let oldest = fixture.fail_oldest(clock.clone())?;
+    let other = fixture.freeze(fixture.other, 2, b"other")?;
+    let (entered, waiting) = crossbeam::channel::bounded(1);
+    let (release, held) = crossbeam::channel::bounded(0);
+    fail::cfg_callback("midge::flush_worker::before_build", move || {
+        entered.send(()).ok();
+        held.recv().ok();
+    })
+    .unwrap();
+    fixture.el.schedule_next_flush_worker();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    fixture
+        .el
+        .pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_secs(5));
+
+    // Act: make the retained retry due while the physical build is held.
+    clock.advance(Duration::from_secs(1));
+    let wait = fixture.el.idle_progress_timeout();
+    let actionable = fixture.el.has_actionable_work();
+    let started = Instant::now();
+    release.send(()).unwrap();
+    fail::remove("midge::flush_worker::before_build");
+    let inbox = crossbeam::channel::never();
+    fixture.el.wait_for_runtime_event(&inbox, &inbox);
+    let wake = started.elapsed();
+
+    // Assert: the dispatcher can sleep, and releasing the slot permits both publications.
+    assert!(!actionable);
+    assert!(
+        wait >= Some(Duration::from_secs(4)),
+        "idle timeout: {wait:?}"
+    );
+    assert!(
+        wake < Duration::from_secs(3),
+        "flush completion failed to wake the dispatcher: {wake:?}"
+    );
+    assert!(fixture.el.state.immutable_flush_by_id(oldest).is_none());
+    assert!(fixture.el.state.immutable_flush_by_id(other).is_none());
+    assert_eq!(
+        fixture.frontier(0),
+        FamilyFrontier::Live {
+            through_sequence: 1
+        }
+    );
+    assert_eq!(
+        fixture.frontier(fixture.other),
+        FamilyFrontier::Live {
+            through_sequence: 2
+        }
+    );
+    scenario.teardown();
+    Ok(())
+}
+
+#[test]
 fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_publishes(
 ) -> MidgeResult<()> {
     // Arrange: the real AddSst failure retains the original completed output.
@@ -177,7 +244,7 @@ fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_pub
         .is_none());
     assert!(!fixture.el.state.has_due_immutable_flush());
     assert_eq!(
-        fixture.el.state.flush_retry_deadline_timeout(),
+        fixture.el.state.flush_retry_deadline_timeout(|_, _| true),
         Some(retry_delay)
     );
     assert_eq!(

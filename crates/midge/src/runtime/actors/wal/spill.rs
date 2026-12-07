@@ -325,7 +325,10 @@ impl WalActor {
                 error,
             ));
         }
-        state.applied_sequence = prepared.sequence_plan.commit_seq;
+        state.record_applied_transaction(
+            prepared.sequence_plan.cf_id,
+            prepared.sequence_plan.commit_seq,
+        );
         Ok((
             prepared.last_sequence,
             prepared.op_count,
@@ -402,7 +405,7 @@ impl WalActor {
                 error,
             ));
         }
-        state.applied_sequence = sequence_plan.commit_seq;
+        state.record_applied_transaction(sequence_plan.cf_id, sequence_plan.commit_seq);
         Ok(())
     }
 

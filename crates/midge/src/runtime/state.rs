@@ -128,6 +128,8 @@ impl RuntimeState {
 /// Column family state
 pub struct ColumnFamilyState {
     pub memtable: Arc<SkipListMemtable>,
+    /// Last mutation visible to this runtime. Validation receipts never survive a restart.
+    pub(crate) applied_revision: u64,
     /// Immutable memtables waiting to be flushed
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Publication state for each immutable created by the flush actor.
@@ -163,6 +165,7 @@ impl ColumnFamilyState {
     fn with_memtable(memtable: SkipListMemtable) -> Self {
         Self {
             memtable: Arc::new(memtable),
+            applied_revision: 0,
             immutable_memtables: Vec::new(),
             immutable_flushes: Vec::new(),
             active_memtable_started_in_segment: 1,
@@ -1569,6 +1572,13 @@ impl RuntimeState {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> Option<&mut ColumnFamilyState> {
         self.column_families.get_mut(&cf_id)
+    }
+
+    pub(crate) fn record_applied_transaction(&mut self, cf_id: u32, sequence: u64) {
+        self.get_cf_mut(cf_id)
+            .expect("applied transaction family exists")
+            .applied_revision = sequence;
+        self.applied_sequence = sequence;
     }
 
     #[cfg(test)]

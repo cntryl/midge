@@ -28,6 +28,7 @@ struct UnitMetadata {
     request_id: u64,
     sequence: TxnSequencePlan,
     operation_count: usize,
+    deferred: bool,
 }
 
 pub(crate) struct MemtableApplyPlan {
@@ -127,6 +128,8 @@ impl WalActor {
                 request_id: unit.request_id,
                 operation_count: unit.apply_ops.len(),
                 sequence: unit.sequence_plan,
+                deferred: unit.effective_durability
+                    == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
             });
             plan.jobs.push_back(MemtableApplyJob {
                 ordinal,
@@ -172,16 +175,16 @@ impl WalActor {
         let applied = plan
             .units
             .into_iter()
-            .map(|unit| TransactionAppendResult {
-                request_id: unit.request_id,
-                last_sequence: unit.sequence.commit_seq,
-                op_count: unit.operation_count,
-                deferred: false,
+            .map(|unit| {
+                state.record_applied_transaction(unit.sequence.cf_id, unit.sequence.commit_seq);
+                TransactionAppendResult {
+                    request_id: unit.request_id,
+                    last_sequence: unit.sequence.commit_seq,
+                    op_count: unit.operation_count,
+                    deferred: unit.deferred,
+                }
             })
             .collect::<Vec<_>>();
-        if let Some(last) = applied.last() {
-            state.applied_sequence = last.last_sequence;
-        }
         Ok(PreparedGroupOutcome {
             applied,
             failure: None,

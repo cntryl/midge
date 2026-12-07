@@ -81,17 +81,22 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
 struct HeldSync {
     reached: crossbeam::channel::Receiver<()>,
     release: crossbeam::channel::Sender<()>,
+    hook: &'static str,
 }
 
 #[cfg(feature = "failpoints")]
 impl HeldSync {
     fn new() -> Self {
+        Self::at("midge::wal::before_physical_sync")
+    }
+
+    fn at(hook: &'static str) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (entered, reached) = crossbeam::channel::bounded(1);
         let (release, released) = crossbeam::channel::unbounded();
         let calls = Arc::new(AtomicUsize::new(0));
-        fail::cfg_callback("midge::wal::before_physical_sync", move || {
+        fail::cfg_callback(hook, move || {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 entered.send(()).expect("signal held fsync");
                 released
@@ -100,7 +105,11 @@ impl HeldSync {
             }
         })
         .expect("configure held fsync");
-        Self { reached, release }
+        Self {
+            reached,
+            release,
+            hook,
+        }
     }
 }
 
@@ -144,7 +153,7 @@ impl Drop for HeldTwoSyncs {
 impl Drop for HeldSync {
     fn drop(&mut self) {
         let _ = self.release.send(());
-        fail::remove("midge::wal::before_physical_sync");
+        fail::remove(self.hook);
     }
 }
 
@@ -322,6 +331,19 @@ fn apply_cloud_async_put(
     request_id: u64,
     key: &'static [u8],
 ) -> cntryl_midge_core::common::MidgeResult<u64> {
+    let write = submit_cloud_async_put(fixture, request_id, key)?;
+    Ok(match write.recv_timeout(Duration::from_secs(5)) {
+        Ok(RuntimeResponse::TransactionApplied { last_sequence, .. }) => last_sequence,
+        response => panic!("CloudAsync write did not apply: {response:?}"),
+    })
+}
+
+#[cfg(feature = "failpoints")]
+fn submit_cloud_async_put(
+    fixture: &CloudAsyncRuntime,
+    request_id: u64,
+    key: &'static [u8],
+) -> cntryl_midge_core::common::MidgeResult<crossbeam::channel::Receiver<RuntimeResponse>> {
     use bytes::Bytes;
 
     let write = fixture
@@ -345,10 +367,111 @@ fn apply_cloud_async_put(
         response_tx: None,
         caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
     })?;
-    Ok(match write.recv_timeout(Duration::from_secs(5)) {
-        Ok(RuntimeResponse::TransactionApplied { last_sequence, .. }) => last_sequence,
-        response => panic!("CloudAsync write did not apply: {response:?}"),
-    })
+    Ok(write)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_service_independent_requests_when_cloud_append_receipt_is_held(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: hold the receipt after the real local WAL write has completed.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let fixture = CloudAsyncRuntime::new()?;
+    let held = HeldSync::at("midge::wal::before_append_receipt");
+    let first = submit_cloud_async_put(&fixture, 96_180, b"cloud-seal-prefix")?;
+    held.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Act: a later write waits for the applied prefix, while controls and reads progress.
+    let later = submit_cloud_async_put(&fixture, 96_181, b"later")?;
+    let progress = cloud_seal_control_and_read(&fixture, 96_182, 96_183);
+    let first_waited = first.try_recv().is_err();
+    let later_waited = later.try_recv().is_err();
+    let (before_cut, before) = fixture
+        .handle
+        .snapshot_cache
+        .load_family(0)
+        .expect("family snapshot");
+    drop(held);
+    let first = first.recv_timeout(Duration::from_secs(5)).unwrap();
+    let later = later.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (after_cut, after) = fixture
+        .handle
+        .snapshot_cache
+        .load_family(0)
+        .expect("family snapshot");
+
+    // Assert: neither write was acknowledged before the receipt, and both are visible in order.
+    assert_cloud_seal_control_and_read_progress(&progress, 96_182, 96_183, "append receipt");
+    assert!(first_waited && later_waited);
+    let RuntimeResponse::TransactionApplied {
+        last_sequence: first_cut,
+        ..
+    } = first
+    else {
+        panic!("first write outcome: {first:?}");
+    };
+    let RuntimeResponse::TransactionApplied {
+        last_sequence: later_cut,
+        ..
+    } = later
+    else {
+        panic!("later write outcome: {later:?}");
+    };
+    assert!(first_cut < later_cut);
+    assert_eq!(before_cut, 0);
+    assert_eq!(before.get(b"cloud-seal-prefix", before_cut)?, None);
+    assert_eq!(after_cut, later_cut);
+    assert_eq!(
+        after.get(b"cloud-seal-prefix", first_cut)?,
+        Some(b"value".to_vec())
+    );
+    assert_eq!(after.get(b"later", first_cut)?, None);
+    assert_eq!(after.get(b"later", later_cut)?, Some(b"value".to_vec()));
+    fixture.shutdown()
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_fence_after_cloud_append_completion_reports_unknown_outcome(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: fail the actual receipt after the WAL contains the transaction.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let fixture = CloudAsyncRuntime::new()?;
+    fail::cfg("midge::wal::before_append_receipt", "return").unwrap();
+
+    // Act: a subsequent write cannot cross the ambiguous prefix.
+    let failed = submit_cloud_async_put(&fixture, 96_184, b"ambiguous")?;
+    let result = failed.recv_timeout(Duration::from_secs(5)).unwrap();
+    scenario.teardown();
+    let later = submit_cloud_async_put(&fixture, 96_185, b"later")?;
+    let later = later.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (sequence, snapshot) = fixture
+        .handle
+        .snapshot_cache
+        .load_family(0)
+        .expect("family snapshot");
+
+    // Assert: the failure grants no visibility or durability acknowledgement.
+    assert!(matches!(
+        result,
+        RuntimeResponse::Error {
+            error: MidgeError::OutcomeUnknown(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        later,
+        RuntimeResponse::Error {
+            error: MidgeError::RecoveryFailed(_) | MidgeError::Fenced(_),
+            ..
+        }
+    ));
+    assert_eq!(sequence, 0);
+    assert_eq!(snapshot.get(b"ambiguous", sequence)?, None);
+    assert_eq!(snapshot.get(b"later", sequence)?, None);
+    drop(fixture);
+    Ok(())
 }
 
 #[cfg(feature = "failpoints")]

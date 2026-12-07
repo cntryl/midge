@@ -5,7 +5,7 @@ use crate::runtime::RuntimeMsg;
 use crossbeam::channel::{Receiver, Select, TryRecvError};
 use std::time::Duration;
 
-enum EventLoopWait {
+pub(super) enum EventLoopWait {
     Message(RuntimeMsg),
     Continue,
     Closed,
@@ -118,9 +118,10 @@ impl EventLoop {
             return true;
         }
 
-        if self.state.has_due_immutable_flush_matching(|cf, id| {
-            self.actors.flush_actor.can_start_or_resume(cf, id)
-        }) && !self.flush_start_blocked(false)
+        if self
+            .state
+            .has_due_immutable_flush_matching(|cf, id| self.flush_can_start_or_resume(cf, id))
+            && !self.flush_start_blocked(false)
         {
             return true;
         }
@@ -149,9 +150,12 @@ impl EventLoop {
     }
 
     pub(super) fn idle_progress_timeout(&self) -> Option<Duration> {
-        if self.pipeline.wal_commits.has_pending_group() {
+        if self.pipeline.wal_commits.has_pending_group()
+            || self.pipeline.memtable_apply.is_pending()
+        {
             return [
                 self.pipeline.wal_commits.receipt_wait_timeout(),
+                self.pipeline.memtable_apply.deadline_timeout(),
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
             .into_iter()
@@ -201,27 +205,6 @@ impl EventLoop {
                 .cloud_wal_prune_worker
                 .as_ref()
                 .map(|_| HYBRID_STORAGE_POLL_INTERVAL),
-            self.actors
-                .flush_actor
-                .is_inflight()
-                .then_some(Duration::from_millis(1)),
-            self.actors
-                .cloud_coordinator
-                .metadata_mirror
-                .is_running()
-                .then_some(Duration::from_millis(1)),
-            self.pipeline
-                .validation
-                .is_pending()
-                .then_some(Duration::from_millis(1)),
-            self.actors
-                .compaction_publish_actor
-                .is_inflight()
-                .then_some(Duration::from_millis(1)),
-            self.actors
-                .compaction_actor
-                .has_pending_compute()
-                .then_some(Duration::from_millis(1)),
             authority_poll,
             self.metadata_retention_timeout(),
             CompactionCoordinator::manual_compaction_wait_timeout(self),
@@ -243,12 +226,20 @@ impl EventLoop {
                 .cloud_wal
                 .backlog()
                 .retry_timeout(),
-            self.state.flush_retry_deadline_timeout(),
+            self.flush_retry_timeout(false),
             CompactionCoordinator::capture_retry_timeout(self),
             Some(self.background_maintenance_timeout()),
         ]
         .into_iter()
         .flatten()
+    }
+
+    pub(super) fn flush_retry_timeout(&self, allow_during_shutdown: bool) -> Option<Duration> {
+        if self.flush_start_blocked(allow_during_shutdown) {
+            return None;
+        }
+        self.state
+            .flush_retry_deadline_timeout(|cf, id| self.flush_can_start_or_resume(cf, id))
     }
 
     pub(super) fn progress_pass(&mut self, msg_rx: &Receiver<RuntimeMsg>) {
@@ -276,7 +267,6 @@ impl EventLoop {
         self.progress_cloud_seal();
         self.progress_wal_pipeline();
         if self.wal_group_in_flight() {
-            self.drain_validation_results(&crossbeam::channel::never());
             return;
         }
         self.record_due_sync_floor();
@@ -545,149 +535,82 @@ impl EventLoop {
         Some(HandleOutcome::Continue)
     }
 
-    fn wait_for_runtime_event(
+    pub(super) fn wait_for_runtime_event(
         &mut self,
         msg_rx: &Receiver<RuntimeMsg>,
         worker_msg_rx: &Receiver<RuntimeMsg>,
     ) -> EventLoopWait {
         let timeout = self.idle_progress_timeout();
-        let validation_rx = self
-            .validation_completion_receiver()
-            .unwrap_or_else(crossbeam::channel::never);
-        if self.pipeline.wal_commits.has_pending_group() {
-            return self.wait_for_strict_wal_event(msg_rx, worker_msg_rx, &validation_rx, timeout);
-        }
-        let storage_rx = (!self.wal_group_in_flight())
+        let validation_rx = self.validation_completion_receiver();
+        let wal_in_flight = self.wal_group_in_flight();
+        let storage_rx = (!wal_in_flight)
             .then(|| self.actors.cloud_coordinator.hybrid_storage_events.clone())
             .flatten();
-        if let Some(storage_rx) = storage_rx {
-            if let Some(timeout) = timeout {
-                crossbeam::channel::select! {
-                    recv(validation_rx) -> completion => {
-                        if let Ok(completion) = completion {
-                            self.handle_validation_completion(completion, msg_rx);
-                        }
-                        EventLoopWait::Continue
-                    }
-                    recv(worker_msg_rx) -> msg => {
-                        msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                    }
-                    recv(msg_rx) -> msg => {
-                        msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                    }
-                    recv(storage_rx) -> event => {
-                        self.handle_selected_storage_event(event);
-                        EventLoopWait::Continue
-                    }
-                    default(timeout) => {
-                        self.progress_pass(msg_rx);
-                        EventLoopWait::Continue
-                    }
-                }
-            } else {
-                crossbeam::channel::select! {
-                    recv(validation_rx) -> completion => {
-                        if let Ok(completion) = completion {
-                            self.handle_validation_completion(completion, msg_rx);
-                        }
-                        EventLoopWait::Continue
-                    }
-                    recv(worker_msg_rx) -> msg => {
-                        msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                    }
-                    recv(msg_rx) -> msg => {
-                        msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                    }
-                    recv(storage_rx) -> event => {
-                        self.handle_selected_storage_event(event);
-                        EventLoopWait::Continue
-                    }
-                }
-            }
-        } else if let Some(timeout) = timeout {
-            crossbeam::channel::select! {
-                recv(validation_rx) -> completion => {
-                    if let Ok(completion) = completion {
-                        self.handle_validation_completion(completion, msg_rx);
-                    }
-                    EventLoopWait::Continue
-                }
-                recv(worker_msg_rx) -> msg => {
-                    msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                }
-                recv(msg_rx) -> msg => {
-                    msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                }
-                default(timeout) => {
-                    self.progress_pass(msg_rx);
-                    EventLoopWait::Continue
-                }
-            }
-        } else {
-            crossbeam::channel::select! {
-                recv(validation_rx) -> completion => {
-                    if let Ok(completion) = completion {
-                        self.handle_validation_completion(completion, msg_rx);
-                    }
-                    EventLoopWait::Continue
-                }
-                recv(worker_msg_rx) -> msg => {
-                    msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                }
-                recv(msg_rx) -> msg => {
-                    msg.map_or(EventLoopWait::Closed, EventLoopWait::Message)
-                }
-            }
-        }
-    }
-
-    fn wait_for_strict_wal_event(
-        &mut self,
-        msg_rx: &Receiver<RuntimeMsg>,
-        worker_msg_rx: &Receiver<RuntimeMsg>,
-        validation_rx: &Receiver<super::validation::ValidationCompletion>,
-        timeout: Option<Duration>,
-    ) -> EventLoopWait {
         let mut select = Select::new();
-        let receipt = self
-            .pipeline
-            .wal_commits
-            .register_receipt(&mut select)
-            .expect("pending WAL stage");
-        let validation = select.recv(validation_rx);
-        let worker = select.recv(worker_msg_rx);
         let request = select.recv(msg_rx);
-        // Readiness includes disconnect and leaves the receipt for progress_wal_pipeline.
+        let worker = select.recv(worker_msg_rx);
+        let validation = validation_rx.as_ref().map(|rx| select.recv(rx));
+        let storage = storage_rx.as_ref().map(|rx| select.recv(rx));
+        let wal = self.pipeline.wal_commits.register_receipt(&mut select);
+        self.pipeline
+            .memtable_apply
+            .register_completion(&mut select);
+        if !wal_in_flight && !self.publication.verification_barrier.is_active() {
+            self.register_maintenance_completions(&mut select);
+        }
+        // Observe readiness without removing owned maintenance and WAL receipts.
         let ready = match timeout {
-            Some(timeout) => select.ready_timeout(timeout),
-            None => Ok(select.ready()),
+            Some(timeout) => select.ready_timeout(timeout).ok(),
+            None => Some(select.ready()),
         };
         drop(select);
-        match ready {
-            Ok(index) if index == receipt => EventLoopWait::Continue,
-            Ok(index) if index == validation => {
-                if let Ok(completion) = validation_rx.try_recv() {
-                    self.handle_validation_completion(completion, msg_rx);
-                }
-                EventLoopWait::Continue
-            }
-            Ok(index) if index == worker => EventLoopWait::receive_ready_message(worker_msg_rx),
-            Ok(index) if index == request => EventLoopWait::receive_ready_message(msg_rx),
-            Ok(_) => unreachable!("unregistered runtime event"),
-            Err(_) => {
-                self.progress_pass(msg_rx);
-                EventLoopWait::Continue
-            }
+        let Some(index) = ready else {
+            self.progress_pass(msg_rx);
+            return EventLoopWait::Continue;
+        };
+        if index == request {
+            return EventLoopWait::receive_ready_message(msg_rx);
         }
+        if index == worker {
+            return EventLoopWait::receive_ready_message(worker_msg_rx);
+        }
+        if Some(index) == validation {
+            if let Some(completion) = validation_rx.and_then(|rx| rx.try_recv().ok()) {
+                self.handle_validation_completion(completion, msg_rx);
+            }
+        } else if Some(index) == storage {
+            if let Some(rx) = storage_rx {
+                match rx.try_recv() {
+                    Ok(event) => self.handle_storage_event(event),
+                    Err(TryRecvError::Disconnected) => {
+                        self.actors.cloud_coordinator.disconnect_storage_events();
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        } else if Some(index) != wal {
+            self.progress_pass(msg_rx);
+        }
+        EventLoopWait::Continue
     }
 
-    fn handle_selected_storage_event(
-        &mut self,
-        event: Result<cntryl_midge_storage::StorageEvent, crossbeam::channel::RecvError>,
-    ) {
-        match event {
-            Ok(event) => self.handle_storage_event(event),
-            Err(_) => self.actors.cloud_coordinator.disconnect_storage_events(),
+    fn register_maintenance_completions<'a>(&'a self, select: &mut Select<'a>) {
+        if self.actors.flush_actor.is_inflight() {
+            select.recv(&self.pipeline.flush_worker_result_rx);
+        }
+        if self.actors.compaction_publish_actor.is_inflight() {
+            select.recv(&self.publication.compaction_publish_result_rx);
+        }
+        self.actors
+            .cloud_coordinator
+            .metadata_mirror
+            .register_completion(select);
+        if !self.publication.publication_gate.is_active()
+            && !self.publication.compaction_publication.is_active()
+        {
+            self.actors
+                .compaction_actor
+                .register_compute_completions(select);
         }
     }
 

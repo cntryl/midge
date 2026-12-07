@@ -1,6 +1,6 @@
 //! Owned spill-source reads on the existing bounded validation worker.
 
-use super::{ValidationCompletion, ValidationTask, ValidationWorker, MAX_VALIDATION_JOBS};
+use super::{ValidationCompletion, ValidationTask, MAX_VALIDATION_JOBS};
 use crate::runtime::actors::wal::{SpilledValidationInput, SpilledValidationProof};
 use crate::runtime::event_loop::wal::{SpilledTransactionRequest, WalCoordinator};
 use crate::runtime::event_loop::EventLoop;
@@ -133,24 +133,9 @@ impl EventLoop {
             .memory
             .reserve(bytes, "detached spill validation metadata")?;
         let job = self.capture_spilled_validation_job(request, families, reservation)?;
-        if self.pipeline.validation.worker.is_none() {
-            self.pipeline.validation.worker = Some(ValidationWorker::new()?);
-        }
         self.pipeline
             .validation
-            .worker
-            .as_ref()
-            .expect("initialized validation worker")
-            .requests
-            .as_ref()
-            .expect("open validation worker")
-            .try_send(ValidationTask::Spilled(job))
-            .map_err(|_| {
-                MidgeError::WriteStall("detached transaction validation worker unavailable".into())
-            })?;
-        self.pipeline.validation.pending += 1;
-        self.pipeline.validation.callers.insert(request_id);
-        Ok(())
+            .submit(request_id, ValidationTask::Spilled(job))
     }
 
     fn capture_spilled_validation_job(

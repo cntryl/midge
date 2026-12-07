@@ -434,7 +434,7 @@ mod transaction_state;
 mod validation_proof;
 pub(crate) use spill_validation::{SpilledValidationInput, SpilledValidationProof};
 pub(crate) use staged_writes::StagedWriteOverlay;
-pub(crate) use validation_proof::CommitValidationProof;
+pub(crate) use validation_proof::{CommitValidationProof, ValidationCut};
 
 impl WalActor {
     #[cfg(test)]
@@ -1171,12 +1171,16 @@ impl WalActor {
         durability_policy: Option<DurabilityPolicy>,
     ) -> Option<DurabilityPolicy> {
         let effective_durability = durability_policy.unwrap_or(self.durability_policy);
-        (matches!(
-            effective_durability,
-            DurabilityPolicy::Strict | DurabilityPolicy::Batched
-        ) && !self.is_cloud_async()
-            && self.writer().is_some())
-        .then_some(effective_durability)
+        let compatible = if self.is_cloud_async() {
+            effective_durability == DurabilityPolicy::CloudAsync
+                && self.supports_sequenced_submission()
+        } else {
+            matches!(
+                effective_durability,
+                DurabilityPolicy::Strict | DurabilityPolicy::Batched
+            ) && self.writer().is_some()
+        };
+        compatible.then_some(effective_durability)
     }
 
     pub fn bytes_since_sync(&self) -> usize {

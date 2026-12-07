@@ -637,7 +637,7 @@ fn should_cap_immutable_flush_retry_backoff_at_one_second() {
     assert_eq!(final_delay, MAX_FLUSH_RETRY_BACKOFF);
     assert!(
         state
-            .flush_retry_deadline_timeout()
+            .flush_retry_deadline_timeout(|_, _| true)
             .is_none_or(|delay| delay <= MAX_FLUSH_RETRY_BACKOFF),
         "maintenance retry deadline must remain bounded"
     );

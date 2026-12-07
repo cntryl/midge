@@ -23,7 +23,6 @@ struct ApplyingGroup {
     sender: Sender<ApplyCompletion>,
     in_flight: HashSet<usize>,
     cancelled: Arc<AtomicBool>,
-    wake_queued: Arc<AtomicBool>,
     deadline: OperationDeadline,
     failure: Option<MidgeError>,
     responses_failed: bool,
@@ -48,6 +47,17 @@ impl MemtableApplyCoordinator {
         self.pending.as_ref().is_some_and(|group| {
             !group.completed.is_empty() || (!group.responses_failed && group.deadline.is_expired())
         })
+    }
+
+    pub(super) fn register_completion<'a>(&'a self, select: &mut crossbeam::channel::Select<'a>) {
+        if let Some(group) = &self.pending {
+            select.recv(&group.completed);
+        }
+    }
+
+    pub(super) fn deadline_timeout(&self) -> Option<std::time::Duration> {
+        let group = self.pending.as_ref()?;
+        (!group.responses_failed).then(|| group.deadline.remaining())
     }
 }
 
@@ -119,7 +129,6 @@ impl EventLoop {
             sender,
             in_flight: HashSet::new(),
             cancelled,
-            wake_queued: Arc::new(AtomicBool::new(false)),
             deadline,
             failure: None,
             responses_failed: false,
@@ -131,7 +140,6 @@ impl EventLoop {
         let Some(mut group) = self.pipeline.memtable_apply.pending.take() else {
             return;
         };
-        group.wake_queued.store(false, Ordering::Release);
         while let Ok(completion) = group.completed.try_recv() {
             if !group.in_flight.remove(&completion.ordinal) {
                 group.failure.get_or_insert_with(|| {
@@ -160,7 +168,7 @@ impl EventLoop {
             if !group.responses_failed {
                 self.pipeline.memtable_apply.terminal_prefix = true;
                 self.fence_wal_transition(error, None);
-                self.fail_coalesced_transaction_responses(&group.batch, &MidgeError::OutcomeUnknown("a synced memtable group failed before ordered publication; restart recovers the complete WAL unit".into()));
+                self.fail_coalesced_transaction_responses(&group.batch, &MidgeError::OutcomeUnknown("an appended memtable group failed before ordered publication; restart determines the WAL outcome".into()));
                 group.responses_failed = true;
             }
         }
@@ -188,8 +196,6 @@ impl EventLoop {
                 authority: Arc::clone(&group.authority),
                 completed: group.sender.clone(),
                 cancelled: Arc::clone(&group.cancelled),
-                wake_queued: Arc::clone(&group.wake_queued),
-                wake: self.pipeline.worker_msg_tx.clone(),
             };
             match pool.try_submit(work) {
                 Ok(()) => {
@@ -241,7 +247,7 @@ impl EventLoop {
         self.finish_coalesced_transaction_outcome(
             batch,
             Err(MidgeError::OutcomeUnknown(format!(
-                "synced memtable group could not start: {error}"
+                "appended memtable group could not start: {error}"
             ))),
             Some(reservation),
         );

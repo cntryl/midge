@@ -1,5 +1,4 @@
 use crate::runtime::actors::wal::{MemtableApplyAuthority, MemtableApplyJob};
-use crate::runtime::RuntimeMsg;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use crossbeam::channel::{Receiver, Sender, TrySendError};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +15,6 @@ pub(super) struct ApplyWork {
     pub(super) authority: MemtableApplyAuthority,
     pub(super) completed: Sender<ApplyCompletion>,
     pub(super) cancelled: Arc<AtomicBool>,
-    pub(super) wake_queued: Arc<AtomicBool>,
-    pub(super) wake: Option<Sender<RuntimeMsg>>,
 }
 
 pub(super) struct ApplyPool {
@@ -59,11 +56,6 @@ impl ApplyPool {
                 work.cancelled.store(true, Ordering::Release);
             }
             let _ = work.completed.send(ApplyCompletion { ordinal, result });
-            if !work.wake_queued.swap(true, Ordering::AcqRel) {
-                if let Some(wake) = work.wake {
-                    let _ = wake.send(RuntimeMsg::MemtableApplyProgress);
-                }
-            }
         }
     }
 

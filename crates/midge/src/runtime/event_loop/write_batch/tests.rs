@@ -1051,6 +1051,16 @@ fn should_order_mixed_policy_transactions_on_fallback() -> MidgeResult<()> {
 
 #[test]
 fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -> MidgeResult<()> {
+    assert_earlier_batch_assertion_conflicts(false)
+}
+
+#[test]
+fn should_reject_cross_family_assertion_when_earlier_batch_member_writes_the_asserted_key(
+) -> MidgeResult<()> {
+    assert_earlier_batch_assertion_conflicts(true)
+}
+
+fn assert_earlier_batch_assertion_conflicts(cross_family: bool) -> MidgeResult<()> {
     // Arrange: A (initial, prepared first) writes a key; B (queued, prepared
     // second) asserts that same key and also carries an unrelated write so
     // it doesn't already fall back via the empty-ops guard alone.
@@ -1061,6 +1071,14 @@ fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -
     // checked against a memtable that does not yet reflect A's write (whose
     // sequence is nonetheless already allocated) and would wrongly pass.
     let mut fixture = EventLoopFixture::with_policy(DurabilityPolicy::Strict)?;
+    let write_family = if cross_family {
+        fixture
+            .event_loop
+            .state
+            .create_cf("asserting-writer".into())?
+    } else {
+        0
+    };
     let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
     let writer_rx = fixture.register(60);
     let asserting_rx = fixture.register(61);
@@ -1068,7 +1086,11 @@ fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -
         .send(RuntimeMsg::ApplyTransaction {
             charge: None,
             request_id: 61,
-            ops: vec![put_op(0, b"assert-coalesce-unrelated", b"value-b")],
+            ops: vec![put_op(
+                write_family,
+                b"assert-coalesce-unrelated",
+                b"value-b",
+            )],
             assertions: vec![crate::runtime::KeyAssertion {
                 cf_id: 0,
                 key: Bytes::from_static(b"assert-coalesce-key"),
@@ -1097,6 +1119,12 @@ fn should_reject_assertion_when_earlier_batch_member_writes_the_asserted_key() -
     // Assert
     assert_eq!(handled, 2);
     assert_eq!(expect_transaction_applied(&writer_rx, 60), (3, 1));
+    assert_memtable_value(
+        &fixture.event_loop,
+        write_family,
+        b"assert-coalesce-unrelated",
+        None,
+    );
     assert!(
         matches!(
             recv_response(&asserting_rx),

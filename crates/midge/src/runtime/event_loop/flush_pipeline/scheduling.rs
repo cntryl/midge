@@ -133,15 +133,21 @@ impl EventLoop {
     ) -> bool {
         (self.shutdown.shutting_down && !allow_during_shutdown)
             || self.state.is_memory_mode()
-            || (!self.actors.flush_actor.has_capacity()
-                && !self.state.has_due_immutable_flush_matching(|cf, id| {
-                    self.actors.flush_actor.owns_pipeline(cf, id)
-                }))
             || (self.pipeline.inline_flush_worker && self.publication.publication_gate.is_active())
             || (!allow_during_shutdown && self.routing.pending_msg.is_some())
             || (!allow_during_shutdown
                 && self.cloud_maintenance_enabled()
                 && self.cloud_maintenance_control_blocked())
+    }
+
+    pub(in crate::runtime::event_loop) fn flush_can_start_or_resume(
+        &self,
+        cf: u32,
+        id: u64,
+    ) -> bool {
+        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
+        !(mirror.is_running() && mirror.pending_flush == Some(id))
+            && self.actors.flush_actor.can_start_or_resume(cf, id)
     }
 
     pub(super) fn schedule_next_flush_worker_with_shutdown(&mut self, allow_during_shutdown: bool) {
@@ -156,10 +162,11 @@ impl EventLoop {
             return;
         }
         let actor = &self.actors.flush_actor;
-        let Some(mut flush) = self
-            .state
-            .begin_next_immutable_flush_matching(|cf, id| actor.can_start_or_resume(cf, id))
-        else {
+        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
+        let awaiting_name = mirror.pending_flush.filter(|_| mirror.is_running());
+        let Some(mut flush) = self.state.begin_next_immutable_flush_matching(|cf, id| {
+            awaiting_name != Some(id) && actor.can_start_or_resume(cf, id)
+        }) else {
             return;
         };
         let Some((cf_id, _)) = self.state.immutable_flush_by_id(flush.flush_id) else {

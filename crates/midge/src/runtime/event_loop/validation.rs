@@ -1,14 +1,13 @@
 //! Bounded detached commit reads and their exact generation handoff.
 //!
-//! A receipt is used only while its applied cut still equals the loop's cut.
-//! Any intervening applied write discards both positive and negative results
-//! and starts another read pass. This is retry, never a conservative conflict.
+//! A receipt is current while every family it read retains its applied revision.
+//! Writes to those families invalidate both positive and negative results.
 //! Original transaction pins retain post-start conflict history across flush;
 //! these job pins additionally protect the exact sources used during I/O.
 
 use super::wal::{ApplyTransactionRequest, WalCoordinator};
 use super::EventLoop;
-use crate::runtime::actors::wal::CommitValidationProof;
+use crate::runtime::actors::wal::{CommitValidationProof, ValidationCut};
 use crate::runtime::snapshot_pins::OwnedSnapshotPin;
 use crate::runtime::{ConflictPolicy, ReadSnapshot, RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -30,7 +29,7 @@ mod tests;
 pub(super) struct ValidationJob {
     request: ApplyTransactionRequest,
     snapshots: HashMap<u32, Arc<ReadSnapshot>>,
-    applied_sequence: u64,
+    cut: ValidationCut,
     writer_epoch: u64,
     deadline: OperationDeadline,
     _pins: Vec<OwnedSnapshotPin>,
@@ -90,7 +89,7 @@ fn read_resident_validation(
             ));
         }
         CommitValidationProof::read(
-            job.applied_sequence,
+            job.cut.clone(),
             &job.snapshots,
             &job.request.ops,
             &job.request.assertions,
@@ -108,49 +107,51 @@ fn read_resident_validation(
 
 struct ValidationWorker {
     requests: Option<Sender<ValidationTask>>,
-    completions: Receiver<ValidationCompletion>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     continue_after_completion: Option<Sender<()>>,
 }
 
 impl ValidationWorker {
-    fn new() -> MidgeResult<Self> {
+    fn new(
+        completed: &Sender<ValidationCompletion>,
+        lanes: usize,
+        name: &str,
+    ) -> MidgeResult<Self> {
         let (requests, incoming) =
             crossbeam::channel::bounded::<ValidationTask>(MAX_VALIDATION_JOBS);
-        let (completed, completions) = crossbeam::channel::unbounded();
         let (continue_after_completion, continued) = crossbeam::channel::bounded(1);
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancellation = Arc::clone(&cancelled);
-        let gate = cntryl_midge_core::failpoints::worker_gate();
-        let handle = std::thread::Builder::new()
-            .name("midge-commit-validation".into())
-            .spawn(move || {
-                gate.run(|| {
-                    for job in incoming {
-                        let completion = job.read(&cancellation);
-                        let requires_acknowledgement = completion.requires_worker_acknowledgement();
-                        if completed.send(completion).is_err() {
-                            break;
-                        }
-                        // Spilled completions retain streaming state and stay
-                        // serialized. Resident proofs retain only bounded
-                        // metadata charged to their job reservations, so let
-                        // the worker start the next read immediately.
-                        if requires_acknowledgement && continued.recv().is_err() {
-                            break;
-                        }
-                    }
-                });
-            })
-            .map_err(MidgeError::Io)?;
-        Ok(Self {
+        let mut worker = Self {
             requests: Some(requests),
-            completions,
-            handle: Some(handle),
-            cancelled,
+            handles: Vec::with_capacity(lanes),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             continue_after_completion: Some(continue_after_completion),
-        })
+        };
+        for lane in 0..lanes {
+            let cancellation = Arc::clone(&worker.cancelled);
+            let incoming = incoming.clone();
+            let completed = completed.clone();
+            let continued = continued.clone();
+            let gate = cntryl_midge_core::failpoints::worker_gate();
+            let handle = std::thread::Builder::new()
+                .name(format!("midge-{name}-validation-{lane}"))
+                .spawn(move || {
+                    gate.run(|| {
+                        for job in incoming {
+                            let completion = job.read(&cancellation);
+                            let handoff = completion.requires_worker_acknowledgement();
+                            if completed.send(completion).is_err()
+                                || (handoff && continued.recv().is_err())
+                            {
+                                break;
+                            }
+                        }
+                    });
+                })
+                .map_err(MidgeError::Io)?;
+            worker.handles.push(handle);
+        }
+        Ok(worker)
     }
 }
 
@@ -158,7 +159,7 @@ impl Drop for ValidationWorker {
     fn drop(&mut self) {
         self.requests.take();
         self.continue_after_completion.take();
-        if let Some(handle) = self.handle.take() {
+        for handle in self.handles.drain(..) {
             // Reads have no mutation effects, but their sources remain pinned
             // in each job until the final provider callback has returned.
             let _ = handle.join();
@@ -167,7 +168,10 @@ impl Drop for ValidationWorker {
 }
 
 pub(super) struct ValidationCoordinator {
-    worker: Option<ValidationWorker>,
+    resident: Option<ValidationWorker>,
+    spill: Option<ValidationWorker>,
+    completed: Sender<ValidationCompletion>,
+    completions: Receiver<ValidationCompletion>,
     pending: usize,
     callers: HashSet<u64>,
     memory: ResourceBudget,
@@ -185,8 +189,12 @@ impl ValidationCoordinator {
     }
 
     fn with_memory(memory: ResourceBudget) -> Self {
+        let (completed, completions) = crossbeam::channel::unbounded();
         Self {
-            worker: None,
+            resident: None,
+            spill: None,
+            completed,
+            completions,
             pending: 0,
             callers: HashSet::new(),
             memory,
@@ -194,9 +202,29 @@ impl ValidationCoordinator {
     }
 
     pub(super) fn has_ready_result(&self) -> bool {
-        self.worker
+        !self.completions.is_empty()
+    }
+
+    fn submit(&mut self, request_id: u64, task: ValidationTask) -> MidgeResult<()> {
+        let (worker, lanes, name) = match &task {
+            ValidationTask::Resident(_) => (&mut self.resident, 2, "commit"),
+            // The spill lane waits for the dispatcher to consume each streaming proof.
+            ValidationTask::Spilled(_) => (&mut self.spill, 1, "spill"),
+        };
+        if worker.is_none() {
+            *worker = Some(ValidationWorker::new(&self.completed, lanes, name)?);
+        }
+        worker
             .as_ref()
-            .is_some_and(|worker| !worker.completions.is_empty())
+            .and_then(|worker| worker.requests.as_ref())
+            .expect("initialized validation worker")
+            .try_send(task)
+            .map_err(|_| {
+                MidgeError::WriteStall("detached transaction validation worker unavailable".into())
+            })?;
+        self.pending += 1;
+        self.callers.insert(request_id);
+        Ok(())
     }
 
     pub(super) fn is_pending(&self) -> bool {
@@ -204,10 +232,12 @@ impl ValidationCoordinator {
     }
 }
 
-impl EventLoop {
-    fn needs_detached_validation(&self, request: &ApplyTransactionRequest) -> bool {
-        let conflict_checked = request.conflict_policy == ConflictPolicy::AbortOnWriteConflict;
-        let point_reads = request.ops.iter().filter_map(|op| match op {
+fn validation_families(request: &ApplyTransactionRequest) -> impl Iterator<Item = u32> + '_ {
+    let conflict_checked = request.conflict_policy == ConflictPolicy::AbortOnWriteConflict;
+    request
+        .ops
+        .iter()
+        .filter_map(move |op| match op {
             TransactionOp::Put {
                 cf_id, insert_only, ..
             } if *insert_only || conflict_checked => Some(*cf_id),
@@ -217,16 +247,19 @@ impl EventLoop {
                 Some(*cf_id)
             }
             _ => None,
-        });
-        point_reads
-            .chain(request.assertions.iter().map(|assertion| assertion.cf_id))
-            .any(|cf_id| {
-                self.state
-                    .manifest
-                    .files
-                    .iter()
-                    .any(|file| file.cf_id == cf_id)
-            })
+        })
+        .chain(request.assertions.iter().map(|assertion| assertion.cf_id))
+}
+
+impl EventLoop {
+    fn needs_detached_validation(&self, request: &ApplyTransactionRequest) -> bool {
+        validation_families(request).any(|cf_id| {
+            self.state
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.cf_id == cf_id)
+        })
     }
 
     /// Return a ready request or retain it in the bounded read stage. No
@@ -257,17 +290,17 @@ impl EventLoop {
             );
             return None;
         }
-        if !self.needs_detached_validation(&request) {
-            return Some(request);
-        }
         if request
             .validation
             .as_ref()
-            .is_some_and(|proof| proof.applied_sequence == self.state.applied_sequence)
+            .is_some_and(|proof| proof.is_current(&self.state))
         {
             return Some(request);
         }
         request.validation = None;
+        if !self.needs_detached_validation(&request) {
+            return Some(request);
+        }
         let request_id = request.request_id;
         if let Err(error) = self.enqueue_validation(request) {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
@@ -280,7 +313,7 @@ impl EventLoop {
             && request
                 .validation
                 .as_ref()
-                .is_none_or(|proof| proof.applied_sequence != self.state.applied_sequence)
+                .is_none_or(|proof| !proof.is_current(&self.state))
     }
 
     fn enqueue_validation(&mut self, request: ApplyTransactionRequest) -> MidgeResult<()> {
@@ -316,26 +349,9 @@ impl EventLoop {
             .memory
             .reserve(metadata_bytes, "detached transaction validation")?;
         let job = self.capture_validation_job(request, reservation)?;
-        if self.pipeline.validation.worker.is_none() {
-            self.pipeline.validation.worker = Some(ValidationWorker::new()?);
-        }
-        let worker = self
-            .pipeline
+        self.pipeline
             .validation
-            .worker
-            .as_ref()
-            .expect("validation worker initialized");
-        worker
-            .requests
-            .as_ref()
-            .expect("validation worker open")
-            .try_send(ValidationTask::Resident(job))
-            .map_err(|_| {
-                MidgeError::WriteStall("detached transaction validation worker unavailable".into())
-            })?;
-        self.pipeline.validation.pending += 1;
-        self.pipeline.validation.callers.insert(request_id);
-        Ok(())
+            .submit(request_id, ValidationTask::Resident(job))
     }
 
     fn capture_validation_job(
@@ -346,22 +362,12 @@ impl EventLoop {
         let applied_sequence = self.state.applied_sequence;
         let registry = Arc::clone(&self.state.snapshot_pins);
         let acquisition = registry.begin_acquisition(applied_sequence);
-        // Collect operation and assertion families once, then deduplicate in
-        // place. The previous path built a deduplicated Vec, collected it
-        // into another HashSet, and extended that set before building the
-        // snapshot map.
-        let mut families =
-            Vec::with_capacity(request.ops.len().saturating_add(request.assertions.len()));
-        families.extend(request.ops.iter().map(|op| match op {
-            TransactionOp::Put { cf_id, .. }
-            | TransactionOp::Delete { cf_id, .. }
-            | TransactionOp::DeleteRange { cf_id, .. } => *cf_id,
-        }));
-        families.extend(request.assertions.iter().map(|assertion| assertion.cf_id));
+        let mut families = validation_families(&request).collect::<Vec<_>>();
         families.sort_unstable();
         families.dedup();
         let mut snapshots = HashMap::with_capacity(families.len());
         let mut pins = Vec::with_capacity(families.len());
+        let mut revisions = Vec::with_capacity(families.len());
         for cf_id in families {
             let snapshot = self.create_read_snapshot(cf_id).ok_or_else(|| {
                 MidgeError::InvalidArgument(format!("column family {cf_id} does not exist"))
@@ -372,12 +378,20 @@ impl EventLoop {
                 &acquisition,
             )?);
             snapshots.insert(cf_id, Arc::new(snapshot));
+            let family = self
+                .state
+                .get_cf(cf_id)
+                .expect("captured snapshot family exists");
+            revisions.push((cf_id, family.applied_revision));
         }
         let deadline = self.registered_request_deadline(request.request_id);
         Ok(ValidationJob {
             request,
             snapshots,
-            applied_sequence,
+            cut: ValidationCut {
+                applied_sequence,
+                revisions: revisions.into(),
+            },
             writer_epoch: self.state.writer_epoch,
             deadline,
             _pins: pins,
@@ -389,14 +403,8 @@ impl EventLoop {
         if self.validation_completion_blocked() {
             return;
         }
-        loop {
-            let completion = self
-                .pipeline
-                .validation
-                .worker
-                .as_ref()
-                .and_then(|worker| worker.completions.try_recv().ok());
-            let Some(completion) = completion else {
+        while !self.validation_completion_blocked() {
+            let Ok(completion) = self.pipeline.validation.completions.try_recv() else {
                 break;
             };
             self.handle_validation_completion(completion, msg_rx);
@@ -409,21 +417,16 @@ impl EventLoop {
         }
         self.pipeline
             .validation
-            .worker
-            .as_ref()
-            .filter(|worker| {
-                !worker
-                    .handle
-                    .as_ref()
-                    .is_some_and(std::thread::JoinHandle::is_finished)
-            })
-            .map(|worker| worker.completions.clone())
+            .is_pending()
+            .then(|| self.pipeline.validation.completions.clone())
     }
 
     fn validation_completion_blocked(&self) -> bool {
-        self.publication
-            .publication_gate
-            .blocks_validation_completion()
+        self.wal_group_in_flight()
+            || self
+                .publication
+                .publication_gate
+                .blocks_validation_completion()
             || self.publication.verification_barrier.is_active()
     }
 
@@ -463,7 +466,7 @@ impl EventLoop {
         if let Some(continued) = self
             .pipeline
             .validation
-            .worker
+            .spill
             .as_ref()
             .and_then(|worker| worker.continue_after_completion.as_ref())
         {
@@ -500,7 +503,7 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
         }
-        if job.applied_sequence != self.state.applied_sequence {
+        if !job.cut.is_current(&self.state) {
             // An SST read, including a negative/error result, has no authority
             // over writes applied after its captured cut. Re-enter admission
             // so requests that no longer need detached reads also settle.
@@ -517,7 +520,11 @@ impl EventLoop {
     }
 
     pub(super) fn fail_validation_requests_on_shutdown(&mut self) {
-        if let Some(worker) = &self.pipeline.validation.worker {
+        let validation = &self.pipeline.validation;
+        for worker in [&validation.resident, &validation.spill]
+            .into_iter()
+            .flatten()
+        {
             worker
                 .cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
