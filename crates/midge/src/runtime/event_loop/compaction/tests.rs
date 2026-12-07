@@ -242,6 +242,7 @@ fn should_retain_failed_compaction_admission_when_anonymous_scratch_cleanup_is_u
                 &mut event_loop.state,
                 &[],
                 Some(&compaction_storage),
+                STAGING_BYTES,
             )?;
         event_loop
             .actors
@@ -384,6 +385,7 @@ fn should_settle_async_compaction_failure_according_to_owned_scratch() -> MidgeR
                     &mut event_loop.state,
                     std::slice::from_ref(&input),
                     Some(&compaction_storage),
+                    0,
                 )?;
             let error = if io_failure {
                 MidgeError::Io(std::io::Error::other("failed local writer"))

@@ -1316,7 +1316,7 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
     ) -> MidgeResult<()> {
-        self.prepare_for_completion_with_storage_test(state, input_ssts, None)
+        self.prepare_for_completion_with_storage_test(state, input_ssts, None, 0)
     }
 
     #[cfg(test)]
@@ -1338,6 +1338,7 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
         storage: Option<&Arc<dyn CompactionStorage>>,
+        staged_bytes: u64,
     ) -> MidgeResult<()> {
         let cf_id = input_ssts
             .first()
@@ -1352,7 +1353,13 @@ impl CompactionJobActor {
             .unwrap_or(0);
         let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
         plan.input_files = input_ssts.to_vec();
-        self.prepare_compaction(state, &plan, storage)
+        self.prepare_compaction(state, &plan, storage)?;
+        if let Some((storage, token)) = storage.zip(self.storage_reservation) {
+            storage
+                .grow_staging(token, staged_bytes)
+                .expect("fixture staging capacity");
+        }
+        Ok(())
     }
 
     fn run_sync_compaction(
