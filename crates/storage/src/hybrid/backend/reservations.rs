@@ -87,12 +87,41 @@ impl HybridStorage {
         self.emit_reservation_result(actor::ReservationResult::Ok);
     }
 
-    /// Settle a successful append to its measured physical growth. This is
-    /// ordinary accounting and does not emit a backpressure event per write.
+    /// Release the part of a WAL write's charge that is no longer on disk.
+    /// Ordinary accounting does not emit a backpressure event per write.
     pub fn settle_local_wal_admission(&self, admitted: u64, actual: u64) {
         self.budget_actor
             .lock()
             .release_local_wal_bytes(admitted.saturating_sub(actual));
+    }
+
+    /// Reserve room for WAL rotation and journal updates once recovery has
+    /// finished flushing the replayed data that is already durable.
+    pub fn configure_wal_control_headroom(&self) {
+        let mut actor = self.budget_actor.lock();
+        let headroom = (actor.max_local_bytes() / 32).clamp(1, 1024 * 1024);
+        actor.set_wal_control_headroom(headroom);
+    }
+
+    pub fn wal_control_headroom(&self) -> u64 {
+        self.budget_actor.lock().wal_control_headroom()
+    }
+
+    /// Charge segment headers, footers and journal files before writing them.
+    pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
+        self.budget_actor
+            .lock()
+            .admit_wal_control_bytes(bytes)
+            .map_err(|_| {
+                cntryl_midge_core::MidgeError::NoSpace(
+                    "ephemeral local disk budget cannot advance WAL history".into(),
+                )
+            })
+    }
+
+    /// Refresh WAL bytes after startup finishes mutating files and before admission begins.
+    pub fn reconcile_wal_bytes(&self, bytes: u64) {
+        self.budget_actor.lock().reconcile_wal_bytes(bytes);
     }
 
     /// Configure an engine whose reads can fetch missing SST blocks from
@@ -178,8 +207,30 @@ impl HybridStorage {
         &self,
         bytes: u64,
     ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
+        if bytes == 0 {
+            return self
+                .budget_actor
+                .lock()
+                .reserve_compaction_staging_with_token(0);
+        }
         self.observe_admission(StorageAdmissionKind::Compaction, bytes, |actor| {
             actor.reserve_compaction_staging_with_token(bytes)
+        })
+    }
+
+    /// Set the WAL growth capacity that new compaction staging must leave free.
+    pub fn set_compaction_wal_headroom(&self, bytes: u64) {
+        self.budget_actor.lock().set_compaction_wal_headroom(bytes);
+    }
+
+    /// Increase an active staging claim before writing additional local bytes.
+    pub fn grow_compaction_staging(
+        &self,
+        token: actor::StorageReservationToken,
+        required: u64,
+    ) -> Result<(), actor::ReservationResult> {
+        self.observe_admission(StorageAdmissionKind::Compaction, required, |actor| {
+            actor.grow_compaction_staging(token, required)
         })
     }
 

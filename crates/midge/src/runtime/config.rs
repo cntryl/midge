@@ -81,6 +81,8 @@ impl Default for RuntimeRetryPolicy {
 pub struct RuntimeConfig {
     pub(crate) compaction_concurrency: usize,
     pub(crate) flush_concurrency: usize,
+    pub(crate) memtable_apply_workers: usize,
+    pub(crate) startup_sst_probes: usize,
     pub(crate) write_backpressure: crate::config::WriteBackpressureConfig,
     pub(crate) compaction_levels: crate::config::CompactionLevelConfig,
     /// Opt-in amortized WAL sync floor (#904); `None` records every strict
@@ -165,6 +167,8 @@ impl Default for RuntimeConfig {
         Self {
             compaction_concurrency: 1,
             flush_concurrency: 1,
+            memtable_apply_workers: 2,
+            startup_sst_probes: 32,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
             wal_sync_floor: None,

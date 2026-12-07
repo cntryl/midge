@@ -1021,6 +1021,8 @@ impl RuntimeStorageMaterialization {
             compaction_memory_limit: opts.compaction_memory_pool_size(),
             compaction_concurrency: opts.compaction_concurrency(),
             flush_concurrency: opts.flush_concurrency(),
+            memtable_apply_workers: opts.memtable_apply_workers(),
+            startup_sst_probes: opts.startup_sst_probes(),
             flush_memory_limit: opts.flush_memory_limit(),
             l0_compaction_trigger: opts.l0_compaction_trigger(),
             background_compaction: opts.background_compaction_enabled(),
@@ -1214,7 +1216,13 @@ impl RuntimeStorageMaterialization {
             .expect("fresh provider storage has no inventory owner");
         // The remote block cache holds its share outside this ledger (#938).
         let budget = opts.local_storage_budget_bytes();
-        hybrid_storage.enable_ephemeral_sst_cache(budget - remote_block_cache_share(budget));
+        let working_bytes = budget - remote_block_cache_share(budget);
+        hybrid_storage.enable_ephemeral_sst_cache(working_bytes);
+        // Leave a WAL growth turn available while rewrites hold staging.
+        let seal_target = opts.cloud_runtime_policy().wal_seal.min_segment_bytes;
+        hybrid_storage.set_compaction_wal_headroom(
+            (working_bytes / 8).min(seal_target.max(64 * 1024) as u64),
+        );
         (hybrid_storage, rx)
     }
 
@@ -1384,6 +1392,7 @@ impl RuntimeStorageMaterialization {
             compaction_memory_limit: opts.compaction_memory_pool_size(),
             compaction_concurrency: opts.compaction_concurrency(),
             flush_concurrency: opts.flush_concurrency(),
+            memtable_apply_workers: opts.memtable_apply_workers(),
             flush_memory_limit: opts.flush_memory_limit(),
             l0_compaction_trigger: opts.l0_compaction_trigger(),
             background_compaction: opts.background_compaction_enabled(),

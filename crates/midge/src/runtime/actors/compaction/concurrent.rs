@@ -147,7 +147,7 @@ impl CompactionActor {
                 let mut core = CompactionJobActor::new_with_config(worker_factory, config.clone());
                 core.jobs = Arc::clone(&self.jobs);
                 core.set_grandparent_overlap_roll_counter(Arc::clone(&rolls));
-                core.set_execution_limits(self.target_sst_size, self.global_memory_limit / limit);
+                core.set_execution_limits(self.target_sst_size, self.global_memory_limit);
                 core
             })
             .collect();
@@ -165,9 +165,8 @@ impl CompactionActor {
         self.cursors = crate::compaction::strategy::CompactionCursors::new();
         self.memory = ResourceBudget::new(memory);
         self.hybrid_memory_attached = false;
-        let quota = memory / self.slots.len();
         for slot in &mut self.slots {
-            slot.set_execution_limits(target, quota);
+            slot.set_execution_limits(target, memory);
         }
     }
 
@@ -176,9 +175,6 @@ impl CompactionActor {
     }
 
     pub(crate) fn compaction_memory_limit(&self) -> usize {
-        self.global_memory_limit / self.slots.len()
-    }
-    pub(crate) fn total_memory_limit(&self) -> usize {
         self.global_memory_limit
     }
     #[cfg(all(test, feature = "failpoints"))]
@@ -199,17 +195,6 @@ impl CompactionActor {
     pub(crate) fn target_sst_size(&self) -> usize {
         self.target_sst_size
     }
-    pub(crate) fn memory_limit_for_plan(&self, plan: &CompactionPlan) -> usize {
-        if matches!(
-            plan.purpose,
-            crate::compaction::strategy::CompactionPurpose::Merge
-        ) {
-            self.compaction_memory_limit()
-        } else {
-            self.global_memory_limit
-        }
-    }
-
     pub(crate) fn configure_work_target(&mut self, storage: Option<&dyn CompactionStorage>) {
         for slot in &mut self.slots {
             slot.configure_work_target(storage);
@@ -282,8 +267,10 @@ impl CompactionActor {
                 self.hybrid_memory_attached = true;
             }
         }
-        let limit = self.memory_limit_for_plan(plan);
+        let limit = self.compaction_memory_limit();
         self.slots[index].compaction_memory_limit = limit;
+        // Each owner charges its actual working set to the same parent.
+        // A small job leaves the balance available to any disjoint owner.
         self.slots[index].memory_budget = Some(self.memory.child(limit));
         if tx.is_some() {
             if self.pool.is_none() {

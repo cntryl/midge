@@ -5,6 +5,7 @@ use super::merge::{
     BudgetedEvent, CompactionEvent, CompactionStreamInputs, EventMergeIterator, TombstoneGcPolicy,
 };
 use super::{tombstone_is_obsolete, CompactionVersion};
+use crate::compaction::CompactionStaging;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_core::types::RangeTombstone;
@@ -134,10 +135,18 @@ fn finish_partition(
     identity: PartitionIdentity,
     output_dir: &Path,
     abort_check: Option<&dyn Fn() -> bool>,
-    output_size_limit: Option<usize>,
+    staging: CompactionStaging<'_>,
     output_fs: &std::sync::Arc<dyn cntryl_midge_core::io::Fs>,
 ) -> MidgeResult<Option<FinishedPartition>> {
     ensure_compaction_not_aborted(abort_check)?;
+    if staging.reserve.is_some() && (point_count > 0 || !retained_range_tombstones.is_empty()) {
+        let pending = pending_tombstone_size(
+            writer.as_ref(),
+            retained_range_tombstones.iter().copied(),
+            lower_bound,
+        )?;
+        staging.reserve_output(prospective_partition_size(writer.as_ref(), None, pending)?)?;
+    }
     let tombstone_count = add_partition_range_tombstones(
         writer.as_mut(),
         retained_range_tombstones,
@@ -148,7 +157,7 @@ fn finish_partition(
     if point_count == 0 && tombstone_count == 0 {
         return Ok(None);
     }
-    ensure_output_fits_local_staging(writer.as_ref(), output_size_limit)?;
+    ensure_output_fits_local_staging(writer.as_ref(), staging.output_size_limit)?;
     ensure_compaction_not_aborted(abort_check)?;
     let name = cntryl_midge_core::cloud_layout::compaction_file_name(
         identity.cf_id,
@@ -168,7 +177,10 @@ fn finish_partition(
             return Err(error.into_midge());
         }
     };
-    if output_size_limit.is_some_and(|limit| size > limit as u64) {
+    if staging
+        .output_size_limit
+        .is_some_and(|limit| size > limit as u64)
+    {
         output_fs
             .remove_file(&fs_path)
             .map_err(FsError::into_midge)?;
@@ -685,7 +697,7 @@ struct PartitionRoller<'a> {
     identity: PartitionIdentity,
     target_sst_size: usize,
     budget: &'a cntryl_midge_core::common::resource_budget::ResourceBudget,
-    output_size_limit: Option<usize>,
+    staging: CompactionStaging<'a>,
     writer: Option<Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>>,
     partition_lower_bound: Option<(
         Vec<u8>,
@@ -701,7 +713,7 @@ impl<'a> PartitionRoller<'a> {
         identity: PartitionIdentity,
         target_sst_size: usize,
         budget: &'a cntryl_midge_core::common::resource_budget::ResourceBudget,
-        output_size_limit: Option<usize>,
+        staging: CompactionStaging<'a>,
     ) -> MidgeResult<Self> {
         Ok(Self {
             sst_factory,
@@ -709,7 +721,7 @@ impl<'a> PartitionRoller<'a> {
             identity,
             target_sst_size,
             budget,
-            output_size_limit,
+            staging,
             writer: Some(sst_factory.create_for_compaction(budget.clone())?),
             partition_lower_bound: None,
             partition_point_count: 0,
@@ -729,10 +741,12 @@ impl<'a> PartitionRoller<'a> {
     }
 
     fn pending_tombstone_bound(&self) -> Option<PendingTombstoneBound<'_>> {
-        self.output_size_limit.map(|_| PendingTombstoneBound {
-            writer: self.writer(),
-            lower_bound: self.lower_bound(),
-        })
+        self.staging
+            .output_size_limit
+            .map(|_| PendingTombstoneBound {
+                writer: self.writer(),
+                lower_bound: self.lower_bound(),
+            })
     }
 
     /// Preserve the existing soft target and local staging limit decisions.
@@ -768,7 +782,7 @@ impl<'a> PartitionRoller<'a> {
                 tombstones.has_partition_tombstones(),
                 self.target_sst_size,
             );
-        let hard_roll = if let Some(limit) = self.output_size_limit {
+        let hard_roll = if let Some(limit) = self.staging.output_size_limit {
             let mut bound = prospective_partition_size(
                 self.writer(),
                 selected_version,
@@ -796,6 +810,10 @@ impl<'a> PartitionRoller<'a> {
     }
 
     fn write_selected(&mut self, version: &CompactionVersion) -> MidgeResult<()> {
+        if self.staging.reserve.is_some() {
+            let bound = prospective_partition_size(self.writer(), Some(version), 0)?;
+            self.staging.reserve_output(bound)?;
+        }
         self.writer
             .as_deref_mut()
             .expect("partition roller always owns a writer before finalization")
@@ -816,6 +834,7 @@ impl<'a> PartitionRoller<'a> {
 
     fn ensure_current_fits(&self, tombstones: &RangeTombstoneTracker) -> MidgeResult<()> {
         if let Some(limit) = self
+            .staging
             .output_size_limit
             .filter(|_| self.partition_point_count > 0 || tombstones.has_partition_tombstones())
         {
@@ -854,7 +873,7 @@ impl<'a> PartitionRoller<'a> {
             self.identity,
             self.output_dir,
             abort_check,
-            self.output_size_limit,
+            self.staging,
             &output_fs,
         )
     }
@@ -1009,7 +1028,7 @@ pub(crate) fn write_fragmented_compaction_outputs(
     budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     abort_check: Option<&dyn Fn() -> bool>,
     output_sink: Option<&crate::compaction::CompactionOutputSink<'_>>,
-    output_size_limit: Option<usize>,
+    staging: CompactionStaging<'_>,
 ) -> MidgeResult<Vec<String>> {
     let crate::compaction::strategy::CompactionPurpose::Fragment { split_key } = &plan.purpose
     else {
@@ -1042,7 +1061,7 @@ pub(crate) fn write_fragmented_compaction_outputs(
         },
         target_sst_size,
         budget,
-        output_size_limit,
+        staging,
     )?;
     let mut tombstones = RangeTombstoneTracker::new();
     let mut cleanup = OutputSetCleanup::new(sst_factory.output_fs());
@@ -1163,7 +1182,7 @@ pub(crate) struct PartitionOutputConfig<'a> {
     pub generation: u64,
     pub target_sst_size: usize,
     pub tombstone_gc: TombstoneGcPolicy,
-    pub output_size_limit: Option<usize>,
+    pub staging: CompactionStaging<'a>,
     pub grandparent_overlap: &'a super::GrandparentOverlap,
     pub grandparent_overlap_rolls: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -1199,7 +1218,7 @@ pub(crate) fn write_partitioned_compaction_outputs(
         },
         config.target_sst_size,
         budget,
-        config.output_size_limit,
+        config.staging,
     )?;
     let mut output_names = Vec::new();
     let mut cleanup = OutputSetCleanup::new(sst_factory.output_fs());

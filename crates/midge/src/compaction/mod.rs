@@ -71,7 +71,7 @@ pub(crate) fn execute_compaction_with_overlap_roll_counter(
         output_dir,
         None,
         None,
-        None,
+        CompactionStaging::default(),
     )
 }
 
@@ -106,7 +106,10 @@ pub(crate) fn execute_compaction_with_output_sink(
         output_dir,
         abort_check,
         output_sink,
-        output_size_limit,
+        CompactionStaging {
+            output_size_limit,
+            ..CompactionStaging::default()
+        },
     )
 }
 
@@ -117,6 +120,27 @@ pub(crate) struct CompactionResources {
     pub(crate) grandparent_overlap_rolls: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CompactionStaging<'a> {
+    pub(crate) output_size_limit: Option<usize>,
+    pub(crate) reserve: Option<&'a dyn Fn(usize) -> MidgeResult<()>>,
+    pub(crate) resident_scratch: usize,
+}
+
+impl CompactionStaging<'_> {
+    fn reserve_output(&self, encoded_bound: usize) -> MidgeResult<()> {
+        if let Some(reserve) = self.reserve {
+            // The streaming body and the destination temporary file coexist
+            // until the final copy is persisted and the body is removed.
+            reserve(
+                self.resident_scratch
+                    .saturating_add(encoded_bound.saturating_mul(2)),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn execute_compaction_at_target(
     plan: &CompactionPlan,
     resources: CompactionResources,
@@ -124,7 +148,7 @@ pub(crate) fn execute_compaction_at_target(
     output_dir: &Path,
     abort_check: Option<&dyn Fn() -> bool>,
     output_sink: Option<&CompactionOutputSink<'_>>,
-    output_size_limit: Option<usize>,
+    mut staging: CompactionStaging<'_>,
 ) -> MidgeResult<Vec<String>> {
     if plan.input_files != strategy::combined_input_files(&plan.source_files, &plan.target_files) {
         return Err(MidgeError::Corruption(
@@ -149,7 +173,7 @@ pub(crate) fn execute_compaction_at_target(
             output_dir,
             abort_check,
             output_sink,
-            output_size_limit,
+            staging,
         );
     }
     let same_level_repair = matches!(plan.purpose, strategy::CompactionPurpose::Repair);
@@ -160,8 +184,8 @@ pub(crate) fn execute_compaction_at_target(
     let fan_in = resources.source_fan_in;
     let mut scratch = if same_level_repair && plan.source_files.len() > fan_in {
         executor::ensure_compaction_not_aborted(abort_check)?;
-        let admitted_scratch = match output_size_limit {
-            Some(limit) => limit / 2,
+        let admitted_scratch = match staging.output_size_limit {
+            Some(limit) => limit,
             None => repair::RepairScratch::local_capacity(sst_factory)?,
         };
         executor::ensure_compaction_not_aborted(abort_check)?;
@@ -174,13 +198,16 @@ pub(crate) fn execute_compaction_at_target(
         None
     };
     let repaired_sources = if let Some(scratch) = &mut scratch {
-        Some(scratch.merge_runs(
+        let sources = scratch.merge_runs(
             sst_factory,
             &plan.source_files,
             fan_in,
             &budget,
             abort_check,
-        )?)
+            staging,
+        )?;
+        staging.resident_scratch = scratch.used_bytes();
+        Some(sources)
     } else {
         None
     };
@@ -213,28 +240,34 @@ pub(crate) fn execute_compaction_at_target(
                 point_eligible: plan.point_tombstone_gc_eligible,
                 range_eligible: plan.range_tombstone_gc_eligible,
             },
-            output_size_limit,
+            staging,
             grandparent_overlap: &plan.grandparent_overlap,
             grandparent_overlap_rolls: resources.grandparent_overlap_rolls,
         },
         abort_check,
         output_sink,
     )?;
-    if let Some(scratch) = &mut scratch {
-        if let Err(error) = scratch.cleanup() {
-            let fs = sst_factory.output_fs();
-            for name in &outputs {
-                let path = output_dir.join(name);
-                if let Err(cleanup_error) = fs_relative_sst_path(&fs, &path)
-                    .and_then(|key| fs.remove_file(&key).map_err(FsError::into_midge))
-                {
-                    tracing::warn!(file = %path.display(), %cleanup_error, "retaining unpublished repair output after scratch cleanup failure");
-                }
-            }
-            return Err(error);
-        }
+    if let Some(error) = scratch.as_mut().and_then(|scratch| scratch.cleanup().err()) {
+        cleanup_repair_outputs(sst_factory, output_dir, &outputs);
+        return Err(error);
     }
     Ok(outputs)
+}
+
+fn cleanup_repair_outputs(
+    sst_factory: &dyn cntryl_midge_table::sst::SstFactory,
+    output_dir: &Path,
+    outputs: &[String],
+) {
+    let fs = sst_factory.output_fs();
+    for name in outputs {
+        let path = output_dir.join(name);
+        if let Err(cleanup_error) = fs_relative_sst_path(&fs, &path)
+            .and_then(|key| fs.remove_file(&key).map_err(FsError::into_midge))
+        {
+            tracing::warn!(file = %path.display(), %cleanup_error, "retaining unpublished repair output after scratch cleanup failure");
+        }
+    }
 }
 
 fn validate_compaction_purpose(plan: &CompactionPlan) -> MidgeResult<()> {
@@ -267,7 +300,7 @@ fn execute_fragmentation(
     output_dir: &Path,
     abort_check: Option<&dyn Fn() -> bool>,
     output_sink: Option<&CompactionOutputSink<'_>>,
-    output_size_limit: Option<usize>,
+    staging: CompactionStaging<'_>,
 ) -> MidgeResult<Vec<String>> {
     let inputs = executor::collect_compaction_stream_inputs(
         sst_factory,
@@ -287,7 +320,7 @@ fn execute_fragmentation(
         &resources.budget,
         abort_check,
         output_sink,
-        output_size_limit,
+        staging,
     )
 }
 
@@ -472,7 +505,7 @@ mod tests {
             dir.path(),
             None,
             None,
-            None,
+            CompactionStaging::default(),
         )?;
 
         // Assert
@@ -545,7 +578,7 @@ mod tests {
             &local_dir,
             None,
             None,
-            None,
+            CompactionStaging::default(),
         )?;
 
         // Assert
@@ -2795,7 +2828,7 @@ mod tests {
                     point_eligible: false,
                     range_eligible: false,
                 },
-                output_size_limit: None,
+                staging: CompactionStaging::default(),
                 grandparent_overlap: &executor::GrandparentOverlap::default(),
                 grandparent_overlap_rolls: None,
             },

@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn should_resolve_a_fractional_cpu_allocation_when_worker_counts_are_automatic() -> MidgeResult<()>
+{
+    // Arrange
+    let builder = OpenOptions::in_memory().cpu_budget_millicores(250);
+
+    // Act
+    let options = builder.build()?;
+
+    // Assert
+    assert!(options.cpu_budget_millicores() <= 250);
+    assert!(options.cpu_budget_millicores() > 0);
+    assert_eq!(options.flush_concurrency(), 1);
+    assert_eq!(options.compaction_concurrency(), 1);
+    Ok(())
+}
+
+#[test]
+fn should_preserve_explicit_maintenance_workers_when_cpu_allocation_is_fractional(
+) -> MidgeResult<()> {
+    // Arrange
+    let builder = OpenOptions::in_memory()
+        .cpu_budget_millicores(250)
+        .flush_concurrency(3)
+        .compaction_concurrency(2);
+
+    // Act
+    let options = builder.build()?;
+
+    // Assert
+    assert_eq!(options.flush_concurrency(), 3);
+    assert_eq!(options.compaction_concurrency(), 2);
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_apply_fast_cloud_retry_policy_when_test_builder_is_used() {

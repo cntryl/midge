@@ -121,11 +121,12 @@ impl CloudStores {
             return Ok(Arc::clone(stores));
         }
         let open = |location: &cntryl_midge_storage::config::CloudStorageLocation| {
-            cntryl_midge_storage::providers::build_class_store(
+            cntryl_midge_storage::providers::build_class_store_with_workers(
                 location.provider(),
                 location.prefix(),
                 opts.storage_io_timeout(),
                 opts.injected_object_store(),
+                opts.provider_workers(),
             )
         };
         let wal = open(topology.wal())?;

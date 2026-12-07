@@ -210,6 +210,7 @@ pub struct OpenOptions {
     pub(crate) prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     pub(in crate::engine) handoff_point: Option<crate::engine::handoff::recovery::RecoveryPoint>,
     pub(crate) assigned_writer: Option<(String, u64)>,
+    cpu_budget: cpu::CpuBudget,
     compaction_concurrency: usize,
     flush_concurrency: usize,
     write_backpressure: crate::config::WriteBackpressureConfig,
@@ -249,8 +250,9 @@ pub struct OpenOptions {
 #[derive(Debug, Clone)]
 pub struct OpenOptionsBuilder {
     handoff: Option<crate::WriterHandoffConfig>,
-    compaction_concurrency: usize,
-    flush_concurrency: usize,
+    cpu_budget_millicores: Option<u32>,
+    compaction_concurrency: Option<usize>,
+    flush_concurrency: Option<usize>,
     write_backpressure: crate::config::WriteBackpressureConfig,
     compaction_levels: crate::config::CompactionLevelConfig,
     amortized_sync_floor: Option<crate::config::AmortizedSyncFloor>,
@@ -416,6 +418,24 @@ impl OpenOptions {
     #[must_use]
     pub fn memory_budget_bytes(&self) -> usize {
         self.derived_memory_budget
+    }
+
+    /// Return the resolved CPU allocation, where 1,000 millicores means one CPU.
+    #[must_use]
+    pub fn cpu_budget_millicores(&self) -> u32 {
+        self.cpu_budget.millicores()
+    }
+
+    pub(crate) fn memtable_apply_workers(&self) -> usize {
+        self.cpu_budget.apply_workers()
+    }
+
+    pub(crate) fn provider_workers(&self) -> usize {
+        self.cpu_budget.provider_workers()
+    }
+
+    pub(crate) fn startup_sst_probes(&self) -> usize {
+        self.cpu_budget.startup_probes()
     }
 
     pub(crate) fn engine_memory_pool(
@@ -669,6 +689,15 @@ impl OpenOptions {
 }
 
 impl OpenOptionsBuilder {
+    /// Allocate a share of the available CPU to this engine. The resolved share
+    /// is bounded by process affinity and visible Linux CPU quotas.
+    /// Omitting the override uses the available CPU allocation.
+    #[must_use]
+    pub fn cpu_budget_millicores(mut self, millicores: u32) -> Self {
+        self.cpu_budget_millicores = Some(millicores);
+        self
+    }
+
     /// Enable generation-ordered replacement of a live primary writer.
     #[must_use]
     pub fn writer_handoff(mut self, config: crate::WriterHandoffConfig) -> Self {
@@ -679,14 +708,14 @@ impl OpenOptionsBuilder {
     /// Bound concurrent compaction owners and reusable compute workers.
     #[must_use]
     pub fn compaction_concurrency(mut self, workers: usize) -> Self {
-        self.compaction_concurrency = workers;
+        self.compaction_concurrency = Some(workers);
         self
     }
 
     /// Bound concurrent flush pipelines across distinct column families.
     #[must_use]
     pub fn flush_concurrency(mut self, workers: usize) -> Self {
-        self.flush_concurrency = workers;
+        self.flush_concurrency = Some(workers);
         self
     }
     /// Configure caller-side slowdown and shared background output throttling.
@@ -726,8 +755,9 @@ impl OpenOptionsBuilder {
 
     fn new(storage: Storage) -> Self {
         Self {
-            compaction_concurrency: 1,
-            flush_concurrency: 1,
+            cpu_budget_millicores: None,
+            compaction_concurrency: None,
+            flush_concurrency: None,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
             amortized_sync_floor: None,
@@ -1146,13 +1176,7 @@ impl OpenOptionsBuilder {
     pub fn build(self) -> MidgeResult<OpenOptions> {
         self.validate_concurrency()?;
         self.validate_storage()?;
-        if self.io_timeouts.storage < Duration::from_millis(1) {
-            return Err(MidgeError::InvalidArgument(
-                "storage I/O timeout must be at least 1 millisecond".to_string(),
-            ));
-        }
-        self.validate_open_timeout()?;
-        let runtime_response_timeout = self.resolve_runtime_response_timeout()?;
+        let io_timeouts = self.resolve_io_timeouts()?;
         if self.cloud.shutdown_drain_timeout.is_zero() {
             return Err(MidgeError::InvalidArgument(
                 "cloud shutdown drain timeout must be greater than zero".to_string(),
@@ -1162,6 +1186,9 @@ impl OpenOptionsBuilder {
 
         let total_memory = self.resolve_total_memory()?;
         let pools = self.derive_memory_pools(total_memory)?;
+        let cpu_budget = cpu::CpuBudget::resolve(self.cpu_budget_millicores);
+        let (flush_workers, compaction_workers) =
+            cpu_budget.maintenance_workers(&pools, total_memory);
 
         let block_size = match (self.goal, self.workload) {
             (Goal::Latency, _) => 16 * 1024,
@@ -1199,8 +1226,9 @@ impl OpenOptionsBuilder {
             prepared: None,
             handoff_point: None,
             assigned_writer: None,
-            compaction_concurrency: self.compaction_concurrency,
-            flush_concurrency: self.flush_concurrency,
+            cpu_budget,
+            compaction_concurrency: self.compaction_concurrency.unwrap_or(compaction_workers),
+            flush_concurrency: self.flush_concurrency.unwrap_or(flush_workers),
             write_backpressure: self.write_backpressure,
             compaction_levels: self.compaction_levels,
             amortized_sync_floor: self.amortized_sync_floor,
@@ -1226,10 +1254,7 @@ impl OpenOptionsBuilder {
             ),
             cloud: self.cloud,
             retry_policy: self.retry_policy,
-            io_timeouts: IoTimeouts {
-                storage: self.io_timeouts.storage,
-                runtime_response: runtime_response_timeout,
-            },
+            io_timeouts,
             open_timeout: self.open_timeout,
             startup_observer: self.startup_observer,
             #[cfg(feature = "otel")]
@@ -1249,8 +1274,15 @@ impl OpenOptionsBuilder {
     }
 
     fn validate_concurrency(&self) -> MidgeResult<()> {
-        if !(1..=64).contains(&self.compaction_concurrency)
-            || !(1..=64).contains(&self.flush_concurrency)
+        if self.cpu_budget_millicores == Some(0) {
+            return Err(MidgeError::InvalidArgument(
+                "CPU allocation must be positive".into(),
+            ));
+        }
+        if [self.compaction_concurrency, self.flush_concurrency]
+            .into_iter()
+            .flatten()
+            .any(|workers| !(1..=64).contains(&workers))
         {
             return Err(MidgeError::InvalidArgument(
                 "compaction and flush concurrency must be in 1..=64".into(),
@@ -1266,6 +1298,20 @@ impl OpenOptionsBuilder {
         };
         self.lease.validate(lease_kind)?;
         self.cloud.policy.validate()
+    }
+
+    fn resolve_io_timeouts(&self) -> MidgeResult<IoTimeouts<Duration>> {
+        let storage = self.io_timeouts.storage;
+        if storage < Duration::from_millis(1) {
+            return Err(MidgeError::InvalidArgument(
+                "storage I/O timeout must be at least 1 millisecond".to_string(),
+            ));
+        }
+        self.validate_open_timeout()?;
+        Ok(IoTimeouts {
+            storage,
+            runtime_response: self.resolve_runtime_response_timeout()?,
+        })
     }
 
     fn resolve_runtime_response_timeout(&self) -> MidgeResult<Duration> {
@@ -1442,6 +1488,7 @@ impl OpenOptionsBuilder {
     }
 }
 
+mod cpu;
 mod memory;
 
 #[cfg(test)]

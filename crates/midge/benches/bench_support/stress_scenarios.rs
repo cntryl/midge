@@ -2,8 +2,8 @@
 
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudWritePolicy, ColumnFamilyHandle, Engine,
-    MemoryBudget, MidgeError, OpenOptions, Query, RuntimeMetricsSnapshot, TransactionMode,
-    WorkloadProfile, WriteOptions,
+    MemoryBudget, MidgeError, OpenOptions, OpenOptionsBuilder, Query, RuntimeMetricsSnapshot,
+    TransactionMode, WorkloadProfile, WriteOptions,
 };
 use cntryl_stress::{
     LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome, ProgressHandle,
@@ -558,6 +558,15 @@ struct ResourcePoint {
     elapsed_ms: u128,
     rss_bytes: Option<u64>,
     database_bytes: u64,
+    threads: Option<ThreadActivity>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ThreadActivity {
+    threads: u64,
+    runnable: u64,
+    voluntary_switches: u64,
+    involuntary_switches: u64,
 }
 
 struct ResourceSampler {
@@ -588,8 +597,11 @@ impl ResourceSampler {
     ) -> Self {
         let started = artifacts.started;
         let report = artifacts.path.join("resource-samples.csv");
-        fs::write(&report, "elapsed_ms,rss_bytes,database_disk_bytes\n")
-            .expect("write resource sample header");
+        fs::write(
+            &report,
+            "elapsed_ms,rss_bytes,database_disk_bytes,threads,runnable_threads,voluntary_switches,involuntary_switches\n",
+        )
+        .expect("write resource sample header");
         let start_phase = artifacts.resource_phase.load(Ordering::Acquire);
         let start = resource_point(started, database);
         append_resource_point(&report, start);
@@ -774,6 +786,9 @@ fn open_case(
         &json!({
             "requested_memory_budget": format!("{:?}", options.memory_budget()),
             "resolved_memory_budget_bytes": options.memory_budget_bytes(),
+            "resolved_cpu_millicores": options.cpu_budget_millicores(),
+            "flush_workers": options.flush_concurrency(),
+            "compaction_workers": options.compaction_concurrency(),
             "sst_read_budget_bytes": options.block_cache_size(),
             "memtable_size_limit_bytes": options.memtable_size_limit(),
             "memtable_flush_threshold_bytes": options.memtable_flush_threshold(),
@@ -1404,13 +1419,22 @@ fn stage_name(case: WorkloadCase, stage: usize) -> String {
 }
 
 fn local_options(path: &Path) -> OpenOptions {
-    OpenOptions::local(path)
+    stress_memory_and_workers(OpenOptions::local(path))
+        .build()
+        .expect("build local stress options")
+}
+
+fn stress_memory_and_workers(builder: OpenOptionsBuilder) -> OpenOptionsBuilder {
+    let builder = builder
         .memory_budget(MemoryBudget::Auto)
         .workload(WorkloadProfile::default())
         .with_memtable_size_limit(8 * 1024 * 1024)
-        .with_memtable_flush_threshold(4 * 1024 * 1024)
-        .build()
-        .expect("build local stress options")
+        .with_memtable_flush_threshold(4 * 1024 * 1024);
+    if let Ok(workers) = std::env::var("MIDGE_STRESS_COMPACTION_WORKERS") {
+        builder.compaction_concurrency(workers.parse().expect("positive compaction worker count"))
+    } else {
+        builder
+    }
 }
 
 fn cloud_options(path: &Path, backend: &str, namespace: &str, object_prefix: &str) -> OpenOptions {
@@ -1430,17 +1454,14 @@ fn cloud_options(path: &Path, backend: &str, namespace: &str, object_prefix: &st
         wal_seal_max_flush_delay: CLOUD_STRESS_WAL_SEAL_MAX_FLUSH_DELAY,
         ..CloudWritePolicy::default()
     };
-    OpenOptions::cloud(
+    let builder = OpenOptions::cloud(
         path,
         CloudStorageLocation::new(provider, object_prefix.to_string()),
     )
-    .cloud_write_policy(cloud_write_policy)
-    .memory_budget(MemoryBudget::Auto)
-    .workload(WorkloadProfile::default())
-    .with_memtable_size_limit(8 * 1024 * 1024)
-    .with_memtable_flush_threshold(4 * 1024 * 1024)
-    .build()
-    .expect("build Sqrzl stress options")
+    .cloud_write_policy(cloud_write_policy);
+    stress_memory_and_workers(builder)
+        .build()
+        .expect("build Sqrzl stress options")
 }
 
 fn open_family(options: OpenOptions, create: bool) -> (Engine, ColumnFamilyHandle) {
@@ -2358,6 +2379,7 @@ fn resource_point(started: Instant, database: &Path) -> ResourcePoint {
         elapsed_ms: started.elapsed().as_millis(),
         rss_bytes: current_rss_bytes(),
         database_bytes: directory_bytes(database),
+        threads: thread_activity(),
     }
 }
 
@@ -2367,9 +2389,19 @@ fn append_resource_point(path: &Path, point: ResourcePoint) {
         .append(true)
         .open(path)
         .expect("open resource sample report");
+    let thread_columns = point.threads.map(|activity| {
+        [
+            activity.threads,
+            activity.runnable,
+            activity.voluntary_switches,
+            activity.involuntary_switches,
+        ]
+        .map(|value| value.to_string())
+    });
+    let [threads, runnable, voluntary, involuntary] = thread_columns.unwrap_or_default();
     writeln!(
         file,
-        "{},{},{}",
+        "{},{},{},{threads},{runnable},{voluntary},{involuntary}",
         point.elapsed_ms,
         point
             .rss_bytes
@@ -2377,6 +2409,40 @@ fn append_resource_point(path: &Path, point: ResourcePoint) {
         point.database_bytes
     )
     .expect("write resource sample");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_activity() -> Option<ThreadActivity> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn thread_activity() -> Option<ThreadActivity> {
+    let tasks = fs::read_dir("/proc/self/task").ok()?;
+    let mut activity = ThreadActivity::default();
+    for task in tasks.filter_map(Result::ok) {
+        let Ok(status) = fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        activity.threads += 1;
+        for line in status.lines() {
+            let Some((field, value)) = line.split_once(':') else {
+                continue;
+            };
+            match field {
+                "State" if value.trim_start().starts_with('R') => activity.runnable += 1,
+                "voluntary_ctxt_switches" => {
+                    activity.voluntary_switches += value.trim().parse::<u64>().unwrap_or_default();
+                }
+                "nonvoluntary_ctxt_switches" => {
+                    activity.involuntary_switches +=
+                        value.trim().parse::<u64>().unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(activity)
 }
 
 fn current_rss_bytes() -> Option<u64> {

@@ -69,8 +69,7 @@ impl EventLoop {
         plan: crate::compaction::CompactionPlan,
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        self.available_compaction_memory()?;
-        let memory_limit = self.actors.compaction_actor.memory_limit_for_plan(&plan);
+        let memory_limit = self.available_compaction_memory()?;
         let mut plan = self.assign_compaction_output_sequence_within(plan, manual_deadline)?;
         plan.snapshot_horizon = self.state.oldest_active_snapshot_sequence();
         let grandparent_level = plan.target_level.saturating_add(1);
@@ -218,6 +217,17 @@ impl EventLoop {
             // to reconcile. Publication failures still take the error path.
             if let Err(error) = CompactionCoordinator::check_manual_deadline(deadline) {
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
+                return;
+            }
+            if !plan.input_files.iter().all(|name| {
+                self.state
+                    .manifest
+                    .files
+                    .iter()
+                    .any(|file| file.name == *name)
+            }) {
+                // A sibling can publish while this job waits for its name.
+                // Leave the reserved name unused and select from the new cut.
                 return;
             }
             if !self.can_resume_reserved_compaction(&plan) {
@@ -733,8 +743,16 @@ impl CompactionCoordinator {
                 .compaction_actor
                 .settle_compaction_error_reservation(hybrid.as_ref(), token, Some(&error));
         }
-        let completion_error = error.replay();
-        Self::complete_pending_waits(event_loop, false, Some(&completion_error));
+        if matches!(
+            error,
+            MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
+        ) {
+            // Report admission pressure before another accepted job or name
+            // reservation can cause CompactAll to retry until its deadline.
+            Self::fail_pending_compaction_waits(event_loop, &error);
+        } else {
+            Self::complete_pending_waits(event_loop, false, Some(&error));
+        }
         event_loop.drain_auto_flush_memtables();
         event_loop.wake_write_stall_waiters();
     }
@@ -2109,6 +2127,7 @@ impl CompactionCoordinator {
     pub(super) fn complete_idle_compaction_waits(event_loop: &mut EventLoop, include_manual: bool) {
         Self::expire_manual_compaction_waiters(event_loop);
         if !include_manual
+            || event_loop.compaction_compute_owned()
             || !event_loop
                 .actors
                 .cloud_coordinator

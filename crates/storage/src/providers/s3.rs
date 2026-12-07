@@ -891,8 +891,22 @@ pub struct S3Provider {
 impl S3Provider {
     /// Create provider with AWS credentials (`SigV4` signing)
     pub fn aws(bucket: String, region: String, creds: AwsCredentials) -> MidgeResult<Self> {
+        Self::aws_with_workers(
+            bucket,
+            region,
+            creds,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn aws_with_workers(
+        bucket: String,
+        region: String,
+        creds: AwsCredentials,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         let config = S3Config::aws(bucket, region);
-        Self::with_config(config, Some(creds))
+        Self::with_config(config, Some(creds), workers)
     }
 
     /// Create AWS provider using the default AWS credential chain.
@@ -904,9 +918,21 @@ impl S3Provider {
     /// 4. ECS/Fargate task role endpoint
     /// 5. EC2 Instance Metadata Service (`IMDSv2` only)
     pub fn aws_default(bucket: String, region: String) -> MidgeResult<Self> {
+        Self::aws_default_with_workers(
+            bucket,
+            region,
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
+    }
+
+    pub(super) fn aws_default_with_workers(
+        bucket: String,
+        region: String,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         let config = S3Config::aws(bucket, region.clone());
         let signer: Arc<dyn CloudSigner> = Arc::new(SigV4Signer::new_default_chain(region));
-        Self::with_signer(config, Some(signer))
+        Self::with_signer(config, Some(signer), workers)
     }
 
     /// Create provider with custom S3-compatible endpoint
@@ -918,24 +944,37 @@ impl S3Provider {
             region: config.region.clone(),
             session_token: None,
         };
-        Self::with_config(config, Some(creds))
+        Self::with_config(
+            config,
+            Some(creds),
+            crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS,
+        )
     }
 
     pub(crate) fn custom_with_credentials(
         config: S3Config,
         creds: AwsCredentials,
+        workers: usize,
     ) -> MidgeResult<Self> {
-        Self::with_config(config, Some(creds))
+        Self::with_config(config, Some(creds), workers)
     }
 
     /// Create provider with full config and optional credentials
-    fn with_config(config: S3Config, creds: Option<AwsCredentials>) -> MidgeResult<Self> {
+    fn with_config(
+        config: S3Config,
+        creds: Option<AwsCredentials>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
         let signer = creds.map(|c| Arc::new(SigV4Signer::new(c)) as Arc<dyn CloudSigner>);
-        Self::with_signer(config, signer)
+        Self::with_signer(config, signer, workers)
     }
 
-    fn with_signer(config: S3Config, signer: Option<Arc<dyn CloudSigner>>) -> MidgeResult<Self> {
-        let executor = CloudExecutor::new(signer)?;
+    fn with_signer(
+        config: S3Config,
+        signer: Option<Arc<dyn CloudSigner>>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
+        let executor = CloudExecutor::with_workers(signer, workers)?;
         let backend = Arc::new(S3Backend::new(config, executor));
         Ok(Self { backend })
     }

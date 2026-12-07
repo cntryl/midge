@@ -112,11 +112,12 @@ fn metadata_store(
     let cloud = match opts.storage() {
         Storage::Cloud { topology, .. } => {
             let location = topology.control();
-            cntryl_midge_storage::providers::build_class_store(
+            cntryl_midge_storage::providers::build_class_store_with_workers(
                 location.provider(),
                 location.prefix(),
                 opts.storage_io_timeout(),
                 opts.injected_object_store(),
+                opts.provider_workers(),
             )?
         }
         Storage::CloudSimulated { .. } => {

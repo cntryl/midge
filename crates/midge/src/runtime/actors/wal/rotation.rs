@@ -99,7 +99,14 @@ impl WalActor {
                 ),
             ));
         };
-        let pending = match self
+        let footer_bytes = facts.footer_frame_bytes();
+        let storage = state.wal.history.storage_budget();
+        if let Some(storage) = storage {
+            if let Err(error) = storage.admit_wal_control_bytes(footer_bytes) {
+                return Err(self.roll_back_rotation(state, error));
+            }
+        }
+        let submitted = self
             .writer()
             .ok_or_else(|| MidgeError::Internal("WAL rotation lost its writer".into()))
             .and_then(|writer| {
@@ -108,7 +115,14 @@ impl WalActor {
                     .ok_or_else(|| {
                         MidgeError::Internal("WAL writer lost footer submission capability".into())
                     })?
-            }) {
+            });
+        if submitted.is_err() {
+            if let Some(storage) = storage {
+                // A rejected submission does not enqueue the write.
+                storage.settle_local_wal_admission(footer_bytes, 0);
+            }
+        }
+        let pending = match submitted {
             Ok(pending) => pending,
             Err(error)
                 if matches!(error, MidgeError::Fenced(_) | MidgeError::RecoveryFailed(_)) =>
@@ -408,6 +422,11 @@ impl WalActor {
         old_segment: SegmentId,
     ) -> MidgeResult<()> {
         self.ensure_transition_authority(state)?;
+        if let Some(storage) = state.wal.history.storage_budget() {
+            if let Err(error) = storage.admit_wal_control_bytes(facts.footer_frame_bytes()) {
+                return Err(self.roll_back_rotation(state, error));
+            }
+        }
         self.mark_transition_sealed(old_segment);
         let written = self
             .writer()

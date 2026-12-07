@@ -64,16 +64,41 @@ fn detect_cgroup_limit(
     mounts: &str,
     read: impl Fn(&Path) -> Option<String>,
 ) -> Option<u64> {
-    let (v1, v2) = memory_membership(membership);
+    minimum_cgroup_limit(membership, mounts, "memory", |version, path| {
+        let filename = match version {
+            CgroupVersion::V1 => "memory.limit_in_bytes",
+            CgroupVersion::V2 => "memory.max",
+        };
+        let limit = read(&path.join(filename))?.trim().parse::<u64>().ok()?;
+        // Cgroup v1 represents unlimited as LONG_MAX rounded down to a page boundary.
+        (version == CgroupVersion::V2 || limit < 0x7fff_ffff_ffff_0000).then_some(limit)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CgroupVersion {
+    V1,
+    V2,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn minimum_cgroup_limit(
+    membership: &str,
+    mounts: &str,
+    controller: &str,
+    read_limit: impl Fn(CgroupVersion, &Path) -> Option<u64>,
+) -> Option<u64> {
+    let (v1, v2) = cgroup_membership(membership, controller);
     mounts
         .lines()
         .filter_map(|line| {
             let (prefix, filesystem) = line.split_once(" - ")?;
             let mut filesystem = filesystem.split_ascii_whitespace();
-            let (member, filename) = match filesystem.next()? {
-                "cgroup2" => (v2?, "memory.max"),
-                "cgroup" if has_memory_controller(filesystem.nth(1)?) => {
-                    (v1?, "memory.limit_in_bytes")
+            let (member, version) = match filesystem.next()? {
+                "cgroup2" => (v2?, CgroupVersion::V2),
+                "cgroup" if has_controller(filesystem.nth(1)?, controller) => {
+                    (v1?, CgroupVersion::V1)
                 }
                 _ => return None,
             };
@@ -95,22 +120,17 @@ fn detect_cgroup_limit(
             }
             relative
                 .ancestors()
-                .filter_map(|ancestor| {
-                    let limit = read(&mount.join(ancestor).join(filename))?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()?;
-                    // Cgroup v1 represents unlimited as LONG_MAX rounded down
-                    // to a page boundary. Cgroup v2 uses the literal "max".
-                    (filename == "memory.max" || limit < 0x7fff_ffff_ffff_0000).then_some(limit)
-                })
+                .filter_map(|ancestor| read_limit(version, &mount.join(ancestor)))
                 .min()
         })
         .min()
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn memory_membership(membership: &str) -> (Option<&Path>, Option<&Path>) {
+fn cgroup_membership<'a>(
+    membership: &'a str,
+    controller: &str,
+) -> (Option<&'a Path>, Option<&'a Path>) {
     let mut v1 = None;
     let mut v2 = None;
     for line in membership.lines() {
@@ -120,7 +140,7 @@ fn memory_membership(membership: &str) -> (Option<&Path>, Option<&Path>) {
         {
             if id == "0" && controllers.is_empty() {
                 v2 = Some(Path::new(path));
-            } else if has_memory_controller(controllers) {
+            } else if has_controller(controllers, controller) {
                 v1 = Some(Path::new(path));
             }
         }
@@ -129,10 +149,10 @@ fn memory_membership(membership: &str) -> (Option<&Path>, Option<&Path>) {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn has_memory_controller(controllers: &str) -> bool {
+fn has_controller(controllers: &str, desired: &str) -> bool {
     controllers
         .split(',')
-        .any(|controller| controller == "memory")
+        .any(|controller| controller == desired)
 }
 
 #[cfg(any(target_os = "linux", test))]

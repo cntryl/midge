@@ -9,6 +9,10 @@ pub mod crash;
 mod streamed_cloud_compaction_crash;
 
 #[cfg(feature = "failpoints")]
+#[path = "cloud_provider_engine_qualification/concurrent_compaction.rs"]
+mod concurrent_compaction;
+
+#[cfg(feature = "failpoints")]
 #[path = "cloud_provider_engine_qualification/downsized_wal.rs"]
 mod downsized_wal;
 

@@ -8,74 +8,118 @@ use crate::config::CloudProviderConfig;
 pub(crate) struct CloudProviderFactory;
 
 impl CloudProviderFactory {
+    #[cfg(test)]
     pub(crate) fn build_backend(
         provider: &CloudProviderConfig,
     ) -> MidgeResult<Arc<dyn CloudBackend>> {
+        Self::build_backend_with_workers(provider, crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS)
+    }
+
+    pub(crate) fn build_backend_with_workers(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         match provider {
-            CloudProviderConfig::AwsS3(_) => Self::build_aws(provider),
-            CloudProviderConfig::S3Compatible(_) => Self::build_s3_compatible(provider),
-            CloudProviderConfig::OciObjectStorage(_) => Self::build_oci(provider),
-            CloudProviderConfig::AzureBlob(_) => Self::build_azure(provider),
-            CloudProviderConfig::Gcs(_) => Self::build_gcp(provider),
+            CloudProviderConfig::AwsS3(_) => Self::build_aws(provider, workers),
+            CloudProviderConfig::S3Compatible(_) => Self::build_s3_compatible(provider, workers),
+            CloudProviderConfig::OciObjectStorage(_) => Self::build_oci(provider, workers),
+            CloudProviderConfig::AzureBlob(_) => Self::build_azure(provider, workers),
+            CloudProviderConfig::Gcs(_) => Self::build_gcp(provider, workers),
         }
     }
 
     #[cfg(feature = "cloud-aws")]
-    fn build_aws(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
-        Self::resolved_backend(super::s3_resolver::try_resolve(provider)?, "AWS S3")
+    fn build_aws(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
+        Self::resolved_backend(
+            super::s3_resolver::try_resolve_with_workers(provider, workers)?,
+            "AWS S3",
+        )
     }
 
     #[cfg(not(feature = "cloud-aws"))]
-    fn build_aws(_provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_aws(
+        _provider: &CloudProviderConfig,
+        _workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::provider_disabled("AWS S3", "cloud-aws")
     }
 
     #[cfg(any(feature = "cloud-aws", feature = "cloud-oci"))]
-    fn build_s3_compatible(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_s3_compatible(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::resolved_backend(
-            super::s3_resolver::try_resolve(provider)?,
+            super::s3_resolver::try_resolve_with_workers(provider, workers)?,
             "S3-compatible/OCI",
         )
     }
 
     #[cfg(not(any(feature = "cloud-aws", feature = "cloud-oci")))]
-    fn build_s3_compatible(_provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_s3_compatible(
+        _provider: &CloudProviderConfig,
+        _workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::provider_disabled("S3-compatible/OCI", "cloud-aws or cloud-oci")
     }
 
     #[cfg(feature = "cloud-oci")]
-    fn build_oci(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_oci(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::resolved_backend(
-            super::s3_resolver::try_resolve(provider)?,
+            super::s3_resolver::try_resolve_with_workers(provider, workers)?,
             "OCI Object Storage",
         )
     }
 
     #[cfg(not(feature = "cloud-oci"))]
-    fn build_oci(_provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_oci(
+        _provider: &CloudProviderConfig,
+        _workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::provider_disabled("OCI Object Storage", "cloud-oci")
     }
 
     #[cfg(feature = "cloud-azure")]
-    fn build_azure(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
-        Self::resolved_backend(super::azure_resolver::try_resolve(provider)?, "Azure Blob")
+    fn build_azure(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
+        Self::resolved_backend(
+            super::azure_resolver::try_resolve_with_workers(provider, workers)?,
+            "Azure Blob",
+        )
     }
 
     #[cfg(not(feature = "cloud-azure"))]
-    fn build_azure(_provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_azure(
+        _provider: &CloudProviderConfig,
+        _workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::provider_disabled("Azure Blob", "cloud-azure")
     }
 
     #[cfg(feature = "cloud-gcp")]
-    fn build_gcp(provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_gcp(
+        provider: &CloudProviderConfig,
+        workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::resolved_backend(
-            super::gcs_resolver::try_resolve(provider)?,
+            super::gcs_resolver::try_resolve_with_workers(provider, workers)?,
             "Google Cloud Storage",
         )
     }
 
     #[cfg(not(feature = "cloud-gcp"))]
-    fn build_gcp(_provider: &CloudProviderConfig) -> MidgeResult<Arc<dyn CloudBackend>> {
+    fn build_gcp(
+        _provider: &CloudProviderConfig,
+        _workers: usize,
+    ) -> MidgeResult<Arc<dyn CloudBackend>> {
         Self::provider_disabled("Google Cloud Storage", "cloud-gcp")
     }
 

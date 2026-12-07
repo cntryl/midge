@@ -87,6 +87,7 @@ struct CompactionOutputWork<'a> {
     manual_deadline: Option<OperationDeadline>,
     budget: Option<&'a cntryl_midge_core::common::resource_budget::ResourceBudget>,
     grandparent_overlap_rolls: &'a Arc<std::sync::atomic::AtomicU64>,
+    staging_token: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,13 +132,17 @@ fn check_manual_deadline(deadline: Option<OperationDeadline>, context: &str) -> 
 pub(crate) trait CompactionStorage: Send + Sync {
     fn ephemeral_sst_cache_enabled(&self) -> bool;
     fn max_local_bytes(&self) -> u64;
-    fn reserve_staging(
+    fn open_staging(
         &self,
-        bytes: u64,
     ) -> Result<
         cntryl_midge_storage::hybrid::actor::StorageReservationToken,
         cntryl_midge_storage::hybrid::actor::ReservationResult,
     >;
+    fn grow_staging(
+        &self,
+        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
+        required: u64,
+    ) -> Result<(), cntryl_midge_storage::hybrid::actor::ReservationResult>;
     fn plan(
         &self,
         input_sizes: &[u64],
@@ -210,14 +215,21 @@ impl CompactionStorage for cntryl_midge_storage::HybridStorage {
         self.budget_snapshot().max_local_bytes
     }
 
-    fn reserve_staging(
+    fn open_staging(
         &self,
-        bytes: u64,
     ) -> Result<
         cntryl_midge_storage::hybrid::actor::StorageReservationToken,
         cntryl_midge_storage::hybrid::actor::ReservationResult,
     > {
-        self.reserve_compaction_staging_with_token(bytes)
+        self.reserve_compaction_staging_with_token(0)
+    }
+
+    fn grow_staging(
+        &self,
+        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
+        required: u64,
+    ) -> Result<(), cntryl_midge_storage::hybrid::actor::ReservationResult> {
+        self.grow_compaction_staging(token, required)
     }
 
     fn plan(
@@ -569,9 +581,8 @@ impl CompactionJobActor {
                     .max(1),
             );
             if storage.ephemeral_sst_cache_enabled() {
-                // The output's hard staging cap is one quarter of local disk.
-                // Leave room for the final block and an indivisible key rather
-                // than planning around a partition already at that ceiling.
+                // Prefer smaller turns so a rewrite can share staging with
+                // the WAL, flush, and other rewrites.
                 let staging_target =
                     usize::try_from(storage.max_local_bytes() / 8).unwrap_or(usize::MAX);
                 partition_target = partition_target.min(staging_target.max(1));
@@ -1229,15 +1240,11 @@ impl CompactionJobActor {
         let job_reservation = self.jobs.reserve(plan, &state.manifest.files)?;
         self.storage_reservation =
             if let Some(hybrid) = sba.filter(|hybrid| hybrid.ephemeral_sst_cache_enabled()) {
-                Some(
-                    hybrid
-                        .reserve_staging(hybrid.max_local_bytes() / 2)
-                        .map_err(|pressure| {
-                            MidgeError::WriteStall(format!(
-                                "local compaction staging budget unavailable: {pressure:?}"
-                            ))
-                        })?,
-                )
+                Some(hybrid.open_staging().map_err(|pressure| {
+                    MidgeError::WriteStall(format!(
+                        "local compaction staging budget unavailable: {pressure:?}"
+                    ))
+                })?)
             } else {
                 None
             };
@@ -1309,7 +1316,7 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
     ) -> MidgeResult<()> {
-        self.prepare_for_completion_with_storage_test(state, input_ssts, None)
+        self.prepare_for_completion_with_storage_test(state, input_ssts, None, 0)
     }
 
     #[cfg(test)]
@@ -1331,6 +1338,7 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
         storage: Option<&Arc<dyn CompactionStorage>>,
+        staged_bytes: u64,
     ) -> MidgeResult<()> {
         let cf_id = input_ssts
             .first()
@@ -1345,7 +1353,13 @@ impl CompactionJobActor {
             .unwrap_or(0);
         let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
         plan.input_files = input_ssts.to_vec();
-        self.prepare_compaction(state, &plan, storage)
+        self.prepare_compaction(state, &plan, storage)?;
+        if let Some((storage, token)) = storage.zip(self.storage_reservation) {
+            storage
+                .grow_staging(token, staged_bytes)
+                .expect("fixture staging capacity");
+        }
+        Ok(())
     }
 
     fn run_sync_compaction(
@@ -1370,6 +1384,7 @@ impl CompactionJobActor {
                 manual_deadline: self.active_manual_deadline,
                 budget: self.memory_budget.as_ref(),
                 grandparent_overlap_rolls: &self.grandparent_overlap_rolls,
+                staging_token: self.storage_reservation,
             },
         )
         .inspect_err(|_| cleanup_failed_prepared_outputs(&self.prepared_outputs, sba))?;
@@ -1426,6 +1441,28 @@ impl CompactionJobActor {
             combined_compaction_abort(abort_check, work.manual_deadline, &abort_cause);
         let compute_abort = (abort_check.is_some() || work.manual_deadline.is_some())
             .then_some(&combined_abort as &dyn Fn() -> bool);
+        let staging = storage.zip(work.staging_token);
+        let claimed = std::cell::Cell::new(0);
+        let reserve = |required: usize| {
+            if required > claimed.get() {
+                let (storage, token) = staging.expect("staging growth requires an active token");
+                let capacity = storage.max_local_bytes();
+                if required as u64 > capacity {
+                    return Err(MidgeError::ResourceLimit(format!(
+                        "local compaction staging requires {required} bytes, exceeding {capacity}-byte capacity"
+                    )));
+                }
+                storage
+                    .grow_staging(token, required as u64)
+                    .map_err(|pressure| {
+                        MidgeError::WriteStall(format!(
+                            "local compaction staging requires {required} bytes: {pressure:?}"
+                        ))
+                    })?;
+                claimed.set(required);
+            }
+            Ok(())
+        };
         let output_ssts = crate::compaction::execute_compaction_at_target(
             plan,
             crate::compaction::CompactionResources {
@@ -1446,9 +1483,13 @@ impl CompactionJobActor {
             output_dir,
             compute_abort,
             output_sink,
-            storage
-                .filter(|hybrid| hybrid.ephemeral_sst_cache_enabled())
-                .map(|hybrid| usize::try_from(hybrid.max_local_bytes() / 4).unwrap_or(usize::MAX)),
+            crate::compaction::CompactionStaging {
+                output_size_limit: staging.map(|(storage, _)| {
+                    usize::try_from(storage.max_local_bytes() / 2).unwrap_or(usize::MAX)
+                }),
+                reserve: staging.map(|_| &reserve as &dyn Fn(usize) -> MidgeResult<()>),
+                resident_scratch: 0,
+            },
         )
         .map_err(|error| match error {
             MidgeError::Aborted(_)
@@ -1480,6 +1521,7 @@ impl CompactionJobActor {
         let memory_budget = self.memory_budget.clone();
         let trivial_move = self.active_trivial_move();
         let manual_deadline = self.active_manual_deadline;
+        let staging_token = self.storage_reservation;
         let source_fan_in = self.compactor.config.max_compaction_input_files;
         store_compaction_worker_error(&worker_error, None);
         let job_id = next_request_id()?;
@@ -1513,6 +1555,7 @@ impl CompactionJobActor {
                         manual_deadline,
                         budget: memory_budget.as_ref(),
                         grandparent_overlap_rolls: &grandparent_overlap_rolls,
+                        staging_token,
                     },
                 ) };
 

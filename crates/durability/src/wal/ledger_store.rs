@@ -28,6 +28,7 @@ use super::ledger::{LedgerEdit, LedgerError, WalLedger};
 use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions, ReadFs};
+use cntryl_midge_storage::HybridStorage;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -113,6 +114,8 @@ pub struct LedgerStore {
     ledger: WalLedger,
     /// LEDGER's length in bytes.
     len: u64,
+    snapshot_len: u64,
+    storage_budget: Option<Arc<HybridStorage>>,
     /// Exact synced image this open store is allowed to extend when no
     /// external writer fence serializes all ledger access. Length alone
     /// cannot distinguish a same-size successor rewrite from its own image.
@@ -191,6 +194,8 @@ impl LedgerStore {
             fs,
             ledger: ledger.clone(),
             len: 0,
+            snapshot_len: 0,
+            storage_budget: None,
             image: (!writer_fenced).then(Bytes::new),
             edits: 0,
             failed: true,
@@ -225,6 +230,8 @@ impl LedgerStore {
             fs,
             ledger: parsed.ledger,
             len: 0,
+            snapshot_len: 0,
+            storage_budget: None,
             image: (!writer_fenced).then(Bytes::new),
             edits: 0,
             failed: true,
@@ -237,6 +244,11 @@ impl LedgerStore {
     /// The ledger as persisted.
     pub fn ledger(&self) -> &WalLedger {
         &self.ledger
+    }
+
+    /// Attach the disk budget after startup has accounted for the existing files.
+    pub fn set_storage_budget(&mut self, storage: Arc<HybridStorage>) {
+        self.storage_budget = Some(storage);
     }
 
     /// Append one edit frame and sync (durable when this returns).
@@ -257,7 +269,18 @@ impl LedgerStore {
         let mut next = self.ledger.clone();
         next.apply(edit)?;
         let frame = encode_frame(&Frame::Edit(edit.clone()))?;
+        if let Some(storage) = &self.storage_budget {
+            storage.admit_wal_control_bytes(byte_len(&frame))?;
+        }
         if let Err(error) = self.write_frame(&frame) {
+            if let Some(storage) = &self.storage_budget {
+                if let Ok(actual_len) = file_len(self.fs.as_ref(), LEDGER_FILE) {
+                    storage.settle_local_wal_admission(
+                        byte_len(&frame),
+                        actual_len.saturating_sub(self.len),
+                    );
+                }
+            }
             if matches!(&error, MidgeError::Fenced(_)) {
                 self.fenced = true;
             } else {
@@ -273,12 +296,19 @@ impl LedgerStore {
         }
         self.len += byte_len(&frame);
         self.edits += 1;
-        if self.edits >= COMPACT_AFTER_EDITS {
+        if self.edits >= COMPACT_AFTER_EDITS || self.appended_bytes_need_compaction() {
             if let Err(error) = self.compact() {
                 tracing::warn!(%error, "WAL ledger compaction failed; the next edit retries it");
             }
         }
         Ok(())
+    }
+
+    fn appended_bytes_need_compaction(&self) -> bool {
+        // Leave space for the replacement snapshot to coexist with this one.
+        self.storage_budget.as_ref().is_some_and(|storage| {
+            self.len - self.snapshot_len >= storage.wal_control_headroom() / 2
+        })
     }
 
     /// Make LEDGER describe the store again after a failed write, by
@@ -309,12 +339,35 @@ impl LedgerStore {
         image.extend_from_slice(&VERSION.to_le_bytes());
         image.extend(encode_frame(&Frame::Snapshot(self.ledger.clone()))?);
         self.failed = true;
-        publish(&self.fs, &image, &self.syncs)?;
+        self.publish_snapshot(&image)?;
         self.len = byte_len(&image);
+        self.snapshot_len = self.len;
         self.image = self.image.is_some().then(|| Bytes::from(image));
         self.edits = 0;
         self.failed = false;
         Ok(())
+    }
+
+    fn publish_snapshot(&self, image: &[u8]) -> MidgeResult<()> {
+        let Some(storage) = &self.storage_budget else {
+            return publish(&self.fs, image, &self.syncs);
+        };
+        let original = file_len(self.fs.as_ref(), LEDGER_FILE)?;
+        let temporary = file_len(self.fs.as_ref(), LEDGER_TEMP_FILE)?;
+        let growth = byte_len(image).saturating_sub(temporary);
+        storage.admit_wal_control_bytes(growth)?;
+        let result = publish(&self.fs, image, &self.syncs);
+        let actual = if result.is_ok() {
+            Ok(byte_len(image))
+        } else {
+            file_len(self.fs.as_ref(), LEDGER_FILE).and_then(|original| {
+                file_len(self.fs.as_ref(), LEDGER_TEMP_FILE).map(|temporary| original + temporary)
+            })
+        };
+        if let Ok(actual) = actual {
+            storage.settle_local_wal_admission(original + temporary + growth, actual);
+        }
+        result
     }
 
     fn write_frame(&self, frame: &[u8]) -> MidgeResult<()> {
@@ -390,6 +443,14 @@ fn corruption(detail: impl std::fmt::Display) -> MidgeError {
 
 fn byte_len(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+fn file_len(fs: &dyn ReadFs, name: &str) -> MidgeResult<u64> {
+    match fs.metadata(&FsPath::new(name)) {
+        Ok(metadata) => Ok(metadata.len),
+        Err(FsError::NotFound(_)) => Ok(0),
+        Err(error) => Err(error.into_midge()),
+    }
 }
 
 fn read_ledger(fs: &dyn ReadFs) -> MidgeResult<Option<Bytes>> {

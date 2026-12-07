@@ -373,7 +373,9 @@ impl EventLoop {
             },
             pipeline: PipelineCoordination {
                 wal_commits,
-                memtable_apply: memtable_apply::MemtableApplyCoordinator::default(),
+                memtable_apply: memtable_apply::MemtableApplyCoordinator::new(
+                    config.memtable_apply_workers,
+                ),
                 validation,
                 durability,
                 wal_transition: crate::runtime::wal_transition::WalTransitionProtocol::new(),
@@ -508,6 +510,16 @@ impl EventLoop {
         startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(storage) = hybrid_storage {
+            if storage.wal_control_headroom() != 0 {
+                let bytes = self
+                    .state
+                    .local_directory_bytes_within(cntryl_midge_durability::wal::WAL_DIR)?;
+                storage.reconcile_wal_bytes(bytes);
+                self.state
+                    .wal
+                    .history
+                    .set_storage_budget(Arc::clone(&storage));
+            }
             self.set_hybrid_storage(storage);
         }
         self.initialize_recovered_cloud_wal(recovered_cloud_wal, startup_scope)?;
@@ -761,8 +773,8 @@ impl EventLoop {
         self.actors
             .compaction_actor
             .configure_work_target(Some(storage.as_ref()));
-        let memory =
-            storage.configure_maintenance_memory(self.actors.compaction_actor.total_memory_limit());
+        let memory = storage
+            .configure_maintenance_memory(self.actors.compaction_actor.compaction_memory_limit());
         self.publication
             .metadata_publication_lock
             .configure_capture_memory(memory);

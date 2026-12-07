@@ -908,16 +908,9 @@ fn install_checkpoint_output(
 
 /// Local SST and WAL bytes below the database root.
 pub(super) fn local_storage_bytes(state: &crate::runtime::RuntimeState) -> MidgeResult<(u64, u64)> {
-    let bytes = |directory: &str| {
-        super::RuntimeRecoveryMaterialization::local_directory_bytes_within(
-            state.fs.as_ref(),
-            directory,
-            state.startup_scope.as_ref(),
-        )
-    };
     Ok((
-        bytes(cntryl_midge_table::sst::fs::SST_DIR)?,
-        bytes(cntryl_midge_durability::wal::WAL_DIR)?,
+        state.local_directory_bytes_within(cntryl_midge_table::sst::fs::SST_DIR)?,
+        state.local_directory_bytes_within(cntryl_midge_durability::wal::WAL_DIR)?,
     ))
 }
 

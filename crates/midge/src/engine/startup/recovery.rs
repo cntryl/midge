@@ -76,37 +76,6 @@ impl RuntimeRecoveryMaterialization {
 
     /// Bytes held by every file below `directory` in `root`; a missing
     /// directory holds none.
-    pub(super) fn local_directory_bytes_within(
-        root: &dyn cntryl_midge_core::io::Fs,
-        directory: &str,
-        scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<u64> {
-        check_scope(scope, "startup storage accounting")?;
-        let path = cntryl_midge_core::io::FsPath::new(directory);
-        if !root.exists(&path).map_err(FsError::into_midge)? {
-            return Ok(0);
-        }
-        let mut total = 0_u64;
-        for entry in root.list_dir(&path).map_err(FsError::into_midge)? {
-            check_scope(scope, "startup storage accounting entry")?;
-            let child = format!("{directory}/{}", entry.name);
-            let bytes = if entry.is_dir {
-                Self::local_directory_bytes_within(root, &child, scope)?
-            } else {
-                root.metadata(&cntryl_midge_core::io::FsPath::new(&child))
-                    .map_err(FsError::into_midge)?
-                    .len
-            };
-            total = total.checked_add(bytes).ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
-                    "local storage accounting overflow".into(),
-                )
-            })?;
-        }
-        check_scope(scope, "startup storage accounting completion")?;
-        Ok(total)
-    }
-
     fn prepare_storage_for_wal_replay(
         materialized: &mut RuntimeStorageMaterialization,
     ) -> MidgeResult<()> {
@@ -199,9 +168,10 @@ impl RuntimeRecoveryMaterialization {
 
         materialized.state.replay_intent_log()?;
         if let Some(store) = materialized.sst_inventory.clone() {
-            CloudStartupRecovery::validate_manifest_ssts_in_store(
+            CloudStartupRecovery::validate_manifest_ssts_with_probes(
                 &mut materialized.state,
                 store.as_ref(),
+                materialized.runtime_config.startup_sst_probes,
             )?;
         }
         if let Some(metadata_storage) = materialized.cloud_metadata_storage_for_mirror.as_deref() {
@@ -245,6 +215,9 @@ impl RuntimeRecoveryMaterialization {
         if let Some(replay) = materialized.streaming_wal.take() {
             super::timing::measure("wal_replay", || replay.replay(&mut materialized))?;
         }
+        if let Some(storage) = &materialized.runtime_config.hybrid_storage {
+            storage.configure_wal_control_headroom();
+        }
         let recovered_sequence = materialized.state.sequence;
         let recovered_cf_metas = materialized.state.manifest.column_families.clone();
 
@@ -256,10 +229,6 @@ impl RuntimeRecoveryMaterialization {
             recovered_cf_metas,
         })
     }
-}
-
-fn check_scope(scope: Option<&DeadlineScope>, context: &str) -> MidgeResult<()> {
-    scope.map_or(Ok(()), |scope| scope.check(context))
 }
 
 fn reconcile_cloud_ddl_within(

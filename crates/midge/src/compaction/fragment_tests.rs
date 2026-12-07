@@ -190,7 +190,7 @@ fn should_cleanup_unpublished_fragments_when_staging_fails() -> MidgeResult<()> 
             Path::new(""),
             None,
             Some(&sink),
-            None,
+            CompactionStaging::default(),
         );
 
         // Assert
@@ -443,7 +443,7 @@ fn should_retain_source_when_the_fragment_boundary_exceeds_its_memory_budget() -
         Path::new(""),
         None,
         None,
-        None,
+        CompactionStaging::default(),
     );
 
     // Assert
@@ -479,7 +479,10 @@ fn should_cleanup_fragments_when_a_raw_key_group_exceeds_the_staging_limit() -> 
         Path::new(""),
         None,
         None,
-        Some(64 * 1024),
+        CompactionStaging {
+            output_size_limit: Some(64 * 1024),
+            ..CompactionStaging::default()
+        },
     );
 
     // Assert

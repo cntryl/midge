@@ -10,6 +10,7 @@ use std::time::Duration;
 mod observation;
 
 pub(crate) const MAX_CLOUD_RESPONSE_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_EXECUTOR_WORKERS: usize = 4;
 /// Room for a provider's error document when a request's response limit is
 /// smaller. A range read's limit is the requested length, but an error answer
 /// must still reach the provider mapper so it can classify the failure (#373).
@@ -200,7 +201,7 @@ pub trait CloudSigner: Send + Sync {
 
 /// Cloud executor that runs async HTTP requests.
 ///
-/// Embeds a single-threaded tokio runtime to execute HTTP operations
+/// Embeds a tokio runtime to execute HTTP operations
 /// without blocking the Midge synchronous runtime.
 /// CRITICAL: All cloud operations happen inside this embedded runtime.
 pub struct CloudExecutor {
@@ -246,8 +247,20 @@ impl CloudExecutor {
     }
 
     pub fn new(signer: Option<Arc<dyn CloudSigner>>) -> MidgeResult<Self> {
+        Self::with_workers(signer, DEFAULT_EXECUTOR_WORKERS)
+    }
+
+    pub(crate) fn with_workers(
+        signer: Option<Arc<dyn CloudSigner>>,
+        workers: usize,
+    ) -> MidgeResult<Self> {
+        if workers == 0 {
+            return Err(MidgeError::InvalidArgument(
+                "cloud executor requires a worker".into(),
+            ));
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .map_err(|e| {
