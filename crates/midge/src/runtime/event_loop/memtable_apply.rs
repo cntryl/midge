@@ -23,7 +23,6 @@ struct ApplyingGroup {
     sender: Sender<ApplyCompletion>,
     in_flight: HashSet<usize>,
     cancelled: Arc<AtomicBool>,
-    wake_queued: Arc<AtomicBool>,
     deadline: OperationDeadline,
     failure: Option<MidgeError>,
     responses_failed: bool,
@@ -130,7 +129,6 @@ impl EventLoop {
             sender,
             in_flight: HashSet::new(),
             cancelled,
-            wake_queued: Arc::new(AtomicBool::new(false)),
             deadline,
             failure: None,
             responses_failed: false,
@@ -142,7 +140,6 @@ impl EventLoop {
         let Some(mut group) = self.pipeline.memtable_apply.pending.take() else {
             return;
         };
-        group.wake_queued.store(false, Ordering::Release);
         while let Ok(completion) = group.completed.try_recv() {
             if !group.in_flight.remove(&completion.ordinal) {
                 group.failure.get_or_insert_with(|| {
@@ -199,8 +196,6 @@ impl EventLoop {
                 authority: Arc::clone(&group.authority),
                 completed: group.sender.clone(),
                 cancelled: Arc::clone(&group.cancelled),
-                wake_queued: Arc::clone(&group.wake_queued),
-                wake: self.pipeline.worker_msg_tx.clone(),
             };
             match pool.try_submit(work) {
                 Ok(()) => {
