@@ -372,7 +372,7 @@ fn submit_cloud_async_put(
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_service_control_and_reads_until_cloud_append_receipt_releases_visibility(
+fn should_service_independent_requests_when_cloud_append_receipt_is_held(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: hold the receipt after the real local WAL write has completed.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();

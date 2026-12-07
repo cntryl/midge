@@ -448,7 +448,7 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
 }
 
 #[test]
-fn should_complete_other_family_validation_and_reuse_proof_when_sst_read_is_held() -> MidgeResult<()>
+fn should_reuse_detached_proof_when_other_family_validates_during_held_sst_read() -> MidgeResult<()>
 {
     // Arrange: both families have a real SST that their checked writes must read.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
