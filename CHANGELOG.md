@@ -9,6 +9,43 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- Set a memory ceiling across multiple engines in one process with
+  `SharedMemoryBudget`. Runtime metrics report current and peak memory
+  reservations and bytes retained by retired memtables (#1224).
+- Set a CPU allowance with `OpenOptionsBuilder::cpu_budget_millicores`.
+  Midge sizes its workers from the effective CPU allowance and shares
+  compaction execution capacity across jobs (#1228).
+
+### Changed
+
+- Apply memory admission to pending writes, memtables, WAL, scans, flush,
+  and compaction. Persistent transaction spills batch staging writes and
+  count toward the engine memory and local storage budgets (#1224, #1225).
+- Stream WAL replay through bounded scratch storage so a smaller replacement
+  writer can recover larger committed transactions from the previous
+  deployment (#1226).
+- Wake runtime maintenance and CloudAsync commit processing on I/O completion
+  (#1227).
+- Refresh compatible Rust dependencies, including Serde JSON and Hyper, and
+  share one OpenTelemetry requirement across the engine and core crates.
+
+### Compatibility and rollback
+
+- `RuntimeMetricsSnapshot` adds the public `retired_memtable_bytes` and
+  `memory_budget` fields. Update struct literals and exhaustive patterns.
+- The durable database and cloud formats are unchanged. Rollback to 0.8.0 is
+  supported with constraints. Complete recovery with 0.9.0 and stop that
+  writer cleanly before restarting the 0.8.0 application. See the
+  [migration guide](docs/operations/migration-guide.md#080-to-090).
+- The resource limits can surface backpressure earlier with tight budgets or
+  long-lived scans. Verify headroom under the application's peak load. The
+  [performance tuning guide](docs/operations/performance-tuning.md) describes
+  how to observe reservations and adjust budgets (#1229).
+
 ## [0.8.0] - 2026-12-03
 
 ### Added
@@ -836,7 +873,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/cntryl/midge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/cntryl/midge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/cntryl/midge/compare/v0.6.2...v0.7.0
 [0.6.1]: https://github.com/cntryl/midge/compare/v0.6.0...v0.6.1
