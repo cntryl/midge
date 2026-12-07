@@ -1,10 +1,193 @@
 use crate::{Engine, OpenOptions, TransactionMode};
+use std::time::Duration;
 
 #[cfg(feature = "internal-testing")]
 mod checkpoint_accounting;
 
 #[cfg(all(feature = "failpoints", feature = "internal-testing"))]
 mod deadline_checkpoint;
+
+const MIB: usize = 1024 * 1024;
+const DOWNSIZE_ROWS: u64 = 136;
+const DOWNSIZE_VALUE_BYTES: usize = 256 * 1024;
+
+#[test]
+fn should_recover_large_resident_batch_twice_in_fresh_small_caches() -> crate::MidgeResult<()> {
+    recover_acknowledged_large_transaction(false)
+}
+
+#[test]
+fn should_recover_large_split_transaction_twice_in_fresh_small_caches() -> crate::MidgeResult<()> {
+    recover_acknowledged_large_transaction(true)
+}
+
+#[test]
+fn should_keep_cloud_wal_authority_when_recovery_scratch_is_full() -> crate::MidgeResult<()> {
+    use cntryl_midge_durability::metadata::{frontiers::FamilyFrontier, ManifestPersistence};
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let timeout = Duration::from_secs(30);
+    let small = downsizing_options(path, 256 * MIB, 24 * MIB as u64)?;
+    Engine::open(small.clone())?.shutdown(timeout)?;
+    let segment = publish_records(path, || large_transaction_records(true));
+    assert!(segment.len() > 24 * MIB);
+    let catalog_key = cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY;
+    let catalog_path = path.join("cloud_store").join(catalog_key);
+    let catalog_bytes = std::fs::read(&catalog_path)?;
+    let catalog =
+        cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(&catalog_bytes)
+            .map_err(|error| crate::MidgeError::Internal(error.to_string()))?;
+    let key = catalog.entries()[0].object_key();
+
+    // Act
+    let result = Engine::open(small);
+
+    // Assert: WAL evidence remains authoritative and the whole unit can retry.
+    assert!(matches!(result, Err(crate::MidgeError::NoSpace(_))));
+    let manifest = ManifestPersistence::load(path).map_err(crate::MidgeError::RecoveryFailed)?;
+    assert!(manifest.files.is_empty());
+    assert_eq!(
+        manifest.flush_frontiers().get(0)?,
+        FamilyFrontier::Live {
+            through_sequence: 0
+        }
+    );
+    assert_eq!(std::fs::read(path.join("cloud_store").join(key))?, segment);
+    check_downsized_reopen(
+        path,
+        downsizing_options(path, 256 * MIB, 160 * MIB as u64)?,
+        timeout,
+    )
+}
+
+fn downsizing_options(
+    path: &std::path::Path,
+    memory: usize,
+    disk: u64,
+) -> crate::MidgeResult<OpenOptions> {
+    OpenOptions::cloud_simulated(path, "bucket", "downsizing")
+        .memory_budget(crate::MemoryBudget::Bytes(memory))
+        .local_storage_budget(disk)
+        .background_compaction(false)
+        .build()
+}
+
+fn recover_acknowledged_large_transaction(split: bool) -> crate::MidgeResult<()> {
+    // Arrange: the catalog holds the entire transaction and no SST coverage.
+    let legacy = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let next_cache = tempfile::tempdir()?;
+    let opts = |path, memory| downsizing_options(path, memory, 160 * MIB as u64);
+    let timeout = Duration::from_secs(30);
+    Engine::open(opts(legacy.path(), 16 * 1024 * MIB)?)?.shutdown(timeout)?;
+    let segment = publish_records(legacy.path(), || large_transaction_records(split));
+    assert!(segment.len() > 32 * MIB);
+    drop(segment);
+    std::fs::rename(
+        legacy.path().join("cloud_store"),
+        cache.path().join("cloud_store"),
+    )?;
+
+    // Act and assert: each open installs every acknowledged value, and the
+    // committed frontier covers the oversized unit only with all its SSTs.
+    check_downsized_reopen(cache.path(), opts(cache.path(), 256 * MIB)?, timeout)?;
+    std::fs::rename(
+        cache.path().join("cloud_store"),
+        next_cache.path().join("cloud_store"),
+    )?;
+    check_downsized_reopen(
+        next_cache.path(),
+        opts(next_cache.path(), 256 * MIB)?,
+        timeout,
+    )
+}
+
+fn check_downsized_reopen(
+    path: &std::path::Path,
+    options: OpenOptions,
+    timeout: Duration,
+) -> crate::MidgeResult<()> {
+    use cntryl_midge_durability::metadata::{frontiers::FamilyFrontier, ManifestPersistence};
+
+    let mut engine = Engine::open(options)?;
+    let manifest = ManifestPersistence::load(path).map_err(crate::MidgeError::RecoveryFailed)?;
+    assert!(
+        manifest.files.len() > 1,
+        "oversized unit must span bounded SSTs"
+    );
+    assert_eq!(
+        manifest.flush_frontiers().get(0)?,
+        FamilyFrontier::Live {
+            through_sequence: DOWNSIZE_ROWS + 2
+        },
+    );
+    let read = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    for row in 2..=DOWNSIZE_ROWS + 1 {
+        assert_eq!(
+            read.get(&row.to_be_bytes())?.as_deref(),
+            Some(large_recovery_value(row, DOWNSIZE_VALUE_BYTES).as_slice()),
+        );
+    }
+    drop(read);
+    engine.shutdown(timeout)
+}
+
+fn large_transaction_records(split: bool) -> Vec<cntryl_midge_durability::wal::WalRecord> {
+    use bytes::Bytes;
+    use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
+
+    let marker = |op, sequence, value| {
+        let mut record = WalRecord::new(op, Bytes::new(), value, sequence);
+        record.txn_id = Some(1);
+        record
+    };
+    let commit_sequence = DOWNSIZE_ROWS + 2;
+    let mut rows: Vec<_> = (2..commit_sequence)
+        .map(|sequence| {
+            let mut record = WalRecord::new(
+                WalOpKind::Put,
+                Bytes::copy_from_slice(&sequence.to_be_bytes()),
+                Some(Bytes::from(large_recovery_value(
+                    sequence,
+                    DOWNSIZE_VALUE_BYTES,
+                ))),
+                sequence,
+            );
+            record.txn_id = Some(1);
+            record
+        })
+        .collect();
+    if split {
+        rows.insert(0, marker(WalOpKind::TxnBegin, 1, None));
+        rows.push(marker(WalOpKind::TxnCommit, commit_sequence, None));
+        rows
+    } else {
+        let payload = cntryl_midge_durability::wal::encoding::encode_txn_batch_payload(
+            1,
+            1,
+            commit_sequence,
+            0,
+            &rows,
+        )
+        .expect("encode resident transaction");
+        vec![marker(WalOpKind::TxnBatch, commit_sequence, Some(payload))]
+    }
+}
+
+fn large_recovery_value(sequence: u64, len: usize) -> Vec<u8> {
+    let mut random = sequence;
+    (0..len.div_ceil(8))
+        .flat_map(|_| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random.to_le_bytes()
+        })
+        .take(len)
+        .collect()
+}
 
 fn value(sequence: u64) -> Vec<u8> {
     let mut random = sequence.wrapping_mul(0x9e37_79b9);
@@ -975,8 +1158,7 @@ fn should_reject_cloud_commit_that_recovery_could_not_replay() {
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
     let mut engine = Engine::open(replay_bounded_options(dir.path())).expect("open writer");
-    let limit =
-        super::CloudReplay::limits(&replay_bounded_options(dir.path())).max_replayable_txn_bytes();
+    let limit = super::StartupWalReplay::writer_max_txn_bytes(&replay_bounded_options(dir.path()));
 
     // Act
     let resident = commit_one(&engine, b"resident", incompressible(limit + 1));
@@ -1011,8 +1193,7 @@ fn should_keep_accepted_cloud_commit_replayable_when_batch_is_between_half_and_f
     // so a commit in (limit / 2, limit] is the band a frame-size check misses.
     let dir = tempfile::tempdir().expect("database directory");
     let mut engine = Engine::open(replay_bounded_options(dir.path())).expect("open writer");
-    let limit =
-        super::CloudReplay::limits(&replay_bounded_options(dir.path())).max_replayable_txn_bytes();
+    let limit = super::StartupWalReplay::writer_max_txn_bytes(&replay_bounded_options(dir.path()));
 
     // Act
     let committed = commit_one(&engine, b"mid", incompressible(limit * 3 / 5));

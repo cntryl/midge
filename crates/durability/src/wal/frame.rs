@@ -380,6 +380,10 @@ impl VerifiedFrame {
     pub(crate) fn payload(&self) -> &[u8] {
         &self.payload
     }
+
+    pub(crate) fn payload_bytes(&self) -> &bytes::Bytes {
+        &self.payload
+    }
 }
 
 /// Where a frame walk stopped.

@@ -79,4 +79,8 @@ impl ReadFile for BufferedReadFile<'_> {
     fn len(&self) -> FsResult<u64> {
         Ok(self.file_len)
     }
+
+    fn has_read_ahead(&self) -> bool {
+        true
+    }
 }

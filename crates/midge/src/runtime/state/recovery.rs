@@ -39,10 +39,9 @@ pub(crate) enum RecoveryWal {
     /// Open the local ledger under the lease of `writer_epoch`, an in-memory
     /// one in memory mode, and replay its members.
     Replay { writer_epoch: u64 },
-    PreparedLocal {
+    DeferredLocal {
         writer_epoch: u64,
-        manifest: Manifest,
-        intents: Vec<IntentLogEntry>,
+        prepared: Option<(Manifest, Vec<IntentLogEntry>)>,
     },
     /// Cloud startup opened the ledger already; its WAL replays after the
     /// metadata loads.
@@ -341,8 +340,9 @@ impl RuntimeState {
             opened_in_salvage_mode,
             manifest,
             intent_log,
-        } = if let RecoveryWal::PreparedLocal {
-            manifest, intents, ..
+        } = if let RecoveryWal::DeferredLocal {
+            prepared: Some((manifest, intents)),
+            ..
         } = &wal
         {
             RecoveryLoadState {
@@ -355,8 +355,7 @@ impl RuntimeState {
         };
         let column_families = Self::bootstrap_column_families(&manifest, persistence.is_memory());
         let wal_recovery = match wal {
-            RecoveryWal::Replay { writer_epoch }
-            | RecoveryWal::PreparedLocal { writer_epoch, .. } => Self::recover_wal_state(
+            RecoveryWal::Replay { writer_epoch } => Self::recover_wal_state(
                 persistence.is_memory(),
                 fs,
                 &wal_dir,
@@ -368,6 +367,22 @@ impl RuntimeState {
             RecoveryWal::Deferred(history) => {
                 Self::empty_wal_recovery(&manifest, column_families, history)
             }
+            RecoveryWal::DeferredLocal { writer_epoch, .. } => {
+                let fence = wal_fence.ok_or_else(|| {
+                    MidgeError::Internal("local replay requires the startup writer fence".into())
+                })?;
+                let wal = cntryl_midge_core::io::subdirectory(
+                    Arc::clone(fs),
+                    cntryl_midge_durability::wal::WAL_DIR,
+                );
+                let history = crate::runtime::wal_history::WalHistory::open_with_fence(
+                    wal,
+                    1,
+                    writer_epoch,
+                    &fence,
+                )?;
+                Self::empty_wal_recovery(&manifest, column_families, history)
+            }
         };
         Ok(RecoveredStartup {
             opened_in_salvage_mode,
@@ -377,7 +392,7 @@ impl RuntimeState {
         })
     }
 
-    fn record_recovery_metrics(&self) {
+    pub(crate) fn record_recovery_metrics(&self) {
         self.diagnostics.record(|metrics| {
             metrics.record_wal_recovery(
                 self.recovery_stats.wal_recovery_records_replayed,
@@ -668,7 +683,34 @@ impl RuntimeState {
             manifest.flush_frontiers(),
             scope,
         )?;
+        let recovered_sequence =
+            Self::settle_local_wal_outcome(storage, &mut history, wal_fence, &stats)?;
+        check_scope(scope, "local WAL replay completion")?;
+        Self::record_wal_recovery_stats(replay_dir, &stats);
+        let opened_in_salvage_mode = stats.had_corruption;
+        if opened_in_salvage_mode {
+            tracing::warn!(
+                replay_dir = ?replay_dir,
+                "WAL recovery salvaged a valid prefix after corruption"
+            );
+        }
+        Self::apply_recovered_memtables(&mut column_families, recovery_memtables);
+        Ok(WalRecoveryState {
+            column_families,
+            recovered_sequence,
+            history,
+            records_replayed: stats.record_count,
+            bytes_replayed: stats.bytes,
+            opened_in_salvage_mode,
+        })
+    }
 
+    pub(crate) fn settle_local_wal_outcome(
+        storage: &dyn Fs,
+        history: &mut crate::runtime::wal_history::WalHistory,
+        wal_fence: Option<&crate::runtime::wal_history::WalHistoryFence>,
+        stats: &cntryl_midge_durability::wal::recovery::RecoveryStats,
+    ) -> MidgeResult<u64> {
         if let Some(tail) = &stats.tolerated_active_tail {
             // Fail the open under either policy: appending past a torn tail
             // would corrupt acknowledged writes, and salvage's fallback would
@@ -697,24 +739,7 @@ impl RuntimeState {
             })?;
             recovered_sequence = recovered_sequence.max(stop.max_unreplayed_sequence.unwrap_or(0));
         }
-        check_scope(scope, "local WAL replay completion")?;
-        Self::record_wal_recovery_stats(replay_dir, &stats);
-        let opened_in_salvage_mode = stats.had_corruption;
-        if opened_in_salvage_mode {
-            tracing::warn!(
-                replay_dir = ?replay_dir,
-                "WAL recovery salvaged a valid prefix after corruption"
-            );
-        }
-        Self::apply_recovered_memtables(&mut column_families, recovery_memtables);
-        Ok(WalRecoveryState {
-            column_families,
-            recovered_sequence,
-            history,
-            records_replayed: stats.record_count,
-            bytes_replayed: stats.bytes,
-            opened_in_salvage_mode,
-        })
+        Ok(recovered_sequence)
     }
 
     /// Cut the active WAL back to its verified prefix before the writer

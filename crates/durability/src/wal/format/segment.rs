@@ -426,6 +426,7 @@ pub struct SegmentScan {
     tail: SegmentTail,
     /// The footer, once the scan took it, and where its frame ends.
     footer: Option<(Footer, u64)>,
+    object_crc32c: Option<u32>,
 }
 
 impl std::fmt::Debug for SegmentScan {
@@ -447,13 +448,26 @@ impl SegmentScan {
     ///
     /// The header's decode error.
     pub(crate) fn start(header_bytes: &[u8]) -> MidgeResult<Self> {
+        Self::start_with_object_checksum(header_bytes, false)
+    }
+
+    pub(crate) fn start_with_object_checksum(
+        header_bytes: &[u8],
+        checksum: bool,
+    ) -> MidgeResult<Self> {
         let header = SegmentHeader::decode(header_bytes)?;
+        let header_bytes = &header_bytes[..HEADER_LEN];
         Ok(Self {
             header,
-            digest: SegmentDigest::of(&header_bytes[..HEADER_LEN]),
+            digest: SegmentDigest::of(header_bytes),
             tail: SegmentTail::default(),
             footer: None,
+            object_crc32c: checksum.then(|| crc32c::crc32c(header_bytes)),
         })
+    }
+
+    pub(crate) fn object_crc32c(&self) -> Option<u32> {
+        self.object_crc32c
     }
 
     #[must_use]
@@ -490,6 +504,9 @@ impl SegmentScan {
             )));
         }
         let payload = frame.payload();
+        if let Some(crc) = &mut self.object_crc32c {
+            *crc = crc32c::crc32c_append(crc32c::crc32c_append(*crc, frame.header()), payload);
+        }
         if is_footer_payload(payload) {
             let footer = Footer::decode_payload(payload)?;
             let expected = self.sealing();

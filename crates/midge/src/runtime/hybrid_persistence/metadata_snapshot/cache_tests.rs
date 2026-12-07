@@ -6,6 +6,108 @@ use cntryl_midge_storage::cloud::{
 use cntryl_midge_storage::cloud::{CloudReadCapability, CloudWriteCapability};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+#[test]
+fn should_validate_family_identities_with_near_linear_mirror_work() -> MidgeResult<()> {
+    // Arrange
+    let (small_count, large_count) = (1_000, 10_000);
+
+    // Act: mirror both sizes through the exact provider CAS path.
+    let small = unchanged_family_mirror_work(small_count)?;
+    let large = unchanged_family_mirror_work(large_count)?;
+
+    // Assert
+    assert!(small >= 1_000);
+    assert!(
+        large <= small * 12,
+        "family identity work: {small} to {large}"
+    );
+    Ok(())
+}
+
+fn unchanged_family_mirror_work(families: u32) -> MidgeResult<usize> {
+    use cntryl_midge_durability::lease::{CloudLeaseConfig, CloudStorageLease};
+
+    let directory = tempfile::tempdir()?;
+    let fs = cntryl_midge_core::io::real::test_root(directory.path());
+    cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, directory.path())?;
+    let cloud = Arc::new(CloudStorage::new(
+        Arc::new(MockCloudBackend::new()),
+        "family-identities".into(),
+    ));
+    let lease = Arc::new(CloudStorageLease::new_provider_backed(
+        CloudLeaseConfig {
+            bucket: "test".into(),
+            prefix: "family-identities".into(),
+        },
+        directory.path().to_path_buf(),
+        Arc::clone(&cloud),
+    ));
+    let _guard = Arc::clone(&lease).try_acquire()?;
+    let store = lease.get_leader_store().expect("provider lease store");
+    let lock = crate::runtime::MetadataPublicationLock::default();
+    let holder = lease.holder_id();
+    let budget = Duration::from_secs(15);
+    let mirror = || {
+        mirror_control_metadata_within(
+            CloudMetadataMirrorContext {
+                cloud: &cloud,
+                fs: fs.as_ref(),
+                publication_lock: &lock,
+                lock_wait_budget: budget,
+                deadline: &OperationDeadline::from_budget(budget),
+                authority: CloudMetadataMirrorAuthority {
+                    store: store.as_ref(),
+                    holder_id: &holder,
+                    writer_epoch: lease.epoch(),
+                },
+            },
+            |_| Ok(()),
+        )
+    };
+    let mut manifest = family_manifest(families)?;
+    ManifestPersistence::save_with_fs(&fs, &manifest).map_err(MidgeError::Internal)?;
+    mirror()?;
+    let committed = store.read_committed_metadata(budget)?;
+    FAMILY_ID_WORK.set(0);
+    mirror()?;
+    let work = FAMILY_ID_WORK.get();
+    assert_eq!(store.read_committed_metadata(budget)?, committed);
+
+    manifest.column_families[0].name = "altered-dropped-family".into();
+    ManifestPersistence::save_with_fs(&fs, &manifest).map_err(MidgeError::Internal)?;
+    assert!(matches!(mirror(), Err(MidgeError::Fenced(_))));
+    manifest.column_families[1].created_at += 1;
+    manifest.column_families[0].name = "family-1".into();
+    ManifestPersistence::save_with_fs(&fs, &manifest).map_err(MidgeError::Internal)?;
+    assert!(matches!(mirror(), Err(MidgeError::Fenced(_))));
+    ManifestPersistence::save_with_fs(&fs, &family_manifest(families - 1)?)
+        .map_err(MidgeError::Internal)?;
+    assert!(matches!(mirror(), Err(MidgeError::Fenced(_))));
+    assert_eq!(store.read_committed_metadata(budget)?, committed);
+    Ok(work)
+}
+
+fn family_manifest(families: u32) -> MidgeResult<Manifest> {
+    use cntryl_midge_durability::metadata::ManifestEdit;
+
+    let mut manifest = Manifest::default();
+    let create = (1..=families).map(|id| ManifestEdit::CreateColumnFamily {
+        id: id * 3,
+        name: format!("family-{id}"),
+        created_at: u64::from(id),
+    });
+    let drop = (1..=families)
+        .step_by(2)
+        .map(|id| ManifestEdit::DropColumnFamilyAt {
+            id: id * 3,
+            drop_sequence: 1,
+            dropped_sst_names: Vec::new(),
+        });
+    manifest.apply_edit(&ManifestEdit::Batch(create.chain(drop).collect()))?;
+    Ok(manifest)
+}
 
 type RequestHeaders = Vec<(String, String)>;
 type PutRequest = (String, RequestHeaders);

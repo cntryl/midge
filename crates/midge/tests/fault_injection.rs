@@ -19,6 +19,9 @@ mod concurrent_compaction_crash;
 #[path = "fault_injection/local_wal_gc.rs"]
 mod local_wal_gc;
 
+#[path = "fault_injection/local_replay_checkpoints.rs"]
+mod local_replay_checkpoints;
+
 #[path = "fault_injection/l0_pressure.rs"]
 mod l0_pressure;
 

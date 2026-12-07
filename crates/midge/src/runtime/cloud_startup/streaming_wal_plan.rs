@@ -2,13 +2,13 @@
 //! (`wal::planner`) decides over, then expose the planned sources as one
 //! read-only replay view, with no local segment staging.
 //!
-//! The cataloged objects are probed (HEAD, checksum, inspection), then the
+//! The cataloged objects are probed (HEAD and checksummed inspection), then the
 //! cache's ledger members the lineage needs: its tail, and under salvage the
 //! local copy of a shared member whose object is unusable. The planner
 //! decides; this module exposes the verified open prefix without changing
 //! its backing file. Startup commits the sequence floor before cutting it.
 
-use super::streaming_wal_fs::{validate_wal_source, StreamingWalFs};
+use super::streaming_wal_fs::StreamingWalFs;
 use super::CloudStartupRecovery;
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
@@ -18,14 +18,15 @@ use cntryl_midge_durability::wal::planner::{
     Lineage, OpenCut, OpenEnd, OpenProbe, Probe, Probes, RecoveryPlan, Source,
 };
 use cntryl_midge_durability::wal::recovery::streaming::{
-    inspect_sealed_wal_file, inspect_wal_file, max_verified_suffix_sequence, StreamingReplayLimits,
+    inspect_cataloged_sealed_wal_file, inspect_sealed_wal_file, inspect_wal_file,
+    max_verified_suffix_sequence, StreamingReplayLimits,
 };
 use cntryl_midge_durability::wal::recovery::{
     open_tail_action, ReplayErrorAction, ReplayPolicy, ReplaySegments,
 };
 use cntryl_midge_durability::RecoveryPolicy;
-use cntryl_midge_storage::{StorageBackend, StorageEvent, StorageOutcome};
-use std::collections::BTreeMap;
+use cntryl_midge_storage::{StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,28 +121,15 @@ impl StreamingCloudWalRecovery {
             );
         }
         let mut probes = Probes::default();
-        let mut remote_sources = BTreeMap::new();
-        for entry in catalog.entries() {
-            scope.check("cloud WAL catalog segment")?;
-            let source = PublishedObject {
-                local: Arc::clone(local),
-                remote: Arc::clone(remote),
-                timeout,
-                read_window,
-                limits,
-                scope,
-            };
-            let verification = source.probe(entry, prepared);
-            match verification {
-                Ok((replay_source, probe)) => {
-                    remote_sources.insert(entry.id(), replay_source);
-                    probes.remote.insert(entry.id(), probe);
-                }
-                Err(error) => {
-                    probes.remote.insert(entry.id(), classify(error)?);
-                }
-            }
-        }
+        let source = PublishedObject {
+            local: Arc::clone(local),
+            remote: Arc::clone(remote),
+            timeout,
+            read_window,
+            limits,
+            scope,
+        };
+        let remote_sources = source.probe_catalog(catalog, prepared, &mut probes)?;
         if let Some(ledger) = ledger {
             for member in ledger.member_facts() {
                 scope.check("local WAL member probe")?;
@@ -229,11 +217,64 @@ impl PublishedObject<'_> {
     ///
     /// `Corruption` for an object that is gone or is not the entry's
     /// segment; the read error otherwise.
-    fn probe(
+    fn probe_catalog(
         &self,
-        entry: &CatalogEntry,
+        catalog: &WalPublicationCatalog,
         prepared: Option<&crate::runtime::prepared_recovery::PreparedWal>,
-    ) -> MidgeResult<(RemoteSource, Probe)> {
+        probes: &mut Probes,
+    ) -> MidgeResult<BTreeMap<SegmentId, RemoteSource>> {
+        const HEAD_CONCURRENCY: usize = 4;
+        type HeadResult = MidgeResult<StorageObjectMetadata>;
+        let mut entries = catalog.entries().iter();
+        let concurrency = entries.len().min(HEAD_CONCURRENCY);
+        let mut sources = BTreeMap::new();
+        std::thread::scope(|threads| {
+            let (jobs, requests) = crossbeam::channel::bounded::<(
+                &CatalogEntry,
+                std::sync::mpsc::Sender<HeadResult>,
+            )>(concurrency);
+            for _ in 0..concurrency {
+                let requests = requests.clone();
+                std::thread::Builder::new().spawn_scoped(threads, move || {
+                    for (entry, complete) in requests {
+                        let _ = complete.send(self.head(entry));
+                    }
+                })?;
+            }
+            drop(requests);
+            let enqueue = |entry| -> MidgeResult<_> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                jobs.send((entry, tx))
+                    .map_err(|_| MidgeError::Internal("cloud WAL HEAD workers stopped".into()))?;
+                Ok((entry, rx))
+            };
+            let mut pending = VecDeque::with_capacity(concurrency);
+            for entry in entries.by_ref().take(concurrency) {
+                pending.push_back(enqueue(entry)?);
+            }
+            while let Some((entry, result)) = pending.pop_front() {
+                let metadata = result.recv().map_err(|_| {
+                    MidgeError::Internal("cloud WAL HEAD worker dropped its response".into())
+                })?;
+                self.scope.check("cloud WAL catalog segment")?;
+                if let Some(next) = entries.next() {
+                    pending.push_back(enqueue(next)?);
+                }
+                match metadata.and_then(|metadata| self.probe(entry, metadata, prepared)) {
+                    Ok((replay_source, probe)) => {
+                        sources.insert(entry.id(), replay_source);
+                        probes.remote.insert(entry.id(), probe);
+                    }
+                    Err(error) => {
+                        probes.remote.insert(entry.id(), classify(error)?);
+                    }
+                }
+            }
+            Ok(sources)
+        })
+    }
+
+    fn head(&self, entry: &CatalogEntry) -> MidgeResult<StorageObjectMetadata> {
         let key = entry.object_key();
         let scope = self.scope;
         scope.check("cloud WAL HEAD submission")?;
@@ -285,6 +326,18 @@ impl PublishedObject<'_> {
             }
         };
         scope.check("cloud WAL HEAD completion")?;
+        Ok(metadata)
+    }
+
+    /// Inspect one pinned object through its sealed footer. The checksum and
+    /// frame walk share a body pass, while HEADs can overlap that walk.
+    fn probe(
+        &self,
+        entry: &CatalogEntry,
+        metadata: StorageObjectMetadata,
+        prepared: Option<&crate::runtime::prepared_recovery::PreparedWal>,
+    ) -> MidgeResult<(RemoteSource, Probe)> {
+        let key = entry.object_key();
         if let Some(cache) = prepared.filter(|p| {
             p.entries
                 .get(&key)
@@ -298,6 +351,7 @@ impl PublishedObject<'_> {
             return Ok(result);
         }
 
+        let scope = self.scope;
         let fs: Arc<dyn Fs> = Arc::new(
             cntryl_midge_storage::remote_sst::RemoteSstFs::for_object(
                 Arc::clone(&self.local),
@@ -321,15 +375,6 @@ impl PublishedObject<'_> {
         fs: Arc<dyn Fs>,
     ) -> MidgeResult<(RemoteSource, Probe)> {
         let path = FsPath::new(key);
-        validate_wal_source(
-            fs.as_ref(),
-            &path,
-            entry.size_bytes(),
-            entry.crc32c(),
-            self.read_window,
-        )?;
-        // Inspection also uses the bounded range window even for a large
-        // frame.
         let mut buffered = StreamingWalFs::new(self.read_window)?;
         let canonical = cntryl_midge_durability::wal::segment_file_name(entry.id());
         buffered.insert(
@@ -340,7 +385,13 @@ impl PublishedObject<'_> {
         let file = buffered
             .open_read(&FsPath::new(canonical))
             .map_err(FsError::into_midge)?;
-        let prefix = inspect_sealed_wal_file(file.as_ref(), &path, self.limits)?;
+        let prefix = inspect_cataloged_sealed_wal_file(
+            file.as_ref(),
+            &path,
+            self.limits,
+            entry.size_bytes(),
+            entry.crc32c(),
+        )?;
         let (Some(scan), Some(identity)) = (prefix.scan.as_ref(), prefix.identity()) else {
             return Err(MidgeError::Corruption(format!(
                 "cloud WAL {key} is not a sealed segment"

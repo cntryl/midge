@@ -138,6 +138,15 @@ pub struct ReplayOptions<'a> {
     /// unbounded memtable limits: a spooled transaction applies without
     /// checkpoint accounting.
     pub spill_pending_txns: bool,
+    /// Startup may spill above the bounded in-memory transaction window.
+    pub scratch: Option<ReplayScratch<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReplayScratch<'a> {
+    pub directory: &'a std::path::Path,
+    pub admit: &'a dyn Fn(u64) -> MidgeResult<()>,
+    pub release: &'a dyn Fn(u64),
 }
 
 impl<'a> ReplayOptions<'a> {
@@ -151,6 +160,7 @@ impl<'a> ReplayOptions<'a> {
             selection,
             salvage_record_errors: false,
             spill_pending_txns: false,
+            scratch: None,
         }
     }
 
@@ -171,47 +181,82 @@ impl<'a> ReplayOptions<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayCheckpoint {
     pub through_sequence: u64,
+    pub kind: ReplayCheckpointKind,
+}
+
+/// Stage a large committed unit in pieces. No staged part gives flush
+/// authority until the final publication joins every part in one manifest edit.
+#[derive(Debug, Clone, Copy)]
+pub enum ReplayCheckpointKind {
+    Prefix,
+    Stage { cf_id: u32 },
+    Publish { cf_id: u32 },
 }
 
 pub(super) type Memtables = HashMap<u32, Arc<SkipListMemtable>>;
 type Checkpoint<'a> = dyn FnMut(&mut Memtables, ReplayCheckpoint) -> MidgeResult<()> + 'a;
 
-struct PendingTxn {
-    records: PendingRecords,
+struct PendingTxn<'a> {
+    records: PendingRecords<'a>,
     bytes: usize,
     /// The column family the transaction's begin frame names.
     cf_id: u32,
 }
 
-enum PendingRecords {
+enum PendingRecords<'a> {
     Memory(Vec<WalRecord>),
-    Spool(TxnSpool),
+    Spool(TxnSpool<'a>),
 }
 
 /// A split-marker transaction buffered on disk until its commit.
-struct TxnSpool {
+struct TxnSpool<'a> {
     file: std::fs::File,
     record_count: usize,
+    reservation: SpoolReservation<'a>,
 }
 
-impl TxnSpool {
-    fn new() -> MidgeResult<Self> {
+struct SpoolReservation<'a> {
+    scratch: Option<ReplayScratch<'a>>,
+    bytes: u64,
+}
+
+impl Drop for SpoolReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch {
+            (scratch.release)(self.bytes);
+        }
+    }
+}
+
+impl<'a> TxnSpool<'a> {
+    fn new(scratch: Option<ReplayScratch<'a>>) -> MidgeResult<Self> {
+        let file = match scratch {
+            Some(scratch) => tempfile::tempfile_in(scratch.directory)?,
+            None => tempfile::tempfile()?,
+        };
         Ok(Self {
             // Anonymous, delete-on-close storage cannot leak a named recovery
             // artifact if the process crashes during replay.
-            file: tempfile::tempfile()?,
+            file,
             record_count: 0,
+            reservation: SpoolReservation { scratch, bytes: 0 },
         })
     }
 
     fn append(&mut self, record: &WalRecord) -> MidgeResult<()> {
         use std::io::Write as _;
         let payload = crate::wal::encoding::encode(record)?;
-        let mut frame = Vec::with_capacity(
-            crate::wal::frame::WAL_FRAME_HEADER_LEN.saturating_add(payload.len()),
-        );
-        crate::wal::frame::append_frame(&mut frame, &payload)?;
-        self.file.write_all(&frame)?;
+        let header = crate::wal::frame::frame_header(&payload)?;
+        if let Some(scratch) = self.reservation.scratch {
+            let bytes = (header.len() + payload.len()) as u64;
+            let total = self.reservation.bytes.checked_add(bytes).ok_or_else(|| {
+                MidgeError::NoSpace("WAL recovery spool size overflows accounting".into())
+            })?;
+            (scratch.admit)(bytes)?;
+            self.reservation.bytes = total;
+        }
+        self.file.write_all(&header)?;
+        self.file.write_all(&payload)?;
         self.record_count = self.record_count.saturating_add(1);
         Ok(())
     }
@@ -246,7 +291,7 @@ impl TxnSpool {
 struct ReplayState<'a> {
     stats: RecoveryStats,
     memtables: &'a mut Memtables,
-    open_txns: HashMap<(u64, u64), PendingTxn>,
+    open_txns: HashMap<(u64, u64), PendingTxn<'a>>,
     pending_bytes: usize,
     committed_sequence: Option<u64>,
     limits: StreamingReplayLimits,
@@ -382,7 +427,7 @@ pub fn inspect_wal_file(
     path: &FsPath,
     limits: StreamingReplayLimits,
 ) -> Result<super::VerifiedWalPrefix, super::WalPrefixInspectionFailure> {
-    inspect_file(file, path, limits, &mut |_| Ok(()))
+    inspect_file(file, path, limits, false, &mut |_| Ok(()))
 }
 
 /// A sealed segment must hold whole frames and at least one record, and end
@@ -395,6 +440,32 @@ pub fn inspect_sealed_wal_file(
     visit_sealed_wal_records(file, path, limits, &mut |_| Ok(()))
 }
 
+/// Verify a complete sealed object and its catalog length and CRC together.
+pub fn inspect_cataloged_sealed_wal_file(
+    file: &dyn cntryl_midge_core::io::ReadFile,
+    path: &FsPath,
+    limits: StreamingReplayLimits,
+    expected_len: u64,
+    expected_crc32c: u32,
+) -> MidgeResult<super::VerifiedWalPrefix> {
+    use cntryl_midge_core::io::FsError;
+
+    if file.len().map_err(FsError::into_midge)? != expected_len {
+        return Err(MidgeError::Corruption(format!(
+            "WAL source {path} does not match catalog length {expected_len}"
+        )));
+    }
+    let prefix = inspect_file(file, path, limits, true, &mut |_| Ok(()))
+        .map_err(|failure| failure.failure.into_error())?;
+    require_sealed_records(path, &prefix)?;
+    if prefix.scan.as_ref().and_then(|scan| scan.object_crc32c()) != Some(expected_crc32c) {
+        return Err(MidgeError::Corruption(format!(
+            "WAL source {path} does not match its catalog content checksum"
+        )));
+    }
+    Ok(prefix)
+}
+
 /// Visit one validated record at a time without retaining a complete segment.
 /// The caller must keep the file identity pinned until the returned proof is used.
 pub(crate) fn visit_sealed_wal_records(
@@ -403,7 +474,7 @@ pub(crate) fn visit_sealed_wal_records(
     limits: StreamingReplayLimits,
     visitor: &mut dyn FnMut(&WalRecord) -> MidgeResult<()>,
 ) -> MidgeResult<super::VerifiedWalPrefix> {
-    let prefix = inspect_file(file, path, limits, visitor)
+    let prefix = inspect_file(file, path, limits, false, visitor)
         .map_err(|failure| failure.failure.into_error())?;
     require_sealed_records(path, &prefix)?;
     Ok(prefix)
@@ -419,22 +490,6 @@ fn require_sealed_records(path: &FsPath, prefix: &super::VerifiedWalPrefix) -> M
         return Err(MidgeError::Corruption("sealed WAL segment is empty".into()));
     }
     Ok(())
-}
-
-fn inspect_file(
-    file: &dyn cntryl_midge_core::io::ReadFile,
-    path: &FsPath,
-    limits: StreamingReplayLimits,
-    visitor: &mut dyn FnMut(&WalRecord) -> MidgeResult<()>,
-) -> Result<super::VerifiedWalPrefix, super::WalPrefixInspectionFailure> {
-    inspect_file_from(
-        file,
-        path,
-        limits,
-        super::VerifiedWalPrefix::default(),
-        visitor,
-        &mut || Ok(()),
-    )
 }
 
 /// Read segment `path` with one [`SegmentScan`]: its header, then each
@@ -496,41 +551,25 @@ fn read_header(source: &crate::wal::frame::FileFrames<'_>) -> MidgeResult<bytes:
     source.read(0, HEADER_LEN as u64)
 }
 
-fn inspect_file_from(
+fn inspect_file(
     file: &dyn cntryl_midge_core::io::ReadFile,
     path: &FsPath,
     limits: StreamingReplayLimits,
-    prefix: super::VerifiedWalPrefix,
+    checksum: bool,
     visitor: &mut dyn FnMut(&WalRecord) -> MidgeResult<()>,
-    checkpoint: &mut dyn FnMut() -> MidgeResult<()>,
 ) -> Result<super::VerifiedWalPrefix, super::WalPrefixInspectionFailure> {
     limits.validate().map_err(|error| {
         super::wal_prefix_failure(super::VerifiedWalPrefix::default(), error.into())
     })?;
     let mut read_ns = 0;
     let source = frame_reader::source(file, path, limits);
-    let super::VerifiedWalPrefix {
-        mut valid_bytes,
-        scan,
-    } = prefix;
-    let mut scan = match scan {
-        Some(scan) => scan,
-        None => match read_header(&source).and_then(|header| SegmentScan::start(&header)) {
-            Ok(scan) => {
-                valid_bytes = HEADER_LEN;
-                Box::new(scan)
-            }
-            Err(error) => {
-                return Err(super::wal_prefix_failure(
-                    super::VerifiedWalPrefix {
-                        valid_bytes,
-                        scan: None,
-                    },
-                    error.into(),
-                ))
-            }
-        },
-    };
+    let mut scan = read_header(&source)
+        .and_then(|header| SegmentScan::start_with_object_checksum(&header, checksum))
+        .map(Box::new)
+        .map_err(|error| {
+            super::wal_prefix_failure(super::VerifiedWalPrefix::default(), error.into())
+        })?;
+    let mut valid_bytes = HEADER_LEN;
     let mut progress =
         cntryl_midge_core::telemetry::recovery_progress::WorkProgress::new("sealed_inspection");
     while scan.footer().is_none() {
@@ -562,9 +601,7 @@ fn inspect_file_from(
                 // prefix where a resumed inspection reads the frame again.
                 let admitted = scan
                     .check_record(frame.record.seq)
-                    .and_then(|()| {
-                        validate_record_contents(&frame.record, limits.max_pending_txn_bytes)
-                    })
+                    .and_then(|()| validate_record_contents(&frame.record))
                     .and_then(|()| visitor(&frame.record))
                     .and_then(|()| {
                         scan.frame(&frame.verified)?;
@@ -587,9 +624,6 @@ fn inspect_file_from(
             ));
         };
         valid_bytes = next_valid;
-        if let Err(error) = checkpoint() {
-            return Err(stopped(valid_bytes, scan, error.into()));
-        }
         progress.completed(bytes, records);
     }
     progress.finish();
@@ -614,23 +648,13 @@ fn stopped(
     )
 }
 
-fn validate_record_contents(record: &WalRecord, max_bytes: usize) -> MidgeResult<()> {
+fn validate_record_contents(record: &WalRecord) -> MidgeResult<()> {
     if record.op.is_transaction_batch() {
         let payload = record
             .value
             .as_ref()
             .ok_or_else(|| MidgeError::Corruption("transaction batch payload missing".into()))?;
-        let batch =
-            crate::wal::encoding::decode_txn_batch_payload_bounded(record, payload, max_bytes)?;
-        if batch
-            .records
-            .iter()
-            .any(|op| matches!(op.op.role(), WalOpRole::RangeDelete) && op.range_end.is_none())
-        {
-            return Err(MidgeError::Corruption(
-                "WAL batch delete range missing range_end".into(),
-            ));
-        }
+        crate::wal::encoding::visit_txn_batch(record, payload, |_| Ok(()), |_| Ok(()))?;
     } else if matches!(record.op.role(), WalOpRole::RangeDelete) && record.range_end.is_none() {
         return Err(MidgeError::Corruption(
             "WAL delete range missing range_end".into(),
@@ -713,6 +737,7 @@ fn replay_paths(
                 .options
                 .selection
                 .validate_family(frame.record.cf_id)?;
+            drop(frame.verified);
             let replayed = scan
                 .observe(frame.record.seq, frame.record.cf_id)
                 .and_then(|()| state.process(frame.record, epoch, scan.header().first_seq));
@@ -957,42 +982,7 @@ impl ReplayState<'_> {
         self.stats.record(&record);
         match record.op.role() {
             WalOpRole::TransactionBatch => {
-                let payload = record.value.as_ref().ok_or_else(|| {
-                    MidgeError::Corruption("transaction batch payload missing".into())
-                })?;
-                let batch = crate::wal::encoding::decode_txn_batch_payload_bounded(
-                    &record,
-                    payload,
-                    self.limits.max_pending_txn_bytes,
-                )?;
-                // The outer frame carries only the commit sequence. Its
-                // complete reserved span must also follow earlier frames and
-                // remain inside this segment's sequence range, even when the
-                // family frontier will skip the unit. Validate before a
-                // checkpoint can clear prior state or any member can apply.
-                if batch.begin_seq < segment_first_sequence
-                    || previous_sequence.is_some_and(|previous| batch.begin_seq <= previous)
-                {
-                    return Err(MidgeError::Corruption(format!(
-                        "transaction batch beginning at sequence {} overlaps earlier WAL history (segment begins at {segment_first_sequence}, previous frame {previous_sequence:?})",
-                        batch.begin_seq
-                    )));
-                }
-                let records: Vec<_> = batch
-                    .records
-                    .into_iter()
-                    .map(|op| WalRecord {
-                        cf_id: op.cf_id,
-                        op: op.op,
-                        key: op.key,
-                        value: op.value,
-                        seq: op.seq,
-                        expiration: op.expiration,
-                        range_end: op.range_end,
-                        txn_id: Some(batch.txn_id),
-                    })
-                    .collect();
-                self.apply_atomic(&records, record.cf_id, record.seq)?;
+                self.process_batch(record, previous_sequence, segment_first_sequence)?;
             }
             WalOpRole::TransactionBegin => {
                 if let Some(txn_id) = record.txn_id {
@@ -1017,21 +1007,7 @@ impl ReplayState<'_> {
                             family.unwrap_or_default()
                         )));
                     }
-                    let spooled = matches!(
-                        self.open_txns.get(&key).map(|pending| &pending.records),
-                        Some(PendingRecords::Spool(_))
-                    );
-                    let bytes = if spooled { 0 } else { record_bytes(&record) };
-                    self.reserve_pending(bytes)?;
-                    let pending = self
-                        .open_txns
-                        .get_mut(&key)
-                        .expect("checked pending transaction");
-                    pending.bytes = pending.bytes.saturating_add(bytes);
-                    match &mut pending.records {
-                        PendingRecords::Memory(records) => records.push(record),
-                        PendingRecords::Spool(spool) => spool.append(&record)?,
-                    }
+                    self.buffer_member(key, record)?;
                 } else {
                     self.apply_atomic(std::slice::from_ref(&record), record.cf_id, record.seq)?;
                 }
@@ -1040,6 +1016,116 @@ impl ReplayState<'_> {
         if self.open_txns.is_empty() {
             self.committed_sequence = self.stats.max_sequence;
         }
+        Ok(())
+    }
+
+    fn process_batch(
+        &mut self,
+        record: WalRecord,
+        previous_sequence: Option<u64>,
+        segment_first_sequence: u64,
+    ) -> MidgeResult<()> {
+        let payload = record
+            .value
+            .as_ref()
+            .ok_or_else(|| MidgeError::Corruption("transaction batch payload missing".into()))?;
+        let admit_span = |begin| {
+            if begin < segment_first_sequence
+                || previous_sequence.is_some_and(|previous| begin <= previous)
+            {
+                return Err(MidgeError::Corruption(format!(
+                    "transaction batch beginning at sequence {begin} overlaps earlier WAL history (segment begins at {segment_first_sequence}, previous frame {previous_sequence:?})"
+                )));
+            }
+            Ok(())
+        };
+        let txn_id = record.txn_id;
+        let member = |op: crate::wal::encoding::TxnBatchRecord| WalRecord {
+            cf_id: op.cf_id,
+            op: op.op,
+            key: op.key,
+            value: op.value,
+            seq: op.seq,
+            expiration: op.expiration,
+            range_end: op.range_end,
+            txn_id,
+        };
+        if let Some(scratch) = self.options.scratch {
+            let selected = self.options.should_apply_unit(record.cf_id, record.seq)?;
+            if !selected {
+                return crate::wal::encoding::visit_txn_batch(&record, payload, admit_span, |_| {
+                    self.options.check()
+                });
+            }
+            if payload.len().saturating_mul(2) > self.pending_memory_limit() {
+                let mut spool = TxnSpool::new(Some(scratch))?;
+                crate::wal::encoding::visit_txn_batch(&record, payload, admit_span, |op| {
+                    self.options.check()?;
+                    spool.append(&member(op))
+                })?;
+                let (cf_id, sequence) = (record.cf_id, record.seq);
+                drop(record);
+                return self.apply_spooled(spool, cf_id, sequence);
+            }
+        }
+        let batch = crate::wal::encoding::decode_txn_batch_payload_bounded(
+            &record,
+            payload,
+            self.limits.max_pending_txn_bytes,
+        )?;
+        admit_span(batch.begin_seq)?;
+        let records: Vec<_> = batch.records.into_iter().map(member).collect();
+        self.apply_atomic(&records, record.cf_id, record.seq)
+    }
+
+    fn pending_memory_limit(&self) -> usize {
+        if self.options.scratch.is_some() {
+            self.limits
+                .max_pending_txn_bytes
+                .min(self.limits.max_memtable_encoded_bytes / 2)
+        } else {
+            self.limits.max_pending_txn_bytes
+        }
+    }
+
+    fn buffer_member(&mut self, key: (u64, u64), record: WalRecord) -> MidgeResult<()> {
+        let available = self
+            .pending_memory_limit()
+            .saturating_sub(self.pending_bytes);
+        let pending = self
+            .open_txns
+            .get_mut(&key)
+            .expect("checked pending transaction");
+        if let PendingRecords::Spool(spool) = &mut pending.records {
+            return spool.append(&record);
+        }
+        let bytes = record_bytes(&record);
+        let scratch = self.options.scratch;
+        if scratch.is_some() && bytes > available {
+            let mut spool = TxnSpool::new(scratch)?;
+            let PendingRecords::Memory(records) = &pending.records else {
+                unreachable!("spool handled above");
+            };
+            for prior in records {
+                self.options.check()?;
+                spool.append(prior)?;
+            }
+            spool.append(&record)?;
+            self.pending_bytes -= pending.bytes;
+            pending.bytes = 0;
+            pending.records = PendingRecords::Spool(spool);
+            return Ok(());
+        }
+        self.reserve_pending(bytes)?;
+        let pending = self
+            .open_txns
+            .get_mut(&key)
+            .expect("checked pending transaction");
+        pending.bytes += bytes;
+        let PendingRecords::Memory(records) = &mut pending.records else {
+            unreachable!("spool handled above");
+        };
+        records.push(record);
         Ok(())
     }
 
@@ -1052,7 +1138,7 @@ impl ReplayState<'_> {
         }
         let pending = if self.options.spill_pending_txns {
             PendingTxn {
-                records: PendingRecords::Spool(TxnSpool::new()?),
+                records: PendingRecords::Spool(TxnSpool::new(self.options.scratch)?),
                 bytes: 0,
                 cf_id,
             }
@@ -1123,18 +1209,8 @@ impl ReplayState<'_> {
         for record in records {
             self.options.check()?;
             progress.completed_operation();
-            let bytes = match record.op.role() {
-                WalOpRole::RangeDelete => size_bound::range_bytes(
-                    record.key.len(),
-                    record.range_end.as_ref().map_or(0, bytes::Bytes::len),
-                ),
-                _ => size_bound::point_bytes(
-                    record.key.len(),
-                    record.value.as_ref().map_or(0, bytes::Bytes::len),
-                ),
-            };
             let entry = growth.entry(record.cf_id).or_default();
-            *entry = entry.saturating_add(bytes);
+            *entry = entry.saturating_add(record_memtable_bytes(record));
         }
         let standalone = growth.values().fold(0_usize, |total, bytes| {
             total
@@ -1142,6 +1218,14 @@ impl ReplayState<'_> {
                 .saturating_add(size_bound::FIXED_SST_BYTES)
         });
         if standalone > self.limits.max_memtable_encoded_bytes {
+            if let Some(scratch) = self.options.scratch {
+                let mut spool = TxnSpool::new(Some(scratch))?;
+                for record in records {
+                    self.options.check()?;
+                    spool.append(record)?;
+                }
+                return self.apply_spooled(spool, cf_id, commit_sequence);
+            }
             return Err(MidgeError::NoSpace(format!("atomic WAL transaction needs {standalone} encoded memtable bytes, exceeding configured replay checkpoint limit {}", self.limits.max_memtable_encoded_bytes)));
         }
         let checkpoint_limit = self
@@ -1159,8 +1243,10 @@ impl ReplayState<'_> {
                 self.memtables,
                 ReplayCheckpoint {
                     through_sequence: self.committed_sequence.unwrap_or(0),
+                    kind: ReplayCheckpointKind::Prefix,
                 },
-            )?;
+            )
+            .map_err(replay_materialization_failure)?;
             if self.projected_bytes(&growth) > checkpoint_limit {
                 return Err(MidgeError::ResourceLimit(
                     "WAL checkpoint did not release enough recovered memtable capacity".into(),
@@ -1196,16 +1282,24 @@ impl ReplayState<'_> {
         Ok(())
     }
 
-    /// Apply a spooled transaction record by record. Spooling requires
-    /// unbounded memtable limits, so no checkpoint can fall inside it.
+    /// Apply a verified committed spool one bounded SST partition at a time.
     fn apply_spooled(
         &mut self,
-        spool: TxnSpool,
+        spool: TxnSpool<'_>,
         cf_id: u32,
         commit_sequence: u64,
     ) -> MidgeResult<()> {
         let started = std::time::Instant::now();
         let apply = self.options.should_apply_unit(cf_id, commit_sequence)?;
+        if apply && self.options.scratch.is_some() {
+            self.publish_spooled(spool, cf_id, commit_sequence)
+                .map_err(replay_materialization_failure)?;
+            self.stats.apply_ns = self
+                .stats
+                .apply_ns
+                .saturating_add(started.elapsed().as_nanos());
+            return Ok(());
+        }
         let memtables = &mut *self.memtables;
         let progress = &mut self.operation_progress;
         spool.replay(|record| {
@@ -1223,6 +1317,80 @@ impl ReplayState<'_> {
         Ok(())
     }
 
+    fn publish_spooled(
+        &mut self,
+        spool: TxnSpool<'_>,
+        cf_id: u32,
+        commit_sequence: u64,
+    ) -> MidgeResult<()> {
+        if !self.open_txns.is_empty() {
+            return Err(MidgeError::ResourceLimit(
+                "cannot checkpoint while split WAL transactions remain open".into(),
+            ));
+        }
+        let mut partitions = Memtables::new();
+        if let Some(prefix) = self.memtables.remove(&cf_id) {
+            partitions.insert(cf_id, prefix);
+        }
+        // Other families have no open units at this point. Finish their
+        // prefix separately so the staged family gets the replay window.
+        if !self.memtables.is_empty() {
+            (self.checkpoint)(
+                self.memtables,
+                ReplayCheckpoint {
+                    through_sequence: commit_sequence.saturating_sub(1),
+                    kind: ReplayCheckpointKind::Prefix,
+                },
+            )?;
+        }
+        let stage = ReplayCheckpoint {
+            through_sequence: commit_sequence,
+            kind: ReplayCheckpointKind::Stage { cf_id },
+        };
+        let limit = self
+            .limits
+            .target_memtable_encoded_bytes
+            .min(self.limits.max_memtable_encoded_bytes);
+        spool.replay(|record| {
+            self.options.check()?;
+            if record.cf_id != cf_id {
+                return Err(MidgeError::Corruption(
+                    "recovery spool member changes family".into(),
+                ));
+            }
+            let bytes = record_memtable_bytes(&record);
+            let largest_partition = self
+                .limits
+                .max_memtable_encoded_bytes
+                .max(self.limits.max_pending_txn_bytes);
+            if bytes.saturating_add(size_bound::FIXED_SST_BYTES) > largest_partition {
+                return Err(MidgeError::ResourceLimit(
+                    "one WAL operation exceeds the recovery partition workspace".into(),
+                ));
+            }
+            let previous = partitions
+                .get(&cf_id)
+                .map_or(0, |table| table.encoded_size_upper_bound());
+            if previous > 0 && previous.saturating_add(bytes) > limit {
+                (self.checkpoint)(&mut partitions, stage)?;
+                debug_assert!(partitions.is_empty());
+            }
+            apply_record(&record, &mut partitions)?;
+            self.operation_progress.completed_operation();
+            Ok(())
+        })?;
+        if !partitions.is_empty() {
+            (self.checkpoint)(&mut partitions, stage)?;
+        }
+        (self.checkpoint)(
+            &mut partitions,
+            ReplayCheckpoint {
+                through_sequence: commit_sequence,
+                kind: ReplayCheckpointKind::Publish { cf_id },
+            },
+        )
+    }
+
     fn projected_bytes(&self, growth: &HashMap<u32, usize>) -> usize {
         let resident = self.memtables.values().fold(0_usize, |total, table| {
             total.saturating_add(table.encoded_size_upper_bound())
@@ -1236,6 +1404,29 @@ impl ReplayState<'_> {
                     size_bound::FIXED_SST_BYTES
                 })
         })
+    }
+}
+
+fn record_memtable_bytes(record: &WalRecord) -> usize {
+    match record.op.role() {
+        WalOpRole::RangeDelete => size_bound::range_bytes(
+            record.key.len(),
+            record.range_end.as_ref().map_or(0, bytes::Bytes::len),
+        ),
+        _ => size_bound::point_bytes(
+            record.key.len(),
+            record.value.as_ref().map_or(0, bytes::Bytes::len),
+        ),
+    }
+}
+
+fn replay_materialization_failure(error: MidgeError) -> MidgeError {
+    // A damaged scratch file or an unpublishable checkpoint does not prove
+    // WAL corruption. Local salvage must leave the original history in place.
+    if error.is_salvageable() {
+        MidgeError::RecoveryFailed(format!("failed to materialize verified WAL: {error}"))
+    } else {
+        error
     }
 }
 

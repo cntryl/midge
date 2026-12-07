@@ -12,7 +12,12 @@ pub(super) fn source<'a>(
     path: &'a FsPath,
     limits: StreamingReplayLimits,
 ) -> frame::FileFrames<'a> {
-    frame::FileFrames::with_read_ahead(file, path, limits.max_frame_bytes.min(1024 * 1024))
+    let read_ahead = if file.has_read_ahead() {
+        0
+    } else {
+        limits.max_frame_bytes.min(1024 * 1024)
+    };
+    frame::FileFrames::with_read_ahead(file, path, read_ahead)
 }
 
 pub(super) fn next_frame(
@@ -49,7 +54,7 @@ pub(super) fn next_frame(
             let view = encoding::decode_view(frame.payload())?;
             preflight_decoded_record(&view, limits.max_pending_txn_bytes)?;
             Ok(NextWalFrame::Frame(ReplayedWalFrame {
-                record: view.into_owned()?,
+                record: view.into_owned_from(frame.payload_bytes())?,
                 verified: frame,
                 next_pos,
             }))

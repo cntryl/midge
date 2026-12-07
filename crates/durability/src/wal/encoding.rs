@@ -485,6 +485,28 @@ pub fn decode(mut bytes: impl Buf) -> MidgeResult<WalRecord> {
 }
 
 impl WalRecordView<'_> {
+    pub(super) fn into_owned_from(self, source: &Bytes) -> MidgeResult<WalRecord> {
+        let mut record = WalRecord {
+            cf_id: self.cf_id,
+            op: self.op,
+            key: Bytes::copy_from_slice(self.key),
+            value: None,
+            seq: self.seq,
+            expiration: self.expiration,
+            range_end: self.range_end.map(Bytes::copy_from_slice),
+            txn_id: self.txn_id,
+        };
+        record.value = match (self.op, self.compression, self.value) {
+            (WalOpKind::TxnBatch, None, Some(raw)) => Some(source.slice_ref(raw)),
+            (_, compression, Some(raw)) => Some(cntryl_midge_core::codec::decompress_wal_value(
+                raw,
+                compression,
+            )?),
+            (_, _, None) => None,
+        };
+        Ok(record)
+    }
+
     /// Materialize fields without retaining the encoded frame's backing buffer.
     pub(super) fn into_owned(self) -> MidgeResult<WalRecord> {
         let value = self
@@ -797,6 +819,37 @@ pub(crate) fn decode_txn_batch_payload_bounded(
         )));
     }
     decode_txn_batch_payload(outer_record, payload)
+}
+
+/// Stream one validated member at a time, with the sequence and family
+/// checks shared by validation and the bounded recovery spool.
+pub(super) fn visit_txn_batch(
+    outer_record: &WalRecord,
+    payload: &[u8],
+    admit: impl FnOnce(u64) -> MidgeResult<()>,
+    mut visit: impl FnMut(TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let (header, mut input) = decode_txn_batch_header(outer_record, payload)?;
+    admit(header.begin_seq)?;
+    if header.op_count > input.len() / TXN_BATCH_RECORD_MIN_LEN {
+        return Err(corruption(
+            "transaction batch payload op_count exceeds remaining bytes",
+        ));
+    }
+    for index in 0..header.op_count {
+        let member = decode_txn_batch_record(&mut input, header.begin_seq, index)?;
+        if member.cf_id != outer_record.cf_id {
+            return Err(corruption(format!(
+                "transaction batch member at sequence {} belongs to column family {}, not the transaction's {}",
+                member.seq, member.cf_id, outer_record.cf_id
+            )));
+        }
+        visit(member)?;
+    }
+    if !input.is_empty() {
+        return Err(corruption("transaction batch payload has trailing bytes"));
+    }
+    Ok(())
 }
 
 fn decode_txn_batch_header<'a>(

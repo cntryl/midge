@@ -510,7 +510,8 @@ impl MetadataPublicationLock {
             registry.selected_terminal = None;
         }
         restore_owned_terminal_receipts(&mut registry, manifest.edit_checkpoint_id);
-        let covers = coverage_witnesses(&registry, &manifest, &publication_intents)?;
+        let covers =
+            coverage_witnesses(&registry, &manifest, &publication_intents, self, deadline)?;
         let proof = MetadataCutProof {
             writer_epoch: epoch,
             session: registry.session.clone(),
@@ -621,10 +622,7 @@ impl MetadataPublicationLock {
                     "metadata capture workspace overflows address space".into(),
                 )
             })?;
-        let pool = self.capture_memory.get_or_init(|| {
-            ResourceBudget::new(crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT)
-                .with_contention_errors()
-        });
+        let pool = self.capture_memory();
         if admitted > pool.limit() {
             return pool
                 .reserve(admitted, "owned metadata capture and decoder workspace")
@@ -729,13 +727,19 @@ fn coverage_witnesses(
     registry: &CutRegistry,
     manifest: &Manifest,
     intents: &PublicationIntentBoundary,
+    lock: &MetadataPublicationLock,
+    deadline: &OperationDeadline,
 ) -> MidgeResult<Vec<CutWitness>> {
+    use crate::runtime::hybrid_persistence::metadata_snapshot::ManifestSuccessor;
+
+    let mut prior_cuts = registry.owned.iter().filter_map(Weak::upgrade).peekable();
+    if prior_cuts.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let successor = ManifestSuccessor::new(manifest, lock, deadline)?;
     let mut witnesses = Vec::new();
-    for prior in registry.owned.iter().filter_map(Weak::upgrade) {
-        crate::runtime::hybrid_persistence::metadata_snapshot::validate_manifest_successor(
-            manifest,
-            &prior.manifest,
-        )?;
+    for prior in prior_cuts {
+        successor.validate(&prior.manifest)?;
         for digest in &prior.publication_intents.all {
             if !intents.all.contains(digest)
                 && registry

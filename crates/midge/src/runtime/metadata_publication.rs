@@ -34,6 +34,17 @@ impl MetadataPublicationLock {
     ) {
         let _ = self.capture_memory.set(memory.with_contention_errors());
     }
+
+    pub(crate) fn capture_memory(
+        &self,
+    ) -> &cntryl_midge_core::common::resource_budget::ResourceBudget {
+        use cntryl_midge_core::common::resource_budget::ResourceBudget;
+
+        self.capture_memory.get_or_init(|| {
+            ResourceBudget::new(crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT)
+                .with_contention_errors()
+        })
+    }
     #[cfg(test)]
     pub(crate) fn capture_contention(&self, error: &cntryl_midge_core::common::MidgeError) -> bool {
         cntryl_midge_core::common::resource_budget::ResourceContention::from_error(error)

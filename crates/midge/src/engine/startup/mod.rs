@@ -55,7 +55,7 @@ struct RuntimeStorageMaterialization {
     /// The disk cache of remote SST ranges, so a recovery path that rebuilds
     /// the SST read view keeps serving from it (#938).
     remote_block_cache: Option<Arc<cntryl_midge_storage::remote_block_cache::RemoteBlockCache>>,
-    streaming_wal: Option<streaming_recovery::CloudReplay>,
+    streaming_wal: Option<streaming_recovery::StartupWalReplay>,
 }
 
 struct RuntimeRecoveryMaterialization {

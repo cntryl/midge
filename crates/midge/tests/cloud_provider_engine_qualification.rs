@@ -9,6 +9,10 @@ pub mod crash;
 mod streamed_cloud_compaction_crash;
 
 #[cfg(feature = "failpoints")]
+#[path = "cloud_provider_engine_qualification/downsized_wal.rs"]
+mod downsized_wal;
+
+#[cfg(feature = "failpoints")]
 use cntryl_midge::MidgeError;
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudStorageTopology, ColumnFamilyHandle,

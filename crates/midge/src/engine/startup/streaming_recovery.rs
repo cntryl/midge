@@ -1,4 +1,4 @@
-//! Incremental cloud WAL replay through the engine's durable flush protocol.
+//! Incremental WAL replay through the engine's durable flush protocol.
 
 use super::RuntimeStorageMaterialization;
 use crate::runtime::actors::flush::{
@@ -10,7 +10,8 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::ReadFs;
 use cntryl_midge_durability::metadata::accounting::Origin;
 use cntryl_midge_durability::wal::recovery::streaming::{
-    replay_wal_with_options, ReplayOptions, StreamingReplayLimits,
+    replay_wal_with_options, ReplayCheckpoint, ReplayCheckpointKind, ReplayOptions, ReplayScratch,
+    StreamingReplayLimits,
 };
 use cntryl_midge_table::memtable::SkipListMemtable;
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ mod names;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct CloudReplay {
+pub(super) struct StartupWalReplay {
     pub fs: Arc<dyn ReadFs>,
     /// The planned WAL files in `fs`, in replay order.
     pub segments: cntryl_midge_durability::wal::recovery::ReplaySegments,
@@ -29,6 +30,13 @@ pub(super) struct CloudReplay {
     pub sequence_floor: u64,
     pub scope: Option<cntryl_midge_core::common::DeadlineScope>,
     pub substituted_wal: Option<SubstitutedWal>,
+    pub local: Option<LocalReplay>,
+}
+
+pub(super) struct LocalReplay {
+    fs: Arc<dyn cntryl_midge_core::io::Fs>,
+    fence: crate::runtime::wal_history::WalHistoryFence,
+    scratch_limit: u64,
 }
 
 /// A damaged catalog suffix replayed through verified local members. Its
@@ -63,7 +71,33 @@ impl SubstitutedWal {
     }
 }
 
-impl CloudReplay {
+impl StartupWalReplay {
+    pub(super) fn local(
+        opts: &super::super::OpenOptions,
+        state: &crate::runtime::RuntimeState,
+        fence: crate::runtime::wal_history::WalHistoryFence,
+    ) -> Self {
+        use cntryl_midge_durability::wal::{recovery::ReplaySegments, segment_file_name, WAL_DIR};
+
+        let fs = cntryl_midge_core::io::subdirectory(Arc::clone(&state.fs), WAL_DIR);
+        let segments = ReplaySegments::from_ledger(state.wal.history.ledger(), |id| {
+            cntryl_midge_core::io::FsPath::new(segment_file_name(id))
+        });
+        Self {
+            fs: fs.clone(),
+            segments,
+            limits: Self::limits(opts),
+            sequence_floor: 0,
+            scope: state.startup_scope.clone(),
+            substituted_wal: None,
+            local: Some(LocalReplay {
+                fs,
+                fence,
+                scratch_limit: opts.local_storage_budget_bytes(),
+            }),
+        }
+    }
+
     pub(super) fn read_window(
         opts: &super::super::OpenOptions,
         limits: StreamingReplayLimits,
@@ -82,16 +116,46 @@ impl CloudReplay {
             .saturating_add(cntryl_midge_table::memtable::size_bound::FIXED_SST_BYTES)
             .min(hard_limit);
         StreamingReplayLimits {
-            max_frame_bytes: (opts.memory_budget_bytes() / 16).min(hard_limit),
-            max_pending_txn_bytes: (opts.memory_budget_bytes() / 16).min(hard_limit),
+            max_frame_bytes: (opts.memory_budget_bytes() / 4)
+                .min(cntryl_midge_durability::wal::frame::WAL_MAX_RECORD_LEN),
+            max_pending_txn_bytes: (opts.memory_budget_bytes() / 4)
+                .min(cntryl_midge_durability::wal::frame::WAL_MAX_VALUE_LEN)
+                .saturating_add(4096),
             max_memtable_encoded_bytes: hard_limit,
             target_memtable_encoded_bytes: target,
         }
     }
 
+    pub(super) fn writer_max_txn_bytes(opts: &super::super::OpenOptions) -> usize {
+        let disk_window =
+            usize::try_from(opts.local_storage_budget_bytes() / 2).unwrap_or(usize::MAX);
+        (opts.memory_budget_bytes() / 16).min(disk_window)
+    }
+
     pub(super) fn replay(
         mut self,
         materialized: &mut RuntimeStorageMaterialization,
+    ) -> MidgeResult<()> {
+        self.admit_checkpoint_window(materialized)?;
+        let mut writer = ReplayCheckpointWriter::new(materialized, self.limits)?;
+        let mut memtables = HashMap::new();
+        let replay = self.replay_segments(materialized, &mut writer, &mut memtables);
+        // Accepted worker work stays owned while the startup worker holds its lease.
+        let recovery = replay.and_then(|stats| {
+            self.settle_recovery(materialized, &mut writer, &mut memtables, &stats)?;
+            Ok(stats)
+        });
+        #[cfg(any(test, feature = "failpoints"))]
+        super::test_control::actor_join_started();
+        let shutdown = writer.actor.shutdown_and_join();
+        let stats = recovery?;
+        shutdown?;
+        self.install_recovered_tables(materialized, &stats, memtables)
+    }
+
+    fn admit_checkpoint_window(
+        &mut self,
+        materialized: &RuntimeStorageMaterialization,
     ) -> MidgeResult<()> {
         if let Some(storage) = &materialized.runtime_config.hybrid_storage {
             self.limits.max_memtable_encoded_bytes = self.limits.max_memtable_encoded_bytes.min(
@@ -107,6 +171,15 @@ impl CloudReplay {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn replay_segments(
+        &self,
+        materialized: &mut RuntimeStorageMaterialization,
+        writer: &mut ReplayCheckpointWriter,
+        memtables: &mut HashMap<u32, Arc<SkipListMemtable>>,
+    ) -> MidgeResult<cntryl_midge_durability::wal::recovery::RecoveryStats> {
         let policy = match materialized.state.recovery_policy() {
             cntryl_midge_durability::RecoveryPolicy::Strict => {
                 cntryl_midge_durability::wal::recovery::ReplayPolicy::Strict
@@ -120,74 +193,100 @@ impl CloudReplay {
             .scope
             .clone()
             .or_else(|| materialized.state.startup_scope.clone());
-        let (tx, rx) = crossbeam::channel::bounded(1);
-        let mut actor = FlushActor::new_with_memory_limit(
-            &materialized.state.fs,
-            false,
-            &materialized.runtime_config.compression_policy,
-            &tx,
-            materialized.runtime_config.flush_memory_limit,
-        )?;
-        let mut memtables = HashMap::new();
-        let mut names = names::Names::new(self.limits);
-        let replay_result = replay_wal_with_options(
+        let storage = materialized.runtime_config.hybrid_storage.clone();
+        let scratch_directory = materialized
+            .state
+            .fs
+            .host_addressing()
+            .map_or_else(std::env::temp_dir, |addressing| {
+                addressing.root.to_path_buf()
+            });
+        let local_reserved = std::cell::Cell::new(0_u64);
+        let local_limit = self.local.as_ref().map_or(0, |local| local.scratch_limit);
+        let admit = |bytes| {
+            if let Some(storage) = &storage {
+                storage.admit_local_scratch_bytes(bytes)
+            } else {
+                let next = local_reserved
+                    .get()
+                    .checked_add(bytes)
+                    .filter(|next| *next <= local_limit)
+                    .ok_or_else(|| {
+                        MidgeError::NoSpace(
+                            "local WAL recovery scratch exceeds its disk budget".into(),
+                        )
+                    })?;
+                local_reserved.set(next);
+                Ok(())
+            }
+        };
+        let release = |bytes| match storage.as_ref() {
+            Some(storage) => storage.release_local_scratch_bytes(bytes),
+            None => local_reserved.set(local_reserved.get() - bytes),
+        };
+        let scratch = ReplayScratch {
+            directory: &scratch_directory,
+            admit: &admit,
+            release: &release,
+        };
+        replay_wal_with_options(
             self.fs.as_ref(),
             &self.segments,
-            &mut memtables,
+            memtables,
             policy,
             self.limits,
             ReplayOptions {
                 scope: scope.as_ref(),
+                scratch: Some(scratch),
+                salvage_record_errors: self.local.is_some(),
                 ..ReplayOptions::new(
                     cntryl_midge_durability::wal::replay::ReplaySelection::Frontiers(&frontiers),
                 )
             },
-            &mut |tables, boundary| {
-                checkpoint(
-                    materialized,
-                    &mut actor,
-                    &rx,
-                    tables,
-                    &mut names,
-                    boundary.through_sequence,
-                )
-            },
-        );
-        // Accepted worker work stays owned while the outer startup worker holds its lease.
-        let recovery = (|| {
-            let stats = replay_result?;
-            // Planning sets aside what it finds unreadable and covers it with
-            // the sequence floor. A break only replay sees has neither, so
-            // do not seal and upload what follows it (#821).
-            if let Some(stop) = &stats.salvage_stop {
-                return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(format!(
-                    "cloud WAL replay stopped at segment {} after planning; salvage cannot set it aside",
-                    stop.segment
-                )));
-            }
-            if let Some(substitute) = &self.substituted_wal {
-                let boundary = stats.max_sequence.unwrap_or(0).max(self.sequence_floor);
-                checkpoint(
-                    materialized,
-                    &mut actor,
-                    &rx,
-                    &mut memtables,
-                    &mut names,
-                    boundary,
-                )?;
-                cntryl_midge_core::failpoints::fail_point!(
-                    "midge::startup::substituted_wal_after_checkpoint_before_catalog_retire"
-                );
-                substitute.retire_after_checkpoint(materialized, boundary)?;
-            }
-            Ok(stats)
-        })();
-        #[cfg(any(test, feature = "failpoints"))]
-        super::test_control::actor_join_started();
-        let shutdown = actor.shutdown_and_join();
-        let stats = recovery?;
-        shutdown?;
-        self.install_recovered_tables(materialized, &stats, memtables)
+            &mut |tables, boundary| writer.checkpoint(materialized, tables, boundary),
+        )
+    }
+
+    fn settle_recovery(
+        &mut self,
+        materialized: &mut RuntimeStorageMaterialization,
+        writer: &mut ReplayCheckpointWriter,
+        memtables: &mut HashMap<u32, Arc<SkipListMemtable>>,
+        stats: &cntryl_midge_durability::wal::recovery::RecoveryStats,
+    ) -> MidgeResult<()> {
+        if let Some(local) = &self.local {
+            self.sequence_floor = crate::runtime::RuntimeState::settle_local_wal_outcome(
+                local.fs.as_ref(),
+                &mut materialized.state.wal.history,
+                Some(&local.fence),
+                stats,
+            )?;
+            return Ok(());
+        }
+        // Cloud planning preserves a sequence floor for the history it sets
+        // aside. A break only replay sees has no such proof (#821).
+        if let Some(stop) = &stats.salvage_stop {
+            return Err(MidgeError::RecoveryFailed(format!(
+                "cloud WAL replay stopped at segment {} after planning; salvage cannot set it aside",
+                stop.segment
+            )));
+        }
+        if let Some(substitute) = &self.substituted_wal {
+            let boundary = stats.max_sequence.unwrap_or(0).max(self.sequence_floor);
+            writer.checkpoint(
+                materialized,
+                memtables,
+                ReplayCheckpoint {
+                    through_sequence: boundary,
+                    kind: ReplayCheckpointKind::Prefix,
+                },
+            )?;
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::startup::substituted_wal_after_checkpoint_before_catalog_retire"
+            );
+            substitute.retire_after_checkpoint(materialized, boundary)?;
+        }
+        Ok(())
     }
 
     fn install_recovered_tables(
@@ -217,6 +316,7 @@ impl CloudReplay {
         let recovery_stats = &mut runtime.recovery_stats;
         recovery_stats.wal_recovery_records_replayed = stats.record_count;
         recovery_stats.wal_recovery_bytes_replayed = stats.bytes;
+        runtime.record_recovery_metrics();
         if stats.had_corruption {
             runtime.mark_opened_in_salvage_mode();
             runtime.mark_persistence_anomaly();
@@ -237,6 +337,75 @@ impl CloudReplay {
         // installed cut; allocation alone never publishes it on an error path.
         runtime.applied_sequence = runtime.sequence;
         Ok(())
+    }
+}
+
+struct ReplayCheckpointWriter {
+    actor: FlushActor,
+    rx: crossbeam::channel::Receiver<FlushWorkerResult>,
+    names: names::Names,
+    parts: Vec<CheckpointPart>,
+}
+
+struct CheckpointPart {
+    file: cntryl_midge_durability::metadata::FileMeta,
+    memory: cntryl_midge_core::common::resource_budget::ResourceReservation,
+}
+
+impl ReplayCheckpointWriter {
+    fn new(
+        materialized: &RuntimeStorageMaterialization,
+        limits: StreamingReplayLimits,
+    ) -> MidgeResult<Self> {
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        let actor = FlushActor::new_with_memory_limit(
+            &materialized.state.fs,
+            false,
+            &materialized.runtime_config.compression_policy,
+            &tx,
+            materialized.runtime_config.flush_memory_limit,
+        )?;
+        Ok(Self {
+            actor,
+            rx,
+            names: names::Names::new(limits),
+            parts: Vec::new(),
+        })
+    }
+
+    fn checkpoint(
+        &mut self,
+        materialized: &mut RuntimeStorageMaterialization,
+        tables: &mut HashMap<u32, Arc<SkipListMemtable>>,
+        boundary: ReplayCheckpoint,
+    ) -> MidgeResult<()> {
+        let sequence = boundary.through_sequence;
+        match boundary.kind {
+            ReplayCheckpointKind::Prefix => checkpoint(
+                materialized,
+                &mut self.actor,
+                &self.rx,
+                tables,
+                &mut self.names,
+                sequence,
+            ),
+            ReplayCheckpointKind::Stage { cf_id } => stage_checkpoint_part(
+                materialized,
+                &mut self.actor,
+                &self.rx,
+                tables,
+                &mut self.names,
+                cf_id,
+                sequence,
+                &mut self.parts,
+            ),
+            ReplayCheckpointKind::Publish { cf_id } => publish_checkpoint_parts(
+                materialized,
+                cf_id,
+                sequence,
+                std::mem::take(&mut self.parts),
+            ),
+        }
     }
 }
 
@@ -345,6 +514,42 @@ fn checkpoint_family(
     names: &mut names::Names,
     through_sequence: u64,
 ) -> MidgeResult<()> {
+    let (build, sst_seq) = build_checkpoint_output(
+        materialized,
+        actor,
+        rx,
+        cf_id,
+        table,
+        names,
+        through_sequence,
+    )?;
+    let state = &materialized.state;
+    let accounting = state.metadata_accounting().clone();
+    let medium = state.metadata_medium();
+    let started = std::time::Instant::now();
+    let result = publish_checkpoint_output(materialized, actor, rx, build, sst_seq);
+    accounting.publication_attempt(Origin::Recovery, medium, started.elapsed(), result.is_err());
+    if let Ok(bytes) = &result {
+        accounting.flush_committed(Origin::Recovery, medium, *bytes, started.elapsed());
+    } else if actor.is_inflight() {
+        // A timed receive can return while accepted work remains owned.
+        // Do not claim this prefix is a complete publication observation.
+        accounting.invalidate_missing_publication_start();
+    }
+    result?;
+    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_checkpoint");
+    Ok(())
+}
+
+fn build_checkpoint_output(
+    materialized: &mut RuntimeStorageMaterialization,
+    actor: &mut FlushActor,
+    rx: &crossbeam::channel::Receiver<FlushWorkerResult>,
+    cf_id: u32,
+    table: Arc<SkipListMemtable>,
+    names: &mut names::Names,
+    through_sequence: u64,
+) -> MidgeResult<(FlushBuildOutput, u64)> {
     materialized
         .state
         .check_startup_scope("recovery checkpoint acceptance")?;
@@ -383,13 +588,7 @@ fn checkpoint_family(
         Ok(completion)
     })?;
     let file_meta = completion.result?;
-    let accounting = state.metadata_accounting().clone();
-    let medium = state.metadata_medium();
-    let started = std::time::Instant::now();
-    let result = publish_checkpoint_output(
-        materialized,
-        actor,
-        rx,
+    Ok((
         FlushBuildOutput {
             identity,
             staging_path: completion.staging_path,
@@ -397,18 +596,7 @@ fn checkpoint_family(
             reservation: completion.reservation,
         },
         sst_seq,
-    );
-    accounting.publication_attempt(Origin::Recovery, medium, started.elapsed(), result.is_err());
-    if let Ok(bytes) = &result {
-        accounting.flush_committed(Origin::Recovery, medium, *bytes, started.elapsed());
-    } else if actor.is_inflight() {
-        // A timed receive can return while accepted work remains owned.
-        // Do not claim this prefix is a complete publication observation.
-        accounting.invalidate_missing_publication_start();
-    }
-    result?;
-    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_checkpoint");
-    Ok(())
+    ))
 }
 
 fn publish_checkpoint_output(
@@ -418,7 +606,32 @@ fn publish_checkpoint_output(
     build: FlushBuildOutput,
     sst_seq: u64,
 ) -> MidgeResult<u64> {
-    let state = &mut materialized.state;
+    let (delta, reservation) = upload_checkpoint_output(materialized, actor, rx, build, sst_seq)?;
+    let cloud_metadata_published = commit_and_mirror_checkpoint(
+        &mut materialized.state,
+        &materialized.runtime_config,
+        actor,
+        rx,
+        &delta,
+        reservation,
+    )?;
+    super::timing::measure("recovery_checkpoint_installation", || {
+        install_checkpoint_output(materialized, &delta, reservation, cloud_metadata_published)
+    })?;
+    Ok(delta.file_meta.size_bytes)
+}
+
+fn upload_checkpoint_output(
+    materialized: &RuntimeStorageMaterialization,
+    actor: &mut FlushActor,
+    rx: &crossbeam::channel::Receiver<FlushWorkerResult>,
+    build: FlushBuildOutput,
+    sst_seq: u64,
+) -> MidgeResult<(
+    FlushPublicationDelta,
+    Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
+)> {
+    let state = &materialized.state;
     let config = &materialized.runtime_config;
     let identity = build.identity;
     let name = cntryl_midge_core::cloud_layout::file_name(identity.cf_id, 0, sst_seq);
@@ -454,17 +667,79 @@ fn publish_checkpoint_output(
     })?;
     let delta = completion.result?;
     actor.finish_pipeline(completion.identity.flush_id);
-    let cloud_metadata_published =
-        commit_and_mirror_checkpoint(state, config, actor, rx, &delta, completion.reservation)?;
-    super::timing::measure("recovery_checkpoint_installation", || {
-        install_checkpoint_output(
-            materialized,
-            &delta,
-            completion.reservation,
-            cloud_metadata_published,
-        )
+    Ok((delta, completion.reservation))
+}
+
+#[allow(clippy::too_many_arguments)] // A staged part has no authority outside its recovery checkpoint.
+fn stage_checkpoint_part(
+    materialized: &mut RuntimeStorageMaterialization,
+    actor: &mut FlushActor,
+    rx: &crossbeam::channel::Receiver<FlushWorkerResult>,
+    tables: &mut HashMap<u32, Arc<SkipListMemtable>>,
+    names: &mut names::Names,
+    cf_id: u32,
+    through_sequence: u64,
+    parts: &mut Vec<CheckpointPart>,
+) -> MidgeResult<()> {
+    let table = tables.remove(&cf_id).ok_or_else(|| {
+        MidgeError::Internal("recovery checkpoint partition has no memtable".into())
     })?;
-    Ok(delta.file_meta.size_bytes)
+    let (build, sst_seq) = build_checkpoint_output(
+        materialized,
+        actor,
+        rx,
+        cf_id,
+        table,
+        names,
+        through_sequence,
+    )?;
+    let (delta, reservation) = upload_checkpoint_output(materialized, actor, rx, build, sst_seq)?;
+    // The object receipt is already pinned by upload. Local working space can
+    // be released while the retained WAL remains authoritative.
+    let remote = materialized.runtime_config.hybrid_storage.is_some();
+    install_checkpoint_output(materialized, &delta, reservation, remote)?;
+    let metadata = &delta.file_meta;
+    let bytes = metadata
+        .name
+        .len()
+        .saturating_add(metadata.smallest_key.as_ref().map_or(0, Vec::len))
+        .saturating_add(metadata.largest_key.as_ref().map_or(0, Vec::len))
+        .saturating_add(size_of::<CheckpointPart>())
+        .saturating_mul(4);
+    let memory = materialized
+        .runtime_config
+        .metadata_publication_lock
+        .capture_memory()
+        .reserve(bytes, "staged WAL recovery SST metadata")?;
+    parts.push(CheckpointPart {
+        file: metadata.into(),
+        memory,
+    });
+    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_staging_checkpoint_part");
+    Ok(())
+}
+
+fn publish_checkpoint_parts(
+    materialized: &mut RuntimeStorageMaterialization,
+    cf_id: u32,
+    through_sequence: u64,
+    parts: Vec<CheckpointPart>,
+) -> MidgeResult<()> {
+    materialized
+        .state
+        .check_startup_scope("recovery checkpoint group commit")?;
+    validate_lease(&materialized.runtime_config)?;
+    let (files, held): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .map(|part| (part.file, part.memory))
+        .unzip();
+    materialized
+        .state
+        .commit_recovery_checkpoint_parts(cf_id, through_sequence, files)?;
+    mirror_checkpoint_manifest(materialized)?;
+    drop(held);
+    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_checkpoint");
+    Ok(())
 }
 
 fn commit_and_mirror_checkpoint(
@@ -542,7 +817,6 @@ fn reserve_sst_sequence(
         .check_startup_scope("recovery SST name reservation")?;
     validate_lease(&materialized.runtime_config)?;
     let state = &mut materialized.state;
-    let config = &materialized.runtime_config;
     let sst_seq = state
         .manifest
         .next_sst_seqs
@@ -560,6 +834,16 @@ fn reserve_sst_sequence(
         .manifest_store
         .save_snapshot_for(Origin::Recovery, &state.manifest)?;
     state.manifest.adopt_checkpoint(checkpoint);
+    mirror_checkpoint_manifest(materialized)?;
+    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_name_reservation");
+    tracing::info!(target: "midge::recovery", phase = "name_reservation", reserved_names = count,
+        "recovery SST names reserved durably");
+    Ok(sst_seq..next_seq)
+}
+
+fn mirror_checkpoint_manifest(materialized: &RuntimeStorageMaterialization) -> MidgeResult<()> {
+    let state = &materialized.state;
+    let config = &materialized.runtime_config;
     if let Some(cloud) = &materialized.cloud_metadata_storage_for_mirror {
         validate_lease(config)?;
         super::CloudStartupRecovery::mirror_cloud_metadata_within(
@@ -589,10 +873,7 @@ fn reserve_sst_sequence(
         )?;
         validate_lease(config)?;
     }
-    cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_name_reservation");
-    tracing::info!(target: "midge::recovery", phase = "name_reservation", reserved_names = count,
-        "recovery SST names reserved durably");
-    Ok(sst_seq..next_seq)
+    Ok(())
 }
 
 fn install_checkpoint_output(
