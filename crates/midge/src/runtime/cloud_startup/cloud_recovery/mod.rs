@@ -444,7 +444,7 @@ impl CloudStartupRecovery {
     /// Check every manifest SST against the object store by size alone.
     /// SST metadata and data blocks are checked when a reader requests them;
     /// ordinary startup must not scan or copy the object-store dataset.
-    #[cfg(any(test, feature = "internal-testing"))]
+    #[cfg(any(test, all(feature = "internal-testing", feature = "cloud-common")))]
     pub(crate) fn validate_manifest_ssts_in_store(
         state: &mut RuntimeState,
         store: &dyn cntryl_midge_storage::inventory::ObjectInventory,

@@ -219,6 +219,17 @@ impl EventLoop {
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
                 return;
             }
+            if !plan.input_files.iter().all(|name| {
+                self.state
+                    .manifest
+                    .files
+                    .iter()
+                    .any(|file| file.name == *name)
+            }) {
+                // A sibling can publish while this job waits for its name.
+                // Leave the reserved name unused and select from the new cut.
+                return;
+            }
             if !self.can_resume_reserved_compaction(&plan) {
                 self.actors
                     .cloud_coordinator
@@ -2116,6 +2127,7 @@ impl CompactionCoordinator {
     pub(super) fn complete_idle_compaction_waits(event_loop: &mut EventLoop, include_manual: bool) {
         Self::expire_manual_compaction_waiters(event_loop);
         if !include_manual
+            || event_loop.compaction_compute_owned()
             || !event_loop
                 .actors
                 .cloud_coordinator
