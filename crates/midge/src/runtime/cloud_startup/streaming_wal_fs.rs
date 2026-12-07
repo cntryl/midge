@@ -179,55 +179,6 @@ fn validate_buffer_size(bytes: usize) -> MidgeResult<()> {
     }
 }
 
-/// Check the catalog's complete-object proof while retaining only one chunk.
-pub(crate) fn validate_wal_source(
-    fs: &dyn ReadFs,
-    path: &FsPath,
-    expected_len: u64,
-    expected_crc: u32,
-    range_buffer_bytes: usize,
-) -> MidgeResult<()> {
-    validate_buffer_size(range_buffer_bytes)?;
-    let file = fs.open_read(path).map_err(FsError::into_midge)?;
-    if file.len().map_err(FsError::into_midge)? != expected_len {
-        return Err(MidgeError::Corruption(format!(
-            "WAL source {path} does not match catalog length {expected_len}"
-        )));
-    }
-    let mut offset = 0_u64;
-    let mut crc = 0;
-    let mut progress =
-        cntryl_midge_core::telemetry::recovery_progress::WorkProgress::new("crc_validation");
-    while offset < expected_len {
-        let length = (range_buffer_bytes as u64).min(expected_len - offset);
-        let bytes = read_exact_range(file.as_ref(), offset, length)?;
-        crc = crc32c::crc32c_append(crc, &bytes);
-        offset += length;
-        progress.completed(length, 0);
-    }
-    if file.len().map_err(FsError::into_midge)? != expected_len || crc != expected_crc {
-        return Err(MidgeError::Corruption(format!(
-            "WAL source {path} does not match its catalog content checksum"
-        )));
-    }
-    progress.finish();
-    Ok(())
-}
-
-fn read_exact_range(
-    file: &dyn cntryl_midge_core::io::ReadFile,
-    offset: u64,
-    length: u64,
-) -> MidgeResult<Bytes> {
-    let bytes = file.read_at(offset, length).map_err(FsError::into_midge)?;
-    if bytes.len() as u64 != length {
-        return Err(MidgeError::RecoveryFailed(
-            "WAL source changed or returned a truncated range".into(),
-        ));
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,47 +369,6 @@ mod tests {
                 .len,
             fixture.bytes.len() as u64
         );
-        Ok(())
-    }
-
-    #[test]
-    fn should_verify_complete_wal_catalog_checksum_with_bounded_reads() -> MidgeResult<()> {
-        // Arrange
-        let fixture = Fixture::new()?;
-        let crc = crc32c::crc32c(&fixture.bytes);
-
-        // Act
-        validate_wal_source(
-            fixture.source.as_ref(),
-            &fixture.path,
-            fixture.bytes.len() as u64,
-            crc,
-            1_024,
-        )?;
-        let incorrect_crc = validate_wal_source(
-            fixture.source.as_ref(),
-            &fixture.path,
-            fixture.bytes.len() as u64,
-            crc ^ 1,
-            1_024,
-        );
-        let incorrect_size = validate_wal_source(
-            fixture.source.as_ref(),
-            &fixture.path,
-            fixture.bytes.len() as u64 + 1,
-            crc,
-            1_024,
-        );
-
-        // Assert
-        assert!(matches!(incorrect_crc, Err(MidgeError::Corruption(_))));
-        assert!(matches!(incorrect_size, Err(MidgeError::Corruption(_))));
-        assert!(fixture
-            .backend
-            .ranges
-            .lock()
-            .iter()
-            .all(|(start, end)| end - start <= 1_024));
         Ok(())
     }
 

@@ -6,9 +6,9 @@ use cntryl_midge_core::io::{FsError, FsPath};
 use cntryl_midge_durability::lease::{
     CloudMetadataGeneration, CloudMetadataHead, LeaderStore, SharedGenerationId,
 };
-use cntryl_midge_durability::metadata::{files, Manifest, ManifestPersistence};
+use cntryl_midge_durability::metadata::{files, ColumnFamilyMeta, Manifest, ManifestPersistence};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -538,38 +538,89 @@ pub(super) fn capture_local_metadata(
     Ok(local)
 }
 
-pub(crate) fn validate_manifest_successor(
-    candidate: &Manifest,
-    committed: &Manifest,
-) -> MidgeResult<()> {
-    if candidate.edit_checkpoint_id < committed.edit_checkpoint_id {
-        return Err(MidgeError::Fenced(
-            "candidate shared manifest regresses the committed journal horizon".into(),
-        ));
+#[cfg(test)]
+thread_local! {
+    static FAMILY_ID_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct ManifestSuccessor<'a> {
+    candidate: &'a Manifest,
+    families: HashMap<u32, &'a ColumnFamilyMeta>,
+    scope: DeadlineScope,
+    _memory: ResourceReservation,
+}
+
+impl<'a> ManifestSuccessor<'a> {
+    pub(crate) fn new(
+        candidate: &'a Manifest,
+        lock: &crate::runtime::MetadataPublicationLock,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Self> {
+        let scope = DeadlineScope::new(*deadline);
+        scope.check("shared manifest family indexing")?;
+        let len = candidate.column_families.len();
+        // Allow for the hash table load factor, bucket rounding, and control bytes.
+        let bytes = if len == 0 {
+            0
+        } else {
+            len.checked_next_power_of_two()
+                .and_then(|buckets| {
+                    buckets.checked_mul(2 * size_of::<(u32, &ColumnFamilyMeta)>() + 2)
+                })
+                .and_then(|bytes| bytes.checked_add(128))
+                .ok_or_else(|| {
+                    MidgeError::ResourceLimit("family identity index size overflow".into())
+                })?
+        };
+        let memory = lock
+            .capture_memory()
+            .reserve(bytes, "shared manifest family identity index")?;
+        let mut families = HashMap::with_capacity(len);
+        for family in &candidate.column_families {
+            scope.check("shared manifest family indexing")?;
+            #[cfg(test)]
+            FAMILY_ID_WORK.set(FAMILY_ID_WORK.get() + 1);
+            families.entry(family.id).or_insert(family);
+        }
+        Ok(Self {
+            candidate,
+            families,
+            scope,
+            _memory: memory,
+        })
     }
-    candidate
-        .flush_frontiers()
-        .dominates(committed.flush_frontiers())
-        .map_err(|error| {
-            MidgeError::Fenced(format!(
-                "candidate shared manifest regresses committed family authority: {error}"
-            ))
-        })?;
-    for old in &committed.column_families {
-        let current = candidate
-            .column_families
-            .iter()
-            .find(|family| family.id == old.id)
-            .ok_or_else(|| {
-                MidgeError::Fenced("candidate shared manifest removes a family identity".into())
-            })?;
-        if current.name != old.name || current.created_at != old.created_at {
+
+    pub(crate) fn validate(&self, committed: &Manifest) -> MidgeResult<()> {
+        self.scope.check("shared manifest successor validation")?;
+        if self.candidate.edit_checkpoint_id < committed.edit_checkpoint_id {
             return Err(MidgeError::Fenced(
-                "candidate shared manifest replaces an existing family identity".into(),
+                "candidate shared manifest regresses the committed journal horizon".into(),
             ));
         }
+        self.candidate
+            .flush_frontiers()
+            .dominates(committed.flush_frontiers())
+            .map_err(|error| {
+                MidgeError::Fenced(format!(
+                    "candidate shared manifest regresses committed family authority: {error}"
+                ))
+            })?;
+        for old in &committed.column_families {
+            self.scope
+                .check("shared manifest family identity validation")?;
+            #[cfg(test)]
+            FAMILY_ID_WORK.set(FAMILY_ID_WORK.get() + 1);
+            let current = self.families.get(&old.id).ok_or_else(|| {
+                MidgeError::Fenced("candidate shared manifest removes a family identity".into())
+            })?;
+            if current.name != old.name || current.created_at != old.created_at {
+                return Err(MidgeError::Fenced(
+                    "candidate shared manifest replaces an existing family identity".into(),
+                ));
+            }
+        }
+        self.scope.check("shared manifest successor validation")
     }
-    Ok(())
 }
 
 fn verify_unchanged_publication(
@@ -929,8 +980,9 @@ fn validate_cached_successor(
     cached: Option<&MetadataMirrorCache>,
     old_bodies: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> MidgeResult<bool> {
+    let successor = ManifestSuccessor::new(candidate, context.publication_lock, context.deadline)?;
     if let Some(cached) = cached {
-        validate_manifest_successor(candidate, &cached.manifest)?;
+        successor.validate(&cached.manifest)?;
         Ok(cached.unchanged(local))
     } else {
         let committed = decode_generation_manifest(
@@ -938,7 +990,7 @@ fn validate_cached_successor(
             old_bodies.expect("uncached predecessor loaded"),
             context.deadline,
         )?;
-        validate_manifest_successor(candidate, &committed)?;
+        successor.validate(&committed)?;
         Ok(old_bodies == Some(local))
     }
 }

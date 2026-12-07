@@ -152,6 +152,11 @@ pub trait ReadFile: Send + Sync {
     /// Returns an error when the file length cannot be queried.
     fn len(&self) -> FsResult<u64>;
 
+    /// Whether this handle already fetches and retains adjacent read ranges.
+    fn has_read_ahead(&self) -> bool {
+        false
+    }
+
     /// Whether the file contains no bytes.
     ///
     /// # Errors

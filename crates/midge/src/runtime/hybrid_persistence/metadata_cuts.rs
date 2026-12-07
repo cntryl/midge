@@ -1,9 +1,7 @@
 //! Optimistic metadata publication of locally ordered, immutable control cuts.
 
 use super::format10_closure::finish_format10_stage;
-use super::metadata_snapshot::{
-    capture_local_metadata, validate_manifest_successor, MetadataMirrorCache,
-};
+use super::metadata_snapshot::{capture_local_metadata, ManifestSuccessor, MetadataMirrorCache};
 use super::{decode_generation_manifest, CloudMetadataMirrorContext};
 use crate::runtime::CapturedMetadataCut;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
@@ -58,6 +56,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
     } else {
         super::metadata_snapshot::decode_manifest_bodies(&local, context.deadline)?
     };
+    let successor = ManifestSuccessor::new(&candidate, context.publication_lock, context.deadline)?;
     let mut fresh = false;
     loop {
         validate_publication_authority(&context, &mut validate_lease)?;
@@ -68,7 +67,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
             return Ok(());
         }
         if let Some(cache) = &selected.cache {
-            validate_manifest_successor(&candidate, &cache.manifest)?;
+            successor.validate(&cache.manifest)?;
         }
         let (generation, publication_id) =
             stage_cut(&context, &local, &candidate, &selected, cut, format_10)?;

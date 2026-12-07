@@ -1,6 +1,111 @@
 use super::*;
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::FsError;
+use std::time::Duration;
+
+#[test]
+fn should_use_the_configured_maintenance_pool_on_format_10_reopen() -> MidgeResult<()> {
+    use crate::MemoryBudget;
+    use cntryl_midge_storage::cloud::MockCloudBackend;
+
+    // Arrange: select a valid immutable closure above the old 4 MiB limit.
+    const MIB: usize = 1024 * 1024;
+    let root = tempfile::tempdir()?;
+    let backend = Arc::new(MockCloudBackend::new());
+    let options = |cache, mib| {
+        OpenOptions::cloud_simulated(root.path().join(cache), "shared", "")
+            .object_store_for_testing(backend.clone())
+            .memory_budget(MemoryBudget::Bytes(mib * MIB))
+            .build()
+    };
+    let timeout = Duration::from_secs(30);
+    let seed = options("seed", 2_048)?;
+    crate::Engine::open(seed.clone())?.shutdown(timeout)?;
+    crate::Engine::upgrade_format_9(&seed, timeout)?;
+    publish_large_format_10_fixture(&seed, backend.clone(), 4 * MIB + 1, timeout)?;
+    let count_closure_uploads = || {
+        backend
+            .get_uploads()
+            .iter()
+            .filter(|(_, size)| *size > (4 * MIB) as u64)
+            .count()
+    };
+    let selected_uploads = count_closure_uploads();
+    assert!(selected_uploads > 0);
+
+    // Act: reopen with the configured maintenance budget.
+    let mut writer = crate::Engine::open(options("large", 2_048)?)?;
+
+    // Assert: an unchanged mirror still requires the pool.
+    assert_eq!(count_closure_uploads(), selected_uploads);
+    let family = writer.create_column_family("after_large_closure")?;
+    writer.shutdown(timeout)?;
+    let error = crate::Engine::open(options("small", 256)?)
+        .err()
+        .expect("the small maintenance pool cannot capture this closure");
+    assert!(
+        error.to_string().contains("owned metadata capture"),
+        "{error}"
+    );
+
+    let mut recovered = crate::Engine::open(options("fresh", 2_048)?)?;
+    assert_eq!(
+        recovered
+            .get_column_family("after_large_closure")
+            .expect("family published by the large-profile writer")
+            .id(),
+        family.id()
+    );
+    recovered.shutdown(timeout)
+}
+
+fn publish_large_format_10_fixture(
+    options: &OpenOptions,
+    backend: Arc<dyn cntryl_midge_storage::cloud::CloudBackend>,
+    intent_bytes: usize,
+    timeout: Duration,
+) -> MidgeResult<()> {
+    use crate::runtime::hybrid_persistence::{
+        mirror_control_metadata_within, CloudMetadataMirrorAuthority, CloudMetadataMirrorContext,
+    };
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, OperationDeadline};
+    use cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority;
+    use cntryl_midge_durability::metadata::{codec, files, Manifest};
+    use cntryl_midge_storage::cloud::CloudStorage;
+
+    let path = StartupStoragePath::resolve(options)?;
+    let lease = StartupLease::acquire(options, &path, 0)?;
+    let fixture = tempfile::tempdir()?;
+    let fs = cntryl_midge_core::io::real::test_root(fixture.path());
+    let manifest = codec::encode(codec::MANIFEST, &Manifest::default())?;
+    // Whitespace grows the valid JSON body while leaving intent authority empty.
+    let mut intents = vec![b' '; intent_bytes];
+    intents[..2].copy_from_slice(b"[]");
+    LocalMetadataAuthority::initialize(Arc::clone(&fs), "large-closure", &manifest, &intents)?;
+    std::fs::write(
+        fixture.path().join(files::FORMAT),
+        b"midge-format-version=10\n",
+    )?;
+    let lock = crate::runtime::MetadataPublicationLock::default();
+    lock.configure_capture_memory(ResourceBudget::new(options.compaction_memory_pool_size()));
+    let cloud = CloudStorage::new(backend, String::new());
+    let deadline = OperationDeadline::from_budget(timeout);
+    mirror_control_metadata_within(
+        CloudMetadataMirrorContext {
+            cloud: &cloud,
+            fs: fs.as_ref(),
+            publication_lock: &lock,
+            lock_wait_budget: timeout,
+            deadline: &deadline,
+            authority: CloudMetadataMirrorAuthority {
+                store: lease.leader_store.as_deref().expect("cloud leader store"),
+                holder_id: &lease.lease.holder_id(),
+                writer_epoch: lease.writer_epoch,
+            },
+        },
+        |_| lease.ensure_healthy("publishing the large FORMAT 10 fixture"),
+    )
+}
 
 #[test]
 fn should_make_new_database_root_chain_durable_before_startup_writes() -> MidgeResult<()> {

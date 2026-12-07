@@ -230,7 +230,7 @@ fn recover_cloud_wal(
             "hydrated metadata predates authoritative WAL retirement".into(),
         ));
     }
-    let limits = super::streaming_recovery::CloudReplay::limits(opts);
+    let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
     let wal_fence = lease.wal_history_fence(opts.storage_io_timeout())?;
     let cache = load_cloud_wal_history(storage_path, lease.writer_epoch, &wal_fence, scope)?;
     let ledger = match &cache {
@@ -255,7 +255,7 @@ fn recover_cloud_wal(
             catalog,
             opts.recovery_policy(),
             opts.storage_io_timeout(),
-            super::streaming_recovery::CloudReplay::read_window(opts, limits),
+            super::streaming_recovery::StartupWalReplay::read_window(opts, limits),
             limits,
             scope,
         )
@@ -987,6 +987,7 @@ impl RuntimeStorageMaterialization {
                 storage_path,
                 startup_lease,
                 cloud_runtime_policy,
+                memory,
                 scope,
             ),
         }
@@ -996,8 +997,11 @@ impl RuntimeStorageMaterialization {
         opts: &OpenOptions,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
+        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
+        let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
+        metadata_publication_lock.configure_capture_memory(memory.compaction.clone());
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -1021,6 +1025,7 @@ impl RuntimeStorageMaterialization {
             l0_compaction_trigger: opts.l0_compaction_trigger(),
             background_compaction: opts.background_compaction_enabled(),
             writer_epoch: startup_lease.writer_epoch,
+            metadata_publication_lock,
             lease_healthy: Some(startup_lease.runtime_lease_health()),
             lease_validity: startup_lease.lease_validity.clone(),
             leader_store: startup_lease.leader_store.clone(),
@@ -1101,7 +1106,7 @@ impl RuntimeStorageMaterialization {
             scope,
         )?;
 
-        let limits = super::streaming_recovery::CloudReplay::limits(opts);
+        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
         let (streaming, history) = recover_cloud_wal(
             opts,
             storage_path,
@@ -1144,8 +1149,10 @@ impl RuntimeStorageMaterialization {
             recovered_cloud_wal_segment_epochs: recovery_plan.remote_writer_epochs(),
             recovered_local_wal_segments: recovery_plan.local_max_sequences(),
             recovered_local_wal_segment_epochs: recovery_plan.local_writer_epochs(),
-            max_replayable_txn_bytes: Some(limits.max_replayable_txn_bytes()),
-            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, scope)
+            max_replayable_txn_bytes: Some(
+                super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts),
+            ),
+            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, memory, scope)
         };
 
         Ok(Self {
@@ -1155,7 +1162,7 @@ impl RuntimeStorageMaterialization {
             cloud_storage_for_restore: None,
             cloud_metadata_storage_for_mirror: Some(metadata_storage),
             remote_block_cache,
-            streaming_wal: Some(super::streaming_recovery::CloudReplay {
+            streaming_wal: Some(super::streaming_recovery::StartupWalReplay {
                 fs: streaming.fs,
                 segments: streaming.segments,
                 limits,
@@ -1165,6 +1172,7 @@ impl RuntimeStorageMaterialization {
                     &wal_catalog,
                 ),
                 scope: scope.cloned(),
+                local: None,
             }),
         })
     }
@@ -1272,7 +1280,7 @@ impl RuntimeStorageMaterialization {
             None,
             scope,
         )?;
-        let limits = super::streaming_recovery::CloudReplay::limits(opts);
+        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
         let (streaming, history) = recover_cloud_wal(
             opts,
             storage_path,
@@ -1315,8 +1323,10 @@ impl RuntimeStorageMaterialization {
             recovered_cloud_wal_segment_epochs: recovery_plan.remote_writer_epochs(),
             recovered_local_wal_segments: recovery_plan.local_max_sequences(),
             recovered_local_wal_segment_epochs: recovery_plan.local_writer_epochs(),
-            max_replayable_txn_bytes: Some(limits.max_replayable_txn_bytes()),
-            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, scope)
+            max_replayable_txn_bytes: Some(
+                super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts),
+            ),
+            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, memory, scope)
         };
 
         Ok(Self {
@@ -1326,7 +1336,7 @@ impl RuntimeStorageMaterialization {
             cloud_storage_for_restore: Some(sst_storage),
             cloud_metadata_storage_for_mirror: Some(metadata_storage),
             remote_block_cache,
-            streaming_wal: Some(super::streaming_recovery::CloudReplay {
+            streaming_wal: Some(super::streaming_recovery::StartupWalReplay {
                 fs: streaming.fs,
                 segments: streaming.segments,
                 limits,
@@ -1336,6 +1346,7 @@ impl RuntimeStorageMaterialization {
                     &wal_catalog,
                 ),
                 scope: scope.cloned(),
+                local: None,
             }),
         })
     }
@@ -1345,10 +1356,13 @@ impl RuntimeStorageMaterialization {
         storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
+        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let batch_config = opts.wal_batch_config().unwrap_or_default();
 
+        let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
+        metadata_publication_lock.configure_capture_memory(memory.compaction.clone());
         let runtime_config = crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -1378,40 +1392,45 @@ impl RuntimeStorageMaterialization {
             lease_validity: startup_lease.lease_validity.clone(),
             leader_store: startup_lease.leader_store.clone(),
             leader_holder_id: Some(startup_lease.lease.holder_id()),
+            metadata_publication_lock,
             ..Default::default()
         };
 
+        let wal_fence = if storage_path.memory_mode {
+            None
+        } else {
+            Some(startup_lease.wal_history_fence(opts.storage_io_timeout())?)
+        };
+        let recovery = if wal_fence.is_some() {
+            let prepared = match storage_path.prepared.as_deref() {
+                Some(crate::runtime::prepared_recovery::PreparedRecovery::Local {
+                    manifest,
+                    intents,
+                    ..
+                }) => Some((manifest.clone(), intents.clone())),
+                _ => None,
+            };
+            crate::runtime::state::RecoveryWal::DeferredLocal {
+                writer_epoch: startup_lease.writer_epoch,
+                prepared,
+            }
+        } else {
+            crate::runtime::state::RecoveryWal::Replay {
+                writer_epoch: startup_lease.writer_epoch,
+            }
+        };
+        let state =
+            initialize_startup_state(opts, storage_path, recovery, wal_fence.clone(), scope)?;
+        let streaming_wal = wal_fence
+            .map(|fence| super::streaming_recovery::StartupWalReplay::local(opts, &state, fence));
         Ok(Self {
-            state: initialize_startup_state(
-                opts,
-                storage_path,
-                match storage_path.prepared.as_deref() {
-                    Some(crate::runtime::prepared_recovery::PreparedRecovery::Local {
-                        manifest,
-                        intents,
-                        ..
-                    }) => crate::runtime::state::RecoveryWal::PreparedLocal {
-                        writer_epoch: startup_lease.writer_epoch,
-                        manifest: manifest.clone(),
-                        intents: intents.clone(),
-                    },
-                    _ => crate::runtime::state::RecoveryWal::Replay {
-                        writer_epoch: startup_lease.writer_epoch,
-                    },
-                },
-                if storage_path.memory_mode {
-                    None
-                } else {
-                    Some(startup_lease.wal_history_fence(opts.storage_io_timeout())?)
-                },
-                scope,
-            )?,
+            state,
             runtime_config,
             sst_inventory: None,
             cloud_storage_for_restore: None,
             cloud_metadata_storage_for_mirror: None,
             remote_block_cache: None,
-            streaming_wal: None,
+            streaming_wal,
         })
     }
 }

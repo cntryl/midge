@@ -7,6 +7,179 @@ use cntryl_midge_durability::wal::format::ChainLink;
 use cntryl_midge_durability::wal::planner::HistoryAction;
 use std::collections::BTreeSet;
 
+#[test]
+fn should_download_cold_wal_at_most_twice_when_heads_overlap() -> MidgeResult<()> {
+    // Arrange: several unretired objects and no local WAL history to reuse.
+    let mut fixture = Fixture::new()?;
+    let mut random = 0x4d69_6467_6540_3236_u64;
+    let value: Vec<u8> = (0..24 * 1024)
+        .map(|_| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random.to_le_bytes()[0]
+        })
+        .collect();
+    for id in 1..=6 {
+        fixture.publish(id, id, FIXTURE_EPOCH, &framed_wal(id, &value))?;
+    }
+    let catalog = fixture.catalog();
+    let retained_bytes: u64 = catalog.entries().iter().map(CatalogEntry::size_bytes).sum();
+    assert!(retained_bytes > 6 * 20 * 1024);
+    let local = cntryl_midge_core::io::real::test_root(fixture.directory.path().join("local"));
+    let evidence = Arc::new(ColdWalReadEvidence::default());
+    let remote: Arc<dyn StorageBackend> = Arc::new(CountedColdWal {
+        inner: Arc::clone(&fixture.cloud),
+        evidence: Arc::clone(&evidence),
+    });
+
+    // Act
+    let plan = StreamingCloudWalRecovery::build(
+        &local,
+        None,
+        &remote,
+        &catalog,
+        RecoveryPolicy::Strict,
+        Duration::from_secs(10),
+        4 * 1024,
+        limits(),
+    )?;
+    let mut memtables = std::collections::HashMap::new();
+    let replay = cntryl_midge_durability::wal::recovery::replay_wal_with_frontiers_within(
+        plan.fs.as_ref(),
+        &plan.segments,
+        &mut memtables,
+        ReplayPolicy::Strict,
+        &cntryl_midge_durability::metadata::frontiers::FlushFrontiers::default(),
+        None,
+    )?;
+
+    // Assert: the planner and replay both read complete, exact bodies.
+    assert_eq!(replay.record_count, 6);
+    assert_eq!(replay.max_sequence, Some(6));
+    assert_eq!(
+        memtables[&0].get(b"key")?.as_deref(),
+        Some(value.as_slice())
+    );
+    let downloaded = evidence.bytes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        downloaded,
+        2 * retained_bytes,
+        "retained WAL is {retained_bytes} bytes"
+    );
+    assert_eq!(*evidence.heads.lock(), 6);
+    assert!(evidence
+        .overlapped
+        .load(std::sync::atomic::Ordering::Relaxed));
+    Ok(())
+}
+
+#[test]
+fn should_reject_mismatched_catalog_proofs_when_the_wal_seal_is_valid() -> MidgeResult<()> {
+    for change_size in [false, true] {
+        // Arrange: the actual object is valid, with matching sealed identity.
+        let mut fixture = Fixture::new()?;
+        let (bytes, _) = cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(
+            1,
+            FIXTURE_EPOCH,
+            ChainLink::GENESIS,
+        )
+        .bytes(&framed_wal(1, b"acknowledged"))
+        .seal();
+        let footer = cntryl_midge_durability::wal::format::segment::sealed_footer(&bytes)?
+            .expect("fixture is sealed");
+        let mut catalog_body = bytes.clone();
+        if change_size {
+            catalog_body.push(0);
+        } else {
+            catalog_body[0] ^= 1;
+        }
+        let entry = CatalogEntry::describing(
+            &cntryl_midge_durability::wal::cloud_segment::SegmentValidation {
+                writer_epoch: FIXTURE_EPOCH,
+                prev: ChainLink::GENESIS,
+                facts: footer.sealed_facts(),
+            },
+            &catalog_body,
+        );
+        fixture.publish_entry(entry, &bytes)?;
+
+        // Act
+        let result = fixture.plan_only(RecoveryPolicy::Strict, limits());
+
+        // Assert: the catalog's independent full-object proof still matters.
+        let expected = if change_size {
+            "catalog length"
+        } else {
+            "catalog content checksum"
+        };
+        assert!(result
+            .err()
+            .expect("catalog mismatch")
+            .to_string()
+            .contains(expected));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ColdWalReadEvidence {
+    heads: parking_lot::Mutex<usize>,
+    next_head: parking_lot::Condvar,
+    overlapped: std::sync::atomic::AtomicBool,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+struct CountedColdWal {
+    inner: Arc<dyn StorageBackend>,
+    evidence: Arc<ColdWalReadEvidence>,
+}
+
+impl StorageBackend for CountedColdWal {
+    fn submit_range_head_request(
+        &self,
+        request: cntryl_midge_storage::StorageRequest,
+        callback: cntryl_midge_storage::StorageCallback,
+    ) {
+        let mut heads = self.evidence.heads.lock();
+        *heads += 1;
+        self.evidence.next_head.notify_one();
+        if *heads == 1 {
+            self.evidence.next_head.wait_while_for(
+                &mut heads,
+                |heads| *heads == 1,
+                Duration::from_secs(2),
+            );
+            self.evidence
+                .overlapped
+                .store(*heads > 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(heads);
+        self.inner.submit_range_head_request(request, callback);
+    }
+
+    fn submit_range_read_request(
+        &self,
+        request: cntryl_midge_storage::StorageRequest,
+        range: std::ops::Range<u64>,
+        callback: cntryl_midge_storage::RangeReadCallback,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.inner.submit_range_read_request(request, range, tx);
+        let result = rx.recv_timeout(Duration::from_secs(5)).expect("range read");
+        if let Ok(bytes) = &result {
+            self.evidence
+                .bytes
+                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = callback.send(result);
+    }
+
+    cntryl_midge_storage::forward_storage_backend!(inner;
+        submit_write_request, submit_delete_request, submit_head_request, submit_metadata_read_request,
+    );
+}
+
 /// The frame of a put at `sequence`: a segment body the fixture wraps.
 fn framed_wal(sequence: u64, value: &[u8]) -> Vec<u8> {
     let record = cntryl_midge_durability::wal::WalRecord::new(
@@ -1576,9 +1749,8 @@ impl StorageBackend for DelayedPlannerBackend {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         if completed == 2 {
-            // Admission of this second real HEAD proves the first segment's
-            // checksum and inspection finished. Expire the original budget
-            // here, rather than assuming two calibrated sleeps fit the runner.
+            // Hold one verified HEAD from the concurrent window until the
+            // original aggregate budget expires.
             while !self.deadline.is_expired() {
                 std::thread::sleep(self.deadline.remaining());
             }
@@ -1713,21 +1885,21 @@ fn assert_planner_aggregate_timeout(policy: RecoveryPolicy) {
     // a completed successful submission is not free aggregate time.
     let (result, evidence, deadline) = run_planner_with_expiring_second_head(&fixture, policy);
 
-    // Assert: Timeout is typed under both policies and stops before later
-    // segment admission, alias quarantine, remote deletion, or catalog changes.
+    // Assert: Timeout is typed under both policies. The HEAD pipeline does
+    // not grant authority to quarantine aliases, delete objects, or update the catalog.
     assert!(matches!(result, Err(MidgeError::Timeout(_))));
     assert!(deadline.is_expired());
     assert_eq!(
         evidence
             .successful_heads
             .load(std::sync::atomic::Ordering::Acquire),
-        2
+        4
     );
     assert_eq!(
         evidence
             .deliveries_before_expiry
             .load(std::sync::atomic::Ordering::Acquire),
-        1
+        3
     );
     assert_eq!(
         evidence

@@ -428,6 +428,46 @@ impl RuntimeState {
         self.commit_flush_publication_in_phase(publication, None)
     }
 
+    pub(crate) fn commit_recovery_checkpoint_parts(
+        &mut self,
+        cf_id: u32,
+        sequence: u64,
+        files: Vec<cntryl_midge_durability::metadata::FileMeta>,
+    ) -> MidgeResult<()> {
+        use cntryl_midge_durability::metadata::ManifestEdit;
+
+        self.ensure_metadata_current()?;
+        if files.iter().any(|file| file.cf_id != cf_id) {
+            return Err(cntryl_midge_core::MidgeError::Internal(
+                "recovery checkpoint spans multiple column families".into(),
+            ));
+        }
+        let mut edits = Vec::with_capacity(files.len() + 1);
+        edits.extend(files.into_iter().map(ManifestEdit::AddSst));
+        edits.push(ManifestEdit::AdvanceFlushFrontier {
+            cf_id,
+            freeze_sequence: sequence,
+        });
+        let batch = ManifestEdit::Batch(edits);
+        let prepared = self.manifest.prepare_edit(&batch)?;
+        match self.manifest_store.append_for(Origin::Recovery, &batch) {
+            Ok(edit_id) => {
+                prepared.commit();
+                self.manifest.note_applied_journal_edit(edit_id);
+            }
+            Err(error) => {
+                drop(prepared);
+                self.fence_metadata_until_reloaded();
+                return Err(error);
+            }
+        }
+        let checkpoint = self
+            .manifest_store
+            .save_snapshot_for(Origin::Recovery, &self.manifest)?;
+        self.manifest.adopt_checkpoint(checkpoint);
+        Ok(())
+    }
+
     pub(crate) fn commit_flush_manifest_retaining_intent(
         &mut self,
         publication: FlushManifestPublication<'_>,
