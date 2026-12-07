@@ -21,7 +21,7 @@ verify CI and CodeQL again on the resulting `main` commit before publishing.
 
 | Workflow | Evidence |
 | --- | --- |
-| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | The serial all-feature suite against a `sqrzl:latest` service; the job log records the image digest. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
+| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | Parallel jobs for unit tests and doctests, general integration tests, and native recovery plus WAL takeover. Each job runs tests serially against its own `sqrzl:latest` service and logs the image digest. |
 | [Fuzz Qualification](../../.github/workflows/qualification-fuzz.yml) | Preserved inputs replay, bounded runs of every registered target, and a five-minute engine differential campaign with AddressSanitizer. |
 | [Package Qualification](../../.github/workflows/qualification-package.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
 
