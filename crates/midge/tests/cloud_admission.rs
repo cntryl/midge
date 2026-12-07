@@ -534,7 +534,9 @@ mod cloud_local_disk_admission {
 mod cloud_many_families {
     //! Shared staging must keep accepted work flushable across small column families.
 
-    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge::{
+        ColumnFamilyHandle, Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions,
+    };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -624,6 +626,47 @@ mod cloud_many_families {
             .collect()
     }
 
+    fn commit_after_reclaiming_wal(
+        engine: &Engine,
+        family: &ColumnFamilyHandle,
+        value: &[u8],
+        accepted: &[ColumnFamilyHandle],
+    ) {
+        let mut retry_deadline = None;
+        loop {
+            let mut tx = engine
+                .begin_tx(family.id(), TransactionMode::ReadWrite)
+                .expect("transaction");
+            tx.put(b"key".to_vec(), value.to_vec(), None).expect("put");
+            let error = match tx.commit(WriteOptions::cloud_strict()) {
+                Ok(()) => return,
+                Err(error @ (MidgeError::NoSpace(_) | MidgeError::WriteStall(_))) => error,
+                Err(error) => panic!("cloud commit: {error}"),
+            };
+            let deadline = *retry_deadline.get_or_insert_with(|| {
+                for family in accepted {
+                    engine
+                        .flush_cf(family)
+                        .expect("accepted work must retain flush capacity");
+                }
+                Instant::now() + Duration::from_secs(10)
+            });
+            if Instant::now() >= deadline {
+                let storage = engine
+                    .metrics()
+                    .get_runtime_metrics()
+                    .unwrap()
+                    .local_storage;
+                panic!(
+                    "family {} remained blocked after flushing accepted work: {error}, {storage:?}",
+                    family.id()
+                );
+            }
+            // WAL retirement can return capacity after the flush acknowledgement.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
         // Arrange
@@ -702,31 +745,7 @@ mod cloud_many_families {
 
         // Act
         for (index, (family, value)) in families.iter().zip(&values).enumerate() {
-            let mut committed = false;
-            for _ in 0..3 {
-                let mut tx = engine
-                    .begin_tx(family.id(), TransactionMode::ReadWrite)
-                    .expect("transaction");
-                tx.put(b"key".to_vec(), value.clone(), None).expect("put");
-                match tx.commit(WriteOptions::cloud_strict()) {
-                    Ok(()) => {
-                        committed = true;
-                        break;
-                    }
-                    Err(MidgeError::NoSpace(_) | MidgeError::WriteStall(_)) => {
-                        for accepted in &families[..index] {
-                            engine
-                                .flush_cf(accepted)
-                                .expect("accepted work must retain flush capacity");
-                        }
-                    }
-                    Err(error) => panic!("cloud commit: {error}"),
-                }
-            }
-            assert!(
-                committed,
-                "family {index} must make progress after flushing accepted work"
-            );
+            commit_after_reclaiming_wal(&engine, family, value, &families[..index]);
             let observed_bytes = working_bytes(directory.path());
             if observed_bytes > limit {
                 // WAL retirement can return space to a flush while an
