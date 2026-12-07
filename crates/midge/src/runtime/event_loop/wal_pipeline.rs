@@ -566,7 +566,13 @@ impl EventLoop {
         let io = group.io.as_ref().expect("pending WAL stage");
         let completion = io.poll();
         if !group.failed && io.deadline().is_expired() {
-            let error = MidgeError::OutcomeUnknown("WAL commit receipt expired; admitted storage effects remain owned until completion".into());
+            let stage = match group.transition {
+                GroupTransition::Strict { .. } => "strict WAL synchronization",
+                GroupTransition::CloudAppend(_) => "CloudAsync WAL append receipt",
+            };
+            let error = MidgeError::OutcomeUnknown(format!(
+                "{stage} expired; admitted storage effects remain owned until completion"
+            ));
             self.fence_wal_transition(&error, None);
             self.fail_coalesced_transaction_responses(&group.batch, &error);
             let deferred = std::mem::take(&mut self.pipeline.wal_commits.deferred);

@@ -36,6 +36,9 @@ impl WalActor {
             ));
         }
         self.preflight_prepared_group(state, prepared)?;
+        // Some leader stores validate before admission and delegate only the
+        // local physical write boundary to the writer thread.
+        self.validate_writer_admission(state)?;
         self.begin_sequenced_group_append(state, prepared, ticket.operation_id(), None, false)
     }
 
