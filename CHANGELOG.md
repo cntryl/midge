@@ -32,8 +32,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   (#1227).
 - Refresh compatible Rust dependencies, including Serde JSON and Hyper, and
   share one OpenTelemetry requirement across the engine and core crates.
-- Run cloud qualification across three parallel jobs with independent Sqrzl
-  services.
+- Run provider contracts, Sqrzl discovery, and native recovery in parallel.
+  CI runs the workspace suite on both Linux architectures, and Package
+  Qualification exercises the opt-in telemetry and CLI allocator.
 
 ### Compatibility and rollback
 

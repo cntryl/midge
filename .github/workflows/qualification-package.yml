@@ -58,10 +58,16 @@ jobs:
           ! grep '^fail v' "$RUNNER_TEMP/dependencies.txt"
       - name: Release build
         run: cargo build --locked --release
-      - name: Verify the quick start and database compatibility
-        run: |
-          cargo run --locked --example documented_quick_start
-          cargo test --locked --test verification_cli
+      - name: Run the documented quick start
+        run: cargo run --locked --example documented_quick_start
+      - name: Test OpenTelemetry and the optional CLI allocator
+        run: >-
+          cargo test --locked -p cntryl-midge --features otel,failpoints,alloc-mimalloc
+          --test otel --test verification_cli -- --test-threads=1
+      - name: Verify public spans with OpenTelemetry enabled
+        run: >-
+          cargo test --locked -p cntryl-midge --features otel,failpoints,alloc-mimalloc
+          --test observability spans:: -- --test-threads=1
       - name: Verify workspace packages
         run: cargo package --workspace --locked
       - uses: actions/upload-artifact@v7

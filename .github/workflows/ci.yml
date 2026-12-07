@@ -49,9 +49,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic
 
-      - name: Check
-        run: cargo check --locked --workspace --all-targets --all-features
-
   workspace-tests:
     name: Workspace tests (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}

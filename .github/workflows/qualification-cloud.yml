@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, integration, recovery]
+        suite: [providers, discovery, recovery]
 
     services:
       sqrzl:
@@ -46,7 +46,6 @@ jobs:
 
     env:
       CARGO_INCREMENTAL: "0"
-      MIDGE_DISCOVERY_PROFILE: sqrzl
       SQRZL_SECRET_ACCESS_KEY: easy-peasy
 
     steps:
@@ -60,38 +59,28 @@ jobs:
           shared-key: qualification-cloud-${{ matrix.suite }}
 
       # Keep failpoint tests serial within each runner. Each runner has its own Sqrzl.
-      - name: Unit tests
-        if: matrix.suite == 'unit'
-        run: cargo test --locked --workspace --all-features --lib --bins -- --test-threads=1
+      - name: Provider contracts
+        if: matrix.suite == 'providers'
+        run: >-
+          cargo test --locked -p cntryl-midge-storage --all-features
+          --lib providers::qualification:: -- --test-threads=1
 
-      - name: Doctests
-        if: matrix.suite == 'unit'
-        run: cargo test --locked --workspace --all-features --doc -- --test-threads=1
-
-      - name: Build examples
-        if: matrix.suite == 'unit'
-        run: cargo build --locked --workspace --all-features --examples
-
-      - name: Integration tests
-        if: matrix.suite == 'integration'
-        shell: bash
-        run: |
-          targets=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '
-            [.packages[].targets[] | select(.kind == ["test"] and .test)
-              | .name | select(. != "cloud_provider_engine_qualification")]
-            | unique[]
-          ')
-          args=()
-          while IFS= read -r target; do
-            args+=(--test "$target")
-          done <<< "$targets"
-          cargo test --locked --workspace --all-features "${args[@]}" -- --test-threads=1
+      - name: Sqrzl discovery histories
+        if: matrix.suite == 'discovery'
+        env:
+          MIDGE_DISCOVERY_PROFILE: sqrzl
+        run: >-
+          cargo test --locked -p cntryl-midge --all-features --test discovery_model
+          should_match_transaction_oracle_when_replaying_histories -- --exact --test-threads=1
 
       - name: Native cloud recovery
         if: matrix.suite == 'recovery'
-        run: cargo test --locked --workspace --all-features --test cloud_provider_engine_qualification -- --test-threads=1
+        run: cargo test --locked -p cntryl-midge --all-features --test cloud_provider_engine_qualification -- --test-threads=1
 
       # fault_injection is test = false, so run its cloud takeover regression explicitly.
       - name: Cloud WAL takeover
         if: matrix.suite == 'recovery'
-        run: cargo test --locked --test fault_injection --features failpoints,sqrzl-tests wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache -- --exact --test-threads=1
+        run: >-
+          cargo test --locked --test fault_injection --features failpoints,sqrzl-tests
+          wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache
+          -- --exact --test-threads=1
