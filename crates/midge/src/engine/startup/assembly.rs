@@ -128,6 +128,8 @@ impl FacadeAssembly {
         let transaction_memory_pool = Arc::new(
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
                 started.memory.transactions.clone(),
+                started.memory.transaction_spill.clone(),
+                opts.local_storage_budget_bytes(),
             ),
         );
         #[cfg(feature = "otel")]

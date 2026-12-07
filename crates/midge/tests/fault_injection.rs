@@ -13617,7 +13617,7 @@ mod transaction_spill_hardening {
     const CHILD_REACHED_SPILL_MARKER: &str = "spill-child-ready";
 
     #[test]
-    fn should_bound_shared_resident_bytes_when_two_transactions_pressure_one_pool() {
+    fn should_batch_spill_when_two_transactions_pressure_the_shared_resident_pool() {
         // Arrange
         let temp = TempDir::new().expect("temp dir");
         let mut engine = open_local(temp.path(), SMALL_POOL_BYTES);
@@ -13636,9 +13636,20 @@ mod transaction_spill_hardening {
         second
             .put(b"second".to_vec(), vec![b'b'; VALUE_BYTES], None)
             .expect("put second value");
+        let before_full_batch = spill_files(temp.path());
+        let staged = engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .memory_budget
+            .unwrap();
+        second
+            .put(b"tail".to_vec(), vec![b'c'; VALUE_BYTES], None)
+            .expect("fill the spill staging allowance");
         let spills = spill_files(temp.path());
         let first_value = first.get(b"first").expect("read first intent");
         let second_value = second.get(b"second").expect("read second intent");
+        let tail_value = second.get(b"tail").expect("read staged tail");
         first.rollback().expect("rollback first transaction");
         second.rollback().expect("rollback second transaction");
         engine
@@ -13646,12 +13657,15 @@ mod transaction_spill_hardening {
             .expect("shutdown engine");
 
         // Assert
+        assert!(before_full_batch.is_empty());
+        assert!((SMALL_POOL_BYTES..2 * SMALL_POOL_BYTES).contains(&staged.transaction_bytes));
         assert!(
             !spills.is_empty(),
-            "two individually under-cap transactions must share one bounded pool and spill"
+            "a full staging batch must become a physical run"
         );
-        assert_eq!(first_value.as_ref().map(Bytes::len), Some(VALUE_BYTES));
-        assert_eq!(second_value.as_ref().map(Bytes::len), Some(VALUE_BYTES));
+        assert_eq!(first_value.unwrap().as_ref(), vec![b'a'; VALUE_BYTES]);
+        assert_eq!(second_value.unwrap().as_ref(), vec![b'b'; VALUE_BYTES]);
+        assert_eq!(tail_value.unwrap().as_ref(), vec![b'c'; VALUE_BYTES]);
     }
 
     #[test]

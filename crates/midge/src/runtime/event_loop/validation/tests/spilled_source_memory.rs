@@ -32,8 +32,8 @@ fn should_keep_owned_large_spill_tail_charged_to_original_transaction_pool() -> 
         ttl_seconds: None,
         insert_only: true,
     })?;
+    assert!(intents.has_spills());
     let source = intents.take_source();
-    assert!(source.retained_memory_bytes() > 8 * 1024 * 1024);
     let checked = SpilledTransactionRequest {
         request_id: 946_080,
         source,

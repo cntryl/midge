@@ -25,8 +25,7 @@ use format::{
     reset_sparse_index_decodes, sparse_index_decodes, write_run, write_run_with_budget, RunFile,
 };
 use format::{
-    lookup_run_key, lookup_run_points, remove_run, write_run_with_reader_cache, RunHeader,
-    RunReader,
+    lookup_run_key, lookup_run_points, write_run_with_reader_cache, RunHeader, RunReader,
 };
 #[cfg(test)]
 use range::read_range_header;
@@ -37,8 +36,8 @@ pub(crate) use scan::{IntentEntry, IntentKeyScan};
 /// Spill runs live in this directory below the database root.
 const SPILL_DIR: &str = "txn";
 const RUN_MAGIC: &[u8; 8] = b"MDGTXN01";
-const RUN_VERSION: u32 = 2;
-const RUN_HEADER_LEN: usize = 48;
+const RUN_VERSION: u32 = 3;
+const RUN_HEADER_LEN: usize = 56;
 const SPARSE_INDEX_STRIDE: usize = 16;
 const MAX_FRAME_BYTES: usize = cntryl_midge_durability::wal::frame::WAL_MAX_RECORD_LEN;
 const RANGE_MAGIC: &[u8; 8] = b"MDGRNG01";
@@ -54,26 +53,44 @@ const MAX_CACHED_SPILL_READERS: usize = 8;
 // freezing a run. Key/value bytes and the enum allocation itself are charged
 // separately below.
 const INTENT_ACCOUNTING_OVERHEAD: usize = 256;
-// Upper bound on intents buffered outside the pool once the pool is fully held
-// by other transactions. Without it every such write became its own run, which
-// meant two files per operation. The bound never exceeds the pool's own
-// capacity, so a zero-capacity pool still spills one operation at a time.
+/// The engine can retain this much spill staging while its resident pool is held.
+const MAX_SPILL_STAGING_BYTES: usize = 128 * 1024;
 
 /// One bounded pool shared by every transaction opened by an engine.
 #[derive(Debug)]
 pub(crate) struct TransactionMemoryPool {
     budget: ResourceBudget,
+    spill_memory: ResourceBudget,
+    spill_staging: ResourceBudget,
+    local_disk: SpillDiskBudget,
 }
 
 impl TransactionMemoryPool {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new(capacity: usize) -> Self {
-        Self::with_budget(ResourceBudget::new(capacity))
+        Self::with_budget(
+            ResourceBudget::new(capacity),
+            ResourceBudget::new(usize::MAX),
+            u64::MAX,
+        )
     }
 
-    pub(crate) fn with_budget(budget: ResourceBudget) -> Self {
-        Self { budget }
+    pub(crate) fn with_budget(
+        budget: ResourceBudget,
+        spill_memory: ResourceBudget,
+        disk_limit: u64,
+    ) -> Self {
+        let spill_staging = spill_memory.child(budget.limit().min(MAX_SPILL_STAGING_BYTES));
+        Self {
+            budget,
+            spill_memory,
+            spill_staging,
+            local_disk: SpillDiskBudget::Local(Arc::new(LocalSpillDiskBudget {
+                limit: disk_limit,
+                reserved: AtomicU64::new(0),
+            })),
+        }
     }
 
     #[cfg(feature = "otel")]
@@ -100,12 +117,21 @@ impl TransactionMemoryPool {
         bytes: usize,
         resource: &'static str,
     ) -> MidgeResult<()> {
-        if let Some(charge) = charge {
-            charge.resize(charge.bytes().saturating_add(bytes), resource)
-        } else {
-            *charge = Some(self.reserve(bytes, resource)?);
-            Ok(())
-        }
+        grow_reservation(&self.budget, charge, bytes, resource)
+    }
+}
+
+fn grow_reservation(
+    budget: &ResourceBudget,
+    charge: &mut Option<ResourceReservation>,
+    bytes: usize,
+    resource: &'static str,
+) -> MidgeResult<()> {
+    if let Some(charge) = charge {
+        charge.resize(charge.bytes().saturating_add(bytes), resource)
+    } else {
+        *charge = Some(budget.reserve(bytes, resource)?);
+        Ok(())
     }
 }
 
@@ -208,7 +234,8 @@ struct SpillRun {
     range_count: usize,
     pool: Arc<TransactionMemoryPool>,
     reader_cache: Arc<SpillReaderCache>,
-    _disk_charge: Option<Arc<SpillDiskCharge>>,
+    _disk_charge: SpillDiskCharge,
+    _descriptor_charge: ResourceReservation,
 }
 
 impl SpillRun {
@@ -254,10 +281,6 @@ impl SpillRun {
         self.with_reader(|reader| reader.sparse_start(target))
     }
 
-    fn sparse_chunks(&self) -> MidgeResult<Vec<(u64, u64)>> {
-        self.with_reader(RunReader::sparse_chunks)
-    }
-
     /// Release the run's handles and pooled index before its files are removed.
     fn close_reader(&self) {
         self.reader_cache.remove(&self.path);
@@ -265,7 +288,38 @@ impl SpillRun {
 }
 
 #[derive(Clone)]
-struct SpillDiskBudget(Arc<cntryl_midge_storage::HybridStorage>);
+enum SpillDiskBudget {
+    Cloud(Arc<cntryl_midge_storage::HybridStorage>),
+    Local(Arc<LocalSpillDiskBudget>),
+}
+
+struct LocalSpillDiskBudget {
+    limit: u64,
+    reserved: AtomicU64,
+}
+
+impl SpillDiskBudget {
+    fn admit(&self, bytes: u64) -> MidgeResult<()> {
+        match self {
+            Self::Cloud(storage) => storage.admit_local_scratch_bytes(bytes),
+            Self::Local(disk) => disk.reserved.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(bytes).filter(|total| *total <= disk.limit)
+            }).map(|_| ()).map_err(|current| MidgeError::NoSpace(format!(
+                "transaction spill needs {bytes} bytes with {current} of {} scratch bytes reserved", disk.limit
+            ))),
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        match self {
+            Self::Cloud(storage) => storage.release_local_scratch_bytes(bytes),
+            Self::Local(disk) => {
+                let previous = disk.reserved.fetch_sub(bytes, Ordering::AcqRel);
+                debug_assert!(previous >= bytes, "spill scratch reservation underflow");
+            }
+        }
+    }
+}
 
 impl std::fmt::Debug for SpillDiskBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,13 +366,13 @@ struct SpillDiskCharge {
     budget: SpillDiskBudget,
     bytes: u64,
     root: SpillRoot,
-    owned_paths: Arc<OwnedSpillPaths>,
+    owned_paths: OwnedSpillPaths,
 }
 
 impl Drop for SpillDiskCharge {
     fn drop(&mut self) {
         if self.owned_paths.remove_all(&*self.root) {
-            self.budget.0.release_local_scratch_bytes(self.bytes);
+            self.budget.release(self.bytes);
         }
     }
 }
@@ -339,6 +393,7 @@ pub(crate) struct TransactionWriteSet {
     resident: Vec<OrdinalOp>,
     resident_index: ResidentIndex,
     resident_charge: Option<ResourceReservation>,
+    resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
     #[cfg(feature = "otel")]
@@ -365,6 +420,7 @@ impl TransactionWriteSet {
             resident: Vec::new(),
             resident_index: ResidentIndex::default(),
             resident_charge: None,
+            resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
             #[cfg(feature = "otel")]
@@ -378,7 +434,7 @@ impl TransactionWriteSet {
         mut self,
         storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> Self {
-        self.disk_budget = storage.map(SpillDiskBudget);
+        self.disk_budget = storage.map(SpillDiskBudget::Cloud);
         self
     }
 
@@ -430,10 +486,18 @@ impl TransactionWriteSet {
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
-        if self
-            .pool
-            .grow(&mut self.resident_charge, bytes, "transaction write set")
-            .is_ok()
+        let resident_budget = if self.resident_from_spill_allowance {
+            &self.pool.spill_staging
+        } else {
+            &self.pool.budget
+        };
+        if grow_reservation(
+            resident_budget,
+            &mut self.resident_charge,
+            bytes,
+            "transaction write set",
+        )
+        .is_ok()
         {
             self.admit_resident(ordinal_op, bytes);
             return Ok(());
@@ -456,17 +520,48 @@ impl TransactionWriteSet {
             return Ok(());
         }
 
-        // Other transactions hold the whole pool. The pool is what bounds
-        // resident bytes across every transaction, so this write cannot stay in
-        // memory outside it however small the batch: with many transactions under
-        // pressure the overshoot would grow with their number. Freeze it as its
-        // own run instead.
-        let mut direct = vec![ordinal_op];
+        if bytes <= self.pool.spill_staging.limit() {
+            // Keep a short charged tail when another transaction holds the
+            // resident pool. Once full, it freezes as a single run.
+            match grow_reservation(
+                &self.pool.spill_staging,
+                &mut self.resident_charge,
+                bytes,
+                "transaction spill staging",
+            ) {
+                Ok(()) => {
+                    self.resident_from_spill_allowance = true;
+                    self.admit_resident(ordinal_op, bytes);
+                    return Ok(());
+                }
+                Err(error) if !self.is_empty() => return Err(error),
+                // A new writer can make progress with one direct spill while
+                // both pools are held. Further small writes require staging.
+                Err(_) => {}
+            }
+        }
+
+        self.spill_operation(&spill_root, ordinal_op, bytes)
+    }
+
+    fn spill_operation(
+        &mut self,
+        spill_root: &SpillRoot,
+        ordinal_op: OrdinalOp,
+        bytes: usize,
+    ) -> MidgeResult<()> {
+        // Stream an individual value to its own run with its input and
+        // temporary index workspace admitted.
+        let _direct_charge = self
+            .pool
+            .spill_memory
+            .reserve(bytes, "direct transaction spill operation")?;
+        let mut direct = [ordinal_op];
         let run = write_run_with_reader_cache(
-            &spill_root,
+            spill_root,
             self.txn_id,
             self.runs.len(),
-            direct.as_mut_slice(),
+            &mut direct,
             self.disk_budget.as_ref(),
             &self.pool,
             &self.reader_cache,
@@ -559,6 +654,7 @@ impl TransactionWriteSet {
             _resident: self.resident_charge.take(),
             _assertions: assertions,
         };
+        self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
         #[cfg(feature = "otel")]
         {
@@ -572,9 +668,10 @@ impl TransactionWriteSet {
         let source = TransactionOpSource {
             runs: std::mem::take(&mut self.runs),
             resident: std::mem::take(&mut self.resident),
-            resident_charge: self.resident_charge.take().map(Box::new),
+            _resident_charge: self.resident_charge.take().map(Box::new),
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
         };
+        self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
         source
     }
@@ -583,8 +680,6 @@ impl TransactionWriteSet {
         self.release_resident();
         for run in self.runs.drain(..) {
             run.close_reader();
-            remove_run(&*run.root, &run.path);
-            remove_run(&*run.root, &run.range_path);
         }
         self.next_ordinal = 0;
     }
@@ -593,6 +688,7 @@ impl TransactionWriteSet {
         self.resident = Vec::new();
         self.resident_index = ResidentIndex::default();
         self.resident_charge = None;
+        self.resident_from_spill_allowance = false;
     }
 }
 
@@ -607,7 +703,7 @@ impl Drop for TransactionWriteSet {
 pub(crate) struct TransactionOpSource {
     runs: Vec<SpillRun>,
     resident: Vec<OrdinalOp>,
-    resident_charge: Option<Box<ResourceReservation>>,
+    _resident_charge: Option<Box<ResourceReservation>>,
     op_count: usize,
 }
 
@@ -617,14 +713,7 @@ impl TransactionOpSource {
     /// The range walk keeps only indices on a fixed stack, never ancestor
     /// key buffers. The source's resident intents remain separately owned.
     pub(crate) fn streaming_memory_bound(&self) -> MidgeResult<usize> {
-        let max_operation = self
-            .runs
-            .iter()
-            .map(|run| run.max_operation_bytes)
-            .chain(self.resident.iter().map(|entry| op_heap_bytes(&entry.op)))
-            .max()
-            .unwrap_or(0);
-        max_operation
+        self.max_operation_bytes()
             .checked_mul(8)
             .and_then(|bytes| bytes.checked_add(128 * 1024))
             .ok_or_else(|| {
@@ -632,21 +721,36 @@ impl TransactionOpSource {
             })
     }
 
-    pub(crate) fn retained_memory_bytes(&self) -> usize {
-        self.resident_charge
-            .as_deref()
-            .map_or(0, ResourceReservation::bytes)
-            .saturating_add(self.runs.iter().fold(0usize, |total, run| {
-                total
-                    .saturating_add(std::mem::size_of::<SpillRun>())
-                    .saturating_add(run.path.0.len())
-                    .saturating_add(run.range_path.0.len())
-                    .saturating_add(
-                        run.key_bounds
-                            .as_ref()
-                            .map_or(0, |(first, last)| first.len().saturating_add(last.len())),
-                    )
-            }))
+    fn max_operation_bytes(&self) -> usize {
+        self.runs
+            .iter()
+            .map(|run| run.max_operation_bytes)
+            .chain(self.resident.iter().map(|entry| op_heap_bytes(&entry.op)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Reserve the simultaneous decoder, file buffers, and encoder capacity
+    /// before the first frame is appended. The private decoder sub-budget
+    /// spends part of that existing reservation during the append pass.
+    pub(crate) fn reserve_append_workspace(
+        &self,
+        wal: &ResourceBudget,
+    ) -> MidgeResult<(ResourceReservation, ResourceBudget)> {
+        let decode_bytes = self
+            .runs
+            .iter()
+            .map(|run| run.frame_limit)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(64 * 1024);
+        let append_bytes = self
+            .max_operation_bytes()
+            .saturating_add(128)
+            .saturating_mul(2)
+            .saturating_add(decode_bytes);
+        let reservation = wal.reserve(append_bytes, "spill WAL append workspace")?;
+        Ok((reservation, ResourceBudget::new(decode_bytes)))
     }
 
     #[must_use]
@@ -733,8 +837,6 @@ impl Drop for TransactionOpSource {
     fn drop(&mut self) {
         for run in self.runs.drain(..) {
             run.close_reader();
-            remove_run(&*run.root, &run.path);
-            remove_run(&*run.root, &run.range_path);
         }
     }
 }

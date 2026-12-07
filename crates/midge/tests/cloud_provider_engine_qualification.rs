@@ -147,6 +147,54 @@ fn should_recover_engine_from_sqrzl_s3_after_local_cache_loss() {
 }
 
 #[test]
+fn should_recover_spilled_cloud_strict_transaction_when_sqrzl_cache_is_lost() {
+    // Arrange
+    let label = "sqrzl-spilled-sync";
+    require_sqrzl(label);
+    let provider = CloudProviderConfig::sqrzl_s3("midge-sqrzl-spilled-sync");
+    ensure_sqrzl_namespace(&provider).expect("prepare Sqrzl spill namespace");
+    let prefix = format!("engine/{label}/{}/", uuid::Uuid::new_v4());
+    let directory = tempfile::tempdir().unwrap();
+    let options = |cache: &str| {
+        OpenOptions::cloud(
+            directory.path().join(cache),
+            CloudStorageLocation::new(provider.clone(), prefix.clone()),
+        )
+        .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
+        .transaction_memory_pool_size(8 * 1024)
+        .build()
+        .unwrap()
+    };
+    let mut engine = Engine::open(options("original")).unwrap();
+    let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+    for key in 0_u8..64 {
+        writer.put(vec![key], vec![key; 2048], None).unwrap();
+    }
+    let scratch = directory.path().join("original/txn");
+    assert!(scratch.read_dir().unwrap().next().is_some());
+
+    // Act
+    writer.commit(WriteOptions::cloud_strict()).unwrap();
+    let cleaned = scratch.read_dir().unwrap().next().is_none();
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let recovered = Engine::open(options("fresh")).unwrap();
+    let reader = recovered.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+
+    // Assert
+    assert!(
+        cleaned,
+        "terminal commit releases its private scratch files"
+    );
+    for key in 0_u8..64 {
+        assert_eq!(
+            reader.get(&[key]).unwrap().unwrap().as_ref(),
+            vec![key; 2048]
+        );
+    }
+}
+
+#[test]
 fn should_recover_engine_from_sqrzl_azure_after_local_cache_loss() {
     // Arrange
     let provider = CloudProviderConfig::sqrzl_azure("midge-sqrzl-engine-azure");
