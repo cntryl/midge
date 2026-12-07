@@ -210,6 +210,7 @@ impl BlockPipeline {
                 0
             });
         let reservation = sink.prepare_block(self.current_block.len(), retained_metadata_bytes)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::sst::before_write_data_block");
         let handle = Self::append_block(sink, &self.current_block, compression_policy)?;
         if let Some(first_key) = self.current_first_key.take() {
             self.block_index_entries.push((first_key, handle));

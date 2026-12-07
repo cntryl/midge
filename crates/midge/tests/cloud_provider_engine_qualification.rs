@@ -17,6 +17,10 @@ mod concurrent_compaction;
 mod downsized_wal;
 
 #[cfg(feature = "failpoints")]
+#[path = "cloud_provider_engine_qualification/overlapped_memory.rs"]
+mod overlapped_memory;
+
+#[cfg(feature = "failpoints")]
 use cntryl_midge::MidgeError;
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudStorageTopology, ColumnFamilyHandle,
