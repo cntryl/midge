@@ -95,9 +95,12 @@ impl HybridStorage {
             .release_local_wal_bytes(admitted.saturating_sub(actual));
     }
 
-    /// Reserve room for WAL rotation and journal updates while serving writes.
-    pub fn set_wal_control_headroom(&self, bytes: u64) {
-        self.budget_actor.lock().set_wal_control_headroom(bytes);
+    /// Reserve room for WAL rotation and journal updates once recovery has
+    /// finished flushing the replayed data that is already durable.
+    pub fn configure_wal_control_headroom(&self) {
+        let mut actor = self.budget_actor.lock();
+        let headroom = (actor.max_local_bytes() / 32).clamp(1, 1024 * 1024);
+        actor.set_wal_control_headroom(headroom);
     }
 
     pub fn wal_control_headroom(&self) -> u64 {
@@ -106,14 +109,14 @@ impl HybridStorage {
 
     /// Charge segment headers, footers and journal files before writing them.
     pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.observe_admission(StorageAdmissionKind::Wal, bytes, |actor| {
-            actor.admit_wal_control_bytes(bytes)
-        })
-        .map_err(|_| {
-            cntryl_midge_core::MidgeError::NoSpace(
-                "ephemeral local disk budget cannot advance WAL history".into(),
-            )
-        })
+        self.budget_actor
+            .lock()
+            .admit_wal_control_bytes(bytes)
+            .map_err(|_| {
+                cntryl_midge_core::MidgeError::NoSpace(
+                    "ephemeral local disk budget cannot advance WAL history".into(),
+                )
+            })
     }
 
     /// Refresh WAL bytes after startup finishes mutating files and before admission begins.

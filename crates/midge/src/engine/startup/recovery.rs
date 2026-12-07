@@ -215,6 +215,9 @@ impl RuntimeRecoveryMaterialization {
         if let Some(replay) = materialized.streaming_wal.take() {
             super::timing::measure("wal_replay", || replay.replay(&mut materialized))?;
         }
+        if let Some(storage) = &materialized.runtime_config.hybrid_storage {
+            storage.configure_wal_control_headroom();
+        }
         let recovered_sequence = materialized.state.sequence;
         let recovered_cf_metas = materialized.state.manifest.column_families.clone();
 

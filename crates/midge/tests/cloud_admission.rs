@@ -651,11 +651,13 @@ mod cloud_many_families {
         assert!(observed.wal_current_segment_id > initial.wal_current_segment_id);
         assert!(observed.wal_ledger_directory_syncs > initial.wal_ledger_directory_syncs);
         let physical: u64 = files.values().sum();
+        let local = observed.local_storage.unwrap();
         assert!(
-            observed.local_storage.unwrap().usage.wal_bytes >= physical,
-            "WAL growth must remain charged through rotation: {files:?}, {:?}",
-            observed.local_storage
+            local.usage.wal_bytes >= physical,
+            "WAL growth must remain charged through rotation: {files:?}, {local:?}"
         );
+        assert!(local.usage.wal_headroom_reserved_bytes > 0);
+        assert!(local.total_committed_bytes <= local.max_local_bytes);
     }
 
     #[test]

@@ -166,7 +166,7 @@ impl StorageBudgetActor {
             return Ok(());
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
-        if bytes > self.free_for_work() {
+        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
             return Err(ReservationResult::RejectNoSpace);
         }
         self.disk_state.scratch_bytes = self.disk_state.scratch_bytes.saturating_add(bytes);
@@ -186,7 +186,7 @@ impl StorageBudgetActor {
             return Ok(());
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
-        if bytes > self.free_for_work() {
+        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
             return Err(ReservationResult::RejectNoSpace);
         }
         self.disk_state.wal_bytes = self.disk_state.wal_bytes.saturating_add(bytes);
@@ -195,9 +195,11 @@ impl StorageBudgetActor {
     }
 
     pub(crate) fn admit_wal_control_bytes(&mut self, bytes: u64) -> Result<(), ReservationResult> {
-        if bytes > self.disk_state.free_bytes(self.policy.max_local_bytes) {
+        let reserved = bytes.min(self.disk_state.wal_reserve);
+        if bytes - reserved > self.disk_state.free_bytes(self.policy.max_local_bytes) {
             return Err(ReservationResult::RejectNoSpace);
         }
+        self.disk_state.wal_reserve -= reserved;
         self.disk_state.wal_bytes += bytes;
         self.check_watermarks();
         Ok(())
@@ -205,6 +207,7 @@ impl StorageBudgetActor {
 
     pub(crate) fn set_wal_control_headroom(&mut self, bytes: u64) {
         self.wal_control_headroom = bytes;
+        self.check_watermarks();
     }
 
     pub(crate) fn wal_control_headroom(&self) -> u64 {
@@ -214,12 +217,6 @@ impl StorageBudgetActor {
     pub(crate) fn reconcile_wal_bytes(&mut self, bytes: u64) {
         self.disk_state.wal_bytes = bytes;
         self.check_watermarks();
-    }
-
-    fn free_for_work(&self) -> u64 {
-        self.disk_state
-            .free_bytes(self.policy.max_local_bytes)
-            .saturating_sub(self.wal_control_headroom)
     }
 
     pub(crate) fn release_local_wal_bytes(&mut self, bytes: u64) {
@@ -256,7 +253,7 @@ impl StorageBudgetActor {
         if held == required {
             return Ok(());
         }
-        if required.saturating_sub(held) > self.free_for_work() {
+        if required.saturating_sub(held) > self.disk_state.free_bytes(self.policy.max_local_bytes) {
             return Err(ReservationResult::RejectNoSpace);
         }
         if let Some(token) = self.flush_headroom.take() {
@@ -293,7 +290,9 @@ impl StorageBudgetActor {
                 .copied()
                 .unwrap_or(0);
             let transferred = held.min(est_size);
-            if est_size.saturating_sub(transferred) > self.free_for_work() {
+            if est_size.saturating_sub(transferred)
+                > self.disk_state.free_bytes(self.policy.max_local_bytes)
+            {
                 return Err(ReservationResult::RejectNoSpace);
             }
             if let Some(token) = self.flush_headroom {
@@ -441,7 +440,8 @@ impl StorageBudgetActor {
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
         let available = self
-            .free_for_work()
+            .disk_state
+            .free_bytes(self.policy.max_local_bytes)
             .saturating_sub(self.compaction_wal_headroom);
         if bytes > available {
             return Err(ReservationResult::RejectNoSpace);
@@ -566,6 +566,14 @@ impl StorageBudgetActor {
 
     /// Check watermarks and emit warnings if state changed
     fn check_watermarks(&mut self) {
+        if self.wal_control_headroom != 0 {
+            let used = self
+                .disk_state
+                .total_committed()
+                .saturating_sub(self.disk_state.wal_reserve);
+            let available = self.policy.max_local_bytes.saturating_sub(used);
+            self.disk_state.wal_reserve = available.min(self.wal_control_headroom);
+        }
         let usage_percent = self.disk_state.usage_percent(self.policy.max_local_bytes);
         let new_state = if self.policy.is_emergency_watermark(usage_percent) {
             WatermarkState::Emergency
