@@ -23,9 +23,13 @@ concurrency:
 
 jobs:
   cloud-tests:
-    name: Sqrzl provider and recovery tests
+    name: Sqrzl qualification (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [providers, discovery, recovery]
 
     services:
       sqrzl:
@@ -42,7 +46,6 @@ jobs:
 
     env:
       CARGO_INCREMENTAL: "0"
-      MIDGE_DISCOVERY_PROFILE: sqrzl
       SQRZL_SECRET_ACCESS_KEY: easy-peasy
 
     steps:
@@ -53,12 +56,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qualification-cloud
+          shared-key: qualification-cloud-${{ matrix.suite }}
 
-      # Failpoints are process-global, so the all-features suite runs serially.
-      - name: All-feature tests against Sqrzl
-        run: cargo test --locked --workspace --all-features -- --test-threads=1
+      # Keep failpoint tests serial within each runner. Each runner has its own Sqrzl.
+      - name: Provider contracts
+        if: matrix.suite == 'providers'
+        run: >-
+          cargo test --locked -p cntryl-midge-storage --all-features
+          --lib providers::qualification:: -- --test-threads=1
+
+      - name: Sqrzl discovery histories
+        if: matrix.suite == 'discovery'
+        env:
+          MIDGE_DISCOVERY_PROFILE: sqrzl
+        run: >-
+          cargo test --locked -p cntryl-midge --all-features --test discovery_model
+          should_match_transaction_oracle_when_replaying_histories -- --exact --test-threads=1
+
+      - name: Native cloud recovery
+        if: matrix.suite == 'recovery'
+        run: cargo test --locked -p cntryl-midge --all-features --test cloud_provider_engine_qualification -- --test-threads=1
 
       # fault_injection is test = false, so run its cloud takeover regression explicitly.
       - name: Cloud WAL takeover
-        run: cargo test --locked --test fault_injection --features failpoints,sqrzl-tests wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache -- --exact
+        if: matrix.suite == 'recovery'
+        run: >-
+          cargo test --locked --test fault_injection --features failpoints,sqrzl-tests
+          wal_authority_regressions::should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache
+          -- --exact --test-threads=1

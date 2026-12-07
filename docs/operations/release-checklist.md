@@ -21,9 +21,9 @@ verify CI and CodeQL again on the resulting `main` commit before publishing.
 
 | Workflow | Evidence |
 | --- | --- |
-| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | The serial all-feature suite against a `sqrzl:latest` service; the job log records the image digest. It covers provider contracts, engine recovery, WAL takeover, cloud discovery histories, and doctests. |
+| [Cloud Qualification](../../.github/workflows/qualification-cloud.yml) | Provider contracts, Sqrzl discovery, native recovery, and cloud WAL takeover. Each parallel job runs its tests serially against its own `sqrzl:latest` service and logs the image digest. |
 | [Fuzz Qualification](../../.github/workflows/qualification-fuzz.yml) | Preserved inputs replay, bounded runs of every registered target, and a five-minute engine differential campaign with AddressSanitizer. |
-| [Package Qualification](../../.github/workflows/qualification-package.yml) | MSRV, feature configuration, production dependencies, quick start, CLI behavior, release build, and crate packaging. |
+| [Package Qualification](../../.github/workflows/qualification-package.yml) | MSRV, feature configuration, production dependencies, quick start, OpenTelemetry, the CLI with mimalloc, release build, and crate packaging. |
 
 Review each run and its artifacts; separate successful runs do not imply a
 combined pass unless they all tested the same candidate SHA. Packaged crates and fuzz
@@ -61,10 +61,8 @@ mandatory qualification jobs remain required.
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::pedantic`
 - [ ] `cargo clippy --workspace --all-targets --no-default-features -- -D warnings -D clippy::pedantic`
 - [ ] Rust 1.97 MSRV checks pass
-- [ ] Linux workspace tests pass
+- [ ] Linux workspace tests and doctests pass on amd64 and arm64
 - [ ] each provider-only feature check passes (`cloud-aws`, `cloud-azure`, `cloud-gcp`, `cloud-oci`)
-- [ ] `cargo test --workspace --all-features`
-- [ ] `cargo test --workspace --all-features --doc`
 - [ ] `cargo check --example documented_quick_start --all-features`
 - [ ] `cargo machete`
 - [ ] `cargo package --workspace --locked`

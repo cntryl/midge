@@ -11,6 +11,25 @@ compatibility and recovery tests, and keep a verified application-level
 backup before changing binaries. Use the applicable release transition below
 before upgrading an existing database.
 
+## 0.8.0 to 0.9.0
+
+Stop writers, complete `engine.shutdown(timeout)`, and preserve the database
+and any cloud prefix before replacing the binary or dependency. Existing
+FORMAT 9 and FORMAT 10 databases open without a format migration.
+
+Update downstream `RuntimeMetricsSnapshot` struct literals for the new
+`retired_memtable_bytes` and `memory_budget` fields. Exhaustive patterns can
+use `..` when the consumer reads only selected fields. Recheck the engine
+memory and disk budgets under peak scan, write, and recovery load. The
+[performance tuning guide](performance-tuning.md) describes the available
+reservation metrics and budget controls.
+
+Rollback to 0.8.0 is supported with constraints. If the 0.9.0 writer crashed,
+reopen with 0.9.0 and let recovery complete. Stop that writer cleanly, then
+restart with the 0.8.0 binary or dependency and its application configuration.
+Transaction spill files are temporary and use a new encoding in 0.9.0.
+If recovery fails, restore a verified backup before restarting on 0.8.0.
+
 ## 0.7.0 to 0.8.0
 
 Stop writers, complete `engine.shutdown(timeout)`, and preserve the database
