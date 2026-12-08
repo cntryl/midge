@@ -73,9 +73,13 @@ impl HybridStorage {
         .map_err(|error| write_capacity_error(error, WAL_APPEND_REFUSED))
     }
 
+    /// Recheck a pending capacity wait using the current WAL reclamation estimate.
+    /// An unavailable estimate leaves reclamation undecided while WAL work is in flight.
     #[must_use]
-    pub fn write_capacity_stalled(&self) -> bool {
-        self.budget_actor.lock().write_capacity_stalled()
+    pub fn write_capacity_stalled(&self, reclaimable_wal: impl FnOnce() -> Option<u64>) -> bool {
+        self.budget_actor
+            .lock()
+            .write_capacity_stalled(reclaimable_wal)
     }
 
     pub fn reconcile_startup_scratch_residue(
