@@ -68,6 +68,35 @@ buffers to the engine memory ledger. `local_storage_budget` bounds temporary
 spill files on local disks and includes them in the working-storage budget on
 cloud engines.
 
+For a finite ordered query on either persistent storage mode, open an
+`Engine::open_ordered_scratch` writer with `OrderedScratchLimits`. Push the
+encoded key and value for each record, then call `finish` and consume records
+with `next_record`. The engine sorts keys bytewise and emits identical keys in
+input order. Include any application tie-breaker in the encoded key.
+
+```rust,ignore
+let mut scratch = engine.open_ordered_scratch(cntryl_midge::OrderedScratchLimits {
+    memory_bytes: 16 * 1024 * 1024,
+    disk_bytes: 256 * 1024 * 1024,
+})?;
+for (key, value) in rows {
+    scratch.push(&key, &value)?;
+}
+let mut ordered = scratch.finish()?;
+while let Some(row) = ordered.next_record()? {
+    consume(row.key(), row.value())?;
+}
+```
+
+The memory limit covers records, sorting, and up to four run readers. The
+disk limit includes the input and output runs that coexist during a merge.
+Set `disk_bytes` to zero for a memory-only sort on a persistent engine. A
+quota refusal ends that scratch owner. Keep `OrderedScratchRecord` values only
+as long as needed because each retains its memory reservation. A cloned
+cancellation handle from `cancellation_handle` can cancel the writer or reader
+and waits for current scratch I/O to return. Scratch runs share the engine's
+local spill allowance and are removed at exhaustion, on drop, or on cancellation.
+
 ## Build profile
 
 The crate's `release` and `bench` profiles enable thin link-time optimization

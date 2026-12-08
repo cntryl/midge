@@ -111,6 +111,18 @@ impl TransactionMemoryPool {
         self.budget.reserve(bytes, resource)
     }
 
+    pub(crate) fn ordered_scratch_budgets(
+        &self,
+        memory_bytes: usize,
+        storage: Option<&Arc<cntryl_midge_storage::HybridStorage>>,
+    ) -> (ResourceBudget, SpillDiskBudget) {
+        let disk = storage.map_or_else(
+            || self.local_disk.clone(),
+            |storage| SpillDiskBudget::Cloud(Arc::clone(storage)),
+        );
+        (self.spill_memory.child(memory_bytes), disk)
+    }
+
     pub(crate) fn grow(
         &self,
         charge: &mut Option<ResourceReservation>,
@@ -288,18 +300,18 @@ impl SpillRun {
 }
 
 #[derive(Clone)]
-enum SpillDiskBudget {
+pub(crate) enum SpillDiskBudget {
     Cloud(Arc<cntryl_midge_storage::HybridStorage>),
     Local(Arc<LocalSpillDiskBudget>),
 }
 
-struct LocalSpillDiskBudget {
+pub(crate) struct LocalSpillDiskBudget {
     limit: u64,
     reserved: AtomicU64,
 }
 
 impl SpillDiskBudget {
-    fn admit(&self, bytes: u64) -> MidgeResult<()> {
+    pub(crate) fn admit(&self, bytes: u64) -> MidgeResult<()> {
         match self {
             Self::Cloud(storage) => storage.admit_local_scratch_bytes(bytes),
             Self::Local(disk) => disk.reserved.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -310,7 +322,7 @@ impl SpillDiskBudget {
         }
     }
 
-    fn release(&self, bytes: u64) {
+    pub(crate) fn release(&self, bytes: u64) {
         match self {
             Self::Cloud(storage) => storage.release_local_scratch_bytes(bytes),
             Self::Local(disk) => {

@@ -319,8 +319,10 @@ pub use cntryl_midge_core::common::{LatencySummary, MidgeError, MidgeResult, Sev
 pub use cntryl_midge_core::types::ColumnFamilyId;
 pub use engine::{
     BackupManifest, BackupObject, BackupStorageKind, ColumnFamilyHandle, ConflictPolicy, Engine,
-    EngineMetrics, PreparationStatus, PreparedReplacement, StorageVerifier, Transaction,
-    TransactionMode, WriterHandoffConfig, WriterState, WriterStateChange,
+    EngineMetrics, OrderedScratchCancellation, OrderedScratchLimits, OrderedScratchReader,
+    OrderedScratchRecord, OrderedScratchWriter, PreparationStatus, PreparedReplacement,
+    StorageVerifier, Transaction, TransactionMode, WriterHandoffConfig, WriterState,
+    WriterStateChange,
 };
 pub use interfaces::{
     DynEngine, DynTransaction, EngineAdministration, EngineApi, ErasedEngine, TransactionApi,
