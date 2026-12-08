@@ -245,18 +245,8 @@ impl StorageBudgetActor {
         error: ReservationResult,
         reclaimable_wal: impl FnOnce() -> u64,
     ) -> ReservationResult {
-        let reclaimable = reclaimable_wal().min(self.disk_state.wal_bytes);
         let missing = self.write_capacity_missing(capacity);
-        let free_after_flushes = self
-            .write_capacity_free()
-            .saturating_add(self.live_flush_sizes().fold(0_u64, u64::saturating_add));
-        if missing == 0
-            || (missing > reclaimable
-                && self
-                    .write_capacity_required(capacity, 0)
-                    .saturating_sub(free_after_flushes)
-                    > reclaimable)
-        {
+        if missing == 0 || !self.can_reclaim_write_capacity(capacity, missing, reclaimable_wal()) {
             return error;
         }
         if self
@@ -268,15 +258,40 @@ impl StorageBudgetActor {
         ReservationResult::WaitForCloudUpload
     }
 
-    pub(crate) fn write_capacity_stalled(&mut self) -> bool {
-        if self
-            .write_capacity_wait
-            .is_some_and(|capacity| self.write_capacity_missing(capacity) > 0)
-        {
+    pub(crate) fn write_capacity_stalled(
+        &mut self,
+        reclaimable_wal: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        if self.write_capacity_wait.is_some_and(|capacity| {
+            let missing = self.write_capacity_missing(capacity);
+            missing > 0
+                && reclaimable_wal()
+                    .is_none_or(|wal| self.can_reclaim_write_capacity(capacity, missing, wal))
+        }) {
             return true;
         }
+        // Let callers retry if the wait has resolved or reclamation can no
+        // longer satisfy it. Admission will report the current outcome.
         self.write_capacity_wait = None;
         false
+    }
+
+    fn can_reclaim_write_capacity(
+        &self,
+        capacity: WriteCapacity,
+        missing: u64,
+        reclaimable_wal: u64,
+    ) -> bool {
+        let reclaimable = reclaimable_wal.min(self.disk_state.wal_bytes);
+        if missing <= reclaimable {
+            return true;
+        }
+        let free_after_flushes = self
+            .write_capacity_free()
+            .saturating_add(self.live_flush_sizes().fold(0_u64, u64::saturating_add));
+        self.write_capacity_required(capacity, 0)
+            .saturating_sub(free_after_flushes)
+            <= reclaimable
     }
 
     fn write_capacity_missing(&self, capacity: WriteCapacity) -> u64 {
@@ -816,27 +831,33 @@ mod tests {
         // Arrange
         let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
         actor.enable_ephemeral_sst_cache(1_000);
-        actor.admit_local_scratch_bytes(550).unwrap();
+        actor.admit_local_wal_bytes(75).unwrap();
+        actor.admit_local_scratch_bytes(475).unwrap();
         let flush = actor.reserve_for_flush_with_token(400).unwrap();
 
         // Act
         let waiting = actor.admit_write_wal(100, || 0);
-        let stalled = actor.write_capacity_stalled();
+        let stalled = actor.write_capacity_stalled(|| Some(0));
         actor.retain_failed_flush(flush);
         let refused = actor.admit_write_wal(100, || 0);
+        let unknown_wal_still_stalls = actor.write_capacity_stalled(|| None);
+        let reclaimable_wal_still_stalls = actor.write_capacity_stalled(|| Some(75));
+        let stalled_without_reclaim = actor.write_capacity_stalled(|| Some(0));
 
         // Assert: a failed unlink leaves the same bytes charged without an
         // owner that can free them.
         assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
         assert!(stalled);
         assert_eq!(refused, Err(ReservationResult::RejectNoSpace));
+        assert!(unknown_wal_still_stalls);
+        assert!(reclaimable_wal_still_stalls);
+        assert!(!stalled_without_reclaim);
         assert_eq!(actor.disk_state().total_committed(), 950);
-        assert_eq!(actor.disk_state().wal_bytes, 0);
+        assert_eq!(actor.disk_state().wal_bytes, 75);
 
-        actor.release_local_scratch_bytes(550);
-        assert!(!actor.write_capacity_stalled());
+        actor.release_local_scratch_bytes(475);
         assert_eq!(actor.admit_write_wal(100, || 0), Ok(()));
-        assert_eq!(actor.disk_state().total_committed(), 500);
+        assert_eq!(actor.disk_state().total_committed(), 575);
     }
 
     #[test]

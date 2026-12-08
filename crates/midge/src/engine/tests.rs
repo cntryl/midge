@@ -3,6 +3,7 @@ use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::lease::PrimaryLease;
 
 mod cloud_read_fencing;
+mod cloud_write_capacity;
 mod drop_reaper;
 mod durability_frontiers;
 mod fs_conformance;

@@ -80,8 +80,13 @@ impl EventLoop {
             .hybrid_storage
             .as_ref()
             .is_some_and(|storage| {
-                storage.write_capacity_stalled()
-                    || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
+                storage.write_capacity_stalled(|| {
+                    (!self.wal_group_in_flight()).then(|| {
+                        self.actors
+                            .wal_actor
+                            .reclaimable_cloud_wal_bytes(&self.state)
+                    })
+                }) || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
             })
     }
 
