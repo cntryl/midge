@@ -15,16 +15,21 @@ use cntryl_midge_core::{
 use cntryl_midge_table::sst::{
     fs::finish_writer_to_path, fs::SstFileIo, FsSstFactoryIo, SstFactory,
 };
-use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
+use cntryl_stress::{
+    stress, stress_main, LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome,
+    StressContext,
+};
 use std::hint::black_box;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const UNIQUE_KEYS: u64 = 8_192;
 const REPEATED_VERSIONS: usize = 128;
 const VALUE_BYTES: usize = 32;
 const MAX_EXACT_F64_INTEGER: u64 = 1_u64 << 53;
+const LOOKUPS_PER_BATCH: usize = 64;
+const PROBES: usize = 3;
 
 struct PreparedFixture {
     _directory: TempDir,
@@ -42,6 +47,49 @@ struct ReadMetrics {
     unique: u64,
     repeated: u64,
     old_snapshot: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProbeTiming {
+    elapsed: Duration,
+    completed: u64,
+}
+
+impl ProbeTiming {
+    fn record(self, ctx: &mut StressContext, name: &str) {
+        ctx.record_external_outcome(
+            name,
+            self.elapsed,
+            LogicalUnit::new("point_lookup"),
+            OperationOutcome::success(self.completed),
+        );
+    }
+}
+
+fn measure_lookup_rotation(
+    ctx: &mut StressContext,
+    mut run_batch: impl FnMut(usize),
+) -> [ProbeTiming; PROBES] {
+    ctx.parameter("logical_unit", "point_lookup");
+    let mut timings = [ProbeTiming::default(); PROBES];
+    let batch_operations = LOOKUPS_PER_BATCH as u64;
+    let completed = ctx.measure_batch(
+        "point_lookup_rotation",
+        batch_operations * PROBES as u64,
+        || {
+            for (probe, timing) in timings.iter_mut().enumerate() {
+                let started = Instant::now();
+                run_batch(probe);
+                timing.elapsed += started.elapsed();
+                timing.completed += batch_operations;
+            }
+        },
+    );
+    assert_eq!(
+        timings.iter().map(|timing| timing.completed).sum::<u64>(),
+        completed
+    );
+    timings
 }
 
 fn key(index: u64) -> [u8; 16] {
@@ -169,24 +217,20 @@ fn prepare_fixture() -> PreparedFixture {
 }
 
 fn measure_reads(ctx: &mut StressContext, fixture: &PreparedFixture) -> ReadMetrics {
-    let unique_decoded = ctx.measure("unique_key_point_lookup", || {
-        fixture
-            .unique_reader
-            .entries_decoded(&fixture.target, u64::MAX)
-            .expect("measure unique-key decoder work")
-    });
-    let repeated_decoded = ctx.measure("repeated_version_point_lookup", || {
-        fixture
-            .repeated_reader
-            .entries_decoded(&fixture.repeated_key, u64::MAX)
-            .expect("measure repeated-version decoder work")
-    });
-    let repeated_old_snapshot_decoded =
-        ctx.measure("repeated_version_old_snapshot_point_lookup", || {
-            fixture
-                .repeated_reader
-                .entries_decoded(&fixture.repeated_key, fixture.old_snapshot)
-                .expect("measure old-snapshot decoder work")
+    let probes = [
+        (&fixture.unique_reader, &fixture.target, u64::MAX),
+        (&fixture.repeated_reader, &fixture.repeated_key, u64::MAX),
+        (
+            &fixture.repeated_reader,
+            &fixture.repeated_key,
+            fixture.old_snapshot,
+        ),
+    ];
+    let [unique_decoded, repeated_decoded, repeated_old_snapshot_decoded] =
+        probes.map(|(reader, key, snapshot)| {
+            reader
+                .entries_decoded(key, snapshot)
+                .expect("validate decoder work")
         });
     assert!(
         unique_decoded <= 23,
@@ -200,6 +244,26 @@ fn measure_reads(ctx: &mut StressContext, fixture: &PreparedFixture) -> ReadMetr
         repeated_old_snapshot_decoded <= 150,
         "old-snapshot lookup decoded {repeated_old_snapshot_decoded} entries"
     );
+    let timings = measure_lookup_rotation(ctx, |probe| {
+        let (reader, key, snapshot) = black_box(probes[probe]);
+        for _ in 0..LOOKUPS_PER_BATCH {
+            black_box(
+                reader
+                    .entries_decoded(key, snapshot)
+                    .expect("measure decoder work"),
+            );
+        }
+    });
+    for (name, timing) in [
+        "unique_key_point_lookup",
+        "repeated_version_point_lookup",
+        "repeated_version_old_snapshot_point_lookup",
+    ]
+    .into_iter()
+    .zip(timings)
+    {
+        timing.record(ctx, name);
+    }
     ReadMetrics {
         unique: unique_decoded,
         repeated: repeated_decoded,
@@ -222,11 +286,6 @@ fn exact_metric_count(value: usize) -> f64 {
 }
 
 fn record_metrics(ctx: &mut StressContext, fixture: &PreparedFixture, reads: &ReadMetrics) {
-    ctx.parameter("format", "SST_V5");
-    ctx.parameter("unique_keys", UNIQUE_KEYS);
-    ctx.parameter("repeated_versions", REPEATED_VERSIONS);
-    ctx.parameter("key_bytes", 16);
-    ctx.parameter("value_bytes", VALUE_BYTES);
     ctx.record_observation(
         "sst_files",
         exact_metric_count(fixture.files_count),
@@ -260,6 +319,11 @@ fn record_metrics(ctx: &mut StressContext, fixture: &PreparedFixture, reads: &Re
 }
 
 fn run(ctx: &mut StressContext) {
+    ctx.parameter("format", "SST_V5");
+    ctx.parameter("unique_keys", UNIQUE_KEYS);
+    ctx.parameter("repeated_versions", REPEATED_VERSIONS);
+    ctx.parameter("key_bytes", 16);
+    ctx.parameter("value_bytes", VALUE_BYTES);
     let mut fixture = prepare_fixture();
     let reads = measure_reads(ctx, &fixture);
     record_metrics(ctx, &fixture, &reads);
@@ -278,7 +342,7 @@ fn tier4_system_sst_v5(ctx: &mut StressContext) {
     run(ctx);
 }
 
-const BLOCK_LOOKUPS: usize = 64;
+const BLOCK_LOOKUPS: usize = LOOKUPS_PER_BATCH;
 const BLOCK_REPEATED_KEY: u64 = BLOCK_LOOKUPS as u64;
 const BLOCK_LATEST_SEQ: u64 = BLOCK_REPEATED_KEY + REPEATED_VERSIONS as u64;
 
@@ -330,13 +394,11 @@ fn prepare_data_block(directory: &TempDir) -> (SstFileIo, Bytes) {
     (reader, block)
 }
 
-fn measure_block_probes(
-    ctx: &mut StressContext,
-    name: &str,
+fn validate_block_probes(
     reader: &SstFileIo,
     block: &Bytes,
     probes: &[BlockProbe; BLOCK_LOOKUPS],
-) {
+) -> u64 {
     let mut decoded = 0;
     for probe in probes {
         let (state, entries) = reader
@@ -353,21 +415,7 @@ fn measure_block_probes(
         );
         decoded += entries;
     }
-    let _ = ctx.measure_batch(name, BLOCK_LOOKUPS as u64, || {
-        for probe in black_box(probes) {
-            black_box(
-                reader
-                    .key_state_from_encoded_block_with_stats(block, &probe.key, probe.snapshot)
-                    .expect("decode in-memory point probe"),
-            );
-        }
-    });
-    ctx.record_observation(
-        "entries_decoded_per_batch",
-        exact_metric_value(decoded),
-        ObservationUnit::Count,
-        ObservationDirection::Informational,
-    );
+    decoded
 }
 
 #[stress(
@@ -376,7 +424,6 @@ fn measure_block_probes(
     metadata(component = "sst_format", scenario = "v5_in_memory_point_decode")
 )]
 fn sst_v5_in_memory_point_lookups(ctx: &mut StressContext) {
-    ctx.parameter("logical_unit", "point_lookup");
     let directory = TempDir::new().expect("create SST block fixture directory");
     let (reader, block) = prepare_data_block(&directory);
     let unique = std::array::from_fn(|index| {
@@ -401,9 +448,34 @@ fn sst_v5_in_memory_point_lookups(ctx: &mut StressContext) {
             sequence,
         }
     });
-    measure_block_probes(ctx, "in_memory_unique_key", &reader, &block, &unique);
-    measure_block_probes(ctx, "in_memory_latest_version", &reader, &block, &latest);
-    measure_block_probes(ctx, "in_memory_old_snapshot", &reader, &block, &old);
+    let probes = [&unique, &latest, &old];
+    let decoded = probes.map(|batch| validate_block_probes(&reader, &block, batch));
+    let timings = measure_lookup_rotation(ctx, |probe| {
+        for query in black_box(probes[probe]) {
+            black_box(
+                reader
+                    .key_state_from_encoded_block_with_stats(&block, &query.key, query.snapshot)
+                    .expect("decode in-memory point probe"),
+            );
+        }
+    });
+    for ((name, timing), entries) in [
+        "in_memory_unique_key",
+        "in_memory_latest_version",
+        "in_memory_old_snapshot",
+    ]
+    .into_iter()
+    .zip(timings)
+    .zip(decoded)
+    {
+        timing.record(ctx, name);
+        ctx.record_observation(
+            "entries_decoded_per_batch",
+            exact_metric_value(entries),
+            ObservationUnit::Count,
+            ObservationDirection::Informational,
+        );
+    }
 }
 
 stress_main!();
