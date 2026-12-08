@@ -875,7 +875,13 @@ impl LeaderStore for FsLeaderStore {
             truncate: false,
         };
 
-        let file = match self.fs.open(&path, opts) {
+        // Lease refresh publishes by atomic rename. The length and exact read
+        // must come from the same version of the file on path-based backends.
+        let opened = match self.fs.persistent_handle_capability() {
+            Some(files) => files.open_persistent(&path, opts),
+            None => self.fs.open(&path, opts),
+        };
+        let file = match opened {
             Ok(f) => f,
             // The record may have been removed between exists() and open();
             // that is the same absence decision as exists() == false.
@@ -900,6 +906,7 @@ impl LeaderStore for FsLeaderStore {
             ));
         }
 
+        cntryl_midge_core::failpoints::fail_point!("midge::fs_lease::after_leader_record_len");
         let data = file
             .read_at(0, len)
             .map_err(|error| Self::fs_io_error("failed to read leader record", error))?;
