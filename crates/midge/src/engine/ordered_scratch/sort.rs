@@ -28,12 +28,31 @@ impl Buffer {
         })?;
         let charge = reserve_record(memory, len)?;
         if self.items.len() == self.items.capacity() {
-            let new_capacity = self.items.capacity().saturating_mul(2).max(1);
-            let vector_bytes = new_capacity.saturating_mul(size_of::<Item>());
-            // Both allocations can exist during growth.
-            let next = memory.reserve(vector_bytes, "ordered scratch sort slots")?;
+            let slots_for_one_more = self.items.len() + 1;
+            let slot_bytes = size_of::<Item>();
+            let available_slots = memory.limit().saturating_sub(memory.used()) / slot_bytes;
+            let preferred_slots = self
+                .items
+                .capacity()
+                .saturating_mul(2)
+                .min(available_slots)
+                .max(slots_for_one_more);
+            // Charge the full replacement while the old vector is still live.
+            let reserve_slots = |slots: usize| {
+                memory.reserve(
+                    slots.saturating_mul(slot_bytes),
+                    "ordered scratch sort slots",
+                )
+            };
+            let next = match reserve_slots(preferred_slots) {
+                // The shared budget may have less space than the owner's limit.
+                Err(_) if preferred_slots > slots_for_one_more => {
+                    reserve_slots(slots_for_one_more)?
+                }
+                result => result?,
+            };
             self.items
-                .try_reserve_exact(new_capacity - self.items.len())
+                .try_reserve_exact(next.bytes() / slot_bytes - self.items.len())
                 .map_err(|error| {
                     MidgeError::ResourceLimit(format!("ordered scratch sort slots: {error}"))
                 })?;

@@ -127,3 +127,53 @@ fn should_charge_cloud_scratch_to_the_hybrid_disk_ledger_until_files_are_removed
     assert_eq!(scratch_owners(&engine)?, 0);
     Ok(())
 }
+
+#[test]
+fn should_keep_records_in_memory_when_only_smaller_sort_buffer_growth_fits() -> MidgeResult<()> {
+    // Arrange: leave room for the old sixteen slots and exactly seventeen new slots.
+    let (_directory, engine) = open_local()?;
+    let baseline = engine.open_ordered_scratch(LIMITS)?;
+    let memory = baseline
+        .owner
+        .0
+        .work
+        .lock()
+        .as_ref()
+        .expect("owner is live")
+        .observed_bounds()
+        .0;
+    let memory_bytes = memory.used()
+        + 17 * reserve_record(&memory, 2)?.bytes()
+        + (16 + 17) * size_of::<runs::Item>();
+    drop(baseline);
+    let mut writer = engine.open_ordered_scratch(OrderedScratchLimits {
+        memory_bytes,
+        disk_bytes: 0,
+    })?;
+
+    // Act
+    for key in (0..17_u8).rev() {
+        writer.push(&[key], &[key + 17])?;
+    }
+    let mut reader = writer.finish()?;
+
+    // Assert
+    let (accounting, disk, _, _) = reader
+        .owner
+        .0
+        .work
+        .lock()
+        .as_ref()
+        .expect("owner is live")
+        .observed_bounds();
+    assert_eq!(disk, 0);
+    assert!(accounting.peak() <= memory_bytes);
+    for key in 0..17_u8 {
+        let record = reader.next_record()?.expect("record is present");
+        assert_eq!(record.key(), &[key]);
+        assert_eq!(record.value(), &[key + 17]);
+    }
+    assert!(reader.next_record()?.is_none());
+    assert_eq!(scratch_owners(&engine)?, 0);
+    Ok(())
+}
