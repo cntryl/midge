@@ -91,7 +91,7 @@ impl WalActor {
                 .sequence_plan
                 .commit_seq,
         };
-        let admitted = self.admit_sequenced_wal(&units)?;
+        let admitted = self.admit_sequenced_wal(state, &units)?;
         let previous_position = self
             .writer()
             .map_or(0, cntryl_midge_durability::wal::WalWriter::current_pos);
@@ -143,7 +143,11 @@ impl WalActor {
         }
     }
 
-    fn admit_sequenced_wal(&self, units: &[SequencedWalUnit]) -> MidgeResult<u64> {
+    fn admit_sequenced_wal(
+        &self,
+        state: &RuntimeState,
+        units: &[SequencedWalUnit],
+    ) -> MidgeResult<u64> {
         let Some(storage) = self
             .storage_budget
             .as_ref()
@@ -156,7 +160,7 @@ impl WalActor {
                 .checked_add(u64::try_from(unit.frame_size_bound()?).unwrap_or(u64::MAX))
                 .ok_or_else(|| MidgeError::ResourceLimit("WAL append admission overflow".into()))
         })?;
-        storage.admit_local_wal_bytes(bytes)?;
+        storage.admit_write_wal(bytes, || self.reclaimable_cloud_wal_bytes(state))?;
         Ok(bytes)
     }
 

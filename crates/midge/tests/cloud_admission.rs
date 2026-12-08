@@ -692,6 +692,135 @@ mod cloud_many_families {
 
     #[cfg(feature = "failpoints")]
     #[test]
+    fn should_stall_when_retiring_cloud_wal_will_return_flush_headroom() {
+        check_retry_after_cloud_wal_retirement(cntryl_midge::StorageAdmissionKind::FlushHeadroom);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_stall_when_retiring_cloud_wal_will_admit_an_append() {
+        check_retry_after_cloud_wal_retirement(cntryl_midge::StorageAdmissionKind::Wal);
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn check_retry_after_cloud_wal_retirement(operation: cntryl_midge::StorageAdmissionKind) {
+        use cntryl_midge::StorageAdmissionKind;
+        use cntryl_midge_table::memtable::size_bound::{
+            flush_staging_bytes, point_bytes, FIXED_SST_BYTES,
+        };
+
+        // Arrange: keep sealed, cloud-durable segment files in the local ledger.
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let limit = 256 * 1024;
+        let options = OpenOptions::cloud_simulated(path, "bucket", "stalled-wal-retirement")
+            .local_storage_budget(limit)
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let new_family = engine.create_column_family("new").unwrap();
+        fail::cfg("midge::cloud::before_local_wal_retirement", "return").unwrap();
+        fail::cfg("midge::cloud::defer_wal_prune_admission", "return").unwrap();
+        let candidate_key = b"candidate";
+        let seed = incompressible_values(1, 12 * 1024).pop().unwrap();
+        let storage = || {
+            engine
+                .metrics()
+                .get_runtime_metrics()
+                .unwrap()
+                .local_storage
+                .unwrap()
+        };
+        let mut families = Vec::new();
+        while storage().free_bytes > 102 * 1024 {
+            let family = engine
+                .create_column_family(&format!("seed-{}", families.len()))
+                .unwrap();
+            commit_after_reclaiming_wal(&engine, &family, &seed, &[]);
+            engine.flush_cf(&family).unwrap();
+            families.push(family);
+        }
+        let before = storage();
+        let fixed = flush_staging_bytes(FIXED_SST_BYTES + point_bytes(candidate_key.len(), 0));
+        let available_for_value = before.free_bytes.checked_sub(fixed).unwrap();
+        let staging_delta = if operation == StorageAdmissionKind::Wal {
+            -2048
+        } else {
+            2048
+        };
+        let value_len =
+            usize::try_from(available_for_value.saturating_add_signed(staging_delta) / 4).unwrap();
+        let candidate = vec![0x5a; value_len];
+        let commit = |engine: &Engine| {
+            let mut tx = engine
+                .begin_tx(new_family.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(candidate_key.to_vec(), candidate.clone(), None)
+                .unwrap();
+            tx.commit(WriteOptions::cloud_async())
+        };
+        let wal_before = file_bytes(&path.join("wal"));
+
+        // Act: attempt the write while maintenance cannot release the proven capacity.
+        let rejected = commit(&engine);
+
+        // Assert: distinguish the admission boundaries and observe no transaction effect.
+        let expected_boundary = if operation == StorageAdmissionKind::Wal {
+            "WAL append"
+        } else {
+            "flush staging"
+        };
+        assert!(
+            matches!(rejected, Err(MidgeError::WriteStall(ref message)) if message.contains(expected_boundary)),
+            "{rejected:?} {before:?}"
+        );
+        assert_eq!(file_bytes(&path.join("wal")), wal_before);
+        assert!(engine
+            .begin_tx(new_family.id(), TransactionMode::ReadOnly)
+            .unwrap()
+            .get(candidate_key)
+            .unwrap()
+            .is_none());
+        assert!(!engine
+            .wait_for_write_stall_clear(new_family.id(), Duration::from_millis(20))
+            .unwrap());
+
+        fail::remove("midge::cloud::before_local_wal_retirement");
+        fail::remove("midge::cloud::defer_wal_prune_admission");
+        assert!(engine
+            .wait_for_write_stall_clear(new_family.id(), Duration::from_secs(10))
+            .unwrap());
+        commit(&engine).expect("retry after WAL retirement");
+        engine.flush_cf(&new_family).unwrap();
+        assert!(stable_working_bytes(path) <= limit);
+        engine.shutdown(Duration::from_secs(10)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        assert_cloud_seed_values(&reopened, &families, &seed);
+        let tx = reopened
+            .begin_tx(new_family.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            tx.get(candidate_key).unwrap().as_deref(),
+            Some(candidate.as_slice())
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn assert_cloud_seed_values(reopened: &Engine, families: &[ColumnFamilyHandle], seed: &[u8]) {
+        for family in families {
+            let tx = reopened
+                .begin_tx(family.id(), TransactionMode::ReadOnly)
+                .unwrap();
+            assert_eq!(tx.get(b"key").unwrap().as_deref(), Some(seed));
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
     fn should_keep_accepted_cloud_flush_waiters_when_another_worker_holds_staging() {
         use cntryl_midge::{RuntimeMetricsSnapshot, StorageAdmissionKind};
         use cntryl_midge_durability::wal::ledger_store::LedgerStore;

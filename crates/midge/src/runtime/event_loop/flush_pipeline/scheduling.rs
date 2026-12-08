@@ -472,13 +472,14 @@ impl EventLoop {
     pub(super) fn cleanup_failed_flush_build(&self, completion: &mut FlushBuildCompletion) {
         let mut temp = completion.staging_path.as_os_str().to_os_string();
         temp.push(".tmp");
+        let mut retain = false;
         for path in [&completion.staging_path, &std::path::PathBuf::from(temp)] {
             let Ok(path) = self.runtime_fs_path(path) else {
                 tracing::warn!(
                     ?path,
                     "retaining failed flush outside the runtime filesystem"
                 );
-                completion.reservation = None;
+                retain = true;
                 continue;
             };
             match self.state.fs.remove_file(&path) {
@@ -487,8 +488,16 @@ impl EventLoop {
                     // Keep the admission charged until startup can reconcile
                     // the residue. Failed deletion never returns capacity.
                     tracing::warn!(?path, %error, "retaining failed flush disk reservation");
-                    completion.reservation = None;
+                    retain = true;
                 }
+            }
+        }
+        if retain {
+            if let (Some(storage), Some(token)) = (
+                self.actors.cloud_coordinator.hybrid_storage.as_ref(),
+                completion.reservation.take(),
+            ) {
+                storage.retain_failed_flush(token);
             }
         }
     }

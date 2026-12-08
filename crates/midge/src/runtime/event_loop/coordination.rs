@@ -16,6 +16,7 @@ pub(crate) struct CloudWalUploadTracker {
     prunes: PruneTracker,
     /// Sealed segments whose local copies may go (#842).
     local_retirement: LocalRetirementQueue,
+    pub(super) local_retirement_retry: crate::runtime::retry_schedule::RetrySchedule,
 }
 
 /// Sealed segments the runtime owes the upload queue, each with the last
@@ -254,6 +255,9 @@ impl CloudWalUploadTracker {
             backlog: UploadBacklog::with_retry_delay(retry_policy.cloud_wal),
             prunes: PruneTracker::default(),
             local_retirement: LocalRetirementQueue::default(),
+            local_retirement_retry: crate::runtime::retry_schedule::RetrySchedule::new(
+                retry_policy.cloud_wal,
+            ),
         }
     }
 

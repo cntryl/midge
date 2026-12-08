@@ -311,14 +311,57 @@ impl EventLoop {
             .cloud_coordinator
             .cloud_wal
             .queue_local_retirement(segment_id, release);
+        self.drain_cloud_local_wal_retirements()
+    }
+
+    pub(in crate::runtime::event_loop) fn cloud_local_retirement_retry_timeout(
+        &self,
+    ) -> Option<std::time::Duration> {
+        if self.shutdown.shutting_down
+            || self.publication.verification_barrier.is_active()
+            || self.publication.publication_gate.is_active()
+            || self.wal_group_in_flight()
+        {
+            return None;
+        }
+        self.actors
+            .cloud_coordinator
+            .cloud_wal
+            .local_retirement_retry
+            .remaining()
+    }
+
+    pub(in crate::runtime::event_loop) fn retry_cloud_local_wal_retirement(&mut self) {
+        if self.cloud_local_retirement_retry_timeout() != Some(std::time::Duration::ZERO) {
+            return;
+        }
+        if let Err(error) = self.drain_cloud_local_wal_retirements() {
+            self.fence_wal_transition(&error, None);
+            self.actors
+                .cloud_coordinator
+                .cloud_wal
+                .local_retirement_retry
+                .clear();
+        }
+    }
+
+    fn drain_cloud_local_wal_retirements(&mut self) -> cntryl_midge_core::common::MidgeResult<()> {
         let ledger = self.state.wal.history.ledger();
         let to = self
             .actors
             .cloud_coordinator
             .cloud_wal
             .local_retire_point(ledger);
-        if to > ledger.log_start() {
-            self.retire_wal_below_or_retain(to);
+        let retry = to > ledger.log_start() && self.retire_wal_below_or_retain(to).is_none();
+        let schedule = &mut self
+            .actors
+            .cloud_coordinator
+            .cloud_wal
+            .local_retirement_retry;
+        if retry {
+            schedule.defer();
+        } else {
+            schedule.clear();
         }
         // Memory mode keeps no local copies, so everything queued is retired.
         let log_start = if self.state.wal.history.segment_files().is_some() {

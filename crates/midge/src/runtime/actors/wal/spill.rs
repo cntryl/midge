@@ -117,6 +117,7 @@ impl WalActor {
         cntryl_midge_core::failpoints::fail_point!("midge::wal::after_spilled_preparation");
         self.ensure_lease_validity()?;
         let admitted = self.admit_spilled_wal(
+            state,
             source,
             &sequence_plan,
             effective_durability,
@@ -237,6 +238,7 @@ impl WalActor {
         cntryl_midge_core::failpoints::fail_point!("midge::wal::after_spilled_preparation");
         self.ensure_lease_validity()?;
         let admitted = self.admit_spilled_wal(
+            state,
             source,
             &sequence_plan,
             effective_durability,
@@ -557,6 +559,7 @@ impl WalActor {
     /// sizing pass stays bounded to one operation, just like the append pass.
     fn admit_spilled_wal(
         &self,
+        state: &RuntimeState,
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         plan: &TxnSequencePlan,
         durability: DurabilityPolicy,
@@ -594,7 +597,7 @@ impl WalActor {
             let op = TransactionApplyOp::from_source(op, sequence, commit_time_millis);
             add(&op.wal_record(plan.txn_id))
         })?;
-        storage.admit_local_wal_bytes(bytes)?;
+        storage.admit_write_wal(bytes, || self.reclaimable_cloud_wal_bytes(state))?;
         Ok(bytes)
     }
 

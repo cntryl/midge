@@ -9,7 +9,7 @@
 
 use super::policy::StorageBudgetPolicy;
 use super::state::DiskState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Opaque identity for one flush or compaction space reservation.
 ///
@@ -24,6 +24,12 @@ pub struct StorageReservationToken(u64);
 struct CompactionReservation {
     input_bytes: u64,
     estimated_output_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WriteCapacity {
+    flush_headroom: u64,
+    wal_bytes: u64,
 }
 
 /// Result of a space reservation request
@@ -47,10 +53,13 @@ pub struct StorageBudgetActor {
     pending_evictions: VecDeque<(u64, u64)>, // (sst_id, size)
     /// Flush reservations indexed by their operation identity.
     flush_reservations: HashMap<StorageReservationToken, u64>,
+    retained_flush_reservations: HashSet<StorageReservationToken>,
     /// Reusable staging capacity for the largest accepted, unbuilt generation.
     /// This token shares the ordinary reservation ledger with active flushes.
     flush_headroom: Option<StorageReservationToken>,
     flush_headroom_target: u64,
+    /// Capacity denied to a write before any WAL IO, waiting on reclamation.
+    write_capacity_wait: Option<WriteCapacity>,
     /// Compaction reservations indexed by their operation identity.
     compaction_reservations: HashMap<StorageReservationToken, CompactionReservation>,
     /// Free space compaction staging leaves available for WAL growth.
@@ -83,8 +92,10 @@ impl StorageBudgetActor {
             disk_state: DiskState::new(),
             pending_evictions: VecDeque::new(),
             flush_reservations: HashMap::new(),
+            retained_flush_reservations: HashSet::new(),
             flush_headroom: None,
             flush_headroom_target: 0,
+            write_capacity_wait: None,
             compaction_reservations: HashMap::new(),
             compaction_wal_headroom: 0,
             wal_control_headroom: 0,
@@ -194,6 +205,99 @@ impl StorageBudgetActor {
         Ok(())
     }
 
+    pub(crate) fn admit_write_wal(
+        &mut self,
+        bytes: u64,
+        reclaimable_wal: impl FnOnce() -> u64,
+    ) -> Result<(), ReservationResult> {
+        self.admit_local_wal_bytes(bytes).map_err(|error| {
+            self.classify_write_capacity(
+                WriteCapacity {
+                    flush_headroom: self.flush_headroom_target,
+                    wal_bytes: bytes,
+                },
+                error,
+                reclaimable_wal,
+            )
+        })
+    }
+
+    pub(crate) fn admit_write_flush_headroom(
+        &mut self,
+        bytes: u64,
+        reclaimable_wal: impl FnOnce() -> u64,
+    ) -> Result<(), ReservationResult> {
+        self.set_flush_headroom(bytes).map_err(|error| {
+            self.classify_write_capacity(
+                WriteCapacity {
+                    flush_headroom: bytes,
+                    wal_bytes: 0,
+                },
+                error,
+                reclaimable_wal,
+            )
+        })
+    }
+
+    fn classify_write_capacity(
+        &mut self,
+        capacity: WriteCapacity,
+        error: ReservationResult,
+        reclaimable_wal: impl FnOnce() -> u64,
+    ) -> ReservationResult {
+        let reclaimable = reclaimable_wal().min(self.disk_state.wal_bytes);
+        let missing = self.write_capacity_missing(capacity);
+        let free_after_flushes = self
+            .write_capacity_free()
+            .saturating_add(self.live_flush_sizes().fold(0_u64, u64::saturating_add));
+        if missing == 0
+            || (missing > reclaimable
+                && self
+                    .write_capacity_required(capacity, 0)
+                    .saturating_sub(free_after_flushes)
+                    > reclaimable)
+        {
+            return error;
+        }
+        if self
+            .write_capacity_wait
+            .is_none_or(|earlier| missing < self.write_capacity_missing(earlier))
+        {
+            self.write_capacity_wait = Some(capacity);
+        }
+        ReservationResult::WaitForCloudUpload
+    }
+
+    pub(crate) fn write_capacity_stalled(&mut self) -> bool {
+        if self
+            .write_capacity_wait
+            .is_some_and(|capacity| self.write_capacity_missing(capacity) > 0)
+        {
+            return true;
+        }
+        self.write_capacity_wait = None;
+        false
+    }
+
+    fn write_capacity_missing(&self, capacity: WriteCapacity) -> u64 {
+        self.write_capacity_required(capacity, self.largest_flush_reservation())
+            .saturating_sub(self.write_capacity_free())
+    }
+
+    fn write_capacity_free(&self) -> u64 {
+        self.disk_state
+            .free_bytes(self.policy.max_local_bytes)
+            .saturating_add(self.flush_headroom_bytes())
+    }
+
+    fn write_capacity_required(&self, capacity: WriteCapacity, executing: u64) -> u64 {
+        capacity
+            .flush_headroom
+            .max(self.flush_headroom_target)
+            .saturating_sub(executing)
+            .saturating_add(capacity.wal_bytes)
+    }
+
     pub(crate) fn admit_wal_control_bytes(&mut self, bytes: u64) -> Result<(), ReservationResult> {
         let reserved = bytes.min(self.disk_state.wal_reserve);
         if bytes - reserved > self.disk_state.free_bytes(self.policy.max_local_bytes) {
@@ -237,19 +341,8 @@ impl StorageBudgetActor {
     fn resize_flush_headroom(&mut self, target: u64) -> Result<(), ReservationResult> {
         // A flush already holding the worker slot returns its reservation
         // before the next generation is built, so that capacity is reusable.
-        let executing = self
-            .flush_reservations
-            .iter()
-            .filter(|(token, _)| Some(**token) != self.flush_headroom)
-            .map(|(_, bytes)| *bytes)
-            .max()
-            .unwrap_or(0);
-        let required = target.saturating_sub(executing);
-        let held = self
-            .flush_headroom
-            .and_then(|token| self.flush_reservations.get(&token))
-            .copied()
-            .unwrap_or(0);
+        let required = target.saturating_sub(self.largest_flush_reservation());
+        let held = self.flush_headroom_bytes();
         if held == required {
             return Ok(());
         }
@@ -270,6 +363,27 @@ impl StorageBudgetActor {
             self.flush_headroom = Some(token);
         }
         Ok(())
+    }
+
+    fn largest_flush_reservation(&self) -> u64 {
+        self.live_flush_sizes().max().unwrap_or(0)
+    }
+
+    fn live_flush_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.flush_reservations
+            .iter()
+            .filter(|(token, _)| {
+                Some(**token) != self.flush_headroom
+                    && !self.retained_flush_reservations.contains(token)
+            })
+            .map(|(_, bytes)| *bytes)
+    }
+
+    fn flush_headroom_bytes(&self) -> u64 {
+        self.flush_headroom
+            .and_then(|token| self.flush_reservations.get(&token))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn replenish_flush_headroom(&mut self) {
@@ -357,6 +471,7 @@ impl StorageBudgetActor {
             tracing::warn!(?token, "ignoring unmatched flush completion reservation");
             return false;
         };
+        self.retained_flush_reservations.remove(&token);
         self.disk_state.new_sst_reserve = self
             .disk_state
             .new_sst_reserve
@@ -378,6 +493,7 @@ impl StorageBudgetActor {
             tracing::warn!(?token, "ignoring unmatched flush reservation release");
             return false;
         };
+        self.retained_flush_reservations.remove(&token);
         self.disk_state.new_sst_reserve = self
             .disk_state
             .new_sst_reserve
@@ -385,6 +501,12 @@ impl StorageBudgetActor {
         self.replenish_flush_headroom();
         self.check_watermarks();
         true
+    }
+
+    pub(crate) fn retain_failed_flush(&mut self, token: StorageReservationToken) {
+        if self.flush_reservations.contains_key(&token) {
+            self.retained_flush_reservations.insert(token);
+        }
     }
 
     pub(crate) fn set_compaction_wal_headroom(&mut self, bytes: u64) {
@@ -688,6 +810,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn should_stall_only_while_flush_capacity_can_be_reclaimed() {
+        // Arrange
+        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
+        actor.enable_ephemeral_sst_cache(1_000);
+        actor.admit_local_scratch_bytes(550).unwrap();
+        let flush = actor.reserve_for_flush_with_token(400).unwrap();
+
+        // Act
+        let waiting = actor.admit_write_wal(100, || 0);
+        let stalled = actor.write_capacity_stalled();
+        actor.retain_failed_flush(flush);
+        let refused = actor.admit_write_wal(100, || 0);
+
+        // Assert: a failed unlink leaves the same bytes charged without an
+        // owner that can free them.
+        assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
+        assert!(stalled);
+        assert_eq!(refused, Err(ReservationResult::RejectNoSpace));
+        assert_eq!(actor.disk_state().total_committed(), 950);
+        assert_eq!(actor.disk_state().wal_bytes, 0);
+
+        actor.release_local_scratch_bytes(550);
+        assert!(!actor.write_capacity_stalled());
+        assert_eq!(actor.admit_write_wal(100, || 0), Ok(()));
+        assert_eq!(actor.disk_state().total_committed(), 500);
+    }
 
     #[test]
     fn should_reconcile_retained_startup_residue_without_releasing_live_scratch() {

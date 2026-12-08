@@ -758,7 +758,7 @@ impl WalActor {
             Self::prepared_append_failpoints(prepared_transactions);
         }
 
-        let admitted = self.admit_wal_records(&records)?;
+        let admitted = self.admit_wal_records(state, &records)?;
         let previous_position = self
             .writer()
             .map_or(0, cntryl_midge_durability::wal::WalWriter::current_pos);

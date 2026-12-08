@@ -85,6 +85,12 @@ fn run_workload_f(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
     }
     let initial_keys = ycsb::configured_initial_keys(DEFAULT_INITIAL_KEYS);
     let measured_write_opts = stress_config::measured_write_options(&opts);
+    let reopen = (profile == "hybrid").then(|| opts.clone());
+    let acknowledged = reopen.as_ref().map(|_| {
+        (0..clients)
+            .map(|_| ycsb::acknowledged_updates::ClientUpdates::default())
+            .collect::<Vec<_>>()
+    });
 
     // Phase 1: Load (not measured)
     let engine = Arc::new(ycsb::open_tier4_engine(opts));
@@ -111,6 +117,9 @@ fn run_workload_f(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
                 measured_duration,
                 |client_id, stop| {
                     let zipf = Arc::clone(&zipf);
+                    let acknowledged = acknowledged
+                        .as_ref()
+                        .map(|clients| clients[client_id].clone());
                     move |e, cf, op_index| {
                         let cf_id = cf.id();
                         let mut draw: u64 = 0;
@@ -126,14 +135,15 @@ fn run_workload_f(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
                             .expect("measured begin");
                         let _old = tx.get(&k[..]).expect("measured get");
                         drop(tx);
-                        let v = ycsb::make_value((op_index % 251) as u8);
-                        ycsb::retry_write_stall_observed(e, cf_id, stop.as_ref(), || {
-                            let mut tx = e
-                                .begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)
-                                .expect("measured begin");
-                            tx.put(k.to_vec(), v.clone(), None).expect("measured put");
-                            tx.commit(write_opts)
-                        })
+                        ycsb::acknowledged_updates::commit_update(
+                            e,
+                            cf_id,
+                            k,
+                            (op_index % 251) as u8,
+                            stop.as_ref(),
+                            write_opts,
+                            acknowledged.as_ref(),
+                        )
                         .expect("measured commit")
                     }
                 },
@@ -146,6 +156,16 @@ fn run_workload_f(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
     measured.record_latencies(ctx);
     let perf = ycsb::runtime_perf_report(engine.as_ref(), perf_start);
     ycsb::record_runtime_report(ctx, &perf);
+    if let (Some(options), Some(acknowledged)) = (reopen, acknowledged) {
+        let verified = ycsb::acknowledged_updates::verify_reopened_updates(
+            engine,
+            options,
+            &cf,
+            &acknowledged,
+        )
+        .expect("exact values from acknowledged hybrid updates after reopen");
+        ycsb::record_sample_count(ctx, "hybrid_reopened_updated_keys", verified);
+    }
 }
 
 #[stress(tier = 4)]
