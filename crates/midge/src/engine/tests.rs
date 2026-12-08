@@ -8,6 +8,8 @@ mod durability_frontiers;
 mod fs_conformance;
 #[cfg(feature = "cloud-all")]
 mod lease_mirror;
+#[cfg(feature = "failpoints")]
+mod memory_lease_refresh;
 mod metadata_format_compatibility;
 mod range_tombstone_gc;
 mod snapshot_publication;

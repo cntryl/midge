@@ -71,10 +71,23 @@ thread_local! {
 
 #[cfg(feature = "failpoints")]
 fn skips_gate() -> bool {
+    owns_test_scope() || FAILPOINT_READ_SCOPE_DEPTH.with(Cell::get) > 0
+}
+
+#[cfg(feature = "failpoints")]
+fn owns_test_scope() -> bool {
     OWNS_FAILPOINT_GATE.with(Cell::get)
-        || FAILPOINT_READ_SCOPE_DEPTH.with(Cell::get) > 0
         || INHERITED_GATE_OWNER.with(Cell::get)
             == Some(GATE_OWNER_GENERATION.load(Ordering::Acquire))
+}
+
+/// Evaluate a callback only within the owning fault-injection test or its workers.
+/// This does not wait for the test gate while a caller holds a subsystem lock.
+#[cfg(feature = "failpoints")]
+pub fn evaluate_owned_callback(name: &str) {
+    if owns_test_scope() {
+        let _ = fail::eval(name, |_| ());
+    }
 }
 
 /// Failpoint-gate ownership a worker inherits from the thread that spawns it.
@@ -212,6 +225,36 @@ mod tests {
     fn injected_result() -> Result<(), &'static str> {
         super::fail_point!("midge::adapter::return_error", |_| Err("injected"));
         Ok(())
+    }
+
+    #[test]
+    fn should_keep_an_unowned_worker_outside_a_scoped_callback() {
+        // Arrange
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = std::sync::Arc::clone(&calls);
+        let point = "midge::adapter::owned_callback";
+        fail::cfg_callback(point, move || {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap();
+        let (done, completed) = std::sync::mpsc::channel();
+
+        // Act: an unrelated worker must be able to finish while the gate is held.
+        let worker = std::thread::spawn(move || {
+            super::evaluate_owned_callback(point);
+            done.send(()).unwrap();
+        });
+        let bypassed = completed.recv_timeout(std::time::Duration::from_secs(2));
+        super::evaluate_owned_callback(point);
+        drop(scenario);
+        drop(guard);
+        worker.join().unwrap();
+
+        // Assert
+        assert!(bypassed.is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -1155,7 +1155,13 @@ mod tests {
 
     impl cntryl_midge_core::io::PersistentHandleFs for SyncCountingFs {
         fn open_persistent(&self, path: &FsPath, options: OpenOptions) -> FsResult<Box<dyn File>> {
-            if let Some(gate) = &self.open_gate {
+            // Pause the WAL writer's open. Lease validation also opens a
+            // persistent handle, in read-only mode, before the writer starts.
+            if let Some(gate) = self
+                .open_gate
+                .as_ref()
+                .filter(|_| options.mode == cntryl_midge_core::io::OpenMode::ReadWrite)
+            {
                 gate.0.send(()).unwrap();
                 gate.1.lock().unwrap().recv().unwrap();
             }
