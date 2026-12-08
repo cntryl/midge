@@ -1030,7 +1030,7 @@ impl RuntimeStorageMaterialization {
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
         let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
-        metadata_publication_lock.configure_capture_memory(memory.checkpoint_pool());
+        metadata_publication_lock.configure_capture_memory(memory.maintenance_pool());
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -1121,7 +1121,7 @@ impl RuntimeStorageMaterialization {
         let recovery_memory = super::streaming_recovery::CloudRecoveryMemory::new(opts, limits);
         cloud
             .hybrid_storage
-            .bind_maintenance_memory(recovery_memory.checkpoint_pool());
+            .bind_maintenance_memory(recovery_memory.maintenance_pool());
         let wal_catalog =
             startup_lease.fence_recovery_stores(opts, &cloud.hybrid_storage, scope)?;
 
@@ -1293,7 +1293,7 @@ impl RuntimeStorageMaterialization {
             Self::build_hybrid_storage(opts, &wal_storage, &sst_storage, &metadata_storage);
         let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
         let recovery_memory = super::streaming_recovery::CloudRecoveryMemory::new(opts, limits);
-        hybrid_storage.bind_maintenance_memory(recovery_memory.checkpoint_pool());
+        hybrid_storage.bind_maintenance_memory(recovery_memory.maintenance_pool());
         startup_lease.reconcile_cloud_format(
             &metadata_storage,
             opts.storage_io_timeout(),

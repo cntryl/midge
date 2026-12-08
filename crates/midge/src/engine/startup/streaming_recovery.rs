@@ -40,6 +40,7 @@ pub(super) struct CloudRecoveryMemory {
     budget: ResourceBudget,
     read_window: usize,
     checkpoint_workspace: ResourceBudget,
+    maintenance_workspace: ResourceBudget,
     checkpoint_tail: bool,
 }
 
@@ -53,8 +54,17 @@ impl CloudRecoveryMemory {
             opts.flush_memory_limit().min(allowance)
         };
         let budget = opts.phase_memory_pool(allowance);
+        let checkpoint_workspace = budget.child(checkpoint_workspace);
+        // Keep the default metadata and WAL catalog allowances on their
+        // original limits while accounting both in the startup ledger.
+        let maintenance_workspace = if checkpoint_tail {
+            checkpoint_workspace.clone()
+        } else {
+            budget.child(opts.compaction_memory_pool_size())
+        };
         Self {
-            checkpoint_workspace: budget.child(checkpoint_workspace),
+            checkpoint_workspace,
+            maintenance_workspace,
             budget,
             read_window: StartupWalReplay::read_window(opts, limits),
             checkpoint_tail,
@@ -88,6 +98,10 @@ impl CloudRecoveryMemory {
 
     pub(super) fn checkpoint_pool(&self) -> ResourceBudget {
         self.checkpoint_workspace.clone()
+    }
+
+    pub(super) fn maintenance_pool(&self) -> ResourceBudget {
+        self.maintenance_workspace.clone()
     }
 
     fn snapshot(&self, limits: StreamingReplayLimits) -> CloudWalRecoveryMemorySnapshot {
