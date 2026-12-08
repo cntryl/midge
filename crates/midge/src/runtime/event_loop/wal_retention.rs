@@ -51,7 +51,10 @@ impl EventLoop {
         &mut self,
         to: u64,
     ) -> Option<crate::runtime::wal_history::RetiredWal> {
-        cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_local_wal_retirement");
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::cloud::before_local_wal_retirement",
+            |_| None
+        );
         match self.actors.wal_actor.retire_wal_below(&mut self.state, to) {
             Ok(retired) => {
                 cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_local_wal_unlink");

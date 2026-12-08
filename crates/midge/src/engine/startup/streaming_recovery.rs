@@ -573,7 +573,12 @@ fn build_checkpoint_output(
         format!("recovery-{}-{}.tmp", config.writer_epoch, identity.flush_id),
     );
     let completion = super::timing::measure("recovery_checkpoint_construction", || {
-        actor.submit_build(identity, table, staging_path, config.hybrid_storage.clone())?;
+        actor.submit_build(
+            identity,
+            table,
+            staging_path,
+            config.hybrid_storage.as_ref(),
+        )?;
         let FlushWorkerResult::Build(completion) = receive_completion(
             actor,
             rx,

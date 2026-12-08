@@ -667,6 +667,132 @@ mod cloud_many_families {
         }
     }
 
+    fn assert_unflushable_write_rejected(
+        engine: &Engine,
+        family: &ColumnFamilyHandle,
+        path: &Path,
+    ) {
+        let wal_before = file_bytes(&path.join("wal"));
+        let mut oversized = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .expect("oversized transaction");
+        oversized
+            .put(b"too-large".to_vec(), vec![1; 64 * 1024], None)
+            .expect("buffer put");
+        assert!(matches!(
+            oversized.commit(WriteOptions::cloud_strict()),
+            Err(MidgeError::NoSpace(_))
+        ));
+        assert_eq!(
+            file_bytes(&path.join("wal")),
+            wal_before,
+            "unflushable indivisible transactions must fail before WAL growth"
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_keep_accepted_cloud_flush_waiters_when_another_worker_holds_staging() {
+        use cntryl_midge::{RuntimeMetricsSnapshot, StorageAdmissionKind};
+        use cntryl_midge_durability::wal::ledger_store::LedgerStore;
+
+        // Arrange
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let limit = 256 * 1024;
+        let options = OpenOptions::cloud_simulated(path, "bucket", "overlapping-flushes")
+            .local_storage_budget(limit)
+            .flush_concurrency(2)
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let families = ["first", "second"].map(|name| engine.create_column_family(name).unwrap());
+        let values = incompressible_values(families.len(), 23 * 1024);
+        assert_unflushable_write_rejected(&engine, &families[0], path);
+        let fs = cntryl_midge_core::io::RealFs::new(path.join("wal")).unwrap();
+        let log_start = || LedgerStore::load(&fs).unwrap().unwrap().0.log_start();
+        let initial_retirement = log_start();
+        fail::cfg("midge::cloud::before_local_wal_retirement", "return").unwrap();
+        fail::cfg("midge::cloud::defer_wal_prune_admission", "return").unwrap();
+        let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam::channel::bounded(1);
+        let held = std::sync::atomic::AtomicBool::new(false);
+        let timeout = Duration::from_secs(10);
+        fail::cfg_callback("midge::flush_worker::after_scratch_creation", move || {
+            if !held.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(timeout);
+            }
+        })
+        .unwrap();
+
+        // Act
+        commit_after_reclaiming_wal(&engine, &families[0], &values[0], &[]);
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("first worker holds staging");
+        commit_after_reclaiming_wal(&engine, &families[1], &values[1], &[]);
+        let (blocked, retirement, physical, flushes) = std::thread::scope(|scope| {
+            let waiters = families.each_ref().map(|family| {
+                let engine = &engine;
+                scope.spawn(move || engine.flush_cf(family))
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let blocked: RuntimeMetricsSnapshot = loop {
+                let observed = engine.metrics().get_runtime_metrics().unwrap();
+                if observed
+                    .local_storage
+                    .unwrap()
+                    .blocked_admission
+                    .is_some_and(|block| block.operation == StorageAdmissionKind::Flush)
+                    || Instant::now() >= deadline
+                {
+                    break observed;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let retirement = log_start();
+            let physical = working_bytes(path);
+            fail::remove("midge::cloud::before_local_wal_retirement");
+            fail::remove("midge::cloud::defer_wal_prune_admission");
+            release_tx.send(()).unwrap();
+            let flushes = waiters.map(|waiter| waiter.join().unwrap());
+            (blocked, retirement, physical, flushes)
+        });
+
+        // Assert
+        let storage = blocked.local_storage.unwrap();
+        eprintln!(
+            "blocked flush at WAL log start {retirement}, physical bytes {physical}, {storage:?}"
+        );
+        assert_eq!(
+            storage.blocked_admission.unwrap().operation,
+            StorageAdmissionKind::Flush
+        );
+        assert_eq!(storage.usage.reservations, 1);
+        assert!(storage.usage.flush_staging_reserved_bytes > 0);
+        assert!(storage.usage.wal_bytes >= 2 * 23 * 1024);
+        assert_eq!(retirement, initial_retirement);
+        assert!(physical <= limit && storage.total_committed_bytes <= limit);
+        assert_eq!(blocked.flush_failures_total, 0);
+        for flush in flushes {
+            flush.expect("the original flush waiter must complete after staging returns");
+        }
+        assert!(stable_working_bytes(path) <= limit);
+        engine.shutdown(Duration::from_secs(30)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        for (family, value) in families.iter().zip(&values) {
+            let tx = reopened
+                .begin_tx(family.id(), TransactionMode::ReadOnly)
+                .unwrap();
+            assert_eq!(tx.get(b"key").unwrap().as_deref(), Some(value.as_slice()));
+        }
+    }
+
     #[test]
     fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
         // Arrange
@@ -726,22 +852,7 @@ mod cloud_many_families {
             .collect();
         let values = incompressible_values(families.len(), 2048);
 
-        let wal_before = file_bytes(&db_path.join("wal"));
-        let mut oversized = engine
-            .begin_tx(families[0].id(), TransactionMode::ReadWrite)
-            .expect("oversized transaction");
-        oversized
-            .put(b"too-large".to_vec(), vec![1; 64 * 1024], None)
-            .expect("buffer put");
-        assert!(matches!(
-            oversized.commit(WriteOptions::cloud_strict()),
-            Err(MidgeError::NoSpace(_))
-        ));
-        assert_eq!(
-            file_bytes(&db_path.join("wal")),
-            wal_before,
-            "unflushable indivisible transactions must fail before WAL growth"
-        );
+        assert_unflushable_write_rejected(&engine, &families[0], db_path);
 
         // Act
         for (index, (family, value)) in families.iter().zip(&values).enumerate() {

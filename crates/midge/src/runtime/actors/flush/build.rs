@@ -1,6 +1,6 @@
 //! Bounded construction from an immutable memtable; output stays local until publication.
 
-use super::{FlushActor, FlushBuildTask};
+use super::FlushBuildTask;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::FsError;
@@ -33,7 +33,7 @@ impl Bounds {
 
 pub(super) fn write(
     factory: &cntryl_midge_table::sst::FsSstFactoryIo,
-    task: &mut FlushBuildTask,
+    task: &FlushBuildTask,
     budget: &ResourceBudget,
 ) -> MidgeResult<cntryl_midge_durability::metadata::intent::FileMeta> {
     if !factory.compaction_scratch_cleanup_verified() {
@@ -50,15 +50,6 @@ pub(super) fn write(
         ))
         .map_err(FsError::into_midge)?;
     }
-    // Streaming scratch and final output can coexist. Admission must precede
-    // creation of the writer, which can write scratch on its first full block.
-    task.reservation = FlushActor::reserve_flush(
-        task.hybrid_storage.as_ref(),
-        task.identity.cf_id,
-        cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
-            task.memtable.encoded_size_upper_bound(),
-        ),
-    )?;
     let mut writer = factory.create_for_flush(budget.clone())?;
     cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_scratch_creation");
     let mut bounds = Bounds::default();
