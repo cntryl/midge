@@ -2,6 +2,9 @@ use super::{
     Arc, EventLoop, FlushBuildCompletion, FlushBuildOutput, FlushIdentity, FlushPublishTask,
     FlushWorkerResult, ImmutableFlush, ImmutableFlushPhase, Origin,
 };
+use crate::runtime::actors::flush::FlushActor;
+use cntryl_midge_core::common::MidgeError;
+use cntryl_midge_table::memtable::size_bound::flush_staging_bytes;
 
 impl EventLoop {
     pub(in crate::runtime::event_loop) fn column_family_flush_pipeline_active(
@@ -161,6 +164,15 @@ impl EventLoop {
         if self.flush_start_blocked(allow_during_shutdown) {
             return;
         }
+        let hybrid = self.actors.cloud_coordinator.hybrid_storage.as_ref();
+        self.state.wake_flushes_with_available_staging(|| {
+            hybrid.map_or(0, |storage| {
+                let budget = storage.budget_snapshot();
+                budget
+                    .free_bytes
+                    .saturating_add(budget.usage.flush_headroom_reserved_bytes)
+            })
+        });
         let actor = &self.actors.flush_actor;
         let mirror = &self.actors.cloud_coordinator.metadata_mirror;
         let awaiting_name = mirror.pending_flush.filter(|_| mirror.is_running());
@@ -198,28 +210,8 @@ impl EventLoop {
         };
         flush.sst_name = Some(sst_name);
         flush.sst_seq = Some(sst_seq);
-        if let Some(mut build) = flush.built.clone() {
-            if build.reservation.is_none() {
-                let Some((cf_id, _)) = self.state.immutable_flush_by_id(flush.flush_id) else {
-                    return;
-                };
-                let reservation = match crate::runtime::actors::flush::FlushActor::reserve_flush(
-                    self.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                    cf_id,
-                    build.file_meta.size_bytes.saturating_mul(2),
-                ) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        self.fail_flush_pipeline(flush.flush_id, None, &error);
-                        return;
-                    }
-                };
-                build.reservation = reservation;
-                if let Some((_, current)) = self.state.immutable_flush_by_id_mut(flush.flush_id) {
-                    current.built = Some(build.clone());
-                }
-            }
-            self.schedule_flush_publication(&flush, build);
+        if let Some(build) = flush.built.clone() {
+            self.resume_built_flush(&flush, build);
             return;
         }
 
@@ -232,9 +224,47 @@ impl EventLoop {
             identity,
             Arc::clone(&flush.memtable),
             staging_path,
-            self.actors.cloud_coordinator.hybrid_storage.clone(),
+            self.actors.cloud_coordinator.hybrid_storage.as_ref(),
         ) {
-            self.fail_flush_pipeline(flush.flush_id, None, &error);
+            let bytes = flush_staging_bytes(flush.memtable.encoded_size_upper_bound());
+            self.handle_flush_staging_error(flush.flush_id, bytes, &error);
+        }
+    }
+
+    fn resume_built_flush(&mut self, flush: &ImmutableFlush, mut build: FlushBuildOutput) {
+        if build.reservation.is_none() {
+            let bytes = build.file_meta.size_bytes.saturating_mul(2).max(1);
+            build.reservation = match FlushActor::reserve_flush(
+                self.actors.cloud_coordinator.hybrid_storage.as_ref(),
+                build.identity.cf_id,
+                bytes,
+            ) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    self.handle_flush_staging_error(flush.flush_id, bytes, &error);
+                    return;
+                }
+            };
+            if let Some((_, current)) = self.state.immutable_flush_by_id_mut(flush.flush_id) {
+                current.built = Some(build.clone());
+            }
+        }
+        self.schedule_flush_publication(flush, build);
+    }
+
+    fn handle_flush_staging_error(&mut self, flush_id: u64, bytes: u64, error: &MidgeError) {
+        if matches!(error, MidgeError::NoSpace(_))
+            && self
+                .cloud_flush_staging_window()
+                .is_some_and(|window| bytes <= window)
+        {
+            // Admission already set aside reusable staging for this data.
+            // A concurrent owner can hold it until publication or cleanup.
+            // Keep the accepted generation and its original callers queued.
+            self.state
+                .defer_flush_until_staging_available(flush_id, bytes);
+        } else {
+            self.fail_flush_pipeline(flush_id, None, error);
         }
     }
 

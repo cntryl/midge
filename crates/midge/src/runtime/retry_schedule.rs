@@ -44,6 +44,13 @@ impl RetrySchedule {
         self.defer();
     }
 
+    pub(crate) fn back_off(&mut self, limit: Duration) {
+        if self.is_scheduled() {
+            self.delay = self.delay.saturating_mul(2).min(limit);
+        }
+        self.defer();
+    }
+
     pub(crate) fn mark_due(&mut self) {
         self.at = Some(self.clock.now());
     }

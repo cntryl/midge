@@ -69,6 +69,7 @@ pub(crate) struct ImmutableFlush {
     pub sequence: u64,
     pub phase: ImmutableFlushPhase,
     pub built: Option<crate::runtime::actors::flush::FlushBuildOutput>,
+    pub waiting_for_staging: Option<u64>,
     pub failures: u32,
     pub retry: crate::runtime::retry_schedule::RetrySchedule,
 }

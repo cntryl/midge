@@ -64,6 +64,7 @@ impl RuntimeState {
             sequence,
             phase: ImmutableFlushPhase::Queued,
             built: None,
+            waiting_for_staging: None,
             failures: 0,
             retry: crate::runtime::retry_schedule::RetrySchedule::new(INITIAL_FLUSH_RETRY_BACKOFF),
         };
@@ -155,10 +156,43 @@ impl RuntimeState {
         let delay = INITIAL_FLUSH_RETRY_BACKOFF
             .saturating_mul(u32::try_from(multiplier).unwrap_or(u32::MAX))
             .min(MAX_FLUSH_RETRY_BACKOFF);
+        flush.waiting_for_staging = None;
         flush.phase = ImmutableFlushPhase::RetryPending;
         flush.retry.defer_for(delay);
         self.flush_metrics.failures_total = self.flush_metrics.failures_total.saturating_add(1);
         Some(delay)
+    }
+
+    pub(crate) fn defer_flush_until_staging_available(&mut self, flush_id: u64, bytes: u64) {
+        if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
+            flush.waiting_for_staging = Some(bytes);
+            flush.phase = ImmutableFlushPhase::RetryPending;
+            flush.retry.back_off(MAX_FLUSH_RETRY_BACKOFF);
+        }
+    }
+
+    pub(crate) fn wake_flushes_with_available_staging(&mut self, available: impl FnOnce() -> u64) {
+        let mut waiters = self
+            .column_families
+            .values_mut()
+            .filter_map(|cf| cf.immutable_flushes.first_mut())
+            .filter(|flush| {
+                flush.phase == ImmutableFlushPhase::RetryPending
+                    && flush.waiting_for_staging.is_some()
+            })
+            .peekable();
+        if waiters.peek().is_none() {
+            return;
+        }
+        let available = available();
+        for flush in waiters {
+            if flush
+                .waiting_for_staging
+                .is_some_and(|bytes| bytes <= available)
+            {
+                flush.retry.mark_due();
+            }
+        }
     }
 
     pub(crate) fn complete_immutable_flush(

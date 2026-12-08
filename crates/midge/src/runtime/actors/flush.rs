@@ -254,13 +254,11 @@ impl FlushWorkerResult {
     }
 }
 
-#[derive(Clone)]
 struct FlushBuildTask {
     identity: FlushIdentity,
     memtable: Arc<cntryl_midge_table::memtable::SkipListMemtable>,
     staging_path: PathBuf,
     reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
-    hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
 }
 
 enum FlushWorkerTask {
@@ -523,19 +521,32 @@ impl FlushActor {
         identity: FlushIdentity,
         memtable: Arc<cntryl_midge_table::memtable::SkipListMemtable>,
         staging_path: PathBuf,
-        hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
+        hybrid_storage: Option<&Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> MidgeResult<()> {
         if self.memory_mode {
             return Ok(());
         }
+        // A worker may create scratch on its first full block. Acquire the
+        // entire staging allowance before giving it work or a pipeline slot.
+        let reservation = Self::reserve_flush(
+            hybrid_storage,
+            identity.cf_id,
+            cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
+                memtable.encoded_size_upper_bound(),
+            ),
+        )?;
         let task = FlushWorkerTask::Build(FlushBuildTask {
             identity,
             memtable,
             staging_path,
-            reservation: None,
-            hybrid_storage,
+            reservation,
         });
-        self.submit_task(identity, task, false)
+        let result = self.submit_task(identity, task, false);
+        if result.is_err() {
+            // The worker never received this token and owns no output.
+            Self::release_reservation(hybrid_storage, reservation);
+        }
+        result
     }
 
     pub(crate) fn submit_publish(&mut self, task: FlushPublishTask) -> MidgeResult<()> {
@@ -679,7 +690,7 @@ impl FlushActor {
                 let started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_build");
-                    build::write(sst_factory, &mut task, budget)
+                    build::write(sst_factory, &task, budget)
                 }));
                 let build_ns = elapsed_ns(started);
                 let result = match result {
@@ -765,7 +776,7 @@ impl FlushActor {
     #[cfg(test)]
     fn write_memtable_to_staging(
         factory: &Arc<cntryl_midge_table::sst::FsSstFactoryIo>,
-        task: &mut FlushBuildTask,
+        task: &FlushBuildTask,
     ) -> MidgeResult<cntryl_midge_durability::metadata::intent::FileMeta> {
         build::write(
             factory,
@@ -1285,12 +1296,11 @@ mod tests {
         };
         let memtable = Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new());
         memtable.put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
-        let mut build_task = FlushBuildTask {
+        let build_task = FlushBuildTask {
             identity,
             memtable,
             staging_path: staging_path.clone(),
             reservation: None,
-            hybrid_storage: None,
         };
         // Rooted at the database directory because this fixture stages flush
         // output beside `sst/` rather than inside it.
@@ -1300,7 +1310,7 @@ mod tests {
             cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 64 * 1024)
                 .with_compression_policy(cntryl_midge_core::codec::CompressionPolicy::default()),
         );
-        let file_meta = FlushActor::write_memtable_to_staging(&sst_factory, &mut build_task)?;
+        let file_meta = FlushActor::write_memtable_to_staging(&sst_factory, &build_task)?;
 
         let sst_backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
         let sst_cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
@@ -1413,18 +1423,31 @@ mod tests {
         .unwrap();
         let memtable = Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new());
         memtable.put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
+        let reserve = || {
+            FlushActor::reserve_flush(
+                Some(&fixture.hybrid_storage),
+                fixture.task.build.identity.cf_id,
+                cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
+                    memtable.encoded_size_upper_bound(),
+                ),
+            )
+        };
         let task = FlushBuildTask {
             identity: fixture.task.build.identity,
-            memtable,
+            memtable: Arc::clone(&memtable),
             staging_path: fixture.directory.path().join("output.sst"),
-            reservation: None,
-            hybrid_storage: Some(fixture.hybrid_storage.clone()),
+            reservation: reserve()?,
         };
         let (tx, rx) = crossbeam::channel::unbounded();
         let (completed, results) = crossbeam::channel::unbounded();
         for task in [
-            FlushWorkerTask::Build(task.clone()),
             FlushWorkerTask::Build(task),
+            FlushWorkerTask::Build(FlushBuildTask {
+                identity: fixture.task.build.identity,
+                memtable: Arc::clone(&memtable),
+                staging_path: fixture.directory.path().join("other-output.sst"),
+                reservation: reserve()?,
+            }),
             FlushWorkerTask::Shutdown,
         ] {
             tx.send(SubmittedFlushTask {
@@ -1617,31 +1640,32 @@ mod tests {
         let memtable = Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new());
         memtable.put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
         let staging_path = fixture.directory.path().join("admitted/flush-2.sst");
-        let mut task = FlushBuildTask {
-            identity: fixture.task.build.identity,
-            memtable,
-            staging_path: staging_path.clone(),
-            reservation: None,
-            hybrid_storage: Some(Arc::clone(hybrid)),
-        };
-        let fs = Arc::new(
+        let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(
             cntryl_midge_core::io::RealFs::new(fixture.directory.path())
                 .map_err(FsError::into_midge)?,
         );
-        let factory: Arc<cntryl_midge_table::sst::FsSstFactoryIo> =
-            Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 64 * 1024));
+        let (completion_tx, completion_rx) = crossbeam::channel::unbounded();
+        let mut actor = FlushActor::new(
+            &fs,
+            false,
+            &cntryl_midge_core::codec::CompressionPolicy::default(),
+            &completion_tx,
+        )?;
 
         // Act
-        let result = FlushActor::write_memtable_to_staging(&factory, &mut task);
+        let result = actor.submit_build(
+            fixture.task.build.identity,
+            memtable,
+            staging_path.clone(),
+            Some(hybrid),
+        );
 
         // Assert
         assert!(matches!(result, Err(MidgeError::NoSpace(_))));
         assert!(!staging_path.exists());
-        assert_eq!(
-            std::fs::read_dir(staging_path.parent().unwrap())?.count(),
-            0
-        );
-        assert!(task.reservation.is_none());
+        assert!(!staging_path.parent().unwrap().exists());
+        actor.shutdown_and_join()?;
+        assert!(completion_rx.is_empty());
         assert_eq!(hybrid.budget_snapshot().total_committed_bytes, 0);
         Ok(())
     }
