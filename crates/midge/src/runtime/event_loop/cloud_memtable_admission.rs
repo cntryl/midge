@@ -134,7 +134,11 @@ impl EventLoop {
             .hybrid_storage
             .as_ref()
             .expect("cloud staging storage")
-            .set_flush_headroom(required)?;
+            .admit_write_flush_headroom(required, || {
+                self.actors
+                    .wal_actor
+                    .reclaimable_cloud_wal_bytes(&self.state)
+            })?;
         for cf_id in freeze {
             self.freeze_active_memtable(cf_id)?;
         }

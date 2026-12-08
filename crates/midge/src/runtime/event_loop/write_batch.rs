@@ -71,14 +71,18 @@ impl EventLoop {
     ) -> bool {
         self.state.should_stall_writes(cf_id)
             || !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
-            || self
-                .actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .is_some_and(|storage| {
-                    storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
-                })
+            || self.cloud_storage_stalls_writes()
+    }
+
+    fn cloud_storage_stalls_writes(&self) -> bool {
+        self.actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .is_some_and(|storage| {
+                storage.write_capacity_stalled()
+                    || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
+            })
     }
 
     pub(super) fn write_pressure_mask(
@@ -106,15 +110,7 @@ impl EventLoop {
             if !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty() {
                 mask |= PRESSURE_CLOUD_PENDING;
             }
-            if self
-                .actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .is_some_and(|storage| {
-                    storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
-                })
-            {
+            if self.cloud_storage_stalls_writes() {
                 mask |= PRESSURE_UPLOAD_STALLED;
             }
             mask

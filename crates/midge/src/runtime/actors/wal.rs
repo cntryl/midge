@@ -925,7 +925,7 @@ impl WalActor {
         self.read_resources = resources;
     }
 
-    fn admit_wal_records(&self, records: &[WalRecord]) -> MidgeResult<u64> {
+    fn admit_wal_records(&self, state: &RuntimeState, records: &[WalRecord]) -> MidgeResult<u64> {
         let Some(storage) = self
             .storage_budget
             .as_ref()
@@ -946,8 +946,34 @@ impl WalActor {
                     )
                 })
         })?;
-        storage.admit_local_wal_bytes(bytes)?;
+        storage.admit_write_wal(bytes, || self.reclaimable_cloud_wal_bytes(state))?;
         Ok(bytes)
+    }
+
+    /// Live ledger members are owned by the seal/upload/retirement protocol.
+    /// Journal files, orphans, and unresolved unlinks contribute no credit.
+    pub(crate) fn reclaimable_cloud_wal_bytes(&self, state: &RuntimeState) -> u64 {
+        if !self.is_cloud_async() || self.is_fenced() || state.is_memory_mode() {
+            return 0;
+        }
+        let sealed = state
+            .wal
+            .history
+            .ledger()
+            .member_facts()
+            .filter_map(|member| member.sealed.as_ref())
+            .map(|facts| facts.data_len.saturating_add(facts.footer_frame_bytes()))
+            .fold(0_u64, u64::saturating_add);
+        // A non-empty open segment has its own scheduled seal deadline.
+        let open = self
+            .writer()
+            .filter(|_| state.wal.pending_writes > 0)
+            .map_or(0, |writer| {
+                writer
+                    .current_pos()
+                    .saturating_sub(cntryl_midge_durability::wal::format::HEADER_LEN as u64)
+            });
+        sealed.saturating_add(open)
     }
 
     fn settle_wal_append(&self, admitted: u64, previous_position: u64) {

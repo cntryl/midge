@@ -226,6 +226,7 @@ impl EventLoop {
                 .cloud_wal
                 .backlog()
                 .retry_timeout(),
+            self.cloud_local_retirement_retry_timeout(),
             self.flush_retry_timeout(false),
             CompactionCoordinator::capture_retry_timeout(self),
             Some(self.background_maintenance_timeout()),
@@ -269,6 +270,7 @@ impl EventLoop {
         if self.wal_group_in_flight() {
             return;
         }
+        self.retry_cloud_local_wal_retirement();
         self.record_due_sync_floor();
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         self.wake_write_stall_waiters();

@@ -2,6 +2,21 @@
 
 use super::{actor, HybridStorage, HybridStorageBudgetSnapshot, StorageEvent};
 use crate::hybrid::pressure::StorageAdmissionKind;
+use cntryl_midge_core::{MidgeError, MidgeResult};
+
+const FLUSH_HEADROOM_REFUSED: &str =
+    "ephemeral local disk cannot preserve flush staging for accepted cloud writes";
+const WAL_APPEND_REFUSED: &str = "ephemeral local disk budget cannot admit WAL append";
+
+fn write_capacity_error(result: actor::ReservationResult, operation: &str) -> MidgeError {
+    if result == actor::ReservationResult::WaitForCloudUpload {
+        MidgeError::WriteStall(format!(
+            "{operation}; waiting for local WAL or flush staging reclamation"
+        ))
+    } else {
+        MidgeError::NoSpace(operation.into())
+    }
+}
 
 impl HybridStorage {
     fn observe_admission<T>(
@@ -31,13 +46,38 @@ impl HybridStorage {
         self.observe_admission(StorageAdmissionKind::FlushHeadroom, bytes, |actor| {
             actor.set_flush_headroom(bytes)
         })
-        .map_err(|_| {
-            cntryl_midge_core::MidgeError::NoSpace(
-                "ephemeral local disk cannot preserve flush staging for accepted cloud writes"
-                    .into(),
-            )
-        })
+        .map_err(|_| MidgeError::NoSpace(FLUSH_HEADROOM_REFUSED.into()))
     }
+
+    /// Admit flush staging for a prospective transaction before its WAL append.
+    pub fn admit_write_flush_headroom(
+        &self,
+        bytes: u64,
+        reclaimable_wal: impl FnOnce() -> u64,
+    ) -> MidgeResult<()> {
+        self.observe_admission(StorageAdmissionKind::FlushHeadroom, bytes, |actor| {
+            actor.admit_write_flush_headroom(bytes, reclaimable_wal)
+        })
+        .map_err(|error| write_capacity_error(error, FLUSH_HEADROOM_REFUSED))
+    }
+
+    /// Reserve a prospective WAL append, classifying a refusal before any IO.
+    pub fn admit_write_wal(
+        &self,
+        bytes: u64,
+        reclaimable_wal: impl FnOnce() -> u64,
+    ) -> MidgeResult<()> {
+        self.observe_admission(StorageAdmissionKind::Wal, bytes, |actor| {
+            actor.admit_write_wal(bytes, reclaimable_wal)
+        })
+        .map_err(|error| write_capacity_error(error, WAL_APPEND_REFUSED))
+    }
+
+    #[must_use]
+    pub fn write_capacity_stalled(&self) -> bool {
+        self.budget_actor.lock().write_capacity_stalled()
+    }
+
     pub fn reconcile_startup_scratch_residue(
         &self,
         bytes: u64,
@@ -74,9 +114,7 @@ impl HybridStorage {
         });
         if let Err(result) = result {
             self.emit_reservation_result(result);
-            return Err(cntryl_midge_core::MidgeError::NoSpace(
-                "ephemeral local disk budget cannot admit WAL append".into(),
-            ));
+            return Err(MidgeError::NoSpace(WAL_APPEND_REFUSED.into()));
         }
         Ok(())
     }
@@ -189,8 +227,14 @@ impl HybridStorage {
 
     /// Release the exact flush reservation whose output did not publish.
     pub fn flush_failed_with_token(&self, token: actor::StorageReservationToken) {
-        let mut actor = self.budget_actor.lock();
-        let _ = actor.abort_flush_for(token);
+        if self.budget_actor.lock().abort_flush_for(token) && self.ephemeral_sst_cache_enabled() {
+            self.emit_reservation_result(actor::ReservationResult::Ok);
+        }
+    }
+
+    /// Preserve the charge for failed scratch that lacks a confirmed unlink.
+    pub fn retain_failed_flush(&self, token: actor::StorageReservationToken) {
+        self.budget_actor.lock().retain_failed_flush(token);
     }
 
     /// Reserve compaction output space and return the token for its terminal

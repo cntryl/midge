@@ -24,6 +24,8 @@ use super::config::{MidgeOptions, StorageMode};
 pub const KEY_SIZE: usize = 16;
 pub const DEFAULT_VALUE_SIZE: usize = 128;
 
+#[path = "ycsb/acknowledged_updates.rs"]
+pub mod acknowledged_updates;
 #[path = "ycsb/inventory.rs"]
 pub mod inventory;
 

@@ -258,6 +258,7 @@ struct FlushBuildTask {
     identity: FlushIdentity,
     memtable: Arc<cntryl_midge_table::memtable::SkipListMemtable>,
     staging_path: PathBuf,
+    hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
 }
 
@@ -522,6 +523,7 @@ impl FlushActor {
             identity,
             memtable,
             staging_path,
+            hybrid_storage: hybrid_storage.cloned(),
             reservation,
         });
         let result = self.submit_task(identity, task, false);
@@ -689,7 +691,11 @@ impl FlushActor {
                     // A failed scratch unlink must not return disk capacity.
                     // The hybrid ledger retains this token until startup
                     // reconciles physical residue; block later builds too.
-                    task.reservation = None;
+                    if let (Some(storage), Some(token)) =
+                        (&task.hybrid_storage, task.reservation.take())
+                    {
+                        storage.retain_failed_flush(token);
+                    }
                 }
                 finished.store(true, Ordering::Release);
                 let _ = completion_tx.send(FlushWorkerResult::Build(FlushBuildCompletion {
@@ -1283,6 +1289,7 @@ mod tests {
             identity,
             memtable,
             staging_path: staging_path.clone(),
+            hybrid_storage: None,
             reservation: None,
         };
         // Rooted at the database directory because this fixture stages flush
@@ -1419,6 +1426,7 @@ mod tests {
             identity: fixture.task.build.identity,
             memtable: Arc::clone(&memtable),
             staging_path: fixture.directory.path().join("output.sst"),
+            hybrid_storage: Some(Arc::clone(&fixture.hybrid_storage)),
             reservation: reserve()?,
         };
         let (tx, rx) = crossbeam::channel::unbounded();
@@ -1429,6 +1437,7 @@ mod tests {
                 identity: fixture.task.build.identity,
                 memtable: Arc::clone(&memtable),
                 staging_path: fixture.directory.path().join("other-output.sst"),
+                hybrid_storage: Some(Arc::clone(&fixture.hybrid_storage)),
                 reservation: reserve()?,
             }),
             FlushWorkerTask::Shutdown,
