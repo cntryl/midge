@@ -6,8 +6,10 @@ use crate::runtime::actors::flush::{
     FlushPublishTask, FlushWorkerResult,
 };
 use crate::runtime::state::FlushManifestPublication;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::ReadFs;
+use cntryl_midge_core::types::CloudWalRecoveryMemorySnapshot;
 use cntryl_midge_durability::metadata::accounting::Origin;
 use cntryl_midge_durability::wal::recovery::streaming::{
     replay_wal_with_options, ReplayCheckpoint, ReplayCheckpointKind, ReplayOptions, ReplayScratch,
@@ -31,6 +33,78 @@ pub(super) struct StartupWalReplay {
     pub scope: Option<cntryl_midge_core::common::DeadlineScope>,
     pub substituted_wal: Option<SubstitutedWal>,
     pub local: Option<LocalReplay>,
+    pub memory: Option<CloudRecoveryMemory>,
+}
+
+pub(super) struct CloudRecoveryMemory {
+    budget: ResourceBudget,
+    read_window: usize,
+    checkpoint_workspace: ResourceBudget,
+    checkpoint_tail: bool,
+}
+
+impl CloudRecoveryMemory {
+    pub(super) fn new(opts: &crate::OpenOptions, limits: StreamingReplayLimits) -> Self {
+        let allowance = opts.memory_budget_bytes_for_wal_recovery();
+        let checkpoint_tail = opts.has_explicit_cloud_wal_recovery_memory();
+        let checkpoint_workspace = if checkpoint_tail {
+            allowance / 4
+        } else {
+            opts.flush_memory_limit().min(allowance)
+        };
+        let budget = opts.phase_memory_pool(allowance);
+        Self {
+            checkpoint_workspace: budget.child(checkpoint_workspace),
+            budget,
+            read_window: StartupWalReplay::read_window(opts, limits),
+            checkpoint_tail,
+        }
+    }
+
+    pub(super) fn reserve_decode_window(
+        &self,
+        limits: StreamingReplayLimits,
+        probing_local_wal: bool,
+    ) -> MidgeResult<ResourceReservation> {
+        // A spanning read can retain the first window, the current window
+        // and its replacement, as well as the assembled encoded frame.
+        // Salvage can open a second reader while the first is still alive.
+        // Unwrapped local probes also use a separate frame read-ahead window.
+        let read_ahead = if probing_local_wal {
+            limits.max_frame_bytes.min(1024 * 1024)
+        } else {
+            0
+        };
+        let windows = self
+            .read_window
+            .saturating_mul(4)
+            .max(read_ahead.saturating_mul(3));
+        let bytes = windows
+            .saturating_add(limits.max_frame_bytes)
+            .saturating_add(limits.max_pending_txn_bytes);
+        self.budget
+            .reserve(bytes, "cloud WAL read and decode workspace")
+    }
+
+    pub(super) fn checkpoint_pool(&self) -> ResourceBudget {
+        self.checkpoint_workspace.clone()
+    }
+
+    fn snapshot(&self, limits: StreamingReplayLimits) -> CloudWalRecoveryMemorySnapshot {
+        CloudWalRecoveryMemorySnapshot {
+            allowance_bytes: self.budget.limit(),
+            read_window_bytes: self.read_window,
+            max_frame_bytes: limits.max_frame_bytes,
+            max_pending_transaction_bytes: limits.max_pending_txn_bytes,
+            pending_transaction_buffer_bytes: limits
+                .max_pending_txn_bytes
+                .min(limits.max_memtable_encoded_bytes / 2),
+            max_memtable_encoded_bytes: limits.max_memtable_encoded_bytes,
+            target_memtable_encoded_bytes: limits.target_memtable_encoded_bytes,
+            checkpoint_workspace_bytes: self.checkpoint_workspace.limit(),
+            peak_accounted_bytes: self.budget.peak(),
+        }
+    }
 }
 
 pub(super) struct LocalReplay {
@@ -95,6 +169,7 @@ impl StartupWalReplay {
                 fence,
                 scratch_limit: opts.local_storage_budget_bytes(),
             }),
+            memory: None,
         }
     }
 
@@ -102,7 +177,7 @@ impl StartupWalReplay {
         opts: &super::super::OpenOptions,
         limits: StreamingReplayLimits,
     ) -> usize {
-        (opts.memory_budget_bytes() / 64)
+        (opts.memory_budget_bytes_for_wal_recovery() / 64)
             .min(limits.max_frame_bytes)
             .max(1)
     }
@@ -110,15 +185,20 @@ impl StartupWalReplay {
     pub(super) fn limits(opts: &super::super::OpenOptions) -> StreamingReplayLimits {
         let disk_window =
             usize::try_from(opts.local_storage_budget_bytes() / 2).unwrap_or(usize::MAX);
-        let hard_limit = (opts.memory_budget_bytes() / 8).min(disk_window);
-        let target = opts
-            .memtable_size_limit()
+        let memory = opts.memory_budget_bytes_for_wal_recovery();
+        let hard_limit = (memory / 8).min(disk_window);
+        let target_memory = if opts.has_explicit_cloud_wal_recovery_memory() {
+            memory / 16
+        } else {
+            opts.memtable_size_limit()
+        };
+        let target = target_memory
             .saturating_add(cntryl_midge_table::memtable::size_bound::FIXED_SST_BYTES)
             .min(hard_limit);
         StreamingReplayLimits {
-            max_frame_bytes: (opts.memory_budget_bytes() / 4)
+            max_frame_bytes: (memory / 4)
                 .min(cntryl_midge_durability::wal::frame::WAL_MAX_RECORD_LEN),
-            max_pending_txn_bytes: (opts.memory_budget_bytes() / 4)
+            max_pending_txn_bytes: (memory / 4)
                 .min(cntryl_midge_durability::wal::frame::WAL_MAX_VALUE_LEN)
                 .saturating_add(4096),
             max_memtable_encoded_bytes: hard_limit,
@@ -135,9 +215,16 @@ impl StartupWalReplay {
     pub(super) fn replay(
         mut self,
         materialized: &mut RuntimeStorageMaterialization,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<Option<CloudWalRecoveryMemorySnapshot>> {
         self.admit_checkpoint_window(materialized)?;
-        let mut writer = ReplayCheckpointWriter::new(materialized, self.limits)?;
+        let _decode_memory = self
+            .memory
+            .as_ref()
+            .filter(|_| !self.segments.is_empty())
+            .map(|memory| memory.reserve_decode_window(self.limits, false))
+            .transpose()?;
+        let mut writer =
+            ReplayCheckpointWriter::new(materialized, self.limits, self.memory.as_ref())?;
         let mut memtables = HashMap::new();
         let replay = self.replay_segments(materialized, &mut writer, &mut memtables);
         // Accepted worker work stays owned while the startup worker holds its lease.
@@ -150,7 +237,16 @@ impl StartupWalReplay {
         let shutdown = writer.actor.shutdown_and_join();
         let stats = recovery?;
         shutdown?;
-        self.install_recovered_tables(materialized, &stats, memtables)
+        if self.memory.is_some() {
+            for table in memtables.values() {
+                table.release_memory_after_replay();
+            }
+        }
+        self.install_recovered_tables(materialized, &stats, memtables)?;
+        Ok(self
+            .memory
+            .as_ref()
+            .map(|memory| memory.snapshot(self.limits)))
     }
 
     fn admit_checkpoint_window(
@@ -165,7 +261,16 @@ impl StartupWalReplay {
                 .limits
                 .target_memtable_encoded_bytes
                 .min(self.limits.max_memtable_encoded_bytes);
-            if self.limits.max_memtable_encoded_bytes == 0 {
+            let minimum = if self
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.checkpoint_tail)
+            {
+                cntryl_midge_table::memtable::size_bound::FIXED_SST_BYTES + 1
+            } else {
+                1
+            };
+            if self.limits.max_memtable_encoded_bytes < minimum {
                 return Err(MidgeError::NoSpace(
                     "local residue leaves no WAL recovery checkpoint capacity".into(),
                 ));
@@ -238,6 +343,7 @@ impl StartupWalReplay {
             ReplayOptions {
                 scope: scope.as_ref(),
                 scratch: Some(scratch),
+                memory: self.memory.as_ref().map(|memory| &memory.budget),
                 salvage_record_errors: self.local.is_some(),
                 ..ReplayOptions::new(
                     cntryl_midge_durability::wal::replay::ReplaySelection::Frontiers(&frontiers),
@@ -271,7 +377,12 @@ impl StartupWalReplay {
                 stop.segment
             )));
         }
-        if let Some(substitute) = &self.substituted_wal {
+        if self.substituted_wal.is_some()
+            || self
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.checkpoint_tail)
+        {
             let boundary = stats.max_sequence.unwrap_or(0).max(self.sequence_floor);
             writer.checkpoint(
                 materialized,
@@ -281,10 +392,12 @@ impl StartupWalReplay {
                     kind: ReplayCheckpointKind::Prefix,
                 },
             )?;
-            cntryl_midge_core::failpoints::fail_point!(
-                "midge::startup::substituted_wal_after_checkpoint_before_catalog_retire"
-            );
-            substitute.retire_after_checkpoint(materialized, boundary)?;
+            if let Some(substitute) = &self.substituted_wal {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::startup::substituted_wal_after_checkpoint_before_catalog_retire"
+                );
+                substitute.retire_after_checkpoint(materialized, boundary)?;
+            }
         }
         Ok(())
     }
@@ -356,14 +469,21 @@ impl ReplayCheckpointWriter {
     fn new(
         materialized: &RuntimeStorageMaterialization,
         limits: StreamingReplayLimits,
+        memory: Option<&CloudRecoveryMemory>,
     ) -> MidgeResult<Self> {
         let (tx, rx) = crossbeam::channel::bounded(1);
-        let actor = FlushActor::new_with_memory_limit(
+        let worker_budget = memory.map_or_else(
+            || ResourceBudget::new(materialized.runtime_config.flush_memory_limit),
+            CloudRecoveryMemory::checkpoint_pool,
+        );
+        let actor = FlushActor::new_with_worker_count(
             &materialized.state.fs,
             false,
             &materialized.runtime_config.compression_policy,
             &tx,
-            materialized.runtime_config.flush_memory_limit,
+            &worker_budget,
+            None,
+            1,
         )?;
         Ok(Self {
             actor,

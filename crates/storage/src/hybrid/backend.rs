@@ -179,7 +179,7 @@ pub struct HybridStorage {
     /// the primary's bytes, and only the mirror's CAS identity.
     wal_catalog_cache: Mutex<Option<(ControlObject, StorageObjectMetadata)>>,
     maintenance_memory:
-        std::sync::OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        parking_lot::RwLock<Option<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
     write_authority: std::sync::OnceLock<StorageWriteAuthority>,
     object_inventories: std::sync::OnceLock<ObjectInventories>,
 
@@ -378,7 +378,7 @@ impl HybridStorage {
             upload_worker_failed,
             wal_catalog_mutation: Mutex::new(()),
             wal_catalog_cache: Mutex::new(None),
-            maintenance_memory: std::sync::OnceLock::new(),
+            maintenance_memory: parking_lot::RwLock::new(None),
             write_authority: std::sync::OnceLock::new(),
             object_inventories: std::sync::OnceLock::new(),
             prune_workers: Arc::new(Mutex::new(PruneWorkerRegistry::new(
@@ -420,8 +420,14 @@ impl HybridStorage {
         &self,
         limit: usize,
     ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
+        if let Some(pool) = self.maintenance_memory() {
+            return pool;
+        }
         self.maintenance_memory
-            .get_or_init(|| cntryl_midge_core::common::resource_budget::ResourceBudget::new(limit))
+            .write()
+            .get_or_insert_with(|| {
+                cntryl_midge_core::common::resource_budget::ResourceBudget::new(limit)
+            })
             .clone()
     }
 
@@ -430,13 +436,22 @@ impl HybridStorage {
         &self,
         pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
-        let _ = self.maintenance_memory.set(pool);
+        let _ = self.maintenance_memory.write().get_or_insert(pool);
+    }
+
+    /// Select the steady-state ledger after startup has joined its recovery workers.
+    /// Any reservation already owned by a provider completion retains its original ledger.
+    pub fn finish_startup_maintenance_memory(
+        &self,
+        pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) {
+        *self.maintenance_memory.write() = Some(pool);
     }
 
     pub fn maintenance_memory(
         &self,
     ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget> {
-        self.maintenance_memory.get().cloned()
+        self.maintenance_memory.read().clone()
     }
 
     /// Acquire the in-process WAL catalog mutation lock within the caller's budget.

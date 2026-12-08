@@ -212,9 +212,12 @@ impl RuntimeRecoveryMaterialization {
         }
 
         Self::prepare_storage_for_wal_replay(&mut materialized)?;
-        if let Some(replay) = materialized.streaming_wal.take() {
-            super::timing::measure("wal_replay", || replay.replay(&mut materialized))?;
-        }
+        let cloud_wal_recovery_memory = materialized
+            .streaming_wal
+            .take()
+            .map(|replay| super::timing::measure("wal_replay", || replay.replay(&mut materialized)))
+            .transpose()?
+            .flatten();
         if let Some(storage) = &materialized.runtime_config.hybrid_storage {
             storage.configure_wal_control_headroom();
         }
@@ -227,6 +230,7 @@ impl RuntimeRecoveryMaterialization {
             runtime_config: materialized.runtime_config,
             recovered_sequence,
             recovered_cf_metas,
+            cloud_wal_recovery_memory,
         })
     }
 }

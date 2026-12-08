@@ -7,6 +7,7 @@ use super::{
 };
 use crate::wal::format::{Chain, SegmentScan, HEADER_LEN};
 use crate::wal::{types::WalOpRole, WalRecord};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{FsPath, ReadFs};
 use cntryl_midge_table::memtable::{size_bound, SkipListMemtable};
@@ -140,6 +141,8 @@ pub struct ReplayOptions<'a> {
     pub spill_pending_txns: bool,
     /// Startup may spill above the bounded in-memory transaction window.
     pub scratch: Option<ReplayScratch<'a>>,
+    /// Startup phase ledger shared with the read and checkpoint workspaces.
+    pub memory: Option<&'a ResourceBudget>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +164,7 @@ impl<'a> ReplayOptions<'a> {
             salvage_record_errors: false,
             spill_pending_txns: false,
             scratch: None,
+            memory: None,
         }
     }
 
@@ -201,6 +205,7 @@ struct PendingTxn<'a> {
     bytes: usize,
     /// The column family the transaction's begin frame names.
     cf_id: u32,
+    memory: Option<ResourceReservation>,
 }
 
 enum PendingRecords<'a> {
@@ -213,6 +218,7 @@ struct TxnSpool<'a> {
     file: std::fs::File,
     record_count: usize,
     reservation: SpoolReservation<'a>,
+    memory: Option<&'a ResourceBudget>,
 }
 
 struct SpoolReservation<'a> {
@@ -229,7 +235,10 @@ impl Drop for SpoolReservation<'_> {
 }
 
 impl<'a> TxnSpool<'a> {
-    fn new(scratch: Option<ReplayScratch<'a>>) -> MidgeResult<Self> {
+    fn new(
+        scratch: Option<ReplayScratch<'a>>,
+        memory: Option<&'a ResourceBudget>,
+    ) -> MidgeResult<Self> {
         let file = match scratch {
             Some(scratch) => tempfile::tempfile_in(scratch.directory)?,
             None => tempfile::tempfile()?,
@@ -240,11 +249,18 @@ impl<'a> TxnSpool<'a> {
             file,
             record_count: 0,
             reservation: SpoolReservation { scratch, bytes: 0 },
+            memory,
         })
     }
 
     fn append(&mut self, record: &WalRecord) -> MidgeResult<()> {
         use std::io::Write as _;
+        let _work = self
+            .memory
+            .map(|budget| {
+                budget.reserve(record_bytes(record).saturating_mul(2), "WAL spool encoding")
+            })
+            .transpose()?;
         let payload = crate::wal::encoding::encode(record)?;
         let header = crate::wal::frame::frame_header(&payload)?;
         if let Some(scratch) = self.reservation.scratch {
@@ -271,9 +287,23 @@ impl<'a> TxnSpool<'a> {
             let mut header = [0_u8; crate::wal::frame::WAL_FRAME_HEADER_LEN];
             self.file.read_exact(&mut header)?;
             let (payload_len, expected_crc) = crate::wal::frame::decode_frame_header(&header)?;
+            let _encoded = self
+                .memory
+                .map(|budget| budget.reserve(payload_len, "WAL spool input frame"))
+                .transpose()?;
             let mut payload = vec![0_u8; payload_len];
             self.file.read_exact(&mut payload)?;
             crate::wal::frame::verify_frame_crc(&payload, expected_crc)?;
+            let _decoded = self
+                .memory
+                .map(|budget| {
+                    let view = crate::wal::encoding::decode_view(&payload)?;
+                    budget.reserve(
+                        frame_reader::decoded_record_bound(&view)?,
+                        "WAL spool decoded record",
+                    )
+                })
+                .transpose()?;
             visitor(crate::wal::encoding::decode(payload.as_slice())?)?;
             progress.completed((payload_len + header.len()) as u64, 1);
         }
@@ -1050,6 +1080,7 @@ impl ReplayState<'_> {
             range_end: op.range_end,
             txn_id,
         };
+        let decoded_bytes = crate::wal::encoding::txn_batch_allocation_bound(&record, payload)?;
         if let Some(scratch) = self.options.scratch {
             let selected = self.options.should_apply_unit(record.cf_id, record.seq)?;
             if !selected {
@@ -1057,8 +1088,8 @@ impl ReplayState<'_> {
                     self.options.check()
                 });
             }
-            if payload.len().saturating_mul(2) > self.pending_memory_limit() {
-                let mut spool = TxnSpool::new(Some(scratch))?;
+            if payload.len().saturating_mul(2).max(decoded_bytes) > self.pending_memory_limit() {
+                let mut spool = TxnSpool::new(Some(scratch), self.options.memory)?;
                 crate::wal::encoding::visit_txn_batch(&record, payload, admit_span, |op| {
                     self.options.check()?;
                     spool.append(&member(op))
@@ -1068,6 +1099,11 @@ impl ReplayState<'_> {
                 return self.apply_spooled(spool, cf_id, sequence);
             }
         }
+        let _batch_memory = self
+            .options
+            .memory
+            .map(|budget| budget.reserve(decoded_bytes, "recovered WAL batch records"))
+            .transpose()?;
         let batch = crate::wal::encoding::decode_txn_batch_payload_bounded(
             &record,
             payload,
@@ -1102,7 +1138,7 @@ impl ReplayState<'_> {
         let bytes = record_bytes(&record);
         let scratch = self.options.scratch;
         if scratch.is_some() && bytes > available {
-            let mut spool = TxnSpool::new(scratch)?;
+            let mut spool = TxnSpool::new(scratch, self.options.memory)?;
             let PendingRecords::Memory(records) = &pending.records else {
                 unreachable!("spool handled above");
             };
@@ -1114,6 +1150,12 @@ impl ReplayState<'_> {
             self.pending_bytes -= pending.bytes;
             pending.bytes = 0;
             pending.records = PendingRecords::Spool(spool);
+            if let Some(memory) = &mut pending.memory {
+                memory.resize(
+                    pending_txn_overhead_bytes(),
+                    "spooled WAL transaction index",
+                )?;
+            }
             return Ok(());
         }
         self.reserve_pending(bytes)?;
@@ -1121,6 +1163,12 @@ impl ReplayState<'_> {
             .open_txns
             .get_mut(&key)
             .expect("checked pending transaction");
+        if let Some(memory) = &mut pending.memory {
+            memory.resize(
+                memory.bytes().saturating_add(bytes),
+                "pending WAL transaction records",
+            )?;
+        }
         pending.bytes += bytes;
         let PendingRecords::Memory(records) = &mut pending.records else {
             unreachable!("spool handled above");
@@ -1136,11 +1184,25 @@ impl ReplayState<'_> {
                 "duplicate transaction begin during streaming replay".into(),
             ));
         }
+        let memory = self
+            .options
+            .memory
+            .map(|budget| {
+                budget.reserve(
+                    pending_txn_overhead_bytes(),
+                    "pending WAL transaction index",
+                )
+            })
+            .transpose()?;
         let pending = if self.options.spill_pending_txns {
             PendingTxn {
-                records: PendingRecords::Spool(TxnSpool::new(self.options.scratch)?),
+                records: PendingRecords::Spool(TxnSpool::new(
+                    self.options.scratch,
+                    self.options.memory,
+                )?),
                 bytes: 0,
                 cf_id,
+                memory,
             }
         } else {
             let bytes = pending_txn_overhead_bytes();
@@ -1149,6 +1211,7 @@ impl ReplayState<'_> {
                 records: PendingRecords::Memory(Vec::new()),
                 bytes,
                 cf_id,
+                memory,
             }
         };
         self.open_txns.insert(key, pending);
@@ -1219,7 +1282,7 @@ impl ReplayState<'_> {
         });
         if standalone > self.limits.max_memtable_encoded_bytes {
             if let Some(scratch) = self.options.scratch {
-                let mut spool = TxnSpool::new(Some(scratch))?;
+                let mut spool = TxnSpool::new(Some(scratch), self.options.memory)?;
                 for record in records {
                     self.options.check()?;
                     spool.append(record)?;
@@ -1258,7 +1321,7 @@ impl ReplayState<'_> {
         for record in records {
             self.options.check()?;
             progress.completed_operation();
-            apply_record(record, self.memtables)?;
+            apply_record_with_memory(record, self.memtables, self.options.memory)?;
         }
         self.stats.apply_ns = self
             .stats
@@ -1305,7 +1368,7 @@ impl ReplayState<'_> {
         spool.replay(|record| {
             self.options.check()?;
             if apply {
-                apply_record(&record, memtables)?;
+                apply_record_with_memory(&record, memtables, self.options.memory)?;
             }
             progress.completed_operation();
             Ok(())
@@ -1375,7 +1438,7 @@ impl ReplayState<'_> {
                 (self.checkpoint)(&mut partitions, stage)?;
                 debug_assert!(partitions.is_empty());
             }
-            apply_record(&record, &mut partitions)?;
+            apply_record_with_memory(&record, &mut partitions, self.options.memory)?;
             self.operation_progress.completed_operation();
             Ok(())
         })?;
@@ -1418,6 +1481,41 @@ fn record_memtable_bytes(record: &WalRecord) -> usize {
             record.value.as_ref().map_or(0, bytes::Bytes::len),
         ),
     }
+}
+
+fn apply_record_with_memory(
+    record: &WalRecord,
+    tables: &mut Memtables,
+    budget: Option<&ResourceBudget>,
+) -> MidgeResult<()> {
+    let Some(budget) = budget else {
+        return apply_record(record, tables);
+    };
+    let bytes = match record.op.role() {
+        WalOpRole::RangeDelete => {
+            let endpoints = record
+                .key
+                .len()
+                .saturating_add(record.range_end.as_ref().map_or(0, bytes::Bytes::len));
+            tables.get(&record.cf_id).map_or_else(
+                || {
+                    endpoints
+                        .saturating_add(4 * size_of::<cntryl_midge_core::types::RangeTombstone>())
+                },
+                |table| table.range_growth_bound(1, endpoints),
+            )
+        }
+        _ => SkipListMemtable::point_growth_bound(
+            record.key.len(),
+            record.value.as_ref().map_or(0, bytes::Bytes::len),
+        ),
+    };
+    let admitted = budget.reserve(bytes, "recovered memtable growth")?;
+    let result = apply_record(record, tables);
+    if let Some(table) = tables.get(&record.cf_id) {
+        table.retain_applied_memory(admitted);
+    }
+    result
 }
 
 fn replay_materialization_failure(error: MidgeError) -> MidgeError {

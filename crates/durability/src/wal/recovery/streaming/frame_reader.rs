@@ -63,19 +63,23 @@ pub(super) fn next_frame(
 }
 
 fn preflight_decoded_record(view: &encoding::WalRecordView<'_>, limit: usize) -> MidgeResult<()> {
-    let value_bytes = view.value.map_or(Ok(0), |value| {
-        decoded_value_len_for_preflight(value, view.compression)
-    })?;
-    let decoded = size_of::<crate::wal::WalRecord>()
-        .saturating_add(view.key.len())
-        .saturating_add(view.range_end.map_or(0, <[u8]>::len))
-        .saturating_add(value_bytes);
+    let decoded = decoded_record_bound(view)?;
     if decoded > limit {
         return Err(MidgeError::ResourceLimit(format!(
             "Decoded WAL record needs {decoded} bytes, exceeding {limit}-byte replay transaction limit"
         )));
     }
     Ok(())
+}
+
+pub(super) fn decoded_record_bound(view: &encoding::WalRecordView<'_>) -> MidgeResult<usize> {
+    let value_bytes = view.value.map_or(Ok(0), |value| {
+        decoded_value_len_for_preflight(value, view.compression)
+    })?;
+    Ok(size_of::<crate::wal::WalRecord>()
+        .saturating_add(view.key.len())
+        .saturating_add(view.range_end.map_or(0, <[u8]>::len))
+        .saturating_add(value_bytes))
 }
 
 fn decoded_value_len_for_preflight(value: &[u8], compression: Option<u8>) -> MidgeResult<usize> {

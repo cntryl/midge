@@ -392,6 +392,7 @@ fn fixture_engine(
         metadata_accounting,
         runtime: Some(runtime),
         runtime_handle,
+        cloud_wal_recovery_memory: None,
         db_path: directory.to_path_buf(),
         root: cntryl_midge_core::io::real::test_root(directory),
         memory_mode: false,

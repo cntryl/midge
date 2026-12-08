@@ -20,6 +20,7 @@ struct CloudClassStores {
 struct CloudWalRecoveryMetadata<'a> {
     catalog: &'a cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
     hydrated_generation: Option<cntryl_midge_durability::lease::SharedGenerationId>,
+    memory: &'a super::streaming_recovery::CloudRecoveryMemory,
 }
 
 /// Local budgets below this are entirely working space: the remote block cache
@@ -247,6 +248,15 @@ fn recover_cloud_wal(
         }
         _ => None,
     };
+    let _decode_memory = if catalog.entries().is_empty() && ledger.is_none() {
+        None
+    } else {
+        Some(
+            metadata
+                .memory
+                .reserve_decode_window(limits, ledger.is_some())?,
+        )
+    };
     let streaming = super::timing::measure("wal_plan", || {
         build_wal_plan(
             storage_path,
@@ -258,6 +268,7 @@ fn recover_cloud_wal(
             super::streaming_recovery::StartupWalReplay::read_window(opts, limits),
             limits,
             scope,
+            !opts.has_explicit_cloud_wal_recovery_memory(),
         )
     })?;
     let history = commit_wal_plan(
@@ -283,12 +294,13 @@ fn build_wal_plan(
     read_window: usize,
     limits: cntryl_midge_durability::wal::recovery::streaming::StreamingReplayLimits,
     scope: Option<&DeadlineScope>,
+    use_prepared_probes: bool,
 ) -> MidgeResult<crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery> {
     use crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery;
     let scope = scope
         .cloned()
         .unwrap_or_else(|| DeadlineScope::new(OperationDeadline::unbounded()));
-    let prepared = match path.prepared.as_deref() {
+    let prepared = match path.prepared.as_deref().filter(|_| use_prepared_probes) {
         Some(crate::runtime::prepared_recovery::PreparedRecovery::Cloud { wal, .. }) => Some(wal),
         _ => None,
     };
@@ -332,6 +344,25 @@ fn commit_wal_plan(
         &|| lease.ensure_healthy("during WAL salvage set aside"),
         scope,
     )
+}
+
+fn recovered_cloud_wal_config(
+    mut config: crate::runtime::RuntimeConfig,
+    catalog: &cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
+    plan: &cntryl_midge_durability::wal::planner::RecoveryPlan,
+) -> crate::runtime::RuntimeConfig {
+    config.recovered_cloud_wal_anchor_sequence = catalog.anchor().last_seq;
+    config.recovered_cloud_wal_entries = catalog
+        .entries()
+        .iter()
+        .filter(|entry| plan.remote_segments.contains_key(&entry.id()))
+        .map(|entry| (entry.id(), entry.clone()))
+        .collect();
+    config.recovered_cloud_wal_segments = plan.remote_max_sequences();
+    config.recovered_cloud_wal_segment_epochs = plan.remote_writer_epochs();
+    config.recovered_local_wal_segments = plan.local_max_sequences();
+    config.recovered_local_wal_segment_epochs = plan.local_writer_epochs();
+    config
 }
 
 fn provider_ddl_authority(lease: &StartupLease) -> MidgeResult<DdlLeaseAuthority> {
@@ -970,7 +1001,6 @@ impl RuntimeStorageMaterialization {
                 storage_path,
                 startup_lease,
                 cloud_runtime_policy,
-                memory,
                 scope,
             ),
             Storage::Cloud { topology, .. } => Self::materialize_cloud(
@@ -979,7 +1009,6 @@ impl RuntimeStorageMaterialization {
                 startup_lease,
                 cloud_runtime_policy,
                 topology,
-                memory,
                 scope,
             ),
             _ => Self::materialize_local(
@@ -997,11 +1026,11 @@ impl RuntimeStorageMaterialization {
         opts: &OpenOptions,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
-        memory: &crate::runtime::memory::EngineMemory,
+        memory: &super::streaming_recovery::CloudRecoveryMemory,
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
         let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
-        metadata_publication_lock.configure_capture_memory(memory.compaction.clone());
+        metadata_publication_lock.configure_capture_memory(memory.checkpoint_pool());
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -1073,7 +1102,6 @@ impl RuntimeStorageMaterialization {
         storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
-        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let location = cntryl_midge_storage::simulated::SimulatedCloud::locate(
@@ -1089,9 +1117,11 @@ impl RuntimeStorageMaterialization {
         let (sst_read_fs, remote_block_cache) =
             remote_sst_read_fs(opts, storage_path, Arc::clone(&backend), scope);
         CloudStartupRecovery::reject_cloud_wal_without_catalog(store.as_ref(), scope)?;
+        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
+        let recovery_memory = super::streaming_recovery::CloudRecoveryMemory::new(opts, limits);
         cloud
             .hybrid_storage
-            .bind_maintenance_memory(memory.compaction.clone());
+            .bind_maintenance_memory(recovery_memory.checkpoint_pool());
         let wal_catalog =
             startup_lease.fence_recovery_stores(opts, &cloud.hybrid_storage, scope)?;
 
@@ -1108,7 +1138,6 @@ impl RuntimeStorageMaterialization {
             scope,
         )?;
 
-        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
         let (streaming, history) = recover_cloud_wal(
             opts,
             storage_path,
@@ -1117,6 +1146,7 @@ impl RuntimeStorageMaterialization {
             CloudWalRecoveryMetadata {
                 catalog: &wal_catalog,
                 hydrated_generation,
+                memory: &recovery_memory,
             },
             startup_lease,
             scope,
@@ -1140,26 +1170,25 @@ impl RuntimeStorageMaterialization {
             provider_ddl_fencing: true,
             sst_read_fs: Some(sst_read_fs),
             hybrid_storage_events: Some(cloud.events),
-            recovered_cloud_wal_anchor_sequence: wal_catalog.anchor().last_seq,
-            recovered_cloud_wal_entries: wal_catalog
-                .entries()
-                .iter()
-                .filter(|entry| recovery_plan.remote_segments.contains_key(&entry.id()))
-                .map(|entry| (entry.id(), entry.clone()))
-                .collect(),
-            recovered_cloud_wal_segments: recovery_plan.remote_max_sequences(),
-            recovered_cloud_wal_segment_epochs: recovery_plan.remote_writer_epochs(),
-            recovered_local_wal_segments: recovery_plan.local_max_sequences(),
-            recovered_local_wal_segment_epochs: recovery_plan.local_writer_epochs(),
             max_replayable_txn_bytes: Some(
                 super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts),
             ),
-            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, memory, scope)
+            ..Self::cloud_runtime_config(
+                opts,
+                startup_lease,
+                cloud_runtime_policy,
+                &recovery_memory,
+                scope,
+            )
         };
 
         Ok(Self {
             state,
-            runtime_config,
+            runtime_config: recovered_cloud_wal_config(
+                runtime_config,
+                &wal_catalog,
+                &recovery_plan,
+            ),
             sst_inventory: Some(store as _),
             cloud_storage_for_restore: None,
             cloud_metadata_storage_for_mirror: Some(metadata_storage),
@@ -1175,6 +1204,7 @@ impl RuntimeStorageMaterialization {
                 ),
                 scope: scope.cloned(),
                 local: None,
+                memory: Some(recovery_memory),
             }),
         })
     }
@@ -1252,7 +1282,6 @@ impl RuntimeStorageMaterialization {
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
         topology: &cntryl_midge_storage::config::CloudStorageTopology,
-        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let stores = Self::build_cloud_class_stores(opts, topology, scope)?;
@@ -1262,7 +1291,9 @@ impl RuntimeStorageMaterialization {
 
         let (hybrid_storage, rx) =
             Self::build_hybrid_storage(opts, &wal_storage, &sst_storage, &metadata_storage);
-        hybrid_storage.bind_maintenance_memory(memory.compaction.clone());
+        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
+        let recovery_memory = super::streaming_recovery::CloudRecoveryMemory::new(opts, limits);
+        hybrid_storage.bind_maintenance_memory(recovery_memory.checkpoint_pool());
         startup_lease.reconcile_cloud_format(
             &metadata_storage,
             opts.storage_io_timeout(),
@@ -1288,7 +1319,6 @@ impl RuntimeStorageMaterialization {
             None,
             scope,
         )?;
-        let limits = super::streaming_recovery::StartupWalReplay::limits(opts);
         let (streaming, history) = recover_cloud_wal(
             opts,
             storage_path,
@@ -1297,6 +1327,7 @@ impl RuntimeStorageMaterialization {
             CloudWalRecoveryMetadata {
                 catalog: &wal_catalog,
                 hydrated_generation,
+                memory: &recovery_memory,
             },
             startup_lease,
             scope,
@@ -1320,26 +1351,25 @@ impl RuntimeStorageMaterialization {
             hybrid_storage_events: Some(rx),
             cloud_metadata_storage: Some(metadata_storage.clone()),
             provider_ddl_fencing: true,
-            recovered_cloud_wal_anchor_sequence: wal_catalog.anchor().last_seq,
-            recovered_cloud_wal_entries: wal_catalog
-                .entries()
-                .iter()
-                .filter(|entry| recovery_plan.remote_segments.contains_key(&entry.id()))
-                .map(|entry| (entry.id(), entry.clone()))
-                .collect(),
-            recovered_cloud_wal_segments: recovery_plan.remote_max_sequences(),
-            recovered_cloud_wal_segment_epochs: recovery_plan.remote_writer_epochs(),
-            recovered_local_wal_segments: recovery_plan.local_max_sequences(),
-            recovered_local_wal_segment_epochs: recovery_plan.local_writer_epochs(),
             max_replayable_txn_bytes: Some(
                 super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts),
             ),
-            ..Self::cloud_runtime_config(opts, startup_lease, cloud_runtime_policy, memory, scope)
+            ..Self::cloud_runtime_config(
+                opts,
+                startup_lease,
+                cloud_runtime_policy,
+                &recovery_memory,
+                scope,
+            )
         };
 
         Ok(Self {
             state,
-            runtime_config,
+            runtime_config: recovered_cloud_wal_config(
+                runtime_config,
+                &wal_catalog,
+                &recovery_plan,
+            ),
             sst_inventory: Some(sst_storage.clone() as _),
             cloud_storage_for_restore: Some(sst_storage),
             cloud_metadata_storage_for_mirror: Some(metadata_storage),
@@ -1355,6 +1385,7 @@ impl RuntimeStorageMaterialization {
                 ),
                 scope: scope.cloned(),
                 local: None,
+                memory: Some(recovery_memory),
             }),
         })
     }

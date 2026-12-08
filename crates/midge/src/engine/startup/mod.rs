@@ -63,6 +63,7 @@ struct RuntimeRecoveryMaterialization {
     runtime_config: crate::runtime::RuntimeConfig,
     recovered_sequence: u64,
     recovered_cf_metas: Vec<cntryl_midge_durability::metadata::ColumnFamilyMeta>,
+    cloud_wal_recovery_memory: Option<cntryl_midge_core::types::CloudWalRecoveryMemorySnapshot>,
 }
 
 struct StartedRuntime {
@@ -74,6 +75,7 @@ struct StartedRuntime {
     recovered_sequence: u64,
     recovered_cf_metas: Vec<cntryl_midge_durability::metadata::ColumnFamilyMeta>,
     admission: Option<crate::runtime::StartupAdmission>,
+    cloud_wal_recovery_memory: Option<cntryl_midge_core::types::CloudWalRecoveryMemorySnapshot>,
 }
 
 struct FacadeAssembly;

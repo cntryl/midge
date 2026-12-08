@@ -1,8 +1,8 @@
 use crate::runtime::{next_request_id, RuntimeHandle, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::{
-    DurabilityFrontiersSnapshot, ReadAmpMetricsSnapshot, RecoveryMetricsSnapshot,
-    RuntimeMetricsSnapshot, StorageLayoutSnapshot,
+    CloudWalRecoveryMemorySnapshot, DurabilityFrontiersSnapshot, ReadAmpMetricsSnapshot,
+    RecoveryMetricsSnapshot, RuntimeMetricsSnapshot, StorageLayoutSnapshot,
 };
 use std::time::Duration;
 
@@ -10,11 +10,24 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct EngineMetrics {
     runtime_handle: RuntimeHandle,
+    cloud_wal_recovery_memory: Option<CloudWalRecoveryMemorySnapshot>,
 }
 
 impl EngineMetrics {
-    pub(super) fn new(runtime_handle: RuntimeHandle) -> Self {
-        Self { runtime_handle }
+    pub(super) fn new(
+        runtime_handle: RuntimeHandle,
+        cloud_wal_recovery_memory: Option<CloudWalRecoveryMemorySnapshot>,
+    ) -> Self {
+        Self {
+            runtime_handle,
+            cloud_wal_recovery_memory,
+        }
+    }
+
+    /// Return the effective limits and peak accounted bytes for startup cloud WAL replay.
+    #[must_use]
+    pub fn cloud_wal_recovery_memory(&self) -> Option<CloudWalRecoveryMemorySnapshot> {
+        self.cloud_wal_recovery_memory
     }
 
     /// Return the latest event-loop-published sequence and WAL durability frontiers.

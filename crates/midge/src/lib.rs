@@ -333,10 +333,10 @@ pub use engine::{Direction, IteratorState, Query, ScanIterator};
 
 // Observability and diagnostics
 pub use cntryl_midge_core::types::{
-    DurabilityFrontiersSnapshot, EngineMemorySnapshot, ReadAmpMetricsSnapshot,
-    RecoveryMetricsSnapshot, RuntimeLatencySummaries, RuntimeMetricsSnapshot, SnapshotPinSnapshot,
-    StorageFileLayout, StorageLayoutLevel, StorageLayoutSnapshot, StorageVerificationReport,
-    WalSyncPhaseMetricsSnapshot,
+    CloudWalRecoveryMemorySnapshot, DurabilityFrontiersSnapshot, EngineMemorySnapshot,
+    ReadAmpMetricsSnapshot, RecoveryMetricsSnapshot, RuntimeLatencySummaries,
+    RuntimeMetricsSnapshot, SnapshotPinSnapshot, StorageFileLayout, StorageLayoutLevel,
+    StorageLayoutSnapshot, StorageVerificationReport, WalSyncPhaseMetricsSnapshot,
 };
 pub use cntryl_midge_core::types::{
     EngineHealth, HybridStorageBudgetSnapshot, LocalStorageUsage, StorageAdmissionBlock,

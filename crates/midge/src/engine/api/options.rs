@@ -220,6 +220,7 @@ pub struct OpenOptions {
     storage: Storage,
     goal: Goal,
     memory_budget: MemoryBudget,
+    cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
     recovery_policy: RecoveryPolicy,
@@ -260,6 +261,7 @@ pub struct OpenOptionsBuilder {
     storage: Storage,
     goal: Goal,
     memory_budget: MemoryBudget,
+    cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
     recovery_policy: RecoveryPolicy,
@@ -420,6 +422,28 @@ impl OpenOptions {
         self.derived_memory_budget
     }
 
+    /// Return the resolved startup WAL allowance for cloud-backed storage.
+    /// The default derives the allowance from the runtime memory budget.
+    #[must_use]
+    pub fn cloud_wal_recovery_memory_budget_bytes(&self) -> Option<usize> {
+        match self.storage {
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => Some(
+                self.cloud_wal_recovery_memory_budget
+                    .unwrap_or(self.derived_memory_budget),
+            ),
+            Storage::Local { .. } | Storage::InMemory => None,
+        }
+    }
+
+    pub(crate) fn has_explicit_cloud_wal_recovery_memory(&self) -> bool {
+        self.cloud_wal_recovery_memory_budget.is_some()
+    }
+
+    pub(crate) fn memory_budget_bytes_for_wal_recovery(&self) -> usize {
+        self.cloud_wal_recovery_memory_budget
+            .unwrap_or(self.derived_memory_budget)
+    }
+
     /// Return the resolved CPU allocation, where 1,000 millicores means one CPU.
     #[must_use]
     pub fn cpu_budget_millicores(&self) -> u32 {
@@ -441,10 +465,17 @@ impl OpenOptions {
     pub(crate) fn engine_memory_pool(
         &self,
     ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
+        self.phase_memory_pool(self.derived_memory_budget)
+    }
+
+    pub(crate) fn phase_memory_pool(
+        &self,
+        limit: usize,
+    ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
         use cntryl_midge_core::common::resource_budget::ResourceBudget;
         self.shared_memory_budget.as_ref().map_or_else(
-            || ResourceBudget::new(self.derived_memory_budget),
-            |shared| shared.pool.child(self.derived_memory_budget),
+            || ResourceBudget::new(limit),
+            |shared| shared.pool.child(limit),
         )
     }
 
@@ -765,6 +796,7 @@ impl OpenOptionsBuilder {
             storage,
             goal: Goal::default(),
             memory_budget: MemoryBudget::default(),
+            cloud_wal_recovery_memory_budget: None,
             shared_memory_budget: None,
             workload: WorkloadProfile::default(),
             recovery_policy: RecoveryPolicy::default(),
@@ -811,6 +843,17 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn memory_budget(mut self, budget: MemoryBudget) -> Self {
         self.memory_budget = budget;
+        self
+    }
+
+    /// Set the startup WAL recovery memory allowance for a cloud-backed engine.
+    ///
+    /// A successful open with this allowance checkpoints the replayed tail
+    /// before admitting runtime work. The runtime budget still sets the write
+    /// and read pools. Both phases charge a configured shared host ceiling.
+    #[must_use]
+    pub fn cloud_wal_recovery_memory_budget(mut self, bytes: usize) -> Self {
+        self.cloud_wal_recovery_memory_budget = Some(bytes);
         self
     }
 
@@ -1183,6 +1226,7 @@ impl OpenOptionsBuilder {
             ));
         }
         self.validate_durability_policies()?;
+        self.validate_cloud_wal_recovery_memory()?;
 
         let total_memory = self.resolve_total_memory()?;
         let pools = self.derive_memory_pools(total_memory)?;
@@ -1235,6 +1279,7 @@ impl OpenOptionsBuilder {
             storage: self.storage,
             goal: self.goal,
             memory_budget: self.memory_budget,
+            cloud_wal_recovery_memory_budget: self.cloud_wal_recovery_memory_budget,
             shared_memory_budget: self.shared_memory_budget,
             workload: self.workload,
             recovery_policy: self.recovery_policy,
@@ -1298,6 +1343,39 @@ impl OpenOptionsBuilder {
         };
         self.lease.validate(lease_kind)?;
         self.cloud.policy.validate()
+    }
+
+    fn validate_cloud_wal_recovery_memory(&self) -> MidgeResult<()> {
+        let Some(bytes) = self.cloud_wal_recovery_memory_budget else {
+            return Ok(());
+        };
+        if bytes == 0
+            || !matches!(
+                self.storage,
+                Storage::Cloud { .. } | Storage::CloudSimulated { .. }
+            )
+        {
+            return Err(MidgeError::InvalidArgument(
+                "cloud WAL recovery memory must be positive and requires cloud-backed storage"
+                    .into(),
+            ));
+        }
+        // A quarter of the allowance backs checkpoint encoding and upload.
+        // Leave at least 1 MiB there for the writer's fixed workspace.
+        if bytes < 4 * 1024 * 1024 {
+            return Err(MidgeError::ResourceLimit(
+                "cloud WAL recovery memory requires at least 4 MiB".into(),
+            ));
+        }
+        if let Some(shared) = &self.shared_memory_budget {
+            if bytes > shared.limit_bytes() {
+                return Err(MidgeError::ResourceLimit(format!(
+                    "cloud WAL recovery allowance ({bytes} bytes) exceeds shared memory limit ({} bytes)",
+                    shared.limit_bytes()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn resolve_io_timeouts(&self) -> MidgeResult<IoTimeouts<Duration>> {

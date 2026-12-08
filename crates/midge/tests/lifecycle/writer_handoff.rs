@@ -329,16 +329,30 @@ fn should_settle_an_already_submitted_commit_when_application_drain_grace_expire
 
 #[test]
 fn should_recover_acknowledged_state_when_a_promoted_cloud_writer_loses_its_cache() {
+    verify_promoted_cloud_recovery(None);
+}
+
+#[test]
+fn should_recover_the_fenced_cloud_tail_given_an_explicit_recovery_allowance() {
+    verify_promoted_cloud_recovery(Some(64 * 1024 * 1024));
+}
+
+fn verify_promoted_cloud_recovery(recovery_bytes: Option<usize>) {
     // Arrange
     let store =
         std::sync::Arc::new(cntryl_midge::__internal::storage::cloud::MockCloudBackend::new());
     let caches = tempfile::tempdir().unwrap();
     let opts = |cache: &str, generation| {
-        OpenOptions::cloud_simulated(caches.path().join(cache), "shared", "")
+        let builder = OpenOptions::cloud_simulated(caches.path().join(cache), "shared", "")
             .object_store_for_testing(store.clone())
-            .writer_handoff(WriterHandoffConfig::new(generation))
-            .build()
-            .unwrap()
+            .writer_handoff(WriterHandoffConfig::new(generation));
+        let builder = match recovery_bytes.filter(|_| generation > 1) {
+            Some(bytes) => builder
+                .memory_budget(cntryl_midge::MemoryBudget::Bytes(32 * 1024 * 1024))
+                .cloud_wal_recovery_memory_budget(bytes),
+            None => builder,
+        };
+        builder.build().unwrap()
     };
     let old = Engine::open(opts("one", 1)).unwrap();
     let other = old.create_column_family("other").unwrap();
@@ -365,6 +379,17 @@ fn should_recover_acknowledged_state_when_a_promoted_cloud_writer_loses_its_cach
         }
     };
     check(&successor);
+    if let Some(bytes) = recovery_bytes {
+        let metrics = successor.metrics();
+        assert_eq!(
+            metrics.cloud_wal_recovery_memory().unwrap().allowance_bytes,
+            bytes
+        );
+        assert_eq!(
+            metrics.get_runtime_metrics().unwrap().total_memtable_bytes,
+            0
+        );
+    }
     drop(old);
     successor.shutdown(TIMEOUT).unwrap();
     check(&Engine::open(opts("three", 2)).unwrap());

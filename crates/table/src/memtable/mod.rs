@@ -168,6 +168,12 @@ impl SkipListMemtable {
         }
     }
 
+    /// End startup accounting after replay and all workers have drained.
+    /// The runtime must charge the retained table before opening admission.
+    pub fn release_memory_after_replay(&self) {
+        drop(self.memory_charge.lock().take());
+    }
+
     /// Reclaim point versions older than the version visible at `horizon`.
     /// The engine must provide a nondecreasing horizon no newer than any
     /// current or future reader of this table.

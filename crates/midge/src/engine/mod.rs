@@ -91,6 +91,7 @@ pub struct Engine {
     runtime: Option<Runtime>,
     /// Handle to submit work to the runtime
     runtime_handle: RuntimeHandle,
+    cloud_wal_recovery_memory: Option<cntryl_midge_core::types::CloudWalRecoveryMemorySnapshot>,
     /// Database path
     db_path: PathBuf,
     /// The database root; transaction spill runs are written below it.
@@ -965,7 +966,7 @@ impl Engine {
     /// Return the dedicated runtime observability façade.
     #[must_use]
     pub fn metrics(&self) -> EngineMetrics {
-        EngineMetrics::new(self.runtime_handle.clone())
+        EngineMetrics::new(self.runtime_handle.clone(), self.cloud_wal_recovery_memory)
     }
 
     /// Return the dedicated online storage-integrity façade.

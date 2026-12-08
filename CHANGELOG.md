@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-08
+
+### Added
+
+- Configure a cloud WAL recovery memory allowance independently of runtime
+  memory and inspect both phases through `EngineMetrics`. With an explicit
+  allowance, the startup writer checkpoints the replayed tail before runtime
+  admission (#1238).
+
+### Fixed
+
+- Reserve cloud flush staging before dispatch and keep flush callers queued
+  while acknowledged data waits for reusable staging (#1233).
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
@@ -876,7 +890,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/cntryl/midge/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/cntryl/midge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/cntryl/midge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/cntryl/midge/compare/v0.6.2...v0.7.0
