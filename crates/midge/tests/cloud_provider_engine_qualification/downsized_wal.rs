@@ -1,9 +1,11 @@
 use super::{crash, ensure_sqrzl_namespace, require_sqrzl};
+use cntryl_midge::__internal::startup::{StartupEvent, StartupObserver};
 use cntryl_midge::__internal::{recovery::ManifestPersistence, simulation::SimulatedClock};
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, OpenOptions, TransactionMode,
-    WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, MidgeError, OpenOptions,
+    SharedMemoryBudget, TransactionMode, WriteOptions,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 const MIB: usize = 1024 * 1024;
@@ -17,6 +19,7 @@ const MODE: &str = "MIDGE_DOWNSIZED_WAL_MODE";
 const ACKNOWLEDGED: &str = "downsized-wal::after-cluster-acknowledgement";
 const STAGED_PART: &str = "midge::recovery::after_staging_checkpoint_part";
 const TIMEOUT: Duration = Duration::from_secs(60);
+const QUALIFICATION_PHASE: &str = "MIDGE_DOWNSIZED_WAL_QUALIFICATION_PHASE";
 
 #[test]
 fn should_recover_large_acknowledged_wal_when_a_sqrzl_checkpoint_is_interrupted() {
@@ -82,7 +85,173 @@ fn should_abort_at_native_wal_recovery_boundary_in_child() {
         mode == "split",
     );
     txn.commit(WriteOptions::cloud_strict()).unwrap();
+    if mode == "independent" {
+        let mut tail = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        let last = ROWS + 1;
+        tail.put(last.to_be_bytes().to_vec(), value(last), None)
+            .unwrap();
+        tail.commit(WriteOptions::cloud_strict()).unwrap();
+    }
     crash::abort_at_trigger(&mode, ACKNOWLEDGED);
+}
+
+#[test]
+fn should_recover_acknowledged_sqrzl_wal_with_independent_memory_allowances() {
+    // Arrange
+    require_sqrzl("independent WAL recovery memory");
+    ensure_sqrzl_namespace(&CloudProviderConfig::sqrzl_s3(BUCKET)).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let phase = std::env::var(QUALIFICATION_PHASE).ok();
+    let (path, prefix) = if phase.is_some() {
+        (
+            std::path::PathBuf::from(std::env::var_os(ROOT).expect("qualification root")),
+            std::env::var(PREFIX).expect("qualification prefix"),
+        )
+    } else {
+        (
+            temp.path().to_path_buf(),
+            format!("engine/independent-replay/{}/", uuid::Uuid::new_v4()),
+        )
+    };
+    assert!(matches!(phase.as_deref(), None | Some("seed" | "recover")));
+
+    // Act
+    if phase.as_deref() != Some("recover") {
+        run_child(&path, &prefix, "independent", ACKNOWLEDGED);
+    }
+    if phase.as_deref() == Some("seed") {
+        return;
+    }
+    let writer = ManifestPersistence::load(&path.join("writer")).unwrap();
+    let wal = cntryl_midge_core::io::RealFs::new(path.join("writer/wal")).unwrap();
+    let predecessor_epoch = cntryl_midge_durability::wal::ledger_store::LedgerStore::load(&wal)
+        .unwrap()
+        .unwrap()
+        .0
+        .newest_epoch();
+    assert!(writer.files.is_empty());
+
+    let shared = SharedMemoryBudget::new(256 * MIB);
+    let rejected_epoch = Arc::new(LeaseEpoch::default());
+    let refused = Engine::open(independent_options(
+        &path.join("refused"),
+        &prefix,
+        8,
+        180,
+        &shared,
+        &rejected_epoch,
+    ));
+
+    // Assert
+    assert!(matches!(refused, Err(MidgeError::ResourceLimit(_))));
+    let rejected_epoch = rejected_epoch.0.load(Ordering::Acquire);
+    assert!(rejected_epoch > predecessor_epoch);
+    assert_eq!(shared.used_bytes(), 0);
+    let recovered_epoch = verify_independent_reopen(
+        &path.join("recovered"),
+        &prefix,
+        270,
+        &shared,
+        rejected_epoch,
+    );
+    verify_independent_reopen(
+        &path.join("second-fresh"),
+        &prefix,
+        360,
+        &shared,
+        recovered_epoch,
+    );
+}
+
+#[derive(Debug, Default)]
+struct LeaseEpoch(AtomicU64);
+
+impl StartupObserver for LeaseEpoch {
+    fn observe(&self, event: StartupEvent) {
+        if let StartupEvent::LeaseAcquired { epoch } = event {
+            self.0.store(epoch, Ordering::Release);
+        }
+    }
+}
+
+fn independent_options(
+    path: &Path,
+    prefix: &str,
+    replay_mib: usize,
+    clock_offset_seconds: u64,
+    shared: &SharedMemoryBudget,
+    epoch: &Arc<LeaseEpoch>,
+) -> OpenOptions {
+    let clock = SimulatedClock::new();
+    clock.advance(Duration::from_secs(clock_offset_seconds));
+    OpenOptions::cloud(
+        path,
+        CloudStorageLocation::new(CloudProviderConfig::sqrzl_s3(BUCKET), prefix),
+    )
+    .lease_ttl(TIMEOUT)
+    .lease_clock_skew_tolerance(Duration::ZERO)
+    .lease_clock_for_testing(Arc::new(clock))
+    .startup_observer_for_testing(epoch.clone())
+    .memory_budget(MemoryBudget::Bytes(64 * MIB))
+    .cloud_wal_recovery_memory_budget(replay_mib * MIB)
+    .shared_memory_budget(shared.clone())
+    .local_storage_budget(256 * MIB as u64)
+    .background_compaction(false)
+    .build()
+    .unwrap()
+}
+
+fn verify_independent_reopen(
+    path: &Path,
+    prefix: &str,
+    clock_offset_seconds: u64,
+    shared: &SharedMemoryBudget,
+    prior_epoch: u64,
+) -> u64 {
+    let epoch = Arc::new(LeaseEpoch::default());
+    let mut engine = Engine::open(independent_options(
+        path,
+        prefix,
+        192,
+        clock_offset_seconds,
+        shared,
+        &epoch,
+    ))
+    .unwrap();
+    let current_epoch = epoch.0.load(Ordering::Acquire);
+    assert!(current_epoch > prior_epoch);
+    let startup = engine.metrics().get_runtime_metrics().unwrap();
+    assert_eq!(
+        startup.total_memtable_bytes, 0,
+        "the replayed tail must be checkpointed before admission"
+    );
+    assert!(startup.manifest_flush_frontiers.get(&0).unwrap().unwrap() > ROWS);
+
+    let txn = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+    for row in 1..=ROWS + 1 {
+        assert_eq!(
+            txn.get(&row.to_be_bytes()).unwrap().unwrap().as_ref(),
+            value(row)
+        );
+    }
+    drop(txn);
+    let metrics = engine.metrics();
+    let replay = metrics.cloud_wal_recovery_memory().unwrap();
+    let runtime = metrics
+        .get_runtime_metrics()
+        .unwrap()
+        .memory_budget
+        .unwrap();
+    assert_eq!(replay.allowance_bytes, 192 * MIB);
+    assert!(replay.peak_accounted_bytes <= replay.allowance_bytes);
+    assert_eq!(runtime.limit_bytes, 64 * MIB);
+    assert!(runtime.peak_bytes <= runtime.limit_bytes && runtime.peak_bytes > 0);
+    eprintln!("fenced epoch {current_epoch}, replay {replay:?}, steady state {runtime:?}");
+    drop(metrics);
+    engine.shutdown(TIMEOUT).unwrap();
+    drop(engine);
+    assert_eq!(shared.used_bytes(), 0);
+    current_epoch
 }
 
 fn options(path: &Path, prefix: &str, mode: &str) -> OpenOptions {

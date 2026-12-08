@@ -33,6 +33,26 @@ process. The shared ceiling applies in addition to each engine's ceiling. Use
 the application's allocation after allowing for its own memory and for storage
 provider, allocator, and process overhead.
 
+Cloud-backed engines can set a separate startup allowance with
+`OpenOptionsBuilder::cloud_wal_recovery_memory_budget(bytes)`. Inspect the
+resolved allowance with `OpenOptions::cloud_wal_recovery_memory_budget_bytes()`.
+Omitting the override derives recovery sizing from the runtime options. With
+the override, Midge sizes the WAL read window, decoder, pending transactions,
+replay memtables and checkpoint workspace from the recovery allowance. Free
+local space also limits checkpoint staging and transaction spool files.
+
+The explicit allowance requires at least 4 MiB and must fit any configured
+shared host ceiling. Midge publishes the replayed tail under the startup
+writer's fence before admitting runtime operations. An insufficient allowance
+returns a typed resource error while the existing recovery authority remains
+available for a correctly sized retry. Startup and runtime reserve against
+separate ledgers that share the same host ceiling when configured.
+
+`Engine::metrics().cloud_wal_recovery_memory()` reports the effective recovery
+limits and peak accounted bytes during startup. The peak includes conservative
+reservations for read and decode workspace. On Linux, use the process cgroup's
+`memory.peak` and `memory.events` to observe total memory and OOM events.
+
 `Engine::metrics().get_runtime_metrics()` reports current and peak reservations
 under `memory_budget`, including pending writes, memtables, WAL and flush
 workspace, and compaction. Retired memtable bytes remain visible while snapshots

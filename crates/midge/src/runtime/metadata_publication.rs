@@ -26,6 +26,17 @@ pub(crate) struct MetadataPublicationState {
 }
 
 impl MetadataPublicationLock {
+    /// Keep publication authority when startup hands off its capture ledger.
+    pub(crate) fn with_phase_memory(
+        &self,
+        memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) -> Self {
+        Self {
+            capture_memory: Arc::new(OnceLock::from(memory.with_contention_errors())),
+            ..self.clone()
+        }
+    }
+
     /// Bind the runtime's existing shared maintenance pool before admission.
     /// Existing ownership must never move to a different accounting ledger.
     pub(crate) fn configure_capture_memory(

@@ -24,6 +24,11 @@ impl StartedRuntime {
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
         memory.account_recovered_tables(&recovered.state)?;
         recovered.state.memory = Some(memory.clone());
+        if let Some(storage) = &recovered.runtime_config.hybrid_storage {
+            storage.finish_startup_maintenance_memory(memory.compaction.clone());
+            let lock = &mut recovered.runtime_config.metadata_publication_lock;
+            *lock = lock.with_phase_memory(memory.compaction.clone());
+        }
         #[cfg(feature = "internal-testing")]
         let metadata_accounting = recovered.state.checkpoint_metrics();
         let (runtime, runtime_handle, admission) = if let Some(scope) = scope {
@@ -48,6 +53,7 @@ impl StartedRuntime {
             recovered_sequence,
             recovered_cf_metas,
             admission,
+            cloud_wal_recovery_memory: recovered.cloud_wal_recovery_memory,
         })
     }
 }
@@ -145,6 +151,7 @@ impl FacadeAssembly {
             metadata_accounting: started.metadata_accounting,
             runtime: Some(started.runtime),
             runtime_handle: started.runtime_handle,
+            cloud_wal_recovery_memory: started.cloud_wal_recovery_memory,
             db_path: storage_path.db_path,
             root: storage_path.root,
             memory_mode: storage_path.memory_mode,

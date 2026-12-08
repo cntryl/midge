@@ -811,14 +811,21 @@ pub(crate) fn decode_txn_batch_payload_bounded(
     payload: &[u8],
     max_decoded_bytes: usize,
 ) -> MidgeResult<DecodedTxnBatch> {
-    let (header, _) = decode_txn_batch_header(outer_record, payload)?;
-    let bound = txn_batch_decoded_bound(payload.len(), header.op_count);
+    let bound = txn_batch_allocation_bound(outer_record, payload)?;
     if bound > max_decoded_bytes {
         return Err(MidgeError::ResourceLimit(format!(
             "transaction batch decoded allocation bound {bound} exceeds {max_decoded_bytes}-byte replay limit"
         )));
     }
     decode_txn_batch_payload(outer_record, payload)
+}
+
+pub(super) fn txn_batch_allocation_bound(
+    outer_record: &WalRecord,
+    payload: &[u8],
+) -> MidgeResult<usize> {
+    let (header, _) = decode_txn_batch_header(outer_record, payload)?;
+    Ok(txn_batch_decoded_bound(payload.len(), header.op_count))
 }
 
 /// Stream one validated member at a time, with the sequence and family

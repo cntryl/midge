@@ -316,6 +316,7 @@ impl FlushActor {
 
     /// Start the worker. It builds SSTs through `fs`, the database root, so
     /// staging, scratch and final outputs are all root-relative paths in it.
+    #[cfg(test)]
     pub(crate) fn new_with_memory_limit(
         fs: &Arc<dyn cntryl_midge_core::io::Fs>,
         memory_mode: bool,
@@ -323,31 +324,13 @@ impl FlushActor {
         completion_tx: &crossbeam::channel::Sender<FlushWorkerResult>,
         memory_bytes: usize,
     ) -> MidgeResult<Self> {
-        Self::new_with_write_limiter(
-            fs,
-            memory_mode,
-            compression_policy,
-            completion_tx,
-            memory_bytes,
-            None,
-        )
-    }
-
-    pub(crate) fn new_with_write_limiter(
-        fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-        memory_mode: bool,
-        compression_policy: &cntryl_midge_core::codec::CompressionPolicy,
-        completion_tx: &crossbeam::channel::Sender<FlushWorkerResult>,
-        memory_bytes: usize,
-        limiter: Option<&Arc<cntryl_midge_core::common::write_rate::BackgroundWriteLimiter>>,
-    ) -> MidgeResult<Self> {
         Self::new_with_worker_count(
             fs,
             memory_mode,
             compression_policy,
             completion_tx,
             &cntryl_midge_core::common::resource_budget::ResourceBudget::new(memory_bytes),
-            limiter,
+            None,
             1,
         )
     }

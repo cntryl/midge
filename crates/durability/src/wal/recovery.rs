@@ -135,6 +135,12 @@ impl ReplaySegments {
         self.files.len()
     }
 
+    /// Whether the plan has any WAL files to read.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
     /// The open segment the replay reads last, if any.
     #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]

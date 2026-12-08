@@ -290,6 +290,21 @@ pub struct RecoveryMetricsSnapshot {
     pub intent_log_entries_replayed: u64,
 }
 
+/// Limits and peak memory reservations for an open engine's cloud WAL recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CloudWalRecoveryMemorySnapshot {
+    pub allowance_bytes: usize,
+    pub read_window_bytes: usize,
+    pub max_frame_bytes: usize,
+    pub max_pending_transaction_bytes: usize,
+    /// Threshold above which transaction replay uses temporary local storage.
+    pub pending_transaction_buffer_bytes: usize,
+    pub max_memtable_encoded_bytes: usize,
+    pub target_memtable_encoded_bytes: usize,
+    pub checkpoint_workspace_bytes: usize,
+    pub peak_accounted_bytes: usize,
+}
+
 /// Exact phase accounting for successful pipelined local Strict WAL syncs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct WalSyncPhaseMetricsSnapshot {

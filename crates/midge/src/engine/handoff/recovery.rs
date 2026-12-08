@@ -500,7 +500,13 @@ fn stage_cloud_wal(
     let mut entries = BTreeMap::new();
     let io = cntryl_midge_storage::cloud::BlockingCloud::new(&stores.wal, deadline);
     let capacity = opts.memory_budget_bytes() / 16;
-    let before = io.range_identity(cloud_catalog::OBJECT_KEY)?;
+    // Explicit recovery sizes and charges WAL reads under the final fence.
+    // Only the legacy handoff path keeps a private WAL prefetch.
+    let before = if opts.has_explicit_cloud_wal_recovery_memory() {
+        None
+    } else {
+        io.range_identity(cloud_catalog::OBJECT_KEY)?
+    };
     if let Some(version) = before.filter(|version| version.size <= capacity as u64) {
         // The catalog may advance during this read. Private WAL staging is optional;
         // the successor always plans from the final fenced catalog.
