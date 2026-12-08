@@ -906,7 +906,10 @@ impl LeaderStore for FsLeaderStore {
             ));
         }
 
-        cntryl_midge_core::failpoints::fail_point!("midge::fs_lease::after_leader_record_len");
+        #[cfg(feature = "failpoints")]
+        cntryl_midge_core::failpoints::evaluate_owned_callback(
+            "midge::fs_lease::after_leader_record_len",
+        );
         let data = file
             .read_at(0, len)
             .map_err(|error| Self::fs_io_error("failed to read leader record", error))?;
