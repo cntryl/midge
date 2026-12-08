@@ -1,3 +1,4 @@
+use super::ordered_scratch::OrderedScratchOwners;
 use crate::runtime::{Runtime, RuntimeHandle};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::{Arc, Mutex};
@@ -68,6 +69,16 @@ pub(super) struct FencingResources {
     lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
     storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
+    ordered_scratch: Option<Arc<OrderedScratchOwners>>,
+}
+
+impl FencingResources {
+    fn release(self) -> MidgeResult<()> {
+        if let Some(scratch) = self.ordered_scratch {
+            scratch.drain(None)?;
+        }
+        LeaseState::release_fencing_parts(self.heartbeat, self.lease, self.guard, self.storage)
+    }
 }
 
 pub(super) enum PendingFencingCleanup {
@@ -86,6 +97,7 @@ pub(super) struct LeaseState {
     pub(super) guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
     pub(super) heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
     pub(super) storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
+    pub(super) ordered_scratch: Option<Arc<OrderedScratchOwners>>,
     pub(super) pending_cleanup: Option<PendingFencingCleanup>,
 }
 
@@ -101,6 +113,7 @@ impl LeaseState {
             guard: Some(guard),
             heartbeat: Some(Arc::new(Mutex::new(heartbeat))),
             storage,
+            ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
             pending_cleanup: None,
         }
     }
@@ -110,6 +123,7 @@ impl LeaseState {
             || self.lease.is_some()
             || self.guard.is_some()
             || self.storage.is_some()
+            || self.ordered_scratch.is_some()
     }
 
     pub(super) fn take_resources(&mut self) -> FencingResources {
@@ -118,18 +132,13 @@ impl LeaseState {
             lease: self.lease.take(),
             guard: self.guard.take(),
             storage: self.storage.take(),
+            ordered_scratch: self.ordered_scratch.take(),
         }
     }
 
     /// Startup owns this wait off the timed caller, before any runtime admission.
     pub(super) fn release_owned_synchronously(&mut self) -> MidgeResult<()> {
-        let FencingResources {
-            heartbeat,
-            lease,
-            guard,
-            storage,
-        } = self.take_resources();
-        Self::release_fencing_parts(heartbeat, lease, guard, storage)
+        self.take_resources().release()
     }
 
     pub(super) fn restore_resources(&mut self, resources: FencingResources) {
@@ -137,6 +146,7 @@ impl LeaseState {
         self.lease = resources.lease;
         self.guard = resources.guard;
         self.storage = resources.storage;
+        self.ordered_scratch = resources.ordered_scratch;
     }
 
     pub(super) fn release_fencing_parts(
@@ -231,15 +241,8 @@ impl LeaseState {
         match spawn_retained(
             "midge-fencing-reaper",
             resources,
-            move |FencingResources {
-                      heartbeat,
-                      lease,
-                      guard,
-                      storage,
-                  }| {
-                let _ = completion_tx.send(Self::release_fencing_parts(
-                    heartbeat, lease, guard, storage,
-                ));
+            move |resources| {
+                let _ = completion_tx.send(resources.release());
                 tracing::debug!("Engine fencing reaper cleanup complete");
             },
             spawner,
@@ -275,18 +278,10 @@ impl LeaseState {
         match spawn_retained(
             "midge-runtime-fencing-reaper",
             (runtime, resources),
-            move |(
-                runtime,
-                FencingResources {
-                    heartbeat,
-                    lease,
-                    guard,
-                    storage,
-                },
-            )| {
+            move |(runtime, resources)| {
                 let terminal_result = runtime_handle.shutdown(Duration::MAX);
                 drop(runtime);
-                let released = Self::release_fencing_parts(heartbeat, lease, guard, storage);
+                let released = resources.release();
                 let _ = completion_tx.send(terminal_result.and(released));
                 tracing::debug!("Engine runtime and fencing reaper cleanup complete");
             },
@@ -317,34 +312,16 @@ impl LeaseState {
             && resources.lease.is_none()
             && resources.guard.is_none()
             && resources.storage.is_none()
+            && resources.ordered_scratch.is_none()
         {
             return;
         }
-        if let Err((
-            error,
-            (
-                runtime,
-                FencingResources {
-                    heartbeat,
-                    lease,
-                    guard,
-                    storage,
-                },
-            ),
-        )) = spawn_retained(
+        if let Err((error, (runtime, resources))) = spawn_retained(
             "midge-engine-reaper",
             (runtime, resources),
-            move |(
-                runtime,
-                FencingResources {
-                    heartbeat,
-                    lease,
-                    guard,
-                    storage,
-                },
-            )| {
+            move |(runtime, resources)| {
                 Self::finish_reaped_runtime(runtime, transaction_wait);
-                if let Err(error) = Self::release_fencing_parts(heartbeat, lease, guard, storage) {
+                if let Err(error) = resources.release() {
                     tracing::debug!(%error, "Engine reaper finished without releasing the lease");
                 }
                 tracing::debug!("Engine reaper cleanup complete");
@@ -353,7 +330,7 @@ impl LeaseState {
         ) {
             tracing::error!(%error, "failed to spawn engine cleanup reaper");
             Self::finish_reaped_runtime(runtime, transaction_wait);
-            let _ = Self::release_fencing_parts(heartbeat, lease, guard, storage);
+            let _ = resources.release();
         }
     }
 
@@ -430,7 +407,7 @@ impl LeaseState {
 
 #[cfg(test)]
 mod tests {
-    use super::{FencingResources, LeaseState};
+    use super::LeaseState;
     use cntryl_midge_durability::lease::PrimaryLease;
     use std::sync::Arc;
 
@@ -511,13 +488,9 @@ mod tests {
         assert!(result.is_err());
         assert!(state.has_resources());
         assert!(state.pending_cleanup.is_none());
-        let FencingResources {
-            heartbeat,
-            lease,
-            guard,
-            storage,
-        } = state.take_resources();
-        LeaseState::release_fencing_parts(heartbeat, lease, guard, storage)
+        state
+            .take_resources()
+            .release()
             .expect("restored lease can be released");
     }
 }

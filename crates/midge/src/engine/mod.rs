@@ -38,6 +38,7 @@ pub use handoff::{
 mod ingest;
 mod lease_state;
 mod metrics;
+mod ordered_scratch;
 mod startup;
 #[cfg(feature = "failpoints")]
 pub use startup::{install_manual_caller_expiry, OwnerExit};
@@ -53,6 +54,10 @@ pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;
 use lease_state::LeaseState;
 pub use metrics::EngineMetrics;
+pub use ordered_scratch::{
+    OrderedScratchCancellation, OrderedScratchLimits, OrderedScratchReader, OrderedScratchRecord,
+    OrderedScratchWriter,
+};
 pub use verification::StorageVerifier;
 
 /// Column family handle for API operations

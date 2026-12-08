@@ -84,6 +84,13 @@ impl Incumbent {
                     MidgeError::NotSupported("lease lacks handoff support".into())
                 })?),
                 runtime: engine.runtime_handle.clone(),
+                ordered_scratch: Arc::clone(
+                    engine
+                        .lease_state
+                        .ordered_scratch
+                        .as_ref()
+                        .expect("open scratch owners"),
+                ),
                 heartbeat: engine
                     .lease_state
                     .heartbeat
@@ -158,6 +165,7 @@ impl Drop for Incumbent {
 struct Worker {
     mailbox: Mailbox,
     runtime: RuntimeHandle,
+    ordered_scratch: Arc<crate::engine::ordered_scratch::OrderedScratchOwners>,
     heartbeat: Arc<Mutex<LeaseHeartbeat>>,
     lease: Arc<dyn cntryl_midge_durability::lease::PrimaryLease>,
     holder: String,
@@ -484,6 +492,7 @@ impl Worker {
         );
         let ready = self.await_ready(record, &acknowledgement)?;
         let confirmed = started.elapsed();
+        self.ordered_scratch.drain(Some(remaining(deadline)?))?;
         let budget = remaining(deadline)?;
         if self.control.stopping.load(Ordering::Acquire) {
             return Err(MidgeError::Busy("incumbent is shutting down".into()));
