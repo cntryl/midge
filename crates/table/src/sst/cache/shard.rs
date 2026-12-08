@@ -365,16 +365,55 @@ mod tests {
     use super::*;
     use crate::sst::cache::key::CacheBlockKind;
     use crate::sst::cache::value::ENTRY_OVERHEAD_BYTES;
+    use parking_lot::Mutex;
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
+    use std::time::Duration;
 
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct PolicyPause {
+        entered: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    struct PausedAccess {
+        entered: Receiver<()>,
+        resume: Sender<()>,
+    }
+
+    impl PausedAccess {
+        fn wait_for_publication(&self) {
+            self.entered
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("cache access should reach policy publication");
+        }
+
+        fn resume(self) {
+            self.resume.send(()).expect("policy should be paused");
+        }
+    }
+
+    #[derive(Default)]
     struct PausedHitState {
-        pause_target: AtomicBool,
-        target_access_entered: AtomicBool,
-        release_target: AtomicBool,
+        pause: Mutex<Option<PolicyPause>>,
         victim_selected: AtomicBool,
-        keys: std::sync::Mutex<HashSet<CacheKey>>,
+        keys: Mutex<HashSet<CacheKey>>,
+    }
+
+    impl PausedHitState {
+        fn pause_next_access(&self) -> PausedAccess {
+            let (entered_tx, entered) = mpsc::channel();
+            let (resume, resume_rx) = mpsc::channel();
+            let previous = self.pause.lock().replace(PolicyPause {
+                entered: entered_tx,
+                resume: resume_rx,
+            });
+            assert!(previous.is_none(), "only one access can be paused");
+            PausedAccess { entered, resume }
+        }
     }
 
     struct PausedHitPolicy {
@@ -384,39 +423,29 @@ mod tests {
 
     impl CachePolicy for PausedHitPolicy {
         fn on_access(&self, key: CacheKey) {
-            if key == self.target && self.state.pause_target.swap(false, Ordering::SeqCst) {
-                self.state
-                    .target_access_entered
-                    .store(true, Ordering::SeqCst);
-                while !self.state.release_target.load(Ordering::SeqCst) {
-                    thread::yield_now();
+            if key == self.target {
+                let pause = self.state.pause.lock().take();
+                if let Some(pause) = pause {
+                    pause.entered.send(()).expect("test should observe access");
+                    pause
+                        .resume
+                        .recv_timeout(HANDSHAKE_TIMEOUT)
+                        .expect("test should resume policy publication");
                 }
             }
-            self.state
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key);
+            self.state.keys.lock().insert(key);
         }
 
         fn pick_victim(&self, _exclude_types: &[CacheBlockKind]) -> Option<CacheKey> {
             self.state.victim_selected.store(true, Ordering::SeqCst);
-            let keys = self
-                .state
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys = self.state.keys.lock();
             keys.contains(&self.target)
                 .then_some(self.target)
                 .or_else(|| keys.iter().next().copied())
         }
 
         fn on_remove(&self, key: CacheKey) {
-            self.state
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+            self.state.keys.lock().remove(&key);
         }
 
         fn on_stale(&self, key: CacheKey) {
@@ -424,36 +453,15 @@ mod tests {
         }
 
         fn clear(&self) {
-            self.state
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            self.state.keys.lock().clear();
         }
     }
 
-    fn wait_until(condition: impl Fn() -> bool, message: &str) {
-        for _ in 0..10_000 {
-            if condition() {
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("{message}");
-    }
-
-    #[test]
-    fn should_not_leave_stale_policy_state_when_hit_races_eviction() {
-        // Arrange
-        let target = CacheKey::for_data(1, 0);
-        let replacement = CacheKey::for_data(2, 0);
-        let state = Arc::new(PausedHitState {
-            pause_target: AtomicBool::new(false),
-            target_access_entered: AtomicBool::new(false),
-            release_target: AtomicBool::new(false),
-            victim_selected: AtomicBool::new(false),
-            keys: std::sync::Mutex::new(HashSet::new()),
-        });
+    fn shard_with_paused_policy(
+        target: CacheKey,
+        capacity: u64,
+    ) -> (Arc<CacheShard>, Arc<PausedHitState>) {
+        let state = Arc::new(PausedHitState::default());
         let shard = Arc::new(CacheShard {
             entries: DashMap::new(),
             policy: Box::new(PausedHitPolicy {
@@ -464,54 +472,72 @@ mod tests {
             sample_lru_hits: true,
             admission_epoch: AtomicU64::new(0),
             metrics: CacheMetrics::new(),
-            max_bytes: CacheValue::charged_bytes(1) as u64,
+            max_bytes: capacity * CacheValue::charged_bytes(1) as u64,
         });
+        (shard, state)
+    }
+
+    #[test]
+    fn should_not_leave_stale_policy_state_when_hit_races_eviction() {
+        // Arrange
+        let target = CacheKey::for_data(1, 0);
+        let replacement = CacheKey::for_data(2, 0);
+        let (shard, state) = shard_with_paused_policy(target, 1);
         assert!(shard.put(target, &Bytes::from_static(b"a")));
-        state.pause_target.store(true, Ordering::SeqCst);
 
-        let hit_shard = Arc::clone(&shard);
-        let hit = thread::spawn(move || hit_shard.get_with_sample_decision(&target, false));
-        wait_until(
-            || state.target_access_entered.load(Ordering::SeqCst),
-            "hit did not reach the policy publication barrier",
-        );
-
+        // Delay eviction startup until the real cache hit reaches policy publication.
+        let (ready_tx, ready) = mpsc::channel();
+        let (start, start_rx) = mpsc::channel();
+        let (attempted_tx, attempted) = mpsc::channel();
         let put_shard = Arc::clone(&shard);
-        let eviction_attempted = Arc::new(AtomicBool::new(false));
-        let eviction_attempted_for_thread = Arc::clone(&eviction_attempted);
         let eviction = thread::spawn(move || {
-            eviction_attempted_for_thread.store(true, Ordering::SeqCst);
+            ready_tx
+                .send(())
+                .expect("test should observe eviction startup");
+            start_rx
+                .recv_timeout(HANDSHAKE_TIMEOUT)
+                .expect("test should start eviction");
+            let membership_blocked = put_shard.membership_lock.try_write().is_none();
+            attempted_tx
+                .send(membership_blocked)
+                .expect("test should observe lock attempt");
             put_shard.put(replacement, &Bytes::from_static(b"b"))
         });
-        wait_until(
-            || eviction_attempted.load(Ordering::SeqCst),
-            "eviction thread did not start",
-        );
+        ready
+            .recv_timeout(HANDSHAKE_TIMEOUT)
+            .expect("eviction should reach its startup gate");
 
-        // Act / Assert: while a hit is publishing recency, eviction must not
-        // select a victim. Otherwise the hit can resurrect stale policy state.
-        for _ in 0..10_000 {
-            assert!(
-                !state.victim_selected.load(Ordering::SeqCst),
-                "eviction selected a victim while the hit was in-flight"
-            );
-            thread::yield_now();
-        }
-        state.release_target.store(true, Ordering::SeqCst);
+        // Act
+        let paused_hit = state.pause_next_access();
+        let hit_shard = Arc::clone(&shard);
+        let hit = thread::spawn(move || hit_shard.get_with_sample_decision(&target, false));
+        paused_hit.wait_for_publication();
+        start.send(()).expect("eviction should be waiting to start");
+        let membership_blocked = attempted
+            .recv_timeout(HANDSHAKE_TIMEOUT)
+            .expect("eviction should attempt exclusive membership");
+        let victim_selected_while_paused = state.victim_selected.load(Ordering::SeqCst);
+        paused_hit.resume();
+
+        // Assert
         assert!(hit.join().expect("hit thread should finish").is_some());
         assert!(eviction.join().expect("eviction thread should finish"));
-
-        // Assert: policy and cache entry state are removed together.
+        assert!(
+            membership_blocked,
+            "the hit must hold shared membership through policy publication"
+        );
+        assert!(
+            !victim_selected_while_paused,
+            "eviction selected a victim during policy publication"
+        );
         assert!(!shard.entries.contains_key(&target));
         assert!(shard.entries.contains_key(&replacement));
+        let keys = state.keys.lock();
         assert!(
-            !state
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&target),
+            !keys.contains(&target),
             "evicted entry must not remain in policy metadata"
         );
+        assert!(keys.contains(&replacement));
     }
 
     #[test]
@@ -519,51 +545,30 @@ mod tests {
         // Arrange: pause one sampled hit inside its policy callback.
         let paused_key = CacheKey::for_data(1, 0);
         let other_key = CacheKey::for_data(2, 0);
-        let state = Arc::new(PausedHitState {
-            pause_target: AtomicBool::new(false),
-            target_access_entered: AtomicBool::new(false),
-            release_target: AtomicBool::new(false),
-            victim_selected: AtomicBool::new(false),
-            keys: std::sync::Mutex::new(HashSet::new()),
-        });
-        let shard = Arc::new(CacheShard {
-            entries: DashMap::new(),
-            policy: Box::new(PausedHitPolicy {
-                state: Arc::clone(&state),
-                target: paused_key,
-            }),
-            membership_lock: RwLock::new(()),
-            sample_lru_hits: true,
-            admission_epoch: AtomicU64::new(0),
-            metrics: CacheMetrics::new(),
-            max_bytes: 2 * CacheValue::charged_bytes(1) as u64,
-        });
+        let (shard, state) = shard_with_paused_policy(paused_key, 2);
         assert!(shard.put(paused_key, &Bytes::from_static(b"a")));
         assert!(shard.put(other_key, &Bytes::from_static(b"b")));
         // Record each key's guaranteed first hit in this admission epoch so
         // the second reader below exercises the actual unsampled repeat path.
         assert!(shard.get_with_sample_decision(&paused_key, false).is_some());
         assert!(shard.get_with_sample_decision(&other_key, false).is_some());
-        state.pause_target.store(true, Ordering::SeqCst);
+        let paused_access = state.pause_next_access();
 
         // Act
         let paused_shard = Arc::clone(&shard);
         let paused_hit =
             thread::spawn(move || paused_shard.get_with_sample_decision(&paused_key, true));
-        wait_until(
-            || state.target_access_entered.load(Ordering::SeqCst),
-            "sampled hit did not enter policy callback",
-        );
+        paused_access.wait_for_publication();
         let other_shard = Arc::clone(&shard);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let other_hit = thread::spawn(move || {
             let found = other_shard
                 .get_with_sample_decision(&other_key, false)
                 .is_some();
             tx.send(found).expect("reader result receiver remains open");
         });
-        let completed_while_paused = rx.recv_timeout(std::time::Duration::from_secs(1));
-        state.release_target.store(true, Ordering::SeqCst);
+        let completed_while_paused = rx.recv_timeout(HANDSHAKE_TIMEOUT);
+        paused_access.resume();
         assert!(paused_hit
             .join()
             .expect("sampled reader should finish")
@@ -580,70 +585,37 @@ mod tests {
         // before the writer evicts that same entry and returns false.
         let rejected = CacheKey::for_data(1, 0);
         let resident = CacheKey::for_data(2, 0);
-        let state = Arc::new(PausedHitState {
-            pause_target: AtomicBool::new(false),
-            target_access_entered: AtomicBool::new(false),
-            release_target: AtomicBool::new(false),
-            victim_selected: AtomicBool::new(false),
-            keys: std::sync::Mutex::new(HashSet::new()),
-        });
-        let shard = Arc::new(CacheShard {
-            entries: DashMap::new(),
-            policy: Box::new(PausedHitPolicy {
-                state: Arc::clone(&state),
-                target: rejected,
-            }),
-            membership_lock: RwLock::new(()),
-            sample_lru_hits: true,
-            admission_epoch: AtomicU64::new(0),
-            metrics: CacheMetrics::new(),
-            max_bytes: CacheValue::charged_bytes(1) as u64,
-        });
+        let (shard, state) = shard_with_paused_policy(rejected, 1);
         assert!(shard.put(resident, &Bytes::from_static(b"a")));
-        state.pause_target.store(true, Ordering::SeqCst);
+        let paused_admission = state.pause_next_access();
 
         // Act
         let put_shard = Arc::clone(&shard);
         let put = thread::spawn(move || put_shard.put(rejected, &Bytes::from_static(b"b")));
-        wait_until(
-            || state.target_access_entered.load(Ordering::SeqCst),
-            "writer did not reach admission callback",
-        );
-        assert!(
-            shard.membership_lock.try_read().is_none(),
-            "writer must retain exclusive membership through eviction"
-        );
+        paused_admission.wait_for_publication();
         let read_shard = Arc::clone(&shard);
-        let read_started = Arc::new(AtomicBool::new(false));
-        let read_started_for_thread = Arc::clone(&read_started);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (attempted_tx, attempted) = mpsc::channel();
         let read = thread::spawn(move || {
-            read_started_for_thread.store(true, Ordering::SeqCst);
-            tx.send(
-                read_shard
-                    .get_with_sample_decision(&rejected, false)
-                    .is_some(),
-            )
-            .expect("reader result receiver remains open");
+            let membership_blocked = read_shard.membership_lock.try_read().is_none();
+            attempted_tx
+                .send(membership_blocked)
+                .expect("test should observe lock attempt");
+            read_shard
+                .get_with_sample_decision(&rejected, false)
+                .is_some()
         });
-        wait_until(
-            || read_started.load(Ordering::SeqCst),
-            "reader did not start during admission",
-        );
-        let early_read = rx.recv_timeout(std::time::Duration::from_millis(20));
-        state.release_target.store(true, Ordering::SeqCst);
+        let membership_blocked = attempted
+            .recv_timeout(HANDSHAKE_TIMEOUT)
+            .expect("reader should attempt shared membership");
+        paused_admission.resume();
 
         // Assert: a completed read cannot see a value rejected by admission.
         let put_result = put.join().expect("writer should finish");
-        let returned_before_commit = early_read.is_ok();
-        let read_result = match early_read {
-            Ok(found) => found,
-            Err(_) => rx
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .expect("reader should finish after writer"),
-        };
-        read.join().expect("reader should finish");
-        assert!(!returned_before_commit);
+        let read_result = read.join().expect("reader should finish");
+        assert!(
+            membership_blocked,
+            "writer must retain exclusive membership through eviction"
+        );
         assert!(!put_result);
         assert!(!read_result);
         assert!(shard.get(&resident).is_some());
