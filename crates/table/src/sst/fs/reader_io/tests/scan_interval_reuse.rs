@@ -202,3 +202,107 @@ fn should_release_scan_data_budget_when_cursor_is_dropped() -> MidgeResult<()> {
     }
     Ok(())
 }
+
+fn walk_carried(
+    block: &Bytes,
+    budget: &ResourceBudget,
+    scratch: super::state::ScanIntervalScratch,
+) -> (usize, MidgeResult<()>, super::state::ScanIntervalScratch) {
+    let mut cursor = match BlockEntryCursor::new(
+        block.clone(),
+        SST_FORMAT_V5,
+        false,
+        Some(budget.clone()),
+        scratch,
+    ) {
+        Ok(cursor) => cursor,
+        Err(error) => return (0, Err(error), super::state::ScanIntervalScratch::default()),
+    };
+    let mut rows = 0;
+    loop {
+        match cursor.next() {
+            Ok(Some(_)) => rows += 1,
+            Ok(None) => return (rows, Ok(()), cursor.into_scratch()),
+            Err(error) => return (rows, Err(error), cursor.into_scratch()),
+        }
+    }
+}
+
+#[test]
+fn should_fail_closed_when_carried_scratch_meets_a_later_corrupt_block() -> MidgeResult<()> {
+    // Arrange: two blocks of one SST; the second has a repeated restart.
+    let directory = tempfile::tempdir()?;
+    let reader = write_sst(&directory, "two.sst", 1024, &mixed_length_keys(400))?;
+    let index = reader.index_entries()?;
+    let first = reader.read_block(&index.handle(0))?;
+    let second = reader.read_block(&index.handle(1))?;
+    let layout = DataBlockLayout::read(&second)?;
+    assert!(layout.restart_count >= 3);
+    let repeated = u32::try_from(layout.restart(1)?.0).expect("offset fits");
+    let corrupt = with_restart_word(&second, 2, repeated);
+    let budget = ResourceBudget::new(16 * 1024 * 1024);
+
+    // Act
+    let (first_rows, first_result, scratch) = walk_carried(
+        &first,
+        &budget,
+        super::state::ScanIntervalScratch::default(),
+    );
+    let (good_rows, good_result, _) = walk_carried(
+        &second,
+        &budget,
+        super::state::ScanIntervalScratch::default(),
+    );
+    let (corrupt_rows, corrupt_result, scratch) = walk_carried(&corrupt, &budget, scratch);
+    drop(scratch);
+
+    // Assert: the carried scratch decodes the valid prefix, then fails closed.
+    first_result?;
+    good_result?;
+    assert!(first_rows > 0);
+    // Restarts 1 and 2 share an offset: interval 1 is empty, so only
+    // interval 0 decodes.
+    assert_eq!(corrupt_rows, crate::sst::data_block::RESTART_INTERVAL);
+    assert!(good_rows > corrupt_rows);
+    assert!(
+        matches!(corrupt_result, Err(MidgeError::Corruption(_))),
+        "{corrupt_result:?}"
+    );
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_hold_constant_scratch_budget_when_carried_across_many_blocks() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let keys = mixed_length_keys(2000);
+    let longest = keys.iter().map(Vec::len).max().expect("keys");
+    let reader = write_sst(&directory, "many.sst", 1024, &keys)?;
+    let index = reader.index_entries()?;
+    assert!(index.len() >= 8, "blocks={}", index.len());
+    let budget = ResourceBudget::new(16 * 1024 * 1024);
+    let mut scratch = super::state::ScanIntervalScratch::default();
+    let mut carried = Vec::new();
+
+    // Act: only the scratch outlives each block's walk.
+    for block in 0..index.len() {
+        let (rows, result, next) =
+            walk_carried(&reader.read_block(&index.handle(block))?, &budget, scratch);
+        result?;
+        assert!(rows > 0);
+        scratch = next;
+        carried.push(budget.used());
+    }
+
+    // Assert: the carried charge does not grow with the blocks walked.
+    let ceiling = carried[0] + longest;
+    assert!(
+        carried.iter().all(|&used| used <= ceiling),
+        "carried budget grew: first={} ceiling={ceiling} all={carried:?}",
+        carried[0]
+    );
+    drop(scratch);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
