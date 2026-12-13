@@ -181,7 +181,6 @@ impl SnapshotPinRegistry {
         }
         let generation = entry.remove();
         let mut released_any = false;
-        let other_generations = !self.generations.is_empty();
         for name in generation.names.iter() {
             if let Entry::Occupied(mut count) = self.file_generations.entry(name.clone()) {
                 if *count.get() > 1 {
@@ -192,10 +191,13 @@ impl SnapshotPinRegistry {
                 }
             }
         }
-        self.record_membership_probes(if other_generations {
-            generation.names.len()
-        } else {
+        // `DashMap::is_empty` read-locks every shard, so only the test-only
+        // probe count pays for it, never a transaction's release.
+        #[cfg(test)]
+        self.record_membership_probes(if self.generations.is_empty() {
             0
+        } else {
+            generation.names.len()
         });
         released_any
     }
@@ -209,9 +211,8 @@ impl SnapshotPinRegistry {
             .any(|generation| Arc::ptr_eq(generation, candidate))
     }
 
-    #[cfg_attr(not(test), allow(unused_variables, clippy::unused_self))]
+    #[cfg(test)]
     fn record_membership_probes(&self, probes: usize) {
-        #[cfg(test)]
         self.membership_probes.fetch_add(probes, Ordering::Relaxed);
     }
 
