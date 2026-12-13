@@ -22,7 +22,8 @@ pub struct Query {
     /// Whether the SST blocks this scan reads are inserted into the block
     /// cache. `None` chooses by size: a scan bounded by a `limit` of at most
     /// [`Self::SMALL_SCAN_FILL_LIMIT`] rows fills the cache like a point read,
-    /// so repeated seeks warm it; any other scan bypasses insertion so a
+    /// so repeated seeks warm it; any other scan inserts only the block it
+    /// seeks to in each SST, so reopening it starts from the cache while a
     /// one-pass scan does not evict the point-read working set (#944).
     pub cache_fill: Option<CacheFill>,
 }

@@ -363,7 +363,7 @@ pub struct SstStateScan {
     block_entries: Option<BlockEntryCursor>,
     pending_entry: Option<state::ScanEntry>,
     /// Bytes read ahead of the current block for large scans (#945).
-    window: Option<index::ReadWindow>,
+    readahead: index::ScanReadahead,
 }
 
 /// Fallible, block-at-a-time cursor over every persisted logical version.
@@ -649,7 +649,7 @@ impl SstStateScan {
             next_block: 0,
             block_entries: None,
             pending_entry: None,
-            window: None,
+            readahead: index::ScanReadahead::default(),
         }
     }
 
@@ -733,13 +733,26 @@ impl SstStateScan {
                 Some(first.offset..last.offset.saturating_add(last.size))
             })
             .unwrap_or(handle.offset..handle.offset.saturating_add(handle.size));
+        // A bypassing scan still caches the block it seeks to, read alone: a
+        // reopened scan then starts from the cache, and a pass over many blocks
+        // inserts one block per SST.
+        let seek_block = if self.reverse {
+            self.last_block
+        } else {
+            self.first_block
+        };
+        let cache_fill = if block_index == seek_block {
+            CacheFill::Normal
+        } else {
+            self.cache_fill
+        };
         let block = self.reader.read_cached_data_block_windowed(
             &handle,
             self.reader.handle.as_deref(),
-            self.cache_fill,
+            cache_fill,
             self.reverse,
             &span,
-            &mut self.window,
+            &mut self.readahead,
         )?;
         self.block_entries = Some(BlockEntryCursor::new(
             block,

@@ -153,3 +153,36 @@ fn should_cache_scanned_blocks_given_small_limit_when_scan_completes() {
         "a limit-10 scan did not fill the cache"
     );
 }
+
+#[test]
+fn should_serve_reopened_scan_from_cache_given_unbounded_scan_when_reopened() {
+    // Arrange: an unbounded scan has already opened at a key in the fifth SST.
+    let temp_dir = TempDir::new().expect("temp dir");
+    let (engine, cf) = open_small_cache_engine(&temp_dir);
+    let first_key = 4 * KEYS_PER_SST;
+    let query = Query::new().start_key(key(first_key).into());
+    let first_row = |engine: &Engine| {
+        let tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadOnly)
+            .expect("begin scan");
+        let (row_key, _) = tx
+            .scan(&query)
+            .expect("scan")
+            .next()
+            .expect("a first row")
+            .expect("first row");
+        assert_eq!(row_key.as_ref(), key(first_key).as_slice());
+    };
+    first_row(&engine);
+
+    // Act
+    let misses_before = block_cache_misses(&engine);
+    first_row(&engine);
+    let misses_after = block_cache_misses(&engine);
+
+    // Assert: the reopened scan found its seek block in the cache.
+    assert_eq!(
+        misses_after, misses_before,
+        "an unbounded scan did not cache the block it opened at"
+    );
+}

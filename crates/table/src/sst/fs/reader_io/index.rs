@@ -223,11 +223,14 @@ impl SstFileIo {
     }
 
     /// Like [`Self::read_cached_data_block_from`], but a scan that bypasses the
-    /// cache reads ahead: a miss fetches up to [`READAHEAD_BYTES`] of the block
-    /// region in the scan's direction into `window` and later blocks inside it
-    /// are served from that buffer, so a long scan costs one read per window
-    /// instead of one per block (#945). Small scans fill the cache instead and
-    /// read one block at a time, since their next block is rarely wanted.
+    /// cache reads ahead: a miss fetches the next readahead window of the block
+    /// region in the scan's direction, and later blocks inside it are served
+    /// from that buffer, so a long scan costs one read per window instead of
+    /// one per block (#945). Each window doubles the next, from
+    /// [`INITIAL_READAHEAD_BYTES`] up to [`READAHEAD_BYTES`], so a scan that
+    /// stops after a few blocks never pays for a full window. Small scans fill
+    /// the cache instead and read one block at a time, since their next block
+    /// is rarely wanted.
     pub(super) fn read_cached_data_block_windowed(
         &self,
         handle: &BlockHandle,
@@ -235,7 +238,7 @@ impl SstFileIo {
         cache_fill: CacheFill,
         reverse: bool,
         span: &std::ops::Range<u64>,
-        window: &mut Option<ReadWindow>,
+        readahead: &mut ScanReadahead,
     ) -> MidgeResult<bytes::Bytes> {
         let (Some(file), CacheFill::Bypass) = (file, cache_fill) else {
             return self.read_cached_data_block_from(handle, file, cache_fill);
@@ -252,11 +255,13 @@ impl SstFileIo {
             self.diagnostics.record_block_cache_lookup(false);
         }
         Self::validate_block_handle(*handle, self.block_region_end, "referenced")?;
+        let window = &mut readahead.window;
         let frame = if let Some(frame) = window.as_ref().and_then(|window| window.frame(handle)) {
             frame
         } else {
             *window = None;
-            let Some(fetched) = self.try_read_window(file, handle, reverse, span)? else {
+            let desired = readahead.next_bytes;
+            let Some(fetched) = self.try_read_window(file, handle, reverse, span, desired)? else {
                 return self.read_data_block(handle, Some(file)).and_then(|block| {
                     crate::sst::data_block::DataBlockLayout::parse(&block)?;
                     read_metrics.record_data_block_read();
@@ -267,6 +272,7 @@ impl SstFileIo {
                 .frame(handle)
                 .ok_or_else(|| MidgeError::Internal("read window misses its block".into()))?;
             *window = Some(fetched);
+            readahead.next_bytes = desired.saturating_mul(2).min(READAHEAD_BYTES);
             frame
         };
         let decoded = Self::decode_framed_block(&frame, |size| self.reserve_decoded_data(size));
@@ -293,8 +299,9 @@ impl SstFileIo {
         handle: &BlockHandle,
         reverse: bool,
         span: &std::ops::Range<u64>,
+        desired: u64,
     ) -> MidgeResult<Option<ReadWindow>> {
-        for desired in [READAHEAD_BYTES, READAHEAD_BYTES / 4] {
+        for desired in [desired, desired / 4] {
             if let Some(window) = self.read_window(file, handle, reverse, span, desired)? {
                 return Ok(Some(window));
             }
@@ -351,8 +358,26 @@ impl SstFileIo {
     }
 }
 
-/// Bytes a bypassing scan read ahead of its current block.
-const READAHEAD_BYTES: u64 = 256 * 1024;
+/// The most bytes a bypassing scan reads ahead of its current block.
+pub(super) const READAHEAD_BYTES: u64 = 256 * 1024;
+
+/// A bypassing scan's first readahead window; each later window doubles.
+const INITIAL_READAHEAD_BYTES: u64 = 16 * 1024;
+
+/// A bypassing scan's buffered window and the size of its next fetch.
+pub(super) struct ScanReadahead {
+    window: Option<ReadWindow>,
+    next_bytes: u64,
+}
+
+impl Default for ScanReadahead {
+    fn default() -> Self {
+        Self {
+            window: None,
+            next_bytes: INITIAL_READAHEAD_BYTES,
+        }
+    }
+}
 
 pub(super) struct ReadWindow {
     offset: u64,

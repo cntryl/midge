@@ -12,6 +12,7 @@ mod block_bloom_fpr;
 mod duplicate_successor;
 mod metadata_charge;
 mod restart_v5;
+mod scan_readahead;
 mod version_run;
 
 struct CountingFs {
