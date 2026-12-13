@@ -12,6 +12,7 @@ mod block_bloom_fpr;
 mod duplicate_successor;
 mod metadata_charge;
 mod restart_v5;
+mod scan_interval_reuse;
 mod scan_key_arena;
 mod scan_readahead;
 mod version_run;

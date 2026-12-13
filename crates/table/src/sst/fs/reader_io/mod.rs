@@ -41,7 +41,13 @@ pub fn validate_data_block(data: &[u8]) -> MidgeResult<()> {
         let _ = layout.seek_interval(key)?;
     }
     for reverse in [false, true] {
-        let mut cursor = BlockEntryCursor::new(block.clone(), SST_FORMAT_V5, reverse, None)?;
+        let mut cursor = BlockEntryCursor::new(
+            block.clone(),
+            SST_FORMAT_V5,
+            reverse,
+            None,
+            state::ScanIntervalScratch::default(),
+        )?;
         while cursor.next()?.is_some() {}
     }
     Ok(())
@@ -148,6 +154,7 @@ struct BlockEntryCursor {
     reverse: bool,
     next_interval: usize,
     remaining_intervals: usize,
+    scratch: state::ScanIntervalScratch,
 }
 
 impl BlockEntryCursor {
@@ -156,8 +163,9 @@ impl BlockEntryCursor {
         format_version: u32,
         reverse: bool,
         data_budget: Option<ResourceBudget>,
+        mut scratch: state::ScanIntervalScratch,
     ) -> MidgeResult<Self> {
-        let count = crate::sst::data_block::DataBlockLayout::read(&encoded)?.restart_count;
+        let count = scratch.attach(&encoded)?;
         Ok(Self {
             encoded,
             data_budget,
@@ -167,7 +175,16 @@ impl BlockEntryCursor {
             reverse,
             next_interval: if reverse { count - 1 } else { 0 },
             remaining_intervals: count,
+            scratch,
         })
+    }
+
+    /// Ends the walk, keeping its scratch for the next block.
+    fn into_scratch(mut self) -> state::ScanIntervalScratch {
+        if let Some(consumed) = self.block.take() {
+            self.scratch.recycle(consumed);
+        }
+        self.scratch
     }
 
     fn next(&mut self) -> MidgeResult<Option<state::ScanEntry>> {
@@ -176,7 +193,9 @@ impl BlockEntryCursor {
             .as_ref()
             .map_or(0, |block| block.len().saturating_sub(self.taken));
         if remaining == 0 {
-            self.block = None;
+            if let Some(consumed) = self.block.take() {
+                self.scratch.recycle(consumed);
+            }
             if self.remaining_intervals == 0 {
                 return Ok(None);
             }
@@ -185,6 +204,7 @@ impl BlockEntryCursor {
                 self.format_version,
                 self.next_interval,
                 self.data_budget.as_ref(),
+                &mut self.scratch,
             )?);
             self.remaining_intervals -= 1;
             self.next_interval = if self.reverse {
@@ -217,6 +237,9 @@ struct BlockEntryDecoder {
     next_restart: usize,
     entries_in_interval: usize,
     skip_initial_continuation: bool,
+    /// `(next_restart, offset, continued)`: the directory word `next` checks
+    /// each entry against, read once each time `next_restart` moves.
+    upcoming_restart: Option<(usize, usize, bool)>,
 }
 
 impl BlockEntryDecoder {
@@ -233,8 +256,57 @@ impl BlockEntryDecoder {
         })
     }
 
+    /// Switches to a new block, keeping the key buffer and its reservation.
+    /// Call `seek_restart` before decoding.
+    fn attach(&mut self, layout: &crate::sst::data_block::DataBlockLayout<'_>) {
+        self.data_end = Some(layout.data_end);
+        self.restart_count = layout.restart_count;
+        self.offset = layout.data_end;
+        self.next_restart = layout.restart_count;
+        self.entries_in_interval = 0;
+        self.skip_initial_continuation = false;
+        self.upcoming_restart = None;
+        self.previous_key.clear();
+    }
+
+    /// Positions at `restart` of the attached block, as `at_restart` would
+    /// without reading the directory header again, and returns the end of
+    /// that interval.
+    fn seek_restart(&mut self, block: &Bytes, restart: usize) -> MidgeResult<usize> {
+        if restart >= self.restart_count {
+            return Err(MidgeError::Corruption(
+                "restart ordinal exceeds directory".into(),
+            ));
+        }
+        let (offset, _) = self.restart_at(block, restart)?;
+        let end = if restart + 1 == self.restart_count {
+            self.data_end.expect("attached layout")
+        } else {
+            self.restart_at(block, restart + 1)?.0
+        };
+        self.offset = offset;
+        self.next_restart = restart;
+        self.entries_in_interval = 0;
+        self.skip_initial_continuation = restart > 0;
+        self.upcoming_restart = None;
+        self.previous_key.clear();
+        Ok(end)
+    }
+
     fn exhausted(&self) -> bool {
         self.data_end.is_some_and(|end| self.offset >= end)
+    }
+
+    /// The directory word at `next_restart`, read once per position.
+    fn upcoming_restart(&mut self, block: &Bytes) -> MidgeResult<(usize, bool)> {
+        if let Some((index, offset, continued)) = self.upcoming_restart {
+            if index == self.next_restart {
+                return Ok((offset, continued));
+            }
+        }
+        let (offset, continued) = self.restart_at(block, self.next_restart)?;
+        self.upcoming_restart = Some((self.next_restart, offset, continued));
+        Ok((offset, continued))
     }
 
     fn restart_at(&self, block: &Bytes, index: usize) -> MidgeResult<(usize, bool)> {
@@ -264,7 +336,7 @@ impl BlockEntryDecoder {
             return Ok(None);
         }
         let restart = if self.next_restart < self.restart_count {
-            let (offset, continued) = self.restart_at(block, self.next_restart)?;
+            let (offset, continued) = self.upcoming_restart(block)?;
             if self.offset > offset {
                 return Err(MidgeError::Corruption(
                     "restart offset is inside an SST entry".into(),
@@ -303,9 +375,7 @@ impl BlockEntryDecoder {
             }
             self.skip_initial_continuation = false;
         }
-        if self.next_restart < self.restart_count
-            && next_offset > self.restart_at(block, self.next_restart)?.0
-        {
+        if self.next_restart < self.restart_count && next_offset > self.upcoming_restart(block)?.0 {
             return Err(MidgeError::Corruption(
                 "SST entry crosses a restart offset".into(),
             ));
@@ -693,7 +763,7 @@ impl SstStateScan {
         Ok(())
     }
 
-    fn load_next_block(&mut self) -> MidgeResult<bool> {
+    fn load_next_block(&mut self, scratch: state::ScanIntervalScratch) -> MidgeResult<bool> {
         self.initialize()?;
         if matches!(self.lifecycle, SstScanLifecycle::Exhausted) {
             return Ok(false);
@@ -759,6 +829,7 @@ impl SstStateScan {
             self.reader.format_version,
             self.reverse,
             self.reader.data_budget.clone(),
+            scratch,
         )?);
         Ok(true)
     }
@@ -785,8 +856,12 @@ impl SstStateScan {
                 }
                 return Ok(Some(entry));
             }
-            self.block_entries = None;
-            if !self.load_next_block()? {
+            let scratch = self
+                .block_entries
+                .take()
+                .map(BlockEntryCursor::into_scratch)
+                .unwrap_or_default();
+            if !self.load_next_block(scratch)? {
                 return Ok(None);
             }
         }
