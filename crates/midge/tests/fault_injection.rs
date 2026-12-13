@@ -28,6 +28,9 @@ mod l0_pressure;
 #[path = "fault_injection/commit_timeout.rs"]
 mod commit_timeout;
 
+#[path = "fault_injection/manifest_torn_page.rs"]
+mod manifest_torn_page;
+
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{

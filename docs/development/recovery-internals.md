@@ -93,6 +93,15 @@ edits only up to the last marker. A record at EOF whose header or payload is
 incomplete, or an all-zero final region left by an unsynced append, is a torn
 final append, and the next append rewrites the journal to the last marker.
 
+Writeback is per page, so an unsynced append that crosses a page boundary can
+persist its first page and the new file length without a later page. That
+page reads as zeros: the record frames a complete extent but fails its CRC.
+Replay treats such a record as a torn final append when a page boundary
+inside it begins a zero run that reaches the next boundary or the record's
+end, and no verified fsync marker follows except the append's own, ending
+the file (#1251). A CRC mismatch without such a zero page, or with more
+markers after it, is corruption: a later completed sync made it durable.
+
 The record CRC covers only the payload, so a corrupt length field looks the
 same as a torn payload. If the bytes that length would swallow contain a
 verified fsync marker, the length is corrupt: durable edits follow it. Replay

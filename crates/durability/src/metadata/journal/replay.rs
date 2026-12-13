@@ -362,6 +362,12 @@ pub(super) fn read_journal_record(
     let crc_offset = payload_offset + len as u64;
     let crc_bytes = file.read_at(crc_offset, 4).map_err(FsError::into_midge)?;
     let got_crc = u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+    if has_durable_history
+        && crc32c::crc32c(&payload) != got_crc
+        && is_torn_final_record(file, record_start, crc_offset + 4, file_len)?
+    {
+        return Ok(JournalRecordStatus::PartialPayload { record_start });
+    }
 
     Ok(JournalRecordStatus::Record(JournalRecord {
         record_start,
@@ -421,6 +427,65 @@ fn is_torn_page_hole(rest: &[u8], record_start: u64) -> bool {
         [end] => hole + end == rest.len(),
         _ => false,
     }
+}
+
+/// Whether a complete record that fails its CRC is the debris of the final,
+/// unsynced append (#1251).
+///
+/// Writeback is per page: an append that crosses a page boundary can persist
+/// its first page and the file size without a later page, which then reads as
+/// zeros. The record still frames a complete extent, but its payload or CRC
+/// is zeros from that page boundary on. As with [`is_torn_page_hole`], only
+/// the append's own marker may follow, ending the file; any other verified
+/// marker proves a later sync made this record durable, so it is damage. A
+/// mismatch without a zero page is damage too.
+fn is_torn_final_record(
+    file: &dyn cntryl_midge_core::io::ReadFile,
+    record_start: u64,
+    record_end: u64,
+    file_len: u64,
+) -> MidgeResult<bool> {
+    let rest = file
+        .read_at(record_start, file_len - record_start)
+        .map_err(FsError::into_midge)?;
+    let Some(record) = usize::try_from(record_end - record_start)
+        .ok()
+        .and_then(|extent| rest.get(..extent))
+    else {
+        return Ok(false);
+    };
+    if !has_unwritten_page(record, record_start) {
+        return Ok(false);
+    }
+    Ok(
+        match verified_fsync_marker_ends(&rest[record.len()..]).as_slice() {
+            [] => true,
+            [end] => record.len() + end == rest.len(),
+            _ => false,
+        },
+    )
+}
+
+/// Whether some page boundary inside `record`, which starts at file offset
+/// `start`, begins a zero run that reaches the next page boundary or the end
+/// of the record.
+fn has_unwritten_page(record: &[u8], start: u64) -> bool {
+    let end = start + record.len() as u64;
+    let mut boundary = (start / WRITEBACK_PAGE_BYTES + 1) * WRITEBACK_PAGE_BYTES;
+    while boundary < end {
+        let page_end = (boundary + WRITEBACK_PAGE_BYTES).min(end);
+        let (Ok(from), Ok(to)) = (
+            usize::try_from(boundary - start),
+            usize::try_from(page_end - start),
+        ) else {
+            return false;
+        };
+        if record[from..to].iter().all(|byte| *byte == 0) {
+            return true;
+        }
+        boundary += WRITEBACK_PAGE_BYTES;
+    }
+    false
 }
 
 /// Whether the bytes at the start of `after_header` are a complete inner
