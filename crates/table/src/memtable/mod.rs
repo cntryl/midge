@@ -449,6 +449,37 @@ impl SkipListMemtable {
             .collect()
     }
 
+    /// Yield live rows when this table is the only source. With other
+    /// sources, dropping a point tombstone or an expired version here could
+    /// expose an older value. Ranges require the snapshot's coverage sweep.
+    /// The caller must keep the published snapshot sequence pinned while
+    /// iterating so reclamation retains all versions visible to the reader.
+    pub fn single_source_rows(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        snapshot_seq: u64,
+        read_time_millis: u64,
+        reverse: bool,
+    ) -> Option<impl Iterator<Item = (Bytes, Bytes)> + Send + '_> {
+        if self
+            .range_tombstone_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            return None;
+        }
+        let entries = self
+            .skiplist
+            .visible_cursor(start, end, snapshot_seq, reverse);
+        Some(
+            entries.filter_map(move |(key, value, _, _, expiration, _)| {
+                let value = value?;
+                (!Self::is_expired_at(expiration, read_time_millis)).then_some((key, value))
+            }),
+        )
+    }
+
     /// Lazily yield `(key, state)` visible at `snapshot_seq` in `[start, end)`,
     /// forward or reverse; a scan's cost follows the rows it takes (#920).
     pub fn range_state_cursor(

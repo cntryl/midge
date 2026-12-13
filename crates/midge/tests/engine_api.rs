@@ -939,6 +939,65 @@ mod engine_ttl {
     }
 
     #[test]
+    fn should_count_only_visible_prefix_rows_when_resuming_a_pinned_scan() {
+        // Arrange
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = open_with_clock(Arc::clone(&clock));
+        let mut seed = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        for key in [b"p:a", b"p:b", b"p:c", b"p:d", b"p:e", b"q:a"] {
+            seed.put(key.to_vec(), key.to_vec(), None).unwrap();
+        }
+        seed.commit(WriteOptions::buffered()).unwrap();
+        let mut change = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        change.delete(b"p:b".to_vec()).unwrap();
+        change
+            .put(b"p:c".to_vec(), b"expired".to_vec(), Some(1))
+            .unwrap();
+        change
+            .put(b"p:d".to_vec(), b"live".to_vec(), Some(2))
+            .unwrap();
+        change.commit(WriteOptions::buffered()).unwrap();
+        clock.set(11_000);
+        let reader = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        let query = Query::new().prefix(Bytes::from_static(b"p:")).limit(2);
+
+        // Act
+        clock.set(12_000);
+        let first = reader.scan(&query).unwrap().try_collect().unwrap();
+        let next = query.start_key(Bytes::from_static(b"p:d\0"));
+        let pending = reader.scan(&next).unwrap();
+        let mut newer = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        newer.put(b"p:d1".to_vec(), b"new".to_vec(), None).unwrap();
+        newer
+            .put(b"p:e".to_vec(), b"replacement".to_vec(), None)
+            .unwrap();
+        newer.delete_range(b"p:e".to_vec(), b"q:".to_vec()).unwrap();
+        newer.commit(WriteOptions::buffered()).unwrap();
+        let second = pending.try_collect().unwrap();
+        let replay = reader.scan(&next).unwrap().try_collect().unwrap();
+        let fresh = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        let current = fresh.scan(&next).unwrap().try_collect().unwrap();
+
+        // Assert
+        assert_eq!(
+            first,
+            [
+                (Bytes::from_static(b"p:a"), Bytes::from_static(b"p:a")),
+                (Bytes::from_static(b"p:d"), Bytes::from_static(b"live")),
+            ]
+        );
+        assert_eq!(
+            second,
+            [(Bytes::from_static(b"p:e"), Bytes::from_static(b"p:e"))]
+        );
+        assert_eq!(replay, second);
+        assert_eq!(
+            current,
+            [(Bytes::from_static(b"p:d1"), Bytes::from_static(b"new"))]
+        );
+    }
+
+    #[test]
     fn should_match_expiration_given_resident_and_spilled_transaction_paths() {
         // Arrange
         let clock = Arc::new(ManualClock::new(60_000));

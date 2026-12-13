@@ -5,13 +5,17 @@
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::{Bytes, Engine};
+use cntryl_midge::{Bytes, Engine, Query, Transaction, TransactionMode, WriteOptions};
 use cntryl_stress::{black_box, stress, stress_main, StressContext};
 use stress_config::{MidgeOptions, StorageMode};
 
 const BATCH_PUT_ROUNDS: usize = 128;
 const SINGLE_GET_BATCH_SIZE: usize = 2048;
 const SINGLE_PUT_BATCH_SIZE: usize = 32_768;
+const SCAN_ROWS: usize = 12_000;
+const PAGE_ROWS: usize = 256;
+const SCAN_VALUE_BYTES: usize = 210;
+const PREFIX: &[u8] = b"sales_line/";
 
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("benchmark count fits in u64")
@@ -216,6 +220,89 @@ fn single_put(ctx: &mut StressContext) {
             }
             black_box(key_index);
         });
+}
+
+fn scan_record(index: usize) -> (Vec<u8>, Vec<u8>) {
+    let ordinal = usize_to_u64(index).to_be_bytes();
+    let key = [PREFIX, &ordinal].concat();
+    // Match the size of an encoded sales row without timing application decoding.
+    let mut value = vec![0; SCAN_VALUE_BYTES];
+    value[..ordinal.len()].copy_from_slice(&ordinal);
+    (key, value)
+}
+
+fn scan_pages(tx: &Transaction, mut visit: impl FnMut(usize, &[u8], &[u8])) {
+    let mut start = None;
+    let mut count = 0;
+    loop {
+        let mut query = Query::new()
+            .prefix(Bytes::copy_from_slice(PREFIX))
+            .limit(PAGE_ROWS);
+        if let Some(key) = start.take() {
+            query = query.start_key(key);
+        }
+        let mut last = None;
+        let before = count;
+        let rows = tx.scan(&query).expect("open prefix scan");
+        for row in rows.take(PAGE_ROWS) {
+            let (key, value) = row.expect("read prefix entry");
+            visit(count, &key, &value);
+            last = Some(key);
+            count += 1;
+        }
+        if count - before < PAGE_ROWS {
+            break;
+        }
+        assert!(count <= SCAN_ROWS);
+        // start_key is inclusive. Appending a zero resumes after this exact key.
+        let key = last.expect("full page");
+        let mut next = Vec::with_capacity(key.len() + 1);
+        next.extend_from_slice(&key);
+        next.push(0);
+        start = Some(Bytes::from(next));
+    }
+    assert_eq!(count, SCAN_ROWS);
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "paged_prefix_scan_memtable")
+)]
+fn paged_prefix_scan_memtable(ctx: &mut StressContext) {
+    let engine = setup_db();
+    let cf = engine.create_column_family("scan").unwrap();
+    let mut writer = engine
+        .begin_tx(cf.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    for index in 0..SCAN_ROWS {
+        let (key, value) = scan_record(index);
+        writer.put(key, value, None).unwrap();
+    }
+    writer.commit(WriteOptions::buffered()).unwrap();
+    let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
+    scan_pages(&reader, |index, key, value| {
+        let (expected_key, expected_value) = scan_record(index);
+        assert_eq!(key, expected_key);
+        assert_eq!(value, expected_value);
+    });
+
+    ctx.parameter("key_count", SCAN_ROWS);
+    ctx.parameter("page_size", PAGE_ROWS);
+    ctx.parameter("value_bytes", SCAN_VALUE_BYTES);
+    ctx.parameter("storage_profile", "memory");
+    ctx.parameter("logical_unit", "prefix_scan_entry");
+    stress_config::mark_diagnostic(ctx, "pending_three_clean_baselines");
+    stress_config::measure_hot_path_batch(
+        ctx,
+        "paged_prefix_scan_memtable",
+        usize_to_u64(SCAN_ROWS),
+        || {
+            scan_pages(&reader, |_, key, value| {
+                black_box((key, value));
+            });
+        },
+    );
 }
 
 stress_main!();

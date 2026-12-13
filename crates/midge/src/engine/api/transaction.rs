@@ -240,7 +240,6 @@ struct TransactionScan<'a> {
     intent_head: Option<MidgeResult<IntentEntry>>,
     direction: super::iterator::Direction,
     prefix: Option<bytes::Bytes>,
-    remaining: Option<usize>,
     lifecycle: ScanLifecycle,
     pending_advance: SourceAdvance,
 }
@@ -260,7 +259,6 @@ impl<'a> TransactionScan<'a> {
             intent_head: None,
             direction: query.direction,
             prefix: query.prefix.clone(),
-            remaining: query.limit,
             lifecycle: ScanLifecycle::Uninitialized,
             pending_advance: SourceAdvance::None,
         }
@@ -328,9 +326,6 @@ impl<'a> TransactionScan<'a> {
     }
 
     fn next_visible(&mut self) -> MidgeResult<Option<(bytes::Bytes, bytes::Bytes)>> {
-        if self.remaining == Some(0) {
-            return Ok(None);
-        }
         self.initialize();
 
         loop {
@@ -387,9 +382,6 @@ impl<'a> TransactionScan<'a> {
                 continue;
             }
 
-            if let Some(remaining) = &mut self.remaining {
-                *remaining = remaining.saturating_sub(1);
-            }
             return Ok(Some((key, value)));
         }
     }
@@ -1052,30 +1044,63 @@ impl Transaction {
         let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
             MidgeError::Internal("read snapshot not available - this is a bug".to_string())
         })?;
-        let start = query.effective_start().map(<[u8]>::to_vec);
+        let start = query.effective_start();
         let end = query.effective_end();
         let reverse = query.direction == super::iterator::Direction::Reverse;
-        let snapshot_scan = snapshot.state_scan_with_cache_fill(
-            start.clone(),
-            end.clone(),
-            reverse,
-            self.start_sequence,
-            query.effective_cache_fill(),
-        );
-        let intent_scan = self
-            .write_set
-            .key_scan(start.as_deref(), end.as_deref(), reverse)?;
-        let mut scan = TransactionScan::new(snapshot_scan, intent_scan, &self.write_set, query);
+        let snapshot_scan = |end| {
+            snapshot.state_scan_with_cache_fill(
+                start.map(<[u8]>::to_vec),
+                end,
+                reverse,
+                self.start_sequence,
+                query.effective_cache_fill(),
+            )
+        };
+        if self.has_writes() {
+            let intents = self.write_set.key_scan(start, end.as_deref(), reverse)?;
+            let scan = TransactionScan::new(snapshot_scan(end), intents, &self.write_set, query);
+            return Ok(self.visible_rows(scan, query));
+        }
+
+        // Effective bounds already intersect the prefix. Without writes the
+        // snapshot can stream directly, including when it spans SSTs.
+        if let Some(rows) =
+            snapshot.single_memtable_rows(start, end.as_deref(), reverse, self.start_sequence)
+        {
+            return Ok(self.visible_rows(rows.map(Ok), query));
+        }
+        Ok(self.visible_rows(snapshot_scan(end), query))
+    }
+
+    fn visible_rows<'a>(
+        &'a self,
+        rows: impl Iterator<Item = MidgeResult<(bytes::Bytes, bytes::Bytes)>> + 'a,
+        query: &super::query::Query,
+    ) -> super::iterator::Iterator<'a> {
+        // Count rows after visibility and intents are resolved. An unbounded
+        // disk scan can stream more than usize::MAX entries on a narrow host.
+        match query.limit {
+            Some(limit) => self.authorized_scan(rows.take(limit), query.direction),
+            None => self.authorized_scan(rows, query.direction),
+        }
+    }
+
+    fn authorized_scan<'a>(
+        &'a self,
+        mut scan: impl Iterator<Item = MidgeResult<(bytes::Bytes, bytes::Bytes)>> + 'a,
+        direction: super::iterator::Direction,
+    ) -> super::iterator::Iterator<'a> {
+        // Keep even the advance that reaches the limit inside the lease check.
         let handle = &self.runtime_handle;
-        Ok(super::iterator::Iterator::from_iter(
+        super::iterator::Iterator::from_iter(
             std::iter::from_fn(
                 move || match handle.read_with_authority(|| Ok(scan.next())) {
                     Ok(row) => row,
                     Err(error) => Some(Err(error)),
                 },
             ),
-            query.direction,
-        ))
+            direction,
+        )
     }
 }
 
