@@ -846,6 +846,28 @@ fn hundred_thousand_key_snapshot() -> (Arc<SkipListMemtable>, Arc<ReadSnapshot>)
 }
 
 #[test]
+fn should_visit_only_requested_rows_when_scanning_a_single_memtable() {
+    // Arrange
+    let (memtable, snapshot) = hundred_thousand_key_snapshot();
+
+    // Act
+    let mut rows = snapshot
+        .single_memtable_rows(Some(b"key:050000"), None, false, u64::MAX)
+        .expect("only the active memtable");
+    let before = memtable.scan_nodes_visited();
+    let page: Vec<_> = rows.by_ref().take(256).collect();
+    let after = memtable.scan_nodes_visited();
+
+    // Assert
+    assert_eq!(before, 0);
+    assert_eq!(after, 256);
+    assert_eq!(page.len(), 256);
+    assert_eq!(page[0].0.as_ref(), b"key:050000");
+    assert_eq!(page[255].0.as_ref(), b"key:050255");
+    assert_eq!(rows.next().unwrap().0.as_ref(), b"key:050256");
+}
+
+#[test]
 fn should_touch_few_nodes_given_hundred_thousand_keys_when_forward_scan_takes_ten() {
     // Arrange (#920)
     let (memtable, snapshot) = hundred_thousand_key_snapshot();

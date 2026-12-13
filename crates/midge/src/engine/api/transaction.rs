@@ -1052,30 +1052,54 @@ impl Transaction {
         let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
             MidgeError::Internal("read snapshot not available - this is a bug".to_string())
         })?;
-        let start = query.effective_start().map(<[u8]>::to_vec);
+        let start = query.effective_start();
         let end = query.effective_end();
         let reverse = query.direction == super::iterator::Direction::Reverse;
+        let limit = query.limit.unwrap_or(usize::MAX);
+        let intents = if self.has_writes() {
+            Some(self.write_set.key_scan(start, end.as_deref(), reverse)?)
+        } else {
+            if let Some(rows) =
+                snapshot.single_memtable_rows(start, end.as_deref(), reverse, self.start_sequence)
+            {
+                return Ok(self.authorized_scan(rows.take(limit).map(Ok), query.direction));
+            }
+            None
+        };
         let snapshot_scan = snapshot.state_scan_with_cache_fill(
-            start.clone(),
-            end.clone(),
+            start.map(<[u8]>::to_vec),
+            end,
             reverse,
             self.start_sequence,
             query.effective_cache_fill(),
         );
-        let intent_scan = self
-            .write_set
-            .key_scan(start.as_deref(), end.as_deref(), reverse)?;
-        let mut scan = TransactionScan::new(snapshot_scan, intent_scan, &self.write_set, query);
+        if let Some(intents) = intents {
+            let scan = TransactionScan::new(snapshot_scan, intents, &self.write_set, query);
+            return Ok(self.authorized_scan(scan, query.direction));
+        }
+
+        // The effective bounds already intersect the prefix. Without writes
+        // every visible snapshot row counts directly toward the limit.
+        let rows = snapshot_scan.take(limit);
+        Ok(self.authorized_scan(rows, query.direction))
+    }
+
+    fn authorized_scan<'a>(
+        &'a self,
+        mut scan: impl Iterator<Item = MidgeResult<(bytes::Bytes, bytes::Bytes)>> + 'a,
+        direction: super::iterator::Direction,
+    ) -> super::iterator::Iterator<'a> {
+        // Keep even the advance that reaches the limit inside the lease check.
         let handle = &self.runtime_handle;
-        Ok(super::iterator::Iterator::from_iter(
+        super::iterator::Iterator::from_iter(
             std::iter::from_fn(
                 move || match handle.read_with_authority(|| Ok(scan.next())) {
                     Ok(row) => row,
                     Err(error) => Some(Err(error)),
                 },
             ),
-            query.direction,
-        ))
+            direction,
+        )
     }
 }
 

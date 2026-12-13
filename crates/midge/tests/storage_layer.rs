@@ -743,6 +743,37 @@ mod streaming_scan_hardening {
     }
 
     #[test]
+    fn should_apply_a_range_only_intent_before_limiting_a_prefix_scan() -> MidgeResult<()> {
+        // Arrange
+        let engine = open_memory()?;
+        let cf = default_cf(&engine);
+        seed_rows(
+            &engine,
+            cf.id(),
+            &[
+                (b"p:a", b"a"),
+                (b"p:b", b"b"),
+                (b"p:c", b"c"),
+                (b"q:a", b"d"),
+            ],
+        )?;
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        let query = Query::new().prefix(Bytes::from_static(b"p:")).limit(2);
+
+        // Act
+        let before = tx.scan(&query)?.try_collect()?;
+        tx.delete_range(b"a".to_vec(), b"p:b".to_vec())?;
+        let after = tx.scan(&query)?.try_collect()?;
+        let reverse = tx.scan(&query.reverse())?.try_collect()?;
+
+        // Assert
+        assert_eq!(keys(&before), [b"p:a".to_vec(), b"p:b".to_vec()]);
+        assert_eq!(keys(&after), [b"p:b".to_vec(), b"p:c".to_vec()]);
+        assert_eq!(keys(&reverse), [b"p:c".to_vec(), b"p:b".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
     fn should_apply_range_tombstones_before_streaming_rows() -> MidgeResult<()> {
         // Arrange
         let mut engine = open_memory()?;

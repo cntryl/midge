@@ -129,6 +129,24 @@ impl ReadSnapshot {
         self.state_scan_with_cache_fill(start, end, reverse, sequence, CacheFill::Bypass)
     }
 
+    /// Only the active table can contribute, so there are no competing
+    /// versions or deferred SST reads to resolve.
+    pub(crate) fn single_memtable_rows(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        reverse: bool,
+        sequence: u64,
+    ) -> Option<impl Iterator<Item = (bytes::Bytes, bytes::Bytes)> + 'static> {
+        if !self.immutable_memtables.is_empty()
+            || (!self.memory_mode && self.sst_view.file_count() != 0)
+        {
+            return None;
+        }
+        self.memtable
+            .single_source_rows(start, end, sequence, self.read_time_millis, reverse)
+    }
+
     pub(crate) fn state_scan_with_cache_fill(
         self: &Arc<Self>,
         start: Option<Vec<u8>>,
