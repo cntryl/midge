@@ -35,8 +35,8 @@ fn unique_keys(count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Keys whose lengths alternate between long and short, so a short key that
-/// follows a long one exposes any key bytes left over from earlier entries.
+/// Keys whose lengths alternate between long and short, so a key rebuilt from
+/// the wrong shared prefix of its predecessor shows up as a wrong row.
 fn mixed_length_keys(count: usize) -> Vec<Vec<u8>> {
     (0..count)
         .map(|index| {
@@ -304,5 +304,55 @@ fn should_hold_constant_scratch_budget_when_carried_across_many_blocks() -> Midg
     );
     drop(scratch);
     assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+fn reverse_keys(
+    block: &Bytes,
+    scratch: super::state::ScanIntervalScratch,
+) -> MidgeResult<(Vec<Vec<u8>>, super::state::ScanIntervalScratch)> {
+    let mut cursor = BlockEntryCursor::new(block.clone(), SST_FORMAT_V5, true, None, scratch)?;
+    let mut keys = Vec::new();
+    while let Some(entry) = cursor.next()? {
+        keys.push(entry.key.to_vec());
+    }
+    Ok((keys, cursor.into_scratch()))
+}
+
+#[test]
+fn should_reverse_scan_exact_rows_when_scratch_moves_to_a_block_with_two_restarts(
+) -> MidgeResult<()> {
+    // Arrange: block A (short keys) ends its reverse walk on interval 0,
+    // leaving its restart 1 offset cached; block B (long keys) has two
+    // restarts, and its restart 1 lies past A's, so a stale cached offset
+    // would fall inside a valid entry of B.
+    let directory = tempfile::tempdir()?;
+    let long: Vec<Vec<u8>> = (0..20)
+        .map(|index| {
+            let mut key = format!("b/{index:04}").into_bytes();
+            key.resize(60, b'x');
+            key
+        })
+        .collect();
+    let short: Vec<Vec<u8>> = (0..64)
+        .map(|index| format!("a/{index:02}").into_bytes())
+        .collect();
+    let first = write_sst(&directory, "short.sst", 64 * 1024, &short)?;
+    let second = write_sst(&directory, "long.sst", 64 * 1024, &long)?;
+    let block_a = first.read_block(&first.index_entries()?.handle(0))?;
+    let block_b = second.read_block(&second.index_entries()?.handle(0))?;
+    let layout_a = DataBlockLayout::read(&block_a)?;
+    let layout_b = DataBlockLayout::read(&block_b)?;
+    assert_eq!(layout_b.restart_count, 2);
+    assert!(layout_a.restart(1)?.0 < layout_b.restart(1)?.0);
+
+    // Act
+    let (_, scratch) = reverse_keys(&block_a, super::state::ScanIntervalScratch::default())?;
+    let (keys, _) = reverse_keys(&block_b, scratch)?;
+
+    // Assert
+    let mut expected = long;
+    expected.reverse();
+    assert_eq!(keys, expected);
     Ok(())
 }
