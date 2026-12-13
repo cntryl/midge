@@ -522,6 +522,27 @@ mod tests {
     }
 
     #[test]
+    fn should_spread_aligned_generation_addresses_across_shard_bits_when_hashed() {
+        // Arrange: generation keys are `Arc` addresses, so their low bits are
+        // zero and only the higher bits vary.
+        const SHARD_BITS: u32 = 6;
+        let hasher = IdBuildHasher::default();
+        let base = 0x6000_1000_0000_usize;
+
+        // Act
+        let shards: HashSet<u64> = (0..1024_usize)
+            .map(|slot| (hasher.hash_one(base + slot * 16) << 7) >> (64 - SHARD_BITS))
+            .collect();
+
+        // Assert
+        assert_eq!(
+            shards.len(),
+            1 << SHARD_BITS,
+            "aligned addresses crowd shards"
+        );
+    }
+
+    #[test]
     fn should_track_pinned_sst_names_when_snapshot_pin_registered() {
         // Arrange
         let registry = SnapshotPinRegistry::default();
