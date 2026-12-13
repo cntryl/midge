@@ -118,7 +118,17 @@ impl SstFileIo {
             let key_start = keys.len();
             let required = key_start.saturating_add(decoder.key().len());
             if let Some(budget) = budget.filter(|_| required > keys.capacity()) {
-                let target = required.max(128).max(keys.capacity().saturating_mul(2));
+                // Size the arena for the whole interval from its first key, so
+                // same-length keys need one reservation, not a doubling series.
+                let interval_estimate = if keys.capacity() == 0 {
+                    required.saturating_mul(interval_entries)
+                } else {
+                    0
+                };
+                let target = required
+                    .max(128)
+                    .max(keys.capacity().saturating_mul(2))
+                    .max(interval_estimate);
                 let charge = budget
                     .reserve(target.saturating_add(64), "SST scan keys")
                     .or_else(|_| budget.reserve(required.saturating_add(64), "SST scan keys"))?;
