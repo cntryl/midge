@@ -13,8 +13,9 @@
 //!
 //! Point-read paths populate the block cache synchronously. Range scans look
 //! blocks up in the cache; a scan bounded by a small `limit` inserts what it
-//! reads like a point read, while an unbounded or large scan does not
-//! ([`CacheFill::Bypass`]), so a one-pass scan does not evict the point-read
+//! reads like a point read, while an unbounded or large scan inserts only the
+//! block it seeks to in each SST ([`CacheFill::Bypass`]), so a reopened scan
+//! starts from the cache and a one-pass scan does not evict the point-read
 //! working set. `Query::cache_fill` overrides the choice (#944). Index, filter,
 //! trie and tombstone blocks are decoded once per reader and never cached here.
 
@@ -31,7 +32,8 @@ pub use config::CachePolicyConfig;
 /// Whether a data-block read inserts the block it fetched into the block cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFill {
-    /// Look the block up, but never insert it: unbounded and large scans.
+    /// Look blocks up, inserting only the scan's seek block in each SST:
+    /// unbounded and large scans.
     Bypass,
     /// Insert fetched blocks: point reads and small bounded scans.
     Normal,
