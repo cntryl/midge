@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -112,6 +113,56 @@ fn should_accept_both_engines_when_using_generic_consumer() {
         vec![(Bytes::from_static(b"key"), Bytes::from_static(b"value"))]
     );
     assert_eq!(mock_rows, real_rows);
+    real.shutdown(std::time::Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn should_preserve_scan_reductions_when_using_generic_transactions() {
+    fn check(engine: &impl EngineApi) -> MidgeResult<()> {
+        // Arrange
+        let cf = engine.get_column_family("default").unwrap();
+        let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        for (key, value) in [(b"p:b", 3), (b"q:a", 9), (b"p:a", 2), (b"p:c", 5)] {
+            writer.put(key.to_vec(), vec![value], None)?;
+        }
+        writer.commit(WriteOptions::sync())?;
+        let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+        let prefix = Query::new().prefix(Bytes::from_static(b"p:"));
+        let missing = Query::new().prefix(Bytes::from_static(b"missing"));
+
+        // Act
+        let count = reader.count_scan(&prefix)?;
+        let sum = reader.try_fold_scan(&prefix, 0_u64, |sum, key, value| -> MidgeResult<_> {
+            let next = sum + u64::from(value[0]);
+            Ok(if key == b"p:b" {
+                ControlFlow::Break(next)
+            } else {
+                ControlFlow::Continue(next)
+            })
+        })?;
+        let empty = reader.try_fold_scan(&missing, 42, |_, _, _| -> MidgeResult<_> {
+            panic!("an empty scan must not invoke the callback")
+        })?;
+        let mut visits = 0;
+        let canceled: Result<(), Box<dyn std::error::Error>> =
+            reader.try_fold_scan(&prefix, (), |(), _, _| {
+                visits += 1;
+                Err("canceled by consumer".into())
+            });
+
+        // Assert
+        assert_eq!(count, 3);
+        assert_eq!(sum, 5);
+        assert_eq!(empty, 42);
+        assert_eq!(reader.count_scan(&missing)?, 0);
+        assert_eq!(visits, 1);
+        assert_eq!(canceled.unwrap_err().to_string(), "canceled by consumer");
+        reader.rollback()
+    }
+
+    let mut real = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
+    check(&MockEngine::default()).unwrap();
+    check(&real).unwrap();
     real.shutdown(std::time::Duration::from_secs(5)).unwrap();
 }
 

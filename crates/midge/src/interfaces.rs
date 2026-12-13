@@ -6,13 +6,14 @@
 mod dynamic;
 pub use dynamic::{DynEngine, DynTransaction, ErasedEngine};
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use bytes::Bytes;
 
 use crate::{
-    ColumnFamilyHandle, ColumnFamilyId, ConflictPolicy, Engine, MidgeResult, Query, ScanIterator,
-    Transaction, TransactionMode, WriteOptions, WriterState,
+    ColumnFamilyHandle, ColumnFamilyId, ConflictPolicy, Engine, MidgeError, MidgeResult, Query,
+    ScanIterator, Transaction, TransactionMode, WriteOptions, WriterState,
 };
 
 /// The operational interface of an open Midge engine.
@@ -142,6 +143,35 @@ pub trait TransactionApi: Sized {
     /// Returns an error when the scan cannot be started. Iteration can also fail.
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>>;
 
+    /// Fold the visible rows of [`Self::scan`] in query order.
+    ///
+    /// Each call to `step` borrows the key and value for that call only.
+    /// [`ControlFlow::Continue`] supplies the next accumulator and
+    /// [`ControlFlow::Break`] returns its value immediately. An empty scan
+    /// returns `init`.
+    ///
+    /// # Errors
+    /// Stops at the first scan or callback error, converting scan errors to `E`.
+    fn try_fold_scan<A, E>(
+        &self,
+        query: &Query,
+        init: A,
+        step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E>
+    where
+        E: From<MidgeError>,
+    {
+        self.scan(query)?.try_fold_rows(init, step)
+    }
+
+    /// Count the visible rows returned by [`Self::scan`] after applying the query limit.
+    ///
+    /// # Errors
+    /// Returns an error if the scan fails or the count exceeds [`u64::MAX`].
+    fn count_scan(&self, query: &Query) -> MidgeResult<u64> {
+        self.scan(query)?.count_rows()
+    }
+
     /// Commit with the requested durability.
     ///
     /// # Errors
@@ -259,6 +289,20 @@ impl TransactionApi for Transaction {
     }
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {
         Self::scan(self, query)
+    }
+    fn try_fold_scan<A, E>(
+        &self,
+        query: &Query,
+        init: A,
+        step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E>
+    where
+        E: From<MidgeError>,
+    {
+        Self::try_fold_scan(self, query, init, step)
+    }
+    fn count_scan(&self, query: &Query) -> MidgeResult<u64> {
+        Self::count_scan(self, query)
     }
     fn commit(self, opts: WriteOptions) -> MidgeResult<()> {
         Self::commit(self, opts)

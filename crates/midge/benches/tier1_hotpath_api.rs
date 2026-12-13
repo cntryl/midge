@@ -5,7 +5,7 @@
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::{Bytes, Engine, Query, Transaction, TransactionMode, WriteOptions};
+use cntryl_midge::{Bytes, Engine, MidgeError, Query, Transaction, TransactionMode, WriteOptions};
 use cntryl_stress::{black_box, stress, stress_main, StressContext};
 use stress_config::{MidgeOptions, StorageMode};
 
@@ -264,12 +264,7 @@ fn scan_pages(tx: &Transaction, mut visit: impl FnMut(usize, &[u8], &[u8])) {
     assert_eq!(count, SCAN_ROWS);
 }
 
-#[stress(
-    tier = 1,
-    role = "diagnostic",
-    metadata(component = "api", scenario = "paged_prefix_scan_memtable")
-)]
-fn paged_prefix_scan_memtable(ctx: &mut StressContext) {
+fn scan_fixture(ctx: &mut StressContext) -> (Engine, Transaction) {
     let engine = setup_db();
     let cf = engine.create_column_family("scan").unwrap();
     let mut writer = engine
@@ -288,11 +283,23 @@ fn paged_prefix_scan_memtable(ctx: &mut StressContext) {
     });
 
     ctx.parameter("key_count", SCAN_ROWS);
-    ctx.parameter("page_size", PAGE_ROWS);
     ctx.parameter("value_bytes", SCAN_VALUE_BYTES);
     ctx.parameter("storage_profile", "memory");
-    ctx.parameter("logical_unit", "prefix_scan_entry");
+    // A timed iteration covers SCAN_ROWS distinct keys. The fixture checks
+    // every row above, and each workload consumes the timed result below.
+    stress_config::mark_validated_micro(ctx, "prefix_scan_entry");
     stress_config::mark_diagnostic(ctx, "pending_three_clean_baselines");
+    (engine, reader)
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "paged_prefix_scan_memtable")
+)]
+fn paged_prefix_scan_memtable(ctx: &mut StressContext) {
+    let (_engine, reader) = scan_fixture(ctx);
+    ctx.parameter("page_size", PAGE_ROWS);
     stress_config::measure_hot_path_batch(
         ctx,
         "paged_prefix_scan_memtable",
@@ -303,6 +310,75 @@ fn paged_prefix_scan_memtable(ctx: &mut StressContext) {
             });
         },
     );
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "owned_prefix_scan_memtable")
+)]
+fn owned_prefix_scan_memtable(ctx: &mut StressContext) {
+    let (_engine, reader) = scan_fixture(ctx);
+    let query = Query::new().prefix(Bytes::copy_from_slice(PREFIX));
+    stress_config::measure_hot_path_batch(
+        ctx,
+        "owned_prefix_scan_memtable",
+        usize_to_u64(SCAN_ROWS),
+        || {
+            let mut count = 0;
+            for row in reader.scan(black_box(&query)).unwrap() {
+                let (key, value) = row.unwrap();
+                black_box((key.as_ref(), value.as_ref()));
+                count += 1;
+            }
+            assert_eq!(count, SCAN_ROWS);
+        },
+    );
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "fold_prefix_scan_memtable")
+)]
+fn fold_prefix_scan_memtable(ctx: &mut StressContext) {
+    let (_engine, reader) = scan_fixture(ctx);
+    let query = Query::new().prefix(Bytes::copy_from_slice(PREFIX));
+    stress_config::measure_hot_path_batch(
+        ctx,
+        "fold_prefix_scan_memtable",
+        usize_to_u64(SCAN_ROWS),
+        || {
+            let count = reader
+                .try_fold_scan::<_, MidgeError>(black_box(&query), 0, |count, key, value| {
+                    black_box((key, value));
+                    Ok(std::ops::ControlFlow::Continue(count + 1))
+                })
+                .unwrap();
+            assert_eq!(count, SCAN_ROWS);
+        },
+    );
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "count_prefix_scan_memtable")
+)]
+fn count_prefix_scan_memtable(ctx: &mut StressContext) {
+    let (_engine, reader) = scan_fixture(ctx);
+    let query = Query::new().prefix(Bytes::copy_from_slice(PREFIX));
+    let expected = usize_to_u64(SCAN_ROWS);
+    assert_eq!(
+        reader
+            .count_scan(&query.clone().limit(SCAN_ROWS - 1))
+            .unwrap(),
+        expected - 1
+    );
+    stress_config::measure_hot_path_batch(ctx, "count_prefix_scan_memtable", expected, || {
+        let count = reader.count_scan(black_box(&query)).unwrap();
+        assert_eq!(black_box(count), expected);
+    });
 }
 
 stress_main!();

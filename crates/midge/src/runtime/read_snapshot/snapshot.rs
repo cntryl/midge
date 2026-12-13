@@ -137,7 +137,7 @@ impl ReadSnapshot {
         end: Option<&[u8]>,
         reverse: bool,
         sequence: u64,
-    ) -> Option<impl Iterator<Item = (bytes::Bytes, bytes::Bytes)> + '_> {
+    ) -> Option<cntryl_midge_table::memtable::SingleSourceRows<'_>> {
         if !self.immutable_memtables.is_empty()
             || (!self.memory_mode && self.sst_view.file_count() != 0)
         {

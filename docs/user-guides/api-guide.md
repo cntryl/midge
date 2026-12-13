@@ -235,6 +235,34 @@ unbounded or large scan reads through it without inserting, so it cannot evict
 the point-read working set. `Query::cache_fill(CacheFill::Normal)` or
 `CacheFill::Bypass` overrides that choice.
 
+### Reducing a scan
+
+Use `count_scan` to count visible rows, or `try_fold_scan` to compute a result
+without collecting rows or restarting at page boundaries. Both methods are
+available on `Transaction` and generic `TransactionApi` implementations.
+They follow the same bounds, direction, snapshot, pending writes and visible
+row limit as `scan`.
+
+```rust
+use std::ops::ControlFlow;
+use cntryl_midge::{Bytes, MidgeResult, Query};
+
+let query = Query::new().prefix(Bytes::from_static(b"events/"));
+let rows = read.count_scan(&query)?;
+let total_bytes = read.try_fold_scan(&query, 0_u64, |total, _, value| -> MidgeResult<_> {
+    Ok(ControlFlow::Continue(total + value.len() as u64))
+})?;
+```
+
+Each call borrows the key and value for that call only. Return
+`ControlFlow::Break(result)` to finish without reading another row. A callback
+can also return an application error that implements `From<MidgeError>`.
+An empty scan returns the initial accumulator. A storage error or lost read
+authority can prevent a result even after earlier calls succeeded. Keep
+intermediate work in the accumulator if side effects must wait for success.
+
+### Iterator errors
+
 A scan iterator reports `IteratorState::Active`, `Exhausted`, or `Failed`.
 Normal end-of-stream moves it to `Exhausted`. A storage or decode error moves
 it to `Failed`, and later `next()` calls replay that same terminal error; they

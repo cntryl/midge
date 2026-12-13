@@ -6,6 +6,8 @@
 //! - Rollback and commit semantics
 //! - Column-family scoped transactions
 
+use super::iterator::ScanLatencyObserver;
+use super::{Query, ScanIterator};
 use crate::engine::api::write_options::effective_wal_durability_policy;
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
@@ -16,6 +18,8 @@ use crate::runtime::transaction_spill::{
 use crate::runtime::{KeyAssertion, RuntimeHandle};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
+use cntryl_midge_table::memtable::SingleSourceRows;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -230,6 +234,11 @@ impl SourceAdvance {
             Self::Intent | Self::Both => self,
         }
     }
+}
+
+enum ScanSource<'a> {
+    Memtable(SingleSourceRows<'a>),
+    Iterator(ScanIterator<'a>),
 }
 
 struct TransactionScan<'a> {
@@ -1011,8 +1020,7 @@ impl Transaction {
     /// Returns an iterator over all key-value pairs matching the query,
     /// visible at this transaction's snapshot sequence.
     ///
-    /// Query must explicitly specify all scan parameters (start, end, direction, limit).
-    /// Executes directly against the immutable snapshot (no message passing).
+    /// Executes directly against the immutable snapshot.
     ///
     /// # Errors
     ///
@@ -1022,18 +1030,76 @@ impl Transaction {
     /// when the transaction snapshot is unavailable. Cloud transactions return
     /// [`MidgeError::Fenced`] after lease loss; an existing iterator reports the
     /// same sticky error on its next advance.
-    pub fn scan(&self, query: &super::query::Query) -> MidgeResult<super::iterator::Iterator<'_>> {
-        let started = Instant::now();
-        let iterator = self
-            .runtime_handle
-            .read_with_authority(|| self.build_scan(query))?;
-        Ok(iterator.observing_latency(Arc::clone(&self.runtime_handle.diagnostics), started))
+    pub fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {
+        let (source, latency) = self.open_scan(query)?;
+        let iterator = match source {
+            ScanSource::Memtable(rows) => self.visible_rows(rows.map(Ok), query),
+            ScanSource::Iterator(rows) => rows,
+        };
+        Ok(iterator.observing_latency(latency))
     }
 
-    fn build_scan(
+    /// Count visible rows in the same bounds, direction and limit as [`Self::scan`].
+    /// A sole memtable can count without retaining keys or values.
+    ///
+    /// # Errors
+    /// Propagates scan and authority errors and rejects counts exceeding [`u64::MAX`].
+    pub fn count_scan(&self, query: &Query) -> MidgeResult<u64> {
+        let (source, _latency) = self.open_scan(query)?;
+        let count = match source {
+            ScanSource::Memtable(rows) => rows.count_visible(query.limit) as u64,
+            ScanSource::Iterator(rows) => rows.count_rows()?,
+        };
+        self.runtime_handle.ensure_read_authority()?;
+        Ok(count)
+    }
+
+    /// Reduce visible rows in [`Self::scan`] order. Key and value slices are
+    /// valid only during the call to `step`. Return [`ControlFlow::Continue`]
+    /// with the next state or [`ControlFlow::Break`] with the final result.
+    /// An empty scan returns `init`.
+    ///
+    /// # Errors
+    /// Stops on a callback or scan error, converting storage errors to `E`.
+    /// Read authority is rechecked before returning a successful result,
+    /// including an early break. Callback side effects cannot be rolled back.
+    pub fn try_fold_scan<A, E>(
         &self,
-        query: &super::query::Query,
-    ) -> MidgeResult<super::iterator::Iterator<'_>> {
+        query: &Query,
+        init: A,
+        step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E>
+    where
+        E: From<MidgeError>,
+    {
+        let (source, _latency) = self.open_scan(query)?;
+        let handle = &self.runtime_handle;
+        let result = match source {
+            ScanSource::Iterator(rows) => rows.try_fold_rows(init, step)?,
+            // Cloud scans use the authorized iterator. For a local cursor the
+            // runtime may still be fenced by shutdown.
+            ScanSource::Memtable(rows) => rows.try_fold_visible(
+                query.limit,
+                init,
+                || handle.lifecycle.ensure_readable().map_err(E::from),
+                step,
+            )?,
+        };
+        handle.ensure_read_authority()?;
+        Ok(result)
+    }
+
+    fn open_scan(&self, query: &Query) -> MidgeResult<(ScanSource<'_>, ScanLatencyObserver)> {
+        let started = Instant::now();
+        let handle = &self.runtime_handle;
+        let source = handle.read_with_authority(|| self.build_scan(query))?;
+        Ok((
+            source,
+            ScanLatencyObserver::new(&handle.diagnostics, started),
+        ))
+    }
+
+    fn build_scan(&self, query: &Query) -> MidgeResult<ScanSource<'_>> {
         if let (Some(start), Some(end)) = (query.start.as_deref(), query.end.as_deref()) {
             if start > end {
                 return Err(MidgeError::InvalidArgument(
@@ -1059,7 +1125,7 @@ impl Transaction {
         if self.has_writes() {
             let intents = self.write_set.key_scan(start, end.as_deref(), reverse)?;
             let scan = TransactionScan::new(snapshot_scan(end), intents, &self.write_set, query);
-            return Ok(self.visible_rows(scan, query));
+            return Ok(ScanSource::Iterator(self.visible_rows(scan, query)));
         }
 
         // Effective bounds already intersect the prefix. Without writes the
@@ -1067,9 +1133,16 @@ impl Transaction {
         if let Some(rows) =
             snapshot.single_memtable_rows(start, end.as_deref(), reverse, self.start_sequence)
         {
-            return Ok(self.visible_rows(rows.map(Ok), query));
+            // Cloud authority can expire during a scan. Keep its checks
+            // around every advance, even when all data is resident.
+            if self.cloud_mode {
+                return Ok(ScanSource::Iterator(self.visible_rows(rows.map(Ok), query)));
+            }
+            return Ok(ScanSource::Memtable(rows));
         }
-        Ok(self.visible_rows(snapshot_scan(end), query))
+        Ok(ScanSource::Iterator(
+            self.visible_rows(snapshot_scan(end), query),
+        ))
     }
 
     fn visible_rows<'a>(

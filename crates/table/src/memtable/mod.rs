@@ -47,6 +47,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use parking_lot::{Mutex, RwLock};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 /// The SST entry type for a memtable version.
@@ -92,6 +93,79 @@ pub struct SkipListMemtable {
 struct TombstoneIndexCache {
     built_for: usize,
     index: Option<FragmentedRangeTombstones>,
+}
+
+/// A scan whose visible rows need no merge or range coverage checks.
+pub struct SingleSourceRows<'a> {
+    cursor: skiplist::cursor::VisibleCursor,
+    read_time_millis: u64,
+    // Retain the table's memory charge for as long as the cursor is live.
+    _table: &'a SkipListMemtable,
+}
+
+impl SingleSourceRows<'_> {
+    /// Borrow the stable key and retain just the value. The caller may run
+    /// arbitrary code or trigger reclamation after the version guard drops.
+    fn next_for_fold(&mut self) -> Option<(&[u8], Bytes)> {
+        self.cursor.next_live(self.read_time_millis, |key, value| {
+            (key.as_ref(), value.clone())
+        })
+    }
+
+    /// Fold at most `limit` live rows in cursor order. `before_row` runs ahead
+    /// of each `step`, so the caller can refuse a row it may no longer expose.
+    /// The key and value slices are valid only during that call.
+    ///
+    /// # Errors
+    /// Returns the first error from `before_row` or `step`.
+    pub fn try_fold_visible<A, E>(
+        mut self,
+        limit: Option<usize>,
+        init: A,
+        mut before_row: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E> {
+        let mut state = init;
+        let mut folded = 0;
+        while limit != Some(folded) {
+            let Some((key, value)) = self.next_for_fold() else {
+                break;
+            };
+            before_row()?;
+            match step(state, key, &value)? {
+                ControlFlow::Continue(next) => state = next,
+                ControlFlow::Break(done) => return Ok(done),
+            }
+            folded += 1;
+        }
+        Ok(state)
+    }
+
+    /// Count live keys without cloning either part of the row. The count is
+    /// bounded by the number of distinct nodes in this in-memory list.
+    #[must_use]
+    pub fn count_visible(mut self, limit: Option<usize>) -> usize {
+        let mut count = 0;
+        while limit != Some(count)
+            && self
+                .cursor
+                .next_live(self.read_time_millis, |_, _| ())
+                .is_some()
+        {
+            count += 1;
+        }
+        count
+    }
+}
+
+impl Iterator for SingleSourceRows<'_> {
+    type Item = (Bytes, Bytes);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.cursor.next_live(self.read_time_millis, |key, value| {
+            (key.clone(), value.clone())
+        })
+    }
 }
 
 impl SkipListMemtable {
@@ -461,7 +535,7 @@ impl SkipListMemtable {
         snapshot_seq: u64,
         read_time_millis: u64,
         reverse: bool,
-    ) -> Option<impl Iterator<Item = (Bytes, Bytes)> + Send + '_> {
+    ) -> Option<SingleSourceRows<'_>> {
         if self
             .range_tombstone_count
             .load(std::sync::atomic::Ordering::Acquire)
@@ -469,15 +543,13 @@ impl SkipListMemtable {
         {
             return None;
         }
-        let entries = self
-            .skiplist
-            .visible_cursor(start, end, snapshot_seq, reverse);
-        Some(
-            entries.filter_map(move |(key, value, _, _, expiration, _)| {
-                let value = value?;
-                (!Self::is_expired_at(expiration, read_time_millis)).then_some((key, value))
-            }),
-        )
+        Some(SingleSourceRows {
+            cursor: self
+                .skiplist
+                .visible_cursor(start, end, snapshot_seq, reverse),
+            read_time_millis,
+            _table: self,
+        })
     }
 
     /// Lazily yield `(key, state)` visible at `snapshot_seq` in `[start, end)`,
@@ -740,6 +812,32 @@ mod tests {
     use bytes::Bytes;
     use cntryl_midge_core::types::{EntryType, KeyState};
     use std::sync::Arc;
+
+    #[test]
+    fn should_allow_reclamation_while_a_fold_uses_the_selected_row() {
+        // Arrange
+        let table = SkipListMemtable::with_version_reclamation();
+        table
+            .put_with_seq(b"k".to_vec(), b"old".to_vec(), 1, None)
+            .unwrap();
+        table
+            .put_with_seq(b"k".to_vec(), b"selected".to_vec(), 2, None)
+            .unwrap();
+        let mut rows = table.single_source_rows(None, None, 2, 0, false).unwrap();
+
+        // Act
+        let (key, value) = rows.next_for_fold().unwrap();
+        table
+            .put_with_seq(b"k".to_vec(), b"new".to_vec(), 3, None)
+            .unwrap();
+        let freed = table.reclaim_versions(2);
+
+        // Assert
+        assert!(freed > 0);
+        assert_eq!(key, b"k");
+        assert_eq!(value.as_ref(), b"selected");
+        assert!(rows.next_for_fold().is_none());
+    }
 
     #[test]
     fn should_return_newest_visible_state_per_key_only_within_range(

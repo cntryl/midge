@@ -70,6 +70,45 @@ fn should_fence_outliving_transactions_when_drop_transaction_wait_expires() -> M
     Ok(())
 }
 
+#[test]
+fn should_stop_a_memtable_fold_when_the_runtime_is_fenced_in_the_callback() -> MidgeResult<()> {
+    use std::ops::ControlFlow;
+
+    for limit in [1, 2] {
+        // Arrange
+        let engine = Engine::open(OpenOptions::in_memory().build()?)?;
+        let cf = engine.get_column_family("default").unwrap();
+        let mut seed = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        seed.put(b"a".to_vec(), b"one".to_vec(), None)?;
+        seed.put(b"b".to_vec(), b"two".to_vec(), None)?;
+        seed.commit(WriteOptions::buffered())?;
+        let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+        let mut visits = 0;
+
+        // Act: trigger the same fence as a drop timeout while the row is borrowed.
+        let result: MidgeResult<()> =
+            reader.try_fold_scan(&Query::new().limit(limit), (), |(), key, value| {
+                visits += 1;
+                engine.runtime_handle.lifecycle.fence_transactions();
+                assert_eq!((key, value), (b"a".as_slice(), b"one".as_slice()));
+                Ok(if limit == 1 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            });
+
+        // Assert
+        assert_eq!(visits, 1);
+        assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
+        assert!(matches!(
+            reader.count_scan(&Query::new().limit(0)),
+            Err(MidgeError::Fenced(_))
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_retain_writer_authority_after_drop_wait_until_admitted_wal_effect_drains(

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use std::ops::ControlFlow;
 
 /// Iteration direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,11 +39,22 @@ pub struct Iterator<'a> {
     latency: Option<ScanLatencyObserver>,
 }
 
-/// Records the whole scan's latency into the owning engine's counters when
-/// the iterator is dropped, whether it was exhausted, abandoned, or failed.
-struct ScanLatencyObserver {
+/// One observation per opened scan, including failed or abandoned traversals.
+pub(super) struct ScanLatencyObserver {
     diagnostics: std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>,
     started: std::time::Instant,
+}
+
+impl ScanLatencyObserver {
+    pub(super) fn new(
+        diagnostics: &std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            diagnostics: std::sync::Arc::clone(diagnostics),
+            started,
+        }
+    }
 }
 
 impl<'a> Iterator<'a> {
@@ -65,18 +77,36 @@ impl<'a> Iterator<'a> {
         }
     }
 
-    /// Record this scan's latency into `diagnostics` on drop, measured from
-    /// `started`.
-    pub(crate) fn observing_latency(
-        mut self,
-        diagnostics: std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>,
-        started: std::time::Instant,
-    ) -> Self {
-        self.latency = Some(ScanLatencyObserver {
-            diagnostics,
-            started,
-        });
+    pub(super) fn observing_latency(mut self, observer: ScanLatencyObserver) -> Self {
+        self.latency = Some(observer);
         self
+    }
+
+    pub(crate) fn try_fold_rows<A, E>(
+        self,
+        mut state: A,
+        mut step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E>
+    where
+        E: From<MidgeError>,
+    {
+        for row in self {
+            let (key, value) = row?;
+            match step(state, &key, &value)? {
+                ControlFlow::Continue(next) => state = next,
+                ControlFlow::Break(result) => return Ok(result),
+            }
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn count_rows(mut self) -> MidgeResult<u64> {
+        self.try_fold(0_u64, |count, row| {
+            row?;
+            count
+                .checked_add(1)
+                .ok_or_else(|| MidgeError::ResourceLimit("scan count exceeds u64".into()))
+        })
     }
 
     /// Return whether iteration is complete.
@@ -118,14 +148,10 @@ impl<'a> Iterator<'a> {
     }
 }
 
-impl Drop for Iterator<'_> {
+impl Drop for ScanLatencyObserver {
     fn drop(&mut self) {
-        if let Some(observer) = &self.latency {
-            let elapsed = observer.started.elapsed();
-            observer
-                .diagnostics
-                .record(|m| m.record_scan_latency(elapsed));
-        }
+        let elapsed = self.started.elapsed();
+        self.diagnostics.record(|m| m.record_scan_latency(elapsed));
     }
 }
 

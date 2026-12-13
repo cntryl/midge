@@ -868,6 +868,22 @@ fn should_visit_only_requested_rows_when_scanning_a_single_memtable() {
 }
 
 #[test]
+fn should_visit_only_live_rows_up_to_the_limit_when_counting_a_clean_memtable() {
+    // Arrange
+    let (memtable, snapshot) = hundred_thousand_key_snapshot();
+    let rows = snapshot
+        .single_memtable_rows(Some(b"key:050000"), None, false, u64::MAX)
+        .expect("only the active memtable");
+
+    // Act
+    let count = rows.count_visible(Some(12_000));
+
+    // Assert
+    assert_eq!(count, 12_000);
+    assert_eq!(memtable.scan_nodes_visited(), 12_000);
+}
+
+#[test]
 fn should_touch_few_nodes_given_hundred_thousand_keys_when_forward_scan_takes_ten() {
     // Arrange (#920)
     let (memtable, snapshot) = hundred_thousand_key_snapshot();
