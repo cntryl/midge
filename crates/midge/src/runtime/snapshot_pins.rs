@@ -15,6 +15,39 @@ use std::time::{Duration, Instant};
 /// counter to increment.
 const PIN_REF_COUNT: usize = 1;
 
+/// Hashes the registry's internal integer keys: pin ids, acquisition tokens
+/// and generation addresses. None is caller-controlled, so `SipHash`'s flood
+/// resistance buys nothing on this per-transaction path. The `SplitMix64`
+/// finalizer spreads sequential ids across the high bits `DashMap` uses to
+/// pick a shard, so concurrent transactions do not share one shard lock.
+#[derive(Clone, Copy, Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PinId {
     Transaction(u64),
@@ -58,10 +91,10 @@ struct GenerationPins {
 
 #[derive(Default)]
 pub(crate) struct SnapshotPinRegistry {
-    active: DashMap<PinId, SnapshotPin>,
+    active: DashMap<PinId, SnapshotPin, IdBuildHasher>,
     /// A generation owns its Arc until its last registration is removed, so
     /// its pointer identity cannot be reused while this entry exists.
-    generations: DashMap<usize, GenerationPins>,
+    generations: DashMap<usize, GenerationPins, IdBuildHasher>,
     /// Counts distinct live generations, not snapshots, protecting each name.
     file_generations: DashMap<String, usize>,
     next_validation: std::sync::atomic::AtomicU64,
@@ -69,7 +102,7 @@ pub(crate) struct SnapshotPinRegistry {
     acquisition: RwLock<()>,
     /// Lower bounds of snapshots being captured but not yet registered, keyed
     /// by acquisition token. The compaction horizon must not pass them.
-    inflight_floors: DashMap<u64, u64>,
+    inflight_floors: DashMap<u64, u64, IdBuildHasher>,
     next_acquisition: std::sync::atomic::AtomicU64,
     /// Set while GC is deferred behind an in-flight acquisition, so the
     /// acquisition's owner can request a retry once it has finished.
@@ -181,7 +214,6 @@ impl SnapshotPinRegistry {
         }
         let generation = entry.remove();
         let mut released_any = false;
-        let other_generations = !self.generations.is_empty();
         for name in generation.names.iter() {
             if let Entry::Occupied(mut count) = self.file_generations.entry(name.clone()) {
                 if *count.get() > 1 {
@@ -192,10 +224,13 @@ impl SnapshotPinRegistry {
                 }
             }
         }
-        self.record_membership_probes(if other_generations {
-            generation.names.len()
-        } else {
+        // `DashMap::is_empty` read-locks every shard, so only the test-only
+        // probe count pays for it, never a transaction's release.
+        #[cfg(test)]
+        self.record_membership_probes(if self.generations.is_empty() {
             0
+        } else {
+            generation.names.len()
         });
         released_any
     }
@@ -209,9 +244,8 @@ impl SnapshotPinRegistry {
             .any(|generation| Arc::ptr_eq(generation, candidate))
     }
 
-    #[cfg_attr(not(test), allow(unused_variables, clippy::unused_self))]
+    #[cfg(test)]
     fn record_membership_probes(&self, probes: usize) {
-        #[cfg(test)]
         self.membership_probes.fetch_add(probes, Ordering::Relaxed);
     }
 
@@ -469,6 +503,44 @@ impl SnapshotPinRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn should_spread_sequential_pin_ids_across_shard_bits_when_hashed() {
+        // Arrange: DashMap keeps the top 7 hash bits for hashbrown's tag and
+        // picks a shard from the bits just below them.
+        const SHARD_BITS: u32 = 6;
+        let hasher = IdBuildHasher::default();
+
+        // Act
+        let shards: HashSet<u64> = (0..1024_u64)
+            .map(|id| (hasher.hash_one(PinId::Transaction(id)) << 7) >> (64 - SHARD_BITS))
+            .collect();
+
+        // Assert
+        assert_eq!(shards.len(), 1 << SHARD_BITS, "sequential ids crowd shards");
+    }
+
+    #[test]
+    fn should_spread_aligned_generation_addresses_across_shard_bits_when_hashed() {
+        // Arrange: generation keys are `Arc` addresses, so their low bits are
+        // zero and only the higher bits vary.
+        const SHARD_BITS: u32 = 6;
+        let hasher = IdBuildHasher::default();
+        let base = 0x6000_1000_0000_usize;
+
+        // Act
+        let shards: HashSet<u64> = (0..1024_usize)
+            .map(|slot| (hasher.hash_one(base + slot * 16) << 7) >> (64 - SHARD_BITS))
+            .collect();
+
+        // Assert
+        assert_eq!(
+            shards.len(),
+            1 << SHARD_BITS,
+            "aligned addresses crowd shards"
+        );
+    }
 
     #[test]
     fn should_track_pinned_sst_names_when_snapshot_pin_registered() {

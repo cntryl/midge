@@ -399,7 +399,9 @@ pub(crate) enum IntentLookup {
 #[derive(Debug)]
 pub(crate) struct TransactionWriteSet {
     pool: Arc<TransactionMemoryPool>,
-    reader_cache: Arc<SpillReaderCache>,
+    /// Created by the first spill, so a transaction that never spills
+    /// allocates nothing for it.
+    reader_cache: Option<Arc<SpillReaderCache>>,
     spill_root: Option<SpillRoot>,
     txn_id: u64,
     resident: Vec<OrdinalOp>,
@@ -426,7 +428,7 @@ impl TransactionWriteSet {
     ) -> Self {
         Self {
             pool,
-            reader_cache: Arc::new(SpillReaderCache::default()),
+            reader_cache: None,
             spill_root: (!memory_mode).then(|| SpillRoot(Arc::clone(root))),
             txn_id,
             resident: Vec::new(),
@@ -576,7 +578,7 @@ impl TransactionWriteSet {
             &mut direct,
             self.disk_budget.as_ref(),
             &self.pool,
-            &self.reader_cache,
+            self.reader_cache.get_or_insert_with(Arc::default),
         )?;
         self.runs.push(run);
         self.record_staged_operation(bytes);
@@ -610,7 +612,7 @@ impl TransactionWriteSet {
             self.resident.as_mut_slice(),
             self.disk_budget.as_ref(),
             &self.pool,
-            &self.reader_cache,
+            self.reader_cache.get_or_insert_with(Arc::default),
         )?;
         self.runs.push(run);
         self.release_resident();

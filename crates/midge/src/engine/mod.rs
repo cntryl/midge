@@ -447,12 +447,17 @@ impl Engine {
         let (start_sequence, read_snapshot) =
             self.acquire_transaction_snapshot(cf_id, is_read_only)?;
 
-        let coordinator = Arc::clone(
-            self.ingest_coordinators
-                .entry(cf_id)
-                .or_insert_with(|| Arc::new(ingest::IngestCoordinator::new(cf_id)))
-                .value(),
-        );
+        // A shared shard lock finds the existing coordinator; only the first
+        // transaction on a family takes the exclusive one to insert it.
+        let coordinator = match self.ingest_coordinators.get(&cf_id) {
+            Some(existing) => Arc::clone(existing.value()),
+            None => Arc::clone(
+                self.ingest_coordinators
+                    .entry(cf_id)
+                    .or_insert_with(|| Arc::new(ingest::IngestCoordinator::new(cf_id)))
+                    .value(),
+            ),
+        };
 
         let read_snapshot = Arc::new(
             (*read_snapshot)
