@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "WAL, writer leases, and persisted metadata for Midge"
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
 autobenches = false
 
 [lib]
@@ -35,7 +34,7 @@ crc32c.workspace = true
 crossbeam.workspace = true
 fail = { workspace = true, optional = true }
 hex.workspace = true
-hostname = "0.4"
+hostname.workspace = true
 parking_lot.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true

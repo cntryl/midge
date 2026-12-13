@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Memtable and SST table formats for cntryl-midge"
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
 autobenches = false
 
 [lib]
@@ -39,7 +38,7 @@ tempfile.workspace = true
 cntryl-midge-table = { path = ".", features = ["internal-testing"] }
 
 [target.'cfg(midge_loom)'.dependencies]
-loom = "0.7"
+loom.workspace = true
 
 [[bench]]
 name = "tier1_hotpath_block_cache"

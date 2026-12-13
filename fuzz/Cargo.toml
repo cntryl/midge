@@ -3,7 +3,6 @@ name = "cntryl-midge-fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
-readme = "README.md"
 
 # Keep cargo-fuzz and its targets in a separate workspace from the release crates.
 [workspace]

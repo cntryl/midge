@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Foundational filesystem, codec, clock, deadline, and instrumentation types for Midge"
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
 autobenches = false
 
 [lib]
@@ -29,13 +28,13 @@ telemetry-otlp = ["telemetry"]
 bytes.workspace = true
 crc32c.workspace = true
 fail = { workspace = true, optional = true }
-lz4_flex = "0.14"
+lz4_flex.workspace = true
 opentelemetry = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
-thiserror = "2.0"
+thiserror.workspace = true
 tracing.workspace = true
-zstd = "0.14"
+zstd.workspace = true
 
 [dev-dependencies]
 cntryl-stress.workspace = true

@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-13
+
+### Changed
+
+- SST scans reuse decoder state and buffers across restart intervals and
+  blocks to reduce allocations (#1263).
+- Centralized dependency versions in the workspace manifest and refreshed
+  the locked dependencies.
+
+### Fixed
+
+- SST scans now report corruption when restart offsets repeat or run
+  backwards. Previously, these offsets could cause a panic (#1263).
+
 ## [0.11.1] - 2026-12-13
 
 ### Added

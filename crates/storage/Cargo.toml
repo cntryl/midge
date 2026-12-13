@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Provider-neutral object storage for Midge"
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
 autobenches = false
 
 [lib]
@@ -45,18 +44,18 @@ hmac = { workspace = true, optional = true }
 libc.workspace = true
 md5 = { workspace = true, optional = true }
 parking_lot.workspace = true
-percent-encoding = { version = "2.3", optional = true }
+percent-encoding = { workspace = true, optional = true }
 rand.workspace = true
 reqwest = { workspace = true, optional = true }
-ring = { version = "0.17", optional = true }
+ring = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha1 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros"], optional = true }
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
-url = "2.5"
-urlencoding = { version = "2.1", optional = true }
+url.workspace = true
+urlencoding = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
