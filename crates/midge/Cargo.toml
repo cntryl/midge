@@ -7,7 +7,6 @@ description = "A high-performance embedded key-value database with LSM-tree stor
 license.workspace = true
 repository.workspace = true
 autobenches = false
-readme = "README.md"
 keywords = ["database", "kv", "lsm", "embedded", "storage"]
 categories = ["database-implementations"]
 
@@ -79,13 +78,13 @@ dashmap.workspace = true
 fail = { workspace = true, optional = true }
 hex.workspace = true
 # Optional global allocator; see `docs/operations/performance-tuning.md`
-mimalloc = { version = "0.1", optional = true }
+mimalloc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sysinfo = "0.40"
+sysinfo.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -93,15 +92,15 @@ uuid.workspace = true
 [dev-dependencies]
 base64.workspace = true
 cntryl-stress.workspace = true
-crc32fast = "1.5"
-hdrhistogram = "7.6"
+crc32fast.workspace = true
+hdrhistogram.workspace = true
 hmac.workspace = true
 md5.workspace = true
-num_cpus = "1.17"
+num_cpus.workspace = true
 # In-memory exporters for the `otel` instrumentation tests; never normal dependencies.
 opentelemetry = { workspace = true, features = ["trace"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "trace", "testing"] }
-tracing-opentelemetry = { version = "0.34", default-features = false }
+opentelemetry_sdk.workspace = true
+tracing-opentelemetry.workspace = true
 proptest.workspace = true
 rand.workspace = true
 reqwest.workspace = true
