@@ -8,15 +8,18 @@ use cntryl_midge_core::types::EntryType;
 /// A data block decoded for a lazy scan: one key arena plus per-entry
 /// positions into it and into the block's value bytes.
 pub(super) struct DecodedScanBlock {
+    /// The encoded block; values are sliced from it only when handed out.
+    block: Bytes,
     keys: Bytes,
     entries: Vec<ScanEntryMeta>,
-    _entries_charge: Option<super::ResourceReservation>,
+    entries_charge: Option<super::ResourceReservation>,
 }
 
 struct ScanEntryMeta {
     key_start: usize,
     key_end: usize,
-    value: Option<Bytes>,
+    /// Start and length of the value within the encoded block.
+    value: Option<(usize, usize)>,
     sequence: u64,
     entry_type: EntryType,
     expiration: Option<u64>,
@@ -41,11 +44,47 @@ impl DecodedScanBlock {
         let meta = &self.entries[index];
         ScanEntry {
             key: self.keys.slice(meta.key_start..meta.key_end),
-            value: meta.value.clone(),
+            value: meta
+                .value
+                .map(|(start, len)| self.block.slice(start..start + len)),
             sequence: meta.sequence,
             entry_type: meta.entry_type,
             expiration: meta.expiration,
         }
+    }
+}
+
+/// What a streaming scan carries from one restart interval to the next, and
+/// from one block to the next: the key decoder, with its key buffer and that
+/// buffer's reservation, and the entry vector of the interval just consumed,
+/// with its reservation. The key arena is not carried: keys handed out are
+/// slices of it (#945).
+#[derive(Default)]
+pub(super) struct ScanIntervalScratch {
+    decoder: BlockEntryDecoder,
+    entries: Vec<ScanEntryMeta>,
+    entries_charge: Option<super::ResourceReservation>,
+}
+
+impl ScanIntervalScratch {
+    /// Points the decoder at `block`'s restart directory, read once per
+    /// block, and returns its restart count.
+    pub(super) fn attach(&mut self, block: &Bytes) -> MidgeResult<usize> {
+        let layout = crate::sst::data_block::DataBlockLayout::read(block)?;
+        self.decoder.attach(&layout);
+        Ok(layout.restart_count)
+    }
+
+    /// Takes back a consumed interval's entry vector and its reservation.
+    pub(super) fn recycle(&mut self, consumed: DecodedScanBlock) {
+        let DecodedScanBlock {
+            mut entries,
+            entries_charge,
+            ..
+        } = consumed;
+        entries.clear();
+        self.entries = entries;
+        self.entries_charge = entries_charge;
     }
 }
 
@@ -54,52 +93,56 @@ impl SstFileIo {
     /// to one arena and the entries index into it, so handing a key to the
     /// scan is a slice of the shared arena rather than a copy per key (#945).
     pub(super) fn decode_scan_block(&self, block_data: &Bytes) -> MidgeResult<DecodedScanBlock> {
-        Self::decode_scan_extent(block_data, self.format_version, 0, None, None)
+        let mut scratch = ScanIntervalScratch {
+            decoder: BlockEntryDecoder::at_restart(block_data, 0)?,
+            ..ScanIntervalScratch::default()
+        };
+        Self::decode_scan_extent(block_data, self.format_version, None, None, &mut scratch)
     }
 
+    /// Decode one restart interval of the block `scratch` is attached to.
     pub(super) fn decode_scan_interval(
         block_data: &Bytes,
         format_version: u32,
         restart: usize,
         budget: Option<&super::ResourceBudget>,
+        scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
-        let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
-        Self::decode_scan_extent(
-            block_data,
-            format_version,
-            restart,
-            Some(layout.interval_end(restart)?),
-            budget,
-        )
+        let stop = scratch.decoder.seek_restart(block_data, restart)?;
+        let decoded =
+            Self::decode_scan_extent(block_data, format_version, Some(stop), budget, scratch)?;
+        // Every interval of a valid block starts with an entry; an empty one
+        // means its restart offsets repeat or run backwards.
+        if decoded.len() == 0 {
+            return Err(MidgeError::Corruption("empty SST restart interval".into()));
+        }
+        Ok(decoded)
     }
 
     fn decode_scan_extent(
         block_data: &Bytes,
         format_version: u32,
-        restart: usize,
         stop: Option<usize>,
         budget: Option<&super::ResourceBudget>,
+        scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
-        // The block is sliced once per value; cloning it first promotes the
-        // buffer to a shared one so every later slice is a reference count.
+        // Values are sliced from the block as they are handed out; cloning it
+        // first promotes the buffer to a shared one so every later slice is a
+        // reference count.
         let block = block_data.clone();
         let mut keys = Vec::new();
         let interval_entries = crate::sst::data_block::RESTART_INTERVAL;
-        let entries_charge = budget
-            .map(|budget| {
-                budget.reserve(
-                    interval_entries * std::mem::size_of::<ScanEntryMeta>(),
-                    "SST scan entries",
-                )
-            })
-            .transpose()?;
+        let mut entries = std::mem::take(&mut scratch.entries);
+        let mut entries_charge = scratch.entries_charge.take();
+        if let Some(budget) = budget.filter(|_| entries_charge.is_none()) {
+            entries_charge = Some(budget.reserve(
+                interval_entries * std::mem::size_of::<ScanEntryMeta>(),
+                "SST scan entries",
+            )?);
+            entries = Vec::with_capacity(interval_entries);
+        }
         let mut keys_charge = None;
-        let mut entries = if budget.is_some() {
-            Vec::with_capacity(interval_entries)
-        } else {
-            Vec::new()
-        };
-        let mut decoder = BlockEntryDecoder::at_restart(&block, restart)?;
+        let decoder = &mut scratch.decoder;
 
         while stop.is_none_or(|stop| decoder.offset < stop) {
             let Some(entry) = decoder.next(&block, format_version, budget, "range decoder key")?
@@ -107,7 +150,7 @@ impl SstFileIo {
                 break;
             };
             let value = match (entry.value_offset, entry.value) {
-                (Some(offset), Some(value)) => Some(block.slice(offset..offset + value.len())),
+                (Some(offset), Some(value)) => Some((offset, value.len())),
                 (Some(_), None) => {
                     return Err(MidgeError::Corruption(
                         "value offset present without value".into(),
@@ -149,9 +192,10 @@ impl SstFileIo {
         }
 
         Ok(DecodedScanBlock {
+            block,
             keys: Self::retain_data_bytes(Bytes::from(keys), keys_charge),
             entries,
-            _entries_charge: entries_charge,
+            entries_charge,
         })
     }
 
