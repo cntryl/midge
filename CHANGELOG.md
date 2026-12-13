@@ -9,6 +9,36 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-13
+
+### Added
+
+- Count or fold the visible rows of a transaction scan without materializing
+  them: `Transaction::count_scan` and `Transaction::try_fold_scan`, also on the
+  mockable transaction trait (#1253).
+
+### Changed
+
+- Transaction scans that have no writes of their own skip the merge with the
+  write set (#1252).
+- Scans read their first SST block into the block cache and ramp readahead
+  from 16 KiB to 256 KiB. The first row of a scan over SSTs arrives 2.5–13×
+  sooner (#1255).
+- Point gets in a transaction cost about 38% less (#1258):
+  - releasing a snapshot no longer locks every shard of the pin registry;
+  - the snapshot pin guard no longer clones the runtime handle;
+  - the transaction write set allocates no spill reader cache until it spills;
+  - the final transaction release skips the shutdown condvar when nothing is
+    waiting.
+- Budgeted scans reserve each restart interval's key arena once instead of in
+  doubling steps (#1261).
+
+### Fixed
+
+- Reopen after a power loss that kept the first page and new length of an
+  unsynced manifest journal append but lost a later page. Replay now treats
+  that record as a torn tail instead of corruption (#1256).
+
 ## [0.10.0] - 2026-12-08
 
 ### Added
