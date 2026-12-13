@@ -10,7 +10,8 @@
 //! a reader holds, so they are filtered like every other invisible version;
 //! the snapshot semantics are those of the eager range functions this replaces.
 
-use super::{Node, SkipList, SkipListEntryWithExp, AO, MAX_LEVEL};
+use super::{Node, SkipList, SkipListEntryWithExp, VersionNode, AO, MAX_LEVEL};
+use bytes::Bytes;
 use std::ptr;
 use std::sync::Arc;
 
@@ -88,12 +89,13 @@ impl VisibleCursor {
             node.next.load(AO::Acquire)
         }
     }
-}
 
-impl Iterator for VisibleCursor {
-    type Item = SkipListEntryWithExp;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    // Only the key may be borrowed beyond the guard. Keys live until list
+    // drop, while a version can be detached as soon as the guard is gone.
+    fn next_with<'a, T>(
+        &'a mut self,
+        select: impl Fn(&'a Bytes, &VersionNode) -> Option<T>,
+    ) -> Option<T> {
         let mut curr = match self.position {
             Position::Start => self.seek(),
             Position::At(node) => node,
@@ -110,20 +112,46 @@ impl Iterator for VisibleCursor {
             let following = self.step(node);
             let _versions = self.list.protect_versions();
             if let Some(vn) = SkipList::visible_version(&node.versions_head, self.snapshot_seq) {
-                self.position = Position::At(following);
-                return Some((
-                    node.key.clone(),
-                    vn.val.clone(),
-                    vn.seq,
-                    vn.val.is_none(),
-                    vn.exp,
-                    vn.op,
-                ));
+                if let Some(row) = select(&node.key, vn) {
+                    self.position = Position::At(following);
+                    return Some(row);
+                }
             }
             curr = following;
         }
         self.position = Position::Done;
         None
+    }
+
+    /// Only for a sole source without range deletes. Filter the newest
+    /// visible version once so expiry and deletes still mask older values.
+    pub(in crate::memtable) fn next_live<'a, T>(
+        &'a mut self,
+        now: u64,
+        select: impl Fn(&'a Bytes, &Bytes) -> T,
+    ) -> Option<T> {
+        self.next_with(|key, version| {
+            let value = version.val.as_ref()?;
+            (!cntryl_midge_core::common::time::is_expired_at(version.exp, now))
+                .then(|| select(key, value))
+        })
+    }
+}
+
+impl Iterator for VisibleCursor {
+    type Item = SkipListEntryWithExp;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with(|key, vn| {
+            Some((
+                key.clone(),
+                vn.val.clone(),
+                vn.seq,
+                vn.val.is_none(),
+                vn.exp,
+                vn.op,
+            ))
+        })
     }
 }
 

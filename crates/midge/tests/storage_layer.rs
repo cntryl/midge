@@ -495,6 +495,7 @@ mod streaming_scan_hardening {
         Engine, Goal, IteratorState, MidgeError, MidgeResult, OpenOptions, Query, TransactionMode,
         WriteOptions,
     };
+    use std::ops::ControlFlow;
     use std::path::Path;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -717,6 +718,40 @@ mod streaming_scan_hardening {
     }
 
     #[test]
+    fn should_surface_late_sst_corruption_only_when_scan_reductions_reach_it() -> MidgeResult<()> {
+        // Arrange
+        let temp = TempDir::new()?;
+        let mut engine = open_local(temp.path())?;
+        let cf = default_cf(&engine);
+        seed_flushed_blocks(&engine, cf.id(), 8)?;
+        let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+        let query = Query::new();
+        corrupt_second_sst_data_block(temp.path())?;
+
+        // Act
+        let first = read.try_fold_scan::<_, MidgeError>(&query, Vec::new(), |_, key, _| {
+            Ok(ControlFlow::Break(key.to_vec()))
+        })?;
+        let limited = read.count_scan(&Query::new().limit(1))?;
+        let mut visited = 0;
+        let folded = read.try_fold_scan::<_, MidgeError>(&query, (), |(), _, _| {
+            visited += 1;
+            Ok(ControlFlow::Continue(()))
+        });
+        let counted = read.count_scan(&query);
+
+        // Assert
+        assert_eq!(first, b"block-000");
+        assert_eq!(limited, 1);
+        assert!(visited > 0, "fold must yield rows before the corrupt block");
+        assert!(matches!(folded, Err(MidgeError::Corruption(_))));
+        assert!(matches!(counted, Err(MidgeError::Corruption(_))));
+        drop(read);
+        engine.shutdown(Duration::from_secs(2))?;
+        Ok(())
+    }
+
+    #[test]
     fn should_preserve_snapshot_visibility_during_streaming_scan() -> MidgeResult<()> {
         // Arrange
         let mut engine = open_memory()?;
@@ -770,6 +805,49 @@ mod streaming_scan_hardening {
         assert_eq!(keys(&before), [b"p:a".to_vec(), b"p:b".to_vec()]);
         assert_eq!(keys(&after), [b"p:b".to_vec(), b"p:c".to_vec()]);
         assert_eq!(keys(&reverse), [b"p:c".to_vec(), b"p:b".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn should_match_bounded_reverse_scan_when_reducing_with_a_range_only_intent() -> MidgeResult<()>
+    {
+        // Arrange
+        let engine = open_memory()?;
+        let cf = default_cf(&engine);
+        seed_rows(
+            &engine,
+            cf.id(),
+            &[
+                (b"p:a", b"a"),
+                (b"p:b", b"b"),
+                (b"p:c", b"c"),
+                (b"p:d", b"d"),
+                (b"p:e", b"e"),
+                (b"p:f", b"f"),
+            ],
+        )?;
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        tx.delete_range(b"p:c".to_vec(), b"p:e".to_vec())?;
+        let query = Query::new()
+            .prefix(Bytes::from_static(b"p:"))
+            .start_key(Bytes::from_static(b"p:b"))
+            .end_key(Bytes::from_static(b"p:f"))
+            .reverse()
+            .limit(3);
+
+        // Act
+        let scanned = tx.scan(&query)?.try_collect()?;
+        let folded =
+            tx.try_fold_scan::<_, MidgeError>(&query, Vec::new(), |mut rows, key, value| {
+                rows.push((Bytes::copy_from_slice(key), Bytes::copy_from_slice(value)));
+                Ok(ControlFlow::Continue(rows))
+            })?;
+        let counted = tx.count_scan(&query)?;
+
+        // Assert
+        assert_eq!(keys(&scanned), [b"p:e".to_vec(), b"p:b".to_vec()]);
+        assert_eq!(folded, scanned);
+        assert_eq!(counted, 2);
         Ok(())
     }
 

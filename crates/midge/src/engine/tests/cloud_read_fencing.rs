@@ -22,6 +22,7 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
         } else {
             WriteOptions::sync()
         })?;
+        let active = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         engine.flush_cf(&cf)?;
         let frozen = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         let mut own = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
@@ -33,23 +34,27 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
         assert_eq!(forward.next().unwrap()?.0.as_ref(), b"a");
 
         // Act: stop notification and expire only the shared monotonic authority.
-        let mut heartbeat = engine
-            .lease_state
-            .heartbeat
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap();
-        heartbeat.stop();
-        heartbeat.validity_for_test().unwrap().expire_for_test();
+        let heartbeat = engine.lease_state.heartbeat.as_ref().unwrap();
+        let validity = {
+            let mut guard = heartbeat.lock().unwrap();
+            guard.stop();
+            guard.validity_for_test().unwrap()
+        };
+        let mut visits = 0;
+        let folded: MidgeResult<()> = active.try_fold_scan(&Query::new(), (), |(), _, _| {
+            visits += 1;
+            validity.expire_for_test();
+            Ok(std::ops::ControlFlow::Continue(()))
+        });
         assert!(
-            heartbeat.is_healthy(),
+            heartbeat.lock().unwrap().is_healthy(),
             "no watchdog notification is involved"
         );
-        drop(heartbeat);
 
         // Assert: cached, own-write, missing and pre-created lazy paths agree.
         if cloud {
+            assert_eq!(visits, 1);
+            assert!(matches!(folded, Err(MidgeError::Fenced(_))));
             for result in [frozen.get(b"a"), frozen.get(b"absent"), own.get(b"own")] {
                 assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
             }
@@ -70,6 +75,8 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
                 ));
             }
         } else {
+            folded?;
+            assert_eq!(visits, 2);
             assert_eq!(frozen.get(b"a")?.as_deref(), Some(b"one".as_slice()));
             assert_eq!(frozen.get(b"absent")?, None);
             assert_eq!(own.get(b"own")?.as_deref(), Some(b"uncommitted".as_slice()));
@@ -117,7 +124,8 @@ fn should_fence_scan_instead_of_ending_range_when_authority_expires_after_last_r
     assert_eq!(reverse.next().unwrap()?.0.as_ref(), b"b");
     assert_eq!(reverse.next().unwrap()?.0.as_ref(), b"a");
 
-    // Act: expire authority at the page limit and the natural end of the range.
+    // Act: expire authority inside the final callback, with no further
+    // iterator advance to detect the loss after a successful break.
     let mut heartbeat = engine
         .lease_state
         .heartbeat
@@ -126,10 +134,21 @@ fn should_fence_scan_instead_of_ending_range_when_authority_expires_after_last_r
         .lock()
         .unwrap();
     heartbeat.stop();
-    heartbeat.validity_for_test().unwrap().expire_for_test();
+    let validity = heartbeat.validity_for_test().unwrap();
     drop(heartbeat);
+    let folded: MidgeResult<usize> =
+        active.try_fold_scan(&Query::new().limit(1), 0, |count, key, value| {
+            assert_eq!((key, value), (b"a".as_slice(), b"one".as_slice()));
+            validity.expire_for_test();
+            Ok(std::ops::ControlFlow::Break(count + 1))
+        });
 
     // Assert: end-of-range never escapes in place of Fenced, and it is sticky.
+    assert!(matches!(folded, Err(MidgeError::Fenced(_))), "{folded:?}");
+    assert!(matches!(
+        reader.count_scan(&Query::new()),
+        Err(MidgeError::Fenced(_))
+    ));
     for mut scan in [forward, reverse, limited] {
         for _ in 0..2 {
             assert!(

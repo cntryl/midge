@@ -998,6 +998,92 @@ mod engine_ttl {
     }
 
     #[test]
+    fn should_reduce_only_visible_rows_when_a_binary_prefix_scan_is_pinned(
+    ) -> cntryl_midge::MidgeResult<()> {
+        // Arrange
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = open_with_clock(Arc::clone(&clock));
+        let mut seed = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        for suffix in 0..=5 {
+            seed.put(vec![0xff, suffix], vec![suffix], None)?;
+        }
+        seed.put(b"outside".to_vec(), vec![7], None)?;
+        seed.commit(WriteOptions::buffered())?;
+        let mut change = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        change.delete(vec![0xff, 1])?;
+        change.put(vec![0xff, 2], vec![9], Some(1))?;
+        change.put(vec![0xff, 3], vec![8], Some(2))?;
+        change.commit(WriteOptions::buffered())?;
+        clock.set(11_000);
+        let reader = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+        let query = Query::new().prefix(Bytes::from_static(b"\xff")).limit(2);
+
+        // Act
+        clock.set(12_000);
+        let forward = reader.try_fold_scan::<_, cntryl_midge::MidgeError>(
+            &query,
+            Vec::new(),
+            |mut rows, key, value| {
+                if rows.is_empty() {
+                    let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+                    writer.put(key.to_vec(), vec![99], None)?;
+                    writer.delete(vec![0xff, 3])?;
+                    writer.commit(WriteOptions::buffered())?;
+                    assert_eq!(reader.get(key)?.as_deref(), Some(value));
+                }
+                rows.push((key[1], value[0]));
+                Ok(std::ops::ControlFlow::Continue(rows))
+            },
+        )?;
+        let count = reader.count_scan(&query)?;
+        let reverse = query
+            .clone()
+            .end_key(Bytes::from_static(b"\xff\x04"))
+            .reverse();
+        let digits = reader.try_fold_scan::<_, cntryl_midge::MidgeError>(
+            &reverse,
+            0,
+            |digits, _, value| Ok(std::ops::ControlFlow::Continue(digits * 10 + value[0])),
+        )?;
+
+        // Assert
+        assert_eq!(forward, [(0, 0), (3, 8)]);
+        assert_eq!(count, 2);
+        assert_eq!(reader.count_scan(&reverse)?, 2);
+        assert_eq!(digits, 80);
+        assert_eq!(reader.count_scan(&query.limit(0))?, 0);
+        assert_eq!(
+            reader.count_scan(&Query::new().prefix(Bytes::from_static(b"\xff")))?,
+            4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn should_validate_explicit_bounds_before_applying_zero_limit_to_reductions() {
+        // Arrange
+        use cntryl_midge::{MidgeError, MidgeResult};
+        let engine = open_with_clock(Arc::new(ManualClock::new(0)));
+        let reader = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        let query = Query::new().start_key(Bytes::from_static(b"b")).limit(0);
+        let reversed = query.clone().end_key(Bytes::from_static(b"a"));
+
+        // Act
+        let empty: MidgeResult<_> =
+            reader.try_fold_scan(&query, 42, |_, _, _| panic!("zero limit"));
+        let invalid: MidgeResult<_> =
+            reader.try_fold_scan(&reversed, 42, |_, _, _| panic!("invalid bounds"));
+
+        // Assert
+        assert_eq!(empty.unwrap(), 42);
+        assert!(matches!(invalid, Err(MidgeError::InvalidArgument(_))));
+        assert!(matches!(
+            reader.count_scan(&reversed),
+            Err(MidgeError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
     fn should_match_expiration_given_resident_and_spilled_transaction_paths() {
         // Arrange
         let clock = Arc::new(ManualClock::new(60_000));

@@ -22,6 +22,38 @@ fn assert_ordered(name: &str, summary: &LatencySummary) {
 }
 
 #[test]
+fn should_record_one_scan_per_reduction_when_the_scan_opens() -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let engine = Engine::open(OpenOptions::in_memory().build()?)?;
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let invalid = Query::new()
+        .start_key(b"z".as_slice().into())
+        .end_key(b"a".as_slice().into());
+
+    // Act
+    assert!(tx.scan(&invalid).is_err());
+    assert!(tx.count_scan(&invalid).is_err());
+    assert_eq!(tx.count_scan(&Query::new())?, 0);
+    tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
+    let first = tx.try_fold_scan(
+        &Query::new(),
+        0,
+        |_, _, value| -> cntryl_midge::MidgeResult<_> {
+            Ok(std::ops::ControlFlow::Break(value.len()))
+        },
+    )?;
+
+    // Assert
+    assert_eq!(first, 5);
+    assert_populated(
+        "scan",
+        &engine.metrics().get_runtime_metrics()?.latency.scan,
+        2,
+    );
+    Ok(())
+}
+
+#[test]
 fn should_populate_every_exercised_histogram_given_local_workload_when_metrics_read() {
     // Arrange
     let dir = tempfile::tempdir().unwrap();
