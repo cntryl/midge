@@ -80,39 +80,31 @@ pub struct Transaction {
     runtime_transaction_guard: crate::runtime::RuntimeTransactionGuard,
 }
 
+/// Borrows the transaction's runtime handle instead of cloning it: the
+/// guard lives only inside `Transaction`, whose `Drop` unregisters the pin.
 struct SnapshotPinGuard {
-    runtime_handle: RuntimeHandle,
     snapshot_id: u64,
     active: bool,
 }
 
 impl SnapshotPinGuard {
     #[must_use]
-    fn new(runtime_handle: RuntimeHandle, snapshot_id: u64) -> Self {
+    fn new(snapshot_id: u64) -> Self {
         Self {
-            runtime_handle,
             snapshot_id,
             active: true,
         }
     }
 
-    fn unregister(&mut self) -> bool {
+    fn unregister(&mut self, runtime_handle: &RuntimeHandle) -> bool {
         if !self.active {
             return false;
         }
 
-        let _ = self
-            .runtime_handle
-            .unregister_snapshot_pin(self.snapshot_id);
-        self.runtime_handle.diagnostics.record_snapshot_unregister();
+        let _ = runtime_handle.unregister_snapshot_pin(self.snapshot_id);
+        runtime_handle.diagnostics.record_snapshot_unregister();
         self.active = false;
         true
-    }
-}
-
-impl Drop for SnapshotPinGuard {
-    fn drop(&mut self) {
-        let _ = self.unregister();
     }
 }
 
@@ -428,8 +420,9 @@ impl Transaction {
     /// Create a new transaction with the given ID and mode.
     pub(crate) fn new(init: TransactionInit) -> Self {
         let runtime_handle = init.runtime_handle;
+        let storage_budget = runtime_handle.storage_budget.clone();
         Self {
-            runtime_handle: runtime_handle.clone(),
+            runtime_handle,
             coordinator: init.coordinator,
             sequence_publisher: init.sequence_publisher,
             cf_id: init.cf_id,
@@ -441,7 +434,7 @@ impl Transaction {
                 init.memory_mode,
                 init.id,
             )
-            .with_storage_budget(runtime_handle.storage_budget.clone()),
+            .with_storage_budget(storage_budget),
             assertions: Vec::new(),
             assertion_charge: None,
             memory_pool: init.transaction_memory_pool,
@@ -450,7 +443,7 @@ impl Transaction {
             #[cfg(feature = "otel")]
             memory_mode: init.memory_mode,
             cloud_mode: init.cloud_mode,
-            snapshot_pin: SnapshotPinGuard::new(runtime_handle, init.id),
+            snapshot_pin: SnapshotPinGuard::new(init.id),
             runtime_transaction_guard: init.runtime_transaction_guard,
         }
     }
@@ -903,7 +896,7 @@ impl Transaction {
     }
 
     pub(crate) fn unregister_snapshot(&mut self) {
-        let _ = self.snapshot_pin.unregister();
+        let _ = self.snapshot_pin.unregister(&self.runtime_handle);
     }
 
     #[must_use]

@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+/// Per-transaction counters are readable only through the `internal-testing`
+/// diagnostics snapshot, so other builds skip their shared atomic updates.
+const COUNT_TRANSACTION_DIAGNOSTICS: bool = cfg!(any(test, feature = "internal-testing"));
+
 static TRANSACTION_COMMIT_TIMING_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRANSACTION_COMMIT_TIMINGS: OnceLock<SegQueue<TransactionCommitTimingSample>> =
     OnceLock::new();
@@ -381,27 +385,37 @@ impl RuntimeDiagnostics {
     }
 
     pub(crate) fn record_read_only_begin_tx(&self) {
-        self.read_only_begin_tx_count
-            .fetch_add(1, Ordering::Relaxed);
+        if COUNT_TRANSACTION_DIAGNOSTICS {
+            self.read_only_begin_tx_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_read_only_snapshot_cache_hit(&self) {
-        self.read_only_snapshot_cache_hits
-            .fetch_add(1, Ordering::Relaxed);
+        if COUNT_TRANSACTION_DIAGNOSTICS {
+            self.read_only_snapshot_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_read_only_snapshot_cache_miss(&self) {
-        self.read_only_snapshot_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
+        if COUNT_TRANSACTION_DIAGNOSTICS {
+            self.read_only_snapshot_cache_misses
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_snapshot_register(&self) {
-        self.snapshot_register_count.fetch_add(1, Ordering::Relaxed);
+        if COUNT_TRANSACTION_DIAGNOSTICS {
+            self.snapshot_register_count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_snapshot_unregister(&self) {
-        self.snapshot_unregister_count
-            .fetch_add(1, Ordering::Relaxed);
+        if COUNT_TRANSACTION_DIAGNOSTICS {
+            self.snapshot_unregister_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

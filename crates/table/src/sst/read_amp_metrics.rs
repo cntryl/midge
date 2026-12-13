@@ -62,12 +62,20 @@ impl ReadAmpMetrics {
     /// Automatically checks budget violations
     pub fn record_read(&self, ssts_touched: u64, l0_ssts_touched: u64, blocks_read: u64) {
         self.reads_total.fetch_add(1, Ordering::Relaxed);
-        self.ssts_touched_total
-            .fetch_add(ssts_touched, Ordering::Relaxed);
-        self.l0_ssts_touched_total
-            .fetch_add(l0_ssts_touched, Ordering::Relaxed);
-        self.blocks_read_total
-            .fetch_add(blocks_read, Ordering::Relaxed);
+        // A read a memtable decides adds zero everywhere else; skipping those
+        // adds keeps it from writing three more shared cache lines.
+        if ssts_touched != 0 {
+            self.ssts_touched_total
+                .fetch_add(ssts_touched, Ordering::Relaxed);
+        }
+        if l0_ssts_touched != 0 {
+            self.l0_ssts_touched_total
+                .fetch_add(l0_ssts_touched, Ordering::Relaxed);
+        }
+        if blocks_read != 0 {
+            self.blocks_read_total
+                .fetch_add(blocks_read, Ordering::Relaxed);
+        }
 
         // Check budget violations
         if ssts_touched > MAX_SSTS_PER_READ {

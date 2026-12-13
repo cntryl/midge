@@ -121,6 +121,9 @@ pub(crate) struct RuntimeLifecycle {
     pub(crate) state: AtomicU8,
     pub(crate) running: std::sync::atomic::AtomicBool,
     pub(crate) active_transactions: std::sync::atomic::AtomicUsize,
+    /// Threads inside a `wait_for_transactions*` call. The final release
+    /// takes `wait_lock` to notify only when this is nonzero.
+    transaction_waiters: std::sync::atomic::AtomicUsize,
     pub(crate) submission_gate: std::sync::RwLock<()>,
     pub(crate) wait_lock: std::sync::Mutex<()>,
     pub(crate) wait_cv: std::sync::Condvar,
@@ -135,6 +138,7 @@ impl RuntimeLifecycle {
             state: AtomicU8::new(RuntimeLifecycleState::Open as u8),
             running: std::sync::atomic::AtomicBool::new(false),
             active_transactions: std::sync::atomic::AtomicUsize::new(0),
+            transaction_waiters: std::sync::atomic::AtomicUsize::new(0),
             submission_gate: std::sync::RwLock::new(()),
             wait_lock: std::sync::Mutex::new(()),
             wait_cv: std::sync::Condvar::new(),
@@ -171,11 +175,15 @@ impl RuntimeLifecycle {
     }
 
     pub(crate) fn release(&self) {
-        if self.active_transactions.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Only the final release takes the wait mutex. A waiter either
-            // observes zero, or atomically releases this mutex when sleeping
-            // before we can acquire it and notify. Intermediate releases need
-            // no notification and never contend on the mutex.
+        // Only a final release with a registered waiter takes the wait mutex.
+        // Both sides use SeqCst: the waiter registers, then reads the count;
+        // this release writes the count, then reads the waiters. One of them
+        // sees the other. A waiter that reads zero never sleeps; otherwise
+        // this release sees it and notifies, and the waiter either reads zero
+        // under the mutex or has atomically released it to sleep.
+        if self.active_transactions.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.transaction_waiters.load(Ordering::SeqCst) != 0
+        {
             let _wait_guard = self
                 .wait_lock
                 .lock()
@@ -268,11 +276,12 @@ impl RuntimeLifecycle {
     }
 
     pub(crate) fn wait_for_transactions(&self) {
+        let _waiter = TransactionWaiter::register(&self.transaction_waiters);
         let mut guard = self
             .wait_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.active_transactions.load(Ordering::Acquire) != 0 {
+        while self.active_transactions.load(Ordering::SeqCst) != 0 {
             guard = self
                 .wait_cv
                 .wait(guard)
@@ -282,6 +291,7 @@ impl RuntimeLifecycle {
 
     pub(crate) fn wait_for_transactions_within(&self, timeout: Duration) -> bool {
         let started = std::time::Instant::now();
+        let _waiter = TransactionWaiter::register(&self.transaction_waiters);
         let mut guard = self
             .wait_lock
             .lock()
@@ -360,6 +370,23 @@ impl RuntimeTransactionGuard {
     }
 }
 
+/// Counts a thread waiting for active transactions to drain, from before its
+/// first check until it returns, so the final release knows to notify it.
+struct TransactionWaiter<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> TransactionWaiter<'a> {
+    fn register(waiters: &'a std::sync::atomic::AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for TransactionWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for RuntimeTransactionGuard {
     fn drop(&mut self) {
         self.release_application_hold();
@@ -395,6 +422,31 @@ mod tests {
         drop(last);
         lifecycle.begin_shutdown();
         lifecycle.wait_for_transactions();
+    }
+
+    #[test]
+    fn should_release_final_transaction_without_wait_mutex_when_no_one_waits() {
+        // Arrange
+        let lifecycle = Arc::new(RuntimeLifecycle::new());
+        let last = lifecycle.acquire().expect("last transaction");
+        let wait_guard = lifecycle.wait_lock.lock().unwrap();
+        let (completed, receiver) = std::sync::mpsc::channel();
+
+        // Act
+        let worker = std::thread::spawn(move || {
+            drop(last);
+            completed.send(()).expect("report release");
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(1));
+        drop(wait_guard);
+        worker.join().expect("release worker");
+
+        // Assert
+        assert!(
+            result.is_ok(),
+            "final release with no waiter took the global mutex"
+        );
+        assert_eq!(lifecycle.active_transaction_count(), 0);
     }
 
     #[test]
