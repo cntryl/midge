@@ -1067,7 +1067,7 @@ impl Transaction {
         &self,
         query: &Query,
         init: A,
-        mut step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+        step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
     ) -> Result<A, E>
     where
         E: From<MidgeError>,
@@ -1076,29 +1076,14 @@ impl Transaction {
         let handle = &self.runtime_handle;
         let result = match source {
             ScanSource::Iterator(rows) => rows.try_fold_rows(init, step)?,
-            ScanSource::Memtable(mut rows) => {
-                let mut state = init;
-                let mut remaining = query.limit;
-                while remaining != Some(0) {
-                    let Some((key, value)) = rows.next_for_fold() else {
-                        break;
-                    };
-                    // Cloud scans use the authorized iterator below. For a
-                    // local cursor the runtime may still be fenced by shutdown.
-                    handle.lifecycle.ensure_readable()?;
-                    match step(state, key, &value)? {
-                        ControlFlow::Continue(next) => state = next,
-                        ControlFlow::Break(done) => {
-                            state = done;
-                            break;
-                        }
-                    }
-                    if let Some(left) = &mut remaining {
-                        *left -= 1;
-                    }
-                }
-                state
-            }
+            // Cloud scans use the authorized iterator. For a local cursor the
+            // runtime may still be fenced by shutdown.
+            ScanSource::Memtable(rows) => rows.try_fold_visible(
+                query.limit,
+                init,
+                || handle.lifecycle.ensure_readable().map_err(E::from),
+                step,
+            )?,
         };
         handle.ensure_read_authority()?;
         Ok(result)

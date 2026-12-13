@@ -47,6 +47,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use parking_lot::{Mutex, RwLock};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 /// The SST entry type for a memtable version.
@@ -105,10 +106,39 @@ pub struct SingleSourceRows<'a> {
 impl SingleSourceRows<'_> {
     /// Borrow the stable key and retain just the value. The caller may run
     /// arbitrary code or trigger reclamation after the version guard drops.
-    pub fn next_for_fold(&mut self) -> Option<(&[u8], Bytes)> {
+    fn next_for_fold(&mut self) -> Option<(&[u8], Bytes)> {
         self.cursor.next_live(self.read_time_millis, |key, value| {
             (key.as_ref(), value.clone())
         })
+    }
+
+    /// Fold at most `limit` live rows in cursor order. `before_row` runs ahead
+    /// of each `step`, so the caller can refuse a row it may no longer expose.
+    /// The key and value slices are valid only during that call.
+    ///
+    /// # Errors
+    /// Returns the first error from `before_row` or `step`.
+    pub fn try_fold_visible<A, E>(
+        mut self,
+        limit: Option<usize>,
+        init: A,
+        mut before_row: impl FnMut() -> Result<(), E>,
+        mut step: impl FnMut(A, &[u8], &[u8]) -> Result<ControlFlow<A, A>, E>,
+    ) -> Result<A, E> {
+        let mut state = init;
+        let mut folded = 0;
+        while limit != Some(folded) {
+            let Some((key, value)) = self.next_for_fold() else {
+                break;
+            };
+            before_row()?;
+            match step(state, key, &value)? {
+                ControlFlow::Continue(next) => state = next,
+                ControlFlow::Break(done) => return Ok(done),
+            }
+            folded += 1;
+        }
+        Ok(state)
     }
 
     /// Count live keys without cloning either part of the row. The count is
