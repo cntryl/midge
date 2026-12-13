@@ -964,12 +964,17 @@ mod engine_ttl {
         // Act
         clock.set(12_000);
         let first = reader.scan(&query).unwrap().try_collect().unwrap();
+        let next = query.start_key(Bytes::from_static(b"p:d\0"));
+        let pending = reader.scan(&next).unwrap();
         let mut newer = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         newer.put(b"p:d1".to_vec(), b"new".to_vec(), None).unwrap();
+        newer
+            .put(b"p:e".to_vec(), b"replacement".to_vec(), None)
+            .unwrap();
         newer.delete_range(b"p:e".to_vec(), b"q:".to_vec()).unwrap();
         newer.commit(WriteOptions::buffered()).unwrap();
-        let next = query.start_key(Bytes::from_static(b"p:d\0"));
-        let second = reader.scan(&next).unwrap().try_collect().unwrap();
+        let second = pending.try_collect().unwrap();
+        let replay = reader.scan(&next).unwrap().try_collect().unwrap();
         let fresh = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
         let current = fresh.scan(&next).unwrap().try_collect().unwrap();
 
@@ -985,6 +990,7 @@ mod engine_ttl {
             second,
             [(Bytes::from_static(b"p:e"), Bytes::from_static(b"p:e"))]
         );
+        assert_eq!(replay, second);
         assert_eq!(
             current,
             [(Bytes::from_static(b"p:d1"), Bytes::from_static(b"new"))]
