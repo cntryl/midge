@@ -17,6 +17,11 @@ pub(super) fn receive_owned_compaction_completion(
         .recv_deadline(deadline)
         .expect("compaction completion notification");
     assert!(matches!(&completion, RuntimeMsg::CompactionComplete { .. }));
+    wait_for_owned_compaction_ticket(el, deadline);
+    completion
+}
+
+pub(super) fn wait_for_owned_compaction_ticket(el: &EventLoop, deadline: Instant) {
     assert_eq!(
         el.state.active_compactions.load(Ordering::Acquire),
         1,
@@ -32,7 +37,6 @@ pub(super) fn receive_owned_compaction_completion(
         );
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
     }
-    completion
 }
 
 #[test]
@@ -2893,17 +2897,17 @@ fn should_defer_column_family_drop_until_compaction_publication_finishes() {
 
 #[test]
 fn should_restore_deferred_column_family_drop_before_emergent_compaction_followup() {
-    // Arrange
-    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
-    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
-    event_loop.state.limits.l0_compaction_trigger = 2;
-    event_loop.state.limits.max_immutable_memtables = 0;
-    event_loop
-        .actors
-        .compaction_actor
-        .set_l0_file_count_threshold(2);
-    let cf_id = create_event_loop_test_column_family(&mut event_loop, "drop-before-followup");
+    // Arrange, Act, Assert
+    verify_deferred_drop_order(false);
+}
+
+#[test]
+fn should_keep_drop_deferred_when_compaction_notification_precedes_owned_ticket() {
+    // Arrange, Act, Assert
+    verify_deferred_drop_order(true);
+}
+
+fn launch_compaction_with_followup_debt(event_loop: &mut EventLoop, cf_id: u32) {
     let current_input = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
     for (name, key, sequence) in
         std::iter::once((current_input.clone(), b'a', 1_u64)).chain((2_u8..=5).map(|index| {
@@ -2918,7 +2922,7 @@ fn should_restore_deferred_column_family_drop_before_emergent_compaction_followu
         std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
             .expect("write input SST");
         add_event_loop_test_sst_metadata(
-            &mut event_loop,
+            event_loop,
             name,
             0,
             cf_id,
@@ -2933,6 +2937,25 @@ fn should_restore_deferred_column_family_drop_before_emergent_compaction_followu
     event_loop
         .launch_compaction(plan)
         .expect("launch compaction");
+}
+
+fn verify_deferred_drop_order(early_notification: bool) {
+    // Arrange
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    event_loop.state.limits.l0_compaction_trigger = 2;
+    event_loop.state.limits.max_immutable_memtables = 0;
+    event_loop
+        .actors
+        .compaction_actor
+        .set_l0_file_count_threshold(2);
+    let cf_id = create_event_loop_test_column_family(&mut event_loop, "drop-before-followup");
+    let (release, hold) = crossbeam::channel::bounded(1);
+    if early_notification {
+        event_loop.actors.compaction_actor.hold_after_notification = Some(hold);
+    }
+    launch_compaction_with_followup_debt(&mut event_loop, cf_id);
     let drop_request_id = 8_157;
     let drop_response =
         register_event_loop_test_response(&event_loop, drop_request_id, "TestRequest");
@@ -2952,9 +2975,14 @@ fn should_restore_deferred_column_family_drop_before_emergent_compaction_followu
         .defer_for(std::time::Duration::from_secs(30));
 
     // Act
-    let completion = worker_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("compaction worker must complete");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let completion = if early_notification {
+        worker_rx
+            .recv_deadline(deadline)
+            .expect("early notification")
+    } else {
+        receive_owned_compaction_completion(&event_loop, &worker_rx, deadline)
+    };
     assert!(matches!(
         completion,
         RuntimeMsg::CompactionComplete {
@@ -2963,6 +2991,17 @@ fn should_restore_deferred_column_family_drop_before_emergent_compaction_followu
         }
     ));
     event_loop.process_one(completion, &msg_rx);
+    if early_notification {
+        assert!(!event_loop.actors.compaction_actor.has_ready_compute());
+        assert_eq!(
+            event_loop.state.runtime_metrics_snapshot().compactions_run,
+            0
+        );
+        assert_one_deferred_publication_message(&event_loop);
+        assert!(drop_response.is_empty());
+        release.send(()).expect("release the owned result");
+        wait_for_owned_compaction_ticket(&event_loop, deadline);
+    }
     event_loop.run_request_fairness_slot();
 
     // Assert: four L0 files still qualify, but the waiting drop owns the next

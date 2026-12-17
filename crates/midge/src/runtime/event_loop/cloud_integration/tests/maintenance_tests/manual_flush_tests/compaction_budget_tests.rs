@@ -122,8 +122,12 @@ impl PhasedMetadataBackend {
         headers: Vec<(String, String)>,
         callback: CloudCallback,
     ) {
-        if key.starts_with("manifest/")
-            || (key.starts_with("metadata/") && key != COMMITTED_POINTER_KEY)
+        // A background mirror writes the same keys. Only the real publication
+        // worker may consume a phase-specific hold, including a pointer CAS.
+        let publisher = std::thread::current().name() == Some("midge-compaction-publish");
+        if publisher
+            && (key.starts_with("manifest/")
+                || (key.starts_with("metadata/") && key != COMMITTED_POINTER_KEY))
         {
             if let Some(hold) = self.hold.lock().unwrap().take() {
                 self.held_metadata_put(key, data, headers, &callback, hold);
@@ -135,7 +139,7 @@ impl PhasedMetadataBackend {
                 .eq_ignore_ascii_case("if-match")
                 .then(|| value.clone())
         });
-        let hold = if key == COMMITTED_POINTER_KEY && condition.is_some() {
+        let hold = if publisher && key == COMMITTED_POINTER_KEY && condition.is_some() {
             self.cas_hold.lock().unwrap().take()
         } else {
             None
@@ -531,7 +535,10 @@ impl BudgetFixture {
         observed
     }
 
-    fn committed_manifest(&self) -> MidgeResult<cntryl_midge_durability::metadata::Manifest> {
+    fn committed_manifest(&mut self) -> MidgeResult<cntryl_midge_durability::metadata::Manifest> {
+        // A strict cold read requires a stable committed pointer throughout hydration.
+        self.el
+            .drain_metadata_mirror_within(&OperationDeadline::from_budget(FIXTURE_WAIT))?;
         let directory = tempfile::tempdir()?;
         let store = self
             .lease
