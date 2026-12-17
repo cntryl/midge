@@ -201,22 +201,24 @@ impl CompactionActor {
         }
     }
 
+    #[cfg(test)]
     pub fn check_compaction(
         &mut self,
         state: &RuntimeState,
     ) -> MidgeResult<Option<CompactionPlan>> {
-        self.pick(state, true)
+        self.check_eligible_compaction(state, true, |_| true)
     }
     pub fn check_manual_compaction(
         &mut self,
         state: &RuntimeState,
     ) -> MidgeResult<Option<CompactionPlan>> {
-        self.pick(state, false)
+        self.check_eligible_compaction(state, false, |_| true)
     }
-    fn pick(
+    pub(crate) fn check_eligible_compaction(
         &mut self,
         state: &RuntimeState,
         background: bool,
+        eligible: impl Fn(u32) -> bool,
     ) -> MidgeResult<Option<CompactionPlan>> {
         let cursor_count = self.cursors.len();
         self.cursors
@@ -230,11 +232,7 @@ impl CompactionActor {
         self.selected = index;
         let slot = &mut self.slots[index];
         slot.last_scheduled_cf = self.last_scheduled_cf;
-        let picked = if background {
-            slot.check_compaction(state, &self.cursors)?
-        } else {
-            slot.check_manual_compaction(state, &self.cursors)?
-        };
+        let picked = slot.check_compaction_with_mode(state, &self.cursors, background, eligible)?;
         if let Some(plan) = &picked {
             self.last_scheduled_cf = Some(plan.cf_id);
         }

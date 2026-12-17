@@ -219,6 +219,11 @@ impl EventLoop {
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
                 return;
             }
+            if deadline.is_none() && !self.pipeline.compaction_retries.eligible(plan.cf_id) {
+                // A sibling failed while this automatic plan waited for its
+                // name. No worker owns it yet. Repick from the next live cut.
+                return;
+            }
             if !plan.input_files.iter().all(|name| {
                 self.state
                     .manifest
@@ -328,13 +333,15 @@ impl EventLoop {
             );
         }
 
-        let planned = if background_enabled && !manual {
-            self.actors.compaction_actor.check_compaction(&self.state)
-        } else {
-            self.actors
-                .compaction_actor
-                .check_manual_compaction(&self.state)
-        };
+        let planned = self.actors.compaction_actor.check_eligible_compaction(
+            &self.state,
+            background_enabled && !manual,
+            |cf_id| {
+                manual
+                    || (self.pipeline.compaction_retries.eligible(cf_id)
+                        && (background_enabled || self.state.has_critical_l0_debt(cf_id)))
+            },
+        );
         let Some(plan) = planned.inspect_err(|_| self.state.mark_persistence_anomaly())? else {
             return Ok(false);
         };
@@ -359,10 +366,15 @@ impl EventLoop {
     }
 
     pub(super) fn background_maintenance_timeout(&self) -> Duration {
-        self.pipeline
+        let periodic = self
+            .pipeline
             .background_compaction_schedule
             .remaining()
-            .unwrap_or(Duration::ZERO)
+            .unwrap_or(Duration::ZERO);
+        self.pipeline
+            .compaction_retries
+            .timeout()
+            .map_or(periodic, |retry| periodic.min(retry))
     }
 
     pub(super) fn run_background_compaction_maintenance_if_due(&mut self) {
@@ -373,9 +385,12 @@ impl EventLoop {
             return;
         }
 
-        self.pipeline
-            .background_compaction_schedule
-            .defer_for(BACKGROUND_COMPACTION_CHECK_INTERVAL);
+        self.pipeline.compaction_retries.consume_due();
+        if self.pipeline.background_compaction_schedule.is_ready() {
+            self.pipeline
+                .background_compaction_schedule
+                .defer_for(BACKGROUND_COMPACTION_CHECK_INTERVAL);
+        }
         match self.schedule_one_background_compaction_if_needed("periodic maintenance") {
             Ok(true) => tracing::debug!("Scheduled background compaction during maintenance"),
             Ok(false) => {}
@@ -703,6 +718,21 @@ impl CompactionCoordinator {
                 "compaction worker failed without an error".to_string(),
             )
         });
+        let pressure = matches!(
+            error,
+            MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
+        );
+        if pressure
+            && !repair
+            && !event_loop
+                .actors
+                .compaction_actor
+                .active_manual_compaction()
+        {
+            // Set this before releasing ownership. Flush draining below can
+            // synchronously dispatch a fresh cloud maintenance turn.
+            event_loop.pipeline.compaction_retries.defer(cf_id);
+        }
         tracing::warn!(
             %error,
             repair,
@@ -743,10 +773,7 @@ impl CompactionCoordinator {
                 .compaction_actor
                 .settle_compaction_error_reservation(hybrid.as_ref(), token, Some(&error));
         }
-        if matches!(
-            error,
-            MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
-        ) {
+        if pressure {
             // Report admission pressure before another accepted job or name
             // reservation can cause CompactAll to retry until its deadline.
             Self::fail_pending_compaction_waits(event_loop, &error);
@@ -1679,6 +1706,10 @@ impl CompactionCoordinator {
         event_loop: &mut EventLoop,
         pending: &PendingCompactionPublication,
     ) {
+        event_loop
+            .pipeline
+            .compaction_retries
+            .clear(pending.token.cf_id);
         if pending.move_sources.is_empty() {
             Self::record_compaction_metrics(event_loop, &pending.token.output_ssts);
         }

@@ -10,6 +10,7 @@ struct PressureFixture {
     el: EventLoop,
     worker: crossbeam::channel::Receiver<RuntimeMsg>,
     pool: ResourceBudget,
+    clock: Arc<RetryTime>,
 }
 
 impl PressureFixture {
@@ -22,6 +23,7 @@ impl PressureFixture {
         el.prune_cloud_wal_segments_covered_by_manifest();
         drain_prune_completion_for_test(el);
         assert!(!el.actors.cloud_coordinator.cloud_wal.acks().contains(81));
+        el.pipeline.background_compaction_schedule.defer();
         el.state.set_compaction_enabled(true);
         Ok(fixture)
     }
@@ -47,7 +49,24 @@ impl PressureFixture {
             .unwrap()
             .maintenance_memory()
             .unwrap();
-        Ok(Self { el, worker, pool })
+        let clock = Arc::new(RetryTime(Mutex::new(Instant::now())));
+        el.pipeline.background_compaction_schedule =
+            crate::runtime::retry_schedule::RetrySchedule::with_clock(
+                Duration::from_secs(30),
+                clock.clone(),
+            );
+        el.pipeline.background_compaction_schedule.defer();
+        el.pipeline.compaction_retries =
+            crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+                clock.clone(),
+                |ceiling| ceiling / 2,
+            );
+        Ok(Self {
+            el,
+            worker,
+            pool,
+            clock,
+        })
     }
 
     fn hold_pressure(&self) -> MidgeResult<ResourceReservation> {
@@ -158,17 +177,6 @@ impl RetryTime {
 }
 
 impl PressureFixture {
-    fn hold_time(&mut self) -> Arc<RetryTime> {
-        let clock = Arc::new(RetryTime(Mutex::new(Instant::now())));
-        self.el.pipeline.background_compaction_schedule =
-            crate::runtime::retry_schedule::RetrySchedule::with_clock(
-                Duration::from_secs(30),
-                clock.clone(),
-            );
-        self.el.pipeline.background_compaction_schedule.defer();
-        clock
-    }
-
     fn refuse_before_next_turn(&mut self) -> MidgeResult<u64> {
         let _pressure = self.hold_pressure()?;
         self.launch();
@@ -229,7 +237,6 @@ impl PressureFixture {
 fn should_respect_compaction_backoff_when_flush_publishes() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
 
     // Act
@@ -246,7 +253,6 @@ fn should_respect_compaction_backoff_when_flush_publishes() -> MidgeResult<()> {
 fn should_respect_compaction_backoff_when_cloud_maintenance_runs() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
 
     // Act
@@ -269,14 +275,13 @@ fn should_respect_compaction_backoff_when_cloud_maintenance_runs() -> MidgeResul
 fn should_resume_compaction_when_retry_deadline_expires() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
-    clock.advance(Duration::from_millis(499));
+    fixture.clock.advance(Duration::from_millis(499));
     fixture.el.run_background_compaction_maintenance_if_due();
     fixture.assert_idle(next);
 
     // Act
-    clock.advance(Duration::from_millis(1));
+    fixture.clock.advance(Duration::from_millis(1));
     fixture.el.run_background_compaction_maintenance_if_due();
     fixture.el.run_background_compaction_maintenance_if_due();
 
@@ -298,7 +303,6 @@ fn should_resume_compaction_when_retry_deadline_expires() -> MidgeResult<()> {
 fn should_increase_compaction_backoff_when_pressure_persists() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let clock = fixture.hold_time();
     let _pressure = fixture.hold_pressure()?;
     let start = fixture.el.next_sst_name(0)?;
     fixture.launch();
@@ -306,17 +310,25 @@ fn should_increase_compaction_backoff_when_pressure_persists() -> MidgeResult<()
     // Act: midpoint jitter, including both ends of the 31-second window.
     for delay in [500, 1000, 2000, 4000, 8000, 15000] {
         fixture.finish_refusal();
-        let wait = Duration::from_millis(delay);
+        let mut wait = Duration::from_millis(delay);
+        let wake = fixture.el.background_maintenance_timeout();
+        if wake < wait {
+            // The regular 30s check falls just before the last retry.
+            fixture.clock.advance(wake);
+            fixture.el.run_background_compaction_maintenance_if_due();
+            assert!(!fixture.el.compaction_compute_owned());
+            wait -= wake;
+        }
         assert_eq!(fixture.el.background_maintenance_timeout(), wait);
-        clock.advance(wait - Duration::from_millis(1));
+        fixture.clock.advance(wait - Duration::from_millis(1));
         assert_eq!(fixture.el.schedule_cloud_maintenance(), None);
-        clock.advance(Duration::from_millis(1));
+        fixture.clock.advance(Duration::from_millis(1));
         fixture.el.run_background_compaction_maintenance_if_due();
     }
 
     // Assert
     fixture.finish_refusal();
-    clock.advance(Duration::from_millis(500));
+    fixture.clock.advance(Duration::from_millis(500));
     fixture.el.run_background_compaction_maintenance_if_due();
     fixture.assert_idle(start + 7);
     assert_eq!(
@@ -330,9 +342,8 @@ fn should_increase_compaction_backoff_when_pressure_persists() -> MidgeResult<()
 fn should_reset_compaction_backoff_when_publication_succeeds() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let clock = fixture.hold_time();
     fixture.refuse_before_next_turn()?;
-    clock.advance(Duration::from_millis(500));
+    fixture.clock.advance(Duration::from_millis(500));
     fixture.launch();
     fixture.publish();
     fixture.el.state.set_compaction_enabled(false);
@@ -342,7 +353,7 @@ fn should_reset_compaction_backoff_when_publication_succeeds() -> MidgeResult<()
     // Act
     fixture.el.state.set_compaction_enabled(true);
     let next = fixture.refuse_before_next_turn()?;
-    clock.advance(Duration::from_millis(500));
+    fixture.clock.advance(Duration::from_millis(500));
     fixture.el.run_background_compaction_maintenance_if_due();
 
     // Assert
@@ -355,7 +366,6 @@ fn should_reset_compaction_backoff_when_publication_succeeds() -> MidgeResult<()
 fn should_schedule_other_families_when_one_compaction_is_deferred() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
     let other = *fixture
         .el
@@ -394,7 +404,6 @@ fn should_schedule_other_families_when_one_compaction_is_deferred() -> MidgeResu
 fn should_preserve_cloud_maintenance_progress_when_compaction_is_deferred() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::with_retirement(4)?;
-    let _clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
 
     // Act
@@ -422,7 +431,6 @@ fn should_preserve_cloud_maintenance_progress_when_compaction_is_deferred() -> M
 fn should_return_manual_admission_error_when_automatic_compaction_is_deferred() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
     let _pressure = fixture.hold_pressure()?;
     let response = fixture.el.routing.router.register(91_602, "CompactAll");
@@ -447,10 +455,9 @@ fn should_return_manual_admission_error_when_automatic_compaction_is_deferred() 
 fn should_consume_retry_wake_once_when_compaction_becomes_ineligible() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let clock = fixture.hold_time();
     let next = fixture.refuse_before_next_turn()?;
     fixture.el.state.set_compaction_enabled(false);
-    clock.advance(Duration::from_millis(500));
+    fixture.clock.advance(Duration::from_millis(500));
     assert_eq!(fixture.el.background_maintenance_timeout(), Duration::ZERO);
 
     // Act
@@ -466,7 +473,6 @@ fn should_consume_retry_wake_once_when_compaction_becomes_ineligible() -> MidgeR
 fn should_defer_critical_l0_recovery_when_background_compaction_is_disabled() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     fixture.el.state.limits.l0_compaction_trigger = 3;
     fixture.el.state.limits.max_immutable_memtables = 0;
     fixture.el.state.set_compaction_enabled(false);
@@ -488,7 +494,6 @@ fn should_defer_stalled_compute_but_keep_non_resource_errors_eligible() -> Midge
     ] {
         // Arrange
         let mut fixture = PressureFixture::new(4)?;
-        let _clock = fixture.hold_time();
         let el = &mut fixture.el;
         let inputs: Vec<_> = el
             .state
@@ -528,7 +533,6 @@ fn should_defer_stalled_compute_but_keep_non_resource_errors_eligible() -> Midge
 fn should_recheck_automatic_admission_when_reserved_name_becomes_ready() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let _clock = fixture.hold_time();
     let el = &mut fixture.el;
     let plan = el
         .actors
@@ -545,5 +549,36 @@ fn should_recheck_automatic_admission_when_reserved_name_becomes_ready() -> Midg
 
     // Assert
     fixture.assert_idle(next);
+    Ok(())
+}
+
+#[test]
+fn should_keep_growing_retry_ceiling_when_jitter_samples_zero() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = PressureFixture::new(4)?;
+    fixture.el.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            fixture.clock.clone(),
+            |ceiling| {
+                if ceiling == Duration::from_secs(1) {
+                    Duration::ZERO
+                } else {
+                    ceiling
+                }
+            },
+        );
+    fixture.refuse_before_next_turn()?;
+
+    // Act
+    fixture.clock.advance(Duration::from_millis(9));
+    assert_eq!(fixture.el.schedule_cloud_maintenance(), None);
+    fixture.clock.advance(Duration::from_millis(1));
+    fixture.refuse_before_next_turn()?;
+
+    // Assert
+    assert_eq!(
+        fixture.el.background_maintenance_timeout(),
+        Duration::from_secs(2)
+    );
     Ok(())
 }

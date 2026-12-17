@@ -608,27 +608,12 @@ impl CompactionJobActor {
         self.sst_factory.open(path)
     }
 
-    pub(super) fn check_compaction(
-        &mut self,
-        state: &RuntimeState,
-        cursors: &crate::compaction::strategy::CompactionCursors,
-    ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
-        self.check_compaction_with_mode(state, cursors, true)
-    }
-
-    pub(super) fn check_manual_compaction(
-        &mut self,
-        state: &RuntimeState,
-        cursors: &crate::compaction::strategy::CompactionCursors,
-    ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
-        self.check_compaction_with_mode(state, cursors, false)
-    }
-
     fn check_compaction_with_mode(
         &mut self,
         state: &RuntimeState,
         cursors: &crate::compaction::strategy::CompactionCursors,
         respect_background_enabled: bool,
+        eligible: impl Fn(u32) -> bool,
     ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
         // If compaction is disabled via runtime configuration, skip checks
         if respect_background_enabled && !state.compaction_enabled() {
@@ -656,7 +641,8 @@ impl CompactionJobActor {
             "Compaction check"
         );
 
-        let cf_ids = self.round_robin_cf_ids(state);
+        let mut cf_ids = self.round_robin_cf_ids(state);
+        cf_ids.retain(|&cf_id| eligible(cf_id));
 
         // Any promotion into or out of a defective level depends on its key
         // order. Heal complete-bound overlap first, even when underfull.
@@ -983,6 +969,10 @@ impl CompactionJobActor {
 
     pub(crate) fn active_same_level_repair(&self) -> bool {
         matches!(self.active_operation, ActiveCompactionOperation::Repair)
+    }
+
+    pub(crate) fn active_manual_compaction(&self) -> bool {
+        self.active_manual_deadline.is_some()
     }
 
     pub(crate) fn active_trivial_move(&self) -> bool {
