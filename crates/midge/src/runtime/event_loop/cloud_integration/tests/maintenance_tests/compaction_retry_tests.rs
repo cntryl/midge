@@ -589,10 +589,7 @@ fn should_keep_growing_retry_ceiling_when_jitter_samples_zero() -> MidgeResult<(
     Ok(())
 }
 
-#[test]
-fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeResult<()> {
-    // Arrange
-    let mut fixture = PressureFixture::new(4)?;
+fn capture_compaction_log(work: impl FnOnce() -> MidgeResult<()>) -> MidgeResult<String> {
     let capture = tempfile::NamedTempFile::new()?;
     let log = capture.reopen()?;
     // Other tests can register these callsites on threads without a
@@ -603,9 +600,54 @@ fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeRes
         .without_time()
         .with_writer(move || log.try_clone().unwrap())
         .finish();
+    tracing::subscriber::with_default(subscriber, work)?;
+    Ok(std::fs::read_to_string(capture.path())?)
+}
+
+#[test]
+fn should_report_compaction_capacity_once_when_upload_cannot_fit_an_idle_pool() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = PressureFixture::new(4)?;
+    let target = crate::compaction::DEFAULT_TARGET_SST_SIZE;
+    let capacity = fixture.pool.limit();
 
     // Act
-    tracing::subscriber::with_default(subscriber, || -> MidgeResult<()> {
+    let logs = capture_compaction_log(|| {
+        // Begin with temporary contention. The first configuration problem
+        // must be visible even inside the normal warning interval.
+        let sibling = fixture.hold_pressure()?;
+        fixture.launch();
+        fixture.finish_refusal();
+        drop(sibling);
+        fixture.el.actors.compaction_actor.set_execution_limits(target, 240 * 1024);
+        for seconds in [1, 30, 30] {
+            fixture.clock.advance(Duration::from_secs(seconds));
+            fixture.launch();
+            fixture.finish_refusal();
+        }
+        fixture.el.actors.compaction_actor.set_execution_limits(target, capacity);
+        fixture.clock.advance(Duration::from_secs(30));
+        fixture.launch();
+        fixture.publish();
+        Ok(())
+    })?;
+
+    // Assert
+    let reports: Vec<_> = logs.lines().filter(|line| line.contains("exceeds idle capacity")).collect();
+    assert_eq!(reports.len(), 1, "{logs}");
+    assert!(reports[0].contains("failure_count=2"));
+    assert!(reports[0].contains("245760"));
+    assert!(logs.lines().any(|line| line.contains("compaction recovered") && line.contains("failure_count=4")));
+    Ok(())
+}
+
+#[test]
+fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = PressureFixture::new(4)?;
+
+    // Act
+    let logs = capture_compaction_log(|| {
         let held = fixture.hold_pressure()?;
         for seconds in [0, 1, 2, 4, 8, 15] {
             fixture.clock.advance(Duration::from_secs(seconds));
@@ -620,7 +662,6 @@ fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeRes
     })?;
 
     // Assert
-    let logs = std::fs::read_to_string(capture.path())?;
     let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     for (warning, count, delay) in [(warnings[0], 1, 500), (warnings[1], 6, 15_000)] {
@@ -628,6 +669,8 @@ fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeRes
         assert!(warning.contains(&format!("failure_count={count}")));
         assert!(warning.contains(&format!("retry_delay_ms={delay}")));
         assert!(warning.contains("maintenance_used_bytes="));
+        assert!(warning.contains("maintenance_owners=") && warning.contains("other maintenance"), "{warning}");
+        assert!(!warning.contains("exceeds idle capacity"));
         assert!(warning.contains(&format!("maintenance_limit_bytes={}", fixture.pool.limit())));
     }
     let recovery = logs
