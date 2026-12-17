@@ -351,7 +351,7 @@ fn should_rollback_immutable_upload_when_any_maintenance_pool_refuses() -> Midge
         assert!(matches!(result, Err(MidgeError::ResourceLimit(reason))
             if reason.starts_with("immutable file upload and readback")));
         assert_eq!(pools.map(ResourceBudget::used), before);
-        assert!(backend.get_uploads().is_empty());
+        assert_eq!(backend.get_uploads(), [] as [(String, u64); 0]);
     }
     Ok(())
 }

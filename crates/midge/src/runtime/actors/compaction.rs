@@ -853,6 +853,9 @@ impl CompactionJobActor {
             return;
         }
         match self.retained_output_bytes(Path::new(OUTPUT_DIR)) {
+            // Verified empty scratch only needs to release its staging token.
+            // No new generation is resident alongside the inputs.
+            Ok(0) => hybrid.abort(token),
             Ok(bytes) => hybrid.retain_inputs(token, &[bytes]),
             Err(error) => {
                 // An unreadable directory cannot prove cleanup. Leaving the
@@ -1552,14 +1555,9 @@ impl CompactionJobActor {
                 let (output_ssts, error) = match result {
                     Ok(v) => (v, None),
                     Err(e) => {
+                        // The loop reports the owned error once, with the
+                        // family retry history and current maintenance usage.
                         cntryl_midge_core::telemetry::spans::record_failure(&job_span, &e);
-                        tracing::warn!(
-                            component = "compaction",
-                            job_id = job_id,
-                            error = %e,
-                            input_files = ?input_files,
-                            "compaction worker aborted or failed"
-                        );
                         (Vec::new(), Some(e))
                     }
                 };

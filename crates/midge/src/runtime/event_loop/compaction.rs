@@ -731,17 +731,18 @@ impl CompactionCoordinator {
         {
             // Set this before releasing ownership. Flush draining below can
             // synchronously dispatch a fresh cloud maintenance turn.
-            event_loop.pipeline.compaction_retries.defer(cf_id);
+            event_loop.defer_automatic_compaction(cf_id, target_level, input_ssts.len(), &error);
+        } else {
+            tracing::warn!(
+                %error,
+                repair,
+                cf_id,
+                target_level,
+                input_count = input_ssts.len(),
+                output_count = output_ssts.len(),
+                "compaction worker failed or aborted; leaving manifest unchanged"
+            );
         }
-        tracing::warn!(
-            %error,
-            repair,
-            cf_id,
-            target_level,
-            input_count = input_ssts.len(),
-            output_count = output_ssts.len(),
-            "compaction worker failed or aborted; leaving manifest unchanged"
-        );
         Self::defer_failed_repair_retry(event_loop, repair, "worker");
         // Partitions uploaded before the failure are named by a reserved,
         // never-reused generation and referenced by no manifest or
@@ -1709,7 +1710,7 @@ impl CompactionCoordinator {
         event_loop
             .pipeline
             .compaction_retries
-            .clear(pending.token.cf_id);
+            .published(pending.token.cf_id, pending.token.target_level);
         if pending.move_sources.is_empty() {
             Self::record_compaction_metrics(event_loop, &pending.token.output_ssts);
         }

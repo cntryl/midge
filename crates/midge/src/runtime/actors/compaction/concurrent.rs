@@ -181,14 +181,12 @@ impl CompactionActor {
     pub(in crate::runtime) fn shared_memory_usage(&self) -> (usize, usize) {
         (self.memory.used(), self.memory.peak())
     }
-    #[cfg(test)]
     pub(in crate::runtime) fn cursor_memory_usage(&self) -> usize {
         self.cursors
             .values()
             .map(|cursor| cursor.reservation.bytes())
             .sum()
     }
-    #[cfg(all(test, feature = "failpoints"))]
     pub(in crate::runtime) fn shared_memory_budget(&self) -> ResourceBudget {
         self.memory.clone()
     }

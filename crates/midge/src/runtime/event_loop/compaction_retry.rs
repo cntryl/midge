@@ -1,16 +1,21 @@
 //! Admission pressure belongs to a family, independent of the periodic picker.
+use super::EventLoop;
 use crate::runtime::retry_schedule::{RetryClock, RetrySchedule, SystemRetryClock};
+use cntryl_midge_core::common::MidgeError;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const INITIAL_CEILING: Duration = Duration::from_secs(1);
 const MAX_CEILING: Duration = Duration::from_secs(30);
 const MIN_DELAY: Duration = Duration::from_millis(10);
+const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 struct FamilyRetry {
     wake: RetrySchedule,
     ceiling: Duration,
+    failures: u64,
+    last_warning: Option<Instant>,
 }
 
 pub(super) struct CompactionRetryState {
@@ -36,7 +41,7 @@ impl CompactionRetryState {
         }
     }
 
-    pub(super) fn defer(&mut self, cf_id: u32) {
+    fn defer(&mut self, cf_id: u32) -> Option<(u64, Duration)> {
         let retry = self
             .families
             .entry(cf_id)
@@ -44,10 +49,21 @@ impl CompactionRetryState {
             .or_insert_with(|| FamilyRetry {
                 wake: RetrySchedule::with_clock(INITIAL_CEILING, Arc::clone(&self.clock)),
                 ceiling: INITIAL_CEILING,
+                failures: 0,
+                last_warning: None,
             });
-        retry
-            .wake
-            .defer_for((self.sample)(retry.ceiling).max(MIN_DELAY));
+        let delay = (self.sample)(retry.ceiling).max(MIN_DELAY);
+        retry.wake.defer_for(delay);
+        retry.failures = retry.failures.saturating_add(1);
+        let now = self.clock.now();
+        if retry
+            .last_warning
+            .is_some_and(|last| now.duration_since(last) < REPORT_INTERVAL)
+        {
+            return None;
+        }
+        retry.last_warning = Some(now);
+        Some((retry.failures, delay))
     }
 
     pub(super) fn eligible(&self, cf_id: u32) -> bool {
@@ -75,5 +91,55 @@ impl CompactionRetryState {
 
     pub(super) fn clear(&mut self, cf_id: u32) {
         self.families.remove(&cf_id);
+    }
+
+    pub(super) fn published(&mut self, cf_id: u32, target_level: u32) {
+        if let Some(retry) = self.families.remove(&cf_id) {
+            tracing::info!(
+                cf_id,
+                target_level,
+                failure_count = retry.failures,
+                "automatic compaction recovered after resource pressure"
+            );
+        }
+    }
+}
+
+impl EventLoop {
+    pub(super) fn defer_automatic_compaction(
+        &mut self,
+        cf_id: u32,
+        target_level: u32,
+        input_count: usize,
+        error: &MidgeError,
+    ) {
+        let Some((failure_count, delay)) = self.pipeline.compaction_retries.defer(cf_id) else {
+            return;
+        };
+        let actor = &self.actors.compaction_actor;
+        let compute = actor.shared_memory_budget();
+        let maintenance = self
+            .actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .and_then(|storage| storage.maintenance_memory());
+        let pool = maintenance.as_ref().unwrap_or(&compute);
+        tracing::warn!(
+            %error,
+            cf_id,
+            target_level,
+            input_count,
+            failure_count,
+            retry_delay_ms = delay.as_millis(),
+            maintenance_used_bytes = pool.used(),
+            maintenance_limit_bytes = pool.limit(),
+            maintenance_peak_bytes = pool.peak(),
+            compaction_used_bytes = compute.used(),
+            cursor_bytes = actor.cursor_memory_usage(),
+            active_compactions = actor.active_count(),
+            flush_inflight = self.actors.flush_actor.is_inflight(),
+            "deferring automatic compaction under resource pressure"
+        );
     }
 }

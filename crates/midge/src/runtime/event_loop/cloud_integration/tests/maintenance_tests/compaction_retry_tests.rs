@@ -105,7 +105,7 @@ impl PressureFixture {
         else {
             panic!("expected failed L0 merge")
         };
-        assert!(output_ssts.is_empty());
+        assert_eq!(output_ssts, &Vec::<String>::new());
         assert_eq!(input_ssts.len(), self.el.state.manifest.files.len());
         assert!(input_ssts
             .iter()
@@ -323,7 +323,9 @@ fn should_increase_compaction_backoff_when_pressure_persists() -> MidgeResult<()
             wait -= wake;
         }
         assert_eq!(fixture.el.background_maintenance_timeout(), wait);
-        fixture.clock.advance(wait - Duration::from_millis(1));
+        fixture
+            .clock
+            .advance(wait.checked_sub(Duration::from_millis(1)).unwrap());
         assert_eq!(fixture.el.schedule_cloud_maintenance(), None);
         fixture.clock.advance(Duration::from_millis(1));
         fixture.el.run_background_compaction_maintenance_if_due();
@@ -583,5 +585,102 @@ fn should_keep_growing_retry_ceiling_when_jitter_samples_zero() -> MidgeResult<(
         fixture.el.background_maintenance_timeout(),
         Duration::from_secs(2)
     );
+    Ok(())
+}
+
+#[test]
+fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = PressureFixture::new(4)?;
+    let capture = tempfile::NamedTempFile::new()?;
+    let log = capture.reopen()?;
+    // Other tests can register these callsites on threads without a
+    // subscriber. Keep tracing's interest cache aware of both dispatches.
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || log.try_clone().unwrap())
+        .finish();
+
+    // Act
+    tracing::subscriber::with_default(subscriber, || -> MidgeResult<()> {
+        let held = fixture.hold_pressure()?;
+        for seconds in [0, 1, 2, 4, 8, 15] {
+            fixture.clock.advance(Duration::from_secs(seconds));
+            fixture.launch();
+            fixture.finish_refusal();
+        }
+        drop(held);
+        fixture.clock.advance(Duration::from_secs(15));
+        fixture.launch();
+        fixture.publish();
+        Ok(())
+    })?;
+
+    // Assert
+    let logs = std::fs::read_to_string(capture.path())?;
+    let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for (warning, count, delay) in [(warnings[0], 1, 500), (warnings[1], 6, 15_000)] {
+        assert!(warning.contains("cf_id=0") && warning.contains("target_level=1"));
+        assert!(warning.contains(&format!("failure_count={count}")));
+        assert!(warning.contains(&format!("retry_delay_ms={delay}")));
+        assert!(warning.contains("maintenance_used_bytes="));
+        assert!(warning.contains(&format!("maintenance_limit_bytes={}", fixture.pool.limit())));
+    }
+    let recovery = logs
+        .lines()
+        .filter(|line| line.contains("compaction recovered"))
+        .collect::<Vec<_>>();
+    assert_eq!(recovery.len(), 1);
+    assert!(recovery[0].contains("failure_count=6"));
+    Ok(())
+}
+
+#[test]
+fn should_wake_for_remaining_family_when_earliest_compaction_retry_is_dropped() -> MidgeResult<()> {
+    // Arrange
+    let mut el = crate::runtime::event_loop::tests::create_test_local_event_loop()?;
+    let other = el
+        .actors
+        .manifest_actor
+        .create_column_family(&mut el.state, "drop-retry")?;
+    let clock = Arc::new(RetryTime(Mutex::new(Instant::now())));
+    el.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            clock.clone(),
+            |ceiling| ceiling / 2,
+        );
+    let pressure = MidgeError::WriteStall("staging pressure".into());
+    el.defer_automatic_compaction(other, 1, 4, &pressure);
+    clock.advance(Duration::from_millis(200));
+    el.defer_automatic_compaction(0, 1, 4, &pressure);
+    assert_eq!(
+        el.background_maintenance_timeout(),
+        Duration::from_millis(300)
+    );
+    let response = el.routing.router.register(91_604, "DropColumnFamily");
+
+    // Act
+    crate::runtime::event_loop::manifest::ManifestCoordinator::drop_column_family(
+        &mut el,
+        &crossbeam::channel::never(),
+        91_604,
+        other,
+        false,
+    );
+
+    // Assert
+    let result = response.recv_timeout(WAIT).unwrap();
+    assert!(matches!(result, RuntimeResponse::Ok { .. }), "{result:?}");
+    assert!(el.state.get_cf(other).is_none());
+    assert_eq!(
+        el.background_maintenance_timeout(),
+        Duration::from_millis(500)
+    );
+    clock.advance(Duration::from_millis(500));
+    assert!(el.has_actionable_work());
+    assert_eq!(el.idle_progress_timeout(), Some(Duration::ZERO));
     Ok(())
 }
