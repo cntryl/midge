@@ -93,10 +93,11 @@ impl HybridStorage {
             self.callback_timeout,
             &deadline,
         )?;
+        let budget = budget.clone().with_owner("immutable upload and readback");
         if size >= (crate::FILE_UPLOAD_PART_BYTES as u64).saturating_mul(2)
             && self.stores.sst.supports_file_upload()
         {
-            return self.publish_streaming_file(source, budget, deadline);
+            return self.publish_streaming_file(source, &budget, deadline);
         }
         let length = usize::try_from(size).map_err(|_| {
             MidgeError::ResourceLimit("immutable upload size exceeds address space".into())
@@ -107,7 +108,7 @@ impl HybridStorage {
         let admission = PublicationAdmission {
             deadline,
             memory: Arc::new(
-                budget.reserve(
+                budget.reserve_with_capacity_check(
                     length
                         .saturating_mul(self.publication_copies())
                         .saturating_add(FIXED_WORKSPACE),

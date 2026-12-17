@@ -194,6 +194,7 @@ pub(super) fn catalog_budget(storage: &HybridStorage) -> ResourceBudget {
     // Standalone callers also need one shared pool, even before runtime setup.
     storage
         .configure_maintenance_memory(crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT)
+        .with_owner("WAL catalog")
         .with_contention_errors()
 }
 

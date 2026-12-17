@@ -427,6 +427,7 @@ impl HybridStorage {
             .write()
             .get_or_insert_with(|| {
                 cntryl_midge_core::common::resource_budget::ResourceBudget::new(limit)
+                    .with_owner("other maintenance")
             })
             .clone()
     }
@@ -436,7 +437,10 @@ impl HybridStorage {
         &self,
         pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
-        let _ = self.maintenance_memory.write().get_or_insert(pool);
+        let _ = self
+            .maintenance_memory
+            .write()
+            .get_or_insert_with(|| pool.with_owner("other maintenance"));
     }
 
     /// Select the steady-state ledger after startup has joined its recovery workers.
@@ -445,7 +449,7 @@ impl HybridStorage {
         &self,
         pool: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
-        *self.maintenance_memory.write() = Some(pool);
+        *self.maintenance_memory.write() = Some(pool.with_owner("other maintenance"));
     }
 
     pub fn maintenance_memory(
