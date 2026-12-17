@@ -3,6 +3,7 @@ use crate::runtime::event_loop::compaction::CompactionCoordinator;
 use cntryl_midge_core::io::FsError;
 
 mod compaction_notification_tests;
+mod compaction_retry_tests;
 mod manual_flush_tests;
 mod quantum_tests;
 mod wake_tests;

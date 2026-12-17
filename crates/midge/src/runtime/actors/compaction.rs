@@ -45,6 +45,13 @@ mod jobs;
 mod pool;
 pub use concurrent::CompactionActor;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionMode {
+    Background,
+    Critical,
+    Manual,
+}
+
 /// A finished compaction partition, summarized where it was written.
 ///
 /// Filesystem writers supply the finalized bounds and CRC. Capability fallback
@@ -608,30 +615,15 @@ impl CompactionJobActor {
         self.sst_factory.open(path)
     }
 
-    pub(super) fn check_compaction(
-        &mut self,
-        state: &RuntimeState,
-        cursors: &crate::compaction::strategy::CompactionCursors,
-    ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
-        self.check_compaction_with_mode(state, cursors, true)
-    }
-
-    pub(super) fn check_manual_compaction(
-        &mut self,
-        state: &RuntimeState,
-        cursors: &crate::compaction::strategy::CompactionCursors,
-    ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
-        self.check_compaction_with_mode(state, cursors, false)
-    }
-
     fn check_compaction_with_mode(
         &mut self,
         state: &RuntimeState,
         cursors: &crate::compaction::strategy::CompactionCursors,
-        respect_background_enabled: bool,
+        mode: CompactionMode,
+        eligible: impl Fn(u32) -> bool,
     ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
         // If compaction is disabled via runtime configuration, skip checks
-        if respect_background_enabled && !state.compaction_enabled() {
+        if mode == CompactionMode::Background && !state.compaction_enabled() {
             tracing::debug!("compaction disabled in runtime state");
             return Ok(None);
         }
@@ -656,7 +648,8 @@ impl CompactionJobActor {
             "Compaction check"
         );
 
-        let cf_ids = self.round_robin_cf_ids(state);
+        let mut cf_ids = self.round_robin_cf_ids(state);
+        cf_ids.retain(|&cf_id| eligible(cf_id));
 
         // Any promotion into or out of a defective level depends on its key
         // order. Heal complete-bound overlap first, even when underfull.
@@ -669,6 +662,12 @@ impl CompactionJobActor {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
+        }
+
+        // Critical recovery still honors the global repair pass above.
+        // Ordinary work in noncritical families remains disabled.
+        if mode == CompactionMode::Critical {
+            cf_ids.retain(|&cf_id| state.has_critical_l0_debt(cf_id));
         }
 
         // Critical L0 debt always wins the global worker, but rotates across
@@ -715,7 +714,7 @@ impl CompactionJobActor {
         // Manual compaction drains every L0 generation. Background work keeps
         // the configured soft threshold but is still pre-empted by critical
         // debt above.
-        let force_l0 = !respect_background_enabled;
+        let force_l0 = mode != CompactionMode::Background;
         for cf_id in &cf_ids {
             if let Some(plan) =
                 self.compactor
@@ -727,7 +726,7 @@ impl CompactionJobActor {
             }
         }
 
-        if !respect_background_enabled {
+        if force_l0 {
             if self.jobs.active_count() > 0 {
                 return Ok(None);
             }
@@ -867,6 +866,9 @@ impl CompactionJobActor {
             return;
         }
         match self.retained_output_bytes(Path::new(OUTPUT_DIR)) {
+            // Verified empty scratch only needs to release its staging token.
+            // No new generation is resident alongside the inputs.
+            Ok(0) => hybrid.abort(token),
             Ok(bytes) => hybrid.retain_inputs(token, &[bytes]),
             Err(error) => {
                 // An unreadable directory cannot prove cleanup. Leaving the
@@ -983,6 +985,10 @@ impl CompactionJobActor {
 
     pub(crate) fn active_same_level_repair(&self) -> bool {
         matches!(self.active_operation, ActiveCompactionOperation::Repair)
+    }
+
+    pub(crate) fn active_manual_compaction(&self) -> bool {
+        self.active_manual_deadline.is_some()
     }
 
     pub(crate) fn active_trivial_move(&self) -> bool {
@@ -1562,14 +1568,9 @@ impl CompactionJobActor {
                 let (output_ssts, error) = match result {
                     Ok(v) => (v, None),
                     Err(e) => {
+                        // The loop reports the owned error once, with the
+                        // family retry history and current maintenance usage.
                         cntryl_midge_core::telemetry::spans::record_failure(&job_span, &e);
-                        tracing::warn!(
-                            component = "compaction",
-                            job_id = job_id,
-                            error = %e,
-                            input_files = ?input_files,
-                            "compaction worker aborted or failed"
-                        );
                         (Vec::new(), Some(e))
                     }
                 };
@@ -1735,6 +1736,15 @@ impl CompactionJobActor {
         self.prepared_outputs
             .lock()
             .insert(name.to_string(), output);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_error_for_test(&self) -> Option<MidgeError> {
+        self.worker_error
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(MidgeError::replay)
     }
 
     #[cfg(test)]

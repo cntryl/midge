@@ -7,7 +7,7 @@ pub(crate) trait RetryClock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
-struct SystemRetryClock;
+pub(super) struct SystemRetryClock;
 
 impl RetryClock for SystemRetryClock {
     fn now(&self) -> Instant {

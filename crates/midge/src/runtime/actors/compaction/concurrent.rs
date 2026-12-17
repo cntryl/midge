@@ -1,5 +1,5 @@
 //! Bounded independent job owners sharing admission and compute workers.
-use super::{jobs, pool, CompactionJobActor, CompactionStorage};
+use super::{jobs, pool, CompactionJobActor, CompactionMode, CompactionStorage};
 use crate::compaction::{CompactionPlan, LeveledCompactionConfig};
 use crate::runtime::{RuntimeMsg, RuntimeState};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -107,6 +107,15 @@ impl CompactionActor {
             .count()
     }
 
+    /// Worker IDs are issued monotonically at submission, after any wait for
+    /// an SST name. Completion order need not match that admission order.
+    pub(crate) fn latest_active_job_id(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.active_job_id)
+            .max()
+    }
+
     pub(crate) fn has_capacity(&self) -> bool {
         self.active_count() < self.slots.len()
     }
@@ -177,18 +186,16 @@ impl CompactionActor {
     pub(crate) fn compaction_memory_limit(&self) -> usize {
         self.global_memory_limit
     }
-    #[cfg(all(test, feature = "failpoints"))]
+    #[cfg(test)]
     pub(in crate::runtime) fn shared_memory_usage(&self) -> (usize, usize) {
         (self.memory.used(), self.memory.peak())
     }
-    #[cfg(all(test, feature = "failpoints"))]
     pub(in crate::runtime) fn cursor_memory_usage(&self) -> usize {
         self.cursors
             .values()
             .map(|cursor| cursor.reservation.bytes())
             .sum()
     }
-    #[cfg(all(test, feature = "failpoints"))]
     pub(in crate::runtime) fn shared_memory_budget(&self) -> ResourceBudget {
         self.memory.clone()
     }
@@ -201,22 +208,24 @@ impl CompactionActor {
         }
     }
 
+    #[cfg(test)]
     pub fn check_compaction(
         &mut self,
         state: &RuntimeState,
     ) -> MidgeResult<Option<CompactionPlan>> {
-        self.pick(state, true)
+        self.check_eligible_compaction(state, CompactionMode::Background, |_| true)
     }
     pub fn check_manual_compaction(
         &mut self,
         state: &RuntimeState,
     ) -> MidgeResult<Option<CompactionPlan>> {
-        self.pick(state, false)
+        self.check_eligible_compaction(state, CompactionMode::Manual, |_| true)
     }
-    fn pick(
+    pub(crate) fn check_eligible_compaction(
         &mut self,
         state: &RuntimeState,
-        background: bool,
+        mode: CompactionMode,
+        eligible: impl Fn(u32) -> bool,
     ) -> MidgeResult<Option<CompactionPlan>> {
         let cursor_count = self.cursors.len();
         self.cursors
@@ -230,11 +239,7 @@ impl CompactionActor {
         self.selected = index;
         let slot = &mut self.slots[index];
         slot.last_scheduled_cf = self.last_scheduled_cf;
-        let picked = if background {
-            slot.check_compaction(state, &self.cursors)?
-        } else {
-            slot.check_manual_compaction(state, &self.cursors)?
-        };
+        let picked = slot.check_compaction_with_mode(state, &self.cursors, mode, eligible)?;
         if let Some(plan) = &picked {
             self.last_scheduled_cf = Some(plan.cf_id);
         }

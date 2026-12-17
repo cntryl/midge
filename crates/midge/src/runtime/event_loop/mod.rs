@@ -22,6 +22,7 @@ mod cloud_integration;
 mod cloud_maintenance;
 mod cloud_memtable_admission;
 mod compaction;
+mod compaction_retry;
 mod control;
 mod coordination;
 mod dispatch;
@@ -214,6 +215,7 @@ struct PipelineCoordination {
     pending_flush_mirrors: std::collections::VecDeque<flush_pipeline::PendingFlushMirror>,
     inline_flush_worker: bool,
     background_compaction_schedule: crate::runtime::retry_schedule::RetrySchedule,
+    compaction_retries: compaction_retry::CompactionRetryState,
     worker_msg_tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
     write_stall_waiters: WriteStallWaiters,
 }
@@ -385,6 +387,7 @@ impl EventLoop {
                 pending_flush_mirrors: std::collections::VecDeque::new(),
                 inline_flush_worker,
                 background_compaction_schedule,
+                compaction_retries: compaction_retry::CompactionRetryState::default(),
                 worker_msg_tx,
                 write_stall_waiters: WriteStallWaiters::default(),
             },

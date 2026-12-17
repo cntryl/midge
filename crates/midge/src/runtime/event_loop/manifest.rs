@@ -411,6 +411,7 @@ impl ManifestCoordinator {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) {
         let error_message = format!("column family {cf_id} was dropped");
+        event_loop.pipeline.compaction_retries.clear(cf_id);
         if let Some(waiters) = event_loop.publication.flush_barrier_waiters.remove(&cf_id) {
             for waiter in waiters {
                 event_loop.respond(

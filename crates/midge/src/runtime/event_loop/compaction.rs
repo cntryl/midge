@@ -6,7 +6,7 @@ use crate::runtime::actors::compaction::publication::{
     CompactionPublicationToken, CompactionPublishCompletion, CompactionPublishPhase,
     CompactionPublishTask,
 };
-use crate::runtime::actors::compaction::PreparedCompactionOutput;
+use crate::runtime::actors::compaction::{CompactionMode, PreparedCompactionOutput};
 #[cfg(test)]
 use crate::runtime::CompactionPlan;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
@@ -23,6 +23,14 @@ mod concurrency_tests;
 pub(super) enum CompactionLaunch {
     Started,
     WaitingForMetadata,
+    Deferred(MidgeError),
+}
+
+fn admission_pressure(error: &MidgeError) -> bool {
+    matches!(
+        error,
+        MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
+    )
 }
 
 impl EventLoop {
@@ -110,11 +118,15 @@ impl EventLoop {
         Ok(self.actors.compaction_actor.compaction_memory_limit())
     }
 
+    #[cfg(test)]
     pub(super) fn launch_compaction(
         &mut self,
         plan: crate::compaction::CompactionPlan,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        self.launch_compaction_disposition(plan).map(|_| ())
+        match self.launch_compaction_disposition(plan)? {
+            CompactionLaunch::Deferred(error) => Err(error),
+            CompactionLaunch::Started | CompactionLaunch::WaitingForMetadata => Ok(()),
+        }
     }
 
     fn launch_compaction_disposition(
@@ -193,16 +205,34 @@ impl EventLoop {
                     Arc::clone(storage)
                         as Arc<dyn crate::runtime::actors::compaction::CompactionStorage>
                 });
-        self.actors
-            .compaction_actor
-            .run_compaction(
-                &mut self.state,
-                &plan,
-                compaction_storage.as_ref(),
-                self.pipeline.worker_msg_tx.clone(),
-                manual_deadline,
-            )
-            .map(|_| CompactionLaunch::Started)
+        // Cursor or staging admission can fail before a worker exists. Keep
+        // metadata reservation and publication errors on their own paths.
+        match self.actors.compaction_actor.run_compaction(
+            &mut self.state,
+            &plan,
+            compaction_storage.as_ref(),
+            self.pipeline.worker_msg_tx.clone(),
+            manual_deadline,
+        ) {
+            Ok(_) => Ok(CompactionLaunch::Started),
+            Err(error)
+                if manual_deadline.is_none()
+                    && !matches!(
+                        plan.purpose,
+                        crate::compaction::strategy::CompactionPurpose::Repair
+                    )
+                    && admission_pressure(&error) =>
+            {
+                self.defer_automatic_compaction(
+                    plan.cf_id,
+                    plan.target_level,
+                    plan.input_files.len(),
+                    &error,
+                );
+                Ok(CompactionLaunch::Deferred(error))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn resume_compaction_after_metadata_mirror(
@@ -217,6 +247,11 @@ impl EventLoop {
             // to reconcile. Publication failures still take the error path.
             if let Err(error) = CompactionCoordinator::check_manual_deadline(deadline) {
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
+                return;
+            }
+            if deadline.is_none() && !self.pipeline.compaction_retries.eligible(plan.cf_id) {
+                // A sibling failed while this automatic plan waited for its
+                // name. No worker owns it yet. Repick from the next live cut.
                 return;
             }
             if !plan.input_files.iter().all(|name| {
@@ -243,10 +278,16 @@ impl EventLoop {
             self.authority.compaction_fence.admit_compaction()?;
             self.launch_compaction_with_original_deadline(plan, deadline)
         });
-        if let Err(error) = result {
-            CompactionCoordinator::fail_pending_compaction_waits(self, &error);
-            self.state.mark_persistence_anomaly();
-            tracing::warn!(%error, "compaction reservation completion retained its inputs");
+        match result {
+            Ok(CompactionLaunch::Deferred(error)) => {
+                CompactionCoordinator::fail_pending_compaction_waits(self, &error);
+            }
+            Err(error) => {
+                CompactionCoordinator::fail_pending_compaction_waits(self, &error);
+                self.state.mark_persistence_anomaly();
+                tracing::warn!(%error, "compaction reservation completion retained its inputs");
+            }
+            Ok(_) => {}
         }
     }
 
@@ -328,19 +369,27 @@ impl EventLoop {
             );
         }
 
-        let planned = if background_enabled && !manual {
-            self.actors.compaction_actor.check_compaction(&self.state)
+        let mode = if manual {
+            CompactionMode::Manual
+        } else if background_enabled {
+            CompactionMode::Background
         } else {
+            CompactionMode::Critical
+        };
+        let planned =
             self.actors
                 .compaction_actor
-                .check_manual_compaction(&self.state)
-        };
+                .check_eligible_compaction(&self.state, mode, |cf_id| {
+                    manual || self.pipeline.compaction_retries.eligible(cf_id)
+                });
         let Some(plan) = planned.inspect_err(|_| self.state.mark_persistence_anomaly())? else {
             return Ok(false);
         };
 
-        self.launch_compaction(plan)?;
-        Ok(true)
+        Ok(!matches!(
+            self.launch_compaction_disposition(plan)?,
+            CompactionLaunch::Deferred(_)
+        ))
     }
 
     pub(super) fn schedule_compaction_after_flush_publication(&mut self, sst_name: &str) {
@@ -359,10 +408,15 @@ impl EventLoop {
     }
 
     pub(super) fn background_maintenance_timeout(&self) -> Duration {
-        self.pipeline
+        let periodic = self
+            .pipeline
             .background_compaction_schedule
             .remaining()
-            .unwrap_or(Duration::ZERO)
+            .unwrap_or(Duration::ZERO);
+        self.pipeline
+            .compaction_retries
+            .timeout()
+            .map_or(periodic, |retry| periodic.min(retry))
     }
 
     pub(super) fn run_background_compaction_maintenance_if_due(&mut self) {
@@ -373,9 +427,12 @@ impl EventLoop {
             return;
         }
 
-        self.pipeline
-            .background_compaction_schedule
-            .defer_for(BACKGROUND_COMPACTION_CHECK_INTERVAL);
+        self.pipeline.compaction_retries.consume_due();
+        if self.pipeline.background_compaction_schedule.is_ready() {
+            self.pipeline
+                .background_compaction_schedule
+                .defer_for(BACKGROUND_COMPACTION_CHECK_INTERVAL);
+        }
         match self.schedule_one_background_compaction_if_needed("periodic maintenance") {
             Ok(true) => tracing::debug!("Scheduled background compaction during maintenance"),
             Ok(false) => {}
@@ -576,7 +633,7 @@ impl CompactionCoordinator {
                     scheduled += 1;
                     break;
                 }
-                Err(error) => {
+                Ok(CompactionLaunch::Deferred(error)) | Err(error) => {
                     event_loop
                         .state
                         .pending_compaction_waits
@@ -703,15 +760,28 @@ impl CompactionCoordinator {
                 "compaction worker failed without an error".to_string(),
             )
         });
-        tracing::warn!(
-            %error,
-            repair,
-            cf_id,
-            target_level,
-            input_count = input_ssts.len(),
-            output_count = output_ssts.len(),
-            "compaction worker failed or aborted; leaving manifest unchanged"
-        );
+        let pressure = admission_pressure(&error);
+        if pressure
+            && !repair
+            && !event_loop
+                .actors
+                .compaction_actor
+                .active_manual_compaction()
+        {
+            // Set this before releasing ownership. Flush draining below can
+            // synchronously dispatch a fresh cloud maintenance turn.
+            event_loop.defer_automatic_compaction(cf_id, target_level, input_ssts.len(), &error);
+        } else {
+            tracing::warn!(
+                %error,
+                repair,
+                cf_id,
+                target_level,
+                input_count = input_ssts.len(),
+                output_count = output_ssts.len(),
+                "compaction worker failed or aborted; leaving manifest unchanged"
+            );
+        }
         Self::defer_failed_repair_retry(event_loop, repair, "worker");
         // Partitions uploaded before the failure are named by a reserved,
         // never-reused generation and referenced by no manifest or
@@ -743,10 +813,7 @@ impl CompactionCoordinator {
                 .compaction_actor
                 .settle_compaction_error_reservation(hybrid.as_ref(), token, Some(&error));
         }
-        if matches!(
-            error,
-            MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
-        ) {
+        if pressure {
             // Report admission pressure before another accepted job or name
             // reservation can cause CompactAll to retry until its deadline.
             Self::fail_pending_compaction_waits(event_loop, &error);
@@ -1679,6 +1746,11 @@ impl CompactionCoordinator {
         event_loop: &mut EventLoop,
         pending: &PendingCompactionPublication,
     ) {
+        event_loop.pipeline.compaction_retries.published(
+            pending.token.cf_id,
+            pending.token.target_level,
+            pending.token.request_id,
+        );
         if pending.move_sources.is_empty() {
             Self::record_compaction_metrics(event_loop, &pending.token.output_ssts);
         }
@@ -2039,7 +2111,7 @@ impl CompactionCoordinator {
                         emergent_scheduled = true;
                     }
                     Ok(CompactionLaunch::WaitingForMetadata) => return,
-                    Err(error) => {
+                    Ok(CompactionLaunch::Deferred(error)) | Err(error) => {
                         Self::fail_pending_compaction_waits(event_loop, &error);
                         return;
                     }

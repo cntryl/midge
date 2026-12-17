@@ -4,11 +4,12 @@ use cntryl_midge_table::sst::traits::{DynSstWriter, SstReaderExt};
 use cntryl_midge_table::sst::SstFactory;
 
 struct FinalizeGate {
+    skip: usize,
     reached: crossbeam::channel::Sender<()>,
     release: crossbeam::channel::Receiver<()>,
 }
 
-pub(super) struct ComputeRelease(Option<crossbeam::channel::Sender<()>>);
+pub(in super::super) struct ComputeRelease(Option<crossbeam::channel::Sender<()>>);
 
 impl ComputeRelease {
     pub(super) fn release(&mut self) {
@@ -25,6 +26,13 @@ impl Drop for ComputeRelease {
 }
 
 pub(super) fn install(el: &mut EventLoop) -> (ComputeRelease, crossbeam::channel::Receiver<()>) {
+    install_after(el, 0)
+}
+
+pub(in super::super) fn install_after(
+    el: &mut EventLoop,
+    skip: usize,
+) -> (ComputeRelease, crossbeam::channel::Receiver<()>) {
     let reads = Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
         Arc::clone(&el.state.fs),
         el.actors
@@ -47,6 +55,7 @@ pub(super) fn install(el: &mut EventLoop) -> (ComputeRelease, crossbeam::channel
         crate::runtime::actors::CompactionActor::new(Arc::new(PausedFactory {
             delegate,
             gate: Arc::new(Mutex::new(Some(FinalizeGate {
+                skip,
                 reached,
                 release: resumed,
             }))),
@@ -104,10 +113,18 @@ struct PausedWriter {
 }
 
 fn pause_once(gate: &Mutex<Option<FinalizeGate>>) -> MidgeResult<()> {
-    let gate = gate
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let gate = {
+        let mut gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(waiting) = gate.as_mut() {
+            if waiting.skip > 0 {
+                waiting.skip -= 1;
+                return Ok(());
+            }
+        }
+        gate.take()
+    };
     if let Some(gate) = gate {
         gate.reached.send(()).map_err(|error| {
             MidgeError::Internal(format!("report finalized compaction: {error}"))
