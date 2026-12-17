@@ -1738,6 +1738,15 @@ impl CompactionJobActor {
     }
 
     #[cfg(test)]
+    pub(crate) fn worker_error_for_test(&self) -> Option<MidgeError> {
+        self.worker_error
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(MidgeError::replay)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_worker_error_for_test(&mut self, error: MidgeError) {
         *self
             .worker_error
