@@ -9,6 +9,24 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-17
+
+### Changed
+
+- Automatic compaction retries back off under reservation pressure and log
+  bounded live reservation owners. Requests that exceed idle upload capacity
+  are reported once per pressure episode.
+
+### Fixed
+
+- Automatic compaction no longer immediately retries the same inputs after
+  upload admission fails. It resumes when the retry deadline expires and
+  reservation pressure clears (#1265, #1266).
+
+### Rollback
+
+- Rollback is supported. This release makes no on-disk format changes.
+
 ## [0.11.2] - 2026-12-13
 
 ### Changed
