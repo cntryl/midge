@@ -98,6 +98,24 @@ fn should_defer_automatic_compaction_when_cursor_admission_fails() -> MidgeResul
     complete_compaction_publication(&mut fixture.el);
     assert_eq!(fixture.el.state.manifest.files[0].level, 2);
     fixture.assert_idle(first + 3);
+    let cursor = fixture.el.actors.compaction_actor.cursor_memory_usage();
+    assert!(cursor > 0);
+    let owners = fixture.pool.reservation_owners();
+    assert_eq!(
+        owners
+            .iter()
+            .find(|owner| owner.name == "compaction selection")
+            .unwrap()
+            .bytes,
+        cursor
+    );
+    eprintln!("retained selection cursor {cursor}");
+    drop(fixture.el);
+    assert!(fixture
+        .pool
+        .reservation_owners()
+        .iter()
+        .all(|owner| owner.name != "compaction selection"));
     Ok(())
 }
 

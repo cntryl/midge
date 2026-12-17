@@ -323,6 +323,25 @@ fn should_keep_cached_authority_when_catalog_refuses_publication_on_every_provid
     }
 }
 
+fn settled_catalog_bytes(
+    fixture: &Fixture,
+    budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+) -> usize {
+    // A transport can still hold its payload after delivering the receipt.
+    // The cache retains exactly the primary body once callbacks release it.
+    let bytes = fixture.object(OBJECT_KEY).0.len();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while budget.used() > bytes && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(budget.used(), bytes);
+    let owners = budget.reservation_owners();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].name, "WAL catalog");
+    assert_eq!(owners[0].bytes, bytes);
+    bytes
+}
+
 #[test]
 fn should_keep_cached_authority_when_decode_admission_is_temporarily_refused() {
     // Arrange
@@ -330,6 +349,7 @@ fn should_keep_cached_authority_when_decode_admission_is_temporarily_refused() {
     let storage = fixture.storage();
     let budget = storage.configure_maintenance_memory(1024 * 1024);
     drop(storage.fence_cloud_wal_catalog(7).unwrap());
+    let baseline = settled_catalog_bytes(&fixture, &budget);
     let held = budget
         .reserve(budget.limit() - budget.used(), "other maintenance")
         .unwrap();
@@ -342,6 +362,7 @@ fn should_keep_cached_authority_when_decode_admission_is_temporarily_refused() {
         &OperationDeadline::unbounded(),
     );
     drop(held);
+    assert_eq!(settled_catalog_bytes(&fixture, &budget), baseline);
     fixture.state.lock().unwrap().requests.clear();
     let retry = storage.publish_wal_segments(
         std::slice::from_ref(&entry),
@@ -361,4 +382,9 @@ fn should_keep_cached_authority_when_decode_admission_is_temporarily_refused() {
     let requests = fixture.state.lock().unwrap().requests.clone();
     assert_eq!(requests.len(), 2, "only the two catalog PUTs: {requests:?}");
     assert_eq!(fixture.published_catalog().head(), entry.link());
+    let retained = settled_catalog_bytes(&fixture, &budget);
+    eprintln!("WAL catalog before refusal {baseline}, after retry {retained}");
+    drop(storage);
+    assert_eq!(budget.used(), 0);
+    assert!(budget.reservation_owners().is_empty());
 }

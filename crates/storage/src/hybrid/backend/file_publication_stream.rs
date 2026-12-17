@@ -18,7 +18,9 @@ impl HybridStorage {
             .saturating_mul(self.publication_copies())
             .saturating_add(FIXED_WORKSPACE);
         let admission = PublicationAdmission {
-            memory: Arc::new(budget.reserve(memory, "streaming immutable upload parts")?),
+            memory: Arc::new(
+                budget.reserve_with_capacity_check(memory, "streaming immutable upload parts")?,
+            ),
             deadline,
         };
         let file: Arc<dyn cntryl_midge_core::io::File> = Arc::from(

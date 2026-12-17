@@ -17,6 +17,12 @@ impl PressureFixture {
             std::thread::yield_now();
         }
         assert_eq!(self.pool.used(), baseline);
+        let owners = self.pool.reservation_owners();
+        assert_eq!(
+            owners.iter().map(|owner| owner.bytes).sum::<usize>(),
+            baseline,
+            "{owners:?}"
+        );
         let actor = &self.el.actors.compaction_actor;
         assert_eq!(actor.shared_memory_usage().0, actor.cursor_memory_usage());
     }
@@ -73,6 +79,51 @@ fn should_settle_compaction_reservations_when_upload_is_refused_454_times() -> M
 }
 
 #[test]
+fn should_account_for_retained_metadata_when_compaction_upload_is_refused() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = PressureFixture::new(4)?;
+    let deadline = OperationDeadline::from_budget(WAIT);
+    fixture.el.drain_metadata_mirror_within(&deadline)?;
+    let baseline = fixture.pool.used();
+    let lock = fixture.el.publication.metadata_publication_lock.clone();
+    let cut = lock.capture_control_cut(
+        &fixture.el.state.fs,
+        fixture.el.authority.fencing.writer_epoch,
+        &deadline,
+    )?;
+    let retained = fixture.pool.used() - baseline;
+    assert!(retained > 0);
+    let sibling = fixture.hold_pressure()?;
+
+    // Act
+    fixture.launch();
+    fixture.finish_refusal();
+    fixture.assert_settled(baseline + retained + sibling.bytes());
+    drop(sibling);
+    fixture.assert_settled(baseline + retained);
+
+    // Assert
+    let owners = fixture.pool.reservation_owners();
+    assert_eq!(
+        owners
+            .iter()
+            .find(|owner| owner.name == "metadata publication")
+            .unwrap()
+            .bytes,
+        retained
+    );
+    eprintln!("metadata held after refusal {owners:?}");
+    fixture
+        .el
+        .mirror_metadata_after_local_commit_within("cover retained cut", &deadline)?;
+    fixture.el.drain_metadata_mirror_within(&deadline)?;
+    assert_eq!(lock.pending_captures(), 0);
+    drop(cut);
+    fixture.assert_settled(baseline);
+    Ok(())
+}
+
+#[test]
 fn should_settle_fourteen_input_compaction_when_shared_pool_is_160_mib() -> MidgeResult<()> {
     // Arrange: use the same ledger handoff as startup with all seed jobs joined.
     let mut fixture = PressureFixture::new(14)?;
@@ -86,7 +137,7 @@ fn should_settle_fourteen_input_compaction_when_shared_pool_is_160_mib() -> Midg
         .actors
         .compaction_actor
         .set_execution_limits(crate::compaction::DEFAULT_TARGET_SST_SIZE, memory.limit());
-    fixture.pool = memory;
+    fixture.pool = storage.maintenance_memory().unwrap();
     let baseline = fixture.pool.used();
     let sibling = fixture.hold_pressure()?;
     let held = fixture.pool.used();
@@ -95,6 +146,11 @@ fn should_settle_fourteen_input_compaction_when_shared_pool_is_160_mib() -> Midg
     fixture.launch();
     fixture.finish_refusal();
     fixture.assert_settled(held);
+    let owners = fixture.pool.reservation_owners();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].name, "other maintenance");
+    assert_eq!(owners[0].bytes, sibling.bytes());
+    eprintln!("14 inputs after refusal {owners:?}");
     drop(sibling);
 
     // Assert
@@ -168,6 +224,16 @@ fn should_reclaim_prepared_compaction_output_when_second_upload_is_refused() -> 
     let compute = actor.shared_memory_usage().0;
     assert!(compute > 0);
     assert_eq!(fixture.pool.used(), baseline + compute);
+    let owners = fixture.pool.reservation_owners();
+    let worker = owners
+        .iter()
+        .find(|owner| owner.name == "compaction compute")
+        .expect("live merge");
+    assert_eq!(worker.bytes, compute);
+    assert_eq!(
+        owners.iter().map(|owner| owner.bytes).sum::<usize>(),
+        baseline + compute
+    );
 
     // Act
     let sibling = fixture.hold_pressure()?;

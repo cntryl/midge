@@ -1,6 +1,7 @@
 //! Admission pressure belongs to a family, independent of the periodic picker.
 use super::EventLoop;
 use crate::runtime::retry_schedule::{RetryClock, RetrySchedule, SystemRetryClock};
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeError;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ struct FamilyRetry {
     ceiling: Duration,
     failures: u64,
     last_warning: Option<Instant>,
+    capacity_reported: bool,
     admitted_through: Option<u64>,
 }
 
@@ -42,7 +44,12 @@ impl CompactionRetryState {
         }
     }
 
-    fn defer(&mut self, cf_id: u32, admitted_through: Option<u64>) -> Option<(u64, Duration)> {
+    fn defer(
+        &mut self,
+        cf_id: u32,
+        admitted_through: Option<u64>,
+        over_capacity: bool,
+    ) -> Option<(u64, Duration)> {
         let retry = self
             .families
             .entry(cf_id)
@@ -55,13 +62,19 @@ impl CompactionRetryState {
                 ceiling: INITIAL_CEILING,
                 failures: 0,
                 last_warning: None,
+                capacity_reported: false,
                 admitted_through,
             });
         let delay = (self.sample)(retry.ceiling).max(MIN_DELAY);
         retry.wake.defer_for(delay);
         retry.failures = retry.failures.saturating_add(1);
         let now = self.clock.now();
-        if retry
+        if over_capacity {
+            if retry.capacity_reported {
+                return None;
+            }
+            retry.capacity_reported = true;
+        } else if retry
             .last_warning
             .is_some_and(|last| now.duration_since(last) < REPORT_INTERVAL)
         {
@@ -130,11 +143,12 @@ impl EventLoop {
         error: &MidgeError,
     ) {
         let actor = &self.actors.compaction_actor;
-        let Some((failure_count, delay)) = self
-            .pipeline
-            .compaction_retries
-            .defer(cf_id, actor.latest_active_job_id())
-        else {
+        let over_capacity = ResourceBudget::is_capacity_refusal(error);
+        let Some((failure_count, delay)) = self.pipeline.compaction_retries.defer(
+            cf_id,
+            actor.latest_active_job_id(),
+            over_capacity,
+        ) else {
             return;
         };
         let compute = actor.shared_memory_budget();
@@ -145,6 +159,11 @@ impl EventLoop {
             .as_ref()
             .and_then(|storage| storage.maintenance_memory());
         let pool = maintenance.as_ref().unwrap_or(&compute);
+        let reason = if over_capacity {
+            "automatic compaction request exceeds idle capacity, check memory configuration"
+        } else {
+            "deferring automatic compaction under resource pressure"
+        };
         tracing::warn!(
             %error,
             cf_id,
@@ -155,11 +174,12 @@ impl EventLoop {
             maintenance_used_bytes = pool.used(),
             maintenance_limit_bytes = pool.limit(),
             maintenance_peak_bytes = pool.peak(),
+            maintenance_owners = ?pool.reservation_owners(),
             compaction_used_bytes = compute.used(),
             cursor_bytes = actor.cursor_memory_usage(),
             active_compactions = actor.active_count(),
             flush_inflight = self.actors.flush_actor.is_inflight(),
-            "deferring automatic compaction under resource pressure"
+            "{reason}"
         );
     }
 }

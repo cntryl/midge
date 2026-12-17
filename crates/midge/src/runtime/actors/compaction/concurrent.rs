@@ -268,7 +268,9 @@ impl CompactionActor {
         if !self.hybrid_memory_attached {
             if let Some(parent) = storage.and_then(|storage| storage.maintenance_memory()) {
                 self.cursors = crate::compaction::strategy::CompactionCursors::new();
-                self.memory = parent.child(self.global_memory_limit);
+                self.memory = parent
+                    .child(self.global_memory_limit)
+                    .with_owner("compaction selection");
                 self.hybrid_memory_attached = true;
             }
         }
@@ -276,7 +278,12 @@ impl CompactionActor {
         self.slots[index].compaction_memory_limit = limit;
         // Each owner charges its actual working set to the same parent.
         // A small job leaves the balance available to any disjoint owner.
-        self.slots[index].memory_budget = Some(self.memory.child(limit));
+        let worker = self.memory.child(limit);
+        self.slots[index].memory_budget = Some(if self.hybrid_memory_attached {
+            worker.with_owner("compaction compute")
+        } else {
+            worker
+        });
         if tx.is_some() {
             if self.pool.is_none() {
                 self.pool = Some(pool::CompactionPool::new(self.slots.len())?);

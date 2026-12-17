@@ -2,7 +2,12 @@
 
 use super::{MidgeError, MidgeResult};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+mod owners;
+use owners::Owners;
+#[doc(hidden)]
+pub use owners::ReservationOwner;
 
 /// Source of pool identities. A pool id is never reused within a process, so a
 /// failure cannot be attributed to a different pool after the original is
@@ -13,6 +18,7 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 /// the error itself, so it survives every string-level wrap or clone and can
 /// never be consumed or erased by an unrelated reservation.
 const CONTENTION_MARKER: &str = " [admission-contention pool=";
+const CAPACITY_MARKER: &str = " [admission-over-capacity]";
 
 #[derive(Debug)]
 struct ResourceBudgetInner {
@@ -26,6 +32,7 @@ struct ResourceBudgetInner {
     /// ever created from an existing parent.
     parent: Option<ResourceBudget>,
     parent_headroom: usize,
+    owners: OnceLock<Arc<Owners>>,
 }
 
 /// Measure serialized output without allocating a staging buffer.
@@ -50,6 +57,7 @@ impl std::io::Write for ByteCounter {
 pub struct ResourceBudget {
     inner: Arc<ResourceBudgetInner>,
     report_contention: bool,
+    owner: Option<u8>,
 }
 
 impl ResourceBudget {
@@ -63,8 +71,10 @@ impl ResourceBudget {
                 peak: AtomicUsize::new(0),
                 parent: None,
                 parent_headroom: 0,
+                owners: OnceLock::new(),
             }),
             report_contention: false,
+            owner: None,
         }
     }
 
@@ -95,8 +105,10 @@ impl ResourceBudget {
                 peak: AtomicUsize::new(0),
                 parent: Some(self.clone()),
                 parent_headroom: headroom,
+                owners: self.inner.owners.clone(),
             }),
             report_contention: false,
+            owner: self.owner,
         }
     }
 
@@ -127,12 +139,43 @@ impl ResourceBudget {
         resource: &'static str,
     ) -> MidgeResult<ResourceReservation> {
         self.charge(bytes, resource, 0)?;
+        self.attribute(bytes);
         Ok(ResourceReservation {
             budget: self.clone(),
             bytes,
             shared_credit: None,
             credit_claimed: AtomicBool::new(false),
         })
+    }
+
+    /// Classify indivisible requests independently of occupancy. Even an
+    /// occupied child may hide a tighter idle limit further up the hierarchy.
+    #[doc(hidden)]
+    pub fn reserve_with_capacity_check(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+    ) -> MidgeResult<ResourceReservation> {
+        let mut pool = self;
+        let mut capacity = pool.limit();
+        while let Some(parent) = &pool.inner.parent {
+            capacity = capacity.min(parent.limit().saturating_sub(pool.inner.parent_headroom));
+            pool = parent;
+        }
+        if bytes > capacity {
+            return Err(MidgeError::ResourceLimit(format!(
+                "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
+            )));
+        }
+        self.reserve(bytes, resource)
+    }
+
+    /// Carries the admission result across the worker boundary on this error
+    /// only, using the same convention as `ResourceContention`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_capacity_refusal(error: &MidgeError) -> bool {
+        matches!(error, MidgeError::ResourceLimit(message) if message.ends_with(CAPACITY_MARKER))
     }
 
     fn charge(&self, bytes: usize, resource: &'static str, headroom: usize) -> MidgeResult<()> {
@@ -188,12 +231,17 @@ impl ResourceBudget {
     }
 
     fn release(&self, bytes: usize) {
+        self.unattribute(bytes);
+        self.release_hierarchy(bytes);
+    }
+
+    fn release_hierarchy(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
         self.inner.current.fetch_sub(bytes, Ordering::AcqRel);
         if let Some(parent) = &self.inner.parent {
-            parent.release(bytes);
+            parent.release_hierarchy(bytes);
         }
     }
 
@@ -412,6 +460,10 @@ impl ResourceReservation {
     // Both charges come from one budget, so their parent chains match level
     // for level. The emptied reservation then releases nothing on drop.
     fn absorb(&mut self, other: &mut Self) {
+        if self.budget.owner != other.budget.owner {
+            other.budget.unattribute(other.bytes);
+            self.budget.attribute(other.bytes);
+        }
         self.bytes += std::mem::take(&mut other.bytes);
     }
 

@@ -32,7 +32,11 @@ impl MetadataPublicationLock {
         memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> Self {
         Self {
-            capture_memory: Arc::new(OnceLock::from(memory.with_contention_errors())),
+            capture_memory: Arc::new(OnceLock::from(
+                memory
+                    .with_owner("metadata publication")
+                    .with_contention_errors(),
+            )),
             ..self.clone()
         }
     }
@@ -43,7 +47,11 @@ impl MetadataPublicationLock {
         &self,
         memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
-        let _ = self.capture_memory.set(memory.with_contention_errors());
+        let _ = self.capture_memory.set(
+            memory
+                .with_owner("metadata publication")
+                .with_contention_errors(),
+        );
     }
 
     pub(crate) fn capture_memory(

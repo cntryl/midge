@@ -336,7 +336,7 @@ fn should_rollback_immutable_upload_when_any_maintenance_pool_refuses() -> Midge
         Arc::new(CloudStorage::new(backend.clone(), String::new())),
         crate::hybrid::policy::StorageBudgetPolicy::default(),
     );
-    let root = ResourceBudget::new(2 * 1024 * 1024);
+    let root = ResourceBudget::new(2 * 1024 * 1024).with_owner("live owner");
     let maintenance = root.child(root.limit());
     let worker = maintenance.child(root.limit());
     let pools = [&root, &maintenance, &worker];
@@ -348,6 +348,13 @@ fn should_rollback_immutable_upload_when_any_maintenance_pool_refuses() -> Midge
         let result = publish_source(&storage, "sst/refused", directory.path(), bytes, &worker);
 
         // Assert
+        assert!(!ResourceBudget::is_capacity_refusal(
+            result.as_ref().err().unwrap()
+        ));
+        let owners = root.reservation_owners();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].bytes, before[0]);
+        assert_eq!(owners[0].name, "live owner");
         assert!(matches!(result, Err(MidgeError::ResourceLimit(reason))
             if reason.starts_with("immutable file upload and readback")));
         assert_eq!(pools.map(ResourceBudget::used), before);
@@ -371,7 +378,7 @@ fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> M
         Arc::new(CloudStorage::new(backend.clone(), String::new())),
         crate::hybrid::policy::StorageBudgetPolicy::default(),
     );
-    let pool = ResourceBudget::new(2 * 1024 * 1024);
+    let pool = ResourceBudget::new(160 * 1024 * 1024).with_owner("sibling compute");
     let worker = pool.child(pool.limit());
     let sibling = pool.child(pool.limit());
     let live = sibling.reserve(128 * 1024, "sibling compute")?;
@@ -399,6 +406,13 @@ fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> M
         let proof = upload.join().unwrap()?;
         // Delivering a callback alone cannot discharge the provider's clone.
         assert_eq!(worker.used(), charge);
+        let owners = pool.reservation_owners();
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[0].name, "sibling compute");
+        assert_eq!(owners[0].bytes, live.bytes());
+        assert_eq!(owners[1].name, "immutable upload and readback");
+        assert_eq!(owners[1].bytes, charge);
+        eprintln!("after callback with provider clone {owners:?}");
         drop(held.reservation);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while pool.used() > live.bytes() && std::time::Instant::now() < deadline {
@@ -408,6 +422,7 @@ fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> M
         // Assert
         assert_eq!(worker.used(), 0);
         assert_eq!(pool.used(), live.bytes());
+        assert_eq!(pool.reservation_owners().len(), 1);
         assert_eq!(backend.inner.get_uploads().len(), 1);
         assert_eq!(backend.inner.get_range_downloads(), [key]);
         drop(proof);
@@ -415,6 +430,7 @@ fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> M
     })?;
     drop(live);
     assert_eq!(pool.used(), 0);
+    assert!(pool.reservation_owners().is_empty());
     Ok(())
 }
 
