@@ -261,10 +261,14 @@ fn should_retain_failed_compaction_admission_when_anonymous_scratch_cleanup_is_u
             },
         );
         // Assert
+        let retained = hybrid.budget_snapshot();
+        assert_eq!(retained.total_committed_bytes, STAGING_BYTES);
+        assert_eq!(retained.usage.reservations, 1);
         assert_eq!(
-            hybrid.budget_snapshot().total_committed_bytes,
+            retained.usage.compaction_staging_reserved_bytes,
             STAGING_BYTES
         );
+        assert_eq!(retained.usage.resident_sst_bytes, 0);
     }
     Ok(())
 }
@@ -413,12 +417,14 @@ fn should_settle_async_compaction_failure_according_to_owned_scratch() -> MidgeR
             // Assert
             // This injected worker failure created no scratch. The production
             // factory can prove that independently of the returned error type.
-            let retained = 0;
+            let settled = hybrid.budget_snapshot();
             assert_eq!(
-                hybrid.budget_snapshot().total_committed_bytes,
-                100 + retained,
+                settled.total_committed_bytes, 100,
                 "ephemeral={ephemeral}, io_failure={io_failure}"
             );
+            assert_eq!(settled.usage.reservations, 0);
+            assert_eq!(settled.usage.compaction_staging_reserved_bytes, 0);
+            assert_eq!(settled.usage.resident_sst_bytes, 100);
             assert!(event_loop.state.manifest_has_file(&input));
             assert_eq!(
                 event_loop

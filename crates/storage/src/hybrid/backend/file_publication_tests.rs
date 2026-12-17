@@ -326,6 +326,99 @@ impl crate::cloud::CloudHeadCapability for HeldReadback {
 impl CloudBackend for HeldReadback {}
 
 #[test]
+fn should_rollback_immutable_upload_when_any_maintenance_pool_refuses() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let bytes = b"immutable";
+    std::fs::write(directory.path().join("source"), bytes)?;
+    let backend = Arc::new(MockCloudBackend::new());
+    let storage = HybridStorage::with_policy(
+        Arc::new(CloudStorage::new(backend.clone(), String::new())),
+        crate::hybrid::policy::StorageBudgetPolicy::default(),
+    );
+    let root = ResourceBudget::new(2 * 1024 * 1024);
+    let maintenance = root.child(root.limit());
+    let worker = maintenance.child(root.limit());
+    let pools = [&root, &maintenance, &worker];
+    for refusing in pools {
+        let _other = refusing.reserve(refusing.limit() - FIXED_WORKSPACE, "live owner")?;
+        let before = pools.map(ResourceBudget::used);
+
+        // Act
+        let result = publish_source(&storage, "sst/refused", directory.path(), bytes, &worker);
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::ResourceLimit(reason))
+            if reason.starts_with("immutable file upload and readback")));
+        assert_eq!(pools.map(ResourceBudget::used), before);
+        assert!(backend.get_uploads().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let bytes = b"immutable";
+    let key = "sst/readback";
+    std::fs::write(directory.path().join("source"), bytes)?;
+    let backend = Arc::new(HeldReadback {
+        inner: MockCloudBackend::new(),
+        pending: parking_lot::Mutex::new(None),
+    });
+    let storage = HybridStorage::with_policy(
+        Arc::new(CloudStorage::new(backend.clone(), String::new())),
+        crate::hybrid::policy::StorageBudgetPolicy::default(),
+    );
+    let pool = ResourceBudget::new(2 * 1024 * 1024);
+    let worker = pool.child(pool.limit());
+    let sibling = pool.child(pool.limit());
+    let live = sibling.reserve(128 * 1024, "sibling compute")?;
+
+    // Act
+    std::thread::scope(|scope| -> MidgeResult<()> {
+        let upload =
+            scope.spawn(|| publish_source(&storage, key, directory.path(), bytes, &worker));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let held = loop {
+            if let Some(held) = backend.pending.lock().take() {
+                break held;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected pinned readback"
+            );
+            std::thread::yield_now();
+        };
+        let charge = held.reservation.as_ref().unwrap().bytes();
+        assert!(charge >= FIXED_WORKSPACE);
+        assert_eq!(worker.used(), charge);
+        assert_eq!(pool.used(), charge + live.bytes());
+        held.callback.send(held.event).unwrap();
+        let proof = upload.join().unwrap()?;
+        // Delivering a callback alone cannot discharge the provider's clone.
+        assert_eq!(worker.used(), charge);
+        drop(held.reservation);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while pool.used() > live.bytes() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        // Assert
+        assert_eq!(worker.used(), 0);
+        assert_eq!(pool.used(), live.bytes());
+        assert_eq!(backend.inner.get_uploads().len(), 1);
+        assert_eq!(backend.inner.get_range_downloads(), [key]);
+        drop(proof);
+        Ok(())
+    })?;
+    drop(live);
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_preserve_timeout_when_admitted_pinned_range_readback_exhausts_deadline() -> MidgeResult<()>
 {
     // Arrange: actual HEAD and pinned range bytes are valid; only delivery is held.

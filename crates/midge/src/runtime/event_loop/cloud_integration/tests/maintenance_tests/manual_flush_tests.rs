@@ -8,7 +8,7 @@ mod compaction_budget_tests;
 mod controlled_storage;
 mod metadata_overlap_tests;
 mod moves_tests;
-mod paused_compactor;
+pub(super) mod paused_compactor;
 mod publication_orders;
 mod retained_work_tests;
 

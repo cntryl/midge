@@ -6,6 +6,8 @@ use cntryl_midge_core::common::{MidgeError, OperationDeadline};
 
 const WAIT: Duration = Duration::from_secs(5);
 
+mod accounting;
+
 struct PressureFixture {
     el: EventLoop,
     worker: crossbeam::channel::Receiver<RuntimeMsg>,
@@ -39,6 +41,7 @@ impl PressureFixture {
         el.actors
             .compaction_actor
             .set_l0_file_count_threshold(usize::try_from(files).unwrap());
+        el.state.limits.l0_compaction_trigger = usize::try_from(files).unwrap();
         el.state.set_compaction_enabled(true);
         el.actors.cloud_coordinator.cloud_maintenance.next = MaintenanceTask::Compaction;
         let pool = el
