@@ -614,6 +614,7 @@ fn should_retain_cloud_retry_state_given_storage_owned_upload_failure(
 struct FailThirdIntentPutBackend {
     inner: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
     intent_puts: AtomicUsize,
+    recovered: AtomicBool,
 }
 
 impl FailThirdIntentPutBackend {
@@ -621,6 +622,7 @@ impl FailThirdIntentPutBackend {
         Self {
             inner,
             intent_puts: AtomicUsize::new(0),
+            recovered: AtomicBool::new(false),
         }
     }
 }
@@ -641,6 +643,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for FailThirdIntentPutBac
     ) {
         if is_cloud_manifest_key_for_test(key)
             && self.intent_puts.fetch_add(1, Ordering::SeqCst) >= 2
+            && !self.recovered.load(Ordering::Acquire)
         {
             let key = key.to_string();
             let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::Put {

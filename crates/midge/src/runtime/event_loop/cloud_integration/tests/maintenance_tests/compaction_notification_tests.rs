@@ -1,7 +1,7 @@
 //! Genuine compute receipts retain correlation without owning caller routes.
 
 use super::*;
-use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_durability::lease::PrimaryLease as _;
 
@@ -28,7 +28,8 @@ struct Receipt {
 impl NotificationFixture {
     fn new(cloud: bool) -> MidgeResult<Self> {
         let (mut el, worker) = if cloud {
-            let (el, worker, _) = cloud_debt(1)?;
+            let (mut el, worker, _) = cloud_debt(1)?;
+            el.drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
             (el, worker)
         } else {
             local_debt()?
@@ -97,6 +98,7 @@ impl NotificationFixture {
             assert!(Instant::now() < deadline, "actual compute receipt");
             std::thread::sleep(Duration::from_millis(1));
         };
+        crate::runtime::event_loop::tests::wait_for_owned_compaction_ticket(&self.el, deadline);
         assert_eq!(message.request_id(), None);
         let RuntimeMsg::CompactionComplete {
             request_id,
@@ -124,6 +126,77 @@ impl NotificationFixture {
     fn dispatch(&mut self, receipt: Receipt) {
         let (_, messages) = crossbeam::channel::unbounded();
         self.el.handle_runtime_msg(receipt.message, &messages);
+    }
+
+    fn dispatch_across_capture(&mut self, receipt: Receipt) -> MidgeResult<()> {
+        let inputs = receipt.inputs.clone();
+        let outputs = receipt.outputs.clone();
+        let (release, hold) = crossbeam::channel::bounded(1);
+        self.el.actors.gc_actor.hold_before_sst_delete = Some(hold);
+        self.dispatch(receipt);
+        self.assert_settled();
+        let deadline = OperationDeadline::from_budget(WAIT);
+        self.el.drain_metadata_mirror_within(&deadline)?;
+        let lock = &self.el.publication.metadata_publication_lock;
+        let _cut = lock.capture_control_cut(
+            &self.el.state.fs,
+            self.el.authority.fencing.writer_epoch,
+            &deadline,
+        )?;
+        assert!(lock.pending_captures() > 0);
+        assert!(self.el.actors.gc_actor.hold_before_sst_delete.is_none());
+        release.send(()).expect("release scheduled SST delete");
+        self.el.actors.gc_actor.shutdown_workers();
+        self.assert_output_row(&outputs)?;
+        assert_eq!(inputs.len(), 2);
+        for input in inputs {
+            assert!(!self.el.state.manifest_has_file(&input));
+            assert!(self.el.state.manifest.retired_ssts.contains_key(&input));
+            assert_eq!(
+                std::fs::read(remote_sst_path_for_test(&self.el, &input))?,
+                self.input_bytes
+            );
+        }
+        Ok(())
+    }
+
+    fn settle_retirement(&mut self, inputs: &[String]) -> MidgeResult<()> {
+        // Only a committed covering mirror releases the admitted cuts.
+        let deadline = OperationDeadline::from_budget(WAIT);
+        self.el
+            .mirror_metadata_after_local_commit_within("cover retained input cuts", &deadline)?;
+        self.el.drain_metadata_mirror_within(&deadline)?;
+        assert_eq!(
+            self.el
+                .publication
+                .metadata_publication_lock
+                .pending_captures(),
+            0
+        );
+
+        let storage = self.el.actors.cloud_coordinator.hybrid_storage.clone();
+        loop {
+            let gc = &mut self.el.actors.gc_actor;
+            gc.retry_failed_cloud_deletes_if_due(&mut self.el.state, storage.clone());
+            gc.shutdown_workers();
+            gc.retry_pending(&mut self.el.state, storage.clone());
+            if inputs
+                .iter()
+                .all(|name| !self.el.state.manifest.retired_ssts.contains_key(name))
+            {
+                break;
+            }
+            assert!(!deadline.is_expired(), "input retirement did not settle");
+            if let Some(delay) = gc.retry_deadline_timeout() {
+                std::thread::sleep(delay.min(deadline.remaining()));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        for input in inputs {
+            assert!(!remote_sst_path_for_test(&self.el, input).try_exists()?);
+        }
+        Ok(())
     }
 
     fn register_manual(&mut self) -> crossbeam::channel::Receiver<RuntimeResponse> {
@@ -245,16 +318,16 @@ fn should_publish_background_compaction_without_routing_its_notification() -> Mi
         let receipt = fixture.receive();
         assert!(receipt.succeeded);
         let outputs = receipt.outputs.clone();
+        let inputs = receipt.inputs.clone();
         let notification_id = receipt.notification_id;
 
         // Act
-        fixture.dispatch(receipt);
-        fixture.el.actors.gc_actor.shutdown_workers();
+        fixture.dispatch_across_capture(receipt)?;
+        fixture.settle_retirement(&inputs)?;
 
         // Assert: real immutable publication and GC precede the routing check.
         fixture.assert_output_row(&outputs)?;
         assert!(!fixture.el.state.manifest_has_file(&fixture.input));
-        assert!(!remote_sst_path_for_test(&fixture.el, &fixture.input).exists());
         fixture.assert_settled();
         assert!(!fixture.el.authority.compaction_fence.is_degraded());
         assert!(fixture
@@ -417,8 +490,12 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
     let inputs = receipt.inputs.clone();
     let outputs = receipt.outputs.clone();
 
-    fixture.dispatch(receipt);
-    fixture.el.actors.gc_actor.shutdown_workers();
+    if fail_first {
+        fixture.dispatch(receipt);
+        fixture.el.actors.gc_actor.shutdown_workers();
+    } else {
+        fixture.dispatch_across_capture(receipt)?;
+    }
     let result = assert_one_manual_response(&response);
     assert!(
         matches!(
@@ -448,7 +525,6 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
     } else {
         fixture.assert_output_row(&outputs)?;
         assert!(!fixture.el.state.manifest_has_file(&fixture.input));
-        assert!(!remote_sst_path_for_test(&fixture.el, &fixture.input).exists());
         assert!(fixture.el.state.intent_log.is_empty());
         let committed = committed_intents(&cloud, &lease)?;
         assert!(
@@ -460,6 +536,11 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
         );
         assert!(matches!(&result, RuntimeResponse::Error { error, .. }
             if error.to_string().contains("failed to mirror cleared compaction publication intent")));
+        assert!(fixture.el.authority.compaction_fence.is_degraded());
+        backend.recovered.store(true, Ordering::Release);
+        fixture.settle_retirement(&inputs)?;
+        assert!(committed_intents(&cloud, &lease)?.is_empty());
+        fixture.assert_output_row(&outputs)?;
     }
     fixture.assert_settled();
     assert!(fixture.el.authority.compaction_fence.is_degraded());

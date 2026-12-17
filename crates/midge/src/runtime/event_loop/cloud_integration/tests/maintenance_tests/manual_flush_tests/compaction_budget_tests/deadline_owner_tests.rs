@@ -590,6 +590,38 @@ fn should_retain_input_authority_when_second_family_compute_arrives_after_manual
     verify_second_family_expiry(true)
 }
 
+fn queue_second_compute_across_mirror_and_expiry(
+    fixture: &mut BudgetFixture,
+    original: OperationDeadline,
+) -> MidgeResult<()> {
+    let deadline = OperationDeadline::from_budget(FIXTURE_WAIT);
+    fixture.el.drain_metadata_mirror_within(&deadline)?;
+    let before = fixture.backend.inner.get_uploads().len();
+    fixture
+        .el
+        .mirror_metadata_after_local_commit_within("first family retirement", &deadline)?;
+    fixture.el.drain_metadata_mirror_within(&deadline)?;
+    assert!(
+        fixture.backend.inner.get_uploads()[before..]
+            .iter()
+            .any(|(key, _)| {
+                key.starts_with("manifest/")
+                    || (key.starts_with("metadata/") && key != COMMITTED_POINTER_KEY)
+            }),
+        "the independent mirror must perform a genuine immutable PUT"
+    );
+    assert!(
+        fixture.backend.hold.lock().unwrap().is_some(),
+        "an unrelated mirror consumed the second family's publication hold"
+    );
+    std::thread::sleep(original.remaining() + Duration::from_millis(20));
+    assert!(
+        original.is_expired(),
+        "queued receipt must exhaust the original clock"
+    );
+    Ok(())
+}
+
 // Keep both real completion dispositions beside their shared authority ledger.
 fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
@@ -613,11 +645,7 @@ fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
             started + CALLER_BUDGET + Duration::from_millis(500),
         );
         if queue_past_deadline {
-            std::thread::sleep(original.remaining() + Duration::from_millis(20));
-            assert!(
-                original.is_expired(),
-                "queued receipt must exhaust the original clock"
-            );
+            queue_second_compute_across_mirror_and_expiry(&mut fixture, original)?;
         }
         let second_budget_bound = original.remaining();
         dispatch_generation(&mut fixture, &mut second);

@@ -463,6 +463,8 @@ pub struct CompactionJobActor {
     worker_cancel: Arc<AtomicBool>,
     /// Active background worker, joined before runtime shutdown completes.
     worker_handle: Option<pool::CompactionTask>,
+    #[cfg(test)]
+    pub(in crate::runtime) hold_after_notification: Option<crossbeam::channel::Receiver<()>>,
     worker_pool: Option<Arc<pool::CompactionPool>>,
     /// Exact terminal worker error transferred out-of-band so the public
     /// runtime message shape remains unchanged.
@@ -546,6 +548,8 @@ impl CompactionJobActor {
             active_manual_deadline: None,
             worker_cancel: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
+            #[cfg(test)]
+            hold_after_notification: None,
             worker_pool: None,
             worker_error: Arc::new(std::sync::Mutex::new(None)),
             prepared_outputs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
@@ -1542,6 +1546,8 @@ impl CompactionJobActor {
             self.worker_pool = Some(Arc::clone(&pool));
             pool
         };
+        #[cfg(test)]
+        let hold = self.hold_after_notification.take();
         let worker = pool.submit(move || {
             let _span = job_span.clone().entered();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1598,6 +1604,10 @@ impl CompactionJobActor {
             store_compaction_worker_error(&worker_error, error.as_ref());
 
             Self::notify_worker_completion(&tx, &plan_clone, input_files, &output_ssts, succeeded, job_id);
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                let _ = hold.recv();
+            }
             output_ssts
         })?;
         self.worker_handle = Some(worker);

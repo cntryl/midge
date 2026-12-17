@@ -24,6 +24,8 @@ struct SstDeleteWorker {
 }
 
 struct SstDeleteWorkerState {
+    #[cfg(test)]
+    hold: Option<crossbeam::channel::Receiver<()>>,
     failed: Arc<parking_lot::Mutex<VecDeque<String>>>,
     completed: Arc<parking_lot::Mutex<VecDeque<cntryl_midge_durability::metadata::FileMeta>>>,
     inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
@@ -33,6 +35,8 @@ struct SstDeleteWorkerState {
 
 /// Actor handling garbage collection
 pub struct GcActor {
+    #[cfg(test)]
+    pub(in crate::runtime) hold_before_sst_delete: Option<crossbeam::channel::Receiver<()>>,
     publication_lock: crate::runtime::MetadataPublicationLock,
     /// Last GC run timestamp
     last_gc_run: Option<std::time::Instant>,
@@ -78,6 +82,8 @@ impl GcActor {
     pub(crate) fn with_retry_policy(retry_policy: crate::runtime::RuntimeRetryPolicy) -> Self {
         Self {
             publication_lock: crate::runtime::MetadataPublicationLock::default(),
+            #[cfg(test)]
+            hold_before_sst_delete: None,
             last_gc_run: None,
             pending_obsolete: VecDeque::new(),
             pending_retired_wal: VecDeque::new(),
@@ -349,6 +355,8 @@ impl GcActor {
             fs,
             files,
             SstDeleteWorkerState {
+                #[cfg(test)]
+                hold: self.hold_before_sst_delete.take(),
                 failed: Arc::clone(&self.failed_cloud_deletes),
                 completed: Arc::clone(&self.completed_sst_deletes),
                 inflight: Arc::clone(&self.inflight_sst_deletes),
@@ -776,6 +784,10 @@ impl GcActor {
             .name("midge-sst-gc".to_string())
             .spawn(move || failpoint_gate.run(|| {
                 let storage = CloudPersistence::new(storage);
+                #[cfg(test)]
+                if let Some(hold) = completion.hold {
+                    let _ = hold.recv();
+                }
                 for file in ssts {
                     let sst_name = file.name.clone();
                     if let Err(error) = Self::delete_cloud_and_local_sst(&storage, &fs, &file, &completion.publication_lock) {
