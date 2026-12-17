@@ -619,13 +619,21 @@ fn should_report_compaction_capacity_once_when_upload_cannot_fit_an_idle_pool() 
         fixture.launch();
         fixture.finish_refusal();
         drop(sibling);
-        fixture.el.actors.compaction_actor.set_execution_limits(target, 240 * 1024);
+        fixture
+            .el
+            .actors
+            .compaction_actor
+            .set_execution_limits(target, 240 * 1024);
         for seconds in [1, 30, 30] {
             fixture.clock.advance(Duration::from_secs(seconds));
             fixture.launch();
             fixture.finish_refusal();
         }
-        fixture.el.actors.compaction_actor.set_execution_limits(target, capacity);
+        fixture
+            .el
+            .actors
+            .compaction_actor
+            .set_execution_limits(target, capacity);
         fixture.clock.advance(Duration::from_secs(30));
         fixture.launch();
         fixture.publish();
@@ -633,11 +641,21 @@ fn should_report_compaction_capacity_once_when_upload_cannot_fit_an_idle_pool() 
     })?;
 
     // Assert
-    let reports: Vec<_> = logs.lines().filter(|line| line.contains("exceeds idle capacity")).collect();
+    let reports: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("exceeds idle capacity"))
+        .collect();
     assert_eq!(reports.len(), 1, "{logs}");
+    assert_eq!(
+        logs.lines().filter(|line| line.contains("WARN")).count(),
+        2,
+        "{logs}"
+    );
     assert!(reports[0].contains("failure_count=2"));
-    assert!(reports[0].contains("245760"));
-    assert!(logs.lines().any(|line| line.contains("compaction recovered") && line.contains("failure_count=4")));
+    assert!(reports[0].contains("effective capacity 245760"));
+    assert!(logs
+        .lines()
+        .any(|line| line.contains("compaction recovered") && line.contains("failure_count=4")));
     Ok(())
 }
 
@@ -669,7 +687,10 @@ fn should_summarize_compaction_pressure_until_publication_recovers() -> MidgeRes
         assert!(warning.contains(&format!("failure_count={count}")));
         assert!(warning.contains(&format!("retry_delay_ms={delay}")));
         assert!(warning.contains("maintenance_used_bytes="));
-        assert!(warning.contains("maintenance_owners=") && warning.contains("other maintenance"), "{warning}");
+        assert!(
+            warning.contains("maintenance_owners=") && warning.contains("other maintenance"),
+            "{warning}"
+        );
         assert!(!warning.contains("exceeds idle capacity"));
         assert!(warning.contains(&format!("maintenance_limit_bytes={}", fixture.pool.limit())));
     }
