@@ -7,6 +7,7 @@ use cntryl_midge_core::common::{MidgeError, OperationDeadline};
 const WAIT: Duration = Duration::from_secs(5);
 
 mod accounting;
+mod admission;
 
 struct PressureFixture {
     el: EventLoop,

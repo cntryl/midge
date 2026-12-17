@@ -45,6 +45,13 @@ mod jobs;
 mod pool;
 pub use concurrent::CompactionActor;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionMode {
+    Background,
+    Critical,
+    Manual,
+}
+
 /// A finished compaction partition, summarized where it was written.
 ///
 /// Filesystem writers supply the finalized bounds and CRC. Capability fallback
@@ -612,11 +619,11 @@ impl CompactionJobActor {
         &mut self,
         state: &RuntimeState,
         cursors: &crate::compaction::strategy::CompactionCursors,
-        respect_background_enabled: bool,
+        mode: CompactionMode,
         eligible: impl Fn(u32) -> bool,
     ) -> MidgeResult<Option<crate::compaction::CompactionPlan>> {
         // If compaction is disabled via runtime configuration, skip checks
-        if respect_background_enabled && !state.compaction_enabled() {
+        if mode == CompactionMode::Background && !state.compaction_enabled() {
             tracing::debug!("compaction disabled in runtime state");
             return Ok(None);
         }
@@ -655,6 +662,12 @@ impl CompactionJobActor {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
+        }
+
+        // Critical recovery still honors the global repair pass above.
+        // Ordinary work in noncritical families remains disabled.
+        if mode == CompactionMode::Critical {
+            cf_ids.retain(|&cf_id| state.has_critical_l0_debt(cf_id));
         }
 
         // Critical L0 debt always wins the global worker, but rotates across
@@ -701,7 +714,7 @@ impl CompactionJobActor {
         // Manual compaction drains every L0 generation. Background work keeps
         // the configured soft threshold but is still pre-empted by critical
         // debt above.
-        let force_l0 = !respect_background_enabled;
+        let force_l0 = mode != CompactionMode::Background;
         for cf_id in &cf_ids {
             if let Some(plan) =
                 self.compactor
@@ -713,7 +726,7 @@ impl CompactionJobActor {
             }
         }
 
-        if !respect_background_enabled {
+        if force_l0 {
             if self.jobs.active_count() > 0 {
                 return Ok(None);
             }

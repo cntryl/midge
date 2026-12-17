@@ -2,7 +2,7 @@
 use super::EventLoop;
 use crate::runtime::retry_schedule::{RetryClock, RetrySchedule, SystemRetryClock};
 use cntryl_midge_core::common::MidgeError;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ struct FamilyRetry {
     ceiling: Duration,
     failures: u64,
     last_warning: Option<Instant>,
+    admitted_through: Option<u64>,
 }
 
 pub(super) struct CompactionRetryState {
@@ -41,16 +42,20 @@ impl CompactionRetryState {
         }
     }
 
-    fn defer(&mut self, cf_id: u32) -> Option<(u64, Duration)> {
+    fn defer(&mut self, cf_id: u32, admitted_through: Option<u64>) -> Option<(u64, Duration)> {
         let retry = self
             .families
             .entry(cf_id)
-            .and_modify(|retry| retry.ceiling = (retry.ceiling * 2).min(MAX_CEILING))
+            .and_modify(|retry| {
+                retry.ceiling = (retry.ceiling * 2).min(MAX_CEILING);
+                retry.admitted_through = admitted_through;
+            })
             .or_insert_with(|| FamilyRetry {
                 wake: RetrySchedule::with_clock(INITIAL_CEILING, Arc::clone(&self.clock)),
                 ceiling: INITIAL_CEILING,
                 failures: 0,
                 last_warning: None,
+                admitted_through,
             });
         let delay = (self.sample)(retry.ceiling).max(MIN_DELAY);
         retry.wake.defer_for(delay);
@@ -93,15 +98,26 @@ impl CompactionRetryState {
         self.families.remove(&cf_id);
     }
 
-    pub(super) fn published(&mut self, cf_id: u32, target_level: u32) {
-        if let Some(retry) = self.families.remove(&cf_id) {
-            tracing::info!(
-                cf_id,
-                target_level,
-                failure_count = retry.failures,
-                "automatic compaction recovered after resource pressure"
-            );
+    pub(super) fn published(&mut self, cf_id: u32, target_level: u32, job_id: u64) {
+        // An outstanding sibling may finish after a refusal. Only a job
+        // admitted after that refusal can demonstrate recovery.
+        let Entry::Occupied(entry) = self.families.entry(cf_id) else {
+            return;
+        };
+        if entry
+            .get()
+            .admitted_through
+            .is_some_and(|last| job_id <= last)
+        {
+            return;
         }
+        let retry = entry.remove();
+        tracing::info!(
+            cf_id,
+            target_level,
+            failure_count = retry.failures,
+            "automatic compaction recovered after resource pressure"
+        );
     }
 }
 
@@ -113,10 +129,14 @@ impl EventLoop {
         input_count: usize,
         error: &MidgeError,
     ) {
-        let Some((failure_count, delay)) = self.pipeline.compaction_retries.defer(cf_id) else {
+        let actor = &self.actors.compaction_actor;
+        let Some((failure_count, delay)) = self
+            .pipeline
+            .compaction_retries
+            .defer(cf_id, actor.latest_active_job_id())
+        else {
             return;
         };
-        let actor = &self.actors.compaction_actor;
         let compute = actor.shared_memory_budget();
         let maintenance = self
             .actors
