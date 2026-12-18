@@ -9,7 +9,7 @@ on:
         options: [smoke, standard, full]
         default: standard
   schedule:
-    - cron: "17 2 * * *"
+    - cron: "17 2 * * 0"
 
 env:
   CARGO_INCREMENTAL: "0"
