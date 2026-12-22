@@ -342,11 +342,6 @@ impl CloudWalUploadTracker {
         self.commit_links.segments.get(&segment_id).map(Arc::clone)
     }
 
-    /// Release every commit list no queued upload still holds.
-    pub(super) fn release_commit_links(&mut self) {
-        self.commit_links.segments.clear();
-    }
-
     /// Queue a freshly sealed segment for its first upload.
     pub(super) fn queue_sealed(&mut self, segment_id: u64, max_sequence: u64) {
         self.backlog.queue_sealed(segment_id, max_sequence);
@@ -424,8 +419,9 @@ impl CloudWalUploadTracker {
 ///
 /// Telemetry only: nothing here decides what is uploaded, published or
 /// retired. A segment's list is shared with its queued upload, and kept until
-/// publication so an upload requeued before then links to the same commits.
-/// The bounds are `CommitLinks`'s.
+/// publication so an upload requeued before then links to the same commits. A
+/// fenced writer still publishes the segments it sealed, so a fence releases
+/// nothing. The bounds are `CommitLinks`'s.
 #[derive(Default)]
 struct SegmentCommitLinks {
     retained: cntryl_midge_core::telemetry::RetainedLinks,

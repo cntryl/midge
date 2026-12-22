@@ -10291,22 +10291,19 @@ fn should_keep_catalog_prefix_when_four_upload_acks_reorder_after_transient_fail
     Ok(())
 }
 
-#[cfg(feature = "otel")]
 #[test]
 fn should_keep_commit_links_until_publication_when_a_verified_upload_is_requeued(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
-    let _host = tracing::subscriber::set_default(tracing_subscriber::registry());
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
     append_cloud_async_put(&mut el)?;
-    let caller = cntryl_midge_core::telemetry::CallerSpan::from_span(tracing::info_span!("commit"));
     let open_segment = el.state.wal.open_segment();
-    el.actors
-        .cloud_coordinator
-        .cloud_wal
-        .record_commit(open_segment, caller.upload_origin());
+    el.actors.cloud_coordinator.cloud_wal.record_commit(
+        open_segment,
+        cntryl_midge_core::telemetry::CallerSpan::default(),
+    );
 
     // Act: the readback finds no object, so the upload starts over.
     let (segment_id, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
@@ -10333,5 +10330,62 @@ fn should_keep_commit_links_until_publication_when_a_verified_upload_is_requeued
         .cloud_wal
         .commit_links(segment_id)
         .is_none());
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_keep_commit_links_until_publication_when_the_seal_fences_the_writer(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let _guard = failpoint_test_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _test_guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    append_cloud_async_put(&mut el)?;
+    let segment_id = el.state.wal.open_segment();
+    el.actors.cloud_coordinator.cloud_wal.record_commit(
+        segment_id,
+        cntryl_midge_core::telemetry::CallerSpan::default(),
+    );
+    fail::cfg(
+        "midge::cloud::inject_coordinator_drift_after_wal_rotation",
+        "return",
+    )
+    .expect("fence after the segment is sealed");
+
+    // Act: the backlog still uploads and publishes the sealed segment.
+    let sealed = el.seal_current_cloud_segment();
+    fail::remove("midge::cloud::inject_coordinator_drift_after_wal_rotation");
+    let links = |el: &EventLoop| {
+        el.actors
+            .cloud_coordinator
+            .cloud_wal
+            .commit_links(segment_id)
+            .is_some()
+    };
+    let kept = links(&el);
+    let storage = Arc::clone(el.actors.cloud_coordinator.hybrid_storage.as_ref().unwrap());
+    let published = || {
+        crate::runtime::hybrid_persistence::authoritative_wal_entry(&storage, segment_id).is_ok()
+    };
+    let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (!published() || links(&el)) {
+        el.progress_pass(&msg_rx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    scenario.teardown();
+
+    // Assert
+    assert!(sealed.is_err());
+    assert!(el.pipeline.wal_transition.is_fenced());
+    assert!(published(), "a sealed segment is published after the fence");
+    assert!(kept, "the upload that publishes it needs its commit links");
+    assert!(!links(&el), "publication releases the links");
     Ok(())
 }

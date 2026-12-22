@@ -229,7 +229,8 @@ pub struct CommitLinks {
     contexts: Vec<SpanContext>,
     #[cfg(feature = "otel")]
     commits: u64,
-    /// The first counted commit's subscriber, which the upload span goes to.
+    /// The subscriber of the first commit that had a span context, which the
+    /// upload span goes to.
     #[cfg(feature = "otel")]
     subscriber: Option<tracing::Dispatch>,
     #[cfg(feature = "otel")]
@@ -262,11 +263,13 @@ impl CommitLinks {
             use std::sync::atomic::Ordering;
             let mut origin = origin;
             self.commits = self.commits.saturating_add(1);
-            if self.subscriber.is_none() {
-                self.subscriber = origin.subscriber();
-            }
-            // One thread adds; drops elsewhere only lower the count.
             if let Some(context) = origin.context.take() {
+                // A subscriber without a context may not export spans at all,
+                // and would keep the upload span from the one that does.
+                if self.subscriber.is_none() {
+                    self.subscriber = origin.subscriber();
+                }
+                // One thread adds; drops elsewhere only lower the count.
                 if self.contexts.len() < MAX_LINKED_COMMITS_PER_SEGMENT
                     && self.retained.count.load(Ordering::Relaxed) < MAX_RETAINED_COMMIT_LINKS
                 {
@@ -283,7 +286,8 @@ impl CommitLinks {
     /// the retained ones, and record how many it covers in
     /// `midge.cloud.commits`, which the span must declare.
     ///
-    /// The span is created on the first commit's subscriber. The links are
+    /// The span is created on the subscriber of the first commit that had a
+    /// span context, or on the calling thread's when none had. The links are
     /// added through the context that subscriber's bridge attaches on entry.
     pub fn linked_span(&self, create_span: impl FnOnce() -> tracing::Span) -> tracing::Span {
         #[cfg(feature = "otel")]

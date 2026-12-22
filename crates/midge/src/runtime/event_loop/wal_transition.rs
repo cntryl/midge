@@ -40,11 +40,6 @@ impl super::EventLoop {
             .wal_transition
             .fence(error.to_string(), sealed_segment, authority_lost);
         self.state.mark_persistence_anomaly();
-        // Nothing more is published, so no upload needs these links again.
-        self.actors
-            .cloud_coordinator
-            .cloud_wal
-            .release_commit_links();
         let generation = self.pipeline.durability.current_key();
         let waiters = self
             .pipeline
