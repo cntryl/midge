@@ -103,6 +103,9 @@ impl Drop for PutRelease {
     }
 }
 
+/// Longest wait for work that nothing holds back; reaching it is a hang.
+const SETTLE: Duration = Duration::from_secs(30);
+
 struct Fixture {
     el: EventLoop,
     workers: crossbeam::channel::Receiver<RuntimeMsg>,
@@ -399,6 +402,17 @@ impl Fixture {
             self.el.process_one(message, &self.messages);
         }
         self.el.background_progress(Some(&self.messages));
+    }
+
+    /// Finish a WAL seal that is already under way. The runtime defers a flush
+    /// until it does, so nothing would be frozen when the request returns.
+    fn settle_wal(&mut self) {
+        let until = Instant::now() + SETTLE;
+        while self.el.wal_group_in_flight() {
+            self.progress();
+            assert!(Instant::now() < until, "the WAL seal did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn acknowledge_row(&mut self) -> MidgeResult<()> {
@@ -889,6 +903,7 @@ fn exercise_held_publication(
     fixture.acknowledge_row()?;
     let deferred_before = fixture.el.state.flush_metrics.publication_deferred_by_gate;
     let (release, held_at) = fixture.hold_compaction_publication(kind)?;
+    fixture.settle_wal();
     std::thread::scope(|scope| {
         // This owner drops before the scope joins a failed/timed-out receiver.
         let mut release = release;
@@ -897,7 +912,7 @@ fn exercise_held_publication(
         let (completed, observed) = crossbeam::channel::bounded(1);
         let watcher = scope.spawn(move || {
             let _ = ready.send(());
-            let result = response.recv_timeout(Duration::from_secs(5));
+            let result = response.recv_timeout(SETTLE);
             let received_at = Instant::now();
             let _ = completed.send(FlushReceipt {
                 received_at,
@@ -963,8 +978,14 @@ fn drive_held_publication(
     let mut recovered_before_release = false;
 
     // Act: drive the same production owner dispatch while the earlier provider
-    // effect remains outstanding for a full two seconds.
-    while held_at.elapsed() < Duration::from_secs(2) {
+    // effect remains outstanding, for at least two seconds and until the flush
+    // has answered. Only the test releases that effect, so a flush that waits
+    // for it cannot pass.
+    while flush_result.is_none() || held_at.elapsed() < Duration::from_secs(2) {
+        assert!(
+            held_at.elapsed() < 2 * SETTLE,
+            "the later flush never answered while the earlier PUT was held"
+        );
         fixture.progress();
         if flush_result.is_none() {
             if let Ok(receipt) = observed.try_recv() {
