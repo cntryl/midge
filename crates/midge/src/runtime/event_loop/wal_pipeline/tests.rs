@@ -745,7 +745,9 @@ fn start_cloud_seal(
     sequence: u64,
     budget: Duration,
 ) -> MidgeResult<cntryl_midge_core::common::OperationDeadline> {
+    let give_up = Instant::now() + Duration::from_secs(30);
     loop {
+        assert!(Instant::now() < give_up, "no seal was admitted");
         let caller = cntryl_midge_core::common::OperationDeadline::from_budget(budget);
         match event_loop.start_cloud_seal_for_request(&caller, request_id, sequence, true) {
             Ok(started) => {
@@ -862,7 +864,9 @@ fn should_keep_the_incumbent_writable_when_a_handoff_expires_during_the_seal() -
     .expect("hold the seal's sync");
 
     // Act: an attempt too slow to reach the seal has changed nothing.
+    let give_up = Instant::now() + Duration::from_secs(30);
     let settled = loop {
+        assert!(Instant::now() < give_up, "no drain reached the seal's sync");
         syncs.store(0, Ordering::SeqCst);
         let handoff = cntryl_midge_core::common::OperationDeadline::from_budget(HANDOFF);
         let settled = event_loop.settle_writer_handoff(&handoff);
