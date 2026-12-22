@@ -215,7 +215,7 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
     let trace = traces();
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let directory = tempfile::tempdir()?;
-    let engine = Engine::open(
+    let mut engine = Engine::open(
         OpenOptions::local(directory.path())
             .background_compaction(false)
             .build()?,
@@ -231,6 +231,8 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
     // Act
     let result = engine.compact_all();
     scenario.teardown();
+    // The runtime answers the caller before it lets go of the job's span.
+    engine.shutdown(WAIT)?;
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Internal(_))), "{result:?}");
@@ -369,4 +371,615 @@ fn should_export_the_error_category_when_a_commit_assertion_fails() -> MidgeResu
     let exported = format!("{span:?}");
     assert!(!exported.contains(PRIVATE_KEY) && !exported.contains(PRIVATE_VALUE));
     Ok(())
+}
+
+#[cfg(feature = "cloud-common")]
+mod upload_links {
+    use super::*;
+    use cntryl_midge::__internal::simulation::{
+        Failure, Fate, Operation, Schedule, SimulatedObjectStore,
+    };
+    use cntryl_midge::{CloudWritePolicy, ConflictPolicy};
+    use opentelemetry::trace::SpanId;
+    use opentelemetry_sdk::trace::SpanData;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Instant, SystemTime};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const LINKS_PER_SEGMENT: usize = 128;
+    const RETAINED_COMMITS: usize = 1024;
+    const WAL_CATALOG: &str = "wal/publication-catalog.v1.json";
+    /// How long a test waits on durability that cannot arrive. A caller's
+    /// timeout also bounds the seal it starts, so it must not be tight.
+    const OUTAGE_WAIT: Duration = Duration::from_secs(2);
+
+    /// A simulated-cloud engine that seals a WAL segment only when a caller
+    /// waits for cloud durability, so a test decides what each segment holds.
+    fn options_sealing_on_demand(root: &Path) -> cntryl_midge::OpenOptionsBuilder {
+        OpenOptions::cloud_simulated(root, "bucket", "otel-link").cloud_write_policy(
+            CloudWritePolicy {
+                wal_seal_min_segment_bytes: usize::MAX,
+                wal_seal_max_flush_delay: Duration::from_secs(3600),
+                wal_seal_max_pending_writes: usize::MAX,
+                ..CloudWritePolicy::default()
+            },
+        )
+    }
+
+    fn open_sealing_on_demand(root: &Path) -> MidgeResult<Engine> {
+        Engine::open(options_sealing_on_demand(root).build()?)
+    }
+
+    /// The same engine, whose objects `store` holds.
+    fn options_on(root: &Path, store: &SimulatedObjectStore) -> cntryl_midge::OpenOptionsBuilder {
+        options_sealing_on_demand(root).object_store_for_testing(Arc::new(store.process()))
+    }
+
+    /// The store refuses every write of an object under `prefix`. Setting a
+    /// schedule is one step, so a retry meets either the outage or its end.
+    fn refuse_writes_under(prefix: &str) -> Schedule {
+        Schedule::Seeded {
+            seed: 0,
+            fates: vec![Fate::FailBefore(Failure::Server)],
+            scope: vec![prefix.to_string()],
+            operations: vec![Operation::Put],
+        }
+    }
+
+    fn default_family(engine: &Engine) -> u32 {
+        engine
+            .get_column_family("default")
+            .expect("default family")
+            .id()
+    }
+
+    fn commit_async(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
+        let mut tx = engine.begin_tx(default_family(engine), TransactionMode::ReadWrite)?;
+        tx.put(key.to_vec(), b"value".to_vec(), None)?;
+        tx.commit_with_sequence(WriteOptions::cloud_async())
+    }
+
+    /// Commit, waiting out the stall while a sealed segment is still being
+    /// handed to the upload queue.
+    fn commit_when_admitted(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match commit_async(engine, key) {
+                Err(MidgeError::WriteStall(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn wait_until_durable(engine: &Engine, sequence: u64) -> MidgeResult<()> {
+        let deadline = Instant::now() + WAIT * 4;
+        while !engine.wait_cloud_durable(sequence, WAIT)? {
+            assert!(Instant::now() < deadline, "cloud durability stalled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn named(trace: &TraceHost, name: &str) -> Vec<SpanData> {
+        trace
+            .finished()
+            .into_iter()
+            .filter(|span| span.name == name)
+            .collect()
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + WAIT * 4;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn links_to(upload: &SpanData, commit: &SpanData) -> bool {
+        upload.links.links.iter().any(|link| {
+            link.span_context.span_id() == commit.span_context.span_id()
+                && link.span_context.trace_id() == commit.span_context.trace_id()
+        })
+    }
+
+    fn linked_spans(upload: &SpanData) -> Vec<SpanId> {
+        upload
+            .links
+            .links
+            .iter()
+            .map(|link| link.span_context.span_id())
+            .collect()
+    }
+
+    fn succeeded(span: &SpanData) -> bool {
+        !matches!(span.status, Status::Error { .. })
+    }
+
+    fn covered(upload: &SpanData) -> usize {
+        attribute(upload, "midge.cloud.commits")
+            .map_or(0, |count| count.parse().expect("numeric commit count"))
+    }
+
+    #[test]
+    fn should_link_the_wal_upload_to_the_cloud_strict_commit_inside_a_host_span() -> MidgeResult<()>
+    {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let mut engine = Engine::open(
+            OpenOptions::cloud_simulated(directory.path(), "bucket", "otel-link").build()?,
+        )?;
+        let cf = default_family(&engine);
+        let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+        tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
+
+        // Act
+        tracing::info_span!("host.cloud_request")
+            .in_scope(|| tx.commit(WriteOptions::cloud_strict()))?;
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        let commit = named(&trace, "midge.commit").remove(0);
+        let uploads = named(&trace, "midge.cloud.upload");
+        let upload = uploads
+            .iter()
+            .find(|upload| links_to(upload, &commit))
+            .expect("WAL upload linked to the commit it makes durable");
+        assert_eq!(upload.parent_span_id, SpanId::INVALID);
+        assert_ne!(
+            upload.span_context.trace_id(),
+            commit.span_context.trace_id()
+        );
+        assert_eq!(covered(upload), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn should_link_the_upload_when_it_starts_after_an_async_commit_returns() -> MidgeResult<()> {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let mut engine = open_sealing_on_demand(directory.path())?;
+
+        // Act
+        let sequence = commit_async(&engine, b"async")?;
+        let returned = SystemTime::now();
+        let uploads_at_return = named(&trace, "midge.cloud.upload").len();
+        wait_until_durable(&engine, sequence)?;
+        // The family's next flush holds this commit span until shutdown.
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        assert_eq!(uploads_at_return, 0);
+        let commit = named(&trace, "midge.commit").remove(0);
+        let upload = named(&trace, "midge.cloud.upload").remove(0);
+        assert!(links_to(&upload, &commit));
+        assert!(upload.start_time >= returned);
+        assert!(
+            commit.end_time <= returned,
+            "the commit's duration must not reach the upload"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn should_export_the_caller_span_while_its_segment_upload_is_still_pending() -> MidgeResult<()>
+    {
+        // Arrange: nothing seals the segment, so its upload cannot start.
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let engine = open_sealing_on_demand(directory.path())?;
+
+        // Act: the later commit takes over the family's flush link, which
+        // holds the latest commit span in every storage mode.
+        tracing::info_span!("host.request").in_scope(|| commit_async(&engine, b"first"))?;
+        let sequence = commit_async(&engine, b"second")?;
+        wait_for("the caller's spans", || {
+            !named(&trace, "host.request").is_empty()
+        });
+        let uploads_while_pending = named(&trace, "midge.cloud.upload").len();
+        let request = named(&trace, "host.request").remove(0);
+        let commit = named(&trace, "midge.commit")
+            .into_iter()
+            .find(|span| span.parent_span_id == request.span_context.span_id())
+            .expect("commit exported with its request");
+        wait_until_durable(&engine, sequence)?;
+        wait_for("the upload span", || {
+            !named(&trace, "midge.cloud.upload").is_empty()
+        });
+
+        // Assert
+        assert_eq!(uploads_while_pending, 0);
+        assert!(links_to(&named(&trace, "midge.cloud.upload")[0], &commit));
+        Ok(())
+    }
+
+    #[test]
+    fn should_report_every_commit_when_a_segment_holds_more_than_the_link_bound() -> MidgeResult<()>
+    {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let engine = open_sealing_on_demand(directory.path())?;
+        let total = LINKS_PER_SEGMENT + 3;
+
+        // Act
+        let mut sequence = 0;
+        for index in 0..total {
+            sequence = commit_async(&engine, &index.to_be_bytes())?;
+        }
+        wait_until_durable(&engine, sequence)?;
+        wait_for("the upload span", || {
+            !named(&trace, "midge.cloud.upload").is_empty()
+        });
+
+        // Assert
+        let uploads = named(&trace, "midge.cloud.upload");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(covered(&uploads[0]), total);
+        assert_eq!(uploads[0].links.links.len(), LINKS_PER_SEGMENT);
+        let commits = named(&trace, "midge.commit");
+        let linked = commits
+            .iter()
+            .filter(|commit| links_to(&uploads[0], commit))
+            .count();
+        assert!(
+            linked >= LINKS_PER_SEGMENT - 1,
+            "exported linked commits: {linked}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn should_carry_the_same_links_when_a_failed_upload_is_retried() -> MidgeResult<()> {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let store = SimulatedObjectStore::eager();
+        let engine = Engine::open(options_on(directory.path(), &store).build()?)?;
+        store.set_schedule(refuse_writes_under("wal/"));
+        commit_async(&engine, b"first")?;
+        let sequence = commit_async(&engine, b"second")?;
+
+        // Act
+        assert!(!engine.wait_cloud_durable(sequence, OUTAGE_WAIT)?);
+        wait_for("failed attempts", || {
+            named(&trace, "midge.cloud.upload").len() >= 2
+        });
+        store.set_schedule(Schedule::Eager);
+        wait_until_durable(&engine, sequence)?;
+        wait_for("a successful attempt", || {
+            named(&trace, "midge.cloud.upload").iter().any(succeeded)
+        });
+        wait_for("the first commit span", || {
+            !named(&trace, "midge.commit").is_empty()
+        });
+
+        // Assert
+        let uploads = named(&trace, "midge.cloud.upload");
+        assert!(uploads.iter().any(|span| !succeeded(span)));
+        assert_eq!(linked_spans(&uploads[0]).len(), 2);
+        for upload in &uploads {
+            assert_eq!(linked_spans(upload), linked_spans(&uploads[0]));
+            assert_eq!(covered(upload), 2);
+        }
+        assert!(links_to(&uploads[0], &named(&trace, "midge.commit")[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn should_carry_the_same_links_when_an_uploaded_segment_is_requeued() -> MidgeResult<()> {
+        // Arrange: the segment uploads, but the catalog that publishes it
+        // cannot be written, so its upload starts over.
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let store = SimulatedObjectStore::eager();
+        let mut engine = Engine::open(options_on(directory.path(), &store).build()?)?;
+        store.set_schedule(refuse_writes_under(WAL_CATALOG));
+        commit_async(&engine, b"first")?;
+        let sequence = commit_async(&engine, b"second")?;
+
+        // Act
+        let waited = engine.wait_cloud_durable(sequence, OUTAGE_WAIT);
+        wait_for("the requeued upload", || {
+            named(&trace, "midge.cloud.upload").len() >= 2
+        });
+        store.set_schedule(Schedule::Eager);
+        wait_for("publication", || {
+            engine
+                .cloud_durable_sequence()
+                .is_ok_and(|durable| durable >= sequence)
+        });
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        assert!(!matches!(waited, Ok(true)), "{waited:?}");
+        let commits = named(&trace, "midge.commit");
+        let uploads = named(&trace, "midge.cloud.upload");
+        assert_eq!(commits.len(), 2);
+        assert!(succeeded(&uploads[0]), "requeued, not retried");
+        for upload in &uploads {
+            assert_eq!(covered(upload), 2);
+            assert!(commits.iter().all(|commit| links_to(upload, commit)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn should_retain_a_bounded_number_of_commits_when_the_cloud_store_is_unavailable(
+    ) -> MidgeResult<()> {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let store = SimulatedObjectStore::eager();
+        let engine = Engine::open(options_on(directory.path(), &store).build()?)?;
+        store.set_schedule(refuse_writes_under("wal/"));
+        let segments = RETAINED_COMMITS / LINKS_PER_SEGMENT + 1;
+        let total = segments * LINKS_PER_SEGMENT;
+
+        // Act
+        let mut sequence = 0;
+        for segment in 0..segments {
+            for index in 0..LINKS_PER_SEGMENT {
+                let key = [segment, index].map(|n| n.to_le_bytes()[0]);
+                sequence = commit_when_admitted(&engine, &key)?;
+            }
+            assert!(!engine.wait_cloud_durable(sequence, OUTAGE_WAIT)?);
+        }
+        let committed = named(&trace, "midge.commit")
+            .iter()
+            .filter(|span| succeeded(span))
+            .count();
+        let held_during_outage = total - committed;
+        store.set_schedule(Schedule::Eager);
+        wait_until_durable(&engine, sequence)?;
+        let uploads = named(&trace, "midge.cloud.upload");
+        let after = commit_when_admitted(&engine, b"after the outage")?;
+        wait_until_durable(&engine, after)?;
+        wait_for("the upload after the outage", || {
+            named(&trace, "midge.cloud.upload")
+                .iter()
+                .any(|upload| covered(upload) == 1)
+        });
+
+        // Assert
+        assert!(
+            held_during_outage <= 1,
+            "only the flush origin holds a commit: {held_during_outage}"
+        );
+        let mut segment_links = std::collections::BTreeMap::new();
+        for upload in &uploads {
+            let ids = linked_spans(upload);
+            assert_eq!(covered(upload), LINKS_PER_SEGMENT);
+            segment_links.insert(format!("{ids:?}"), ids.len());
+        }
+        assert_eq!(segment_links.values().sum::<usize>(), RETAINED_COMMITS);
+        let resumed = named(&trace, "midge.cloud.upload")
+            .into_iter()
+            .find(|upload| covered(upload) == 1)
+            .expect("the upload after the outage");
+        assert_eq!(
+            linked_spans(&resumed).len(),
+            1,
+            "publication must free the links of the segments it covers"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn should_link_each_commit_once_when_concurrent_commits_race_segment_seals() -> MidgeResult<()>
+    {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let mut engine = Engine::open(
+            OpenOptions::cloud_simulated(directory.path(), "bucket", "otel-link").build()?,
+        )?;
+        let cf = default_family(&engine);
+        let (writers, rounds) = (6_u8, 12_u8);
+
+        // Act
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                let (engine, dispatch) = (&engine, dispatch.clone());
+                scope.spawn(move || {
+                    let _host = tracing::dispatcher::set_default(&dispatch);
+                    for round in 0..rounds {
+                        let mut tx = engine
+                            .begin_tx(cf, TransactionMode::ReadWrite)
+                            .expect("begin");
+                        tx.put(vec![writer, round], vec![round], None).expect("put");
+                        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+                    }
+                });
+            }
+        });
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        let commits = named(&trace, "midge.commit");
+        let uploads = named(&trace, "midge.cloud.upload");
+        let total = usize::from(writers) * usize::from(rounds);
+        assert_eq!(commits.len(), total);
+        assert!(uploads.len() > 1, "the commits must span several segments");
+        assert_eq!(uploads.iter().map(covered).sum::<usize>(), total);
+        for commit in &commits {
+            let linking = uploads.iter().filter(|u| links_to(u, commit)).count();
+            assert_eq!(linking, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn should_not_link_commits_that_fail_or_log_nothing() -> MidgeResult<()> {
+        // Arrange
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let engine = open_sealing_on_demand(directory.path())?;
+        let cf = default_family(&engine);
+        let mut loser = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+        loser.set_conflict_policy(ConflictPolicy::AbortOnWriteConflict);
+        loser.put(PRIVATE_KEY.as_bytes().to_vec(), b"loser".to_vec(), None)?;
+        let winner = commit_async(&engine, PRIVATE_KEY.as_bytes())?;
+
+        // Act
+        let rejected = loser.commit(WriteOptions::cloud_async());
+        let mut unlogged = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+        unlogged.put(b"unlogged".to_vec(), b"value".to_vec(), None)?;
+        unlogged.commit(WriteOptions::best_effort())?;
+        let mut assertion = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+        assertion.assert_value(b"absent".to_vec(), None)?;
+        assertion.commit(WriteOptions::cloud_async())?;
+        wait_until_durable(&engine, winner)?;
+        wait_for("the upload and commit spans", || {
+            !named(&trace, "midge.cloud.upload").is_empty()
+                && named(&trace, "midge.commit").len() >= 3
+        });
+
+        // Assert
+        assert!(
+            matches!(rejected, Err(MidgeError::WriteConflict(_))),
+            "{rejected:?}"
+        );
+        let uploads = named(&trace, "midge.cloud.upload");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].links.links.len(), 1);
+        assert_eq!(covered(&uploads[0]), 1);
+        assert!(named(&trace, "midge.commit")
+            .iter()
+            .filter(|commit| links_to(&uploads[0], commit))
+            .all(|commit| !matches!(commit.status, Status::Error { .. })));
+        let exported = format!("{:?}", trace.finished());
+        let path = directory.path().to_string_lossy().into_owned();
+        for private in [PRIVATE_KEY, path.as_str(), "cloud_store", ".wal"] {
+            assert!(!format!("{uploads:?}").contains(private));
+        }
+        assert!(!exported.contains(PRIVATE_KEY));
+        Ok(())
+    }
+
+    #[test]
+    fn should_export_the_upload_span_when_a_commit_without_opentelemetry_comes_first(
+    ) -> MidgeResult<()> {
+        // Arrange: the host exports through its global subscriber, and one
+        // thread commits under a scoped subscriber without OpenTelemetry.
+        let trace = traces();
+        let directory = tempfile::tempdir()?;
+        let mut engine = open_sealing_on_demand(directory.path())?;
+        let logs_only = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(otel_harness::EventLog::default()),
+        );
+        tracing::dispatcher::with_default(&logs_only, || commit_async(&engine, b"scoped"))?;
+
+        // Act
+        let sequence = tracing::info_span!("host.scoped_first")
+            .in_scope(|| commit_async(&engine, b"global"))?;
+        wait_until_durable(&engine, sequence)?;
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        let request = named(trace, "host.scoped_first").remove(0);
+        let commit = named(trace, "midge.commit")
+            .into_iter()
+            .find(|span| span.parent_span_id == request.span_context.span_id())
+            .expect("the global exporter has the commit");
+        let uploads = named(trace, "midge.cloud.upload");
+        let upload = uploads
+            .iter()
+            .find(|upload| links_to(upload, &commit))
+            .expect("the global exporter has the upload that covers its commit");
+        assert_eq!(covered(upload), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn should_export_the_upload_span_when_the_commit_subscriber_filters_it_out() -> MidgeResult<()>
+    {
+        // Arrange: the host exports through its global subscriber, and one
+        // thread commits under an OpenTelemetry subscriber that takes only
+        // commit spans.
+        let trace = traces();
+        let (_commits, commits_only) =
+            TraceHost::taking(|metadata| metadata.name() == "midge.commit");
+        let directory = tempfile::tempdir()?;
+        let mut engine = open_sealing_on_demand(directory.path())?;
+        tracing::dispatcher::with_default(&commits_only, || commit_async(&engine, b"scoped"))?;
+
+        // Act
+        let sequence = tracing::info_span!("host.filtered_first")
+            .in_scope(|| commit_async(&engine, b"global"))?;
+        wait_until_durable(&engine, sequence)?;
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        let request = named(trace, "host.filtered_first").remove(0);
+        let commit = named(trace, "midge.commit")
+            .into_iter()
+            .find(|span| span.parent_span_id == request.span_context.span_id())
+            .expect("the global exporter has the commit");
+        let uploads = named(trace, "midge.cloud.upload");
+        assert_eq!(
+            uploads
+                .iter()
+                .filter(|upload| links_to(upload, &commit))
+                .count(),
+            1,
+            "the global exporter must receive the upload that covers its commit"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_upload_recovered_segments_without_links_when_restarted() -> MidgeResult<()> {
+        // Arrange: recovery uploads have no caller, so only a global
+        // subscriber sees their spans from the upload workers.
+        let trace = traces();
+        let directory = tempfile::tempdir()?;
+        let store = SimulatedObjectStore::eager();
+        let mut engine = Engine::open(
+            options_on(directory.path(), &store)
+                .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(200))
+                .build()?,
+        )?;
+        store.set_schedule(refuse_writes_under("wal/"));
+        let sequence = tracing::info_span!("host.before_restart")
+            .in_scope(|| commit_async(&engine, b"recovered"))?;
+        assert!(!engine.wait_cloud_durable(sequence, OUTAGE_WAIT)?);
+        let drained = engine.shutdown(WAIT);
+        drop(engine);
+        store.set_schedule(Schedule::Eager);
+        let restarted = SystemTime::now();
+
+        // Act
+        let engine = Engine::open(options_on(directory.path(), &store).build()?)?;
+        wait_until_durable(&engine, sequence)?;
+
+        // Assert
+        assert!(drained.is_err(), "the segment must still owe its upload");
+        let host = named(trace, "host.before_restart").remove(0);
+        let commit = named(trace, "midge.commit")
+            .into_iter()
+            .find(|span| span.parent_span_id == host.span_context.span_id())
+            .expect("the shutdown releases the commit span");
+        for upload in named(trace, "midge.cloud.upload") {
+            if upload.start_time >= restarted {
+                assert!(!links_to(&upload, &commit));
+            }
+        }
+        Ok(())
+    }
 }

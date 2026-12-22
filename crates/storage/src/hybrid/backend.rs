@@ -113,6 +113,8 @@ pub struct UploadState {
     /// Failed attempts so far.
     pub retries: u32,
     size_bytes: u64,
+    /// The traced commits the segment holds, for the upload span's links.
+    commits: Option<Arc<cntryl_midge_core::telemetry::CommitLinks>>,
 }
 
 pub use cntryl_midge_core::types::HybridStorageBudgetSnapshot;

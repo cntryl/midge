@@ -353,6 +353,7 @@ mod tests {
                         durability_policy: Some(policy),
                         start_sequence: None,
                         conflict_policy: ConflictPolicy::LastWriteWins,
+                        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
                     },
                     Some(first_response),
                 );
@@ -436,6 +437,7 @@ mod tests {
                     durability_policy: Some(policy),
                     start_sequence: None,
                     conflict_policy: ConflictPolicy::LastWriteWins,
+                    caller: cntryl_midge_core::telemetry::CallerSpan::default(),
                 },
                 2,
             );
@@ -514,6 +516,7 @@ mod tests {
                     durability_policy: Some(policy),
                     start_sequence: None,
                     conflict_policy: ConflictPolicy::LastWriteWins,
+                    caller: cntryl_midge_core::telemetry::CallerSpan::default(),
                 },
                 2,
             );
@@ -606,6 +609,7 @@ mod tests {
                 durability_policy: Some(DurabilityPolicy::Strict),
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
+                caller: cntryl_midge_core::telemetry::CallerSpan::default(),
             },
             2,
         );
@@ -738,6 +742,7 @@ mod tests {
             durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::Batched),
             start_sequence: None,
             conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+            caller: cntryl_midge_core::telemetry::CallerSpan::default(),
         };
         let before = event_loop.state.runtime_metrics_snapshot();
         let (_, messages) = crossbeam::channel::unbounded();

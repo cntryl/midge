@@ -65,6 +65,7 @@ fn request(request_id: u64, key: &'static [u8], checked: bool) -> ApplyTransacti
             ConflictPolicy::LastWriteWins
         },
         validation: None,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 

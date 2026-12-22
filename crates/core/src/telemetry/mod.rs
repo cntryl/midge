@@ -18,7 +18,10 @@ pub use config::TelemetryConfig;
 pub use metrics::Metrics;
 #[cfg(feature = "otel")]
 pub use otel::global_meter;
-pub use propagation::CallerSpan;
+pub use propagation::{
+    CallerSpan, CommitLinks, RetainedLinks, MAX_LINKED_COMMITS_PER_SEGMENT,
+    MAX_RETAINED_COMMIT_LINKS,
+};
 
 #[cfg(any(test, feature = "internal-testing"))]
 use std::sync::Mutex;

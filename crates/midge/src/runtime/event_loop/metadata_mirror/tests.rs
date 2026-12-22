@@ -340,6 +340,7 @@ fn should_keep_foreground_progress_available_while_metadata_provider_is_held() -
             durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::BestEffort),
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
+            caller: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         None,
     );

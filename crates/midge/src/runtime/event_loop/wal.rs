@@ -16,6 +16,8 @@ pub(super) struct ApplyTransactionRequest {
     pub start_sequence: Option<u64>,
     pub conflict_policy: ConflictPolicy,
     pub validation: Option<std::sync::Arc<crate::runtime::actors::wal::CommitValidationProof>>,
+    /// The commit's upload origin, set only in cloud mode.
+    pub caller: cntryl_midge_core::telemetry::CallerSpan,
 }
 
 pub(super) struct SpilledTransactionRequest {
@@ -26,6 +28,48 @@ pub(super) struct SpilledTransactionRequest {
     pub start_sequence: u64,
     pub conflict_policy: ConflictPolicy,
     pub validation: Option<std::sync::Arc<crate::runtime::actors::wal::SpilledValidationProof>>,
+    /// The commit's upload origin, set only in cloud mode.
+    pub caller: cntryl_midge_core::telemetry::CallerSpan,
+}
+
+impl EventLoop {
+    /// Note a commit request's caller for the next flush, and return what its
+    /// WAL segment's upload will link to: nothing outside cloud mode.
+    pub(super) fn note_commit_caller(
+        &mut self,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
+    ) -> cntryl_midge_core::telemetry::CallerSpan {
+        let upload_caller = if self.actors.wal_actor.is_cloud_async() {
+            caller.upload_origin()
+        } else {
+            cntryl_midge_core::telemetry::CallerSpan::default()
+        };
+        #[cfg(feature = "otel")]
+        self.state.note_flush_caller(caller);
+        #[cfg(not(feature = "otel"))]
+        let _ = caller;
+        upload_caller
+    }
+
+    /// Note a commit that succeeded and logged `op_count` operations. Call it
+    /// before the open segment can seal, which is before the runtime takes
+    /// its next turn.
+    pub(super) fn note_logged_commit(
+        &mut self,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
+        durability_policy: Option<DurabilityPolicy>,
+        op_count: usize,
+    ) {
+        let policy = durability_policy.unwrap_or_else(|| self.actors.wal_actor.durability_policy());
+        if !caller.is_upload_origin() || op_count == 0 || policy == DurabilityPolicy::BestEffort {
+            return;
+        }
+        let segment_id = self.state.wal.open_segment();
+        self.actors
+            .cloud_coordinator
+            .cloud_wal
+            .record_commit(segment_id, caller);
+    }
 }
 
 #[cfg(test)]
@@ -54,6 +98,7 @@ impl WalCoordinator {
                 start_sequence,
                 conflict_policy,
                 validation: _,
+                caller,
             } = request;
             event_loop.gate_message_for_wal_pipeline(RuntimeMsg::ApplySpilledTransaction {
                 request_id,
@@ -63,7 +108,7 @@ impl WalCoordinator {
                 start_sequence,
                 conflict_policy,
                 response_tx,
-                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+                caller_span: caller,
             });
             return HandleOutcome::Continue;
         }
@@ -91,6 +136,7 @@ impl WalCoordinator {
             start_sequence,
             conflict_policy,
             validation,
+            caller,
             ..
         } = request;
         let params = crate::runtime::actors::wal::SpilledTransactionAppendParams {
@@ -123,6 +169,7 @@ impl WalCoordinator {
                     validation.as_deref(),
                 ) {
                 Ok((last_sequence, op_count, deferred)) => {
+                    event_loop.note_logged_commit(caller, durability_policy, op_count);
                     event_loop.publish_snapshots_for(&touched_cfs);
                     event_loop.ack_applied_transaction(
                         request_id,
@@ -216,6 +263,7 @@ impl WalCoordinator {
             start_sequence,
             conflict_policy,
             validation,
+            caller,
         } = request;
 
         if event_loop
@@ -235,6 +283,7 @@ impl WalCoordinator {
                     start_sequence,
                     conflict_policy,
                     validation,
+                    caller,
                 },
                 MAX_COALESCED_TRANSACTIONS_AFTER_WAKE,
             );
@@ -252,6 +301,7 @@ impl WalCoordinator {
                 validation.as_deref(),
             ) {
                 Ok((last_sequence, op_count, deferred)) => {
+                    event_loop.note_logged_commit(caller, durability_policy, op_count);
                     event_loop.publish_snapshots_for(&touched_cfs);
 
                     event_loop.ack_applied_transaction(

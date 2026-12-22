@@ -29,7 +29,7 @@ bytes.workspace = true
 crc32c.workspace = true
 fail = { workspace = true, optional = true }
 lz4_flex.workspace = true
-opentelemetry = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true, features = ["trace"] }
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true

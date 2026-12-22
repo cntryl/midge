@@ -114,6 +114,7 @@ fn txn_request(
         durability_policy,
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 
@@ -133,6 +134,7 @@ fn ordered_txn_request(
         durability_policy: Some(durability_policy),
         start_sequence: Some(start_sequence),
         conflict_policy,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 
