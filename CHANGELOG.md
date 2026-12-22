@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Added
+
+- With the `otel` feature, `midge.cloud.upload` links to the commits whose
+  records its WAL segment holds and reports their number in
+  `midge.cloud.commits`. Links are limited to 128 per segment and 1024 retained
+  per engine, and need the host bridge's OpenTelemetry context activation,
+  which `tracing-opentelemetry` enables by default. Commit spans are not held
+  open for them (#1278).
+
+### Fixed
+
+- Linking a flush to a commit no longer re-enters the commit's span, which
+  moved the exported end of `midge.commit` to the start of the flush.
+
 ## [0.11.3] - 2026-12-17
 
 ### Changed

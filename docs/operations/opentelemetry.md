@@ -45,7 +45,7 @@ process, supply a meter with a distinct, stable scope for each engine.
 | `midge.write.stall` | `midge.stall.reason` |
 | `midge.recovery` | Engine startup and recovery |
 | `midge.checkpoint` | A manifest checkpoint |
-| `midge.cloud.upload` | `midge.cloud.object_kind`, `midge.cloud.bytes` |
+| `midge.cloud.upload` | `midge.cloud.object_kind`, `midge.cloud.bytes`, `midge.cloud.commits` |
 
 Commits run under the host's current span. Background work can link to the
 request that triggered it. A successful synchronous persistent write emits
@@ -55,6 +55,41 @@ Failed work records Error status and an
 `error.type` category. Attributes use numeric IDs, sizes, and bounded
 categories. The instrumentation excludes keys, values, storage paths, and
 credentials.
+
+### Cloud upload links
+
+`midge.cloud.upload` is a root span, opened once per attempt to upload a WAL
+segment. It has an OpenTelemetry span link to the `midge.commit` span of each
+commit whose records the segment holds, so a commit's trace and the upload that made
+it durable can be found from each other. Every retry carries the same links.
+Commits that fail, write nothing, or use `best_effort` are not linked.
+`midge.cloud.commits` counts the traced commits in the segment; when it exceeds
+the number of links, the list was truncated by one of these bounds:
+
+- 128 links per segment, which is the OpenTelemetry SDK's default link limit.
+  A host that lowers its span link limit sees fewer.
+- 1024 commit links retained per engine, across all segments not yet published.
+  Once it is reached, further commits are counted but not linked until earlier
+  segments are published.
+
+The earliest commits are the ones kept. Midge keeps each commit's span context,
+not its span, so an upload that is waiting, or a cloud outage, does not delay
+the export of a commit span or its ancestors. If the engine stops before an
+upload, only the links are lost.
+
+Upload links need the OpenTelemetry context of the current span at commit time
+and on the upload worker. `tracing-opentelemetry` provides it by default; a
+host that turns off its context activation gets `midge.cloud.commits` without
+links. Because the links are added after `midge.cloud.upload` starts, a sampler
+does not see them.
+
+Separately, the flush link holds the latest commit span of each column family
+until that family's next flush, on local and cloud storage. That one span and
+its ancestors are not exported until then.
+
+Uploads of segments recovered at startup have no links and no
+`midge.cloud.commits`, as do uploads whose commits had no enabled span. SST and
+manifest uploads do not have spans.
 
 ## Metrics
 

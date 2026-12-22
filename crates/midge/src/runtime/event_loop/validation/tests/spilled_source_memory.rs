@@ -42,6 +42,7 @@ fn should_keep_owned_large_spill_tail_charged_to_original_transaction_pool() -> 
         start_sequence: 4,
         conflict_policy: ConflictPolicy::AbortOnWriteConflict,
         validation: None,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     };
     let response = event_loop
         .routing

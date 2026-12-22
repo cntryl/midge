@@ -148,6 +148,7 @@ impl HybridStorage {
             max_sequence: frontier,
             retries: 0,
             size_bytes,
+            commits: None,
         };
 
         let mut queue = self.upload_queue.lock();
@@ -177,6 +178,24 @@ impl HybridStorage {
             "object enqueued for cloud upload"
         );
         Ok(())
+    }
+
+    /// Attach the commits a queued upload covers. Every later attempt of it
+    /// links to them. Telemetry only; an unknown `request_id` is ignored.
+    pub fn link_upload_commits(
+        &self,
+        request_id: u64,
+        commits: Arc<cntryl_midge_core::telemetry::CommitLinks>,
+    ) {
+        if let Some(upload) = self
+            .upload_queue
+            .lock()
+            .entries
+            .iter_mut()
+            .find(|upload| upload.segment_id == request_id)
+        {
+            upload.commits = Some(commits);
+        }
     }
 
     /// Process pending uploads (should be called periodically by runtime)
@@ -470,14 +489,7 @@ impl HybridStorage {
         admission: &UploadAttemptAdmission,
         verified_uploads: &VerifiedUploads,
     ) {
-        let span = tracing::info_span!(
-            parent: None,
-            "midge.cloud.upload",
-            midge.cloud.object_kind = "wal",
-            midge.cloud.bytes = upload.size_bytes,
-            error.type = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        );
+        let span = Self::wal_upload_span(upload);
         let result = span.in_scope(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Self::process_wal_upload(counters, upload, cloud, admission, verified_uploads)
@@ -505,6 +517,24 @@ impl HybridStorage {
         // attempt result is observable, no caught panic may synthesize a second
         // and contradictory terminal event for that same attempt.
         Self::queue_storage_event(event_queue, external_event_tx, terminal_event);
+    }
+
+    fn wal_upload_span(upload: &UploadState) -> tracing::Span {
+        let create = || {
+            tracing::info_span!(
+                parent: None,
+                "midge.cloud.upload",
+                midge.cloud.object_kind = "wal",
+                midge.cloud.bytes = upload.size_bytes,
+                midge.cloud.commits = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        };
+        match &upload.commits {
+            Some(commits) => commits.linked_span(create),
+            None => create(),
+        }
     }
 
     fn process_wal_upload(

@@ -27,6 +27,7 @@ fn spill_request(
         start_sequence: event_loop.state.applied_sequence,
         conflict_policy: ConflictPolicy::AbortOnWriteConflict,
         validation: None,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     })
 }
 

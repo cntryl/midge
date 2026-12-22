@@ -803,6 +803,14 @@ impl EventLoop {
                 .cloud_coordinator
                 .cloud_wal
                 .admitted_upload(segment_id);
+            if let Some(commits) = self
+                .actors
+                .cloud_coordinator
+                .cloud_wal
+                .commit_links(segment_id)
+            {
+                storage.link_upload_commits(segment_id, commits);
+            }
             if !self.state.cloud.pending_uploads.contains(&resource) {
                 self.state.cloud.pending_uploads.push(resource);
             }

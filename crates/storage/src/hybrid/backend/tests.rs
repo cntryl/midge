@@ -953,6 +953,7 @@ fn should_confirm_filesystem_wal_upload_when_range_identity_is_unchanged() -> Mi
         max_sequence: 14,
         retries: 0,
         size_bytes: u64::try_from(bytes.len()).unwrap(),
+        commits: None,
     };
     let (terminal, events) = cb::bounded(4);
     let mut identities = Vec::new();
@@ -1135,6 +1136,7 @@ fn should_emit_one_upload_terminal_event_when_wal_ack_logging_panics() {
         max_sequence,
         retries: 0,
         size_bytes: wal_bytes.len() as u64,
+        commits: None,
     };
     let (external_event_tx, external_event_rx) = cb::bounded(4);
     fail::cfg("midge::cloud::in_wal_upload_ack_log", "panic")
@@ -1216,6 +1218,7 @@ fn queued_upload(
         max_sequence: segment_id,
         retries,
         size_bytes: 1,
+        commits: None,
     }
 }
 

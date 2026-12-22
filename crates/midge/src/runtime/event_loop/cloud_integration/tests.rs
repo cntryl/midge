@@ -370,6 +370,7 @@ fn assertion_only_cloud_request(request_id: u64, start_sequence: u64) -> ApplyTr
         durability_policy: Some(DurabilityPolicy::CloudAsync),
         start_sequence: Some(start_sequence),
         conflict_policy: ConflictPolicy::LastWriteWins,
+        caller: cntryl_midge_core::telemetry::CallerSpan::default(),
     }
 }
 
@@ -7210,6 +7211,7 @@ fn should_reject_later_write_when_cloud_seal_cannot_find_leader_record(
             durability_policy: Some(DurabilityPolicy::CloudAsync),
             start_sequence: None,
             conflict_policy: ConflictPolicy::LastWriteWins,
+            caller: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
         Some(response_tx),
     );
@@ -10179,6 +10181,7 @@ fn should_reconcile_cloud_publication_only_under_current_authority(
                 durability_policy: Some(DurabilityPolicy::BestEffort),
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
+                caller: cntryl_midge_core::telemetry::CallerSpan::default(),
             },
             None,
         );
@@ -10285,5 +10288,50 @@ fn should_keep_catalog_prefix_when_four_upload_acks_reorder_after_transient_fail
             "contiguous segment {segment_id} must be present in the authoritative catalog"
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "otel")]
+#[test]
+fn should_keep_commit_links_until_publication_when_a_verified_upload_is_requeued(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let _host = tracing::subscriber::set_default(tracing_subscriber::registry());
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    append_cloud_async_put(&mut el)?;
+    let caller = cntryl_midge_core::telemetry::CallerSpan::from_span(tracing::info_span!("commit"));
+    let open_segment = el.state.wal.open_segment();
+    el.actors
+        .cloud_coordinator
+        .cloud_wal
+        .record_commit(open_segment, caller.upload_origin());
+
+    // Act: the readback finds no object, so the upload starts over.
+    let (segment_id, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
+    let kept = el
+        .actors
+        .cloud_coordinator
+        .cloud_wal
+        .commit_links(segment_id)
+        .is_some();
+    let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && el.state.wal.frontiers.cloud_durable() < max_sequence {
+        el.progress_pass(&msg_rx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert
+    assert_eq!(segment_id, open_segment);
+    assert!(kept, "a requeued upload needs the same commits");
+    assert_eq!(el.state.wal.frontiers.cloud_durable(), max_sequence);
+    assert!(el
+        .actors
+        .cloud_coordinator
+        .cloud_wal
+        .commit_links(segment_id)
+        .is_none());
     Ok(())
 }

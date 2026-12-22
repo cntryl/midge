@@ -203,10 +203,7 @@ impl RuntimeDispatcher {
                 response_tx,
                 caller_span,
             } => {
-                #[cfg(feature = "otel")]
-                event_loop.state.note_flush_caller(caller_span);
-                #[cfg(not(feature = "otel"))]
-                let _ = caller_span;
+                let caller = event_loop.note_commit_caller(caller_span);
                 WalCoordinator::apply_transaction(
                     event_loop,
                     msg_rx,
@@ -219,6 +216,7 @@ impl RuntimeDispatcher {
                         start_sequence,
                         conflict_policy,
                         validation: None,
+                        caller,
                     },
                     response_tx,
                 )
@@ -233,10 +231,7 @@ impl RuntimeDispatcher {
                 response_tx,
                 caller_span,
             } => {
-                #[cfg(feature = "otel")]
-                event_loop.state.note_flush_caller(caller_span);
-                #[cfg(not(feature = "otel"))]
-                let _ = caller_span;
+                let caller = event_loop.note_commit_caller(caller_span);
                 WalCoordinator::apply_spilled_transaction(
                     event_loop,
                     msg_rx,
@@ -248,6 +243,7 @@ impl RuntimeDispatcher {
                         start_sequence,
                         conflict_policy,
                         validation: None,
+                        caller,
                     },
                     response_tx,
                 )

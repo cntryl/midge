@@ -267,10 +267,7 @@ impl EventLoop {
                 response_tx,
                 caller_span,
             }) => {
-                #[cfg(feature = "otel")]
-                self.state.note_flush_caller(caller_span);
-                #[cfg(not(feature = "otel"))]
-                let _ = caller_span;
+                let caller = self.note_commit_caller(caller_span);
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }
@@ -286,6 +283,7 @@ impl EventLoop {
                         start_sequence,
                         conflict_policy,
                         validation: None,
+                        caller,
                     },
                     max,
                 );
@@ -352,8 +350,15 @@ impl EventLoop {
                 prepared_transaction,
                 touched_cfs,
                 charge,
+                caller,
             } => {
-                batch.push_prepared(request_id, *prepared_transaction, touched_cfs, charge);
+                batch.push_prepared(
+                    request_id,
+                    *prepared_transaction,
+                    touched_cfs,
+                    charge,
+                    caller,
+                );
             }
             PrepareOutcome::Fallback(request) => {
                 self.apply_single_transaction_request(request);
@@ -493,10 +498,7 @@ impl EventLoop {
                 response_tx,
                 caller_span,
             } => {
-                #[cfg(feature = "otel")]
-                self.state.note_flush_caller(caller_span);
-                #[cfg(not(feature = "otel"))]
-                let _ = caller_span;
+                let caller = self.note_commit_caller(caller_span);
                 if let Some(response_tx) = response_tx {
                     self.register_inline_response(request_id, response_tx);
                 }
@@ -510,6 +512,7 @@ impl EventLoop {
                     start_sequence,
                     conflict_policy,
                     validation: None,
+                    caller,
                 };
                 match self.prepare_transaction_for_coalescing(
                     request,
@@ -523,8 +526,15 @@ impl EventLoop {
                         prepared_transaction,
                         touched_cfs,
                         charge,
+                        caller,
                     } => {
-                        batch.push_prepared(request_id, *prepared_transaction, touched_cfs, charge);
+                        batch.push_prepared(
+                            request_id,
+                            *prepared_transaction,
+                            touched_cfs,
+                            charge,
+                            caller,
+                        );
                         true
                     }
                     PrepareOutcome::Fallback(request) => {
@@ -588,6 +598,7 @@ impl EventLoop {
             mut handled,
             fallback_request,
             deferred_error,
+            mut callers,
         } = batch;
         // The raw prepared bytes have either moved into apply or were dropped
         // with the batch. Release their admission charge before a fallback
@@ -635,6 +646,9 @@ impl EventLoop {
                 continue;
             }
             let touched_cfs = touched_cfs.remove(&result.request_id).unwrap_or_default();
+            let caller = take_caller(&mut callers, result.request_id);
+            let policy = Some(coalescing_key.durability_policy);
+            self.note_logged_commit(caller, policy, result.op_count);
             self.finish_drained_write_after_publish(
                 result.request_id,
                 Ok(WriteResult {
@@ -777,6 +791,7 @@ impl EventLoop {
                     prepared_transaction: Box::new(prepared_transaction),
                     touched_cfs,
                     charge: request.charge,
+                    caller: request.caller,
                 }
             }
             Err(error) => PrepareOutcome::Error { request_id, error },
@@ -842,6 +857,7 @@ impl EventLoop {
             start_sequence,
             conflict_policy,
             validation,
+            caller,
         } = request;
         let result = self
             .actors
@@ -865,6 +881,9 @@ impl EventLoop {
                 touched_cfs,
             });
         drop(charge);
+        if let Ok(result) = &result {
+            self.note_logged_commit(caller, durability_policy, result.op_count);
+        }
         self.finish_drained_write(request_id, result);
     }
 
@@ -891,7 +910,13 @@ impl EventLoop {
         match prepared {
             Ok(prepared) => {
                 let mut batch = CoalescedTransactionBatch::new(key);
-                batch.push_prepared(request_id, prepared, touched_cfs, request.charge);
+                batch.push_prepared(
+                    request_id,
+                    prepared,
+                    touched_cfs,
+                    request.charge,
+                    request.caller,
+                );
                 self.finish_coalesced_transaction_batch(batch);
             }
             Err(error) => self.finish_drained_write(request_id, Err(error)),
@@ -971,6 +996,17 @@ impl EventLoop {
     }
 }
 
+fn take_caller(
+    callers: &mut Vec<(u64, cntryl_midge_core::telemetry::CallerSpan)>,
+    request_id: u64,
+) -> cntryl_midge_core::telemetry::CallerSpan {
+    callers
+        .iter()
+        .position(|(id, _)| *id == request_id)
+        .map(|index| callers.swap_remove(index).1)
+        .unwrap_or_default()
+}
+
 /// The error for a request a failed group never prepared: it was neither
 /// logged nor applied. The group's `OutcomeUnknown` speaks only for logged units,
 /// so it becomes `Fenced`, which says the request is not applied; any other
@@ -997,6 +1033,7 @@ enum PrepareOutcome {
         prepared_transaction: Box<crate::runtime::actors::wal::PreparedTransactionAppend>,
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
         charge: Option<Box<TransactionMemoryCharge>>,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
     },
     Fallback(ApplyTransactionRequest),
     Error {
@@ -1016,6 +1053,9 @@ pub(super) struct CoalescedTransactionBatch {
     handled: usize,
     fallback_request: Option<ApplyTransactionRequest>,
     deferred_error: Option<(u64, MidgeError)>,
+    /// Upload origins by request, noted only if the request succeeds. A
+    /// cloud group is small, so a scan finds one.
+    callers: Vec<(u64, cntryl_midge_core::telemetry::CallerSpan)>,
 }
 
 impl CoalescedTransactionBatch {
@@ -1036,6 +1076,7 @@ impl CoalescedTransactionBatch {
             handled: 0,
             fallback_request: None,
             deferred_error: None,
+            callers: Vec::new(),
         }
     }
 
@@ -1060,7 +1101,11 @@ impl CoalescedTransactionBatch {
         prepared_transaction: crate::runtime::actors::wal::PreparedTransactionAppend,
         touched_cfs: Vec<cntryl_midge_core::types::ColumnFamilyId>,
         charge: Option<Box<TransactionMemoryCharge>>,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
     ) {
+        if caller.is_upload_origin() {
+            self.callers.push((request_id, caller));
+        }
         self.request_ids.push(request_id);
         self.touched_cfs.insert(request_id, touched_cfs);
         self.prepared.push(prepared_transaction);

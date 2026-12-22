@@ -2,6 +2,7 @@ use super::RuntimeMsg;
 use cntryl_midge_durability::wal::cloud_catalog::CatalogEntry;
 use cntryl_midge_durability::wal::publish::{AckSet, OwedSegment};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Owns cloud WAL admission, acknowledgement, retirement, and local cleanup.
@@ -12,6 +13,8 @@ pub(crate) struct CloudWalUploadTracker {
     acks: AckSet,
     /// Sealed segments the runtime still has to hand to the upload queue.
     backlog: UploadBacklog,
+    /// Traced commits each unpublished segment's upload links to.
+    commit_links: SegmentCommitLinks,
     /// Catalog prunes in flight.
     prunes: PruneTracker,
     /// Sealed segments whose local copies may go (#842).
@@ -253,6 +256,7 @@ impl CloudWalUploadTracker {
         Self {
             acks: AckSet::recovered(recovered),
             backlog: UploadBacklog::with_retry_delay(retry_policy.cloud_wal),
+            commit_links: SegmentCommitLinks::default(),
             prunes: PruneTracker::default(),
             local_retirement: LocalRetirementQueue::default(),
             local_retirement_retry: crate::runtime::retry_schedule::RetrySchedule::new(
@@ -307,6 +311,9 @@ impl CloudWalUploadTracker {
     /// The catalog now publishes `run`.
     pub(super) fn mark_published(&mut self, run: &[OwedSegment]) {
         self.acks.mark_published(run);
+        if let Some(last) = run.last() {
+            self.commit_links.release_through(last.segment_id);
+        }
     }
 
     /// The verified uploads still waiting to be published: they hold local
@@ -315,6 +322,29 @@ impl CloudWalUploadTracker {
     pub(super) fn held_uploads(&self) -> cntryl_midge_storage::hybrid::backend::HeldUploads {
         let (entries, bytes) = self.acks.held();
         cntryl_midge_storage::hybrid::backend::HeldUploads { entries, bytes }
+    }
+
+    /// Note a traced commit, by its upload origin, whose records `segment_id`
+    /// holds.
+    pub(super) fn record_commit(
+        &mut self,
+        segment_id: u64,
+        caller: cntryl_midge_core::telemetry::CallerSpan,
+    ) {
+        self.commit_links.record(segment_id, caller);
+    }
+
+    /// The traced commits `segment_id`'s upload covers, when any.
+    pub(super) fn commit_links(
+        &self,
+        segment_id: u64,
+    ) -> Option<Arc<cntryl_midge_core::telemetry::CommitLinks>> {
+        self.commit_links.segments.get(&segment_id).map(Arc::clone)
+    }
+
+    /// Release every commit list no queued upload still holds.
+    pub(super) fn release_commit_links(&mut self) {
+        self.commit_links.segments.clear();
     }
 
     /// Queue a freshly sealed segment for its first upload.
@@ -387,6 +417,36 @@ impl CloudWalUploadTracker {
         log_start: u64,
     ) -> Vec<(u64, LocalRetirement)> {
         self.local_retirement.drain_below(log_start)
+    }
+}
+
+/// The traced commits held by each WAL segment the catalog has not published.
+///
+/// Telemetry only: nothing here decides what is uploaded, published or
+/// retired. A segment's list is shared with its queued upload, and kept until
+/// publication so an upload requeued before then links to the same commits.
+/// The bounds are `CommitLinks`'s.
+#[derive(Default)]
+struct SegmentCommitLinks {
+    retained: cntryl_midge_core::telemetry::RetainedLinks,
+    segments: BTreeMap<u64, Arc<cntryl_midge_core::telemetry::CommitLinks>>,
+}
+
+impl SegmentCommitLinks {
+    fn record(&mut self, segment_id: u64, caller: cntryl_midge_core::telemetry::CallerSpan) {
+        let links = self.segments.entry(segment_id).or_insert_with(|| {
+            Arc::new(cntryl_midge_core::telemetry::CommitLinks::new(
+                &self.retained,
+            ))
+        });
+        // Only a sealed segment's list is shared, and it takes no commits.
+        if let Some(links) = Arc::get_mut(links) {
+            links.add(caller);
+        }
+    }
+
+    fn release_through(&mut self, segment_id: u64) {
+        self.segments = self.segments.split_off(&segment_id.saturating_add(1));
     }
 }
 
