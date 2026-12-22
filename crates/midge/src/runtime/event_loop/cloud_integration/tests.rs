@@ -7791,9 +7791,9 @@ fn should_admit_async_cloud_flush_with_nonzero_remaining_caller_budget(
         super::super::HandleOutcome::Continue
     );
 
-    // Assert: the per-I/O timeout is capped to the remaining nonzero caller
-    // budget. The accepted worker-owned sync remains pending until progress
-    // consumes its completion.
+    // Assert: any remaining caller budget admits the seal. The accepted
+    // worker-owned sync remains pending until progress consumes its
+    // completion.
     assert!(leader_store.reads() > 0, "real seal authority validation");
     let response = response_rx.try_recv();
     assert!(

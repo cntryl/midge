@@ -50,7 +50,7 @@ impl EventLoop {
         }
     }
 
-    fn settle_writer_handoff(
+    pub(super) fn settle_writer_handoff(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -65,7 +65,7 @@ impl EventLoop {
         }
         self.sync_current_wal()?;
         if self.actors.wal_actor.is_cloud_async() {
-            self.seal_current_cloud_segment_within(deadline)?;
+            self.seal_current_cloud_segment_for_handoff(deadline)?;
             if let Some(error) = self.drain_shutdown_cloud_uploads_within(deadline) {
                 return Err(error);
             }

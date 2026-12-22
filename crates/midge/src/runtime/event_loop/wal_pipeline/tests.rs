@@ -721,6 +721,175 @@ fn should_defer_direct_cloud_seal_until_pending_seal_completes() -> MidgeResult<
     Ok(())
 }
 
+/// A cloud event loop with one unsealed `CloudAsync` commit, and its sequence.
+fn cloud_loop_with_one_commit() -> MidgeResult<(EventLoop, u64)> {
+    let mut event_loop = super::super::tests::create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let mut commit = write(97_820, &[b"sealed"], false);
+    if let RuntimeMsg::ApplyTransaction {
+        durability_policy, ..
+    } = &mut commit
+    {
+        *durability_policy = Some(cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync);
+    }
+    event_loop.process_one(commit, &crossbeam::channel::never());
+    let sequence = event_loop.state.sequence;
+    Ok((event_loop, sequence))
+}
+
+/// Start a seal for a caller that waits `budget`, and return its deadline.
+fn start_cloud_seal(
+    event_loop: &mut EventLoop,
+    request_id: u64,
+    sequence: u64,
+    budget: Duration,
+) -> MidgeResult<cntryl_midge_core::common::OperationDeadline> {
+    loop {
+        let caller = cntryl_midge_core::common::OperationDeadline::from_budget(budget);
+        match event_loop.start_cloud_seal_for_request(&caller, request_id, sequence, true) {
+            Ok(started) => {
+                assert!(started);
+                return Ok(caller);
+            }
+            // Too slow to submit within a short budget: nothing has started.
+            Err(cntryl_midge_core::common::MidgeError::Timeout(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn settle_cloud_seal(event_loop: &mut EventLoop) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while event_loop.pipeline.pending_cloud_seal.is_some() {
+        event_loop.progress_cloud_seal();
+        assert!(Instant::now() < deadline, "the cloud seal did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn should_finish_the_cloud_seal_when_its_waiter_deadline_expires() -> MidgeResult<()> {
+    // Arrange: a caller with a short budget starts a seal whose sync is held.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut event_loop, sequence) = cloud_loop_with_one_commit()?;
+    let segment = event_loop.state.wal.open_segment();
+    let held = HeldSync::at("midge::wal::before_physical_sync");
+    let caller = start_cloud_seal(
+        &mut event_loop,
+        97_821,
+        sequence,
+        Duration::from_millis(100),
+    )?;
+    wait_for_hold(&mut event_loop, &held);
+
+    // Act
+    while !caller.is_expired() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    event_loop.progress_cloud_seal();
+    let fenced = event_loop.pipeline.wal_transition.is_fenced();
+    held.release.send(()).expect("release the sync");
+    settle_cloud_seal(&mut event_loop);
+
+    // Assert
+    assert!(!fenced, "a caller's timeout must not fence the writer");
+    assert!(!event_loop.pipeline.wal_transition.is_fenced());
+    assert!(!event_loop.state.persistence_anomaly_detected());
+    assert_eq!(event_loop.state.wal.open_segment(), segment + 1);
+    assert_eq!(
+        event_loop
+            .pipeline
+            .durability
+            .inflight_segment_for_sequence(sequence),
+        Some(segment)
+    );
+    Ok(())
+}
+
+#[test]
+fn should_fence_the_writer_when_a_cloud_seal_outlasts_the_runtime_budget() -> MidgeResult<()> {
+    // Arrange: the caller would wait far longer than the runtime does.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut event_loop, sequence) = cloud_loop_with_one_commit()?;
+    let segment = event_loop.state.wal.open_segment();
+    event_loop.routing.runtime_response_timeout = Duration::from_millis(100);
+    let response = event_loop
+        .routing
+        .router
+        .register(97_822, "seal held past the runtime budget");
+    let held = HeldSync::at("midge::wal::before_physical_sync");
+    start_cloud_seal(&mut event_loop, 97_822, sequence, Duration::from_mins(5))?;
+    wait_for_hold(&mut event_loop, &held);
+
+    // Act
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !event_loop.pipeline.wal_transition.is_fenced() && Instant::now() < deadline {
+        event_loop.progress_cloud_seal();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Assert: the sync's outcome is unknown, so nothing more may be written.
+    assert!(event_loop.pipeline.wal_transition.is_fenced());
+    assert!(matches!(
+        response.try_recv(),
+        Ok(RuntimeResponse::Error {
+            error: cntryl_midge_core::common::MidgeError::OutcomeUnknown(_),
+            ..
+        })
+    ));
+    held.release.send(()).expect("release the sync");
+    settle_cloud_seal(&mut event_loop);
+    assert_eq!(event_loop.state.wal.open_segment(), segment);
+    Ok(())
+}
+
+#[test]
+fn should_keep_the_incumbent_writable_when_a_handoff_expires_during_the_seal() -> MidgeResult<()> {
+    // Arrange: the drain's first sync, which seals the open segment, outlasts
+    // the handoff.
+    const HANDOFF: Duration = Duration::from_millis(200);
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut event_loop, _) = cloud_loop_with_one_commit()?;
+    let segment = event_loop.state.wal.open_segment();
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::clone(&syncs);
+    fail::cfg_callback("midge::wal::before_physical_sync", move || {
+        if entered.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(HANDOFF);
+        }
+    })
+    .expect("hold the seal's sync");
+
+    // Act: an attempt too slow to reach the seal has changed nothing.
+    let settled = loop {
+        syncs.store(0, Ordering::SeqCst);
+        let handoff = cntryl_midge_core::common::OperationDeadline::from_budget(HANDOFF);
+        let settled = event_loop.settle_writer_handoff(&handoff);
+        if syncs.load(Ordering::SeqCst) > 0 {
+            break settled;
+        }
+    };
+    fail::remove("midge::wal::before_physical_sync");
+
+    let retried = event_loop.seal_current_cloud_segment();
+
+    // Assert: the handoff fails, and the incumbent keeps its writer.
+    assert!(
+        matches!(
+            settled,
+            Err(cntryl_midge_core::common::MidgeError::Timeout(_))
+        ),
+        "{settled:?}"
+    );
+    assert!(!event_loop.pipeline.wal_transition.is_fenced());
+    assert!(
+        matches!(retried, Ok(Some((sealed, _))) if sealed == segment),
+        "{retried:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn should_reject_conflicting_follower_after_held_strict_group_applies() -> MidgeResult<()> {
     // Arrange: a follower observes the original cut and conflicts with a

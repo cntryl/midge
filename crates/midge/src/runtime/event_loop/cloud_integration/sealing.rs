@@ -16,6 +16,7 @@ pub(in crate::runtime::event_loop) struct PendingCloudSeal {
     ticket: crate::runtime::wal_transition::WalSealTicket,
     stage: Option<CloudSealStage>,
     plan: CloudSealPlan,
+    /// The runtime's budget for the seal, not that of a caller waiting on it.
     deadline: cntryl_midge_core::common::OperationDeadline,
     started: Instant,
     failed: bool,
@@ -45,11 +46,17 @@ struct CloudSealWaiter {
 }
 
 impl EventLoop {
+    /// Start sealing the open segment, unless a seal is already running.
+    ///
+    /// `admission` bounds the checks made before any WAL work is submitted.
+    /// Its expiry leaves the segment open for a retry. A submitted seal gets
+    /// the runtime's own budget instead, because an expiry then fences the
+    /// writer, and a caller that stops waiting must not decide that (#1280).
     pub(in crate::runtime::event_loop) fn start_cloud_seal_within(
         &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
+        admission: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
-        let result = self.try_start_cloud_seal_within(deadline);
+        let result = self.try_start_cloud_seal_within(admission);
         if result.is_err() && self.pipeline.durability.cloud_seal_retry_needed() {
             self.pipeline.durability.defer_cloud_seal_retry();
         }
@@ -58,14 +65,15 @@ impl EventLoop {
 
     fn try_start_cloud_seal_within(
         &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
+        admission: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
         if self.pipeline.pending_cloud_seal.is_some() {
             return Ok(true);
         }
-        let Some(plan) = self.prepare_cloud_seal(deadline)? else {
+        let Some(plan) = self.prepare_cloud_seal(admission)? else {
             return Ok(false);
         };
+        let deadline = self.event_loop_cloud_deadline();
         let ticket = self.pipeline.wal_transition.begin_seal(
             plan.segment_id,
             plan.next_segment_id,
@@ -74,7 +82,7 @@ impl EventLoop {
         let submitted =
             self.actors
                 .wal_actor
-                .submit_cloud_upload_flush(&mut self.state, deadline, &ticket);
+                .submit_cloud_upload_flush(&mut self.state, &deadline, &ticket);
         let (physical, expected, submitted_max) = match submitted {
             Ok(submitted) => submitted,
             Err(error) => {
@@ -93,7 +101,7 @@ impl EventLoop {
             ticket,
             stage: Some(CloudSealStage::PrefixSync { physical, expected }),
             plan,
-            deadline: *deadline,
+            deadline,
             started: Instant::now(),
             failed: false,
             waiters: Vec::new(),
@@ -103,12 +111,12 @@ impl EventLoop {
 
     pub(in crate::runtime::event_loop) fn start_cloud_seal_for_request(
         &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
+        admission: &cntryl_midge_core::common::OperationDeadline,
         request_id: u64,
         sequence: u64,
         wait_for_ack: bool,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
-        let started = self.start_cloud_seal_within(deadline)?;
+        let started = self.start_cloud_seal_within(admission)?;
         if started {
             if let Some(pending) = self.pipeline.pending_cloud_seal.as_mut() {
                 pending.waiters.push(CloudSealWaiter {
@@ -466,11 +474,32 @@ impl EventLoop {
         self.seal_current_cloud_segment_within(&deadline)
     }
 
+    /// Seal the open segment for a caller that ends this writer whatever the
+    /// outcome: the seal's fsync fences the writer if `deadline` expires.
     pub(in crate::runtime::event_loop) fn seal_current_cloud_segment_within(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
-        let result = self.try_seal_current_cloud_segment(deadline);
+        self.seal_current_cloud_segment_with_sync(deadline, deadline)
+    }
+
+    /// Seal the open segment for a writer handoff. The incumbent serves again
+    /// if the handoff runs out of time, so the fsync, which fences the writer
+    /// when its deadline expires, runs under the runtime's budget (#1280).
+    pub(in crate::runtime::event_loop) fn seal_current_cloud_segment_for_handoff(
+        &mut self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
+        let sync = self.event_loop_cloud_deadline();
+        self.seal_current_cloud_segment_with_sync(deadline, &sync)
+    }
+
+    fn seal_current_cloud_segment_with_sync(
+        &mut self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+        sync: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
+        let result = self.try_seal_current_cloud_segment(deadline, sync);
         if result.is_err() && self.pipeline.durability.cloud_seal_retry_needed() {
             self.pipeline.durability.defer_cloud_seal_retry();
         }
@@ -480,6 +509,7 @@ impl EventLoop {
     fn try_seal_current_cloud_segment(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
+        sync: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
         let Some(plan) = self.prepare_cloud_seal(deadline)? else {
             return Ok(None);
@@ -499,7 +529,7 @@ impl EventLoop {
         let flushed =
             self.actors
                 .wal_actor
-                .flush_for_cloud_upload_within(&mut self.state, deadline, &ticket);
+                .flush_for_cloud_upload_within(&mut self.state, sync, &ticket);
         let max_sequence = match flushed {
             Ok(max_sequence) => max_sequence,
             Err(error) => {
