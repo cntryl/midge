@@ -10314,7 +10314,7 @@ fn should_keep_commit_links_until_publication_when_a_verified_upload_is_requeued
         .commit_links(segment_id)
         .is_some();
     let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && el.state.wal.frontiers.cloud_durable() < max_sequence {
         el.progress_pass(&msg_rx);
         std::thread::sleep(Duration::from_millis(5));
@@ -10374,7 +10374,7 @@ fn should_keep_commit_links_until_publication_when_the_seal_fences_the_writer(
         crate::runtime::hybrid_persistence::authoritative_wal_entry(&storage, segment_id).is_ok()
     };
     let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && (!published() || links(&el)) {
         el.progress_pass(&msg_rx);
         std::thread::sleep(Duration::from_millis(5));

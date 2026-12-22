@@ -84,8 +84,8 @@ links. Because the links are added after `midge.cloud.upload` starts, a sampler
 does not see them.
 
 The span goes to the subscriber of the segment's first commit that had an
-OpenTelemetry context. When none had, it goes to the process's global
-subscriber.
+OpenTelemetry context. When none had, or that subscriber filters the span out,
+it goes to the process's global subscriber.
 
 Separately, the flush link holds the latest commit span of each column family
 until that family's next flush, on local and cloud storage. That one span and

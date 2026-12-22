@@ -172,12 +172,20 @@ pub struct TraceHost {
 
 impl TraceHost {
     pub fn new() -> (Self, tracing::Dispatch) {
+        Self::taking(|_| true)
+    }
+
+    /// A host whose subscriber takes only the spans and events `filter` names.
+    pub fn taking(
+        filter: impl Fn(&tracing::Metadata<'_>) -> bool + Send + Sync + 'static,
+    ) -> (Self, tracing::Dispatch) {
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
             .build();
         let events = EventLog::default();
         let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::filter_fn(filter))
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("host")))
             .with(events.clone());
         let host = Self {

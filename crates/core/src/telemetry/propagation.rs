@@ -287,12 +287,13 @@ impl CommitLinks {
     /// `midge.cloud.commits`, which the span must declare.
     ///
     /// The span is created on the subscriber of the first commit that had a
-    /// span context, or on the calling thread's when none had. The links are
-    /// added through the context that subscriber's bridge attaches on entry.
-    pub fn linked_span(&self, create_span: impl FnOnce() -> tracing::Span) -> tracing::Span {
+    /// span context. It is created on the calling thread's instead when no
+    /// commit had one, or when that subscriber filters the span out. The links
+    /// are added through the context a subscriber's bridge attaches on entry.
+    pub fn linked_span(&self, create_span: impl Fn() -> tracing::Span) -> tracing::Span {
         #[cfg(feature = "otel")]
         if self.commits > 0 {
-            return on_subscriber(self.subscriber.as_ref(), || {
+            let create_linked = || {
                 let span = create_span();
                 span.record("midge.cloud.commits", self.commits);
                 if !span.is_disabled() {
@@ -305,7 +306,13 @@ impl CommitLinks {
                     });
                 }
                 span
-            });
+            };
+            let span = on_subscriber(self.subscriber.as_ref(), create_linked);
+            return if span.is_disabled() {
+                create_linked()
+            } else {
+                span
+            };
         }
         create_span()
     }

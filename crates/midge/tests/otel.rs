@@ -905,6 +905,43 @@ mod upload_links {
         Ok(())
     }
 
+    #[test]
+    fn should_export_the_upload_span_when_the_commit_subscriber_filters_it_out() -> MidgeResult<()>
+    {
+        // Arrange: the host exports through its global subscriber, and one
+        // thread commits under an OpenTelemetry subscriber that takes only
+        // commit spans.
+        let trace = traces();
+        let (_commits, commits_only) =
+            TraceHost::taking(|metadata| metadata.name() == "midge.commit");
+        let directory = tempfile::tempdir()?;
+        let mut engine = open_sealing_on_demand(directory.path())?;
+        tracing::dispatcher::with_default(&commits_only, || commit_async(&engine, b"scoped"))?;
+
+        // Act
+        let sequence = tracing::info_span!("host.filtered_first")
+            .in_scope(|| commit_async(&engine, b"global"))?;
+        wait_until_durable(&engine, sequence)?;
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        let request = named(trace, "host.filtered_first").remove(0);
+        let commit = named(trace, "midge.commit")
+            .into_iter()
+            .find(|span| span.parent_span_id == request.span_context.span_id())
+            .expect("the global exporter has the commit");
+        let uploads = named(trace, "midge.cloud.upload");
+        assert_eq!(
+            uploads
+                .iter()
+                .filter(|upload| links_to(upload, &commit))
+                .count(),
+            1,
+            "the global exporter must receive the upload that covers its commit"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "failpoints")]
     #[test]
     fn should_upload_recovered_segments_without_links_when_restarted() -> MidgeResult<()> {
