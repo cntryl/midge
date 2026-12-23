@@ -792,8 +792,33 @@ impl Drop for BlockedDeleteReleaseGuard {
 
 struct ArmedDelayedHeadStorageBackend {
     inner: Arc<cntryl_midge_storage::filesystem::FileSystem>,
-    delay: Duration,
-    delay_next_head: AtomicBool,
+    hold_next_head: AtomicBool,
+    held: Arc<HeldHead>,
+}
+
+/// One provider reply, held until the test releases it or `limit` passes.
+struct HeldHead {
+    limit: Duration,
+    released: Mutex<bool>,
+    changed: Condvar,
+    answered: AtomicBool,
+}
+
+impl HeldHead {
+    fn wait(&self) {
+        let released = self.released.lock().unwrap();
+        drop(
+            self.changed
+                .wait_timeout_while(released, self.limit, |released| !*released)
+                .unwrap(),
+        );
+        self.answered.store(true, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
 }
 
 struct CommitThenBlockCatalogCasCallbackBackend {
@@ -874,16 +899,43 @@ impl CommitThenBlockCatalogCasCallbackBackend {
 }
 
 impl ArmedDelayedHeadStorageBackend {
+    /// Answer the armed HEAD after `delay`.
     fn new(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>, delay: Duration) -> Self {
         Self {
             inner,
-            delay,
-            delay_next_head: AtomicBool::new(false),
+            hold_next_head: AtomicBool::new(false),
+            held: Arc::new(HeldHead {
+                limit: delay,
+                released: Mutex::new(false),
+                changed: Condvar::new(),
+                answered: AtomicBool::new(false),
+            }),
         }
     }
 
+    /// Hold the armed HEAD until `release`. A caller that returns before
+    /// `answered` did not wait for the provider, however long it took. An
+    /// unbounded caller gets its answer from the limit and fails that check.
+    fn holding(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>) -> Self {
+        Self::new(inner, Duration::from_secs(30))
+    }
+
     fn arm(&self) {
-        self.delay_next_head.store(true, Ordering::SeqCst);
+        self.hold_next_head.store(true, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.held.release();
+    }
+
+    fn answered(&self) -> bool {
+        self.held.answered.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ArmedDelayedHeadStorageBackend {
+    fn drop(&mut self) {
+        self.held.release();
     }
 }
 
@@ -903,11 +955,11 @@ impl cntryl_midge_storage::StorageBackend for ArmedDelayedHeadStorageBackend {
         request: cntryl_midge_storage::StorageRequest,
         callback: cntryl_midge_storage::StorageCallback,
     ) {
-        if self.delay_next_head.swap(false, Ordering::SeqCst) {
+        if self.hold_next_head.swap(false, Ordering::SeqCst) {
             let inner = Arc::clone(&self.inner);
-            let delay = self.delay;
+            let held = Arc::clone(&self.held);
             std::thread::spawn(move || {
-                std::thread::sleep(delay);
+                held.wait();
                 inner.submit_range_head_request(request, callback);
             });
         } else {
@@ -920,11 +972,11 @@ impl cntryl_midge_storage::StorageBackend for ArmedDelayedHeadStorageBackend {
         request: cntryl_midge_storage::StorageRequest,
         callback: cntryl_midge_storage::StorageCallback,
     ) {
-        if self.delay_next_head.swap(false, Ordering::SeqCst) {
+        if self.hold_next_head.swap(false, Ordering::SeqCst) {
             let inner = Arc::clone(&self.inner);
-            let delay = self.delay;
+            let held = Arc::clone(&self.held);
             std::thread::spawn(move || {
-                std::thread::sleep(delay);
+                held.wait();
                 inner.submit_head_request(request, callback);
             });
         } else {
@@ -3201,7 +3253,7 @@ fn should_set_hybrid_storage() {
 fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recovers(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: seed a valid prune candidate while the backend is responsive,
-    // then make one healthy provider proof slower than the maintenance budget.
+    // then hold one healthy provider proof past the maintenance budget.
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
@@ -3209,10 +3261,7 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
         cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
             .expect("open delayed prune cloud backend"),
     );
-    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::new(
-        cloud_fs,
-        Duration::from_secs(1),
-    ));
+    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::holding(cloud_fs));
     el.actors.cloud_coordinator.hybrid_storage =
         Some(Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
             delayed_cloud.clone(),
@@ -3234,22 +3283,17 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
 
     // Act: submission remains asynchronous, but joining the attempt must also
     // be bounded so shutdown cannot inherit an unbounded provider wait.
-    let started = Instant::now();
     el.prune_cloud_wal_segments_covered_by_manifest();
-    let submission_elapsed = started.elapsed();
     el.join_cloud_wal_prune_worker();
-    let attempt_elapsed = started.elapsed();
+    let waited_for_provider = delayed_cloud.answered();
+    delayed_cloud.release();
     el.tick_hybrid_storage();
 
     // Assert: the timed-out attempt retains authority. Once the fixture's one
-    // delayed HEAD is consumed, a later callerless retry completes cleanup.
+    // held HEAD is consumed, a later callerless retry completes cleanup.
     assert!(
-        submission_elapsed < Duration::from_millis(500),
-        "callerless WAL prune monopolized the event loop: {submission_elapsed:?}"
-    );
-    assert!(
-        attempt_elapsed < Duration::from_millis(500),
-        "callerless WAL prune exceeded its aggregate maintenance budget: {attempt_elapsed:?}"
+        !waited_for_provider,
+        "callerless WAL prune exceeded its aggregate maintenance budget"
     );
     assert!(
         remote_wal_path_for_test(&el, segment_id).exists(),
@@ -3271,10 +3315,10 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
         .prunes()
         .contains(segment_id));
 
-    // Restore a normal maintenance budget for the recovery attempt. The
+    // Restore the ordinary maintenance budget for the recovery attempt. The
     // initial 100 ms budget is deliberately adversarial and can also expire
-    // under parallel test-runner load after the injected delay is gone.
-    el.routing.runtime_response_timeout = Duration::from_secs(1);
+    // under parallel test-runner load after the held reply is gone.
+    el.routing.runtime_response_timeout = Duration::from_secs(30);
     el.prune_cloud_wal_segments_covered_by_manifest();
     drain_prune_completion_for_test(&mut el);
     assert!(
@@ -8377,10 +8421,7 @@ fn should_bound_pending_cloud_ack_given_shutdown_deadline(
         cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
             .expect("open delayed shutdown acknowledgement cloud backend"),
     );
-    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::new(
-        cloud_fs,
-        Duration::from_secs(1),
-    ));
+    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::holding(cloud_fs));
     let cloud: Arc<dyn cntryl_midge_storage::StorageBackend> = delayed_cloud.clone();
     let (storage_event_tx, storage_event_rx) = crossbeam::channel::unbounded();
     let storage = Arc::new(cntryl_midge_storage::HybridStorage::new_with_event_sender(
@@ -8420,15 +8461,13 @@ fn should_bound_pending_cloud_ack_given_shutdown_deadline(
     let response_rx = el.routing.router.register(request_id, "Shutdown");
 
     // Act
-    let started = Instant::now();
     let outcome = el.handle_shutdown(Some(request_id));
-    let elapsed = started.elapsed();
 
     // Assert
     assert_eq!(outcome, super::super::HandleOutcome::Break);
     assert!(
-        elapsed < Duration::from_millis(500),
-        "pending CloudAck settlement exceeded the shared shutdown deadline: {elapsed:?}"
+        !delayed_cloud.answered(),
+        "pending CloudAck settlement outlasted the shared shutdown deadline"
     );
     assert!(matches!(
         response_rx.try_recv(),
@@ -8517,10 +8556,7 @@ fn should_bound_callerless_ack_when_provider_exceeds_maintenance_budget(
         cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
             .expect("open delayed acknowledgement cloud backend"),
     );
-    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::new(
-        cloud_fs,
-        Duration::from_secs(1),
-    ));
+    let delayed_cloud = Arc::new(ArmedDelayedHeadStorageBackend::holding(cloud_fs));
     el.set_hybrid_storage(Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
         delayed_cloud.clone(),
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
@@ -8538,20 +8574,15 @@ fn should_bound_callerless_ack_when_provider_exceeds_maintenance_budget(
     delayed_cloud.arm();
 
     // Act
-    let started = Instant::now();
     el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
         segment_id,
         max_sequence,
     });
-    let elapsed = started.elapsed();
 
     // Assert
-    // Keep enough separation between the 100 ms maintenance budget and the
-    // one-second provider response to tolerate loaded cross-platform runners
-    // while still failing if acknowledgement waits for that response.
     assert!(
-        elapsed < Duration::from_millis(500),
-        "callerless acknowledgement monopolized the event loop: {elapsed:?}"
+        !delayed_cloud.answered(),
+        "callerless acknowledgement waited for the provider"
     );
     assert!(el.state.persistence_anomaly_detected());
     assert_eq!(

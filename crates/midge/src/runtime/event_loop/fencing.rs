@@ -284,17 +284,19 @@ mod takeover_tests {
 
     #[test]
     fn should_reject_predecessor_when_successor_takes_expired_lease() {
-        // Arrange
+        const TTL: std::time::Duration = std::time::Duration::from_mins(1);
+        // Arrange: both holders judge a stored lease by one simulated clock.
         let directory = tempfile::tempdir().unwrap();
-        let predecessor = Arc::new(
-            cntryl_midge_durability::lease::FileSystemLease::new_with_ttl_and_clock_skew_tolerance(
-                directory.path(),
-                false,
-                std::time::Duration::from_secs(2),
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        let lease = || {
+            Arc::new(cntryl_midge_durability::lease::FileSystemLease::with_root(
+                cntryl_midge_core::io::real::test_root(directory.path()),
+                TTL,
                 std::time::Duration::ZERO,
-            )
-            .unwrap(),
-        );
+                cntryl_midge_durability::lease::LeaseClock::injected(Arc::new(clock.clone())),
+            ))
+        };
+        let predecessor = lease();
         let _old_guard = Arc::clone(&predecessor).try_acquire().unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let fence = RuntimeFence {
@@ -305,35 +307,22 @@ mod takeover_tests {
             leader_store: predecessor.get_leader_store(),
             leader_holder_id: Some(predecessor.holder_id()),
         };
+        // The holder's own deadline is monotonic. It must not outlast the TTL
+        // after which others may take over.
         let remaining = predecessor
             .lease_validity()
             .remaining(predecessor.epoch())
             .unwrap();
-        std::thread::sleep(remaining + std::time::Duration::from_millis(100));
-        let successor = Arc::new(
-            cntryl_midge_durability::lease::FileSystemLease::new_with_ttl_and_clock_skew_tolerance(
-                directory.path(),
-                false,
-                std::time::Duration::from_secs(2),
-                std::time::Duration::ZERO,
-            )
-            .unwrap(),
-        );
-        // Persisted UTC expiry can lag the predecessor's monotonic deadline
-        // when filesystem work delays publication. Wait only for confirmed
-        // contention; ambiguous ownership and other errors remain terminal.
-        let takeover_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let _new_guard = loop {
-            match Arc::clone(&successor).try_acquire() {
-                Ok(guard) => break guard,
-                Err(cntryl_midge_durability::lease::LeaseError::AcquisitionFailed(_))
-                    if std::time::Instant::now() < takeover_deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(error) => panic!("successor acquisition after real expiry failed: {error}"),
-            }
-        };
+        assert!(remaining <= TTL, "{remaining:?}");
+        fence.check_health().unwrap();
+        let successor = lease();
+        assert!(matches!(
+            Arc::clone(&successor).try_acquire(),
+            Err(cntryl_midge_durability::lease::LeaseError::AcquisitionFailed(_))
+        ));
+        clock.advance(TTL + std::time::Duration::from_secs(1));
+        predecessor.lease_validity().expire_for_test();
+        let _new_guard = Arc::clone(&successor).try_acquire().unwrap();
         assert!(healthy.load(std::sync::atomic::Ordering::Acquire));
         // Act
         let result = fence.check_health();

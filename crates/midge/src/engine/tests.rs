@@ -2645,9 +2645,11 @@ fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> Midg
 
 #[test]
 fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> MidgeResult<()> {
+    const TTL: Duration = Duration::from_mins(10);
     // Arrange
     for cloud in [false, true] {
         let directory = tempfile::tempdir()?;
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
         let build_options = |ttl| {
             let builder = if cloud {
                 OpenOptions::cloud_simulated(directory.path(), "authority-test", "db")
@@ -2657,12 +2659,13 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
             builder
                 .lease_ttl(ttl)
                 .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
                 .build()
         };
         // All holders use the same TTL: filesystem takeover judges freshness
-        // with the acquiring holder's TTL. Stop the predecessor and wait for
-        // real expiry without putting healthy I/O on a one-second deadline.
-        let options = build_options(Duration::from_secs(30))?;
+        // with the acquiring holder's TTL. It is too long to run out while a
+        // holder does healthy I/O; the predecessor's expiry is explicit.
+        let options = build_options(TTL)?;
         eprintln!("takeover cloud={cloud}: seed under healthy lease");
         let mut seeder = Engine::open(options.clone())?;
         let cf = seeder.get_column_family("default").unwrap();
@@ -2676,7 +2679,7 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         seed.commit(durability)?;
         seeder.flush_cf(&cf)?;
         seeder.shutdown(Duration::from_secs(5))?;
-        eprintln!("takeover cloud={cloud}: prepare predecessor for real expiry");
+        eprintln!("takeover cloud={cloud}: prepare predecessor for expiry");
         let predecessor = Engine::open(options.clone())?;
         let mut before_gc = predecessor.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         before_gc.put(b"stale-before".to_vec(), b"invalid".to_vec(), None)?;
@@ -2693,8 +2696,9 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         assert!(heartbeat.is_healthy());
         let validity = heartbeat.validity_for_test().unwrap();
         let old_epoch = predecessor.lease_state.lease.as_ref().unwrap().epoch();
-        let remaining = validity.remaining(old_epoch)?;
-        std::thread::sleep(remaining + Duration::from_millis(100));
+        assert!(validity.remaining(old_epoch)? <= TTL);
+        validity.expire_for_test();
+        clock.advance(TTL + Duration::from_secs(1));
         // The runtime shares this health flag and may correctly notice expiry
         // even with both heartbeat workers stopped. Assert the actual authority
         // boundary; separate tests cover expiry without any notification.
@@ -2704,20 +2708,8 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         ));
         drop(heartbeat);
         // Act
-        eprintln!("takeover cloud={cloud}: open healthy successor after real expiry");
-        // The filesystem lease checks persisted UTC age, while the watchdog
-        // expires against a monotonic clock. Allow bounded clock settling;
-        // never bypass ownership checks or retry an indeterminate failure.
-        let takeover_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut successor = loop {
-            match Engine::open(options.clone()) {
-                Ok(engine) => break engine,
-                Err(MidgeError::LeaseHeld(_)) if std::time::Instant::now() < takeover_deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        eprintln!("takeover cloud={cloud}: open healthy successor after expiry");
+        let mut successor = Engine::open(options.clone())?;
         assert!(successor.lease_state.lease.as_ref().unwrap().epoch() > old_epoch);
         let first = before_gc.commit(WriteOptions::best_effort());
         let successor_cf = successor.get_column_family("default").unwrap();
