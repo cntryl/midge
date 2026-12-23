@@ -285,14 +285,7 @@ impl EventLoop {
             message,
             RuntimeMsg::Shutdown | RuntimeMsg::ShutdownWithResponse { .. }
         );
-        let caller_count = self
-            .pipeline
-            .wal_commits
-            .deferred
-            .iter()
-            .filter(|pending| pending.message.request_id().is_some())
-            .count();
-        if request_id.is_some() && !shutdown && caller_count >= MAX_DEFERRED_CALLERS {
+        if request_id.is_some() && !shutdown && self.deferred_callers_at_limit() {
             self.reject_pipeline_message(
                 &message,
                 MidgeError::WriteStall("ordered WAL admission queue is full".into()),
@@ -324,6 +317,33 @@ impl EventLoop {
                 message,
                 reservation,
             });
+    }
+
+    /// Whether the deferred queue has no room for another caller.
+    ///
+    /// Nobody needs a queued durability wait whose caller has gone, so a full
+    /// queue drops those before it refuses anyone. Running one could at most
+    /// prompt an earlier seal; the segment's own triggers still seal it.
+    fn deferred_callers_at_limit(&mut self) -> bool {
+        let deferred = &mut self.pipeline.wal_commits.deferred;
+        let at_limit = |deferred: &VecDeque<DeferredMutation>| {
+            deferred
+                .iter()
+                .filter(|pending| pending.message.request_id().is_some())
+                .count()
+                >= MAX_DEFERRED_CALLERS
+        };
+        if !at_limit(deferred) {
+            return false;
+        }
+        let router = &self.routing.router;
+        deferred.retain(|pending| match pending.message {
+            RuntimeMsg::SealWalForCloud { request_id, .. } => {
+                router.registered_at(request_id).is_some()
+            }
+            _ => true,
+        });
+        at_limit(deferred)
     }
 
     fn reject_pipeline_message(&self, message: &RuntimeMsg, error: MidgeError) {

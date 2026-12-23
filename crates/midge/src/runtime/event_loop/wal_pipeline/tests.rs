@@ -847,6 +847,43 @@ fn should_fence_the_writer_when_a_cloud_seal_outlasts_the_runtime_budget() -> Mi
 }
 
 #[test]
+fn should_queue_a_commit_when_expired_waits_fill_the_queue() -> MidgeResult<()> {
+    // Arrange: a seal's sync is held, and callers that have since given up
+    // left a queue full of waits behind one that is still wanted.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut event_loop, sequence) = cloud_loop_with_one_commit()?;
+    let held = HeldSync::at("midge::wal::before_physical_sync");
+    start_cloud_seal(&mut event_loop, 97_823, sequence, Duration::from_mins(5))?;
+    wait_for_hold(&mut event_loop, &held);
+    let live = 97_900;
+    let _waiting = event_loop.routing.router.register(live, "SealWalForCloud");
+    let last = live + u64::try_from(MAX_DEFERRED_CALLERS).expect("small limit");
+    for request_id in live..last {
+        event_loop.process_one(
+            RuntimeMsg::SealWalForCloud {
+                request_id,
+                sequence,
+                wait_for_ack: true,
+            },
+            &crossbeam::channel::never(),
+        );
+    }
+
+    // Act
+    let response = event_loop.routing.router.register(last, "ApplyTransaction");
+    event_loop.process_one(write(last, &[b"next"], false), &crossbeam::channel::never());
+    let answer = response.try_recv();
+    let queued = event_loop.deferred_wal_request_ids();
+    held.release.send(()).expect("release the sync");
+    settle_cloud_seal(&mut event_loop);
+
+    // Assert
+    assert!(answer.is_err(), "the commit was refused: {answer:?}");
+    assert_eq!(queued, [live, last]);
+    Ok(())
+}
+
+#[test]
 fn should_keep_the_incumbent_writable_when_a_handoff_expires_during_the_seal() -> MidgeResult<()> {
     // Arrange: the drain's first sync, which seals the open segment, outlasts
     // the handoff.
