@@ -526,6 +526,10 @@ impl EventLoop {
         self.schedule_compaction_after_flush_publication(&delta.file_meta.name);
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_wal_prune");
         if cloud_metadata_published {
+            self.actors
+                .cloud_coordinator
+                .cloud_wal
+                .expedite_catalog_retirement_retry();
             self.prune_cloud_wal_segments_covered_by_manifest();
         } else {
             self.prune_local_wal_segments_covered_by_manifest();

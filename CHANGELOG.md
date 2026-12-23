@@ -20,6 +20,11 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Cleaning up old write-ahead log segments in the store no longer blocks a
+  finished flush or compaction. Before, a cleanup that kept failing was started
+  again at once, so a `compact_all` could time out and other compactions could
+  not publish. Finished work now goes first, and a failed cleanup waits one
+  second before its next try, then longer each time, up to 30 seconds (#1328).
 - Compaction no longer takes a flushed file whose flush has not finished, for
   example because the store did not answer. Before, `flush_cf`, `compact_all`
   and shutdown could then fail until the database was reopened, and after a

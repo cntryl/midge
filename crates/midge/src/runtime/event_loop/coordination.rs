@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The longest a cleanup that keeps failing waits for its next try.
+const LONGEST_CATALOG_RETIREMENT_DELAY: Duration = Duration::from_secs(30);
+
 /// Owns cloud WAL admission, acknowledgement, retirement, and local cleanup.
 pub(crate) struct CloudWalUploadTracker {
     /// Acknowledged segments: verified uploads, and segments the catalog
@@ -20,6 +23,10 @@ pub(crate) struct CloudWalUploadTracker {
     /// Sealed segments whose local copies may go (#842).
     local_retirement: LocalRetirementQueue,
     pub(super) local_retirement_retry: crate::runtime::retry_schedule::RetrySchedule,
+    /// When the next catalog cleanup may start after one failed.
+    pub(super) catalog_retirement_retry: crate::runtime::retry_schedule::RetrySchedule,
+    /// How long the first of those waits is.
+    catalog_retirement_delay: Duration,
 }
 
 /// Sealed segments the runtime owes the upload queue, each with the last
@@ -262,6 +269,10 @@ impl CloudWalUploadTracker {
             local_retirement_retry: crate::runtime::retry_schedule::RetrySchedule::new(
                 retry_policy.cloud_wal,
             ),
+            catalog_retirement_retry: crate::runtime::retry_schedule::RetrySchedule::new(
+                retry_policy.cloud_wal,
+            ),
+            catalog_retirement_delay: retry_policy.cloud_wal,
         }
     }
 
@@ -284,6 +295,28 @@ impl CloudWalUploadTracker {
     /// The catalog prunes in flight.
     pub(super) fn prunes(&self) -> &PruneTracker {
         &self.prunes
+    }
+
+    /// End `segment_id`'s prune without retiring it. The next cleanup waits
+    /// once the whole attempt has ended, so a batch counts as one failure.
+    pub(super) fn fail_prune(&mut self, segment_id: u64) {
+        if self.prunes.release(segment_id) && self.prunes.len() == 0 {
+            self.catalog_retirement_retry
+                .back_off(LONGEST_CATALOG_RETIREMENT_DELAY);
+        }
+    }
+
+    /// Forget earlier cleanup failures.
+    pub(super) fn reset_catalog_retirement_retry(&mut self) {
+        self.catalog_retirement_retry
+            .reset(self.catalog_retirement_delay);
+    }
+
+    /// Let a waiting cleanup retry now: what it failed on may have changed.
+    pub(super) fn expedite_catalog_retirement_retry(&mut self) {
+        if self.catalog_retirement_retry.is_scheduled() {
+            self.catalog_retirement_retry.mark_due();
+        }
     }
 
     /// Acknowledge `segment_id` as published, as recovery would.
