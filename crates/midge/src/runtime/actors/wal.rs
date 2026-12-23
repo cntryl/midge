@@ -1164,7 +1164,7 @@ impl WalActor {
         }
     }
 
-    fn is_authority_failure(error: &MidgeError) -> bool {
+    pub(crate) fn is_authority_failure(error: &MidgeError) -> bool {
         matches!(
             error,
             MidgeError::Fenced(_)
@@ -1290,7 +1290,9 @@ impl WalActor {
         }
     }
 
-    fn write_authority(&self) -> Option<cntryl_midge_durability::wal::traits::WriteAuthority> {
+    pub(crate) fn write_authority(
+        &self,
+    ) -> Option<cntryl_midge_durability::wal::traits::WriteAuthority> {
         let validity = self.lease_validity.clone();
         let leader_store = self.leader_store.clone();
         if validity.is_none() && leader_store.is_none() {

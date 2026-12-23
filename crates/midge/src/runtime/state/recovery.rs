@@ -249,6 +249,9 @@ impl RuntimeState {
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let RecoveryWalInput { wal, fence } = wal_input;
+        let write_authority = fence
+            .as_ref()
+            .map(crate::runtime::wal_history::WalHistoryFence::write_authority);
         let persistence = RuntimePersistence::from_memory_mode(memory_mode);
         let RecoveredStartup {
             opened_in_salvage_mode,
@@ -345,6 +348,7 @@ impl RuntimeState {
             active_compactions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_compaction_waits: std::collections::BTreeMap::new(),
         };
+        state.manifest_store.set_write_authority(write_authority);
         Self::finish_recovery_state(&mut state, scope)?;
         Ok(state)
     }
@@ -381,7 +385,24 @@ impl RuntimeState {
                 intent_log: intents.clone(),
             }
         } else {
-            Self::load_recovery_state(db_path, persistence.is_memory(), recovery_policy, fs, scope)?
+            let load = || {
+                Self::load_recovery_state(
+                    db_path,
+                    persistence.is_memory(),
+                    recovery_policy,
+                    fs,
+                    scope,
+                )
+            };
+            match &wal_fence {
+                // Salvage rewrites the metadata files that it repairs.
+                Some(fence)
+                    if recovery_policy == cntryl_midge_durability::RecoveryPolicy::Salvage =>
+                {
+                    fence.with_writer_effect(load)?
+                }
+                _ => load()?,
+            }
         };
         let column_families = Self::bootstrap_column_families(&manifest, persistence.is_memory());
         let wal_recovery = match wal {
@@ -1518,16 +1539,21 @@ impl RuntimeState {
         // New intents will be written during normal operation
         self.check_startup_scope("intent log clear")?;
         if !self.is_memory_mode() {
-            if let Err(error) = cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                &self.fs,
-                &[],
-                self.manifest_store.uses_format_10(),
-            ) {
+            let cleared = self.manifest_store.with_write_authority(|| {
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
+                    &self.fs,
+                    &[],
+                    self.manifest_store.uses_format_10(),
+                )
+            });
+            if let Err(error) = cleared {
                 if self.manifest_store.uses_format_10() {
                     self.fence_metadata_until_reloaded();
                     return Err(error);
                 }
-                if matches!(error, MidgeError::Timeout(_)) {
+                if matches!(error, MidgeError::Timeout(_))
+                    || crate::runtime::actors::wal::WalActor::is_authority_failure(&error)
+                {
                     return Err(error);
                 }
                 let _ = self.handle_recovery_issue(format!(

@@ -14,6 +14,10 @@
 //! snapshot before trusting its position, and any failed write forgets it, so
 //! the
 //! next operation re-reads the position from disk and repairs a torn tail.
+//!
+//! The writer lock of the journal works inside one process only. Another
+//! process that took over the database is kept out by the lease, so every
+//! write also runs under the writer authority, like WAL writes do (#1374).
 
 use crate::metadata::accounted_fs::account_fs;
 #[cfg(any(test, feature = "internal-testing"))]
@@ -22,6 +26,7 @@ use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::metadata::journal::{self, ManifestEdit};
 use crate::metadata::persistence::{JournalPosition, WrittenCheckpoint};
 use crate::metadata::{Manifest, ManifestPersistence};
+use crate::wal::traits::WriteAuthority;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::traits::{Fs, FsError, FsPath};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +66,7 @@ pub struct ManifestStore {
     // A frontier fallback may refresh `known` after a failed snapshot. Only
     // a successful checkpoint can release publication backpressure.
     checkpoint_retry_required: AtomicBool,
+    write_authority: parking_lot::RwLock<Option<WriteAuthority>>,
     format_version: u32,
     accounting: Owner,
     medium: Medium,
@@ -169,8 +175,36 @@ impl ManifestStore {
             medium,
             known: parking_lot::Mutex::new(None),
             checkpoint_retry_required: AtomicBool::new(false),
+            write_authority: parking_lot::RwLock::new(None),
             format_version,
         }
+    }
+
+    /// Install the lease authority that every later metadata write runs under.
+    pub fn set_write_authority(&self, authority: Option<WriteAuthority>) {
+        *self.write_authority.write() = authority;
+    }
+
+    /// Run `write` only while this process owns the database, and keep a
+    /// successor out until it returns. A writer that lost its lease gets an
+    /// error and `write` does not run.
+    ///
+    /// Every write of the store runs this way. Use it directly for a metadata
+    /// file that the store does not write itself, such as the intent log.
+    /// `write` must not call the store or write to the WAL: one thread cannot
+    /// enter the authority twice.
+    ///
+    /// # Errors
+    /// Returns the authority failure or the error of `write`.
+    pub fn with_write_authority<T>(
+        &self,
+        write: impl FnOnce() -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let Some(authority) = self.write_authority.read().clone() else {
+            return write();
+        };
+        crate::wal::writer_effect::with_writer_effect(|run| authority.run(run), write)
+            .map_err(|failure| failure.error)?
     }
 
     #[cfg(any(test, feature = "internal-testing"))]
@@ -211,21 +245,21 @@ impl ManifestStore {
             .accounting
             .begin(OperationKind::JournalAppend, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
-        let result = if self.format_version == crate::metadata::format::CURRENT_FORMAT_VERSION + 1 {
-            append_format_10(&fs, edit, write_started)
-        } else {
-            edit.validate_for_append().and_then(|()| {
-                self.write_next_with_fs(&fs, |fs, edit_id| {
-                    journal::append_validated_edit_with_id_observed(
-                        fs,
-                        edit,
-                        edit_id,
-                        Some(&operation),
-                        write_started,
-                    )
-                })
+        let result = self.with_write_authority(|| {
+            if self.uses_format_10() {
+                return append_format_10(&fs, edit, write_started);
+            }
+            edit.validate_for_append()?;
+            self.write_next_with_fs(&fs, |fs, edit_id| {
+                journal::append_validated_edit_with_id_observed(
+                    fs,
+                    edit,
+                    edit_id,
+                    Some(&operation),
+                    write_started,
+                )
             })
-        };
+        });
         operation.finish(result.is_ok());
         result
     }
@@ -236,21 +270,21 @@ impl ManifestStore {
             .begin(OperationKind::JournalAppend, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
         let batch = ManifestEdit::Batch(edits.to_vec());
-        let result = if self.format_version == crate::metadata::format::CURRENT_FORMAT_VERSION + 1 {
-            append_format_10(&fs, &batch, None)
-        } else {
-            batch.validate_for_append().and_then(|()| {
-                self.write_next_with_fs(&fs, |fs, edit_id| {
-                    journal::append_validated_edit_batch_with_id_observed(
-                        fs,
-                        edits,
-                        edit_id,
-                        Some(&operation),
-                        None,
-                    )
-                })
+        let result = self.with_write_authority(|| {
+            if self.uses_format_10() {
+                return append_format_10(&fs, &batch, None);
+            }
+            batch.validate_for_append()?;
+            self.write_next_with_fs(&fs, |fs, edit_id| {
+                journal::append_validated_edit_batch_with_id_observed(
+                    fs,
+                    edits,
+                    edit_id,
+                    Some(&operation),
+                    None,
+                )
             })
-        };
+        });
         operation.finish(result.is_ok());
         result
     }
@@ -267,7 +301,7 @@ impl ManifestStore {
             .accounting
             .begin(OperationKind::Checkpoint, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
-        let result = journal::with_manifest_writer_lock(&fs, || {
+        let write = || {
             let mut known = self.known.lock();
             let result = Self::position_with_fs(&fs, &mut known).and_then(|position| {
                 ManifestPersistence::save_snapshot_unlocked_observed(
@@ -287,10 +321,11 @@ impl ManifestStore {
                 ),
                 Err(_) => None,
             };
-            self.checkpoint_retry_required
-                .store(result.is_err(), Ordering::Release);
             result
-        });
+        };
+        let result = self.with_write_authority(|| journal::with_manifest_writer_lock(&fs, write));
+        self.checkpoint_retry_required
+            .store(result.is_err(), Ordering::Release);
         operation.finish(result.is_ok());
         result
     }
@@ -314,8 +349,10 @@ impl ManifestStore {
             .accounting
             .begin(OperationKind::Checkpoint, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
-        let result = journal::with_manifest_writer_lock(&fs, || {
-            self.install_captured_snapshot(&fs, manifest.edit_checkpoint_id, &bytes, &operation)
+        let result = self.with_write_authority(|| {
+            journal::with_manifest_writer_lock(&fs, || {
+                self.install_captured_snapshot(&fs, manifest.edit_checkpoint_id, &bytes, &operation)
+            })
         });
         self.checkpoint_retry_required
             .store(result.is_err(), Ordering::Release);
@@ -333,7 +370,7 @@ impl ManifestStore {
             .accounting
             .begin(OperationKind::Checkpoint, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
-        let result = journal::with_manifest_writer_lock(&fs, || {
+        let write = || {
             let mut authority =
                 crate::metadata::local_authority::LocalMetadataAuthority::open(Arc::clone(&fs))?;
             let current = ManifestPersistence::load_format_10(&fs, None)?;
@@ -352,7 +389,8 @@ impl ManifestStore {
                 edit_checkpoint_id: current.edit_checkpoint_id,
                 caller_was_current,
             })
-        });
+        };
+        let result = self.with_write_authority(|| journal::with_manifest_writer_lock(&fs, write));
         self.checkpoint_retry_required
             .store(result.is_err(), Ordering::Release);
         operation.finish(result.is_ok());

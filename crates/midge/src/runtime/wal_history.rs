@@ -58,6 +58,17 @@ impl WalHistoryFence {
     ) -> MidgeResult<T> {
         with_writer_fence(Some(self), self.writer_epoch, operation)
     }
+
+    /// This fence as the authority for metadata writes during startup.
+    pub(crate) fn write_authority(&self) -> cntryl_midge_durability::wal::traits::WriteAuthority {
+        let fence = self.clone();
+        Arc::new(move |run: &mut dyn FnMut()| {
+            fence.with_writer_effect(|| {
+                run();
+                Ok(())
+            })
+        })
+    }
 }
 
 fn with_writer_fence<T>(

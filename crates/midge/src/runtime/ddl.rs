@@ -340,13 +340,15 @@ fn write_local_prepare(state: &RuntimeState, prepare: &DdlPrepare) -> MidgeResul
     cntryl_midge_core::failpoints::fail_point!("midge::ddl::before_prepare", |_| Err(
         MidgeError::Internal("failpoint: DDL prepare failed".to_string())
     ));
-    cntryl_midge_core::io::staging::stage_bytes(
-        &state.fs,
-        &FsPath::new(LOCAL_DDL_PREPARE_TEMP),
-        &FsPath::new(LOCAL_DDL_PREPARE_FILE),
-        &bytes,
-        MidgeError::Internal,
-    )?;
+    state.manifest_store.with_write_authority(|| {
+        cntryl_midge_core::io::staging::stage_bytes(
+            &state.fs,
+            &FsPath::new(LOCAL_DDL_PREPARE_TEMP),
+            &FsPath::new(LOCAL_DDL_PREPARE_FILE),
+            &bytes,
+            MidgeError::Internal,
+        )
+    })?;
     cntryl_midge_core::failpoints::fail_point!("midge::ddl::after_prepare", |_| Err(
         MidgeError::Internal("failpoint: DDL prepare completion failed".to_string())
     ));

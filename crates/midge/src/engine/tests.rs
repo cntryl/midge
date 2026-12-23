@@ -7,6 +7,8 @@ mod cloud_write_capacity;
 mod drop_reaper;
 mod durability_frontiers;
 mod fs_conformance;
+#[cfg(feature = "failpoints")]
+mod lease_loss_release;
 #[cfg(feature = "cloud-all")]
 mod lease_mirror;
 #[cfg(feature = "failpoints")]

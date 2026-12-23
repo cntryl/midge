@@ -1285,6 +1285,37 @@ fn should_get_mutable_column_family() {
 }
 
 #[test]
+fn should_leave_the_intent_log_unchanged_when_the_writer_lost_its_authority() {
+    // Arrange: a recorded intent, then a successor takes the database over.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut state = RuntimeState::new(dir.path().to_path_buf(), false);
+    let input = |sequence| vec![cntryl_midge_core::cloud_layout::file_name(0, 0, sequence)];
+    state
+        .record_compaction_publication_intent(0, input(1), Vec::new())
+        .expect("record an intent as the owner");
+    let log = dir
+        .path()
+        .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
+    let before = std::fs::read(&log).expect("read intent log");
+    state
+        .manifest_store
+        .set_write_authority(Some(Arc::new(|_: &mut dyn FnMut()| {
+            Err(MidgeError::Fenced("the lease moved to a successor".into()))
+        })));
+
+    // Act
+    let recorded = state.record_compaction_publication_intent(0, input(2), Vec::new());
+
+    // Assert
+    assert!(
+        matches!(recorded, Err(MidgeError::Fenced(_))),
+        "{recorded:?}"
+    );
+    assert_eq!(std::fs::read(&log).expect("read intent log"), before);
+    assert_eq!(state.intent_log.len(), 1);
+}
+
+#[test]
 fn should_load_intent_log_on_startup() {
     // Arrange: write an intent file to the test dir and then create RuntimeState
     let directory = tempfile::tempdir().expect("create test dir");

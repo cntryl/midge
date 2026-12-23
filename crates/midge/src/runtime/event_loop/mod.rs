@@ -597,7 +597,8 @@ impl EventLoop {
 
     /// Wires the WAL actor to the engine: its counters, the read caches its
     /// transaction validation reads through, and the leader store it
-    /// validates the writer epoch against at sync boundaries.
+    /// validates the writer epoch against at sync boundaries. Manifest and
+    /// intent writes run under the same authority as WAL writes.
     fn configure_wal_actor(
         state: &RuntimeState,
         wal_actor: &mut WalActor,
@@ -611,6 +612,9 @@ impl EventLoop {
         if let Some(store) = config.leader_store.clone() {
             wal_actor.set_leader_store(store, config.leader_holder_id.clone().unwrap_or_default());
         }
+        state
+            .manifest_store
+            .set_write_authority(wal_actor.write_authority());
     }
 
     fn open_and_configure_wal_actor(
