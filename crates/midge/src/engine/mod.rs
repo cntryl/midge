@@ -576,10 +576,16 @@ impl Engine {
 
     /// Highest sequence the cloud authority has acknowledged as durable.
     ///
-    /// Every commit at or below this sequence survives loss of the local cache
-    /// and is recoverable by a successor that opens from the cloud. Commits
-    /// above it are visible and may be locally durable, but are promised to
-    /// nothing beyond the surviving local cache. The frontier only advances.
+    /// Every commit at or below this sequence that has a WAL record survives
+    /// loss of the local cache and is recoverable by a successor that opens
+    /// from the cloud. Commits above it are visible and may be locally durable,
+    /// but are promised to nothing beyond the surviving local cache. The
+    /// frontier only advances.
+    ///
+    /// A commit with [`WriteOptions::best_effort()`](crate::WriteOptions::best_effort)
+    /// has no WAL record. The frontier can pass its sequence while the commit is
+    /// only in memory; a published flush of its column family makes it cloud
+    /// durable. Ask [`Engine::wait_cloud_durable`] about such a commit.
     ///
     /// # Errors
     ///
@@ -595,7 +601,8 @@ impl Engine {
         Ok(self.metrics().get_runtime_metrics()?.wal_cloud_durable_seq)
     }
 
-    /// Wait until the cloud durability frontier covers `sequence`.
+    /// Wait until the cloud holds the commit at `sequence`, and every commit
+    /// before it that has a WAL record.
     ///
     /// Pair this with [`Transaction::commit_with_sequence`](api::Transaction::commit_with_sequence):
     /// commit at local latency with `WriteOptions::cloud_async()`, then wait
@@ -603,11 +610,19 @@ impl Engine {
     /// open WAL segment early so the covering upload starts, as
     /// `cloud_strict()` does.
     ///
-    /// Returns `Ok(true)` once the frontier covers `sequence`, and `Ok(false)`
+    /// Returns `Ok(true)` once the cloud holds the commit, and `Ok(false)`
     /// when it does not yet: the caller's deadline passed, the runtime
-    /// exhausted its own confirmation budget, or it reported backpressure or a
-    /// transient failure. None of those is final; the runtime keeps retrying
-    /// the covering upload where one exists, and a later wait may succeed.
+    /// exhausted its own confirmation budget, it reported backpressure or a
+    /// transient failure, or no commit has reached `sequence`. None of those is
+    /// final; the runtime keeps retrying the covering upload where one exists,
+    /// and a later wait may succeed.
+    ///
+    /// A commit with [`WriteOptions::best_effort()`](crate::WriteOptions::best_effort)
+    /// skipped the WAL, so no upload covers it. A wait for its sequence ends
+    /// with `Ok(true)` only after a flush that covers it is published. The wait
+    /// does not start that flush; call [`Engine::flush_cf`]. A wait for a later
+    /// sequence says nothing about it. The engine that made the commit has to
+    /// answer: after a reopen, whether the commit survived shows in the data.
     ///
     /// # Errors
     ///
@@ -627,10 +642,10 @@ impl Engine {
             .as_ref()
             .map(|_| self.runtime_handle.acquire_transaction_guard())
             .transpose()?;
-        let msg = RuntimeMsg::SealWalForCloud {
+        let msg = RuntimeMsg::WaitCloudDurable {
             request_id,
             sequence,
-            wait_for_ack: true,
+            asserted_family: None,
         };
         match self.runtime_handle.send_and_wait_timeout(msg, timeout)? {
             Some(RuntimeResponse::Ok { .. }) => Ok(true),
@@ -649,7 +664,7 @@ impl Engine {
             }
             Some(RuntimeResponse::Error { error, .. }) => Err(error),
             Some(other) => Err(MidgeError::Internal(format!(
-                "Unexpected response to SealWalForCloud: {other:?}"
+                "Unexpected response to WaitCloudDurable: {other:?}"
             ))),
         }
     }

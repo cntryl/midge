@@ -72,6 +72,16 @@ impl RuntimeDispatcher {
                 sequence,
                 wait_for_ack,
             } => WalCoordinator::seal_for_cloud(event_loop, request_id, sequence, wait_for_ack),
+            RuntimeMsg::WaitCloudDurable {
+                request_id,
+                sequence,
+                asserted_family,
+            } => WalCoordinator::wait_cloud_durable(
+                event_loop,
+                request_id,
+                sequence,
+                asserted_family,
+            ),
             RuntimeMsg::CompactAll { request_id } => {
                 CompactionCoordinator::compact_all(event_loop, request_id)
             }

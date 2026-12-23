@@ -642,8 +642,9 @@ impl Transaction {
     /// For a commit with writes this is the sequence the write was assigned.
     /// A commit without writes allocates no sequence and returns the
     /// transaction's start sequence: everything it read is at or below it, so
-    /// waiting on it covers what the transaction depended on. Errors and their
-    /// meaning are those of [`Self::commit`].
+    /// waiting on it covers what the transaction depended on, except data that
+    /// `best_effort()` commits wrote and no flush has published yet. Errors and
+    /// their meaning are those of [`Self::commit`].
     ///
     /// # Errors
     ///
@@ -929,19 +930,28 @@ impl Transaction {
     ) -> MidgeResult<()> {
         if self.cloud_mode {
             if opts.is_sync() || opts.is_cloud_strict() {
-                let response = self.runtime_handle.send_and_wait(
+                let request_id = crate::runtime::next_request_id()?;
+                // A commit without writes has no WAL record of its own. What it
+                // asserted may come from commits that skipped the WAL.
+                let message = if opts.is_cloud_strict() && !had_writes {
+                    crate::runtime::RuntimeMsg::WaitCloudDurable {
+                        request_id,
+                        sequence,
+                        asserted_family: Some(self.cf_id),
+                    }
+                } else {
                     crate::runtime::RuntimeMsg::SealWalForCloud {
-                        request_id: crate::runtime::next_request_id()?,
+                        request_id,
                         sequence,
                         wait_for_ack: opts.is_cloud_strict(),
-                    },
-                )?;
+                    }
+                };
 
-                return match response {
+                return match self.runtime_handle.send_and_wait(message)? {
                     crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
                     crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
                     _ => Err(MidgeError::Internal(
-                        "Unexpected response to SealWalForCloud".to_string(),
+                        "Unexpected response to a cloud durability request".to_string(),
                     )),
                 };
             }

@@ -71,6 +71,14 @@ pub enum DurabilityWaiter {
     },
 }
 
+/// A caller that waits for the cloud to hold a commit without a WAL record,
+/// which only a published flush of its memtable can achieve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlushDurabilityWait {
+    pub(crate) request_id: u64,
+    pub(crate) sequence: u64,
+}
+
 /// Coordinates all durability-related state and decisions.
 ///
 /// Owns:
@@ -84,6 +92,9 @@ pub enum DurabilityWaiter {
 pub struct DurabilityCoordinator {
     /// Group commit: waiters keyed by WAL segment or generation
     waiters: Option<KeyedGroupCommit<u64, DurabilityWaiter>>,
+
+    /// Callers whose commit waits for a flush instead of a WAL segment.
+    flush_waits: Vec<FlushDurabilityWait>,
 
     /// `CloudAsync`: track enqueue->ack per WAL segment
     inflight: HashMap<u64, CloudAsyncInflightSegment>,
@@ -128,6 +139,7 @@ impl DurabilityCoordinator {
     ) -> Self {
         Self {
             waiters: Some(KeyedGroupCommit::new(initial_durability_key)),
+            flush_waits: Vec::new(),
             inflight: HashMap::new(),
             last_cloud_flush: Instant::now(),
             cloud_seal_retry_needed: false,
@@ -259,12 +271,51 @@ impl DurabilityCoordinator {
         self.waiters_fanned_out.load(Ordering::Relaxed)
     }
 
+    /// Queue a caller until a flush covers its commit. Callers that `is_live`
+    /// rejects are dropped first, so the queue stays as small as the number of
+    /// callers that still wait.
+    pub(crate) fn queue_flush_wait(
+        &mut self,
+        wait: FlushDurabilityWait,
+        is_live: impl Fn(u64) -> bool,
+    ) {
+        self.flush_waits.retain(|queued| is_live(queued.request_id));
+        self.flush_waits.push(wait);
+    }
+
+    pub(crate) fn flush_waits(&self) -> &[FlushDurabilityWait] {
+        &self.flush_waits
+    }
+
+    /// Take the queued callers whose commit is `covered`.
+    pub(crate) fn take_flush_waits(
+        &mut self,
+        covered: impl Fn(u64) -> bool,
+    ) -> Vec<FlushDurabilityWait> {
+        let (ready, waiting) = std::mem::take(&mut self.flush_waits)
+            .into_iter()
+            .partition(|wait| covered(wait.sequence));
+        self.flush_waits = waiting;
+        ready
+    }
+
+    fn drain_flush_waits(&mut self) -> impl Iterator<Item = DurabilityWaiter> {
+        std::mem::take(&mut self.flush_waits)
+            .into_iter()
+            .map(|wait| DurabilityWaiter::CloudDurability {
+                request_id: wait.request_id,
+            })
+    }
+
     /// Drain all pending waiters (used on shutdown or error).
-    pub fn drain_all_waiters(&self) -> Vec<DurabilityWaiter> {
-        self.waiters
+    pub fn drain_all_waiters(&mut self) -> Vec<DurabilityWaiter> {
+        let mut drained = self
+            .waiters
             .as_ref()
             .map(KeyedGroupCommit::drain_all)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        drained.extend(self.drain_flush_waits());
+        drained
     }
 
     /// Drain waiters whose cloud durability depends on a failed segment.
@@ -278,11 +329,14 @@ impl DurabilityCoordinator {
 
     /// Drain every waiter and realign the coordinator after an external WAL
     /// generation advanced without the paired checked transition.
-    pub fn drain_all_waiters_and_reset(&self, new_key: u64) -> Vec<DurabilityWaiter> {
-        self.waiters
+    pub fn drain_all_waiters_and_reset(&mut self, new_key: u64) -> Vec<DurabilityWaiter> {
+        let mut drained = self
+            .waiters
             .as_ref()
             .map(|waiters| waiters.drain_all_and_reset(new_key))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        drained.extend(self.drain_flush_waits());
+        drained
     }
 
     /// Check if there are pending waiters.

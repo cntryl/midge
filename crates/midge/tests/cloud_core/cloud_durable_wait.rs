@@ -287,3 +287,245 @@ fn should_return_increasing_assigned_sequences_given_local_writes_when_committed
     assert!(sequences[4] <= committed);
     assert!(read_only <= committed);
 }
+
+#[test]
+fn should_accept_an_assertion_only_strict_commit_when_a_flushed_best_effort_load_came_last() {
+    // Arrange: a bulk load that skipped the WAL and is durable in an SST.
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let family = engine.get_column_family("default").expect("default");
+    let cf_id = family.id();
+    let mut load = engine
+        .begin_tx(cf_id, TransactionMode::ReadWrite)
+        .expect("begin load");
+    load.put(b"k".to_vec(), b"v".to_vec(), None).expect("put");
+    let loaded = load
+        .commit_with_sequence(WriteOptions::best_effort())
+        .expect("best_effort commit");
+    engine.flush_cf(&family).expect("flush the load");
+
+    // Act
+    let mut outcomes = Vec::new();
+    for _ in 0..3 {
+        let mut check = engine
+            .begin_tx(cf_id, TransactionMode::ReadWrite)
+            .expect("begin check");
+        check
+            .assert_value(b"k".to_vec(), Some(b"v".to_vec()))
+            .expect("assert");
+        outcomes.push(check.commit(WriteOptions::cloud_strict()));
+    }
+    let wait = engine.wait_cloud_durable(loaded, Duration::from_secs(10));
+
+    // Assert
+    assert!(
+        outcomes.iter().all(Result::is_ok),
+        "the asserted value is unchanged, but the commits returned {outcomes:?}; \
+         wait_cloud_durable({loaded}) = {wait:?}"
+    );
+    assert!(
+        matches!(wait, Ok(true)),
+        "the published flush covers the load: {wait:?}"
+    );
+}
+
+#[test]
+fn should_not_report_a_best_effort_commit_as_cloud_durable_when_a_later_logged_commit_is_published()
+{
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let fresh_cache = tempfile::tempdir().expect("fresh cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    let mut tx = engine
+        .begin_tx(cf_id, TransactionMode::ReadWrite)
+        .expect("begin");
+    tx.put(b"unlogged".to_vec(), b"v".to_vec(), None)
+        .expect("put");
+    let unlogged = tx
+        .commit_with_sequence(WriteOptions::best_effort())
+        .expect("best_effort commit");
+    let logged = commit_one(&engine, cf_id, b"logged", b"v");
+    assert!(engine
+        .wait_cloud_durable(logged, Duration::from_secs(10))
+        .expect("wait for the logged commit"));
+
+    // Act: ask about the commit that skipped the WAL, then lose the cache.
+    let answer = engine.wait_cloud_durable(unlogged, Duration::from_secs(1));
+    let frontier = engine.cloud_durable_sequence().expect("frontier");
+    let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
+    drop(engine);
+    drop(cache);
+    clock.advance(LEASE_TTL * 2);
+    let successor = Engine::open(provider_options(fresh_cache.path(), &published, &clock))
+        .expect("successor opens");
+    let cf_id = successor
+        .get_column_family("default")
+        .expect("default")
+        .id();
+    let survived = read_one(&successor, cf_id, b"unlogged");
+
+    // Assert
+    assert!(
+        survived.is_some() || !matches!(answer, Ok(true)),
+        "wait_cloud_durable({unlogged}) = {answer:?} with frontier {frontier}, \
+         but the commit did not survive cache loss"
+    );
+}
+
+fn load_one(engine: &Engine, cf_id: u32, key: &[u8]) -> u64 {
+    let mut tx = engine
+        .begin_tx(cf_id, TransactionMode::ReadWrite)
+        .expect("begin load");
+    tx.put(key.to_vec(), b"v".to_vec(), None).expect("put");
+    tx.commit_with_sequence(WriteOptions::best_effort())
+        .expect("best_effort commit")
+}
+
+/// `cloud_strict()` commit that only asserts that `key` still has its value.
+fn assert_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Result<(), MidgeError> {
+    let mut check = engine
+        .begin_tx(cf_id, TransactionMode::ReadWrite)
+        .expect("begin check");
+    check
+        .assert_value(key.to_vec(), Some(b"v".to_vec()))
+        .expect("assert");
+    check.commit(WriteOptions::cloud_strict())
+}
+
+#[test]
+fn should_finish_a_wait_for_a_best_effort_commit_when_its_flush_is_published() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let family = engine.get_column_family("default").expect("default");
+    let loaded = load_one(&engine, family.id(), b"k");
+    let early = engine.wait_cloud_durable(loaded, Duration::from_millis(200));
+
+    // Act: some callers wait while another one flushes.
+    let waited = std::thread::scope(|scope| {
+        let waiters = [(); 4]
+            .map(|()| scope.spawn(|| engine.wait_cloud_durable(loaded, Duration::from_secs(60))));
+        while engine
+            .cloud_durable_sequence()
+            .is_ok_and(|frontier| frontier < loaded)
+        {
+            // Later logged commits move the frontier past the load.
+            commit_one(&engine, family.id(), b"logged", b"v");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_waiting = waiters.iter().all(|waiter| !waiter.is_finished());
+        engine.flush_cf(&family).expect("flush the load");
+        let answers = waiters.map(|waiter| waiter.join().expect("waiter"));
+        (still_waiting, answers)
+    });
+
+    // Assert
+    assert!(matches!(early, Ok(false)), "{early:?}");
+    let (still_waiting, answers) = waited;
+    assert!(still_waiting, "the frontier alone does not end the wait");
+    assert!(
+        answers.iter().all(|answer| matches!(answer, Ok(true))),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn should_ask_for_a_flush_when_an_assertion_only_strict_commit_follows_an_unflushed_load() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let family = engine.get_column_family("default").expect("default");
+    let other = engine.create_column_family("other").expect("other family");
+    commit_one(&engine, other.id(), b"k", b"v");
+    load_one(&engine, family.id(), b"k");
+
+    // Act
+    let unflushed = assert_one(&engine, family.id(), b"k");
+    let other_family = assert_one(&engine, other.id(), b"k");
+    engine.flush_cf(&family).expect("flush the load");
+    let flushed = assert_one(&engine, family.id(), b"k");
+
+    // Assert
+    assert!(
+        matches!(&unflushed, Err(MidgeError::Busy(message)) if message.contains("flush")),
+        "a retryable error that names the flush: {unflushed:?}"
+    );
+    assert!(
+        other_family.is_ok(),
+        "the load is in another family: {other_family:?}"
+    );
+    assert!(flushed.is_ok(), "{flushed:?}");
+}
+
+#[test]
+fn should_report_not_covered_when_a_logged_commit_before_a_flushed_load_is_not_uploaded() {
+    // Arrange: the newest commit is a flushed load. The logged commit before
+    // it cannot reach the cloud.
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let loads = engine.create_column_family("loads").expect("loads");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    store.set_schedule(late_wal_uploads());
+    let logged = commit_one(&engine, cf_id, b"k", b"v");
+    let loaded = load_one(&engine, loads.id(), b"k");
+    engine.flush_cf(&loads).expect("flush the load");
+
+    // Act
+    let answer = engine.wait_cloud_durable(loaded, Duration::from_millis(500));
+
+    // Assert
+    assert!(
+        matches!(answer, Ok(false)),
+        "commit {logged} is not in the cloud: {answer:?}"
+    );
+}
+
+#[test]
+fn should_report_not_covered_when_no_commit_has_the_sequence() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    let sequence = commit_one(&engine, cf_id, b"k", b"v");
+
+    // Act
+    let answer = engine.wait_cloud_durable(sequence + 1000, Duration::from_secs(10));
+
+    // Assert
+    assert!(matches!(answer, Ok(false)), "{answer:?}");
+}
+
+#[test]
+fn should_stop_waiting_for_a_best_effort_commit_when_its_family_is_dropped() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let loads = engine.create_column_family("loads").expect("loads");
+    let loaded = load_one(&engine, loads.id(), b"k");
+    let before = engine.wait_cloud_durable(loaded, Duration::from_millis(200));
+
+    // Act: the drop is in the cloud, and with it the end of the commit.
+    engine
+        .drop_column_family_discarding_unflushed(loads.id())
+        .expect("drop the family");
+    let after = engine.wait_cloud_durable(loaded, Duration::from_secs(10));
+
+    // Assert
+    assert!(matches!(before, Ok(false)), "{before:?}");
+    assert!(matches!(after, Ok(true)), "{after:?}");
+}

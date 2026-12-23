@@ -92,7 +92,7 @@ impl EventLoop {
             return true;
         }
 
-        if self.batched_sync_due() {
+        if self.batched_sync_due() || self.has_flushed_cloud_wait() {
             return true;
         }
         if self.floor_deadline_timeout() == Some(Duration::ZERO) {
@@ -168,7 +168,8 @@ impl EventLoop {
         // change. Keep pending admission and flush barrier waiters observing
         // terminal authority even when no worker completion can arrive.
         let authority_poll = (!self.pipeline.write_stall_waiters.is_empty()
-            || !self.publication.flush_barrier_waiters.is_empty())
+            || !self.publication.flush_barrier_waiters.is_empty()
+            || !self.pipeline.durability.flush_waits().is_empty())
         .then_some(Duration::from_millis(100));
         if self.publication.verification_barrier.is_active() {
             // Verification deliberately freezes maintenance. Ignoring due
@@ -293,6 +294,7 @@ impl EventLoop {
             Some(msg_rx) => self.sync_batched_wal_if_needed(msg_rx),
             None => self.sync_batched_wal_without_draining(),
         }
+        self.resume_flushed_cloud_waits();
         self.maybe_flush_cloud_async_wal();
         self.drain_cloud_wal_upload_backlog();
         self.tick_hybrid_storage();

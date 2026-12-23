@@ -303,7 +303,7 @@ impl WalActor {
                 if let Err(error) = self.apply_transaction_durability(
                     state,
                     prepared.effective_durability,
-                    prepared.sequence_plan.commit_seq,
+                    &prepared.sequence_plan,
                 ) {
                     let unapplied = std::iter::once(&prepared)
                         .chain(pending.as_slice())

@@ -305,7 +305,9 @@ cloud wait only where it matters, commit with `cloud_async` through
 `Transaction::commit_with_sequence`, then call
 `Engine::wait_cloud_durable(sequence, timeout)` where the caller needs the
 write to survive loss of the local cache; `Engine::cloud_durable_sequence`
-reports the frontier directly. Cloud provider
+reports the frontier directly. The frontier counts WAL records, so it says
+nothing about a `best_effort` commit; a wait for such a commit ends after the
+flush that covers it is published. Cloud provider
 configuration is exposed through `CloudProviderConfig` and feature-specific
 credential source types; see [cloud setup](../operations/cloud-setup.md).
 Provider payloads are private-field typed configurations, so invalid

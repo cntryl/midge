@@ -210,6 +210,17 @@ pub enum RuntimeMsg {
         sequence: u64,
         wait_for_ack: bool,
     },
+    /// Wait until the cloud holds everything at or below `sequence` that has a
+    /// WAL record, and the commit at `sequence` itself if it has none.
+    ///
+    /// `asserted_family` is set for a commit that only asserted values of that
+    /// family. It asks for every commit of the family at or below `sequence`,
+    /// and it fails at once if one of them still needs a flush.
+    WaitCloudDurable {
+        request_id: u64,
+        sequence: u64,
+        asserted_family: Option<cntryl_midge_core::types::ColumnFamilyId>,
+    },
 
     // === Manifest Actor ===
     /// Persist manifest to disk.
@@ -531,6 +542,7 @@ impl RuntimeMsg {
             | RuntimeMsg::FlushMemtable { request_id, .. }
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
+            | RuntimeMsg::WaitCloudDurable { request_id, .. }
             | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
@@ -557,6 +569,7 @@ impl RuntimeMsg {
             | RuntimeMsg::ApplySpilledTransaction { request_id, .. }
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
+            | RuntimeMsg::WaitCloudDurable { request_id, .. }
             | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
@@ -594,6 +607,7 @@ impl RuntimeMsg {
             RuntimeMsg::ApplySpilledTransaction { .. } => "ApplySpilledTransaction",
             RuntimeMsg::WalSync { .. } => "WalSync",
             RuntimeMsg::SealWalForCloud { .. } => "SealWalForCloud",
+            RuntimeMsg::WaitCloudDurable { .. } => "WaitCloudDurable",
             RuntimeMsg::ManifestPersist { .. } => "ManifestPersist",
             RuntimeMsg::ManifestCreateColumnFamily { .. } => "ManifestCreateColumnFamily",
             RuntimeMsg::ManifestDropColumnFamily { .. } => "ManifestDropColumnFamily",

@@ -338,7 +338,8 @@ impl EventLoop {
         }
         let router = &self.routing.router;
         deferred.retain(|pending| match pending.message {
-            RuntimeMsg::SealWalForCloud { request_id, .. } => {
+            RuntimeMsg::SealWalForCloud { request_id, .. }
+            | RuntimeMsg::WaitCloudDurable { request_id, .. } => {
                 router.registered_at(request_id).is_some()
             }
             _ => true,

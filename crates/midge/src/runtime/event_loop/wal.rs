@@ -1,4 +1,4 @@
-use super::super::durability::DurabilityWaiter;
+use super::super::durability::{DurabilityWaiter, FlushDurabilityWait};
 use super::durability_sync::{AppliedTransaction, CompletionSource};
 use super::{EventLoop, HandleOutcome};
 use crate::runtime::{ConflictPolicy, KeyAssertion, RuntimeMsg, RuntimeResponse, TransactionOp};
@@ -455,6 +455,70 @@ impl WalCoordinator {
         );
         event_loop.respond(request_id, resp);
         HandleOutcome::Continue
+    }
+
+    /// Answer once the cloud holds what [`RuntimeMsg::WaitCloudDurable`] asks
+    /// for.
+    ///
+    /// The cloud frontier counts WAL records only. It can pass a commit that
+    /// has none, and it never reaches one that no logged commit follows, so
+    /// such a commit is looked up in the record of unflushed ones instead.
+    pub(super) fn wait_cloud_durable(
+        event_loop: &mut EventLoop,
+        request_id: u64,
+        sequence: u64,
+        asserted_family: Option<cntryl_midge_core::types::ColumnFamilyId>,
+    ) -> HandleOutcome {
+        let not_yet = |message: String| RuntimeResponse::Error {
+            request_id,
+            error: cntryl_midge_core::common::MidgeError::Busy(message),
+        };
+        if sequence > event_loop.state.sequence {
+            event_loop.respond(
+                request_id,
+                not_yet(format!("no commit has reached sequence {sequence} yet")),
+            );
+            return HandleOutcome::Continue;
+        }
+        if let Some(cf_id) = asserted_family {
+            if event_loop
+                .state
+                .family_awaits_flush_for_durability(cf_id, sequence)
+            {
+                event_loop.respond(
+                    request_id,
+                    not_yet(format!(
+                        "column family {cf_id} holds commits that skipped the WAL and that no \
+                         published flush covers yet; flush the family, then retry"
+                    )),
+                );
+                return HandleOutcome::Continue;
+            }
+        } else if event_loop.state.awaits_flush_for_durability(sequence) {
+            // A fenced or shut down writer publishes no flush any more.
+            let still_open = event_loop
+                .check_accepted_work_authority()
+                .and_then(|()| event_loop.pipeline.wal_transition.ensure_ready());
+            if let Err(error) = still_open {
+                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
+                return HandleOutcome::Continue;
+            }
+            let router = &event_loop.routing.router;
+            event_loop.pipeline.durability.queue_flush_wait(
+                FlushDurabilityWait {
+                    request_id,
+                    sequence,
+                },
+                |queued| router.registered_at(queued).is_some(),
+            );
+            return HandleOutcome::Continue;
+        }
+        // The frontier proves every WAL record at or below it, so the last
+        // record at or below `sequence` is all there is to wait for.
+        let logged = event_loop
+            .last_logged_sequence()
+            .map_or(sequence, |last| sequence.min(last));
+        Self::seal_for_cloud(event_loop, request_id, logged, true)
     }
 
     pub(super) fn seal_for_cloud(

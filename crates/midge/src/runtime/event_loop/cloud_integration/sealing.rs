@@ -434,7 +434,9 @@ impl EventLoop {
             );
         });
         for waiter in waiters {
-            if waiter.sequence > plan.expected_max_sequence {
+            // A caller that only asked for the seal has it. Its sequence can lie
+            // above the sealed prefix when the newest commits have no WAL record.
+            if waiter.wait_for_ack && waiter.sequence > plan.expected_max_sequence {
                 self.respond(
                     waiter.request_id,
                     crate::runtime::RuntimeResponse::Error {

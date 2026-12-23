@@ -379,7 +379,7 @@ impl WalActor {
         // A failed sync fences the WAL. None of the unit is in the memtables,
         // so replay keeps or drops it whole whatever frontier a later flush
         // publishes; an appended unit's outcome is unknown.
-        self.apply_transaction_durability(state, effective_durability, sequence_plan.commit_seq)
+        self.apply_transaction_durability(state, effective_durability, sequence_plan)
             .map_err(|error| {
                 cntryl_midge_core::common::error::classify_commit_error(error, !logged)
             })?;

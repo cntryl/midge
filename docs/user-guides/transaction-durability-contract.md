@@ -183,6 +183,10 @@ define the acknowledgment boundary on a successful return.
 Every engine tracks three monotonic sequence frontiers. A write at sequence
 `s` has crossed a frontier once the frontier is at or above `s`.
 
+The two durable frontiers count WAL records. A `best_effort()` commit has none:
+a durable frontier can pass its sequence while the commit is only in memory.
+Such a commit becomes durable with the published flush of its column family.
+
 | Frontier | Meaning | How to observe |
 |---|---|---|
 | visible | new readers see the write | `begin_tx` snapshots |
@@ -210,10 +214,22 @@ timeout elapsed, or the runtime reported backpressure or a transient failure
 while it keeps retrying the covering upload. Neither is final; call again
 later. A wait may seal the open WAL segment early so the covering upload
 starts, as `cloud_strict()` does.
-Both calls return `MidgeError::InvalidArgument` on storage that is not
-cloud-backed. A `MidgeError::Fenced` from the wait means this writer lost
-authority and can no longer prove cloud durability for anything above the
-frontier it last published.
+
+A wait for the sequence of a `best_effort()` commit returns `Ok(true)` only
+after a flush that covers the commit is published to the cloud. The wait does
+not start that flush: call `Engine::flush_cf`, before the wait or from another
+thread. A wait for a later sequence does not vouch for the `best_effort()`
+commits before it. Once the column family is dropped, the wait returns
+`Ok(true)`: the cloud holds the drop, and a successor sees the same state. Ask
+the engine that made the commit, because the record of commits without a WAL
+record is not kept across a reopen. A sequence that no commit has reached
+returns `Ok(false)`.
+
+`Engine::cloud_durable_sequence` and `Engine::wait_cloud_durable` return
+`MidgeError::InvalidArgument` on storage that is not cloud-backed. A
+`MidgeError::Fenced` from the wait means this writer lost authority and can no
+longer prove cloud durability for anything above the frontier it last
+published.
 
 Reads do not take a durability level: a reader sees every visible write,
 including `cloud_async()` writes that are not yet cloud durable. A read
@@ -373,6 +389,11 @@ At return:
 
 Use `best_effort()` only for data that can be rebuilt or safely discarded.
 
+On cloud-backed storage, `Engine::wait_cloud_durable` tells when a
+`best_effort()` commit has reached the cloud: after the flush that covers it is
+published. `Engine::cloud_durable_sequence` does not tell, because it counts WAL
+records only.
+
 ### `WriteOptions::cloud_strict()`
 
 `cloud_strict()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
@@ -386,6 +407,8 @@ At return:
 - the transaction has been atomically published locally
 - the transaction is covered by the cloud durability frontier
 - restart after local cache loss should recover the transaction from uploaded WAL or already-published SST state
+
+A cloud-backed `cloud_strict()` transaction that only asserts values has no WAL record of its own. `commit()` returns once the cloud holds every logged commit at or below its sequence. If its column family also holds `best_effort()` commits that no published flush covers yet, `commit()` returns the retryable `MidgeError::Busy` at once: flush the family, then retry. Unflushed commits of other families do not matter.
 
 Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a WAL record. Empty non-cloud `cloud_strict()` transactions still reject the option.
 

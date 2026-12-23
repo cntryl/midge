@@ -4,7 +4,7 @@
 //! `complete_durability_waiters` helper that deduplicates the waiter-completion
 //! pattern used by cloud ack, WAL sync, and forced sync code paths.
 
-use super::super::durability::{DurabilityWaiter, TestDurabilityWaiter};
+use super::super::durability::{DurabilityWaiter, FlushDurabilityWait, TestDurabilityWaiter};
 use super::super::RuntimeMsg;
 use super::super::RuntimeResponse;
 use super::EventLoop;
@@ -97,6 +97,61 @@ impl EventLoop {
                 DurabilityWaiter::CloudDurability { request_id } => {
                     self.respond(request_id, RuntimeResponse::Ok { request_id });
                 }
+            }
+        }
+    }
+
+    /// The last sequence that has a WAL record, or `None` when that is unknown.
+    /// A fenced writer may already have given up its open segment.
+    pub(super) fn last_logged_sequence(&self) -> Option<u64> {
+        if self.actors.wal_actor.is_fenced() || self.pipeline.wal_transition.is_fenced() {
+            return None;
+        }
+        self.actors.wal_actor.open_tail().last_seq.or_else(|| {
+            let open = self.state.wal.history.ledger().open_member().open;
+            (self.state.wal.pending_writes == 0).then_some(open.prev.last_seq)
+        })
+    }
+
+    /// Whether a caller that waited for a flush can go on, or can only fail
+    /// because this writer lost its authority.
+    pub(super) fn has_flushed_cloud_wait(&self) -> bool {
+        let waits = self.pipeline.durability.flush_waits();
+        !waits.is_empty()
+            && (self.check_accepted_work_authority().is_err()
+                || waits
+                    .iter()
+                    .any(|wait| !self.state.awaits_flush_for_durability(wait.sequence)))
+    }
+
+    /// Continue every wait whose flush is published or whose family is gone.
+    /// Records of the commits before it may still have to reach the cloud.
+    pub(super) fn resume_flushed_cloud_waits(&mut self) {
+        if !self.has_flushed_cloud_wait() {
+            return;
+        }
+        let authority_lost = self.check_accepted_work_authority().is_err();
+        let state = &self.state;
+        let ready = self.pipeline.durability.take_flush_waits(|sequence| {
+            authority_lost || !state.awaits_flush_for_durability(sequence)
+        });
+        for FlushDurabilityWait {
+            request_id,
+            sequence,
+        } in ready
+        {
+            if self.routing.router.registered_at(request_id).is_none() {
+                continue;
+            }
+            // The wait before this one may have started a seal. This one then
+            // has to follow the seal, as a new request would.
+            let message = RuntimeMsg::WaitCloudDurable {
+                request_id,
+                sequence,
+                asserted_family: None,
+            };
+            if self.gate_message_for_wal_pipeline(message).is_some() {
+                super::wal::WalCoordinator::wait_cloud_durable(self, request_id, sequence, None);
             }
         }
     }

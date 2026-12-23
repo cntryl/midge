@@ -24,6 +24,7 @@ mod flush;
 mod manifest;
 mod recovery;
 mod snapshots;
+mod unlogged;
 
 pub(crate) use accounting::FlushPublicationAccounting;
 pub(crate) use manifest::FlushManifestPublication;
@@ -67,6 +68,8 @@ pub(crate) struct ImmutableFlush {
     pub sst_name: Option<String>,
     pub sst_seq: Option<u64>,
     pub sequence: u64,
+    /// Commits in `memtable` that only this flush can make durable.
+    unlogged: Arc<unlogged::UnloggedCommits>,
     pub phase: ImmutableFlushPhase,
     pub built: Option<crate::runtime::actors::flush::FlushBuildOutput>,
     pub waiting_for_staging: Option<u64>,
@@ -148,6 +151,8 @@ pub struct ColumnFamilyState {
     /// frontier at or past the commit, and restart would then skip the unit
     /// as flushed, so the family refuses to freeze until restart replays it.
     partially_applied_commit: Option<u64>,
+    /// Commits in the active memtable that skipped the WAL.
+    unlogged: unlogged::UnloggedCommits,
 }
 
 /// Root directory for SSTs a salvage open kept but could not prove
@@ -172,6 +177,7 @@ impl ColumnFamilyState {
             active_memtable_started_in_segment: 1,
             active_memtable_started_at_wal_bytes: 0,
             partially_applied_commit: None,
+            unlogged: unlogged::UnloggedCommits::default(),
         }
     }
 

@@ -27,6 +27,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod flush_wait_tests;
 mod maintenance_tests;
 #[cfg(feature = "failpoints")]
 mod publication_worker_tests;

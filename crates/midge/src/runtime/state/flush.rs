@@ -62,6 +62,7 @@ impl RuntimeState {
             sst_name: None,
             sst_seq: None,
             sequence,
+            unlogged: Arc::new(std::mem::take(&mut cf_state.unlogged)),
             phase: ImmutableFlushPhase::Queued,
             built: None,
             waiting_for_staging: None,
