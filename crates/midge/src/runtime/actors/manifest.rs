@@ -196,7 +196,7 @@ impl ManifestActor {
             )
         ));
         // A persist is itself a chance to lift a failed-reload fence (#500).
-        state.retry_metadata_reload()?;
+        state.sync_metadata_with_journal()?;
 
         tracing::info!(
             file_count = state.manifest.files.len(),

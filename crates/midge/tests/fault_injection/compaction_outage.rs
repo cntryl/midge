@@ -230,6 +230,49 @@ fn should_resume_compaction_when_the_store_fails_before_its_cleared_intent_is_mi
 }
 
 #[test]
+fn should_resume_compaction_when_the_same_outage_interrupted_a_column_family_create() {
+    for phase in [OUTPUT_UPLOADED, INTENT_MIRRORED, MANIFEST_MIRRORED] {
+        // Arrange: the compaction is tried again while the create, which
+        // failed after it, is still unsettled.
+        let scenario = fail::FailScenario::setup();
+        let fixture = Fixture::new();
+        let cache = tempfile::tempdir().expect("create cache");
+        let mut engine = fixture.open_with_debt(cache.path(), Duration::from_secs(30));
+        fixture.fail_metadata_writes_from(phase, Fate::FailBefore(Failure::Server));
+        let _ = engine.compact_all();
+        wait_for_failed_publication(&engine);
+        let created = engine.create_column_family("orders");
+        fixture.end_outage(phase);
+
+        // Act
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let resumed = loop {
+            match engine.compact_all() {
+                Err(MidgeError::Fenced(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => break result,
+            }
+        };
+        let later_write = write_when_admitted(&engine, 3);
+        let listed = engine.get_column_family("orders").is_some();
+        let shutdown = engine.shutdown(SHUTDOWN);
+
+        // Assert
+        assert!(
+            matches!(created, Err(MidgeError::Fenced(_))),
+            "{phase}: the create must be interrupted"
+        );
+        resumed.unwrap_or_else(|error| panic!("{phase}: compaction never resumed: {error}"));
+        later_write.unwrap_or_else(|error| panic!("{phase}: writes never resumed: {error}"));
+        assert!(listed, "{phase}: the interrupted create takes effect");
+        shutdown.expect("shut down after the outage");
+        fixture.assert_recovers_round(3);
+        scenario.teardown();
+    }
+}
+
+#[test]
 fn should_finish_compaction_when_its_caller_stops_waiting() {
     // Arrange: hold the publication for longer than its caller waits.
     let scenario = fail::FailScenario::setup();

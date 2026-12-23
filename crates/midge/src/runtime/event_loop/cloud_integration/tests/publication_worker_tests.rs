@@ -241,3 +241,112 @@ fn should_reconcile_published_wal_when_the_next_segment_is_still_sealing(
     assert!(!el.actors.wal_actor.is_fenced());
     Ok(())
 }
+
+#[test]
+fn should_publish_an_accepted_upload_when_a_column_family_change_is_unsettled(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    for inline_worker in [true, false] {
+        // Arrange
+        let mut el = create_test_cloud_event_loop(
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        )?;
+        let accepted = append_cloud_async_put(&mut el)?;
+        let (segment_id, max_sequence) = el.seal_cloud_wal_without_enqueue_for_test()?;
+        copy_local_segment_to_remote_wal_for_test(&el, segment_id);
+        el.pipeline.inline_flush_worker = inline_worker;
+        el.authority.fencing.ddl_authority_ambiguous = true;
+
+        // Act
+        el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
+            segment_id,
+            max_sequence,
+        });
+        el.drain_cloud_publication_within(
+            &cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+        )?;
+
+        // Assert
+        assert!(!el.pipeline.wal_transition.is_fenced(), "{inline_worker}");
+        assert!(!el.actors.wal_actor.is_fenced(), "{inline_worker}");
+        assert_eq!(published_wal_segments_for_test(&el)?, vec![segment_id]);
+        assert_eq!(el.state.wal.frontiers.cloud_durable(), accepted);
+        assert!(
+            el.check_lease_health().is_err(),
+            "new writes stay refused while the change is unsettled"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn should_seal_accepted_writes_when_a_column_family_change_is_unsettled(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    for detached in [true, false] {
+        // Arrange
+        let mut el = create_test_cloud_event_loop(
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        )?;
+        let accepted = append_cloud_async_put(&mut el)?;
+        let segment = el.state.wal.open_segment();
+        let deadline =
+            cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(10));
+        el.authority.fencing.ddl_authority_ambiguous = true;
+
+        // Act
+        if detached {
+            assert!(el.start_cloud_seal_within(&deadline)?);
+            while el.pipeline.pending_cloud_seal.is_some() {
+                assert!(!deadline.is_expired());
+                el.progress_cloud_seal();
+                std::thread::yield_now();
+            }
+        } else {
+            el.seal_current_cloud_segment()?;
+        }
+        while el.state.wal.frontiers.cloud_durable() < accepted {
+            assert!(!deadline.is_expired(), "the sealed write never uploaded");
+            el.drain_cloud_wal_upload_backlog();
+            el.tick_hybrid_storage();
+            el.drain_hybrid_storage_events();
+            std::thread::yield_now();
+        }
+
+        // Assert
+        assert_eq!(el.state.wal.open_segment(), segment + 1);
+        assert!(!el.pipeline.wal_transition.is_fenced());
+        assert!(!el.state.persistence_anomaly_detected());
+    }
+    Ok(())
+}
+
+#[test]
+fn should_stop_an_accepted_upload_when_the_lease_is_lost_during_an_unsettled_change(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    for inline_worker in [true, false] {
+        // Arrange
+        let mut el = create_test_cloud_event_loop(
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        )?;
+        append_cloud_async_put(&mut el)?;
+        let (segment_id, max_sequence) = el.seal_cloud_wal_without_enqueue_for_test()?;
+        copy_local_segment_to_remote_wal_for_test(&el, segment_id);
+        el.pipeline.inline_flush_worker = inline_worker;
+        el.authority.fencing.ddl_authority_ambiguous = true;
+        el.authority.fencing.lease_healthy =
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+
+        // Act
+        el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
+            segment_id,
+            max_sequence,
+        });
+        let _ = el.drain_cloud_publication_within(
+            &cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+        );
+
+        // Assert
+        assert_eq!(published_wal_segments_for_test(&el)?, Vec::<u64>::new());
+        assert!(el.state.wal.frontiers.cloud_durable() < max_sequence);
+    }
+    Ok(())
+}

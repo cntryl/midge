@@ -478,7 +478,7 @@ impl WalCoordinator {
             return HandleOutcome::Continue;
         }
 
-        if let Err(error) = event_loop.check_lease_health() {
+        if let Err(error) = event_loop.check_accepted_work_authority() {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }

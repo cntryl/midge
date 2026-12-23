@@ -1,6 +1,6 @@
 use super::{
-    compaction, fencing, Arc, AuthorityReadResources, Duration, EventLoopDiagnostics, HashMap,
-    ReadResources, RefCell, RequestRouting, ResponseRouter, RuntimeResponse, Sender,
+    compaction, ddl_recovery, fencing, Arc, AuthorityReadResources, Duration, EventLoopDiagnostics,
+    HashMap, ReadResources, RefCell, RequestRouting, ResponseRouter, RuntimeResponse, Sender,
 };
 
 impl AuthorityReadResources {
@@ -20,6 +20,7 @@ impl AuthorityReadResources {
                 leader_holder_id: config.leader_holder_id.clone(),
             },
             compaction_fence: compaction::CompactionPublicationFence::default(),
+            ddl_recovery: ddl_recovery::DdlRecovery::default(),
         }
     }
 }

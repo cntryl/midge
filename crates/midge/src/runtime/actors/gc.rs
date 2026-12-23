@@ -491,7 +491,7 @@ impl GcActor {
         state: &mut RuntimeState,
         files: &[cntryl_midge_durability::metadata::FileMeta],
     ) -> MidgeResult<()> {
-        state.retry_metadata_reload()?;
+        state.sync_metadata_with_journal()?;
         let edits = files
             .iter()
             .filter(|file| state.manifest.retired_ssts.contains_key(&file.name))

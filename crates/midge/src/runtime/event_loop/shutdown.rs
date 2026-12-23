@@ -144,6 +144,9 @@ impl EventLoop {
         trace_shutdown_phase("strict-wal-pipeline-drain", None, || {
             self.drain_shutdown_wal_pipeline();
         });
+        trace_shutdown_phase("ddl-recovery", None, || {
+            self.settle_ambiguous_ddl_for_shutdown();
+        });
         if let Err(error) =
             trace_shutdown_phase("sync-current-wal", None, || self.sync_current_wal())
         {

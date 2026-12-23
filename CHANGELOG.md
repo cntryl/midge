@@ -20,6 +20,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A column family can be used normally when the store's reply to its creation
+  was lost. Before, the local journal did not record the family: flushing it
+  and shutting down failed, and after a crash the database could refuse to open
+  from its local directory with `flush frontier is missing for family`. The same
+  happened when the local journal write failed after the store had accepted the
+  creation (#1318).
 - A failed cloud write or a `compact_all` timeout during a compaction no longer
   stops all compaction until reopen. Before, L0 files built up after such a
   failure and writes ended in a permanent `WriteStall`. The interrupted
@@ -28,6 +34,24 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   `compact_all` that times out still returns `Timeout`, and a compaction that
   had started publishing finishes in the background. One that had written
   nothing yet no longer blocks later compactions either (#1310).
+- A failed or timed-out registry write during `create_column_family` or
+  `drop_column_family` no longer stops all writes until reopen. If the store
+  had not applied the write, nothing submitted it again, so writes stayed
+  `Fenced` and shutdown timed out even after the store recovered. The engine now
+  submits the same operation again after 1 second, then up to every 30 seconds,
+  on the next column-family call, and at shutdown. The interrupted change then
+  takes effect. New writes are still refused while its result is unknown, but
+  uploads of writes accepted earlier now finish, where one that completed in
+  that time stopped the WAL for good (#1313).
+- A `create_column_family` or `drop_column_family` that fails just before its
+  registry write is sent no longer makes every later column-family call return
+  `Fenced` until reopen. The next call discards the failed change, which never
+  reached the store (#1313).
+- A lease read that times out during a commit no longer stops every later
+  durable write until reopen. The check runs before anything is logged, so the
+  commit now returns `Busy`, as it already did when the same read failed with a
+  server or connection error. It returned `Timeout`, which the engine treats as
+  a write that may be in the WAL (#1316).
 - Failed cloud metadata publications no longer block a FORMAT 10 database. Two
   failed uploads, at any time apart, used up the fixed upload slots for good:
   every later flush, compaction and column-family change failed with

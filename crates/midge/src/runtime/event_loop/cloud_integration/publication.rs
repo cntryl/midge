@@ -27,7 +27,7 @@ impl EventLoop {
             self.queue_cloud_wal_ack(acknowledged, deadline);
             return;
         }
-        if let Err(error) = self.validate_runtime_writer_lease_within(&deadline) {
+        if let Err(error) = self.validate_accepted_wal_authority_within(&deadline) {
             self.requeue_failed_cloud_upload(
                 segment_id,
                 &Self::cloud_ack_error(
@@ -148,7 +148,7 @@ impl EventLoop {
                 return false;
             }
         }
-        if let Err(error) = self.validate_runtime_writer_lease_within(deadline) {
+        if let Err(error) = self.validate_accepted_wal_authority_within(deadline) {
             self.requeue_failed_cloud_upload(
                 first_upload.segment_id,
                 &Self::cloud_ack_error(

@@ -157,7 +157,7 @@ impl Fixture {
         .unwrap();
         self.el.handle_flush_worker_result(published);
         fail::remove("midge::manifest::inject_no_space_on_append_edit_batch");
-        self.el.state.retry_metadata_reload()?;
+        self.el.state.sync_metadata_with_journal()?;
         let intents = cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::load_with_fs_and_policy_typed(
             &self.el.state.fs,
             cntryl_midge_durability::RecoveryPolicy::Strict,

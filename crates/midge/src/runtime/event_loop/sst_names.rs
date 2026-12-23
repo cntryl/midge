@@ -288,7 +288,7 @@ impl EventLoop {
         // The mirror below publishes local metadata files; never publish
         // them while memory is known to be behind disk (#500). Reload first,
         // so the counter read next is the reloaded one.
-        self.state.retry_metadata_reload()?;
+        self.state.sync_metadata_with_journal()?;
         check_reservation_deadline(deadline)?;
         let durable_next = self
             .state

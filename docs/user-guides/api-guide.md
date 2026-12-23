@@ -168,9 +168,14 @@ original ownership and operation caps intact.
 If a remote DDL compare-exchange times out or disconnects after submission,
 Midge retains its durable prepare and returns `MidgeError::Fenced` unless the
 operation ID can be positively confirmed. New writes, flushes, and compactions
-remain fenced until a later DDL request reconciles that authority state. A
-negative read immediately after the timeout is not proof that the provider will
-not commit later.
+remain fenced until the result is known. A negative read immediately after the
+timeout is not proof that the provider will not commit later, so Midge submits
+the same operation again, on the condition that the registry has not changed.
+At most one of the two attempts can apply. It tries after one second, then up
+to every 30 seconds, and on the next DDL request. When an attempt succeeds, the
+create or drop takes effect and writes resume without a reopen. Writes accepted
+before the change keep uploading meanwhile. Reopening first, instead of waiting,
+drops a change that the registry does not show.
 
 ## Column-family lifecycle
 
@@ -198,8 +203,8 @@ If a submitted create or drop outlives the caller's runtime response deadline,
 or the runtime exits before responding, it returns `MidgeError::OutcomeUnknown`:
 the operation may already be committed or may still settle. Do not retry
 blindly. Reconcile the live family catalog after the operation settles, or
-reopen and inspect recovered authority. Cloud DDL authority can also remain
-fenced until its prepared edit is reconciled.
+reopen and inspect recovered authority. Cloud DDL authority stays fenced until
+its prepared edit is settled, which Midge keeps trying to do by itself.
 If a local DDL journal write fails after it starts, its outcome is also
 unknown. The engine fences further writes and metadata changes until it is
 reopened; inspect the recovered family catalog before retrying.

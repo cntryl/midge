@@ -19,6 +19,15 @@ impl RuntimeFence {
                     .into(),
             ));
         }
+        self.check_lease()
+    }
+
+    /// Whether this writer still holds its lease, whatever else is fenced.
+    ///
+    /// Work accepted before a column-family change became unsettled asks only
+    /// this. The change says nothing about writes that came before it, and
+    /// callers stop for good on `Fenced`, which the change does not deserve.
+    pub(super) fn check_lease(&self) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(healthy) = &self.lease_healthy {
             if !healthy.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(cntryl_midge_core::common::MidgeError::Fenced(
@@ -45,6 +54,15 @@ impl RuntimeFence {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         self.check_health()?;
+        self.validate_lease_within(deadline)
+    }
+
+    /// [`Self::validate_within`] for work that [`Self::check_lease`] covers.
+    pub(super) fn validate_lease_within(
+        &self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.check_lease()?;
         if deadline.is_expired() {
             return Err(cntryl_midge_core::common::MidgeError::Timeout(
                 "operation deadline exhausted before writer lease validation".into(),
@@ -78,7 +96,7 @@ impl RuntimeFence {
             error
         })?;
         // Provider validation may block beyond our monotonic authority window.
-        self.check_health()
+        self.check_lease()
     }
 }
 

@@ -1,7 +1,9 @@
 //! Concurrent large-value flushes, overlapping generations and delayed uploads.
 
 use super::{fixture::Campaign, workload};
-use cntryl_midge::{Bytes, ColumnFamilyHandle, Engine, Query, TransactionMode, WriteOptions};
+use cntryl_midge::{
+    Bytes, ColumnFamilyHandle, Engine, MidgeError, Query, TransactionMode, WriteOptions,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -117,9 +119,14 @@ pub(super) fn exercise(
                 assert!(Instant::now() < deadline, "stress maintenance deadline");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            engine
-                .compact_all()
-                .expect("compaction while writers continue");
+            // Uploads can hold nearly all of the small memory budget. Then
+            // compaction reports the shortage at once; it must succeed below,
+            // when the writers have finished.
+            let result = engine.compact_all();
+            assert!(
+                matches!(result, Ok(()) | Err(MidgeError::ResourceLimit(_))),
+                "compaction while writers continue: {result:?}"
+            );
         });
         let writers: Vec<_> = families
             .iter()

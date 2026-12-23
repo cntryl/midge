@@ -58,8 +58,8 @@ pub(crate) struct DdlPrepare {
     pub(crate) edit: ManifestEdit,
     /// The remote CAS was admitted and may still commit even if its callback
     /// timed out or disconnected. Negative readback is not conclusive while
-    /// this marker is present; only the operation id appearing remotely can
-    /// settle the authority decision in-process.
+    /// this marker is present; only the operation id appearing remotely, after
+    /// the first CAS or a repeated one, can settle the authority decision.
     #[serde(default)]
     pub(crate) remote_cas_ambiguous: bool,
 }
@@ -101,12 +101,6 @@ struct DdlRegistryV2Ref<'a> {
     writer_epoch: u64,
     column_families: &'a [ColumnFamilyMeta],
     operations: &'a [DdlOperation],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AmbiguousPrepareResolution {
-    ObserveOnly,
-    RedriveOnceOnStartup,
 }
 
 pub(crate) fn validate_column_family_name(name: &str) -> MidgeResult<()> {
@@ -589,11 +583,7 @@ fn apply_remote_committed_visibility(
         return Ok(());
     }
     state.manifest.apply_edit(edit)?;
-    if let ManifestEdit::DropColumnFamilyAt { id, .. } = edit {
-        // The local journal lacks this drop until restart reconciliation
-        // replays it; retain the family's files until then.
-        state.recovery.unjournaled_family_drops.insert(*id);
-    }
+    state.recovery.unjournaled_family_change = Some(edit.clone());
     apply_family_visibility(state, edit);
     Ok(())
 }
@@ -615,7 +605,8 @@ fn apply_local_edit_for(
     origin: cntryl_midge_durability::metadata::accounting::Origin,
 ) -> MidgeResult<()> {
     if local_edit_matches(state, edit) {
-        return Ok(());
+        // Memory can show a committed change that the journal still lacks.
+        return state.journal_visible_family_change(origin);
     }
     let memory_mode = state.is_memory_mode();
     let prepared = state.manifest.prepare_edit(edit)?;
@@ -670,40 +661,42 @@ fn fail_after_local_journal_before_memory() -> MidgeResult<()> {
     Ok(())
 }
 
-/// Reconcile one local prepare within its caller deadline. Ambiguous live
-/// requests remain fenced until the remote outcome can be verified.
-pub(crate) fn reconcile_prepared_within(
-    state: &mut RuntimeState,
-    storage: Option<&Arc<HybridStorage>>,
-    authority: Option<&DdlLeaseAuthority>,
-    deadline: &cntryl_midge_core::common::OperationDeadline,
-) -> MidgeResult<()> {
-    reconcile_prepared_with_resolution(
-        state,
-        storage,
-        authority,
-        deadline,
-        AmbiguousPrepareResolution::ObserveOnly,
-    )
+/// What to do with a prepared change that the registry does not show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingOperation {
+    /// Its first write may still land or may never have been applied. Submit
+    /// it again under the same operation ID and registry version, so at most
+    /// one of the two writes can be applied. Only right while writes have been
+    /// refused since the attempt: a drop would destroy any accepted meanwhile.
+    Resubmit,
+    /// Its write was never submitted, or definitely not applied. Forget it.
+    Discard,
 }
 
-fn reconcile_prepared_with_resolution(
+/// Settle a change whose registry write had an unknown result, and return it
+/// if it committed. The caller must have refused writes since that attempt.
+/// An error leaves the prepare in place.
+pub(crate) fn settle_prepared_within(
     state: &mut RuntimeState,
     storage: Option<&Arc<HybridStorage>>,
     authority: Option<&DdlLeaseAuthority>,
     deadline: &cntryl_midge_core::common::OperationDeadline,
-    resolution: AmbiguousPrepareResolution,
-) -> MidgeResult<()> {
-    let origin = match resolution {
-        AmbiguousPrepareResolution::ObserveOnly => {
-            cntryl_midge_durability::metadata::accounting::Origin::Ddl
-        }
-        AmbiguousPrepareResolution::RedriveOnceOnStartup => {
-            cntryl_midge_durability::metadata::accounting::Origin::Recovery
-        }
-    };
+) -> MidgeResult<Option<ManifestEdit>> {
+    let origin = cntryl_midge_durability::metadata::accounting::Origin::Ddl;
+    let missing = MissingOperation::Resubmit;
+    reconcile_prepared_for(state, storage, authority, deadline, origin, missing)
+}
+
+fn reconcile_prepared_for(
+    state: &mut RuntimeState,
+    storage: Option<&Arc<HybridStorage>>,
+    authority: Option<&DdlLeaseAuthority>,
+    deadline: &cntryl_midge_core::common::OperationDeadline,
+    origin: cntryl_midge_durability::metadata::accounting::Origin,
+    missing: MissingOperation,
+) -> MidgeResult<Option<ManifestEdit>> {
     let Some(prepare) = read_local_prepare(state)? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(storage) = storage else {
         if local_edit_matches(state, &prepare.edit) {
@@ -712,7 +705,7 @@ fn reconcile_prepared_with_resolution(
             ));
         }
         clear_local_prepare(state, None)?;
-        return Ok(());
+        return Ok(None);
     };
     if let Some(authority) = authority {
         authority.validate(deadline)?;
@@ -727,7 +720,7 @@ fn reconcile_prepared_with_resolution(
     {
         apply_local_edit_for(state, &prepare.edit, origin)?;
         clear_local_prepare(state, Some(storage))?;
-        return Ok(());
+        return Ok(Some(prepare.edit));
     }
     if local_edit_matches(state, &prepare.edit) {
         let message = if remote.is_some() {
@@ -742,37 +735,31 @@ fn reconcile_prepared_with_resolution(
         // read. The old holder's delayed CAS can no longer land, and replaying
         // its uncommitted intent under the new holder would invent a DDL edit.
         clear_local_prepare(state, Some(storage))?;
-        return Ok(());
+        return Ok(None);
     }
-    if prepare.remote_cas_ambiguous {
-        if resolution == AmbiguousPrepareResolution::RedriveOnceOnStartup {
-            return redrive_ambiguous_prepare_within(
-                state,
-                storage,
-                &prepare,
-                remote,
-                proof.as_ref(),
-                authority,
-                deadline,
-            );
-        }
-        let message = if remote.is_some() {
-            "DDL authority is ambiguous: the admitted remote CAS operation is not yet visible"
-        } else {
-            "DDL authority is ambiguous: the admitted remote CAS is not yet visible"
-        };
-        return Err(MidgeError::Fenced(message.to_string()));
+    if prepare.remote_cas_ambiguous && missing == MissingOperation::Resubmit {
+        redrive_ambiguous_prepare_within(
+            state,
+            storage,
+            &prepare,
+            (remote, proof),
+            authority,
+            deadline,
+        )?;
+        apply_local_edit_for(state, &prepare.edit, origin)?;
+        clear_local_prepare(state, Some(storage))?;
+        return Ok(Some(prepare.edit));
     }
     clear_local_prepare(state, Some(storage))?;
-    Ok(())
+    Ok(None)
 }
 
+/// Submit an unresolved change again. Returns once the registry holds it.
 fn redrive_ambiguous_prepare_within(
     state: &mut RuntimeState,
     storage: &HybridStorage,
     prepare: &DdlPrepare,
-    remote: Option<DdlRegistry>,
-    proof: Option<&RemoteObjectProof>,
+    (remote, proof): (Option<DdlRegistry>, Option<RemoteObjectProof>),
     authority: Option<&DdlLeaseAuthority>,
     deadline: &cntryl_midge_core::common::OperationDeadline,
 ) -> MidgeResult<()> {
@@ -801,7 +788,8 @@ fn redrive_ambiguous_prepare_within(
         authority.validate(deadline)?;
     }
 
-    if let Err(failure) = write_remote_registry_within(storage, &registry, proof, deadline) {
+    if let Err(failure) = write_remote_registry_within(storage, &registry, proof.as_ref(), deadline)
+    {
         let write_error = failure.error;
         return match reread_remote_registry_after_ambiguous_cas_within(storage, deadline) {
             Ok((Some(remote), _))
@@ -811,12 +799,7 @@ fn redrive_ambiguous_prepare_within(
                             && authority.validate(deadline).is_ok()
                     }) =>
             {
-                apply_local_edit_for(
-                    state,
-                    &prepare.edit,
-                    cntryl_midge_durability::metadata::accounting::Origin::Recovery,
-                )?;
-                clear_local_prepare(state, Some(storage))
+                Ok(())
             }
             Ok(_) => {
                 state.mark_ddl_authority_ambiguous();
@@ -833,12 +816,7 @@ fn redrive_ambiguous_prepare_within(
         };
     }
 
-    apply_local_edit_for(
-        state,
-        &prepare.edit,
-        cntryl_midge_durability::metadata::accounting::Origin::Recovery,
-    )?;
-    clear_local_prepare(state, Some(storage))
+    Ok(())
 }
 
 /// Reconcile the remote CF registry into a freshly recovered local state.
@@ -871,13 +849,15 @@ pub(crate) fn reconcile_startup_within(
     let Some(storage) = storage else {
         return Ok(());
     };
-    reconcile_prepared_with_resolution(
+    reconcile_prepared_for(
         state,
         Some(storage),
         authority,
         &deadline,
-        AmbiguousPrepareResolution::RedriveOnceOnStartup,
+        cntryl_midge_durability::metadata::accounting::Origin::Recovery,
+        MissingOperation::Resubmit,
     )?;
+
     scope.check("DDL prepare reconciliation")?;
     let (remote, proof) = read_remote_registry_within(storage, &deadline)?;
     if let Some(authority) = authority {
@@ -955,7 +935,17 @@ pub(crate) fn execute_within(
     if let Some(authority) = authority {
         authority.validate(deadline)?;
     }
-    reconcile_prepared_within(state, storage, authority, deadline)?;
+    // An unknown registry result refuses writes and is settled before the next
+    // change gets here. So a change that is still prepared, and that the
+    // registry does not show, was never applied and never will be.
+    reconcile_prepared_for(
+        state,
+        storage,
+        authority,
+        deadline,
+        cntryl_midge_durability::metadata::accounting::Origin::Ddl,
+        MissingOperation::Discard,
+    )?;
     if local_edit_matches(state, edit) {
         return Ok(());
     }
@@ -1027,10 +1017,8 @@ pub(crate) fn execute_within(
                             && authority.validate(deadline).is_ok()
                     }) =>
             {
-                apply_remote_committed_visibility(state, edit)?;
                 state.mark_persistence_anomaly();
-                tracing::warn!(%error, "remote DDL CAS committed despite a lost response; retaining prepare for local reconciliation");
-                return Ok(());
+                tracing::warn!(%error, "remote DDL CAS committed despite a lost response");
             }
             Ok(_) => {
                 state.mark_persistence_anomaly();
@@ -1074,6 +1062,10 @@ fn remote_cas_definitely_not_committed(
 #[cfg(test)]
 #[path = "ddl_drop_pressure_tests.rs"]
 mod drop_pressure_tests;
+
+#[cfg(test)]
+#[path = "ddl_journal_tests.rs"]
+mod journal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1564,6 +1556,37 @@ mod tests {
             registry.expect("committed registry").writer_epoch,
             Some(authority.writer_epoch)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn should_journal_a_create_when_its_registry_reply_was_lost() -> MidgeResult<()> {
+        // Arrange
+        let temp = tempfile::tempdir()?;
+        let state_path = temp.path().join("state");
+        let storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
+            Arc::new(LoseFirstRegistryCasCallback {
+                inner: Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock()),
+                armed: AtomicBool::new(true),
+                registry_writes: AtomicUsize::new(0),
+            }),
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        ));
+        let mut state = RuntimeState::new(state_path.clone(), false);
+        let create = create_edit(&state, "orders")?;
+        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
+            std::time::Duration::from_secs(30),
+        );
+
+        // Act
+        execute_within(&mut state, Some(&storage), &create, None, &deadline)?;
+
+        // Assert: nothing is left for a later step to settle.
+        let journaled = cntryl_midge_durability::metadata::ManifestPersistence::load(&state_path)
+            .map_err(MidgeError::Internal)?;
+        assert!(FamilyLifecycleEdit::of(&create)
+            .is_some_and(|create| create.is_reflected_in(&journaled)));
+        assert!(!local_prepare_exists(&state)?);
         Ok(())
     }
 

@@ -285,7 +285,7 @@ impl EventLoop {
         };
         // The loop later validates and applies the returned edit to its live
         // manifest. The worker only finalizes/uploads its owned SST.
-        if let Err(error) = self.state.retry_metadata_reload() {
+        if let Err(error) = self.state.sync_metadata_with_journal() {
             self.fail_flush_pipeline(flush.flush_id, build.reservation, &error);
             return;
         }

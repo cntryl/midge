@@ -10700,6 +10700,55 @@ mod cloud_ddl_two_phase_hardening {
 
     #[cfg(feature = "failpoints")]
     #[test]
+    fn should_flush_a_new_family_when_its_create_failed_to_reach_the_local_journal() {
+        // Arrange: the registry holds the create, but the local write failed.
+        let _guard = DDL_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let engine = open_cloud(temp.path());
+        let scenario = fail::FailScenario::setup();
+        fail::cfg("midge::ddl::before_local_commit", "return")
+            .expect("configure local commit failpoint");
+        let family = engine
+            .create_column_family("late-journal")
+            .expect("remote-authoritative create");
+        fail::remove("midge::ddl::before_local_commit");
+        scenario.teardown();
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .expect("begin write");
+        write
+            .put(b"key".to_vec(), b"value".to_vec(), None)
+            .expect("buffer write");
+        write
+            .commit(WriteOptions::cloud_strict())
+            .expect("write to the new family");
+
+        // Act
+        let flushed = engine.flush_cf(&family);
+
+        // Assert
+        flushed.expect("flush the new family");
+        shutdown(engine);
+        let reopened = open_cloud(temp.path());
+        let family = reopened
+            .get_column_family("late-journal")
+            .expect("recover the family");
+        let read = reopened
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .expect("begin read");
+        assert_eq!(
+            read.get(b"key").expect("read key").as_deref(),
+            Some(b"value".as_slice())
+        );
+        drop(read);
+        shutdown(reopened);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
     fn should_return_usable_column_family_when_create_metadata_mirror_fails_after_commit() {
         // Arrange
         let _guard = DDL_TEST_LOCK

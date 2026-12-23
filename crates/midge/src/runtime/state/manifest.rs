@@ -107,6 +107,11 @@ impl RuntimeState {
         if self.is_memory_mode() {
             return Ok(());
         }
+        // The copy on disk must hold everything it is about to replace.
+        if let Err(error) = self.journal_visible_family_change(Origin::Ddl) {
+            self.fence_metadata_until_reloaded();
+            return Err(error);
+        }
         // Strict: only startup may salvage-heal (see RuntimeState::load_manifest).
         // Load both before assigning either: a manifest fresher than its
         // intents is as unsafe to publish from as two stale files.
@@ -143,8 +148,25 @@ impl RuntimeState {
         }
     }
 
-    /// Retries a reload that failed earlier. A no-op once memory is current.
-    pub(crate) fn retry_metadata_reload(&mut self) -> MidgeResult<()> {
+    /// Journal a committed column-family change that only memory shows. If an
+    /// earlier attempt did reach the disk, replay accepts the repeated edit.
+    pub(crate) fn journal_visible_family_change(&mut self, origin: Origin) -> MidgeResult<()> {
+        let Some(edit) = &self.recovery.unjournaled_family_change else {
+            return Ok(());
+        };
+        if !self.is_memory_mode() {
+            let edit_id = self.manifest_store.append_for(origin, edit)?;
+            self.manifest.note_applied_journal_edit(edit_id);
+        }
+        self.recovery.unjournaled_family_change = None;
+        Ok(())
+    }
+
+    /// Bring memory and the local journal together before either is published:
+    /// journal what only memory has, and retry a reload that failed earlier. A
+    /// no-op while they match.
+    pub(crate) fn sync_metadata_with_journal(&mut self) -> MidgeResult<()> {
+        self.journal_visible_family_change(Origin::Ddl)?;
         if self.recovery.metadata == super::MetadataSync::ReloadRequired {
             self.reload_persisted_metadata().map_err(|error| {
                 cntryl_midge_core::common::MidgeError::Fenced(format!(
@@ -808,7 +830,7 @@ impl RuntimeState {
         if self.is_memory_mode() {
             return Ok(());
         }
-        self.retry_metadata_reload()?;
+        self.sync_metadata_with_journal()?;
 
         let checkpoint = cntryl_midge_core::telemetry::spans::checkpoint(|| {
             self.manifest_store

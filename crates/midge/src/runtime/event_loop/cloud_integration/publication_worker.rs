@@ -291,7 +291,7 @@ impl EventLoop {
         });
         let _ = job.worker.join();
         let result = if epoch == self.state.writer_epoch {
-            self.check_lease_health()
+            self.check_accepted_work_authority()
                 .map_err(PublicationError::Fenced)
                 .and(result)
         } else {
@@ -363,7 +363,7 @@ fn run_work(
 ) -> Result<Completion, PublicationError> {
     cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_publication_work");
     fence
-        .validate_within(&deadline)
+        .validate_lease_within(&deadline)
         .map_err(authority_failure)?;
     let result = match work {
         Work::Verify(source, _) => persistence
@@ -381,7 +381,7 @@ fn run_work(
     let completion = result?;
     cntryl_midge_core::failpoints::fail_point!("midge::cloud::after_wal_publication_work");
     fence
-        .validate_within(&deadline)
+        .validate_lease_within(&deadline)
         .map_err(authority_failure)?;
     Ok(completion)
 }
