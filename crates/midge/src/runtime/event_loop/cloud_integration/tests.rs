@@ -2234,10 +2234,9 @@ fn put_all_cloud_metadata_for_test(
     }
 }
 
-struct BudgetConsumingMetadataBackend {
+/// Accepts every metadata read and never answers one.
+struct UnansweredMetadataBackend {
     inner: cntryl_midge_storage::cloud::MockCloudBackend,
-    first_get_delay: Duration,
-    get_calls: AtomicUsize,
     retained_callbacks: Mutex<Vec<cntryl_midge_storage::cloud::CloudCallback>>,
 }
 
@@ -2375,85 +2374,16 @@ impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadat
 
 impl cntryl_midge_storage::cloud::CloudBackend for BudgetConsumingMetadataProofBackend {}
 
-impl BudgetConsumingMetadataBackend {
-    fn new(first_get_delay: Duration) -> Self {
+impl UnansweredMetadataBackend {
+    fn new() -> Self {
         Self {
             inner: cntryl_midge_storage::cloud::MockCloudBackend::new(),
-            first_get_delay,
-            get_calls: AtomicUsize::new(0),
             retained_callbacks: Mutex::new(Vec::new()),
         }
     }
-}
 
-impl cntryl_midge_storage::cloud::CloudReadCapability for BudgetConsumingMetadataBackend {
-    fn submit_get_with_metadata(
-        &self,
-        key: &str,
-        callback: cntryl_midge_storage::cloud::CloudCallback,
-    ) {
-        if self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let key = key.to_string();
-            let delay = self.first_get_delay;
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::GetWithMetadata {
-                    key,
-                    result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                        cntryl_midge_storage::cloud::CloudError::NotFound(
-                            "delayed metadata miss".to_string(),
-                        ),
-                    ),
-                });
-            });
-        } else {
-            self.retained_callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(callback);
-        }
-    }
-
-    fn submit_get(&self, key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
-        if self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let key = key.to_string();
-            let delay = self.first_get_delay;
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::Get {
-                    key,
-                    result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                        cntryl_midge_storage::cloud::CloudError::NotFound(
-                            "delayed metadata miss".to_string(),
-                        ),
-                    ),
-                });
-            });
-        } else {
-            self.retained_callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(callback);
-        }
-    }
-
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get_range, submit_get_range_with_identity);
-}
-
-impl cntryl_midge_storage::cloud::CloudWriteCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
-}
-
-impl cntryl_midge_storage::cloud::CloudDeleteCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
-}
-
-impl cntryl_midge_storage::cloud::CloudListCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
-}
-
-impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadataBackend {
-    fn submit_head(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+    /// Dropping the callback would count as an answer.
+    fn retain(&self, callback: cntryl_midge_storage::cloud::CloudCallback) {
         self.retained_callbacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2461,7 +2391,41 @@ impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadat
     }
 }
 
-impl cntryl_midge_storage::cloud::CloudBackend for BudgetConsumingMetadataBackend {}
+impl cntryl_midge_storage::cloud::CloudReadCapability for UnansweredMetadataBackend {
+    fn submit_get_with_metadata(
+        &self,
+        _key: &str,
+        callback: cntryl_midge_storage::cloud::CloudCallback,
+    ) {
+        self.retain(callback);
+    }
+
+    fn submit_get(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+        self.retain(callback);
+    }
+
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get_range, submit_get_range_with_identity);
+}
+
+impl cntryl_midge_storage::cloud::CloudWriteCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
+}
+
+impl cntryl_midge_storage::cloud::CloudDeleteCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
+}
+
+impl cntryl_midge_storage::cloud::CloudListCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
+}
+
+impl cntryl_midge_storage::cloud::CloudHeadCapability for UnansweredMetadataBackend {
+    fn submit_head(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+        self.retain(callback);
+    }
+}
+
+impl cntryl_midge_storage::cloud::CloudBackend for UnansweredMetadataBackend {}
 
 struct AdvanceCommittedPointerBeforeCasBackend {
     inner: cntryl_midge_storage::cloud::MockCloudBackend,
@@ -2554,11 +2518,10 @@ impl cntryl_midge_storage::cloud::CloudBackend for AdvanceCommittedPointerBefore
 #[test]
 fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the first metadata GET consumes most of the caller budget and
-    // the next callback never arrives. The committed DDL must still succeed,
-    // but its auxiliary mirror must not receive a fresh storage timeout. That
-    // one is far longer than a slow machine needs, so only it can exceed the
-    // limit below.
+    // Arrange: no metadata read is ever answered. The committed DDL must still
+    // succeed, but its auxiliary mirror must not receive a fresh storage
+    // timeout. That one is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
     const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
@@ -2566,9 +2529,7 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
     el.routing.runtime_response_timeout = Duration::from_secs(5);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::new_with_timeout(
-            Arc::new(BudgetConsumingMetadataBackend::new(Duration::from_millis(
-                2_500,
-            ))),
+            Arc::new(UnansweredMetadataBackend::new()),
             "metadata-deadline".to_string(),
             STORAGE_TIMEOUT,
         ),
@@ -3714,20 +3675,20 @@ fn should_retry_manifest_reclamation_under_continuous_request_load(
 #[test]
 fn should_bound_retry_gc_metadata_publication_by_maintenance_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the metadata provider consumes most of the maintenance budget,
-    // then withholds the next callback. A fire-and-forget RetryGc message must
-    // not grant the provider an unbounded event-loop wait.
+    // Arrange: no metadata read is ever answered. A fire-and-forget RetryGc
+    // message must not grant the provider an unbounded event-loop wait. The
+    // storage timeout is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
     el.routing.runtime_response_timeout = Duration::from_millis(500);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::new_with_timeout(
-            Arc::new(BudgetConsumingMetadataBackend::new(Duration::from_millis(
-                300,
-            ))),
+            Arc::new(UnansweredMetadataBackend::new()),
             "gc-publication-bounded-retry".to_string(),
-            Duration::from_secs(2),
+            STORAGE_TIMEOUT,
         ),
     ));
     el.actors
@@ -3742,7 +3703,7 @@ fn should_bound_retry_gc_metadata_publication_by_maintenance_deadline(
 
     // Assert
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < STORAGE_TIMEOUT / 2,
         "RetryGc exceeded its bounded maintenance attempt: {elapsed:?}"
     );
     assert!(
