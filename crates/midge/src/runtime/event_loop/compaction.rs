@@ -1842,7 +1842,10 @@ impl CompactionCoordinator {
             let moved = !pending.move_sources.is_empty();
             span.record("midge.compaction.trivial_move", moved);
             if let Some(bytes) = if moved { Some(0) } else { output_bytes } {
-                span.record("midge.compaction.bytes_written", bytes);
+                span.record(
+                    "midge.compaction.bytes_written",
+                    cntryl_midge_core::telemetry::spans::number(bytes),
+                );
             }
         }
         if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {

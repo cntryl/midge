@@ -208,6 +208,93 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
     Ok(())
 }
 
+#[test]
+fn should_export_sizes_as_numbers_when_a_commit_completes() -> MidgeResult<()> {
+    // Arrange
+    let (trace, dispatch) = TraceHost::new();
+    let _host = tracing::dispatcher::set_default(&dispatch);
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let cf = engine.get_column_family("default").expect("default").id();
+
+    // Act
+    put(&engine, cf, b"key", b"value".to_vec())?;
+    engine.shutdown(WAIT)?;
+
+    // Assert
+    let spans = trace.finished();
+    let commit = spans
+        .iter()
+        .find(|span| span.name == "midge.commit")
+        .expect("commit span");
+    let bytes = commit
+        .attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == "midge.batch.bytes")
+        .expect("batch size");
+    assert!(
+        matches!(bytes.value, opentelemetry::Value::I64(_)),
+        "{:?}",
+        bytes.value
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cloud-common")]
+#[test]
+fn should_export_every_numeric_attribute_as_a_number_when_work_completes() -> MidgeResult<()> {
+    // Arrange
+    let trace = traces();
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "numbers")
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let cf = engine.get_column_family("default").expect("default family");
+
+    // Act
+    for version in 1_u8..=3 {
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        tx.put(b"overlap".to_vec(), vec![version], None)?;
+        tx.commit(WriteOptions::cloud_strict())?;
+        engine.flush_cf(&cf)?;
+    }
+    engine.compact_all()?;
+    engine.shutdown(WAIT)?;
+
+    // Assert
+    let spans = trace.finished();
+    let attributes = || spans.iter().flat_map(|span| &span.attributes);
+    for name in [
+        "midge.batch.operations",
+        "midge.batch.bytes",
+        "midge.column_family.id",
+        "midge.flush.bytes",
+        "midge.sst.files_written",
+        "midge.compaction.job_id",
+        "midge.compaction.target_level",
+        "midge.compaction.input_files",
+        "midge.compaction.bytes_read",
+        "midge.compaction.bytes_written",
+        "midge.cloud.bytes",
+        "midge.cloud.commits",
+    ] {
+        assert!(
+            attributes().any(|kv| kv.key.as_str() == name),
+            "{name} is not exported"
+        );
+    }
+    let strings: Vec<_> = attributes()
+        .filter(|kv| matches!(&kv.value, opentelemetry::Value::String(text) if text.as_str().parse::<f64>().is_ok()))
+        .collect();
+    assert!(
+        strings.is_empty(),
+        "numbers exported as strings: {strings:?}"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeResult<()> {

@@ -533,7 +533,7 @@ impl HybridStorage {
                 parent: None,
                 "midge.cloud.upload",
                 midge.cloud.object_kind = "wal",
-                midge.cloud.bytes = upload.size_bytes,
+                midge.cloud.bytes = cntryl_midge_core::telemetry::spans::number(upload.size_bytes),
                 midge.cloud.commits = tracing::field::Empty,
                 error.type = tracing::field::Empty,
                 otel.status_code = tracing::field::Empty,

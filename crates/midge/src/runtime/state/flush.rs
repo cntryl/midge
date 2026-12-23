@@ -45,7 +45,7 @@ impl RuntimeState {
             tracing::info_span!(
                 parent: None,
                 "midge.flush",
-                midge.column_family.id = cf_id,
+                midge.column_family.id = cntryl_midge_core::telemetry::spans::number(cf_id),
                 midge.flush.bytes = tracing::field::Empty,
                 midge.sst.files_written = tracing::field::Empty,
                 error.type = tracing::field::Empty,

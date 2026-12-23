@@ -1212,25 +1212,28 @@ impl CompactionJobActor {
 
     /// Open a root span linked to the work that triggered this admission.
     fn open_span(&self, plan: &crate::compaction::CompactionPlan) -> tracing::Span {
-        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| tracing::info_span!(
-            parent: None,
-            "midge.compaction",
-            midge.compaction.job_id = tracing::field::Empty,
-            midge.column_family.id = plan.cf_id,
-            midge.compaction.target_level = plan.target_level,
-            midge.compaction.input_files = u64::try_from(plan.input_files.len()).unwrap_or(u64::MAX),
-            midge.compaction.bytes_read = tracing::field::Empty,
-            midge.compaction.bytes_written = tracing::field::Empty,
-            midge.compaction.trivial_move = tracing::field::Empty,
-            error.type = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        ));
+        use cntryl_midge_core::telemetry::spans::number;
+        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| {
+            tracing::info_span!(
+                parent: None,
+                "midge.compaction",
+                midge.compaction.job_id = tracing::field::Empty,
+                midge.column_family.id = number(plan.cf_id),
+                midge.compaction.target_level = number(plan.target_level),
+                midge.compaction.input_files = number(plan.input_files.len()),
+                midge.compaction.bytes_read = tracing::field::Empty,
+                midge.compaction.bytes_written = tracing::field::Empty,
+                midge.compaction.trivial_move = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        });
         if !span.is_disabled() {
             let bytes_read = self
                 .active_input_metadata
                 .iter()
                 .fold(0_u64, |sum, file| sum.saturating_add(file.size_bytes));
-            span.record("midge.compaction.bytes_read", bytes_read);
+            span.record("midge.compaction.bytes_read", number(bytes_read));
         }
         span
     }
@@ -1547,7 +1550,10 @@ impl CompactionJobActor {
         let job_id = next_request_id()?;
         self.active_job_id = Some(job_id);
         let job_span = self.active_span.clone().unwrap_or_else(tracing::Span::none);
-        job_span.record("midge.compaction.job_id", job_id);
+        job_span.record(
+            "midge.compaction.job_id",
+            cntryl_midge_core::telemetry::spans::number(job_id),
+        );
 
         let pool = if let Some(pool) = &self.worker_pool {
             Arc::clone(pool)

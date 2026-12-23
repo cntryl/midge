@@ -660,11 +660,12 @@ impl Transaction {
     pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         #[cfg(feature = "otel")]
         {
+            use cntryl_midge_core::telemetry::spans::number;
             let span = tracing::info_span!(
                 "midge.commit",
                 midge.durability = durability_kind(opts).as_str(),
-                midge.batch.operations = self.write_set.operation_count(),
-                midge.batch.bytes = self.write_set.operation_bytes(),
+                midge.batch.operations = number(self.write_set.operation_count()),
+                midge.batch.bytes = number(self.write_set.operation_bytes()),
                 error.type = tracing::field::Empty,
                 otel.status_code = tracing::field::Empty,
             );

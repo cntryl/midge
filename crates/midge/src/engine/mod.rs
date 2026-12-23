@@ -348,7 +348,7 @@ impl Engine {
     /// # Errors
     ///
     /// Returns an error when the flush cannot be scheduled or completed.
-    #[tracing::instrument(level = "debug", skip_all, fields(cf_id = cf.id()))]
+    #[tracing::instrument(level = "debug", skip_all, fields(cf_id = cntryl_midge_core::telemetry::spans::number(cf.id())))]
     pub fn flush_cf(&self, cf: &ColumnFamilyHandle) -> MidgeResult<()> {
         let _guard = self
             .handoff

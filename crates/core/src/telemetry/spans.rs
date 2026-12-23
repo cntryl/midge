@@ -2,6 +2,16 @@
 
 use crate::common::MidgeError;
 
+/// A size, count or id as a span or event field.
+///
+/// OpenTelemetry has no unsigned numbers, and `tracing-opentelemetry` exports
+/// a `u64` field as a string, so numeric fields are recorded as `i64`. A value
+/// that does not fit is recorded as `i64::MAX`.
+#[must_use]
+pub fn number(value: impl TryInto<i64>) -> i64 {
+    value.try_into().unwrap_or(i64::MAX)
+}
+
 /// Mark `span` failed: status Error plus the low-cardinality `error.type`.
 ///
 /// The span must declare both fields as `tracing::field::Empty` when it is
@@ -32,5 +42,23 @@ pub fn checkpoint<T>(checkpoint: impl FnOnce() -> Result<T, MidgeError>) -> Resu
 pub fn record_result<T>(span: &tracing::Span, result: &Result<T, MidgeError>) {
     if let Err(error) = result {
         record_failure(span, error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn should_saturate_when_a_number_does_not_fit_the_exported_type() {
+        // Arrange
+        let largest = i64::MAX.unsigned_abs();
+
+        // Act
+        let numbers = [number(7_u32), number(largest), number(largest + 1)];
+
+        // Assert
+        assert_eq!(numbers, [7, i64::MAX, i64::MAX]);
+        assert_eq!(number(u128::MAX), i64::MAX);
     }
 }

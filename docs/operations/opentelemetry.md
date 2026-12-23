@@ -53,7 +53,8 @@ request that triggered it. A successful synchronous persistent write emits
 Admission delays emit `midge.write.stall.wait` with `midge.wait_ns`.
 Failed work records Error status and an
 `error.type` category. Attributes use numeric IDs, sizes, and bounded
-categories. The instrumentation excludes keys, values, storage paths, and
+categories. IDs, sizes, counts and `midge.wait_ns` are exported as 64-bit
+integers. The instrumentation excludes keys, values, storage paths, and
 credentials.
 
 ### Cloud upload links

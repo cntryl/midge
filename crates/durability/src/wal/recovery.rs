@@ -587,7 +587,11 @@ fn open_wal_replay_file<'a>(
 #[instrument(
     level = "debug",
     skip(memtables, record),
-    fields(cf_id = record.cf_id, seq = record.seq, op = ?record.op)
+    fields(
+        cf_id = cntryl_midge_core::telemetry::spans::number(record.cf_id),
+        seq = cntryl_midge_core::telemetry::spans::number(record.seq),
+        op = ?record.op
+    )
 )]
 fn apply_record<S: BuildHasher>(
     record: &WalRecord,

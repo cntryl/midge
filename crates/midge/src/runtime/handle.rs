@@ -789,7 +789,7 @@ impl RuntimeHandle {
         tracing::event!(
             name: "midge.write.stall.wait",
             tracing::Level::INFO,
-            midge.wait_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            midge.wait_ns = cntryl_midge_core::telemetry::spans::number(elapsed.as_nanos()),
         );
         result
     }
