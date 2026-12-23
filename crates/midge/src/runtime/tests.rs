@@ -621,15 +621,10 @@ fn cloud_seal_control_and_read(
 fn should_cancel_cloud_footer_when_lease_is_lost_after_prefix_sync(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: append a CloudAsync record and release its lease after the
-    // accepted prefix sync, before the event loop admits the footer.
+    // accepted prefix sync, before the event loop admits the footer. The loop
+    // may start that seal by itself right after the write.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let fixture = CloudAsyncRuntime::new()?;
-    let sequence = apply_cloud_async_put(&fixture, 96_300, b"stale-footer-lease")?;
-    let wal_path = fixture
-        .db_path
-        .join(cntryl_midge_durability::wal::WAL_DIR)
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
-    let before = std::fs::metadata(&wal_path)?.len();
     let store = Arc::clone(&fixture.store);
     let (released, release_observed) = crossbeam::channel::bounded(1);
     fail::cfg_callback(
@@ -640,6 +635,12 @@ fn should_cancel_cloud_footer_when_lease_is_lost_after_prefix_sync(
         },
     )
     .expect("release leadership between prefix sync and footer admission");
+    let sequence = apply_cloud_async_put(&fixture, 96_300, b"stale-footer-lease")?;
+    let wal_path = fixture
+        .db_path
+        .join(cntryl_midge_durability::wal::WAL_DIR)
+        .join(cntryl_midge_durability::wal::segment_file_name(1));
+    let before = std::fs::metadata(&wal_path)?.len();
 
     // Act: request cloud durability. The callback releases the lease only
     // after the accepted prefix sync reaches the reversible cancellation edge.

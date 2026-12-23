@@ -81,8 +81,17 @@ fn publish_test_flush_frontier(el: &mut EventLoop, cf_id: u32, sequence: u64) {
         &el.state.manifest,
     )
     .expect("save durable fixture frontier");
-    el.mirror_metadata_to_authoritative_cloud()
-        .expect("commit shared fixture frontier");
+    // The mirror on the loop does not wait for the metadata lock, which a delete
+    // worker of the fixture can have.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = el.mirror_metadata_to_authoritative_cloud() {
+        assert!(
+            matches!(error, cntryl_midge_core::common::MidgeError::Timeout(_))
+                && Instant::now() < deadline,
+            "commit shared fixture frontier: {error:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(feature = "failpoints")]

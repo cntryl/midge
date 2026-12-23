@@ -1355,11 +1355,9 @@ impl RuntimeState {
         for dir_name in staging_dirs {
             self.check_startup_scope("startup residue entry")?;
             let path = FsPath::new(dir_name);
-            let result = if cntryl_midge_core::failpoints::with_read_gate(|| {
-                cntryl_midge_core::failpoints::is_active(
-                    "midge::recovery::inject_root_staging_delete_failure",
-                )
-            }) {
+            let result = if cntryl_midge_core::failpoints::is_active(
+                "midge::recovery::inject_root_staging_delete_failure",
+            ) {
                 Err(FsError::Io("injected root staging cleanup failure".into()))
             } else {
                 self.fs.remove_dir_all(&path)

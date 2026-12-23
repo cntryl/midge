@@ -17,12 +17,11 @@ pub fn with_manifest_writer_lock<T>(
     fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
     operation: impl FnOnce() -> T,
 ) -> T {
-    cntryl_midge_core::failpoints::with_read_gate(|| {
-        let stripe_count = u64::try_from(MANIFEST_WRITER_LOCK_STRIPES).unwrap_or(64);
-        let stripe = usize::try_from(fs.coordination_key() % stripe_count).unwrap_or(0);
-        let _guard = MANIFEST_WRITER_LOCKS[stripe].lock();
-        operation()
-    })
+    let _failpoints = cntryl_midge_core::failpoints::GateScope::enter_or_pass();
+    let stripe_count = u64::try_from(MANIFEST_WRITER_LOCK_STRIPES).unwrap_or(64);
+    let stripe = usize::try_from(fs.coordination_key() % stripe_count).unwrap_or(0);
+    let _guard = MANIFEST_WRITER_LOCKS[stripe].lock();
+    operation()
 }
 
 pub fn with_manifest_writer_lock_within<T>(
@@ -41,26 +40,23 @@ pub fn with_manifest_writer_view_lock_within<T>(
     scope: &cntryl_midge_core::common::DeadlineScope,
     operation: impl FnOnce() -> MidgeResult<T>,
 ) -> MidgeResult<T> {
-    cntryl_midge_core::failpoints::with_read_gate(|| {
-        scope.check("manifest writer lock")?;
-        let stripe_count = u64::try_from(MANIFEST_WRITER_LOCK_STRIPES).unwrap_or(64);
-        let stripe = usize::try_from(fs.coordination_key() % stripe_count).unwrap_or(0);
-        let lock = &MANIFEST_WRITER_LOCKS[stripe];
-        let deadline = scope.deadline();
-        let _guard = if deadline.is_bounded() {
-            lock.try_lock_for(deadline.remaining()).ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::Timeout(
-                    "manifest writer lock timed out".into(),
-                )
-            })?
-        } else {
-            lock.lock()
-        };
-        scope.check("manifest writer lock")?;
-        let result = operation()?;
-        scope.check("manifest writer completion")?;
-        Ok(result)
-    })
+    let _failpoints = cntryl_midge_core::failpoints::GateScope::enter_or_pass();
+    scope.check("manifest writer lock")?;
+    let stripe_count = u64::try_from(MANIFEST_WRITER_LOCK_STRIPES).unwrap_or(64);
+    let stripe = usize::try_from(fs.coordination_key() % stripe_count).unwrap_or(0);
+    let lock = &MANIFEST_WRITER_LOCKS[stripe];
+    let deadline = scope.deadline();
+    let _guard = if deadline.is_bounded() {
+        lock.try_lock_for(deadline.remaining()).ok_or_else(|| {
+            cntryl_midge_core::common::MidgeError::Timeout("manifest writer lock timed out".into())
+        })?
+    } else {
+        lock.lock()
+    };
+    scope.check("manifest writer lock")?;
+    let result = operation()?;
+    scope.check("manifest writer completion")?;
+    Ok(result)
 }
 
 fn journal_serialize<T: ?Sized + serde::Serialize>(value: &T) -> MidgeResult<Vec<u8>> {
