@@ -245,38 +245,26 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
         fixture
             .event_loop
             .launch_compaction(fixture.plan(&name, 0, 1))?;
-        let RuntimeMsg::CompactionComplete {
-            request_id,
-            input_ssts,
-            output_ssts,
-            cf_id,
-            target_level,
-            succeeded,
-        } = fixture
+        let completion = fixture
             .workers
             .recv_timeout(Duration::from_secs(30))
-            .unwrap()
-        else {
-            panic!("the move worker reports a completion");
-        };
+            .unwrap();
+        assert!(matches!(
+            completion,
+            RuntimeMsg::CompactionComplete {
+                succeeded: true,
+                ..
+            }
+        ));
         fixture
             .event_loop
             .actors
             .compaction_actor
             .expire_manual_deadline_for_test();
 
-        // Act
-        CompactionCoordinator::complete(
-            &mut fixture.event_loop,
-            CompactionCompleteRequest {
-                request_id,
-                input_ssts,
-                output_ssts,
-                cf_id,
-                target_level,
-                succeeded,
-            },
-        );
+        // Act: the loop polls for the result, because the message can arrive
+        // before the worker has returned.
+        fixture.drain();
         let level_after_expiry = current_level(&fixture, &name);
         let intents_after_expiry = fixture.event_loop.state.intent_log.len();
         let refused = fixture.event_loop.authority.compaction_fence.is_degraded();
