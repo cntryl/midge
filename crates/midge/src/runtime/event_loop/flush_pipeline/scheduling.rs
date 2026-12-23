@@ -143,14 +143,35 @@ impl EventLoop {
                 && self.cloud_maintenance_control_blocked())
     }
 
+    /// Whether this queued flush can use a worker now. The scheduler, the run
+    /// loop and the idle timer all ask here, so none of them counts a flush
+    /// that has to wait as due work.
     pub(in crate::runtime::event_loop) fn flush_can_start_or_resume(
         &self,
         cf: u32,
         id: u64,
     ) -> bool {
-        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
-        !(mirror.is_running() && mirror.pending_flush == Some(id))
+        !self.flush_waits_for_metadata_mirror(cf, id)
             && self.actors.flush_actor.can_start_or_resume(cf, id)
+    }
+
+    /// Whether this flush has to wait until the running metadata mirror ends.
+    /// Only one mirror runs at a time, so no flush can reserve a new file name
+    /// before that. A flush that needs no reservation goes on.
+    fn flush_waits_for_metadata_mirror(&self, cf_id: u32, id: u64) -> bool {
+        let cloud = &self.actors.cloud_coordinator;
+        if !cloud.metadata_mirror.is_running() {
+            return false;
+        }
+        let needs_reservation = || {
+            cloud.hybrid_storage.is_some()
+                && !self.state.sst_names.has_reserved_name(cf_id)
+                && self.state.get_cf(cf_id).is_some_and(|family| {
+                    let mut flushes = family.immutable_flushes.iter();
+                    flushes.any(|flush| flush.flush_id == id && flush.sst_name.is_none())
+                })
+        };
+        cloud.metadata_mirror.pending_flush == Some(id) || needs_reservation()
     }
 
     pub(super) fn schedule_next_flush_worker_with_shutdown(&mut self, allow_during_shutdown: bool) {
@@ -173,15 +194,13 @@ impl EventLoop {
                     .saturating_add(budget.usage.flush_headroom_reserved_bytes)
             })
         });
-        let actor = &self.actors.flush_actor;
-        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
-        let awaiting_name = mirror.pending_flush.filter(|_| mirror.is_running());
-        let Some(mut flush) = self.state.begin_next_immutable_flush_matching(|cf, id| {
-            awaiting_name != Some(id) && actor.can_start_or_resume(cf, id)
-        }) else {
+        let Some((cf_id, flush_id)) = self
+            .state
+            .next_due_immutable_flush(|cf, id| self.flush_can_start_or_resume(cf, id))
+        else {
             return;
         };
-        let Some((cf_id, _)) = self.state.immutable_flush_by_id(flush.flush_id) else {
+        let Some(mut flush) = self.state.begin_immutable_flush(cf_id, flush_id) else {
             return;
         };
         let identity = FlushIdentity {
@@ -251,13 +270,8 @@ impl EventLoop {
         cf_id: u32,
     ) -> Option<std::time::Duration> {
         let names = &self.state.sst_names;
-        let has_reserved_name = names
-            .cursor
-            .get(&cf_id)
-            .zip(names.reserved_through.get(&cf_id))
-            .is_some_and(|(next, bound)| next < bound);
         if flush.sst_name.is_some()
-            || has_reserved_name
+            || names.has_reserved_name(cf_id)
             || self.publication.flush_barrier_waiters.contains_key(&cf_id)
             || self.publication.publication_gate.has_deferred_drop(cf_id)
         {

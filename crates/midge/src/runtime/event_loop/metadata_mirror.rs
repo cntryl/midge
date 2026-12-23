@@ -30,6 +30,8 @@ pub(super) struct MetadataMirrorPipeline {
     running: Option<MetadataMirrorJob>,
     pub(super) pending_compactions:
         std::collections::VecDeque<(crate::compaction::CompactionPlan, Option<OperationDeadline>)>,
+    /// The flush that started the running name reservation. It fails with the
+    /// reservation. A flush that only waits for the mirror to end is not here.
     pub(super) pending_flush: Option<u64>,
     /// A file-name prefetch found this pipeline running. The run loop takes
     /// one more pass when the running mirror ends, so that it can start then.

@@ -223,6 +223,17 @@ impl SstNameAllocation {
         self.reservation_retry.reset(Self::FIRST_RETRY_DELAY);
     }
 
+    /// Whether the family's next name is already covered by a reservation.
+    pub(crate) fn has_reserved_name(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    ) -> bool {
+        self.cursor
+            .get(&cf_id)
+            .zip(self.reserved_through.get(&cf_id))
+            .is_some_and(|(next, bound)| next < bound)
+    }
+
     /// How long a flush without a caller still waits before it reserves again.
     pub(crate) fn flush_wait(&self) -> std::time::Duration {
         let left = self.reservation_retry.remaining().unwrap_or_default();

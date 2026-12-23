@@ -75,15 +75,16 @@ impl RuntimeState {
 
     #[cfg(test)]
     pub(crate) fn begin_next_immutable_flush(&mut self) -> Option<ImmutableFlush> {
-        self.begin_next_immutable_flush_matching(|_, _| true)
+        let (cf_id, flush_id) = self.next_due_immutable_flush(|_, _| true)?;
+        self.begin_immutable_flush(cf_id, flush_id)
     }
 
-    pub(crate) fn begin_next_immutable_flush_matching(
-        &mut self,
+    /// The oldest due flush among the family heads that `eligible` accepts.
+    pub(crate) fn next_due_immutable_flush(
+        &self,
         eligible: impl Fn(u32, u64) -> bool,
-    ) -> Option<ImmutableFlush> {
-        let (cf_id, flush_id) = self
-            .immutable_flush_heads()
+    ) -> Option<(u32, u64)> {
+        self.immutable_flush_heads()
             .filter_map(|(cf_id, flush)| {
                 (matches!(
                     flush.phase,
@@ -93,7 +94,14 @@ impl RuntimeState {
                 .then_some((cf_id, flush.flush_id, flush.sequence))
             })
             .min_by_key(|(cf_id, flush_id, sequence)| (*sequence, *flush_id, *cf_id))
-            .map(|(cf_id, flush_id, _)| (cf_id, flush_id))?;
+            .map(|(cf_id, flush_id, _)| (cf_id, flush_id))
+    }
+
+    pub(crate) fn begin_immutable_flush(
+        &mut self,
+        cf_id: u32,
+        flush_id: u64,
+    ) -> Option<ImmutableFlush> {
         let flush = self
             .column_families
             .get_mut(&cf_id)?
