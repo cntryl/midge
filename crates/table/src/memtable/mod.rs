@@ -269,7 +269,8 @@ impl SkipListMemtable {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Skiplist nodes visited by range scans over this memtable (#920).
+    /// Skiplist nodes visited by range scans over this memtable (#920) and by
+    /// version reclamation (#1359).
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn scan_nodes_visited(&self) -> usize {
         self.skiplist.nodes_visited()
@@ -837,6 +838,38 @@ mod tests {
         assert_eq!(key, b"k");
         assert_eq!(value.as_ref(), b"selected");
         assert!(rows.next_for_fold().is_none());
+    }
+
+    #[test]
+    fn should_visit_keys_for_reclamation_only_when_an_old_version_exists(
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        // Arrange
+        const KEYS: u64 = 1_000;
+        let table = SkipListMemtable::with_version_reclamation();
+        for sequence in 1..=KEYS {
+            table.put_with_seq(sequence.to_be_bytes().to_vec(), vec![1], sequence, None)?;
+        }
+
+        // Act: the horizon moves with every new key, then one key is overwritten
+        // and another one is deleted.
+        let new_keys_only = (1..=KEYS)
+            .map(|horizon| table.reclaim_versions(horizon))
+            .sum::<usize>();
+        let visited_for_new_keys = table.scan_nodes_visited();
+        table.put_with_seq(1_u64.to_be_bytes().to_vec(), vec![2], KEYS + 1, None)?;
+        table.delete_bytes_with_seq(Bytes::copy_from_slice(&2_u64.to_be_bytes()), KEYS + 2)?;
+        let first = table.reclaim_versions(KEYS + 1);
+        let second = table.reclaim_versions(KEYS + 2);
+        let visited_for_old_versions = table.scan_nodes_visited();
+        let done = table.reclaim_versions(KEYS + 3);
+
+        // Assert: each walk that can free something visits every key once.
+        assert_eq!((new_keys_only, visited_for_new_keys), (0, 0));
+        assert!(first > 0 && second > 0, "{first} and {second} bytes freed");
+        assert_eq!(visited_for_old_versions as u64, 2 * KEYS);
+        assert_eq!(done, 0);
+        assert_eq!(table.scan_nodes_visited() as u64, 2 * KEYS);
+        Ok(())
     }
 
     #[test]

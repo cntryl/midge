@@ -14,6 +14,8 @@ mod large_checked_commit;
 mod lease_mirror;
 #[cfg(feature = "failpoints")]
 mod memory_lease_refresh;
+#[cfg(feature = "internal-testing")]
+mod memory_reclaim_cost;
 mod metadata_format_compatibility;
 mod range_tombstone_gc;
 mod snapshot_publication;
