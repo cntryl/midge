@@ -892,8 +892,23 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Whether a due background seal of the open segment may start.
+    ///
+    /// A fenced WAL never seals again. An older segment that still waits for
+    /// the upload queue holds a later one back, and the backlog's own retry
+    /// wakes the loop, so the seal runs as soon as the backlog is empty. A
+    /// deadline or a retry for a seal that cannot start would keep the idle
+    /// loop spinning.
+    pub(in crate::runtime::event_loop) fn background_cloud_seal_can_start(&self) -> bool {
+        !self.pipeline.wal_transition.is_fenced()
+            && self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
+    }
+
     pub(crate) fn maybe_flush_cloud_async_wal(&mut self) {
         if !self.actors.wal_actor.is_cloud_async() || self.wal_group_in_flight() {
+            return;
+        }
+        if !self.background_cloud_seal_can_start() {
             return;
         }
         if self.actors.cloud_coordinator.hybrid_storage.is_none() {

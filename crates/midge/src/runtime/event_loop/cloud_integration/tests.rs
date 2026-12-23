@@ -31,6 +31,7 @@ mod maintenance_tests;
 #[cfg(feature = "failpoints")]
 mod publication_worker_tests;
 mod retirement_tests;
+mod seal_retry_tests;
 
 fn test_flush_frontier(manifest: &cntryl_midge_durability::metadata::Manifest, cf_id: u32) -> u64 {
     match manifest

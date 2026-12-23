@@ -99,7 +99,10 @@ impl EventLoop {
             return true;
         }
 
-        if self.pipeline.durability.cloud_seal_retry_due() && self.state.wal.pending_writes > 0 {
+        if self.pipeline.durability.cloud_seal_retry_due()
+            && self.state.wal.pending_writes > 0
+            && self.background_cloud_seal_can_start()
+        {
             return true;
         }
 
@@ -213,9 +216,13 @@ impl EventLoop {
     /// All runtime-owned retry schedules observed by the idle run loop.
     fn retry_deadlines(&self) -> impl Iterator<Item = Duration> + '_ {
         [
-            self.pipeline
-                .durability
-                .cloud_seal_deadline_timeout(self.state.wal.pending_writes),
+            self.background_cloud_seal_can_start()
+                .then(|| {
+                    self.pipeline
+                        .durability
+                        .cloud_seal_deadline_timeout(self.state.wal.pending_writes)
+                })
+                .flatten(),
             self.actors.gc_actor.retry_deadline_timeout(),
             self.actors
                 .cloud_coordinator
