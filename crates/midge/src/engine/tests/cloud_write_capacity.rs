@@ -108,8 +108,11 @@ fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
 
 #[test]
 fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory() {
-    // Arrange, Act
-    let (large, small) = commit_cloud_strict_of(32);
+    // Arrange
+    let mib = 32;
+
+    // Act
+    let (large, small) = commit_cloud_strict_of(mib);
 
     // Assert
     assert!(large.is_ok(), "large commit: {large:?}");
@@ -118,8 +121,11 @@ fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory
 
 #[test]
 fn should_confirm_cloud_strict_commits_when_accepted_segment_exceeds_upload_memory() {
-    // Arrange, Act: the store is healthy and the commit is below the replay limit.
-    let (large, small) = commit_cloud_strict_of(40);
+    // Arrange: the store is healthy and the commit is below the replay limit.
+    let mib = 40;
+
+    // Act
+    let (large, small) = commit_cloud_strict_of(mib);
 
     // Assert
     assert!(
@@ -202,8 +208,11 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
-    // Arrange, Act
-    let result = commit_strict_behind_slow_uploads(1);
+    // Arrange
+    let earlier_uploads = 1;
+
+    // Act
+    let result = commit_strict_behind_slow_uploads(earlier_uploads);
 
     // Assert
     assert!(result.is_ok(), "strict commit: {result:?}");
@@ -212,8 +221,11 @@ fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_confirm_cloud_strict_commit_when_slow_uploads_hold_the_upload_memory() {
-    // Arrange, Act: the third upload only has to wait for the first two.
-    let result = commit_strict_behind_slow_uploads(2);
+    // Arrange: the third upload only has to wait for the first two.
+    let earlier_uploads = 2;
+
+    // Act
+    let result = commit_strict_behind_slow_uploads(earlier_uploads);
 
     // Assert
     assert!(result.is_ok(), "strict commit: {result:?}");
