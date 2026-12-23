@@ -161,6 +161,24 @@ mod tests {
     }
 
     #[test]
+    fn should_wake_an_idle_loop_when_a_change_is_due_to_be_settled() -> MidgeResult<()> {
+        // Arrange: no other maintenance is due.
+        let mut el = cloud_event_loop()?;
+        el.pipeline
+            .background_compaction_schedule
+            .defer_for(Duration::from_hours(1));
+        let without_change = el.idle_progress_timeout();
+
+        // Act
+        el.authority.fencing.ddl_authority_ambiguous = true;
+
+        // Assert
+        assert_ne!(without_change, Some(Duration::ZERO));
+        assert_eq!(el.idle_progress_timeout(), Some(Duration::ZERO));
+        Ok(())
+    }
+
+    #[test]
     fn should_not_retry_a_change_when_the_writer_lost_its_lease() -> MidgeResult<()> {
         // Arrange
         let mut el = cloud_event_loop()?;
