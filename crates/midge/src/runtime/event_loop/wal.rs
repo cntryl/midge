@@ -504,11 +504,11 @@ impl WalCoordinator {
                 || event_loop.state.wal.frontiers.local_durable() < sequence)
         {
             // A missing route means the caller abandoned the request, which
-            // is a zero budget, not an unbounded one. This used to be a second
-            // copy of the rule that disagreed with it.
-            let deadline = event_loop.registered_request_deadline(request_id);
+            // is a zero budget, not an unbounded one. It bounds admission
+            // only: a seal that starts outlives the caller.
+            let admission = event_loop.registered_request_deadline(request_id);
             match event_loop.start_cloud_seal_for_request(
-                &deadline,
+                &admission,
                 request_id,
                 sequence,
                 wait_for_ack,

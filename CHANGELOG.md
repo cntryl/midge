@@ -20,6 +20,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A `wait_cloud_durable` timeout that expires while the WAL segment is being
+  sealed no longer stops the writer. The seal runs under
+  `runtime_response_timeout`, whatever the caller's timeout, so the wait returns
+  `Ok(false)`, the segment still uploads, and later commits succeed. A writer
+  handoff that runs out of time during its seal no longer stops the incumbent
+  either (#1280).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
 

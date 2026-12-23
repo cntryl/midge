@@ -191,6 +191,7 @@ caller-side wait timeout, so a `Timeout` that arrives inside a loop response pas
 |---|---|---|
 | Caller response | `runtime_response_timeout`, 60 s default | Everything continues: the loop still appends, syncs, applies, publishes. Caller sees `OutcomeUnknown`. Unchanged by this design. |
 | Append and sync acknowledgement | `storage_io_timeout`, 30 s default | Writer may still complete; later appends are rejected unchanged; actor fences |
+| Background cloud seal, all steps together | `runtime_response_timeout`, whatever the timeout of a caller waiting on it (#1280) | The sync may still complete; actor fences |
 | Cloud upload retry | 50 ms doubling to 1 s; waiters see `Timeout` after the third failed attempt | Storage keeps retrying |
 | Shutdown | caller timeout; `shutdown_cloud_drain_timeout` for uploads | Terminal result replayed; leaked transaction bounded by #933 |
 
