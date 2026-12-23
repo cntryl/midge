@@ -122,19 +122,24 @@ impl CompactionCoordinator {
     /// Give up a waiting publication because no later attempt can run. Its
     /// durable intent lets the next open settle it.
     pub(in crate::runtime::event_loop) fn abandon_waiting_phase(event_loop: &mut EventLoop) {
-        if event_loop
+        let Some((phase, request_id)) = event_loop
             .publication
             .compaction_publication
             .get()
-            .is_some_and(|pending| pending.waiting_phase().is_some())
-        {
-            Self::finish_failed_publication(
-                event_loop,
-                &MidgeError::Aborted(
-                    "shutdown began before the compaction publication could be tried again".into(),
-                ),
-            );
+            .and_then(|pending| Some((pending.waiting_phase()?, pending.token.request_id)))
+        else {
+            return;
+        };
+        // A sibling can have started, and been selected, since the failure.
+        if !Self::select_publication_compute_owner(event_loop, phase, request_id) {
+            return;
         }
+        Self::finish_failed_publication(
+            event_loop,
+            &MidgeError::Aborted(
+                "shutdown began before the compaction publication could be tried again".into(),
+            ),
+        );
     }
 }
 
