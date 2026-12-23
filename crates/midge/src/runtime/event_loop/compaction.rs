@@ -1462,7 +1462,13 @@ impl CompactionCoordinator {
             return;
         }
         event_loop.actors.compaction_publish_actor.finish_task();
-        if let Err(error) = completion.result {
+        let result = if event_loop.awaits_column_family_change() {
+            // The next phase is refused for now, so run this one again later.
+            completion.result.and(event_loop.check_lease_health())
+        } else {
+            completion.result
+        };
+        if let Err(error) = result {
             if !Self::retry_failed_phase(event_loop, completion.phase, &error) {
                 Self::finish_failed_publication(event_loop, &error);
             }

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::runtime::actors::compaction::publication::CompactionPublishCompletion;
+use crate::runtime::event_loop::compaction::PendingCompactionPublication;
 
 struct QueuedEvidence {
     outcome: Result<RuntimeResponse, crossbeam::channel::RecvTimeoutError>,
@@ -368,4 +369,74 @@ fn should_finish_clear_after_typed_timeout_when_final_mirror_exhausts_original_b
     );
     // The replayed receipt is not a second failure.
     assert_finished_after_caller_timeout(evidence, 1)
+}
+
+struct UnsettledEvidence {
+    waiting: Option<CompactionPublishPhase>,
+    degraded: bool,
+    settled: QueuedEvidence,
+}
+
+/// Deliver the success of `phase` while a column-family change is unsettled,
+/// then settle the change.
+fn unsettled_change_case(phase: CompactionPublishPhase) -> MidgeResult<UnsettledEvidence> {
+    let mut fixture = BudgetFixture::new()?;
+    let (_, response) = fixture.start_manual();
+    fixture.complete_actual_compute();
+    let completion = loop {
+        let completion = fixture
+            .el
+            .publication
+            .compaction_publish_result_rx
+            .recv_timeout(FIXTURE_WAIT)
+            .expect("actual publication worker completion");
+        assert!(completion.result.is_ok(), "{:?}", completion.result);
+        if completion.phase == phase {
+            break completion;
+        }
+        CompactionCoordinator::handle_publication_completion(&mut fixture.el, completion);
+    };
+    let uploads_before = fixture.backend.inner.get_uploads();
+    fixture.el.authority.fencing.ddl_authority_ambiguous = true;
+    CompactionCoordinator::handle_publication_completion(&mut fixture.el, completion);
+    let waiting = fixture
+        .el
+        .publication
+        .compaction_publication
+        .get()
+        .and_then(PendingCompactionPublication::waiting_phase);
+    let degraded = fixture.el.authority.compaction_fence.is_degraded();
+    fixture.el.authority.fencing.ddl_authority_ambiguous = false;
+    Ok(UnsettledEvidence {
+        waiting,
+        degraded,
+        settled: capture_queued_evidence(&mut fixture, &response, uploads_before)?,
+    })
+}
+
+#[test]
+fn should_keep_a_publication_waiting_when_a_column_family_change_is_unsettled() -> MidgeResult<()> {
+    for phase in [
+        CompactionPublishPhase::OutputDurable,
+        CompactionPublishPhase::ManifestPublished,
+        CompactionPublishPhase::IntentCleared,
+    ] {
+        // Arrange: the phase itself succeeds.
+        // Act
+        let evidence =
+            cntryl_midge_core::failpoints::with_read_gate(|| unsettled_change_case(phase))?;
+
+        // Assert
+        assert_eq!(evidence.waiting, Some(phase));
+        assert!(!evidence.degraded, "{phase:?}");
+        let settled = evidence.settled;
+        assert!(settled.no_phase && !settled.degraded, "{phase:?}");
+        assert!(!settled.has_intent, "{phase:?}");
+        assert!(settled.retired_inputs.iter().all(|retired| *retired));
+        let expected = settled.outputs.into_iter().collect();
+        assert_eq!(settled.local_files, expected, "{phase:?}");
+        assert_eq!(names(&settled.committed?.files), expected, "{phase:?}");
+        assert_one_exact_fixture_row(settled.rows);
+    }
+    Ok(())
 }

@@ -35,15 +35,19 @@ impl DdlRecovery {
 }
 
 impl EventLoop {
+    /// Whether an unsettled column-family change is all that refuses this
+    /// writer's work, so waiting for [`Self::settle_ambiguous_ddl_if_due`] helps.
+    pub(super) fn awaits_column_family_change(&self) -> bool {
+        self.authority.fencing.ddl_authority_ambiguous
+            && !self.local_ddl_requires_restart()
+            && self.check_accepted_work_authority().is_ok()
+    }
+
     /// Time until the next attempt, or `None` when no attempt can help: an
     /// unknown local journal result needs a reopen, and a writer without its
     /// lease has no authority left to settle anything.
     pub(super) fn ddl_recovery_timeout(&self) -> Option<Duration> {
-        if !self.authority.fencing.ddl_authority_ambiguous
-            || self.local_ddl_requires_restart()
-            || self.shutdown.shutting_down
-            || self.authority.fencing.check_lease().is_err()
-        {
+        if self.shutdown.shutting_down || !self.awaits_column_family_change() {
             return None;
         }
         Some(

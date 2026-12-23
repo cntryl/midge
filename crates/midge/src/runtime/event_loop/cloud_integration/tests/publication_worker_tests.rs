@@ -279,6 +279,47 @@ fn should_publish_an_accepted_upload_when_a_column_family_change_is_unsettled(
 }
 
 #[test]
+fn should_seal_accepted_writes_when_a_column_family_change_is_unsettled(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    for detached in [true, false] {
+        // Arrange
+        let mut el = create_test_cloud_event_loop(
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        )?;
+        let accepted = append_cloud_async_put(&mut el)?;
+        let segment = el.state.wal.open_segment();
+        let deadline =
+            cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(10));
+        el.authority.fencing.ddl_authority_ambiguous = true;
+
+        // Act
+        if detached {
+            assert!(el.start_cloud_seal_within(&deadline)?);
+            while el.pipeline.pending_cloud_seal.is_some() {
+                assert!(!deadline.is_expired());
+                el.progress_cloud_seal();
+                std::thread::yield_now();
+            }
+        } else {
+            el.seal_current_cloud_segment()?;
+        }
+        while el.state.wal.frontiers.cloud_durable() < accepted {
+            assert!(!deadline.is_expired(), "the sealed write never uploaded");
+            el.drain_cloud_wal_upload_backlog();
+            el.tick_hybrid_storage();
+            el.drain_hybrid_storage_events();
+            std::thread::yield_now();
+        }
+
+        // Assert
+        assert_eq!(el.state.wal.open_segment(), segment + 1);
+        assert!(!el.pipeline.wal_transition.is_fenced());
+        assert!(!el.state.persistence_anomaly_detected());
+    }
+    Ok(())
+}
+
+#[test]
 fn should_stop_an_accepted_upload_when_the_lease_is_lost_during_an_unsettled_change(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     for inline_worker in [true, false] {
