@@ -1009,7 +1009,7 @@ impl CompactionCoordinator {
             .validate_reserved_inputs(&event_loop.state.manifest.files)?;
         if event_loop.state.get_cf(cf_id).is_none() {
             return Err(cntryl_midge_core::common::MidgeError::Corruption(format!(
-                "compaction completed for inactive column family {cf_id}; retained inputs and rejected outputs"
+                "compaction completed for inactive column family {cf_id}; rejected its outputs"
             )));
         }
         if event_loop.actors.compaction_actor.active_trivial_move() {
