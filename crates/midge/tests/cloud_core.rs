@@ -10,6 +10,9 @@ mod cloud_durable_wait;
 #[path = "cloud_core/compaction_outage.rs"]
 mod compaction_outage;
 
+#[path = "cloud_core/ddl_outage.rs"]
+mod ddl_outage;
+
 #[path = "cloud_core/format10_outage.rs"]
 mod format10_outage;
 
