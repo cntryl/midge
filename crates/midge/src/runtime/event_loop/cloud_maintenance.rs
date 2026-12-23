@@ -52,12 +52,13 @@ impl EventLoop {
         )
     }
 
+    /// Whether a control request or a publication owns the next turn. A drop
+    /// that still waits for its family's flushes or for a compaction does not:
+    /// those flushes start only in a maintenance turn, so blocking the turn
+    /// would leave the drop and every flush waiting for each other.
     pub(super) fn cloud_maintenance_control_blocked(&self) -> bool {
         self.routing.pending_msg.is_some()
-            || !self
-                .publication
-                .publication_gate
-                .deferred_messages_is_empty()
+            || self.next_restorable_deferred_message().is_some()
             || self.publication.publication_gate.is_active()
             || self.publication.verification_barrier.is_active()
             || self
@@ -65,6 +66,18 @@ impl EventLoop {
                 .cloud_coordinator
                 .cloud_wal_prune_worker
                 .is_some()
+    }
+
+    /// Whether metadata work that no caller waits for must stay out of the
+    /// way. A waiting drop holds it back too: such work takes the only
+    /// metadata mirror, which the drop's flushes may need for their file
+    /// names, and it can run once the drop is done.
+    pub(super) fn optional_metadata_work_blocked(&self) -> bool {
+        self.cloud_maintenance_control_blocked()
+            || !self
+                .publication
+                .publication_gate
+                .deferred_messages_is_empty()
     }
 
     pub(super) fn compaction_compute_owned(&self) -> bool {
@@ -110,7 +123,14 @@ impl EventLoop {
                     self.actors.flush_actor.submitted_work() != before
                 }
                 MaintenanceTask::Compaction => {
-                    if self.shutdown.shutting_down {
+                    // A drop waits for every running compaction. Starting
+                    // more would let steady compaction debt starve it.
+                    if self.shutdown.shutting_down
+                        || !self
+                            .publication
+                            .publication_gate
+                            .deferred_messages_is_empty()
+                    {
                         false
                     } else {
                         match self

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::transaction_spill::{TransactionMemoryPool, TransactionWriteSet};
 use crate::runtime::{ConflictPolicy, TestRuntimeMsg};
 use bytes::Bytes;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
@@ -1584,6 +1585,97 @@ fn should_drain_earlier_group_before_applying_oversized_resident_transaction() -
     assert_eq!(value.len(), value_len);
     assert!(value.iter().all(|byte| *byte == b'X'));
     Ok(())
+}
+
+/// A strict commit of `len` bytes that carries the charge of `pool`.
+fn charged_write(
+    event_loop: &EventLoop,
+    pool: &Arc<TransactionMemoryPool>,
+    request_id: u64,
+    len: usize,
+) -> MidgeResult<RuntimeMsg> {
+    let mut intents =
+        TransactionWriteSet::new(Arc::clone(pool), &event_loop.state.fs, false, request_id);
+    intents.push(TransactionOp::Put {
+        cf_id: 0,
+        key: Bytes::from(request_id.to_be_bytes().to_vec()),
+        value: Bytes::from(vec![b'X'; len]),
+        ttl_seconds: None,
+        insert_only: false,
+    })?;
+    let (paid_ops, paid_charge) = intents.take_in_memory_ops(None);
+    let mut message = write(request_id, &[], true);
+    if let RuntimeMsg::ApplyTransaction { ops, charge, .. } = &mut message {
+        *ops = paid_ops;
+        *charge = Some(Box::new(paid_charge));
+    }
+    Ok(message)
+}
+
+#[test]
+fn should_queue_commits_when_together_they_exceed_the_group_limit() -> MidgeResult<()> {
+    // Arrange: the first of the waiting commits is larger than the limit alone.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    event_loop.pipeline.inline_flush_worker = false;
+    let pool = Arc::new(TransactionMemoryPool::new(4 * MAX_INFLIGHT_GROUP_BYTES));
+    let held = HeldSync::at("midge::wal::before_physical_sync");
+    let ids = [94_070, 94_071, 94_072, 94_073];
+    let responses = ids.map(|id| event_loop.routing.router.register(id, "queued commit"));
+    event_loop.process_one(
+        write(ids[0], &[b"before-huge"], true),
+        &crossbeam::channel::never(),
+    );
+    wait_for_hold(&mut event_loop, &held);
+
+    // Act
+    for (id, len) in [
+        (ids[1], MAX_INFLIGHT_GROUP_BYTES + 1024),
+        (ids[2], MAX_INFLIGHT_GROUP_BYTES / 2),
+        (ids[3], 1024),
+    ] {
+        let message = charged_write(&event_loop, &pool, id, len)?;
+        event_loop.process_one(message, &crossbeam::channel::never());
+    }
+    let queued = event_loop.deferred_wal_request_ids();
+    held.release.send(()).expect("release predecessor");
+    let settled = answered_turns(&mut event_loop, &responses);
+
+    // Assert: they keep their order, and the limit still ends a group.
+    assert_eq!(queued, ids[1..]);
+    let cuts = settled.iter().map(|(_, cut)| *cut).collect::<Vec<_>>();
+    assert!(cuts.is_sorted_by(|a, b| a < b), "applied cuts: {cuts:?}");
+    let [_, huge, large, small] = [0, 1, 2, 3].map(|index| settled[index].0);
+    assert!(huge < large, "one group took both large commits");
+    assert_eq!(large, small, "commits below the limit share a group");
+    assert!(pool
+        .reserve(4 * MAX_INFLIGHT_GROUP_BYTES, "settled commits")
+        .is_ok());
+    Ok(())
+}
+
+/// The turn in which each commit was answered, and its applied cut.
+fn answered_turns(
+    event_loop: &mut EventLoop,
+    responses: &[Receiver<RuntimeResponse>],
+) -> Vec<(usize, u64)> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut settled = vec![None; responses.len()];
+    for turn in 0.. {
+        for (response, settled) in responses.iter().zip(&mut settled) {
+            if let Ok(response) = response.try_recv() {
+                *settled = Some((turn, applied_sequence(response)));
+            }
+        }
+        if settled.iter().all(Option::is_some) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "answered so far: {settled:?}");
+        event_loop.progress_wal_pipeline();
+        event_loop.process_pending_message(&crossbeam::channel::never());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settled.into_iter().flatten().collect()
 }
 
 #[test]

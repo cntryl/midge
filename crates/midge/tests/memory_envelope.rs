@@ -290,3 +290,317 @@ fn should_reject_an_indivisible_spilled_commit_above_the_engine_budget() {
     assert_eq!(reader.get(&[0]).unwrap(), None);
     assert_eq!(reader.get(&[159]).unwrap(), None);
 }
+
+/// Bytes that no codec can shrink.
+fn incompressible(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+fn open_with_memory(path: &std::path::Path, bytes: usize) -> Engine {
+    Engine::open(
+        OpenOptions::local(path)
+            .memory_budget(MemoryBudget::Bytes(bytes))
+            .build()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn put_synced(engine: &Engine, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
+    let family = engine.get_column_family("default").unwrap();
+    let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    transaction.put(key.to_vec(), value, None)?;
+    transaction.commit(WriteOptions::sync())
+}
+
+fn read_length(engine: &Engine, key: &[u8]) -> Result<Option<usize>, String> {
+    let family = engine.get_column_family("default").unwrap();
+    engine
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .and_then(|transaction| transaction.get(key))
+        .map(|value| value.map(|value| value.len()))
+        .map_err(|error| error.to_string())
+}
+
+/// Distinct keys in an order that makes every flushed file overlap.
+fn scattered_key(index: u32) -> [u8; 8] {
+    let scattered = index.wrapping_mul(0x9E37_79B1);
+    let mut key = [0; 8];
+    key[..4].copy_from_slice(&scattered.to_be_bytes());
+    key[4..].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
+/// Commit index-like entries: 8-byte keys without a value.
+fn put_small_entries(engine: &Engine, entries: u32) {
+    const BATCH: u32 = 5_000;
+    let family = engine.get_column_family("default").unwrap();
+    for batch in 0..entries / BATCH {
+        loop {
+            let mut transaction = engine
+                .begin_tx(family.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            for index in batch * BATCH..(batch + 1) * BATCH {
+                transaction
+                    .put(scattered_key(index).to_vec(), Vec::new(), None)
+                    .unwrap();
+            }
+            match transaction.commit(WriteOptions::buffered()) {
+                Ok(()) => break,
+                Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+fn nested_name(index: u32, suffix: &str) -> Vec<u8> {
+    format!("tenant/{index:07}/session/{index:0>38}{suffix}").into_bytes()
+}
+
+/// Delete one range for each session. The bounds are 60 bytes long.
+fn delete_sessions(engine: &Engine, sessions: std::ops::Range<u32>) -> MidgeResult<()> {
+    let family = engine.get_column_family("default").unwrap();
+    let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    for index in sessions {
+        transaction.delete_range(nested_name(index, "/"), nested_name(index, "0"))?;
+    }
+    transaction.commit(WriteOptions::buffered())
+}
+
+#[test]
+fn should_read_small_entries_when_compaction_has_merged_their_files() {
+    // Arrange
+    const ENTRIES: u32 = 150_000;
+    let path = tempfile::tempdir().unwrap();
+    let engine = Engine::open(
+        OpenOptions::local(path.path())
+            .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
+            .background_compaction(false)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    put_small_entries(&engine, ENTRIES);
+    engine.flush_cf(&family).unwrap();
+    let before = read_length(&engine, &scattered_key(77));
+
+    // Act
+    let compacted = engine.compact_all().map_err(|error| error.to_string());
+
+    // Assert
+    assert_eq!(before, Ok(Some(0)));
+    assert_eq!(compacted, Ok(()));
+    for index in (0..ENTRIES).step_by(9_973) {
+        assert_eq!(
+            read_length(&engine, &scattered_key(index)),
+            Ok(Some(0)),
+            "entry {index}"
+        );
+    }
+    assert_eq!(read_length(&engine, b"absent"), Ok(None));
+}
+
+#[test]
+fn should_keep_a_family_usable_when_one_flush_held_many_range_deletes() {
+    // Arrange: 20,000 range deletes beside one live and one deleted key.
+    let path = tempfile::tempdir().unwrap();
+    let engine = open_with_memory(path.path(), 64 * 1024 * 1024);
+    let family = engine.get_column_family("default").unwrap();
+    put_synced(&engine, b"tenant/0000000/live", b"value".to_vec()).unwrap();
+    let deleted = nested_name(12_345, "/deleted");
+    put_synced(&engine, &deleted, b"value".to_vec()).unwrap();
+    for batch in 0..200 {
+        delete_sessions(&engine, batch * 100 + 1..(batch + 1) * 100 + 1).unwrap();
+    }
+    let before = read_length(&engine, b"tenant/0000000/live");
+
+    // Act
+    engine.flush_cf(&family).unwrap();
+    let after_flush = read_length(&engine, b"tenant/0000000/live");
+    let deleted_after_flush = read_length(&engine, &deleted);
+    let compacted = engine.compact_all().map_err(|error| error.to_string());
+
+    // Assert
+    assert_eq!(before, Ok(Some(5)));
+    assert_eq!(after_flush, Ok(Some(5)));
+    assert_eq!(deleted_after_flush, Ok(None));
+    assert_eq!(compacted, Ok(()));
+    assert_eq!(read_length(&engine, b"tenant/0000000/live"), Ok(Some(5)));
+    assert_eq!(read_length(&engine, &deleted), Ok(None));
+}
+
+#[test]
+fn should_read_existing_files_when_the_engine_reopens_with_less_memory() {
+    // Arrange: files whose filter and range deletes are far larger than the
+    // read memory for file metadata after the reopen, about 0.7 MiB.
+    const ENTRIES: u32 = 400_000;
+    let path = tempfile::tempdir().unwrap();
+    let deleted = nested_name(4_321, "/deleted");
+    {
+        let mut engine = open_with_memory(path.path(), 512 * 1024 * 1024);
+        put_small_entries(&engine, ENTRIES);
+        put_synced(&engine, b"tenant/0000000/live", b"value".to_vec()).unwrap();
+        put_synced(&engine, &deleted, b"value".to_vec()).unwrap();
+        delete_sessions(&engine, 1..10_001).unwrap();
+        let family = engine.get_column_family("default").unwrap();
+        engine.flush_cf(&family).unwrap();
+        engine.compact_all().unwrap();
+        engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
+    }
+
+    // Act
+    let engine = open_with_memory(path.path(), 16 * 1024 * 1024);
+
+    // Assert
+    assert_eq!(read_length(&engine, b"tenant/0000000/live"), Ok(Some(5)));
+    assert_eq!(read_length(&engine, &deleted), Ok(None));
+    for index in (0..ENTRIES).step_by(39_989) {
+        assert_eq!(
+            read_length(&engine, &scattered_key(index)),
+            Ok(Some(0)),
+            "entry {index}"
+        );
+    }
+}
+
+#[test]
+fn should_read_committed_value_when_flush_moved_it_to_an_sst() {
+    // Arrange: a value the 64 MiB engine accepts, syncs and flushes.
+    const VALUE: usize = 5 * 1024 * 1024;
+    let path = tempfile::tempdir().unwrap();
+    let mut engine = open_with_memory(path.path(), 64 * 1024 * 1024);
+    let family = engine.get_column_family("default").unwrap();
+    put_synced(&engine, b"key", incompressible(VALUE, 7)).unwrap();
+    put_synced(&engine, b"next", b"small".to_vec()).unwrap();
+    let from_memtable = read_length(&engine, b"key");
+    engine.flush_cf(&family).unwrap();
+
+    // Act
+    let from_sst = read_length(&engine, b"key");
+    let snapshot = engine
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .unwrap();
+    let scanned = snapshot
+        .scan(&cntryl_midge::Query::new())
+        .and_then(cntryl_midge::ScanIterator::try_collect)
+        .map(|rows| rows.len())
+        .map_err(|error| error.to_string());
+    drop(snapshot);
+    let compacted = engine.compact_all().map_err(|error| error.to_string());
+    engine.shutdown(std::time::Duration::from_secs(10)).unwrap();
+    drop(engine);
+    let mut same = open_with_memory(path.path(), 64 * 1024 * 1024);
+    let reopened = read_length(&same, b"key");
+    same.shutdown(std::time::Duration::from_secs(10)).unwrap();
+    drop(same);
+    let larger = read_length(&open_with_memory(path.path(), 256 * 1024 * 1024), b"key");
+    println!("reopened with 256 MiB {larger:?}");
+    println!("sst {from_sst:?}\nscan {scanned:?}\ncompact {compacted:?}\nreopened {reopened:?}");
+
+    // Assert
+    assert_eq!(from_memtable, Ok(Some(VALUE)));
+    assert_eq!(from_sst, Ok(Some(VALUE)));
+    assert_eq!(scanned, Ok(2));
+    assert_eq!(reopened, Ok(Some(VALUE)));
+}
+
+#[test]
+fn should_read_the_same_value_when_the_block_cache_has_filled() {
+    // Arrange: the value is readable while the cache is empty.
+    const VALUE: usize = 3 * 1024 * 1024;
+    const FILLERS: u64 = 256;
+    let path = tempfile::tempdir().unwrap();
+    let engine = open_with_memory(path.path(), 64 * 1024 * 1024);
+    let family = engine.get_column_family("default").unwrap();
+    let filler = |index: u64| format!("filler-{index:05}").into_bytes();
+    for index in 0..FILLERS {
+        put_synced(
+            &engine,
+            &filler(index),
+            incompressible(60 * 1024, index + 100),
+        )
+        .unwrap();
+    }
+    put_synced(&engine, b"key", incompressible(VALUE, 7)).unwrap();
+    engine.flush_cf(&family).unwrap();
+    let cold = read_length(&engine, b"key");
+    for index in 0..FILLERS {
+        assert_eq!(read_length(&engine, &filler(index)), Ok(Some(60 * 1024)));
+    }
+
+    // Act: nothing else runs, so a retry sees the same budget.
+    let warm = [(); 3].map(|()| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        read_length(&engine, b"key")
+    });
+
+    // Assert
+    assert_eq!(cold, Ok(Some(VALUE)));
+    assert_eq!(warm, [(); 3].map(|()| Ok(Some(VALUE))));
+}
+
+/// Rows and value bytes of a full scan.
+fn scan_totals(engine: &Engine, reverse: bool) -> Result<(usize, usize), String> {
+    let family = engine.get_column_family("default").unwrap();
+    let query = cntryl_midge::Query::new();
+    let query = if reverse { query.reverse() } else { query };
+    engine
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .and_then(|transaction| {
+            let mut totals = (0, 0);
+            for row in transaction.scan(&query)? {
+                let (_, value) = row?;
+                totals = (totals.0 + 1, totals.1 + value.len());
+            }
+            Ok(totals)
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn should_read_every_accepted_value_size_when_the_memory_budget_is_small() {
+    for budget in [16, 32, 64].map(|mib| mib * 1024 * 1024) {
+        // Arrange: values from a sixteenth to a quarter of the budget, each
+        // in its own file, until the engine refuses one.
+        let path = tempfile::tempdir().unwrap();
+        let engine = open_with_memory(path.path(), budget);
+        let family = engine.get_column_family("default").unwrap();
+        let mut accepted = Vec::new();
+        for (index, sixteenths) in (1_u8..=4).enumerate() {
+            let length = budget / 16 * usize::from(sixteenths);
+            let value = incompressible(length, index as u64 + 1);
+            if put_synced(&engine, &[sixteenths], value).is_err() {
+                break;
+            }
+            engine.flush_cf(&family).unwrap();
+            accepted.push((sixteenths, length));
+        }
+
+        // Act
+        let read: Vec<_> = accepted
+            .iter()
+            .map(|&(key, _)| read_length(&engine, &[key]))
+            .collect();
+        let scanned = [false, true].map(|reverse| scan_totals(&engine, reverse));
+
+        // Assert
+        assert!(accepted.len() >= 2, "accepted {accepted:?} at {budget}");
+        let expected: Vec<_> = accepted.iter().map(|&(_, size)| Ok(Some(size))).collect();
+        assert_eq!(read, expected, "point reads at {budget}");
+        let total = accepted.iter().map(|&(_, size)| size).sum();
+        let expected = Ok((accepted.len(), total));
+        assert_eq!(scanned, [expected.clone(), expected], "scans at {budget}");
+    }
+}

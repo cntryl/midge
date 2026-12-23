@@ -188,6 +188,7 @@ impl HybridStorage {
         validate().map_err(ControlWriteFailure::Authority)?;
         self.check_write_authority()
             .map_err(ControlWriteFailure::Authority)?;
+        Self::record_upload(&self.counters, body.len());
         self.cloud_backend_for_key(key)
             .submit_write_receipt_request(request, body, tx);
         let completion = rx.recv_timeout(timeout);

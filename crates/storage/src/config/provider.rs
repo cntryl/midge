@@ -6,6 +6,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::cloud::redact::url_without_secrets;
 use cntryl_midge_core::{MidgeError, MidgeResult};
 
 /// Cloud provider credential source for S3-compatible providers.
@@ -315,7 +316,8 @@ impl GcsCredentialSource {
         }
     }
 
-    /// Use a GCS HMAC access ID / secret pair through the XML API.
+    /// Use a GCS HMAC access ID / secret pair through the XML API. Pass the
+    /// secret as Google issued it; its base64 text is the signing key.
     pub fn hmac_key(access_id: impl Into<String>, secret: impl Into<String>) -> Self {
         Self::HmacKey {
             access_id: access_id.into(),
@@ -742,7 +744,7 @@ impl fmt::Debug for CloudProviderConfig {
                 .debug_struct("S3Compatible")
                 .field("bucket", &config.bucket)
                 .field("region", &config.region)
-                .field("endpoint", &config.endpoint)
+                .field("endpoint", &url_without_secrets(&config.endpoint))
                 .field("path_style", &config.path_style)
                 .field("credentials", &config.credentials)
                 .field("checksum_receipts", &config.checksum_receipts)
@@ -751,14 +753,20 @@ impl fmt::Debug for CloudProviderConfig {
                 .debug_struct("AzureBlob")
                 .field("account", &config.account)
                 .field("container", &config.container)
-                .field("endpoint", &config.endpoint)
+                .field(
+                    "endpoint",
+                    &config.endpoint.as_deref().map(url_without_secrets),
+                )
                 .field("credential", &config.credential)
                 .finish(),
             Self::Gcs(config) => formatter
                 .debug_struct("Gcs")
                 .field("bucket", &config.bucket)
                 .field("project_id", &config.project_id)
-                .field("endpoint", &config.endpoint)
+                .field(
+                    "endpoint",
+                    &config.endpoint.as_deref().map(url_without_secrets),
+                )
                 .field("api", &config.api_style())
                 .field("credential", &config.credential)
                 .finish(),
@@ -767,7 +775,10 @@ impl fmt::Debug for CloudProviderConfig {
                 .field("namespace", &config.namespace)
                 .field("bucket", &config.bucket)
                 .field("region", &config.region)
-                .field("endpoint", &config.endpoint)
+                .field(
+                    "endpoint",
+                    &config.endpoint.as_deref().map(url_without_secrets),
+                )
                 .field("credentials", &config.credentials)
                 .field("checksum_receipts", &config.checksum_receipts)
                 .finish(),
@@ -1205,6 +1216,25 @@ mod tests {
         }
         assert!(output.contains("https://endpoint.example"));
         assert!(output.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn should_print_endpoint_without_query_when_it_was_pasted_with_a_signature() {
+        // Arrange: opening refuses such an endpoint, but may print its config.
+        let endpoint = "https://acct.example/box?sv=1&sig=MADEUPSIGNATURE";
+        let providers = [
+            CloudProviderConfig::s3_compatible("bucket", "region", endpoint, "access", "secret"),
+            CloudProviderConfig::azure_blob("account", "container")
+                .with_endpoint(endpoint)
+                .expect("Azure endpoint override"),
+        ];
+
+        // Act
+        let output = format!("{providers:?}");
+
+        // Assert
+        assert!(!output.contains("MADEUPSIGNATURE"), "{output}");
+        assert_eq!(output.matches("https://acct.example/box").count(), 2);
     }
 
     #[test]

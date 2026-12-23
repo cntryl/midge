@@ -303,6 +303,7 @@ impl<'a> BlockingCloud<'a> {
             .with_precondition(StoragePrecondition::IfAbsent);
         request.reservation.clone_from(&self.reservation);
         let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud.record_direct_upload(bytes.len());
         self.cloud
             .submit_write_receipt_request(request, bytes.to_vec(), tx);
         match rx.recv_timeout(self.remaining(&deadline, "immutable put", key)?) {

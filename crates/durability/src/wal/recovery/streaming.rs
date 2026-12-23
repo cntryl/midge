@@ -821,9 +821,11 @@ fn admit_segment(
                     "its header {actual:?} is not the ledger's {:?}",
                     member.open
                 ))
-            } else if (path.kind == ReplayFileKind::Sealed || policy == ReplayPolicy::Strict)
+            } else if policy == ReplayPolicy::Strict
                 && member.durable_bytes.is_some_and(|bytes| file_len < bytes)
             {
+                // Salvage reads on: the records the file still holds verify
+                // one by one, and it stops where they end (#1342).
                 Err("its file is shorter than its persisted fsync boundary".into())
             } else {
                 Ok(())
@@ -905,8 +907,12 @@ impl ReplayState<'_> {
         policy: ReplayPolicy,
     ) -> Option<MidgeResult<()>> {
         let path = &paths[index];
-        if let Err(error) = path.validate_open_end(pos) {
-            return Some(self.stop_at(storage, paths, (index, pos), policy, error.into()));
+        // The sync floor counts record bytes. A salvage that stopped before
+        // the ledger recorded its cut leaves the kept prefix under a footer,
+        // which makes up for no record the cut dropped (#1341).
+        let records_end = scan.footer().map_or(pos, |footer| footer.data_len);
+        if let Err(error) = path.validate_open_end(records_end) {
+            return Some(self.stop_at(storage, paths, (index, records_end), policy, error.into()));
         }
         match scan.footer() {
             Some(footer) => {

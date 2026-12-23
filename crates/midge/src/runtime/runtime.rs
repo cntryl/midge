@@ -214,6 +214,7 @@ impl Runtime {
                 tracing::debug!("Runtime {} completed cleanly", context);
             } else {
                 tracing::warn!("Runtime thread panicked during {}", context);
+                self.lifecycle.shutdown.fail(event_loop_panicked());
             }
         }
         self.lifecycle.mark_closed();
@@ -374,6 +375,12 @@ fn wait_for_preparation(
     ready?
 }
 
+fn event_loop_panicked() -> MidgeError {
+    MidgeError::Internal(
+        "runtime event loop panicked; writes that were not yet durable can be lost".into(),
+    )
+}
+
 fn run_event_loop(
     event_loop: &mut EventLoop,
     msg_rx: &Receiver<RuntimeMsg>,
@@ -386,6 +393,9 @@ fn run_event_loop(
     }));
     if result.is_err() {
         tracing::error!("Runtime event loop panicked");
+        // Before the routes fail: a shutdown caller without a route yet then
+        // finds the result, and one with a route is woken.
+        lifecycle.shutdown.fail(event_loop_panicked());
         // Close submissions before snapshotting and failing pending routes.
         lifecycle.begin_shutdown();
         router.fail_all("runtime event loop panicked before responding");

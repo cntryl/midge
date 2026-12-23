@@ -202,6 +202,20 @@ impl CatalogEntry {
     }
 }
 
+/// A run of segment ids salvage set aside: from `first`, below `end`. Their
+/// objects hold the only cloud copy of WAL no open replayed, so nothing but
+/// an operator removes them (#1344).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SetAsideIds {
+    first: SegmentId,
+    end: SegmentId,
+}
+
+/// The most id runs a catalog names. A salvage past it joins the two oldest
+/// runs, keeping the segments between them as well.
+const MAX_SET_ASIDE_RUNS: usize = 64;
+
 /// Why a catalog mutation is refused. A refusal changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogRefusal {
@@ -286,6 +300,12 @@ pub struct WalPublicationCatalog {
     /// unreplayed, so a later open must not assign it again (#529).
     seq_floor: u64,
     retired_by: SharedGenerationId,
+    /// The ids salvage set aside, ascending and apart. Absent until this
+    /// build's first salvage or, in a catalog an older build salvaged
+    /// without naming them, its first writer; see
+    /// [`Self::may_be_set_aside`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside: Option<Vec<SetAsideIds>>,
     /// Oldest first; each links the one before it.
     segments: Vec<CatalogEntry>,
 }
@@ -311,6 +331,7 @@ impl WalPublicationCatalog {
             next_segment_id: 1,
             seq_floor: 0,
             retired_by: SharedGenerationId::NONE,
+            set_aside: None,
             segments: Vec::new(),
         };
         catalog.validate()?;
@@ -382,6 +403,19 @@ impl WalPublicationCatalog {
         self.seq_floor
     }
 
+    /// Whether salvage set segment `id` aside, or may have. The chain and the
+    /// anchor pass such an id as they pass a retired one, so only this tells
+    /// the two apart. A catalog that raised its floor without naming what it
+    /// set aside was salvaged by an older build: there, any id published so
+    /// far may be set aside.
+    #[must_use]
+    pub fn may_be_set_aside(&self, id: SegmentId) -> bool {
+        match &self.set_aside {
+            Some(runs) => runs.iter().any(|run| (run.first..run.end).contains(&id)),
+            None => self.seq_floor > 0 && id < self.next_segment_id,
+        }
+    }
+
     /// Shared metadata generation that authorized the retired prefix.
     #[must_use]
     pub fn retired_by(&self) -> SharedGenerationId {
@@ -429,10 +463,13 @@ impl WalPublicationCatalog {
             && self.anchor == ChainLink::GENESIS
             && self.next_segment_id == 1
             && self.seq_floor == 0
+            && self.set_aside.is_none()
             && self.retired_by == SharedGenerationId::NONE
     }
 
-    /// Hand the catalog to `writer_epoch`. Returns whether it changed.
+    /// Hand the catalog to `writer_epoch`, naming first what an older build's
+    /// salvage may have set aside, so that ids published from here on are not
+    /// kept with them. Returns whether it changed.
     ///
     /// # Errors
     ///
@@ -444,9 +481,42 @@ impl WalPublicationCatalog {
                 writer: writer_epoch,
             });
         }
-        let changed = writer_epoch != self.fencing_epoch;
+        let changed = writer_epoch != self.fencing_epoch || self.set_aside_is_unnamed();
+        self.name_older_set_aside();
         self.fencing_epoch = writer_epoch;
         Ok(changed)
+    }
+
+    /// Whether an older build salvaged this catalog without naming the ids it
+    /// set aside.
+    fn set_aside_is_unnamed(&self) -> bool {
+        self.set_aside.is_none() && self.seq_floor > 0
+    }
+
+    /// Name every id published so far when any of them may be set aside.
+    fn name_older_set_aside(&mut self) {
+        if self.set_aside_is_unnamed() {
+            self.set_aside = Some(Vec::new());
+            self.name_set_aside_from(1);
+        }
+    }
+
+    /// Record that salvage set aside every segment from `first` on. Ids are
+    /// never handed out twice, so the run ends at the next one.
+    fn name_set_aside_from(&mut self, mut first: SegmentId) {
+        let end = self.next_segment_id;
+        let runs = self.set_aside.get_or_insert_default();
+        // A salvage can reach back over earlier ones; join what it touches.
+        while let Some(run) = runs.pop_if(|run| run.end >= first) {
+            first = first.min(run.first);
+        }
+        if first < end {
+            runs.push(SetAsideIds { first, end });
+        }
+        if runs.len() > MAX_SET_ASIDE_RUNS {
+            let oldest = runs.remove(0);
+            runs[0].first = oldest.first;
+        }
     }
 
     /// Append `run`, verified uploads oldest first, after the catalog's head
@@ -599,8 +669,10 @@ impl WalPublicationCatalog {
 
     /// Salvage (#844): set aside every entry from `from` on, which must be
     /// exactly `expected`, and raise the sequence floor to at least `floor`.
-    /// The next id stays, so no set-aside id is handed out again. Returns
-    /// whether the catalog changed.
+    /// The next id stays, so no set-aside id is handed out again, and the
+    /// catalog names the ids, so cleanup keeps their objects once the anchor
+    /// passes them ([`Self::may_be_set_aside`]). Returns whether the catalog
+    /// changed.
     ///
     /// # Errors
     ///
@@ -621,7 +693,13 @@ impl WalPublicationCatalog {
                 from: from.unwrap_or(self.next_segment_id),
             });
         }
-        let changed = kept < self.segments.len() || floor > self.seq_floor;
+        let first = self.segments.get(kept).map(CatalogEntry::id);
+        let changed = first.is_some() || floor > self.seq_floor;
+        if changed {
+            self.name_older_set_aside();
+            // Naming no id is a statement too: this floor covers none.
+            self.name_set_aside_from(first.unwrap_or(self.next_segment_id));
+        }
         self.segments.truncate(kept);
         self.seq_floor = self.seq_floor.max(floor);
         Ok(changed)
@@ -641,7 +719,8 @@ impl WalPublicationCatalog {
     /// Whether the catalog is one the mutators can reach: this format, a
     /// non-zero epoch no entry passes, entries that chain from the anchor
     /// with rising ids and sequences and non-decreasing epochs, objects that
-    /// are not empty, and a next id past the head.
+    /// are not empty, set-aside runs that rise and stay apart, and a next id
+    /// past the head and those runs.
     ///
     /// # Errors
     ///
@@ -718,12 +797,27 @@ impl WalPublicationCatalog {
             prev = entry.facts.link;
             epoch = entry.epoch;
         }
+        self.validate_set_aside()?;
         if self.next_segment_id <= self.head().id {
             return Err(format!(
                 "cloud WAL catalog next segment id {} does not pass its head, segment {}",
                 self.next_segment_id,
                 self.head().id
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_set_aside(&self) -> Result<(), String> {
+        let runs = self.set_aside.as_deref().unwrap_or_default();
+        let outside = |run: &SetAsideIds| {
+            run.first == 0 || run.first >= run.end || run.end > self.next_segment_id
+        };
+        if runs.len() > MAX_SET_ASIDE_RUNS
+            || runs.iter().any(outside)
+            || runs.windows(2).any(|pair| pair[0].end >= pair[1].first)
+        {
+            return Err("cloud WAL catalog names invalid set-aside segments".into());
         }
         Ok(())
     }
@@ -1191,5 +1285,186 @@ mod tests {
         // Assert
         assert_eq!(decoded.seq_floor(), 9);
         assert!(!decoded.is_pristine());
+    }
+
+    /// Publish `ids` after the head of `catalog`, by its own epoch.
+    fn publish(
+        catalog: &mut WalPublicationCatalog,
+        ids: std::ops::RangeInclusive<SegmentId>,
+    ) -> Vec<CatalogEntry> {
+        let epoch = catalog.fencing_epoch();
+        let run = entries(&sealed(catalog.head(), ids, epoch));
+        catalog.append_run(epoch, &run).unwrap();
+        run
+    }
+
+    /// The ids from 1 to `last` that `catalog` says salvage may have set aside.
+    fn named(catalog: &WalPublicationCatalog, last: SegmentId) -> Vec<SegmentId> {
+        (1..=last)
+            .filter(|id| catalog.may_be_set_aside(*id))
+            .collect()
+    }
+
+    #[test]
+    fn should_name_set_aside_segments_when_later_segments_retire_past_them() {
+        // Arrange: salvage drops segments 2 and 3 of three.
+        let (mut catalog, published) = published(8, 3);
+        catalog
+            .set_aside_suffix(8, Some(2), &published[1..], 3)
+            .unwrap();
+
+        // Act: another process and another writer publish on and retire all.
+        let mut catalog = WalPublicationCatalog::decode(&catalog.encode().unwrap()).unwrap();
+        catalog.fence_to(9).unwrap();
+        publish(&mut catalog, 4..=5);
+        let all = catalog.entries().to_vec();
+        catalog
+            .retire_prefix(9, &all, SharedGenerationId::FIRST)
+            .unwrap();
+        let catalog = WalPublicationCatalog::decode(&catalog.encode().unwrap()).unwrap();
+
+        // Assert
+        assert_eq!(catalog.anchor().id, 5);
+        assert_eq!(named(&catalog, 6), vec![2, 3]);
+    }
+
+    #[test]
+    fn should_name_every_salvage_when_a_later_one_reaches_back() {
+        // Arrange: segment 5 of five is set aside, then 6 and 7 are published
+        // and only 7 is set aside.
+        let (mut catalog, first) = published(8, 5);
+        catalog
+            .set_aside_suffix(8, Some(5), &first[4..], 5)
+            .unwrap();
+        let second = publish(&mut catalog, 6..=7);
+        catalog
+            .set_aside_suffix(8, Some(7), &second[1..], 7)
+            .unwrap();
+        let apart = named(&catalog, 9);
+
+        // Act: a third salvage drops everything from segment 3 on.
+        let third = publish(&mut catalog, 8..=8);
+        let dropped: Vec<_> = first[2..4]
+            .iter()
+            .chain(&second[..1])
+            .chain(&third)
+            .cloned()
+            .collect();
+        catalog.set_aside_suffix(8, Some(3), &dropped, 8).unwrap();
+
+        // Assert
+        assert_eq!(apart, vec![5, 7]);
+        assert_eq!(named(&catalog, 9), vec![3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            catalog.set_aside,
+            Some(vec![SetAsideIds { first: 3, end: 9 }])
+        );
+        assert_eq!(catalog.validate(), Ok(()));
+    }
+
+    #[test]
+    fn should_keep_every_published_id_when_an_older_build_salvaged_the_catalog() {
+        // Arrange: an older build dropped segment 3 and named nothing.
+        let (mut catalog, published) = published(8, 3);
+        catalog
+            .set_aside_suffix(8, Some(3), &published[2..], 3)
+            .unwrap();
+        let mut older = edited(&catalog, |json| {
+            json.as_object_mut().unwrap().remove("set_aside");
+        })
+        .unwrap();
+        let read_only = named(&older, 5);
+
+        // Act: the first writer of this build takes over and publishes on.
+        let changed = older.fence_to(8).unwrap();
+        publish(&mut older, 4..=4);
+
+        // Assert: nothing says which id was dropped, but no later id was.
+        assert_eq!(read_only, vec![1, 2, 3]);
+        assert!(
+            changed,
+            "the ids must be named before new ones are published"
+        );
+        assert_eq!(named(&older, 5), vec![1, 2, 3]);
+        assert!(!older.fence_to(8).unwrap());
+        let decoded = WalPublicationCatalog::decode(&older.encode().unwrap()).unwrap();
+        assert_eq!(decoded, older);
+    }
+
+    #[test]
+    fn should_name_no_segment_when_salvage_only_raises_the_floor() {
+        // Arrange
+        let (mut catalog, _) = published(8, 2);
+
+        // Act
+        catalog.set_aside_suffix(8, None, &[], 9).unwrap();
+        catalog.fence_to(9).unwrap();
+
+        // Assert
+        assert_eq!(named(&catalog, 5), Vec::<SegmentId>::new());
+    }
+
+    #[test]
+    fn should_write_the_older_shape_when_nothing_was_set_aside() {
+        // Arrange
+        let (mut catalog, entries) = published(8, 2);
+
+        // Act
+        catalog
+            .retire_prefix(8, &entries[..1], SharedGenerationId::FIRST)
+            .unwrap();
+        catalog.fence_to(9).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&catalog.encode().unwrap()).unwrap();
+
+        // Assert: a build that does not know the field still reads it.
+        assert!(body.get("set_aside").is_none(), "{body}");
+    }
+
+    #[test]
+    fn should_bound_set_aside_runs_without_forgetting_a_segment() {
+        // Arrange
+        let mut catalog = WalPublicationCatalog::empty(8).unwrap();
+        let salvages = MAX_SET_ASIDE_RUNS as u64 + 10;
+        let mut dropped = Vec::new();
+
+        // Act: each round publishes two segments and sets the second aside.
+        for round in 0..salvages {
+            let ids = 2 * round + 1..=2 * round + 2;
+            let run = publish(&mut catalog, ids);
+            dropped.push(run[1].id());
+            catalog
+                .set_aside_suffix(8, Some(run[1].id()), &run[1..], run[1].max_sequence())
+                .unwrap();
+        }
+
+        // Assert
+        assert_eq!(catalog.validate(), Ok(()));
+        assert_eq!(
+            catalog.set_aside.as_ref().map(Vec::len),
+            Some(MAX_SET_ASIDE_RUNS)
+        );
+        assert!(dropped.iter().all(|id| catalog.may_be_set_aside(*id)));
+        assert!(!catalog.may_be_set_aside(catalog.next_segment_id()));
+    }
+
+    #[test]
+    fn should_reject_set_aside_runs_no_salvage_writes() {
+        // Arrange
+        let (catalog, _) = published(8, 3);
+        for runs in [
+            serde_json::json!([{"first": 0, "end": 2}]),
+            serde_json::json!([{"first": 2, "end": 2}]),
+            serde_json::json!([{"first": 2, "end": 5}]),
+            serde_json::json!([{"first": 1, "end": 2}, {"first": 2, "end": 3}]),
+        ] {
+            // Act
+            let result = edited(&catalog, |json| json["set_aside"] = runs.clone());
+
+            // Assert
+            assert!(
+                matches!(&result, Err(CatalogDecodeError::Invalid(reason)) if reason.contains("set-aside")),
+                "{runs}: {result:?}"
+            );
+        }
     }
 }

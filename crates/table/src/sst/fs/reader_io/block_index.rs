@@ -22,6 +22,34 @@ pub(crate) struct BlockIndex {
 }
 
 impl BlockIndex {
+    /// Bytes that decoding `data` allocates: its copy and one entry each.
+    pub(super) fn memory_bound(data: &[u8]) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(data.len())
+            .saturating_add(
+                Self::count_entries(data).saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            )
+    }
+
+    /// Complete entries in `data`, ending at the first truncated one.
+    fn count_entries(data: &[u8]) -> usize {
+        let mut entries = 0;
+        let mut offset = 0_usize;
+        while let Some(key_len) = data
+            .get(offset..)
+            .and_then(|rest| rest.first_chunk::<KEY_LEN_BYTES>())
+        {
+            offset = offset
+                .saturating_add(KEY_LEN_BYTES + HANDLE_BYTES)
+                .saturating_add(u32::from_le_bytes(*key_len) as usize);
+            if offset > data.len() {
+                break;
+            }
+            entries += 1;
+        }
+        entries
+    }
+
     /// Validate `data` as a complete sparse index for a block region ending
     /// at `block_region_end`, rejecting truncation, invalid handles, and
     /// entries that are not key-ordered and non-overlapping.
@@ -29,7 +57,7 @@ impl BlockIndex {
         // Entry offsets are `u32`; the block frame already bounds the length.
         u32::try_from(data.len())
             .map_err(|_| MidgeError::Corruption("SST index exceeds 4 GiB".into()))?;
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(Self::count_entries(data));
         let mut offset = 0_usize;
         let mut previous: Option<(&[u8], BlockHandle)> = None;
         while offset < data.len() {
@@ -86,7 +114,6 @@ impl BlockIndex {
                 u32::try_from(key_len).expect("bounded by the index length"),
             ));
         }
-        entries.shrink_to_fit();
         Ok(Self {
             // An exact copy: the decoded block may be a slice of a larger
             // read buffer that the reader must not retain.

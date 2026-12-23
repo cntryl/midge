@@ -186,6 +186,13 @@ impl ResponseRouter {
     /// If no pending entry exists, counts a late response, logs a warning, and
     /// drops the response.
     pub fn complete(&self, response: RuntimeResponse) {
+        let _ = self.deliver(response);
+    }
+
+    /// Like [`Self::complete`], and report whether a caller receives the
+    /// response. `false` means that the caller is gone, so nothing may be kept
+    /// on its behalf.
+    pub(crate) fn deliver(&self, response: RuntimeResponse) -> bool {
         let request_id = response.request_id();
         if let Some((_, pending)) = self.pending.remove(&request_id) {
             // Removing the route is the completion ownership claim. A caller
@@ -193,7 +200,8 @@ impl ResponseRouter {
             // gone and receives from the channel instead of returning Timeout.
             // If the receiver was independently dropped, this completion is
             // genuinely late and must still be reflected in telemetry.
-            if pending.response_tx.send(response).is_err() {
+            let delivered = pending.response_tx.send(response).is_ok();
+            if !delivered {
                 self.late_responses_total.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     request_id,
@@ -202,6 +210,7 @@ impl ResponseRouter {
                     "response receiver disappeared after completion claimed its route"
                 );
             }
+            delivered
         } else {
             self.late_responses_total.fetch_add(1, Ordering::Relaxed);
 
@@ -240,6 +249,7 @@ impl ResponseRouter {
                     "response received with no matching pending request"
                 );
             }
+            false
         }
     }
 

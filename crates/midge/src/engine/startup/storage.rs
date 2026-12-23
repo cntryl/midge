@@ -47,6 +47,17 @@ fn remote_block_cache(
     if share == 0 {
         return None;
     }
+    // Leave a pre-existing directory alone even if its files look like
+    // cache entries. Reopens also check each name before cleanup (#1390).
+    let cache_dir =
+        cntryl_midge_core::io::FsPath::new(cntryl_midge_storage::remote_block_cache::CACHE_DIR);
+    if !path.held_database && !matches!(path.root.exists(&cache_dir), Ok(false)) {
+        tracing::warn!(
+            path = %cache_dir.0.as_str(),
+            "remote SST block cache disabled: the new cache directory already holds its name"
+        );
+        return None;
+    }
     match cntryl_midge_storage::remote_block_cache::RemoteBlockCache::open(
         Arc::clone(&path.root),
         share,
@@ -161,7 +172,19 @@ fn initialize_startup_state(
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<RuntimeState> {
     check_startup_scope(scope, "local recovery initialization")?;
-    RuntimeState::recover(
+    // A cloud cache may be empty, its catalog names the WAL; memory has none.
+    let local = !matches!(wal, crate::runtime::state::RecoveryWal::Deferred(_));
+    let lost_wal = local
+        && !path.memory_mode
+        && super::lost_wal::admit(
+            &scope.map_or_else(
+                || Arc::clone(&path.root),
+                |scope| cntryl_midge_core::io::scope_fs(Arc::clone(&path.root), scope.clone()),
+            ),
+            &path.db_path,
+            opts.recovery_policy(),
+        )?;
+    let mut state = RuntimeState::recover(
         &path.db_path,
         path.memory_mode,
         Arc::clone(&path.root),
@@ -169,7 +192,12 @@ fn initialize_startup_state(
         wal,
         wal_fence,
         scope,
-    )
+    )?;
+    if lost_wal {
+        state.mark_opened_in_salvage_mode();
+        state.mark_persistence_anomaly();
+    }
+    Ok(state)
 }
 
 /// The WAL history of a cloud cache: its ledger, opened after sweeping the
@@ -593,6 +621,7 @@ impl StartupLease {
             Err(error) => {
                 // The fresh timed attempt retains its original owner even if
                 // CAS succeeded before sentinel/readback could return a guard.
+                // An untimed attempt has already released its own lease.
                 if scope.is_some() {
                     let _ = lease.release();
                 }
@@ -851,6 +880,7 @@ impl RuntimeStorageMaterialization {
                 db_path: db_path.to_path_buf(),
                 memory_mode: false,
                 root: cntryl_midge_core::io::real::test_root(db_path),
+                held_database: false,
             },
             timeout,
             None,
@@ -1557,6 +1587,7 @@ mod bootstrap_cache_tests {
             db_path: std::path::PathBuf::from("named-cache"),
             memory_mode: false,
             root,
+            held_database: false,
         }
     }
 

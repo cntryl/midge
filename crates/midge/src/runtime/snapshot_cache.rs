@@ -64,6 +64,16 @@ impl SnapshotCache {
         self.family_catalog.load_full()
     }
 
+    /// The published SST catalog of every live family. It copies only the
+    /// handles, so a slow caller does not hold up the publisher.
+    #[cfg(feature = "otel")]
+    pub(crate) fn sst_views(&self) -> Vec<Arc<crate::runtime::sst_read_view::SstReadView>> {
+        self.families
+            .iter()
+            .map(|slot| Arc::clone(&slot.load().snapshot.sst_view))
+            .collect()
+    }
+
     pub fn load_family(&self, cf_id: u32) -> Option<(u64, Arc<ReadSnapshot>)> {
         let applied = self.applied_sequence.load(Ordering::Acquire);
         let slot = self.families.get(&cf_id)?;

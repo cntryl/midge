@@ -1001,3 +1001,84 @@ fn should_not_quadruple_range_delete_lookup_work_when_spilled_operation_count_do
     );
     Ok(())
 }
+
+fn put_of(key: u8, value_len: usize) -> TransactionOp {
+    TransactionOp::Put {
+        cf_id: 0,
+        key: Bytes::from(vec![key]),
+        value: Bytes::from(vec![key; value_len]),
+        ttl_seconds: None,
+        insert_only: false,
+    }
+}
+
+/// The largest value a single put may have to stay within `pool`'s one record.
+fn largest_resident_value(pool: &TransactionMemoryPool) -> usize {
+    let (mut fits, mut outgrows) = (0, MAX_FRAME_BYTES + 1);
+    while outgrows - fits > 1 {
+        let len = usize::midpoint(fits, outgrows);
+        let size = TxnBatchSize::default().with_operation(1, Some(len), None, false);
+        if pool.accepts_one_record(size) {
+            fits = len;
+        } else {
+            outgrows = len;
+        }
+    }
+    fits
+}
+
+#[test]
+fn should_spill_when_the_next_operation_outgrows_one_wal_record() -> MidgeResult<()> {
+    // Arrange: a pool that never refuses, so only the record size counts.
+    for replay_limit in [None, Some(1024 * 1024)] {
+        let directory = tempfile::tempdir()?;
+        let root: Arc<dyn Fs> = Arc::new(
+            cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
+        );
+        let pool =
+            Arc::new(TransactionMemoryPool::new(usize::MAX).with_batch_replay_limit(replay_limit));
+        let largest = largest_resident_value(&pool);
+        let mut exact = TransactionWriteSet::new(Arc::clone(&pool), &root, false, 1);
+        let mut above = TransactionWriteSet::new(Arc::clone(&pool), &root, false, 2);
+        let mut grown = TransactionWriteSet::new(Arc::clone(&pool), &root, false, 3);
+
+        // Act
+        exact.push(put_of(1, largest))?;
+        above.push(put_of(1, largest + 1))?;
+        grown.push(put_of(1, largest))?;
+        grown.push(put_of(2, 1))?;
+        grown.push(put_of(3, 1))?;
+
+        // Assert: what does not fit is spilled, and nothing is lost or reordered.
+        assert!(!exact.has_spills());
+        assert!(above.has_spills());
+        assert_eq!(grown.runs.len(), 1);
+        assert_eq!(grown.resident.len(), 2);
+        let mut keys = Vec::new();
+        grown.take_source().for_each(|_, op| {
+            keys.push(op_primary_key_bytes(&op).to_vec());
+            Ok(())
+        })?;
+        assert_eq!(keys, [vec![1], vec![2], vec![3]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn should_keep_a_large_transaction_in_memory_when_the_database_has_no_wal() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let root: Arc<dyn Fs> = Arc::new(
+        cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
+    );
+    let pool = Arc::new(TransactionMemoryPool::new(usize::MAX).with_batch_replay_limit(Some(1024)));
+    let mut intents = TransactionWriteSet::new(pool, &root, true, 1);
+
+    // Act
+    intents.push(put_of(1, 4096))?;
+    intents.push(put_of(2, 4096))?;
+
+    // Assert
+    assert!(!intents.has_spills());
+    Ok(())
+}

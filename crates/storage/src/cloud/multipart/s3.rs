@@ -69,7 +69,12 @@ pub(super) async fn upload(
         .with_header("x-amz-checksum-crc32c", &checksum)
         .with_header("x-amz-mp-object-size", chunks.source.size.to_string());
     let mut response = http.send_expected(request, true, &[200]).await?;
-    // CompleteMultipartUpload can return a 200 containing an Error document.
+    // S3 sends the status before it has assembled the object, so an error can
+    // follow a 200. It means the same as with its own status.
+    if let Some(status) = error_document_status(&response.body) {
+        response.status = status;
+        return Err((http.error_mapper)(&response, true));
+    }
     let etag = xml_value(&response.body, "ETag")?;
     if let Some(actual) = optional_xml_value(&response.body, "ChecksumCRC32C")? {
         if actual != checksum
@@ -105,4 +110,26 @@ pub(super) async fn upload(
     http.abort_url = None;
     let proof = receipt(&response, chunks.source.size, chunks.source.content_crc32c)?;
     Ok(proof.filter(|_| all_part_receipts))
+}
+
+/// The status that S3 documents for the error in `body`, if `body` is an error
+/// document. An unknown code counts as a rejected request, which is not retried.
+fn error_document_status(body: &[u8]) -> Option<u16> {
+    let body = String::from_utf8_lossy(body);
+    if !body.contains("<Error>") {
+        return None;
+    }
+    let codes = crate::providers::xml::extract_xml_tag_values(&body, "Code");
+    Some(match codes.first().map_or("", String::as_str) {
+        "InternalError" => 500,
+        "ServiceUnavailable" | "SlowDown" => 503,
+        "PreconditionFailed" => 412,
+        "ConditionalRequestConflict" | "OperationAborted" => 409,
+        "NoSuchBucket" | "NoSuchKey" | "NoSuchUpload" => 404,
+        "AccessDenied"
+        | "InvalidAccessKeyId"
+        | "RequestTimeTooSkewed"
+        | "SignatureDoesNotMatch" => 403,
+        _ => 400,
+    })
 }

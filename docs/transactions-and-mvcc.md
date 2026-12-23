@@ -126,6 +126,8 @@ For unconstrained reads (e.g., event loop's own lookups), `seq = u64::MAX` makes
 
 In strict mode, conflict checks happen in the runtime apply path before WAL append, so aborted conflicting commits do not publish partial writes.
 
+A check that has to read SST files runs beside the event loop, for `AbortOnWriteConflict`, `insert()` and `assert_value()` alike. A write to the same column family during that read makes the check start again; a write to another family does not. So that steady writes cannot keep a commit from finishing, new writes to its family wait once a check has started for the fourth time, until that commit has settled. At most 128 writes wait like this; the next one gets `WriteStall`. When the wait ends, writes without a check go first. A `LastWriteWins` transaction without inserts and assertions has nothing to check and never waits for such a read.
+
 The only exception is `tx.insert()`: at commit time (inside the event loop), the engine checks whether the key already exists. If it does, the commit returns an error. This is a server-side existence check, not a conflict check against other in-flight transactions.
 
 ### Value assertions (`assert_value`)
@@ -144,6 +146,10 @@ is installed only when `assert_value` returns `Ok(())`; callers must not ignore
 its result. Assertion storage and resident write intents share the bounded
 engine-wide transaction memory pool, and either consumer can receive
 `ResourceLimit` when concurrent transactions exhaust that pool.
+
+Write intents leave that pool for spill files on the local disk when it is full,
+or when the transaction outgrows one WAL record. In-memory databases have no WAL
+and keep every intent in the pool.
 
 A transaction with only assertions and no writes commits without allocating a sequence, appending to the WAL, or touching a memtable. It validates at the runtime's serialization point, then applies the selected durability barrier: local `sync()` performs a covering WAL fsync, while `cloud_strict()` requests cloud coverage at the current runtime sequence. An already-covered cloud sequence returns immediately; a pending sequence seals when necessary or joins its covering in-flight upload and waits.
 

@@ -672,9 +672,18 @@ fn should_spill_transaction_into_injected_root_when_pool_is_small() {
 
 #[test]
 fn should_remove_orphaned_spill_runs_when_opening_from_injected_root() {
-    // Arrange: a previous process left a spill run in the root.
+    // Arrange: a previous process left a spill run in the root of its database.
     let named = tempfile::tempdir().expect("named directory");
     let memory = Arc::new(MockFs::new());
+    let options = OpenOptions::local(named.path())
+        .background_compaction(false)
+        .filesystem_for_testing(memory.clone())
+        .build()
+        .expect("open options");
+    Engine::open(options.clone())
+        .expect("create the database")
+        .shutdown(std::time::Duration::from_secs(5))
+        .expect("shutdown");
     memory
         .open(
             &FsPath::new("txn/0000000000000001-00000000.run"),
@@ -687,11 +696,6 @@ fn should_remove_orphaned_spill_runs_when_opening_from_injected_root() {
         )
         .and_then(|mut file| file.append(bytes::Bytes::from_static(b"orphaned run")))
         .expect("plant orphaned run");
-    let options = OpenOptions::local(named.path())
-        .background_compaction(false)
-        .filesystem_for_testing(memory.clone())
-        .build()
-        .expect("open options");
 
     // Act
     let engine = Engine::open(options).expect("open");

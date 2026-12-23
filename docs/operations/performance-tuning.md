@@ -97,6 +97,31 @@ cancellation handle from `cancellation_handle` can cancel the writer or reader
 and waits for current scratch I/O to return. Scratch runs share the engine's
 local spill allowance and are removed at exhaustion, on drop, or on cancellation.
 
+### Metadata size in cloud storage
+
+A cloud-backed engine uploads its metadata with every flush and compaction, and
+reserves memory for that first: 16 times the encoded metadata under FORMAT 9
+(more for some shapes) and 32 times under FORMAT 10. The reservation comes from
+the pool that compaction uses, which is 20 percent of the memory budget and at
+most 256 MiB. This limits the metadata size:
+
+| Memory budget | FORMAT 9 | FORMAT 10 |
+|---|---:|---:|
+| 256 MiB | 3.2 MiB | 1.6 MiB |
+| 512 MiB | 6.4 MiB | 3.2 MiB |
+| 1.25 GiB or more | 16 MiB | 8 MiB |
+
+One SST takes about 300 bytes with 24-byte keys and 4.3 KiB with 1 KiB keys,
+because its first and last key are part of the metadata. A budget of 256 MiB is
+enough for about 5,000 SSTs with short keys under FORMAT 10, and for about 390
+with 1 KiB keys.
+
+The engine logs a warning when a publication needs more than half of the pool.
+Act on it: above the limit every flush and compaction fails with
+`ResourceLimit`, so nothing makes the metadata smaller. Set a larger target SST
+size and compact, or reopen the database with a larger memory budget. A budget
+above 1.25 GiB does not raise the limit further.
+
 ## Build profile
 
 The crate's `release` and `bench` profiles enable thin link-time optimization
@@ -127,6 +152,38 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 Measure against the system allocator on the workload that matters before
 adopting it; on the Tier 1 and YCSB A rows the result is mixed, not a uniform
 win.
+
+## Read memory
+
+SST reads work in a read pool: what the memory budget leaves after two
+memtables, the transaction pool and the compaction pool. A quarter of the pool
+is the share for file metadata, the rest is the share for data blocks, and
+cached blocks may fill half of that second share. Every byte is charged before
+it is allocated.
+
+A read that finds its share full first drops idle memory: cached blocks for a
+data block, unused open readers for file metadata. If that is not enough, it
+uses the rest of the read pool, and then idle foreground memory of the engine.
+This last step is bounded by the memory budget and stops while less than an
+eighth of the foreground memory is free, which leaves room for writers. It lets
+a value of several MiB be read although its stored and its decoded form
+together exceed the read pool. A block read in borrowed memory is not cached,
+so frequent reads of such values need a larger memory budget.
+
+The filter and the lookup indexes of a file only save time. When they do not fit
+the share for file metadata, the file is read without them, which costs extra
+block reads for each lookup. The block index and the range deletes of a file are
+always loaded; a file whose range deletes need more than the read pool is opened
+again for each read. To avoid both, compaction starts a new file, and a memtable
+with many range deletes is flushed early, when the metadata of one file reaches
+about a quarter of that share. A database that was written with much more memory
+can still hold larger files until compaction rewrites them.
+
+A read never waits for memory. It fails with `ResourceLimit` when the bytes do
+not fit even without idle memory, for example while writers and compaction use
+the whole budget, or when a database is reopened with a budget that is too
+small for its largest value. The first case passes, and the read can be
+repeated. The second needs a larger budget; no data is lost.
 
 ## File handles
 

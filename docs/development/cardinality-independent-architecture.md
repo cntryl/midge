@@ -127,9 +127,13 @@ interval, decreasing the second coordinate when the first is unchanged. This
 argument does not require deepest-first selection: with no admitted writes,
 each successful ordinary compaction decreases the rank sum whichever eligible
 level has the highest ratio. It assumes admitted resources and successful storage operations; failures
-before publication retain the old authority and defer retry until the next
-30-second maintenance check. An ambiguous durable intent fences compaction until
-recovery resolves the publication boundary. `compact_all()` returns success only
+before publication retain the old authority. A failed automatic compaction,
+overlap repair included, holds back its own column family for a random delay
+whose limit starts at one second, doubles with each failure up to 30 seconds and
+is reset by the next publication of that family. Other families stay eligible
+meanwhile, so a repair that always fails cannot stop their level-0 recovery. A
+failed manual compaction reports its error to the caller at once. An ambiguous
+durable intent fences compaction until recovery resolves the publication boundary. `compact_all()` returns success only
 after the production debt predicate is clear; debt with no valid plan is an
 invariant error. Files whose flush has not settled do not count: they belong to
 their flush, and compaction takes them once the flush has settled.
@@ -254,7 +258,9 @@ It charges scratch and final writes in bounded chunks on their workers. Hard
 pressure bypasses throttling so maintenance can release occupied slots; shutdown
 keeps that bypass set while admitted work drains. Provider upload bandwidth is
 outside this local output limit. Runtime metrics expose admission time/count,
-rate-limited bytes and the enabled pending-byte estimate separately from stalls.
+rate-limited bytes and the pending-byte estimate separately from stalls. The
+estimate is computed when metrics are read, so it does not need a configured
+limit; only the limits keep a value for admission.
 Sustainable-load latency, hard-stall reduction and rate tuning still require
 the #908/#935 benchmark qualification; the optional controls imply no gain.
 

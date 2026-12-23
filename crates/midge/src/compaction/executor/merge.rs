@@ -256,10 +256,92 @@ pub(super) fn collect_reader_input(
     })
 }
 
+/// One end of a range tombstone, named by its position in the file.
+#[derive(Clone, Copy)]
+struct RangeBound {
+    tombstone: u32,
+    is_start: bool,
+}
+
+/// The start and end events of one file's range tombstones in merge order.
+///
+/// Only positions are sorted. A tombstone is copied when its event becomes the
+/// merge head, which charges that copy, so a file with many range deletes does
+/// not need several times their size while it is merged.
+struct RangeEvents {
+    tombstones: Vec<RangeTombstone>,
+    bounds: std::iter::Peekable<std::vec::IntoIter<RangeBound>>,
+    _reservation: cntryl_midge_core::common::resource_budget::ResourceReservation,
+}
+
+impl RangeEvents {
+    fn new(
+        tombstones: Vec<RangeTombstone>,
+        budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) -> MidgeResult<Self> {
+        let count = u32::try_from(tombstones.len()).map_err(|_| {
+            MidgeError::ResourceLimit("SST holds too many range tombstones to merge".into())
+        })?;
+        let reservation = budget.reserve(
+            tombstones
+                .len()
+                .saturating_mul(2 * std::mem::size_of::<RangeBound>()),
+            "range tombstone events",
+        )?;
+        let mut bounds = Vec::with_capacity(tombstones.len().saturating_mul(2));
+        for tombstone in 0..count {
+            bounds.extend([true, false].map(|is_start| RangeBound {
+                tombstone,
+                is_start,
+            }));
+        }
+        // The position decides last, so the in-place sort is deterministic.
+        bounds.sort_unstable_by(|left, right| {
+            let (left_key, left_rank, left_seq) = Self::order(&tombstones, *left);
+            let (right_key, right_rank, right_seq) = Self::order(&tombstones, *right);
+            left_key
+                .cmp(right_key)
+                .then_with(|| left_rank.cmp(&right_rank))
+                .then_with(|| right_seq.cmp(&left_seq))
+                .then_with(|| left.tombstone.cmp(&right.tombstone))
+        });
+        Ok(Self {
+            tombstones,
+            bounds: bounds.into_iter().peekable(),
+            _reservation: reservation,
+        })
+    }
+
+    /// Key, kind rank and sequence of the event, as in [`CompactionEvent`].
+    fn order(tombstones: &[RangeTombstone], bound: RangeBound) -> (&[u8], u8, u64) {
+        let tombstone = &tombstones[bound.tombstone as usize];
+        if bound.is_start {
+            (&tombstone.start, 1, tombstone.seq)
+        } else {
+            (&tombstone.end, 0, tombstone.seq)
+        }
+    }
+
+    fn peek_key(&mut self) -> Option<&[u8]> {
+        let bound = *self.bounds.peek()?;
+        Some(Self::order(&self.tombstones, bound).0)
+    }
+
+    fn next_event(&mut self) -> Option<CompactionEvent> {
+        let bound = self.bounds.next()?;
+        let tombstone = self.tombstones[bound.tombstone as usize].clone();
+        Some(if bound.is_start {
+            CompactionEvent::RangeStart(tombstone)
+        } else {
+            CompactionEvent::RangeEnd(tombstone)
+        })
+    }
+}
+
 struct SstEventCursor {
+    range_events: RangeEvents,
+    /// Holds the reader, and with it the charge for the range tombstones.
     versions: std::iter::Peekable<RawSstVersionCursor>,
-    range_events: std::iter::Peekable<std::vec::IntoIter<CompactionEvent>>,
-    _range_event_reservation: cntryl_midge_core::common::resource_budget::ResourceReservation,
 }
 
 impl SstEventCursor {
@@ -268,29 +350,14 @@ impl SstEventCursor {
         filename: &str,
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<Self> {
-        let reader = sst_factory.open_for_compaction(Path::new(filename), budget.clone())?;
-        let tombstone_bytes = reader.range_tombstone_memory_usage();
-        let event_bytes = tombstone_bytes.saturating_mul(2);
-        let range_event_reservation = budget.reserve(event_bytes, "range tombstone events")?;
-        let tombstones = reader.range_tombstones();
-        let mut range_events = Vec::with_capacity(tombstones.len().saturating_mul(2));
-        for tombstone in tombstones {
-            range_events.push(CompactionEvent::RangeStart(tombstone.clone()));
-            range_events.push(CompactionEvent::RangeEnd(tombstone));
-        }
-        range_events.sort_by(|left, right| {
-            left.key()
-                .cmp(right.key())
-                .then_with(|| left.kind_rank().cmp(&right.kind_rank()))
-                .then_with(|| right.sequence().cmp(&left.sequence()))
-        });
+        let mut reader = sst_factory.open_for_compaction(Path::new(filename), budget.clone())?;
+        let range_events = RangeEvents::new(reader.take_range_tombstones(), budget)?;
         let versions = reader
             .raw_version_cursor_with_budget(None, None, Some(budget.clone()))?
             .peekable();
         Ok(Self {
+            range_events,
             versions,
-            range_events: range_events.into_iter().peekable(),
-            _range_event_reservation: range_event_reservation,
         })
     }
 }
@@ -299,18 +366,17 @@ impl Iterator for SstEventCursor {
     type Item = MidgeResult<CompactionEvent>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match (self.range_events.peek(), self.versions.peek()) {
+        match (self.range_events.peek_key(), self.versions.peek()) {
             (None, None) => None,
-            (Some(_), None) => self.range_events.next().map(Ok),
+            (Some(_), None) => self.range_events.next_event().map(Ok),
             (None, Some(_)) => self
                 .versions
                 .next()
                 .map(|version| version.map(CompactionEvent::Version)),
-            (Some(event), Some(Ok(version))) => {
-                let event_precedes = event.key() < version.key.as_slice()
-                    || (event.key() == version.key.as_slice() && event.kind_rank() < 2);
-                if event_precedes {
-                    self.range_events.next().map(Ok)
+            // Both range events of a key precede its versions.
+            (Some(event_key), Some(Ok(version))) => {
+                if event_key <= version.key.as_slice() {
+                    self.range_events.next_event().map(Ok)
                 } else {
                     self.versions
                         .next()

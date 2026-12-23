@@ -279,6 +279,9 @@ impl EventLoop {
         if let Some(storage) = &config.hybrid_storage {
             state.diagnostics.attach(storage.counters());
         }
+        if let Some(metadata) = &config.cloud_metadata_storage {
+            state.diagnostics.attach(metadata.direct_upload_counters());
+        }
     }
 
     #[cfg(test)]
@@ -449,6 +452,11 @@ impl EventLoop {
             state.diagnostics.grandparent_overlap_roll_counter(),
             state.memory.as_ref(),
         )?;
+        #[cfg(feature = "otel")]
+        state
+            .write_pressure
+            .admission
+            .set_level_config(compaction_actor.level_config());
         Ok((
             EventLoopActors {
                 flush_actor,
@@ -597,7 +605,8 @@ impl EventLoop {
 
     /// Wires the WAL actor to the engine: its counters, the read caches its
     /// transaction validation reads through, and the leader store it
-    /// validates the writer epoch against at sync boundaries.
+    /// validates the writer epoch against at sync boundaries. Manifest and
+    /// intent writes run under the same authority as WAL writes.
     fn configure_wal_actor(
         state: &RuntimeState,
         wal_actor: &mut WalActor,
@@ -611,6 +620,9 @@ impl EventLoop {
         if let Some(store) = config.leader_store.clone() {
             wal_actor.set_leader_store(store, config.leader_holder_id.clone().unwrap_or_default());
         }
+        state
+            .manifest_store
+            .set_write_authority(wal_actor.write_authority());
     }
 
     fn open_and_configure_wal_actor(
@@ -858,6 +870,22 @@ impl EventLoop {
         self.publish_family_catalog();
     }
 
+    /// Bytes that wait for a compaction, from the current manifest.
+    pub(super) fn estimated_pending_compaction_bytes(&self) -> u64 {
+        // A dropped family's SSTs may remain pinned for old snapshots,
+        // but they can no longer be compacted and must not stall writers.
+        self.actors
+            .compaction_actor
+            .level_config()
+            .estimated_pending_bytes(
+                self.state
+                    .manifest
+                    .files
+                    .iter()
+                    .filter(|file| self.state.column_families.contains_key(&file.cf_id)),
+            )
+    }
+
     /// Publish current state to the lock-free snapshot cache.
     ///
     /// Called after writes, flushes, and CF lifecycle events so that
@@ -865,17 +893,10 @@ impl EventLoop {
     #[inline]
     pub(super) fn publish_snapshot(&self) {
         if self.state.write_pressure.admission.tracks_pending_bytes() {
-            // A dropped family's SSTs may remain pinned for old snapshots,
-            // but they can no longer be compacted and must not stall writers.
-            self.state.write_pressure.admission.update_manifest(
-                self.actors.compaction_actor.estimated_pending_bytes(
-                    self.state
-                        .manifest
-                        .files
-                        .iter()
-                        .filter(|file| self.state.column_families.contains_key(&file.cf_id)),
-                ),
-            );
+            self.state
+                .write_pressure
+                .admission
+                .update_manifest(self.estimated_pending_compaction_bytes());
         }
         if self.state.write_pressure.admission.enabled()
             || self.state.write_pressure.admission.tracks_background_io()
@@ -1046,6 +1067,7 @@ impl EventLoop {
     #[inline]
     pub(super) fn respond(&self, request_id: u64, resp: RuntimeResponse) {
         self.routing.respond(request_id, resp);
+        cntryl_midge_core::failpoints::fail_point!("midge::runtime::after_response");
 
         // Optional trace
         if self.diagnostics.trace_enabled {

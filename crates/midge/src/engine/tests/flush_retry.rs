@@ -79,7 +79,7 @@ impl PublicationGate {
     fn wait_for_start(&self) -> bool {
         let (state, _) = self
             .changed
-            .wait_timeout_while(self.lock(), WORKER_WAIT, |state| state.requests.is_empty())
+            .wait_timeout_while(self.lock(), HANG_BOUND, |state| state.requests.is_empty())
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         !state.requests.is_empty()
     }
@@ -734,4 +734,76 @@ fn should_fence_empty_flush_when_validity_expires_without_watchdog() -> MidgeRes
     // Act: stop the watchdog and expire its actual monotonic validity.
     // Assert: empty-frontier success cannot bypass fencing or create an SST.
     assert_empty_flush_fences_after_lease_loss(true)
+}
+
+fn write_row(engine: &Engine, cf: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
+    let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    write.put(key.to_vec(), b"value".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_async())?;
+    Ok(())
+}
+
+/// Freeze two generations of `cf`: the first is held in its SST upload, the
+/// second is queued behind it.
+fn queue_second_generation(fixture: &RetryFixture, cf: &ColumnFamilyHandle) -> MidgeResult<()> {
+    for key in [b"first".as_slice(), b"second".as_slice()] {
+        write_row(&fixture.engine, cf, key)?;
+        let flushed = fixture.engine.flush_cf_with_timeout(cf, CALLER_WAIT);
+        assert!(
+            matches!(flushed, Err(MidgeError::Timeout(_))),
+            "{flushed:?}"
+        );
+        assert!(fixture.gate.wait_for_start());
+    }
+    Ok(())
+}
+
+#[test]
+fn should_keep_flushing_others_when_queued_generation_finished_before_the_drop() -> MidgeResult<()>
+{
+    // Arrange: the control for the drop test below.
+    let fixture = RetryFixture::new()?;
+    let victim = fixture.engine.create_column_family("victim")?;
+    let bystander = fixture.engine.create_column_family("bystander")?;
+    queue_second_generation(&fixture, &victim)?;
+
+    // Act
+    fixture.gate.release();
+    let flushed = fixture.engine.flush_cf(&victim);
+    let dropped = fixture.engine.drop_column_family(victim.id());
+    write_row(&fixture.engine, &bystander, b"later")?;
+    let other = fixture.engine.flush_cf(&bystander);
+
+    // Assert
+    assert!(
+        flushed.is_ok() && dropped.is_ok() && other.is_ok(),
+        "flush {flushed:?}; drop {dropped:?}; other family {other:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn should_keep_flushing_others_when_the_drop_waits_for_a_queued_generation() -> MidgeResult<()> {
+    // Arrange
+    let fixture = RetryFixture::new()?;
+    let victim = fixture.engine.create_column_family("victim")?;
+    let bystander = fixture.engine.create_column_family("bystander")?;
+    queue_second_generation(&fixture, &victim)?;
+
+    // Act: storage is healthy again as soon as the drop waits.
+    let dropped = std::thread::scope(|scope| {
+        let drop = scope.spawn(|| fixture.engine.drop_column_family(victim.id()));
+        std::thread::sleep(CALLER_WAIT);
+        fixture.gate.release();
+        drop.join().expect("drop caller")
+    });
+    write_row(&fixture.engine, &bystander, b"later")?;
+    let other = fixture.engine.flush_cf(&bystander);
+
+    // Assert
+    assert!(
+        dropped.is_ok() && other.is_ok(),
+        "drop {dropped:?}; other family {other:?}"
+    );
+    Ok(())
 }

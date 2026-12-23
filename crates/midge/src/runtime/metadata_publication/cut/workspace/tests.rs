@@ -169,3 +169,129 @@ fn should_admit_dense_scalar_intents_without_charging_publication_witnesses() {
     drop(fixture);
     assert_eq!(memory.used(), 0);
 }
+
+/// Snapshot bytes of `count` ordinary SSTs whose key bounds have `key` bytes.
+fn ordinary_snapshot(count: u64, key: usize) -> Vec<u8> {
+    let files = (1..=count)
+        .map(|seq| {
+            serde_json::json!({
+                "name": cntryl_midge_core::cloud_layout::file_name(0, 3, seq),
+                "level": 3, "size_bytes": 134_217_728_u64, "content_crc32c": 3_123_456_789_u32,
+                "cf_id": 0, "sst_seq": seq,
+                "smallest_key": "61".repeat(key), "largest_key": "62".repeat(key),
+                "smallest_seq": seq * 1000, "largest_seq": seq * 1000 + 999,
+                "key_bounds_complete": true, "sublevel": 0,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut raw = serde_json::to_value(Manifest::default()).unwrap();
+    raw["files"] = serde_json::Value::Array(files);
+    cntryl_midge_durability::metadata::codec::encode(
+        cntryl_midge_durability::metadata::codec::MANIFEST,
+        &raw,
+    )
+    .unwrap()
+}
+
+/// The part of the pool one encoded metadata byte needs, as documented in
+/// `docs/operations/performance-tuning.md`.
+fn documented_workspace(format: u32, encoded: usize) -> usize {
+    encoded * if format == 10 { 32 } else { 16 } + 4096
+}
+
+fn ordinary_bodies(format: u32, count: u64, key: usize) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([
+        (
+            files::FORMAT.to_string(),
+            format!("midge-format-version={format}\n").into_bytes(),
+        ),
+        (
+            files::MANIFEST_SNAPSHOT.to_string(),
+            ordinary_snapshot(count, key),
+        ),
+    ])
+}
+
+fn admit(lock: &MetadataPublicationLock, bodies: &BTreeMap<String, Vec<u8>>) -> MidgeResult<()> {
+    let encoded = bodies.values().map(Vec::len).sum::<usize>();
+    let mut memory = lock.reserve_metadata_body_memory(u64::try_from(encoded).unwrap())?;
+    lock.ensure_capture_workspace(&mut memory, bodies, &OperationDeadline::unbounded())
+}
+
+#[test]
+fn should_admit_ordinary_metadata_when_the_pool_has_a_supported_size() {
+    // Arrange
+    let mut admitted = 0;
+    let mut refused = Vec::new();
+    for (key, counts) in [
+        (
+            24_usize,
+            &[1000_u64, 2000, 4000, 6000, 8000, 12000, 16000, 24000, 32000][..],
+        ),
+        (
+            1024,
+            &[100, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200][..],
+        ),
+    ] {
+        for (format, count) in [9, 10]
+            .into_iter()
+            .flat_map(|format| counts.iter().map(move |count| (format, *count)))
+        {
+            let bodies = ordinary_bodies(format, count, key);
+            let encoded = bodies.values().map(Vec::len).sum::<usize>();
+            for pool in [51_usize << 20, 64 << 20, 256 << 20] {
+                if documented_workspace(format, encoded) > pool {
+                    continue;
+                }
+                let lock = MetadataPublicationLock::default();
+                lock.configure_capture_memory(ResourceBudget::new(pool));
+
+                // Act
+                match admit(&lock, &bodies) {
+                    Ok(()) => admitted += 1,
+                    Err(error) => refused.push(format!(
+                        "pool={}MiB format={format} key={key} ssts={count} encoded={encoded}: {error}",
+                        pool >> 20
+                    )),
+                }
+            }
+        }
+    }
+
+    // Assert
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+    assert!(admitted > 60, "{admitted} admitted sizes");
+}
+
+#[test]
+fn should_warn_once_when_metadata_needs_more_than_half_of_the_pool() {
+    // Arrange
+    let log = tempfile::tempfile().unwrap();
+    let writer = log.try_clone().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let lock = MetadataPublicationLock::default();
+    lock.configure_capture_memory(ResourceBudget::new(64 << 20));
+    let warnings = || {
+        use std::io::{Read, Seek};
+        let mut log = &log;
+        let mut text = String::new();
+        log.rewind().unwrap();
+        log.read_to_string(&mut text).unwrap();
+        text.matches("more than half of its memory pool").count()
+    };
+
+    // Act
+    let observed = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
+        [(10, 2000), (10, 4000), (10, 4000), (9, 4000), (9, 8000)].map(|(format, count)| {
+            admit(&lock, &ordinary_bodies(format, count, 24)).unwrap();
+            warnings()
+        })
+    });
+
+    // Assert: a quarter of the pool is no concern, and a warning is not
+    // repeated until the need has fallen below half of the pool.
+    assert_eq!(observed, [0, 1, 1, 1, 2]);
+}

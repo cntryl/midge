@@ -136,7 +136,11 @@ pub(crate) fn sweep_sst_orphans_within(
         cursor.pending = page.keys.into();
         cursor.continuation = page.continuation;
     }
-    for _ in 0..MAX_PROBES {
+    for turn in 0..MAX_PROBES {
+        // The rest stays in the cursor. One key each time keeps the sweep going.
+        if turn != 0 && context.publication_lock.capture_waits() {
+            break;
+        }
         let Some(key) = cursor.pending.pop_front() else {
             break;
         };

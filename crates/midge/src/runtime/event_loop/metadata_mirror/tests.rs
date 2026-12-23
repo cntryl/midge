@@ -1155,3 +1155,75 @@ fn should_keep_healthy_when_compaction_deadline_expires_after_name_reservation()
     );
     Ok(())
 }
+
+/// Persist the manifest for a caller while reclamation holds the lock.
+fn persist_behind_reclamation(
+    event_loop: &mut EventLoop,
+    request_id: u64,
+    budget: Duration,
+) -> MidgeResult<crossbeam::channel::Receiver<RuntimeResponse>> {
+    event_loop.pipeline.inline_flush_worker = false;
+    let response = event_loop.routing.router.register(request_id, "persist");
+    let accepted = event_loop.start_metadata_mirror(
+        MirrorContinuation::Request { request_id },
+        OperationDeadline::from_budget(budget),
+    )?;
+    assert!(accepted, "the mirror owes its caller an answer");
+    Ok(response)
+}
+
+#[test]
+fn should_mirror_later_when_reclamation_holds_the_lock_at_first() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange
+    let mut event_loop = create_test_cloud_event_loop(StorageBudgetPolicy::default())?;
+    let lock = event_loop.publication.metadata_publication_lock.clone();
+    let reclamation = lock.lock();
+
+    // Act: loop passes with the lock taken, then one after its release.
+    let response = persist_behind_reclamation(&mut event_loop, 93_001, Duration::from_secs(60))?;
+    std::thread::sleep(CAPTURE_RETRY_DELAY);
+    event_loop.background_progress(None);
+    let early = response.try_recv();
+    let wake_up = event_loop.idle_progress_timeout();
+    drop(reclamation);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(60));
+    event_loop.drain_metadata_mirror_within(&deadline)?;
+
+    // Assert
+    assert!(early.is_err(), "{early:?}");
+    assert!(wake_up.is_some_and(|wait| wait <= CAPTURE_RETRY_DELAY));
+    assert!(matches!(
+        response.try_recv(),
+        Ok(RuntimeResponse::Ok { .. })
+    ));
+    assert!(!event_loop.state.persistence_anomaly_detected());
+    Ok(())
+}
+
+#[test]
+fn should_fail_a_mirror_when_reclamation_holds_the_lock_past_its_deadline() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange
+    let mut event_loop = create_test_cloud_event_loop(StorageBudgetPolicy::default())?;
+    let lock = event_loop.publication.metadata_publication_lock.clone();
+    let _reclamation = lock.lock();
+    let response = persist_behind_reclamation(&mut event_loop, 93_002, Duration::from_millis(30))?;
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Act
+    event_loop.reap_metadata_mirror();
+
+    // Assert
+    assert!(matches!(
+        response.try_recv(),
+        Ok(RuntimeResponse::Error {
+            error: MidgeError::Timeout(_),
+            ..
+        })
+    ));
+    assert!(event_loop.state.persistence_anomaly_detected());
+    let pipeline = &event_loop.actors.cloud_coordinator.metadata_mirror;
+    assert!(!pipeline.is_running());
+    Ok(())
+}

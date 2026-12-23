@@ -90,6 +90,7 @@ impl Engine {
                 "backup is not supported for provider-backed cloud storage".to_string(),
             ));
         }
+        self.runtime_handle.lifecycle.ensure_not_closed()?;
         if !self.is_primary_lease_healthy() {
             return Err(MidgeError::Fenced(
                 "backup requires a healthy primary lease".to_string(),
@@ -975,6 +976,7 @@ mod tests {
             .expect("initialize FORMAT 10 metadata");
         fs::write(source.join("FORMAT"), b"midge-format-version=10\n")
             .expect("write FORMAT marker");
+        crate::engine::startup::lost_wal::create_empty_wal_for_test(&fs_root);
         let first = cntryl_midge_durability::metadata::ManifestEdit::CreateColumnFamily {
             id: 2,
             name: "captured".into(),

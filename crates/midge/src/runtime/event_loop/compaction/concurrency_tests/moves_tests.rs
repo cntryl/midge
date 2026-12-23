@@ -207,10 +207,7 @@ fn should_retain_live_identity_when_logical_move_is_canceled_before_publication(
         fixture
             .event_loop
             .launch_compaction(fixture.plan(&name, 0, 1))?;
-        let completion = fixture
-            .workers
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
+        let completion = fixture.workers.recv_timeout(HANG_LIMIT).unwrap();
         assert!(matches!(completion, RuntimeMsg::CompactionComplete {
             output_ssts, succeeded: true, ..
         } if output_ssts == [name.clone()]));
@@ -245,10 +242,7 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
         fixture
             .event_loop
             .launch_compaction(fixture.plan(&name, 0, 1))?;
-        let completion = fixture
-            .workers
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        let completion = fixture.workers.recv_timeout(HANG_LIMIT).unwrap();
         assert!(matches!(
             completion,
             RuntimeMsg::CompactionComplete {
@@ -297,10 +291,7 @@ fn should_delete_rewritten_files_when_the_caller_expired_before_publication() ->
             .check_manual_compaction(&fixture.event_loop.state)?
             .expect("two overlapping L0 files");
         fixture.event_loop.launch_compaction(plan)?;
-        let completion = fixture
-            .workers
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        let completion = fixture.workers.recv_timeout(HANG_LIMIT).unwrap();
         assert!(matches!(
             completion,
             RuntimeMsg::CompactionComplete {
@@ -412,7 +403,7 @@ fn should_retain_live_objects_when_move_publication_acquires_conflicting_target_
     fixture
         .event_loop
         .launch_compaction(fixture.plan(&source, 0, 1))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     loop {
         fixture.progress();
         if held.entered.try_recv().is_ok() {

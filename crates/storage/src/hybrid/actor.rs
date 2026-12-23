@@ -62,6 +62,9 @@ pub struct StorageBudgetActor {
     write_capacity_wait: Option<WriteCapacity>,
     /// Compaction reservations indexed by their operation identity.
     compaction_reservations: HashMap<StorageReservationToken, CompactionReservation>,
+    /// Compactions that ended without proof that their staging is gone. Their
+    /// space stays charged until the next startup.
+    retained_compaction_reservations: HashSet<StorageReservationToken>,
     /// Free space compaction staging leaves available for WAL growth.
     compaction_wal_headroom: u64,
     /// Space ordinary writes leave available to seal, journal, and retire WAL.
@@ -97,6 +100,7 @@ impl StorageBudgetActor {
             flush_headroom_target: 0,
             write_capacity_wait: None,
             compaction_reservations: HashMap::new(),
+            retained_compaction_reservations: HashSet::new(),
             compaction_wal_headroom: 0,
             wal_control_headroom: 0,
             next_reservation_id: 1,
@@ -286,11 +290,12 @@ impl StorageBudgetActor {
         if missing <= reclaimable {
             return true;
         }
-        let free_after_flushes = self
-            .write_capacity_free()
-            .saturating_add(self.live_flush_sizes().fold(0_u64, u64::saturating_add));
+        let free_after_maintenance = self
+            .live_flush_sizes()
+            .chain(self.live_compaction_sizes())
+            .fold(self.write_capacity_free(), u64::saturating_add);
         self.write_capacity_required(capacity, 0)
-            .saturating_sub(free_after_flushes)
+            .saturating_sub(free_after_maintenance)
             <= reclaimable
     }
 
@@ -392,6 +397,14 @@ impl StorageBudgetActor {
                     && !self.retained_flush_reservations.contains(token)
             })
             .map(|(_, bytes)| *bytes)
+    }
+
+    /// Staging of the compactions that still run and will return it.
+    fn live_compaction_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.compaction_reservations
+            .iter()
+            .filter(|(token, _)| !self.retained_compaction_reservations.contains(token))
+            .map(|(_, reservation)| reservation.estimated_output_bytes)
     }
 
     fn flush_headroom_bytes(&self) -> u64 {
@@ -626,6 +639,7 @@ impl StorageBudgetActor {
             );
             return false;
         };
+        self.retained_compaction_reservations.remove(&token);
         let total_output: u64 = output_sizes.iter().sum();
         self.disk_state.compaction_reserve = self
             .disk_state
@@ -662,6 +676,7 @@ impl StorageBudgetActor {
             );
             return false;
         };
+        self.retained_compaction_reservations.remove(&token);
         let total_output: u64 = output_sizes.iter().sum();
         self.disk_state.compaction_reserve = self
             .disk_state
@@ -684,12 +699,21 @@ impl StorageBudgetActor {
             tracing::warn!(?token, "ignoring unmatched compaction reservation release");
             return false;
         };
+        self.retained_compaction_reservations.remove(&token);
         self.disk_state.compaction_reserve = self
             .disk_state
             .compaction_reserve
             .saturating_sub(reservation.estimated_output_bytes);
         self.check_watermarks();
         true
+    }
+
+    /// Keep the charge of a compaction that ended with staging it could not
+    /// prove removed. No write may wait for that space.
+    pub(crate) fn retain_failed_compaction(&mut self, token: StorageReservationToken) {
+        if self.compaction_reservations.contains_key(&token) {
+            self.retained_compaction_reservations.insert(token);
+        }
     }
 
     /// Complete a cloud upload
@@ -858,6 +882,53 @@ mod tests {
         actor.release_local_scratch_bytes(475);
         assert_eq!(actor.admit_write_wal(100, || 0), Ok(()));
         assert_eq!(actor.disk_state().total_committed(), 575);
+    }
+
+    #[test]
+    fn should_stall_only_while_compaction_capacity_can_be_reclaimed() {
+        // Arrange: only the running compaction holds what the write needs.
+        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
+        actor.enable_ephemeral_sst_cache(1_000);
+        actor.admit_local_scratch_bytes(400).unwrap();
+        let compaction = actor.reserve_compaction_staging_with_token(0).unwrap();
+        actor.grow_compaction_staging(compaction, 550).unwrap();
+
+        // Act
+        let never_fits = actor.admit_write_wal(601, || 0);
+        let waiting = actor.admit_write_wal(600, || 0);
+        let stalled = actor.write_capacity_stalled(|| Some(0));
+        actor.retain_failed_compaction(compaction);
+        let stalled_after_failed_cleanup = actor.write_capacity_stalled(|| Some(0));
+        let refused = actor.admit_write_wal(600, || 0);
+
+        // Assert: staging whose removal is unproven has no owner that can
+        // free it.
+        assert_eq!(never_fits, Err(ReservationResult::RejectNoSpace));
+        assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
+        assert!(stalled);
+        assert!(!stalled_after_failed_cleanup);
+        assert_eq!(refused, Err(ReservationResult::RejectNoSpace));
+        assert_eq!(actor.disk_state().total_committed(), 950);
+    }
+
+    #[test]
+    fn should_end_the_capacity_wait_when_compaction_returns_its_staging() {
+        // Arrange
+        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
+        actor.enable_ephemeral_sst_cache(1_000);
+        let compaction = actor.reserve_compaction_staging_with_token(900).unwrap();
+        let waiting = actor.admit_write_flush_headroom(300, || 0);
+
+        // Act
+        let stalled = actor.write_capacity_stalled(|| Some(0));
+        actor.abort_compaction_for(compaction);
+        let stalled_after_compaction = actor.write_capacity_stalled(|| Some(0));
+
+        // Assert
+        assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
+        assert!(stalled);
+        assert!(!stalled_after_compaction);
+        assert_eq!(actor.admit_write_flush_headroom(300, || 0), Ok(()));
     }
 
     #[test]

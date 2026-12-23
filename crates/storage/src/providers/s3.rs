@@ -11,12 +11,14 @@ use super::super::cloud::{
     CloudBackend, CloudExecutor, CloudRequest, CloudRequestOptions, CloudResponse, CloudSigner,
 };
 use super::super::cloud::{CloudCallback, CloudError, CloudEvent, CloudOutcome};
+use super::credential_cache::{Credential, CredentialCache};
 use super::rest::{
     conditional_range_request, current_unix_secs, finish_paged_list, map_response,
     object_metadata_from_response, split_request_timeout, ListPageParser, PagedList,
     ProviderDialect,
 };
 use super::xml::extract_xml_tag_values;
+use crate::cloud::redact::credential_request_error;
 #[cfg(test)]
 use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
@@ -32,7 +34,7 @@ use reqwest::Method;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -260,52 +262,28 @@ struct CachedAwsCredentials {
     expires_at: Option<u64>,
 }
 
-impl CachedAwsCredentials {
-    fn is_expired(&self) -> bool {
-        match self.expires_at {
-            Some(expiry) => {
-                let now = current_unix_secs();
-                now >= expiry.saturating_sub(300)
-            }
-            None => false,
-        }
+impl Credential for CachedAwsCredentials {
+    fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
 }
 
+#[derive(Clone)]
 struct DefaultAwsCredentialProvider {
     region: String,
-    cache: Arc<Mutex<Option<CachedAwsCredentials>>>,
+    cache: CredentialCache<CachedAwsCredentials>,
 }
 
 impl DefaultAwsCredentialProvider {
     fn new(region: String) -> Self {
         Self {
             region,
-            cache: Arc::new(Mutex::new(None)),
+            cache: CredentialCache::new(),
         }
     }
 
     fn resolve(&self) -> MidgeResult<AwsCredentials> {
-        {
-            let cache_guard = self
-                .cache
-                .lock()
-                .map_err(|_| MidgeError::Internal("aws credential cache mutex poisoned".into()))?;
-            if let Some(cached) = cache_guard.as_ref() {
-                if !cached.is_expired() {
-                    return Ok(cached.creds.clone());
-                }
-            }
-        }
-
-        let fresh = self.resolve_fresh()?;
-        let creds = fresh.creds.clone();
-        let mut cache_guard = self
-            .cache
-            .lock()
-            .map_err(|_| MidgeError::Internal("aws credential cache mutex poisoned".into()))?;
-        *cache_guard = Some(fresh);
-        Ok(creds)
+        Ok(self.cache.get(self, Self::resolve_fresh)?.creds)
     }
 
     fn resolve_fresh(&self) -> MidgeResult<CachedAwsCredentials> {
@@ -425,7 +403,7 @@ impl DefaultAwsCredentialProvider {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(body)
             .send()
-            .map_err(|e| MidgeError::Internal(format!("sts assume role call failed: {e}")))?;
+            .map_err(|e| credential_request_error("sts assume role call failed", e))?;
 
         if !resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
@@ -436,7 +414,7 @@ impl DefaultAwsCredentialProvider {
 
         let xml = resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read sts response: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read sts response", e))?;
 
         let access_key = required_temporary_credential_field(
             extract_xml_tag(&xml, "AccessKeyId")?,
@@ -490,7 +468,7 @@ impl DefaultAwsCredentialProvider {
 
         let resp = request
             .send()
-            .map_err(|e| MidgeError::Internal(format!("ecs credential fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("ecs credential fetch failed", e))?;
         if !resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "ecs credential endpoint returned {}",
@@ -499,7 +477,7 @@ impl DefaultAwsCredentialProvider {
         }
         let text = resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read ecs response: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read ecs response", e))?;
         self.parse_json_credentials(&text)
     }
 
@@ -521,16 +499,16 @@ impl DefaultAwsCredentialProvider {
             .put(token_url)
             .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
             .send()
-            .map_err(|error| MidgeError::Internal(format!("IMDSv2 token fetch failed: {error}")))?;
+            .map_err(|error| credential_request_error("IMDSv2 token fetch failed", error))?;
         if !token_response.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "IMDSv2 token endpoint returned {}; IMDSv1 fallback is not supported",
                 token_response.status()
             )));
         }
-        let token = token_response.text().map_err(|error| {
-            MidgeError::Internal(format!("failed to read IMDSv2 token: {error}"))
-        })?;
+        let token = token_response
+            .text()
+            .map_err(|error| credential_request_error("failed to read IMDSv2 token", error))?;
         let token = token.trim();
         if token.is_empty() {
             return Err(MidgeError::Internal(
@@ -544,7 +522,7 @@ impl DefaultAwsCredentialProvider {
             .header("X-aws-ec2-metadata-token", token);
         let role_resp = role_req
             .send()
-            .map_err(|e| MidgeError::Internal(format!("imds role name fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("imds role name fetch failed", e))?;
         if !role_resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "imds role name endpoint returned {}",
@@ -553,7 +531,7 @@ impl DefaultAwsCredentialProvider {
         }
         let role_name = role_resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read imds role name: {e}")))?
+            .map_err(|e| credential_request_error("failed to read imds role name", e))?
             .lines()
             .next()
             .unwrap_or_default()
@@ -571,7 +549,7 @@ impl DefaultAwsCredentialProvider {
             .header("X-aws-ec2-metadata-token", token);
         let creds_resp = creds_req
             .send()
-            .map_err(|e| MidgeError::Internal(format!("imds credential fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("imds credential fetch failed", e))?;
         if !creds_resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "imds credentials endpoint returned {}",
@@ -580,7 +558,7 @@ impl DefaultAwsCredentialProvider {
         }
         let text = creds_resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read imds credentials: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read imds credentials", e))?;
         self.parse_json_credentials(&text)
     }
 
@@ -2056,6 +2034,7 @@ mod tests {
     use crate::providers::test_support::{
         receive_list_result, spawn_recording_http_server, spawn_recording_http_server_with_status,
         spawn_scripted_http_response_server, spawn_scripted_http_server,
+        spawn_throttled_token_server,
     };
     use reqwest::Method;
     use std::ffi::OsString;
@@ -2223,6 +2202,38 @@ mod tests {
     }
 
     #[test]
+    fn should_keep_container_credential_path_out_of_errors_when_connection_fails() {
+        // Arrange: the path of a container credential URI identifies the task role.
+        let _env_guard = s3_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (origin, server) = crate::providers::test_support::spawn_disconnecting_http_server(b"");
+        let _environment = ScopedEnvironment::apply(&[
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", None),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                Some(format!("{origin}/v2/credentials/MADEUPID?id=MADEUPID")),
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", None),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", None),
+        ]);
+        let provider = DefaultAwsCredentialProvider::new("us-east-1".into());
+
+        // Act
+        let error = provider
+            .resolve_ecs_task_role()
+            .err()
+            .expect("the credential endpoint drops the connection")
+            .to_string();
+        server.join().expect("disconnecting server");
+
+        // Assert
+        assert!(!error.contains("MADEUPID"), "{error}");
+        assert!(error.contains("ecs credential fetch failed"), "{error}");
+        assert!(error.contains(&origin), "{error}");
+    }
+
+    #[test]
     fn should_reject_insecure_remote_container_credential_endpoint() {
         // Arrange
         let insecure_remote = "http://192.0.2.1/credentials";
@@ -2352,6 +2363,56 @@ mod tests {
             result,
             Err(MidgeError::InvalidArgument(message)) if message.contains("disabled")
         ));
+    }
+
+    #[test]
+    fn should_use_cached_aws_credentials_when_early_refresh_fails() {
+        // Arrange: the container credential endpoint throttles every request,
+        // and no earlier source of the default chain has credentials.
+        let _env_guard = s3_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = spawn_throttled_token_server();
+        let _environment = ScopedEnvironment::apply(&[
+            ("AWS_ACCESS_KEY_ID", None),
+            ("AWS_ACCESS_KEY", None),
+            ("AWS_SHARED_CREDENTIALS_FILE", Some("/nonexistent".into())),
+            ("AWS_CONFIG_FILE", Some("/nonexistent".into())),
+            ("AWS_ROLE_ARN", None),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", None),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", None),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                Some(server.endpoint.clone()),
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", None),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", None),
+        ]);
+        let credentials = |seconds| {
+            CredentialCache::with_current(Some(CachedAwsCredentials {
+                creds: AwsCredentials {
+                    access_key: "cached".into(),
+                    secret_key: "test-secret".into(),
+                    region: "us-east-1".into(),
+                    session_token: None,
+                },
+                expires_at: current_unix_secs().checked_add_signed(seconds),
+            }))
+        };
+        let mut provider = DefaultAwsCredentialProvider::new("us-east-1".into());
+
+        // Act: first credentials in their early refresh window, then expired ones.
+        provider.cache = credentials(200);
+        let early = provider.resolve().map(|creds| creds.access_key);
+        provider.cache.wait_for_refresh();
+        provider.cache = credentials(0);
+        let expired = provider.resolve().map(|creds| creds.access_key);
+
+        // Assert
+        assert_eq!(early.expect("the credentials are still valid"), "cached");
+        let error = expired.expect_err("expired credentials must not be used");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(server.finish(), 2);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod epoch_floor;
 pub(super) mod format_upgrade;
 mod format_upgrade_cloud;
 pub(super) mod lease_selection;
+pub(super) mod lost_wal;
 mod recovery;
 mod storage;
 mod storage_root;
@@ -32,6 +33,10 @@ struct StartupStoragePath {
     memory_mode: bool,
     /// Every database file is reached through this root (#808).
     root: Arc<dyn cntryl_midge_core::io::Fs>,
+    /// The directory had a FORMAT marker before this open wrote anything.
+    /// Without one it cannot hold residue of an earlier run, so startup
+    /// deletes nothing in it: the path may be a mistake (#1357).
+    held_database: bool,
 }
 
 struct StartupLease {
@@ -103,7 +108,8 @@ fn redact_endpoint_metadata(endpoint: &str) -> String {
         .split('/')
         .next()
         .unwrap_or(authority_and_path);
-    format!("{scheme}://{authority}")
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 #[cfg(test)]

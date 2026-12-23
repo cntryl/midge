@@ -134,6 +134,7 @@ impl EngineMetrics {
         &self,
         timeout: Duration,
     ) -> MidgeResult<RuntimeMetricsSnapshot> {
+        self.runtime_handle.lifecycle.ensure_not_closed()?;
         Self::validate_timeout(timeout)?;
         let response = self.runtime_handle.send_and_wait_timeout(
             RuntimeMsg::GetRuntimeMetrics {

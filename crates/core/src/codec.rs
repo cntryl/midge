@@ -335,6 +335,80 @@ pub fn compress_block_with_trailer(data: &[u8], policy: &CompressionPolicy) -> M
     Ok(Bytes::from(out))
 }
 
+/// A block whose checksum matched its bytes.
+///
+/// The size that a compressed block declares comes from the block itself, so
+/// it can only be trusted, and memory reserved for it, once the checksum has
+/// been verified. This type is the only way to that size.
+pub struct VerifiedBlock<'a> {
+    compressed: &'a [u8],
+    algo: CompressionAlgo,
+}
+
+impl<'a> VerifiedBlock<'a> {
+    /// Strip the trailer of `[compressed_data][algo:u8][crc32c:u32 LE]` and
+    /// check it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Corruption` when the trailer is truncated, the CRC does not
+    /// match, or the compression algorithm is unknown.
+    pub fn verify(block: &'a [u8]) -> MidgeResult<Self> {
+        if block.len() < BLOCK_TRAILER_SIZE {
+            return Err(crate::common::MidgeError::Corruption(
+                "block too small for trailer".into(),
+            ));
+        }
+
+        let data_plus_algo_len = block.len() - 4; // everything except CRC
+        let compressed_data_len = block.len() - BLOCK_TRAILER_SIZE;
+        let algo_byte = block[compressed_data_len];
+        let stored_crc = u32::from_le_bytes([
+            block[data_plus_algo_len],
+            block[data_plus_algo_len + 1],
+            block[data_plus_algo_len + 2],
+            block[data_plus_algo_len + 3],
+        ]);
+
+        // Verify CRC32C over compressed_data + algo byte
+        let computed_crc = crc32c::crc32c(&block[..data_plus_algo_len]);
+        if computed_crc != stored_crc {
+            return Err(crate::common::MidgeError::Corruption(format!(
+                "block CRC32C mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
+            )));
+        }
+
+        let algo = CompressionAlgo::from_u8(algo_byte).ok_or_else(|| {
+            crate::common::MidgeError::Corruption(format!(
+                "unknown compression algorithm code: {algo_byte}"
+            ))
+        })?;
+        Ok(Self {
+            compressed: &block[..compressed_data_len],
+            algo,
+        })
+    }
+
+    /// The most memory that decompressing the block allocates, so a caller can
+    /// reserve it first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the declared size is invalid or above the limit.
+    pub fn decompressed_size(&self) -> MidgeResult<usize> {
+        Ok(decompressed_len_hint(self.algo, self.compressed)?.reservation_limit)
+    }
+
+    /// Decompress the block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the compressed bytes cannot be decoded.
+    pub fn decompress(&self) -> MidgeResult<Bytes> {
+        decompress_block(self.compressed, self.algo)
+    }
+}
+
 /// Strip the block trailer, verify CRC32C, and decompress.
 ///
 /// Input layout: `[compressed_data][algo:u8][crc32c:u32 LE]`
@@ -344,59 +418,18 @@ pub fn compress_block_with_trailer(data: &[u8], policy: &CompressionPolicy) -> M
 /// Returns an error when the trailer is invalid, the CRC does not match, or
 /// decompression fails.
 pub fn decompress_block_with_trailer(block: &[u8]) -> MidgeResult<Bytes> {
-    if block.len() < BLOCK_TRAILER_SIZE {
-        return Err(crate::common::MidgeError::Corruption(
-            "block too small for trailer".into(),
-        ));
-    }
-
-    let data_plus_algo_len = block.len() - 4; // everything except CRC
-    let compressed_data_len = block.len() - BLOCK_TRAILER_SIZE;
-
-    // Extract trailer fields
-    let algo_byte = block[compressed_data_len];
-    let stored_crc = u32::from_le_bytes([
-        block[data_plus_algo_len],
-        block[data_plus_algo_len + 1],
-        block[data_plus_algo_len + 2],
-        block[data_plus_algo_len + 3],
-    ]);
-
-    // Verify CRC32C over compressed_data + algo byte
-    let computed_crc = crc32c::crc32c(&block[..data_plus_algo_len]);
-    if computed_crc != stored_crc {
-        return Err(crate::common::MidgeError::Corruption(format!(
-            "block CRC32C mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
-        )));
-    }
-
-    let algo = CompressionAlgo::from_u8(algo_byte).ok_or_else(|| {
-        crate::common::MidgeError::Corruption(format!(
-            "unknown compression algorithm code: {algo_byte}"
-        ))
-    })?;
-
-    decompress_block(&block[..compressed_data_len], algo)
+    VerifiedBlock::verify(block)?.decompress()
 }
 
-/// Return the maximum decoded allocation required by a checksummed block.
-/// Compaction uses this before decompression so its output buffer is reserved
-/// against the internal memory pool first.
+/// Return the maximum decoded allocation required by a checksummed block,
+/// after its checksum has been verified.
+///
+/// # Errors
+///
+/// Returns an error when the trailer is invalid, the CRC does not match, or
+/// the declared size is invalid.
 pub fn decompressed_size_with_trailer(block: &[u8]) -> MidgeResult<usize> {
-    if block.len() < BLOCK_TRAILER_SIZE {
-        return Err(crate::common::MidgeError::Corruption(
-            "block too small for trailer".into(),
-        ));
-    }
-    let compressed_data_len = block.len() - BLOCK_TRAILER_SIZE;
-    let algo = CompressionAlgo::from_u8(block[compressed_data_len]).ok_or_else(|| {
-        crate::common::MidgeError::Corruption(format!(
-            "unknown compression algorithm code: {}",
-            block[compressed_data_len]
-        ))
-    })?;
-    let compressed = &block[..compressed_data_len];
-    Ok(decompressed_len_hint(algo, compressed)?.reservation_limit)
+    VerifiedBlock::verify(block)?.decompressed_size()
 }
 
 /// Quick entropy check to detect if value is likely compressible.

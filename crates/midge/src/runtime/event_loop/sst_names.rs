@@ -142,8 +142,10 @@ impl EventLoop {
     /// Reserve the next flush block while no publication owns the control
     /// turn. Completion, rather than this journal append, admits its names.
     pub(super) fn prefetch_flush_sst_names_if_due(&mut self) {
+        let mirror = &mut self.actors.cloud_coordinator.metadata_mirror;
+        mirror.prefetch_waiting = false;
         if self.actors.cloud_coordinator.hybrid_storage.is_none()
-            || self.cloud_maintenance_control_blocked()
+            || self.optional_metadata_work_blocked()
             || self.compaction_compute_owned()
             || !self.state.sst_names.reservation_retry.is_ready()
         {
@@ -161,6 +163,13 @@ impl EventLoop {
         let Some((cf_id, cursor, bound)) = candidate else {
             return;
         };
+        // Only one mirror runs at a time. Meeting it is no failure of the
+        // store, so nothing backs off: the next pass after it ends reserves.
+        let mirror = &mut self.actors.cloud_coordinator.metadata_mirror;
+        if mirror.is_running() {
+            mirror.prefetch_waiting = true;
+            return;
+        }
         // A prewarm must retain the current first usable name before its
         // journal raises next_sst_seqs. Otherwise the later flush would start
         // at that new durable bound and skip the entire prefetched block.
@@ -283,6 +292,13 @@ impl EventLoop {
             .unwrap_or(0);
         if sst_seq < reserved_through {
             return Ok(false);
+        }
+        // The mirror below could not start while another one runs. Refuse
+        // before the journal edit, or every attempt would append and sync one.
+        if self.actors.cloud_coordinator.metadata_mirror.is_running() {
+            return Err(cntryl_midge_core::common::MidgeError::Busy(
+                "SST filename reservation waits for the running metadata mirror".into(),
+            ));
         }
         // The mirror below publishes local metadata files; never publish
         // them while memory is known to be behind disk (#500). Reload first,

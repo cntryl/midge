@@ -15,6 +15,10 @@ pub(crate) struct EngineMemory {
     pub(crate) flush: ResourceBudget,
     pub(crate) compaction: ResourceBudget,
     pub(crate) reads: ResourceBudget,
+    /// Idle foreground memory lent to a read whose single file or block does
+    /// not fit the read pool. Lending stops while less than an eighth of the
+    /// foreground memory is free, so writers keep room to make progress.
+    pub(crate) read_overflow: ResourceBudget,
     memtables: ResourceBudget,
 }
 
@@ -30,7 +34,7 @@ impl EngineMemory {
                 .used()
                 .saturating_add(self.transaction_spill.used()),
             compaction_bytes: self.compaction.used(),
-            read_bytes: self.reads.used(),
+            read_bytes: self.reads.used().saturating_add(self.read_overflow.used()),
             wal_bytes: self.wal.used(),
             flush_bytes: self.flush.used(),
             memtable_bytes: self.memtables.used(),
@@ -58,6 +62,8 @@ impl EngineMemory {
             transaction_spill: foreground.child(foreground.limit()),
             compaction: foreground.child(options.compaction_memory_pool_size()),
             reads: foreground.child(options.block_cache_size()),
+            read_overflow: foreground
+                .child_with_parent_headroom(foreground.limit(), foreground.limit() / 8),
             memtables: foreground.child(foreground.limit()),
             // Ordinary work leaves a flush allowance idle. Large flush
             // publications can borrow idle capacity while protecting WAL.
@@ -75,6 +81,13 @@ impl EngineMemory {
             root,
             foreground,
         }
+    }
+
+    /// The most metadata one new SST should give its readers: a quarter of
+    /// the read memory for file metadata, which is itself a quarter of the
+    /// read pool. A reader needs about three times this while it opens.
+    pub(crate) fn reader_metadata_limit(&self) -> usize {
+        self.reads.limit() / 16
     }
 
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {

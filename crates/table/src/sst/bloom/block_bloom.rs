@@ -5,7 +5,7 @@
 //! metadata provides the coarse SST-level gate.
 
 use super::writer::{BloomFilterOps, BloomTestResult};
-use super::{BloomReader, BloomWriter};
+use super::BloomWriter;
 use cntryl_midge_core::common::MidgeResult;
 
 /// Container for block-level bloom filters
@@ -128,7 +128,7 @@ impl BlockBloomFilter {
                 .get(block_index + 1)
                 .and_then(|offset| usize::try_from(*offset).ok())
                 .unwrap_or(bloom_data.len());
-            BloomReader::deserialize(&bloom_data[start..end])?;
+            super::reader::BloomView::parse(&bloom_data[start..end])?;
         }
 
         Ok(Self {
@@ -136,6 +136,12 @@ impl BlockBloomFilter {
             offsets,
             bloom_data,
         })
+    }
+
+    /// Bytes that deserializing `encoded_len` bytes allocates and keeps.
+    #[must_use]
+    pub(crate) fn memory_bound(encoded_len: usize) -> usize {
+        std::mem::size_of::<Self>().saturating_add(encoded_len)
     }
 
     /// Bytes this filter keeps allocated while a reader retains it.

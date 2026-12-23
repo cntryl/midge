@@ -17,6 +17,9 @@ use std::time::Duration;
 pub struct WalAppendError {
     pub error: MidgeError,
     pub unchanged: bool,
+    /// The append timed out before it was queued, so the writer can take the
+    /// next one. Any other failure stops the writer.
+    pub refused: bool,
 }
 
 impl WalAppendError {
@@ -25,6 +28,7 @@ impl WalAppendError {
         Self {
             error,
             unchanged: false,
+            refused: false,
         }
     }
 
@@ -32,6 +36,18 @@ impl WalAppendError {
     pub fn unchanged(error: MidgeError) -> Self {
         Self {
             error,
+            unchanged: true,
+            refused: false,
+        }
+    }
+
+    /// An append that was not queued. After a timeout the caller can try again
+    /// and gets `Busy`. A writer without authority still has to stop.
+    #[must_use]
+    pub fn not_queued(error: MidgeError) -> Self {
+        Self {
+            refused: matches!(error, MidgeError::Timeout(_)),
+            error: cntryl_midge_core::common::error::refuse_unqueued_commit(error),
             unchanged: true,
         }
     }

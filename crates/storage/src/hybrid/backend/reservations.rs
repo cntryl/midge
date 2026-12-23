@@ -11,7 +11,7 @@ const WAL_APPEND_REFUSED: &str = "ephemeral local disk budget cannot admit WAL a
 fn write_capacity_error(result: actor::ReservationResult, operation: &str) -> MidgeError {
     if result == actor::ReservationResult::WaitForCloudUpload {
         MidgeError::WriteStall(format!(
-            "{operation}; waiting for local WAL or flush staging reclamation"
+            "{operation}; waiting for WAL, flush or compaction to free local disk space"
         ))
     } else {
         MidgeError::NoSpace(operation.into())
@@ -239,6 +239,11 @@ impl HybridStorage {
     /// Preserve the charge for failed scratch that lacks a confirmed unlink.
     pub fn retain_failed_flush(&self, token: actor::StorageReservationToken) {
         self.budget_actor.lock().retain_failed_flush(token);
+    }
+
+    /// Preserve the charge for compaction staging that lacks a confirmed unlink.
+    pub fn retain_failed_compaction(&self, token: actor::StorageReservationToken) {
+        self.budget_actor.lock().retain_failed_compaction(token);
     }
 
     /// Reserve compaction output space and return the token for its terminal

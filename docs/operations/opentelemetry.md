@@ -53,7 +53,8 @@ request that triggered it. A successful synchronous persistent write emits
 Admission delays emit `midge.write.stall.wait` with `midge.wait_ns`.
 Failed work records Error status and an
 `error.type` category. Attributes use numeric IDs, sizes, and bounded
-categories. The instrumentation excludes keys, values, storage paths, and
+categories. IDs, sizes, counts and `midge.wait_ns` are exported as 64-bit
+integers. The instrumentation excludes keys, values, storage paths, and
 credentials.
 
 ### Cloud upload links
@@ -123,5 +124,12 @@ manifest uploads do not have spans.
 - `midge.durability` uses `sync`, `buffered`, `best_effort`, `cloud_async`, or `cloud_strict`.
 - `midge.read.kind` uses `point` or `scan`, and `midge.cache.result` uses `hit` or `miss`.
 - `midge.stall.reason` uses `memory`, `compaction`, `cloud`, or `no_space`.
+- `midge.compaction.pending_bytes` is computed when the host collects, with or
+  without a write backpressure limit.
 - `midge.memory.pool` uses `memtable`, `block_cache`, or `write_buffer` when the pool exists.
 - `midge.cloud.direction` uses `upload` or `download`, and `midge.conflict.kind` uses `point` or `range`.
+- `midge.cloud.bytes` with `upload` counts the body bytes that the running engine
+  sends: WAL segments, SSTs, metadata and the WAL catalog. Each attempt counts,
+  also one that fails or is repeated, because it uses bandwidth too. The small
+  leader lease and metadata pointer records are not counted. `download` counts the
+  bytes of remote SST range reads.

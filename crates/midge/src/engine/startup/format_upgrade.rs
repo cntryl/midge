@@ -48,6 +48,7 @@ fn upgrade_local(opts: &crate::engine::OpenOptions, timeout: Duration) -> MidgeR
         db_path: path.clone(),
         memory_mode: false,
         root,
+        held_database: true,
     };
     let floor = StartupEpochFloor::discover_within(opts, &storage_path, &scope)?;
     let lease = StartupLease::acquire_within(opts, &storage_path, floor, &scope)?;
@@ -361,7 +362,8 @@ mod tests {
         // staging the new closure but before selecting its FORMAT marker.
         let directory = tempfile::tempdir()?;
         let opts = crate::OpenOptions::local(directory.path()).build()?;
-        let timeout = Duration::from_secs(5);
+        // Other failpoint tests can hold the gate for a while.
+        let timeout = Duration::from_mins(2);
         let write = |key: &[u8]| -> MidgeResult<()> {
             let mut engine = Engine::open(opts.clone())?;
             let cf = engine.get_column_family("default").expect("default family");

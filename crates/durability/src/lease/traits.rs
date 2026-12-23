@@ -630,7 +630,7 @@ pub trait PrimaryLease: Send + Sync {
 pub struct LeaderRecord {
     /// Monotonically increasing fencing token.
     pub epoch: u64,
-    /// Unique identity of the current holder (e.g. `pid@hostname`).
+    /// Identity of the current holder, for example `pid.instance.random@hostname`.
     pub holder_id: String,
     /// RFC-3339 timestamp when leadership was acquired.
     pub acquired_at: String,
@@ -1134,6 +1134,17 @@ pub trait LeaderStore: Send + Sync {
         Err(LeaseError::Internal(
             "leader store does not support lease release".to_string(),
         ))
+    }
+
+    /// As [`Self::release_leadership`], for a caller that cannot wait for the
+    /// store's own time limit. Stores without provider requests ignore it.
+    fn release_leadership_within(
+        &self,
+        holder_id: &str,
+        expected_epoch: u64,
+        _timeout: Duration,
+    ) -> Result<(), LeaseError> {
+        self.release_leadership(holder_id, expected_epoch)
     }
 
     /// Apply the lease takeover clock-skew allowance used by this store.

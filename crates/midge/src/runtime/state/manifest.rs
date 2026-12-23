@@ -202,16 +202,21 @@ impl RuntimeState {
         self.ensure_metadata_current()?;
         if !self.is_memory_mode() {
             let format_10 = self.manifest_store.uses_format_10();
-            if let Err(error) = cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                &self.fs, intents, format_10,
-            ) {
+            let saved = self.manifest_store.with_write_authority(|| {
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
+                    &self.fs, intents, format_10,
+                )
+            });
+            if let Err(error) = saved {
                 if format_10 {
                     self.fence_metadata_until_reloaded();
                 }
                 // The root carries the startup deadline: an expired budget is
                 // a timeout, not an internal failure of the save.
                 self.check_startup_scope("intent log save")?;
-                return Err(if format_10 {
+                let lost_authority =
+                    crate::runtime::actors::wal::WalActor::is_authority_failure(&error);
+                return Err(if format_10 || lost_authority {
                     error
                 } else {
                     cntryl_midge_core::common::MidgeError::Internal(error.to_string())

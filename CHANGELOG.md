@@ -11,6 +11,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Added
 
+- `MidgeError::Closed` says that an engine has stopped. An exhaustive `match` on
+  `MidgeError` needs an arm for it (#1370).
 - With the `otel` feature, `midge.cloud.upload` links to the commits whose
   records its WAL segment holds and reports their number in
   `midge.cloud.commits`. Links are limited to 128 per segment and 1024 retained
@@ -20,6 +22,227 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Dropping a column family on a cloud database no longer blocks all flushes when
+  the family still has a queued flush. Before, `drop_column_family` returned
+  `OutcomeUnknown` and flushes of every family timed out until shutdown,
+  although the store was healthy. While a drop waits, no new compaction starts
+  (#1329).
+- Flushes of several column families that wait for a file name no longer keep
+  the engine busy. Before, two of them wrote and synced a manifest journal edit
+  on every pass of the event loop until the running metadata publication ended.
+  They now wait for it without any work (#1347).
+- A file-name reservation that meets a running metadata publication no longer
+  counts as a store failure. Before, the next flush without a reserved name
+  could wait from one up to 10 seconds on a healthy store, most often the first
+  flush of a new column family (#1358).
+- An idle engine no longer uses a full CPU core when a cloud write-ahead log
+  segment cannot be closed yet, because the log is fenced or because an older
+  segment still waits for its upload retry. The segment is closed as soon as the
+  older upload is accepted (#1350).
+- When closing a cloud write-ahead log segment fails halfway, the engine now
+  logs the error and waits for the retry delay. Before, it tried again at once
+  and without a log line, and kept syncing the same segment (#1351).
+- After a failed sync or a lost writer lease, the engine no longer tries the
+  refused write-ahead log sync again and again. Waiting commits still get their
+  error, and shutdown still reports the data that was not synced (#1352).
+- A `cloud_strict` commit that only asserts values, and `wait_cloud_durable`, no
+  longer fail with an internal error when the newest commit used `best_effort`.
+  If the column family still holds `best_effort` commits that are not flushed,
+  the assertion-only commit returns the retryable `Busy`: flush the family, then
+  retry. A wait for a sequence that no commit has reached returns `false`
+  (#1353).
+- `wait_cloud_durable` no longer reports a `best_effort` commit as durable while
+  it is only in memory. It returns `true` for such a commit after the flush that
+  covers it is published. `cloud_durable_sequence` counts write-ahead log
+  records only, and its documentation now says so (#1354).
+- A failed background compaction no longer starts again at once. Before, a store
+  outage could make the same compaction run and upload many times without a
+  delay. Each failure now holds back only its own column family, for up to 1
+  second at first and up to 30 seconds after repeated failures (#1346).
+- A column family whose repair always fails no longer stops compaction of the
+  others. Before, the repair was picked again on every turn (#1348).
+- `compact_all` on a local database no longer reports success too early when a
+  column family is dropped at the same time. The drop goes first, then the
+  compaction continues (#1349).
+- Compaction can no longer remove old versions that a transaction still reads
+  when that transaction starts at the same moment (#1360).
+- `midge.compaction.pending_bytes` and `estimated_pending_compaction_bytes` now
+  show the real value. Before, they were always 0 unless a limit for pending
+  compaction was configured (#1383).
+- `midge.cloud.bytes` now counts all uploads: SSTs, metadata and the WAL catalog
+  as well as WAL segments. Each attempt counts, also a failed one. The small
+  leader lease and metadata pointer records are not counted (#1384).
+- A commit that needs a check (`insert`, `AbortOnWriteConflict` or
+  `assert_value`) can use all the memory its transaction was admitted for.
+  Before, such a commit was refused with `ResourceLimit` above 8 MiB once its
+  column family had an SST file, although the same commit without a check worked
+  (#1330).
+- A commit gives its transaction memory back before its caller gets the answer. A caller that committed large
+  transactions one after another could have the next one refused with `ResourceLimit` (#1330).
+- A commit above 16 MiB waits its turn while an earlier commit or a segment seal is under way. Before, it was refused
+  with `WriteStall`, although its transaction had already paid for the memory (#1372).
+- A spilled commit now finishes while other writes go on. Before, every write in
+  any column family made its check start again, so under steady writes it could
+  run until it timed out. Now only a write to the families it checks does that,
+  and a commit with nothing to check does not wait for a check at all. After
+  three restarts, new writes to those families wait until the commit is done.
+  This also applies to large commits that stay in memory (#1331).
+- A commit whose check had to start again is no longer refused because of its
+  own memory. Before, a commit that used more than half of the check budget
+  returned `ResourceLimit` after a restart (#1336).
+- A transaction larger than 64 MiB commits however much memory transactions may
+  use. Before, one that fit into the transaction memory pool was refused at
+  commit, while a smaller pool let it through. It now moves to spill files when
+  it outgrows one write-ahead log record. An entry too large for a record of its
+  own is refused with `ResourceLimit` before anything is written; before, it
+  stopped the writer until the database was reopened (#1363).
+- A commit that times out before anything is queued for the write-ahead log, for
+  example while a lease renewal holds the writer lock, returns `Busy` and can be
+  retried. Before, it returned `Timeout` and every later write failed until the
+  database was reopened. A timeout after that point still stops the writer
+  (#1337).
+- One refused write no longer slows down every later commit in an in-memory
+  database. Before, each commit then searched the whole memtable for old
+  versions, even when there were none (#1359).
+- A storage verification or a backup that timed out no longer blocks later
+  writes. Before, its request could still run after the caller had given up, and
+  then every write, flush and shutdown was refused or timed out until the
+  database was reopened (#1333).
+- Deleting an old cloud file no longer stops reads and commits while the store
+  answers slowly. Before, the engine waited for the whole check and deletion of
+  the file each time it had to save its metadata. The file is now checked in the
+  background, and saving metadata goes first (#1334).
+- Large cloud files that are no longer needed are now deleted also when reading
+  them back for the check takes longer than the storage timeout. Before, the
+  check started from the beginning each time and never finished, so the file
+  stayed in the store. The timeout now applies to each request, and the check
+  continues where it stopped (#1335).
+- `shutdown` now returns an error on every call after an internal panic of the
+  engine. Before, it could report success although the last commits had not
+  reached the cloud (#1345).
+- A database opens again after a column family was dropped whose file move had
+  failed before, for example on a full disk. Before, the leftover record of the
+  move made every later open fail with `Corruption`, also with
+  `RecoveryPolicy::Salvage`. A database that is already in this state opens
+  without repair, and nothing of the dropped family comes back (#1332).
+- An engine that lost its lease can no longer write database metadata. Before,
+  an engine that stalled between its lease check and the write could add a
+  record to a manifest journal that its successor already used, and the database
+  could then not be opened again. All metadata writes on disk now hold the lease
+  lock (#1374).
+- A power loss while the engine appends to the intent log no longer blocks a
+  strict open. The disk can lose one page in the middle of that last, never
+  acknowledged append. Before, this was reported as corruption. Any other damage
+  still is (#1338).
+- A salvage open repairs a damaged intent log. Before, the engine opened, but
+  every flush failed and a strict open stayed impossible. The damaged log is
+  kept as `intent_log.json.corrupt.<millis>` (#1339).
+- A power loss during the first metadata write after a checkpoint no longer
+  blocks a strict open, if the checkpoint holds every acknowledged change
+  (#1355).
+- The engine warns before the metadata of a cloud database gets too large to
+  publish. The documentation promised 64 MiB, but the real limit depends on the
+  memory budget and is at most 8 MiB under FORMAT 10 and 16 MiB under FORMAT 9.
+  The performance tuning guide now lists the limits (#1356).
+- An open no longer deletes files that Midge did not write. Before, it removed
+  every `*.tmp` file and the folders `cloud_recovery` and `txn` from the given
+  directory, even if that directory never held a database (#1357).
+- A salvage that was interrupted can be repeated. Before, a crash after salvage
+  shortened a damaged write-ahead log segment and before it recorded that could
+  make every later salvage fail, and a strict open could accept the shortened
+  segment without its lost rows (#1341).
+- Salvage keeps the undamaged start of a sealed write-ahead log segment that is
+  shorter than it should be. Before, it set the whole segment aside, so a
+  repeated salvage could keep fewer rows than the first one (#1342).
+- Salvage of a cloud database copies a damaged write-ahead log segment before it
+  records where to cut it. Before, if the copy could not be made, the next open
+  cut the segment anyway and the damaged part was lost (#1343).
+- Cleanup of old write-ahead log segments in the store keeps the segments that
+  salvage set aside. Before, a later writer could delete them. The publication
+  catalog of a salvaged database has a new field, `set_aside`, and older
+  versions refuse to open such a catalog (#1344).
+- A strict open refuses a local database that was used before but whose
+  write-ahead log is missing, and `midge verify` reports it. Before, the
+  database opened as healthy without the rows that were only in the log. To go
+  on without the log, open the database once with `RecoveryPolicy::Salvage`
+  (#1340).
+- A value of several MiB that was committed and flushed can be read again.
+  Before, reading it could fail with `ResourceLimit` for good, because its
+  stored and its decoded form together did not fit the read pool. A read now
+  drops cached blocks and then uses idle engine memory, within the memory budget
+  (#1380).
+- Large values stay readable when the block cache is full. Before, cached blocks
+  took the memory that the read needed, and were not dropped for it (#1381).
+- Compaction of many small entries no longer writes files that cannot be read.
+  Before, the filter of such a file could exceed the memory for file metadata,
+  and every read of its keys failed with `ResourceLimit`. Compaction now starts
+  a new file earlier. Existing files with a large filter can be read too, with
+  more block reads for each lookup (#1378).
+- Many range deletes in one flush no longer make the other keys of that file
+  unreadable, and such files can be compacted. A memtable with many range
+  deletes is now flushed earlier (#1379).
+- A read no longer waits forever when other work fills a shared memory budget
+  while an SST has to be opened. It continues, or fails with `ResourceLimit`
+  (#1364).
+- Concurrent reads of many SSTs no longer fail with `ResourceLimit` while unused
+  open files could be closed to make room (#1365).
+- A damaged SST block that claims a huge size is reported as `Corruption`.
+  Before, the read could fail with `ResourceLimit`, which looks like a passing
+  problem (#1366).
+- The API guide states the entry size limit of the current SST format. For a
+  three-byte key the largest value is 67,108,830 bytes (#1368).
+- `OpenOptions::block_size()` and the documentation of `Goal` state the block
+  size that is really written, 64 KiB for every goal. Before, they promised 16
+  to 128 KiB. The files do not change (#1371).
+- A large transaction no longer stops all cloud uploads. Before, a write-ahead
+  log segment that needed more upload memory than `wal_upload_memory_bytes`
+  allows was never uploaded, no later segment was published, and strict commits
+  reported an unknown outcome. Such a segment is now sent in parts, or alone
+  when the store takes only whole objects. A database that was stuck this way
+  catches up when it is reopened (#1372).
+- A strict cloud commit no longer reports an unknown outcome because earlier
+  uploads still use the upload memory. It waits for them, up to its own deadline
+  (#1373).
+- A cloud write that only has to wait for a running compaction to free local
+  disk space gets the retryable `WriteStall` instead of `NoSpace`, and
+  `wait_for_write_stall_clear` waits for that compaction (#1382).
+- A second container can no longer take over a local database that is in use.
+  Before, two containers with the same process ID and hostname had the same
+  holder ID, and the second one took the lease of the first at once. The holder
+  ID now has a random part. After a crash, a container that restarts with the
+  same process ID now has to wait until the lease expires, by default 45
+  seconds. A clean shutdown still frees the database at once (#1375).
+- A writer on a local database keeps running when its lease renewal meets
+  another lease operation, for example the late cleanup of an older writer.
+  Before, that stopped all writes until the database was reopened. The renewal
+  is now tried again while the lease is valid (#1376).
+- An open without a time limit that fails after it took the lease now releases
+  it, so a retry works at once. Before, the retry had to wait until the lease
+  expired (#1367).
+- `build()` rejects a `lease_ttl` under 250 milliseconds for local and in-memory
+  databases. Before, it accepted values that expired before the first renewal,
+  and every write failed (#1369).
+- `build()` rejects a `storage_io_timeout` over `u64::MAX` milliseconds. Before,
+  the open failed later with a misleading lease error (#1377).
+- Calls on a stopped engine return `MidgeError::Closed`, which does not advise a
+  retry. Before, they returned `Busy`, so a thread that polled metrics could
+  retry forever. While a shutdown is still running, calls return `Busy` as
+  before (#1370).
+- Numeric span attributes, for example `midge.batch.bytes`, are exported as
+  numbers. Before, they were strings, so a trace backend could not sum or
+  compare them. A host that filters on the string form has to change its filter
+  (#1286).
+- Errors, logs and `Debug` output no longer contain the query of a request URL.
+  Before, a failed connection to Azure put the SAS token into the error text and
+  the log. Requests for tokens and credentials name only the server.
+- Requests with a GCS HMAC key are signed correctly. Before, Midge decoded the
+  secret first, so a secret as Google issues it gave a wrong signature (#1361).
+- A short outage of the token endpoint no longer fails cloud requests and lease
+  renewals while the current token is still valid. Midge now refreshes tokens in
+  the background during their last five minutes and tries again after 30 seconds
+  if that fails. This covers Azure, GCS and the default AWS credentials (#1362).
+- A large upload is retried when S3 reports a temporary error with status 200.
+  Before, the whole flush or compaction attempt was lost (#1385).
 - Cleaning up old write-ahead log segments in the store no longer blocks a
   finished flush or compaction. Before, a cleanup that kept failing was started
   again at once, so a `compact_all` could time out and other compactions could

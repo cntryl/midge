@@ -5,7 +5,8 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_durability::lease::PrimaryLease as _;
 
-const WAIT: Duration = Duration::from_secs(3);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const WAIT: Duration = Duration::from_mins(2);
 const MANUAL_ID: u64 = 96_001;
 
 struct NotificationFixture {
@@ -29,7 +30,7 @@ impl NotificationFixture {
     fn new(cloud: bool) -> MidgeResult<Self> {
         let (mut el, worker) = if cloud {
             let (mut el, worker, _) = cloud_debt(1)?;
-            el.drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
+            el.drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
             (el, worker)
         } else {
             local_debt()?
@@ -141,14 +142,27 @@ impl NotificationFixture {
         if settles {
             self.assert_settled();
         }
-        let deadline = OperationDeadline::from_budget(WAIT);
+        let deadline = OperationDeadline::unbounded();
         self.el.drain_metadata_mirror_within(&deadline)?;
         let lock = &self.el.publication.metadata_publication_lock;
-        let _cut = lock.capture_control_cut(
-            &self.el.state.fs,
-            self.el.authority.fencing.writer_epoch,
-            &deadline,
-        )?;
+        // A metadata worker can still have the lock, so try again like the
+        // event loop does.
+        let give_up = Instant::now() + WAIT;
+        let _cut = loop {
+            match lock.capture_control_cut(
+                &self.el.state.fs,
+                self.el.authority.fencing.writer_epoch,
+                &deadline,
+            ) {
+                Err(error)
+                    if crate::runtime::MetadataPublicationLock::is_capture_turn_taken(&error) =>
+                {
+                    assert!(Instant::now() < give_up, "the lock never became free");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                captured => break captured?,
+            }
+        };
         assert!(lock.pending_captures() > 0);
         assert!(self.el.actors.gc_actor.hold_before_sst_delete.is_none());
         release.send(()).expect("release scheduled SST delete");
@@ -179,7 +193,7 @@ impl NotificationFixture {
 
     fn settle_retirement(&mut self, inputs: &[String]) -> MidgeResult<()> {
         // Only a committed covering mirror releases the admitted cuts.
-        let deadline = OperationDeadline::from_budget(WAIT);
+        let deadline = OperationDeadline::unbounded();
         self.el
             .mirror_metadata_after_local_commit_within("cover retained input cuts", &deadline)?;
         self.el.drain_metadata_mirror_within(&deadline)?;

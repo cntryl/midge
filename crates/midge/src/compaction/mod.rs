@@ -9,6 +9,8 @@ mod fragment_tests;
 #[cfg(test)]
 mod grandparent_tests;
 #[cfg(test)]
+mod reader_metadata_tests;
+#[cfg(test)]
 mod ttl_gc_tests;
 
 pub(crate) use config::{

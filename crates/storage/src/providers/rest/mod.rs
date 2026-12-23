@@ -335,7 +335,12 @@ pub(super) fn split_request_timeout(
 }
 
 /// Current Unix time in whole seconds, or zero if the clock is before the epoch.
-#[cfg(any(feature = "cloud-aws", feature = "cloud-oci", feature = "cloud-gcp"))]
+#[cfg(any(
+    feature = "cloud-aws",
+    feature = "cloud-oci",
+    feature = "cloud-azure",
+    feature = "cloud-gcp"
+))]
 pub(super) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

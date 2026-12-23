@@ -704,6 +704,9 @@ struct PartitionRoller<'a> {
         cntryl_midge_core::common::resource_budget::ResourceReservation,
     )>,
     partition_point_count: usize,
+    /// Encoded bytes of the range tombstones that the previous partition
+    /// handed over. Another roll would hand them over again.
+    carried_tombstone_bytes: usize,
 }
 
 impl<'a> PartitionRoller<'a> {
@@ -725,6 +728,7 @@ impl<'a> PartitionRoller<'a> {
             writer: Some(sst_factory.create_for_compaction(budget.clone())?),
             partition_lower_bound: None,
             partition_point_count: 0,
+            carried_tombstone_bytes: 0,
         })
     }
 
@@ -774,14 +778,14 @@ impl<'a> PartitionRoller<'a> {
             .estimated_size_bytes()
             .saturating_add(partition_tombstone_bytes);
         let soft_roll = allow_soft_roll
-            && soft_roll_due(
+            && (soft_roll_due(
                 selected_version.is_some(),
                 self.partition_point_count,
                 partition_size,
                 partition_tombstone_bytes,
                 tombstones.has_partition_tombstones(),
                 self.target_sst_size,
-            );
+            ) || self.reader_metadata_roll_due(partition_tombstone_bytes));
         let hard_roll = if let Some(limit) = self.staging.output_size_limit {
             let mut bound = prospective_partition_size(
                 self.writer(),
@@ -807,6 +811,27 @@ impl<'a> PartitionRoller<'a> {
             false
         };
         Ok(soft_roll || hard_roll)
+    }
+
+    /// Whether the current file already gives its readers as much metadata as
+    /// their memory should hold for one file. Many small entries or many range
+    /// tombstones reach this long before the target size.
+    ///
+    /// Only what this partition added counts, and it must outweigh what was
+    /// carried in. Ranges that all overlap would otherwise be copied into a
+    /// new file at every key without making any file smaller.
+    fn reader_metadata_roll_due(&self, partition_tombstone_bytes: usize) -> bool {
+        // A reader keeps a tombstone decoded and in its lookup index.
+        const READER_COPIES: usize = 3;
+        let Some(limit) = self.sst_factory.reader_metadata_limit() else {
+            return false;
+        };
+        let carried = self.carried_tombstone_bytes.saturating_mul(READER_COPIES);
+        let added = partition_tombstone_bytes
+            .saturating_mul(READER_COPIES)
+            .saturating_sub(carried)
+            .saturating_add(self.writer().reader_metadata_bytes());
+        added >= limit.max(carried).max(1)
     }
 
     fn write_selected(&mut self, version: &CompactionVersion) -> MidgeResult<()> {
@@ -923,6 +948,7 @@ impl<'a> PartitionRoller<'a> {
         self.partition_point_count = 0;
         let pending = self.pending_tombstone_bound();
         tombstones.carry_live_tombstones(self.budget, pending)?;
+        self.carried_tombstone_bytes = tombstones.partition_encoded_bytes();
         Ok(())
     }
 

@@ -65,8 +65,9 @@ impl MetadataControlWork {
 }
 
 impl EventLoop {
-    /// `true` means the continuation is retained by the worker owner. Local-only
-    /// and deterministic inline fixtures complete in this turn and return false.
+    /// `true` means the continuation is retained: by the worker owner, or by the
+    /// pipeline until its capture gets the publication lock. Local-only and
+    /// deterministic inline fixtures complete in this turn and return false.
     pub(in crate::runtime::event_loop) fn start_metadata_mirror(
         &mut self,
         continuation: MirrorContinuation,
@@ -137,11 +138,25 @@ impl EventLoop {
         let source = if maintenance {
             publication_lock.abandoned_cut()
         } else {
-            Some(publication_lock.capture_control_cut(
+            match publication_lock.capture_control_cut(
                 &self.state.fs,
                 self.state.writer_epoch,
                 &deadline,
-            )?)
+            ) {
+                Ok(cut) => Some(cut),
+                Err(error)
+                    if crate::runtime::MetadataPublicationLock::is_capture_turn_taken(&error) =>
+                {
+                    self.actors.cloud_coordinator.metadata_mirror.waiting =
+                        Some(super::WaitingMirror {
+                            continuation,
+                            deadline,
+                            retry_at: std::time::Instant::now() + super::CAPTURE_RETRY_DELAY,
+                        });
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         };
         // Observation never reads these control bodies; publication uses the
         // immutable captured Fs rather than this live root.

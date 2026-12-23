@@ -3,6 +3,9 @@ use crate::runtime::RuntimeResponse;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use std::sync::Arc;
 
+/// Only ends a test that hangs. A slow machine does not reach it.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 struct ContendedFlush {
     el: EventLoop,
     memory: ResourceBudget,
@@ -12,7 +15,7 @@ struct ContendedFlush {
 }
 
 impl ContendedFlush {
-    fn new(timeout: Duration) -> MidgeResult<Self> {
+    fn new() -> MidgeResult<Self> {
         let mut el = crate::runtime::event_loop::tests::create_test_cloud_event_loop(
             cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
         )?;
@@ -36,7 +39,7 @@ impl ContendedFlush {
         ));
         el.prefetch_flush_sst_names_if_due();
         el.pipeline.inline_flush_worker = false;
-        el.routing.runtime_response_timeout = timeout;
+        el.routing.runtime_response_timeout = HANG_LIMIT;
         let memory = el
             .actors
             .cloud_coordinator
@@ -67,7 +70,7 @@ impl ContendedFlush {
             }],
         );
         el.schedule_next_flush_worker();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         while el.pipeline.pending_flush_mirrors.is_empty() {
             el.drain_flush_worker_results();
             assert!(
@@ -111,7 +114,7 @@ fn should_preserve_uploaded_flush_when_shared_capture_memory_is_temporarily_owne
 ) -> MidgeResult<()> {
     // Arrange: real build, upload and local edit have completed; only the
     // configured common maintenance pool prevents control-cut admission.
-    let mut fixture = ContendedFlush::new(Duration::from_secs(5))?;
+    let mut fixture = ContendedFlush::new()?;
     let accepted = fixture.el.pipeline.pending_flush_mirrors[0].task.deadline;
     let published = fixture.el.state.flush_metrics.publish_count;
     fixture.assert_local_bytes_retained()?;
@@ -146,7 +149,7 @@ fn should_preserve_uploaded_flush_when_shared_capture_memory_is_temporarily_owne
     );
     drop(fixture.held.take());
     fixture.retry_due();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     while fixture.el.state.immutable_flush_by_id(fixture.id).is_some() {
         fixture.el.drain_flush_worker_results();
         assert!(
@@ -158,7 +161,7 @@ fn should_preserve_uploaded_flush_when_shared_capture_memory_is_temporarily_owne
     // Assert: no SST re-upload or second publish phase was needed; the waiter
     // completes only after the real mirror, and every owner is released.
     assert!(matches!(
-        fixture.response.recv_timeout(Duration::from_secs(1)),
+        fixture.response.recv_timeout(HANG_LIMIT),
         Ok(RuntimeResponse::Ok { request_id: 91001 })
     ));
     assert_eq!(fixture.el.state.flush_metrics.publish_count, published);
@@ -169,19 +172,43 @@ fn should_preserve_uploaded_flush_when_shared_capture_memory_is_temporarily_owne
 }
 
 #[test]
+fn should_finish_a_pending_mirror_when_shutdown_starts_before_its_retry() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = ContendedFlush::new()?;
+    let published = fixture.el.state.flush_metrics.publish_count;
+    drop(fixture.held.take());
+    fixture.el.pipeline.pending_flush_mirrors[0].retry_at = Instant::now() + CAPTURE_RETRY_DELAY;
+    fixture.el.shutdown.shutting_down = true;
+
+    // Act
+    fixture
+        .el
+        .drain_shutdown_flush_pipeline_within(&OperationDeadline::from_budget(HANG_LIMIT))?;
+
+    // Assert
+    assert!(matches!(
+        fixture.response.recv_timeout(HANG_LIMIT),
+        Ok(RuntimeResponse::Ok { request_id: 91001 })
+    ));
+    assert_eq!(fixture.el.state.flush_metrics.publish_count, published);
+    assert!(fixture.el.pipeline.pending_flush_mirrors.is_empty());
+    assert!(fixture.el.state.immutable_flush_by_id(fixture.id).is_none());
+    Ok(())
+}
+
+#[test]
 fn should_expire_original_flush_mirror_deadline_without_resetting_queued_allowance(
 ) -> MidgeResult<()> {
     // Arrange
-    let mut fixture = ContendedFlush::new(Duration::from_secs(1))?;
-    let accepted = fixture.el.pipeline.pending_flush_mirrors[0].task.deadline;
-    // Act: a different default cannot extend this admitted operation.
-    fixture.el.routing.runtime_response_timeout = Duration::from_secs(30);
-    std::thread::sleep(accepted.remaining() + Duration::from_millis(1));
-    fixture.el.retry_flush_mirrors_if_due();
+    let mut fixture = ContendedFlush::new()?;
+    fixture.el.pipeline.pending_flush_mirrors[0].task.deadline =
+        OperationDeadline::from_budget(Duration::ZERO);
+    // Act: the default, which has not expired, cannot extend this operation.
+    fixture.retry_due();
     // Assert: timeout is terminal for the original caller, while the accepted
     // SST, local edit and immutable data survive for conservative recovery.
     assert!(matches!(
-        fixture.response.recv_timeout(Duration::from_secs(1)),
+        fixture.response.recv_timeout(HANG_LIMIT),
         Ok(RuntimeResponse::Error {
             error: crate::MidgeError::Timeout(_),
             ..
@@ -208,7 +235,7 @@ fn should_count_verified_flush_gate_parking_once_without_counting_capture_memory
 ) -> MidgeResult<()> {
     use crate::runtime::actors::flush::{FlushMirrorCompletion, FlushWorkerResult};
     // Arrange: capture contention has not consumed a local publication turn.
-    let mut fixture = ContendedFlush::new(Duration::from_secs(5))?;
+    let mut fixture = ContendedFlush::new()?;
     assert_eq!(
         fixture
             .el
@@ -229,7 +256,7 @@ fn should_count_verified_flush_gate_parking_once_without_counting_capture_memory
         .el
         .pipeline
         .flush_worker_result_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .unwrap();
     let FlushWorkerResult::Mirror(mirror) = &completion else {
         panic!("physical mirror result");
@@ -261,7 +288,7 @@ fn should_count_verified_flush_gate_parking_once_without_counting_capture_memory
     );
     assert!(fixture.response.try_recv().is_err());
     fixture.el.publication.publication_gate.release(&owner);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     while fixture.el.state.immutable_flush_by_id(fixture.id).is_some() {
         fixture.el.drain_flush_worker_results();
         assert!(
@@ -279,7 +306,7 @@ fn should_count_verified_flush_gate_parking_once_without_counting_capture_memory
         1
     );
     assert!(matches!(
-        fixture.response.recv_timeout(Duration::from_secs(1)),
+        fixture.response.recv_timeout(HANG_LIMIT),
         Ok(RuntimeResponse::Ok { request_id: 91001 })
     ));
     assert!(fixture.el.state.immutable_flush_by_id(fixture.id).is_none());

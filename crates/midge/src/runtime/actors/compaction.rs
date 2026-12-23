@@ -161,6 +161,8 @@ pub(crate) trait CompactionStorage: Send + Sync {
         output_sizes: &[u64],
     );
     fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
+    /// Keep the charge for staging whose removal is unproven.
+    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
     fn maintenance_memory(
         &self,
     ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget>;
@@ -257,6 +259,10 @@ impl CompactionStorage for cntryl_midge_storage::HybridStorage {
 
     fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
         self.compaction_aborted_with_token(token);
+    }
+
+    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
+        self.retain_failed_compaction(token);
     }
 
     fn maintenance_memory(
@@ -477,44 +483,9 @@ pub struct CompactionJobActor {
 }
 
 impl CompactionJobActor {
-    /// Conservative excess bytes in levels which can move to a deeper level.
-    /// This is an admission estimate, not a prediction of physical rewrite I/O.
-    pub(crate) fn estimated_pending_bytes<'a>(
-        &self,
-        files: impl IntoIterator<Item = &'a cntryl_midge_durability::metadata::FileMeta>,
-    ) -> u64 {
-        let mut levels = std::collections::BTreeMap::<(u32, u32), (u64, usize)>::new();
-        for file in files {
-            let entry = levels.entry((file.cf_id, file.level)).or_default();
-            entry.0 = entry.0.saturating_add(file.size_bytes);
-            entry.1 = entry.1.saturating_add(1);
-        }
-        let config = &self.compactor.config;
-        levels
-            .into_iter()
-            .fold(0_u64, |total, ((_, level), (bytes, count))| {
-                if usize::try_from(level).unwrap_or(usize::MAX)
-                    >= config.max_levels.saturating_sub(1)
-                {
-                    return total;
-                }
-                let excess = if level == 0 {
-                    if count >= config.l0_file_count_threshold
-                        || bytes > config.l0_compaction_threshold
-                    {
-                        bytes
-                    } else {
-                        0
-                    }
-                } else {
-                    bytes.saturating_sub(
-                        config
-                            .l1_target_size
-                            .saturating_mul(config.level_multiplier.saturating_pow(level - 1)),
-                    )
-                };
-                total.saturating_add(excess)
-            })
+    /// The level targets that decide when a compaction is due.
+    pub(crate) fn level_config(&self) -> &LeveledCompactionConfig {
+        &self.compactor.config
     }
 
     pub(crate) fn max_grandparent_overlap_bytes(&self) -> u64 {
@@ -844,6 +815,7 @@ impl CompactionJobActor {
                 ?token,
                 "retaining compaction staging allowance because scratch cleanup is unverified"
             );
+            hybrid.retain_staging(token);
         } else {
             self.settle_failed_compaction_reservation(hybrid, token);
         }
@@ -856,6 +828,7 @@ impl CompactionJobActor {
     ) {
         if hybrid.ephemeral_sst_cache_enabled() && !self.repair_scratch_cleanup_verified() {
             tracing::warn!(?token, "retaining compaction staging allowance because overlap-repair scratch cleanup is unverified");
+            hybrid.retain_staging(token);
             return;
         }
         if !hybrid.ephemeral_sst_cache_enabled() {
@@ -871,6 +844,7 @@ impl CompactionJobActor {
                 // An unreadable directory cannot prove cleanup. Leaving the
                 // token charged is a safe capacity leak until startup readback.
                 tracing::warn!(%error, ?token, "retaining compaction staging allowance because residue cannot be measured");
+                hybrid.retain_staging(token);
             }
         }
     }
@@ -1141,6 +1115,7 @@ impl CompactionJobActor {
                     ?token,
                     "retaining canceled compaction staging allowance after cleanup failure"
                 );
+                hybrid.retain_staging(token);
             } else {
                 self.settle_failed_compaction_reservation(hybrid.as_ref(), token);
             }
@@ -1202,25 +1177,28 @@ impl CompactionJobActor {
 
     /// Open a root span linked to the work that triggered this admission.
     fn open_span(&self, plan: &crate::compaction::CompactionPlan) -> tracing::Span {
-        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| tracing::info_span!(
-            parent: None,
-            "midge.compaction",
-            midge.compaction.job_id = tracing::field::Empty,
-            midge.column_family.id = plan.cf_id,
-            midge.compaction.target_level = plan.target_level,
-            midge.compaction.input_files = u64::try_from(plan.input_files.len()).unwrap_or(u64::MAX),
-            midge.compaction.bytes_read = tracing::field::Empty,
-            midge.compaction.bytes_written = tracing::field::Empty,
-            midge.compaction.trivial_move = tracing::field::Empty,
-            error.type = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        ));
+        use cntryl_midge_core::telemetry::spans::number;
+        let span = cntryl_midge_core::telemetry::CallerSpan::capture().linked_span(|| {
+            tracing::info_span!(
+                parent: None,
+                "midge.compaction",
+                midge.compaction.job_id = tracing::field::Empty,
+                midge.column_family.id = number(plan.cf_id),
+                midge.compaction.target_level = number(plan.target_level),
+                midge.compaction.input_files = number(plan.input_files.len()),
+                midge.compaction.bytes_read = tracing::field::Empty,
+                midge.compaction.bytes_written = tracing::field::Empty,
+                midge.compaction.trivial_move = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        });
         if !span.is_disabled() {
             let bytes_read = self
                 .active_input_metadata
                 .iter()
                 .fold(0_u64, |sum, file| sum.saturating_add(file.size_bytes));
-            span.record("midge.compaction.bytes_read", bytes_read);
+            span.record("midge.compaction.bytes_read", number(bytes_read));
         }
         span
     }
@@ -1537,7 +1515,10 @@ impl CompactionJobActor {
         let job_id = next_request_id()?;
         self.active_job_id = Some(job_id);
         let job_span = self.active_span.clone().unwrap_or_else(tracing::Span::none);
-        job_span.record("midge.compaction.job_id", job_id);
+        job_span.record(
+            "midge.compaction.job_id",
+            cntryl_midge_core::telemetry::spans::number(job_id),
+        );
 
         let pool = if let Some(pool) = &self.worker_pool {
             Arc::clone(pool)

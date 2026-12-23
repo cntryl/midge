@@ -113,6 +113,10 @@ const TXN_BATCH_RECORD_ENCODE_FIXED_LEN: usize = 1 + 4 + 8 + 1 + 1 + 1;
 // Every record also carries the mandatory key-length prefix, even for an empty key.
 const TXN_BATCH_RECORD_MIN_LEN: usize = TXN_BATCH_RECORD_ENCODE_FIXED_LEN + 4;
 
+/// What the record around a transaction batch adds to the batch payload: the
+/// prefix, then OP, `CF_ID`, SEQ, the `txn` KEY, VALUE, `TXN_ID` and COMPRESSION.
+const TXN_BATCH_OUTER_LEN: usize = PREFIX_LEN + TLV_HEADER_LEN * 7 + 1 + 4 + 8 + 3 + 8 + 1;
+
 fn corruption(msg: impl Into<String>) -> MidgeError {
     MidgeError::Corruption(msg.into())
 }
@@ -803,6 +807,65 @@ pub fn txn_batch_decoded_bound(payload_len: usize, op_count: usize) -> usize {
     payload_len
         .saturating_mul(2)
         .saturating_add(op_count.saturating_mul(slots))
+}
+
+/// Size of a transaction batch whose operations are still being staged.
+///
+/// A transaction that stays in memory is logged as one record. Its owner asks
+/// this before it keeps one more operation, so that a larger transaction can be
+/// logged as separate records instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxnBatchSize {
+    operations: usize,
+    encoded: usize,
+}
+
+impl TxnBatchSize {
+    /// This batch with one more operation.
+    #[must_use]
+    pub fn with_operation(
+        self,
+        key_len: usize,
+        value_len: Option<usize>,
+        range_end_len: Option<usize>,
+        expires: bool,
+    ) -> Self {
+        let field = |len: usize| len.saturating_add(4);
+        Self {
+            operations: self.operations.saturating_add(1),
+            encoded: self
+                .encoded
+                .saturating_add(TXN_BATCH_RECORD_ENCODE_FIXED_LEN)
+                .saturating_add(if expires { 8 } else { 0 })
+                .saturating_add(field(key_len))
+                .saturating_add(value_len.map_or(0, field))
+                .saturating_add(range_end_len.map_or(0, field)),
+        }
+    }
+
+    /// Whether the batch fits into one record even if nothing compresses.
+    #[must_use]
+    pub fn fits_one_record(self) -> bool {
+        self.record_len() <= crate::wal::frame::WAL_MAX_RECORD_LEN
+    }
+
+    /// Bytes replay needs for the batch: its frame or its decoded operations,
+    /// whichever is larger.
+    #[must_use]
+    pub fn replay_bound(self) -> usize {
+        let frame = self
+            .record_len()
+            .saturating_add(crate::wal::frame::WAL_FRAME_HEADER_LEN);
+        frame.max(txn_batch_decoded_bound(self.payload_len(), self.operations))
+    }
+
+    fn payload_len(self) -> usize {
+        TXN_BATCH_MIN_PREFIX_LEN.saturating_add(self.encoded)
+    }
+
+    fn record_len(self) -> usize {
+        self.payload_len().saturating_add(TXN_BATCH_OUTER_LEN)
+    }
 }
 
 /// Validate decoded batch allocation before materializing its operation vector.

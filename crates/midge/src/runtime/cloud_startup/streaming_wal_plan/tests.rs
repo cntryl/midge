@@ -2777,3 +2777,91 @@ fn should_reject_catalog_family_summary_when_payload_has_different_families() ->
     assert_eq!(std::fs::read(fixture.catalog_path())?, before);
     Ok(())
 }
+
+/// Whether any file of the fixture's local WAL directory still holds `bytes`.
+fn still_holds(fixture: &Fixture, bytes: &[u8]) -> MidgeResult<bool> {
+    for entry in std::fs::read_dir(fixture.directory.path().join("local/wal"))? {
+        if std::fs::read(entry?.path())? == bytes {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Three synced records with a flipped byte inside the second, which strict
+/// recovery refuses, and the salvage plan for them.
+fn planned_salvage() -> MidgeResult<(Fixture, Vec<u8>, StreamingCloudWalRecovery)> {
+    let mut fixture = Fixture::new()?;
+    let mut bytes = framed_wal(1, b"one");
+    let second_start = bytes.len();
+    bytes.extend(framed_wal(2, b"two"));
+    bytes.extend(framed_wal(3, b"three"));
+    bytes[second_start + 8] ^= 1;
+    let active = fixture.active(&bytes)?;
+    let written = std::fs::read(&active)?;
+    assert!(fixture.plan_only(RecoveryPolicy::Strict, limits()).is_err());
+    let recovered = fixture.plan_only(RecoveryPolicy::Salvage, limits())?;
+    Ok((fixture, written, recovered))
+}
+
+/// Reopen under each policy after `interrupt` stopped the planned salvage
+/// with the file still whole; name the policies that opened and left the
+/// original bytes nowhere.
+fn policies_destroying_original(
+    interrupt: impl Fn(&Fixture, &StreamingCloudWalRecovery) -> MidgeResult<()>,
+) -> MidgeResult<Vec<String>> {
+    let mut destroying = Vec::new();
+    for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
+        let (fixture, written, recovered) = planned_salvage()?;
+        interrupt(&fixture, &recovered)?;
+        assert!(still_holds(&fixture, &written)?, "nothing was cut yet");
+        let reopened = fixture.build(policy);
+        if !still_holds(&fixture, &written)? {
+            let salvage_mode = reopened.map(|recovered| recovered.plan.opened_in_salvage_mode);
+            destroying.push(format!("{policy:?}: salvage mode {salvage_mode:?}"));
+        }
+    }
+    Ok(destroying)
+}
+
+#[cfg(unix)]
+#[test]
+fn should_keep_original_wal_bytes_when_cloud_salvage_cannot_make_its_copy() -> MidgeResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Arrange: the ledger can be appended to, but no copy can be created.
+    let interrupt = |fixture: &Fixture, recovered: &StreamingCloudWalRecovery| {
+        let history = crate::runtime::cloud_startup::CacheHistory::Existing(fixture.history()?);
+        let wal = fixture.directory.path().join("local/wal");
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o555))?;
+        let interrupted = commit_as_startup(fixture, recovered, history);
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o755))?;
+        let error = interrupted.expect_err("the copy cannot be made");
+        assert!(error.to_string().contains("retain a copy"), "{error}");
+        Ok(())
+    };
+
+    // Act
+    let destroying = policies_destroying_original(interrupt)?;
+
+    // Assert
+    assert_eq!(destroying, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn should_keep_original_wal_bytes_when_cloud_salvage_dies_before_its_copy() -> MidgeResult<()> {
+    // Arrange: the process stops once the ledger recorded the cut.
+    let interrupt = |fixture: &Fixture, recovered: &StreamingCloudWalRecovery| {
+        let cut = recovered.plan.open_cut.expect("salvage cuts the segment");
+        fixture
+            .history()?
+            .prepare_open_cut(cut, recovered.plan.max_unreplayed_sequence)
+    };
+
+    // Act
+    let destroying = policies_destroying_original(interrupt)?;
+
+    // Assert
+    assert_eq!(destroying, Vec::<String>::new());
+    Ok(())
+}

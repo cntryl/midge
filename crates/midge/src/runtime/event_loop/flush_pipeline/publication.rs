@@ -4,6 +4,7 @@ use super::{
     ImmutableFlushPhase, Origin,
 };
 use crate::runtime::actors::flush::FlushMirrorPhase;
+use cntryl_midge_core::telemetry::spans::number;
 
 impl EventLoop {
     pub(super) fn runtime_fs_path(
@@ -229,8 +230,8 @@ impl EventLoop {
                     return true;
                 }
                 if let Some((frozen_at, span)) = frozen {
-                    span.record("midge.flush.bytes", delta.file_meta.size_bytes);
-                    span.record("midge.sst.files_written", 1_u64);
+                    span.record("midge.flush.bytes", number(delta.file_meta.size_bytes));
+                    span.record("midge.sst.files_written", 1_i64);
                     self.state
                         .diagnostics
                         .record(|m| m.record_flush_latency(frozen_at.elapsed()));

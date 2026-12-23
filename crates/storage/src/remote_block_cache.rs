@@ -9,8 +9,8 @@
 //! The cache is advisory. Each entry records the identity it was stored under
 //! and a CRC32C of its bytes; an entry that fails either check, is truncated
 //! or is missing is dropped and the read falls through to the provider with
-//! its identity precondition unchanged. The directory is disposable and is
-//! cleared on open. Its bytes come from a fixed share of the local storage
+//! its identity precondition unchanged. Cache files are cleared on open.
+//! Their bytes come from a fixed share of the local storage
 //! budget carved out before WAL, spill, flush and staging are admitted, so it
 //! can never consume space those need; within its share it evicts least
 //! recently used entries.
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Directory under the local root that holds cache entries.
-const CACHE_DIR: &str = "sst-cache";
+pub const CACHE_DIR: &str = "sst-cache";
 /// Fixed header bytes ahead of the identity: the payload CRC32C and the
 /// identity length, both little-endian `u32`.
 const FIXED_HEADER_BYTES: usize = 8;
@@ -116,15 +116,51 @@ impl std::fmt::Debug for RemoteBlockCache {
 }
 
 impl RemoteBlockCache {
-    /// Open an empty cache under `fs`, discarding whatever an earlier process
-    /// left behind: entries are keyed by object identity, but a disposable
-    /// directory is simpler to reason about than reconciling one.
+    /// Recognize the final and staged names produced by `path` and `write_entry`.
+    fn is_cache_file(name: &str) -> bool {
+        let hex = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 16
+                && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        let Some((key, suffix)) = name.split_once(".blk") else {
+            return false;
+        };
+        if !suffix.is_empty()
+            && !suffix
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .is_some_and(hex)
+        {
+            return false;
+        }
+        let mut fields = key.split('-');
+        fields.next().is_some_and(|s| s.len() == 8 && hex(s))
+            && fields.next().is_some_and(|s| s.len() == 16 && hex(s))
+            && fields.next().is_some_and(hex)
+            && fields.next().is_none()
+    }
+
+    /// A cache directory may predate the database. A later open must leave
+    /// those files alone even after startup has created the FORMAT marker.
     pub fn open(fs: Arc<dyn Fs>, budget_bytes: u64) -> FsResult<Self> {
         let dir = FsPath::new(CACHE_DIR);
         if fs.exists(&dir)? {
-            fs.remove_dir_all(&dir)?;
+            let entries = fs.list_dir(&dir)?;
+            if entries
+                .iter()
+                .any(|entry| entry.is_dir || !Self::is_cache_file(&entry.name))
+            {
+                return Err(FsError::Unsupported(
+                    "sst-cache contains unrelated files".into(),
+                ));
+            }
+            for entry in entries {
+                fs.remove_file(&FsPath::new(format!("{dir}/{}", entry.name)))?;
+            }
+        } else {
+            fs.create_dir_all(&dir)?;
         }
-        fs.create_dir_all(&dir)?;
         Ok(Self {
             fs,
             budget_bytes,

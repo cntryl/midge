@@ -1,7 +1,8 @@
 //! Count the catalog's allocating containers before decoding them. The first
 //! pass retains only fixed-size scalar fields and counters, never catalog rows.
 use super::{
-    CatalogDecodeError, CatalogEntry, VersionProbe, WalPublicationCatalog, FORMAT_VERSION,
+    CatalogDecodeError, CatalogEntry, SetAsideIds, VersionProbe, WalPublicationCatalog,
+    FORMAT_VERSION,
 };
 use crate::wal::format::ChainLink;
 use cntryl_midge_core::types::SharedGenerationId;
@@ -72,6 +73,12 @@ impl NestedAllocation for (u32, u64) {
     }
 }
 
+impl NestedAllocation for SetAsideIds {
+    fn nested_bytes(&self) -> usize {
+        0
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Facts {
@@ -121,6 +128,8 @@ struct Catalog {
     _seq_floor: u64,
     #[serde(rename = "retired_by")]
     _retired_by: SharedGenerationId,
+    #[serde(default)]
+    set_aside: Option<Counted<SetAsideIds>>,
     segments: Counted<Entry>,
 }
 
@@ -144,11 +153,17 @@ impl WalPublicationCatalog {
         Ok(counted
             .segments
             .bytes(std::mem::size_of::<CatalogEntry>())
+            .saturating_add(
+                counted
+                    .set_aside
+                    .map_or(0, |runs| runs.bytes(std::mem::size_of::<SetAsideIds>())),
+            )
             .saturating_add(4096))
     }
 
     /// What the decoded catalog holds: its row and family-frontier
-    /// capacities, plus fixed slack for its scalars.
+    /// capacities, plus fixed slack for its scalars and its set-aside runs,
+    /// which are few ([`super::MAX_SET_ASIDE_RUNS`]).
     #[must_use]
     pub fn retained_allocation_bytes(&self) -> usize {
         self.segments.iter().fold(

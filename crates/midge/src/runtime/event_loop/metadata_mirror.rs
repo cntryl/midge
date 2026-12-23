@@ -7,6 +7,7 @@ mod retention;
 mod tests;
 mod worker;
 
+#[derive(Clone)]
 pub(super) enum MirrorContinuation {
     Request { request_id: u64 },
     Auxiliary { context: String },
@@ -25,12 +26,28 @@ pub(super) struct MetadataMirrorJob {
     started: std::time::Instant,
 }
 
+/// An accepted mirror whose capture found the publication lock taken. Its
+/// capture runs on a later turn, so the event loop never waits for the lock.
+struct WaitingMirror {
+    continuation: MirrorContinuation,
+    deadline: OperationDeadline,
+    retry_at: std::time::Instant,
+}
+
+const CAPTURE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
 pub(super) struct MetadataMirrorPipeline {
     next_operation: u64,
     running: Option<MetadataMirrorJob>,
+    waiting: Option<WaitingMirror>,
     pub(super) pending_compactions:
         std::collections::VecDeque<(crate::compaction::CompactionPlan, Option<OperationDeadline>)>,
+    /// The flush that started the running name reservation. It fails with the
+    /// reservation. A flush that only waits for the mirror to end is not here.
     pub(super) pending_flush: Option<u64>,
+    /// A file-name prefetch found this pipeline running. The run loop takes
+    /// one more pass when the running mirror ends, so that it can start then.
+    pub(super) prefetch_waiting: bool,
     committed_ddl_pending: bool,
     retention_due: std::time::Instant,
     retention_interval: std::time::Duration,
@@ -47,8 +64,10 @@ impl Default for MetadataMirrorPipeline {
         Self {
             next_operation: 0,
             running: None,
+            waiting: None,
             pending_compactions: std::collections::VecDeque::default(),
             pending_flush: None,
+            prefetch_waiting: false,
             committed_ddl_pending: false,
             retention_due: std::time::Instant::now() + retention_interval,
             retention_interval,
@@ -60,8 +79,16 @@ impl Default for MetadataMirrorPipeline {
 }
 
 impl MetadataMirrorPipeline {
+    /// Whether a mirror is accepted and has no result yet.
     pub(super) fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.is_waiting()
+    }
+    /// Whether the accepted mirror has not captured its cut yet.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+    pub(super) fn has_ready_prefetch(&self) -> bool {
+        self.prefetch_waiting && !self.is_running()
     }
     pub(super) fn has_ready_result(&self) -> bool {
         self.running
@@ -386,7 +413,50 @@ impl EventLoop {
         }
     }
 
+    /// When the event loop has to look at the waiting mirror again.
+    pub(super) fn waiting_mirror_timeout(&self) -> Option<std::time::Duration> {
+        let waiting = self
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .waiting
+            .as_ref()?;
+        let expires = waiting.deadline.remaining();
+        if self.publication.publication_gate.is_active() {
+            return Some(expires);
+        }
+        let retry = waiting
+            .retry_at
+            .saturating_duration_since(std::time::Instant::now());
+        Some(retry.min(expires))
+    }
+
+    fn retry_waiting_mirror_if_due(&mut self) {
+        if self.waiting_mirror_timeout() != Some(std::time::Duration::ZERO) {
+            return;
+        }
+        let pipeline = &mut self.actors.cloud_coordinator.metadata_mirror;
+        let WaitingMirror {
+            continuation,
+            deadline,
+            ..
+        } = pipeline.waiting.take().expect("due metadata mirror");
+        let started = if deadline.is_expired() {
+            Err(MidgeError::Timeout(
+                "metadata cut capture waits for local turn".into(),
+            ))
+        } else {
+            self.start_metadata_mirror(continuation.clone(), deadline)
+        };
+        match started {
+            Ok(true) => {}
+            Ok(false) => self.finish_metadata_mirror(continuation, Ok(())),
+            Err(error) => self.finish_metadata_mirror(continuation, Err(error)),
+        }
+    }
+
     pub(super) fn reap_metadata_mirror(&mut self) {
+        self.retry_waiting_mirror_if_due();
         let identity = self
             .actors
             .cloud_coordinator
@@ -410,6 +480,11 @@ impl EventLoop {
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
         while self.actors.cloud_coordinator.metadata_mirror.is_running() {
+            if self.actors.cloud_coordinator.metadata_mirror.is_waiting() {
+                // Its capture needs the gate, which a finished prune worker
+                // holds until it is reaped.
+                self.reap_cloud_wal_prune_worker();
+            }
             self.reap_metadata_mirror();
             if !self.actors.cloud_coordinator.metadata_mirror.is_running() {
                 break;

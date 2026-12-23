@@ -4,6 +4,18 @@ use cntryl_midge_core::io::FsError;
 use std::time::Duration;
 
 #[test]
+fn should_log_only_the_endpoint_origin_when_it_carries_credentials() {
+    // Arrange
+    let endpoint = "https://user:MADEUP@acct.example:8443/box?sig=MADEUP#MADEUP";
+
+    // Act
+    let logged = super::redact_endpoint_metadata(endpoint);
+
+    // Assert
+    assert_eq!(logged, "https://acct.example:8443");
+}
+
+#[test]
 fn should_use_the_configured_maintenance_pool_on_format_10_reopen() -> MidgeResult<()> {
     use crate::MemoryBudget;
     use cntryl_midge_storage::cloud::MockCloudBackend;

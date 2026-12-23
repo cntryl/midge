@@ -66,6 +66,8 @@ mod proofs;
 mod publication;
 mod queues;
 mod reservations;
+mod upload_body;
+mod upload_intake;
 mod uploads;
 
 use proofs::PruneWorkerRegistry;
@@ -137,6 +139,8 @@ struct ObjectStores {
 /// The sender and worker must be closed together while the lease is held.
 struct WalUploadWorker {
     tx: Option<mpsc::SyncSender<UploadState>>,
+    /// Set before the join: uploads stop waiting for memory.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -342,6 +346,7 @@ impl HybridStorage {
             mpsc::sync_channel::<UploadState>(limits.worker_entries.max(1));
         let counters = cntryl_midge_core::telemetry::CounterSink::default();
         let verified_uploads = Arc::new(Mutex::new(HashMap::new()));
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (upload_worker_handles, upload_worker_failed) = Self::spawn_wal_upload_worker(
             &counters,
             wal_upload_rx,
@@ -354,6 +359,7 @@ impl HybridStorage {
                 memory: cntryl_midge_core::common::resource_budget::ResourceBudget::new(
                     limits.upload_memory_bytes,
                 ),
+                stopping: Arc::clone(&stopping),
             },
             &verified_uploads,
         );
@@ -373,6 +379,7 @@ impl HybridStorage {
             external_event_tx,
             wal_upload_worker: Mutex::new(WalUploadWorker {
                 tx: Some(wal_upload_tx),
+                stopping,
                 handles: upload_worker_handles,
             }),
             callback_timeout: limits.callback_timeout,
@@ -490,10 +497,14 @@ impl HybridStorage {
             })
     }
     /// Close upload admission and wait for every accepted WAL upload attempt.
+    /// An upload that still waits for memory fails instead of starting.
     /// The caller must retain the writer lease until this returns.
     pub fn shutdown_wal_upload_worker(&self) {
         let mut worker = self.wal_upload_worker.lock();
         worker.tx.take();
+        worker
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
         for handle in worker.handles.drain(..) {
             let start = Instant::now();
             match handle.join() {

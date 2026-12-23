@@ -208,6 +208,93 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
     Ok(())
 }
 
+#[test]
+fn should_export_sizes_as_numbers_when_a_commit_completes() -> MidgeResult<()> {
+    // Arrange
+    let (trace, dispatch) = TraceHost::new();
+    let _host = tracing::dispatcher::set_default(&dispatch);
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let cf = engine.get_column_family("default").expect("default").id();
+
+    // Act
+    put(&engine, cf, b"key", b"value".to_vec())?;
+    engine.shutdown(WAIT)?;
+
+    // Assert
+    let spans = trace.finished();
+    let commit = spans
+        .iter()
+        .find(|span| span.name == "midge.commit")
+        .expect("commit span");
+    let bytes = commit
+        .attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == "midge.batch.bytes")
+        .expect("batch size");
+    assert!(
+        matches!(bytes.value, opentelemetry::Value::I64(_)),
+        "{:?}",
+        bytes.value
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cloud-common")]
+#[test]
+fn should_export_every_numeric_attribute_as_a_number_when_work_completes() -> MidgeResult<()> {
+    // Arrange
+    let trace = traces();
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "numbers")
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let cf = engine.get_column_family("default").expect("default family");
+
+    // Act
+    for version in 1_u8..=3 {
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        tx.put(b"overlap".to_vec(), vec![version], None)?;
+        tx.commit(WriteOptions::cloud_strict())?;
+        engine.flush_cf(&cf)?;
+    }
+    engine.compact_all()?;
+    engine.shutdown(WAIT)?;
+
+    // Assert
+    let spans = trace.finished();
+    let attributes = || spans.iter().flat_map(|span| &span.attributes);
+    for name in [
+        "midge.batch.operations",
+        "midge.batch.bytes",
+        "midge.column_family.id",
+        "midge.flush.bytes",
+        "midge.sst.files_written",
+        "midge.compaction.job_id",
+        "midge.compaction.target_level",
+        "midge.compaction.input_files",
+        "midge.compaction.bytes_read",
+        "midge.compaction.bytes_written",
+        "midge.cloud.bytes",
+        "midge.cloud.commits",
+    ] {
+        assert!(
+            attributes().any(|kv| kv.key.as_str() == name),
+            "{name} is not exported"
+        );
+    }
+    let strings: Vec<_> = attributes()
+        .filter(|kv| matches!(&kv.value, opentelemetry::Value::String(text) if text.as_str().parse::<f64>().is_ok()))
+        .collect();
+    assert!(
+        strings.is_empty(),
+        "numbers exported as strings: {strings:?}"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeResult<()> {
@@ -982,4 +1069,100 @@ mod upload_links {
         }
         Ok(())
     }
+}
+
+#[test]
+fn should_export_compaction_debt_when_no_backpressure_limit_is_configured() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let host = MetricsHost::new();
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .goal(cntryl_midge::Goal::Economy)
+            .background_compaction(false)
+            .otel_meter(host.meter())
+            .build()?,
+    )?;
+
+    // Act: enough L0 files that a compaction is due.
+    seed_compaction(&engine)?;
+    seed_compaction(&engine)?;
+
+    // Assert
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    let exported: f64 = host
+        .points("midge.compaction.pending_bytes")
+        .iter()
+        .map(|point| point.value)
+        .sum();
+    assert!(
+        exported > 0.0 && metrics.estimated_pending_compaction_bytes > 0,
+        "{} SSTs wait for compaction, but the gauge is {exported} and the snapshot {}",
+        metrics.sst_count,
+        metrics.estimated_pending_compaction_bytes
+    );
+    engine.compact_all()?;
+    let cleared: Vec<f64> = host
+        .points("midge.compaction.pending_bytes")
+        .iter()
+        .map(|point| point.value)
+        .collect();
+    assert_eq!(cleared, [0.0], "the gauge follows the debt down again");
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.estimated_pending_compaction_bytes, 0);
+    Ok(())
+}
+
+#[cfg(feature = "cloud-common")]
+#[test]
+fn should_count_uploaded_sst_bytes_when_a_cloud_flush_completes() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let host = MetricsHost::new();
+    let engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "bytes")
+            .otel_meter(host.meter())
+            .build()?,
+    )?;
+    let uploaded = || -> f64 {
+        host.points("midge.cloud.bytes")
+            .iter()
+            .filter(|point| point.has("midge.cloud.direction", "upload"))
+            .map(|point| point.value)
+            .sum()
+    };
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let mut seed = 1_u64;
+    for row in 0..64_u32 {
+        let value: Vec<u8> = std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()
+        })
+        .take(2048)
+        .flatten()
+        .collect();
+        tx.put(row.to_be_bytes().to_vec(), value, None)?;
+    }
+    tx.commit(WriteOptions::cloud_strict())?;
+    let after_wal = uploaded();
+
+    // Act
+    engine.flush_cf(&engine.get_column_family("default").expect("default family"))?;
+
+    // Assert
+    let sst_bytes = engine.metrics().get_runtime_metrics()?.sst_bytes;
+    let after_flush = uploaded();
+    assert!(after_wal > 0.0, "control: WAL uploads are counted");
+    assert!(
+        sst_bytes > 1024 * 1024,
+        "control: the SST has {sst_bytes} bytes"
+    );
+    let sst_bytes = f64::from(u32::try_from(sst_bytes).expect("small test SST"));
+    assert!(
+        after_flush - after_wal > sst_bytes,
+        "an SST of {sst_bytes} bytes and its metadata were uploaded, but the upload counter went from {after_wal} to {after_flush}"
+    );
+    Ok(())
 }

@@ -336,6 +336,7 @@ fn complete_manifest_after_real_input_retirement(
             error: completion.result.as_ref().err().map(MidgeError::replay),
         };
         CompactionCoordinator::handle_publication_completion(&mut fixture.el, completion);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
         observer
             .join()
             .expect("join actual input retirement observation")?;
@@ -395,6 +396,7 @@ fn unsettled_change_case(phase: CompactionPublishPhase) -> MidgeResult<Unsettled
             break completion;
         }
         CompactionCoordinator::handle_publication_completion(&mut fixture.el, completion);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
     };
     let uploads_before = fixture.backend.inner.get_uploads();
     fixture.el.authority.fencing.ddl_authority_ambiguous = true;

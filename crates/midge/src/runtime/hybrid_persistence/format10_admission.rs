@@ -472,6 +472,7 @@ impl<'a> Format10AdmissionStore<'a> {
             .map_err(|error| AdmissionPutError::Timeout(error.to_string()))?
             .with_precondition(precondition);
         let (tx, rx) = mpsc::channel();
+        self.cloud.record_direct_upload(bytes.len());
         self.cloud
             .submit_write_receipt_request(request.clone(), bytes.to_vec(), tx);
         match rx.recv_timeout(request.remaining_timeout()) {

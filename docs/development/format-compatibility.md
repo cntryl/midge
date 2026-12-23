@@ -102,9 +102,13 @@ names its predecessor checksum and next sequence, retains a prefix of the prior
 intent set and records the replacement suffix. A torn final append retains the
 prior complete intent set (an all-zero tail, or an overrunning final length
 that neither hides a later complete valid frame nor verifies once corrected to
-end at EOF, counts as torn); a length that overruns EOF and hides a later
-complete valid frame or is the only damage to a final frame, an invalid
-complete frame, or a bad predecessor chain fails recovery. A subsequent append
+end at EOF, counts as torn). Writeback is per 4 KiB page, so a final append can
+also lose one page while the file already has its new length. A final frame that
+ends exactly at EOF and has such a page, zero up to the page boundary or EOF,
+counts as torn when the rest of its header is intact and no complete valid
+frame follows. A length that overruns EOF and hides a later complete valid
+frame or is the only damage to a final frame, any other invalid complete frame,
+or a bad predecessor chain fails recovery. A subsequent append
 first durably repairs any torn tail. At 1 MiB or 1,024 records the log
 atomically checkpoints its current intent set. Existing metadata filenames
 retain their historical `.json` suffix, but their contents are binary and there is no JSON fallback under FORMAT 9.
@@ -200,7 +204,13 @@ Epochs never fall and none passes the fencing epoch. `next_segment_id` passes
 the head and never falls, so retiring entries never loses the chain or hands
 out a published id again. Retirement removes only the oldest entries and moves
 the anchor; salvage removes only a suffix and raises `seq_floor` over what it
-set aside. A cloud object must be the sealed segment its entry names: the same
+set aside. From its first salvage on, the document also has `set_aside`, the
+segment ids that salvage dropped, as ascending runs of `first` (included) to
+`end` (excluded), at most 64. Cleanup keeps the objects of those ids. A
+document without the field but with a raised `seq_floor` was salvaged by an
+older build that did not name the ids, so the next writer names every id below
+`next_segment_id`. Builds that do not know the field refuse a document that has
+it. A cloud object must be the sealed segment its entry names: the same
 size and CRC32C, and a header and footer naming the entry's epoch, `prev` and
 `link`.
 
@@ -278,8 +288,8 @@ Compatibility tests verify the checked-in populated FORMAT 9/SST V5 fixture
 at `tests/fixtures/compatibility/v9_populated_v5_sst_db`. They
 also open a copy with strict recovery and read its persisted value across a
 shutdown and reopen. This fixture records new writer-produced SST bytes with
-their finalized size/CRC, binary key bounds and per-family frontiers, and omits the
-pre-ledger WAL.
+their finalized size/CRC, binary key bounds and per-family frontiers, and has an
+empty WAL with its ledger, as every closed FORMAT 9 database does.
 
 Repository tests retain and reject the FORMAT 9/SST V4 fixture under strict
 and salvage recovery. They also reject the populated FORMAT 8 and FORMAT 3/SST V4 fixtures, a prior FORMAT 2

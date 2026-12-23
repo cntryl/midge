@@ -87,7 +87,8 @@ pub(super) fn mutation_stripe(full_path: &Path) -> usize {
 /// Holds a mutation stripe. With failpoints compiled in it also stays on the
 /// failpoint gate's read side, entered before the stripe: a failpoint evaluated
 /// under the stripe must not wait on the gate while a failpoint test that holds
-/// the gate waits on the same stripe for an unrelated key.
+/// the gate waits on the same stripe for an unrelated key. Nor does the scope
+/// itself wait: a lease renewal is such a mutation.
 pub(super) struct MutationGuard {
     _stripe: parking_lot::MutexGuard<'static, ()>,
     #[cfg(feature = "failpoints")]
@@ -96,7 +97,7 @@ pub(super) struct MutationGuard {
 
 pub(super) fn mutation_lock(full_path: &Path) -> MutationGuard {
     #[cfg(feature = "failpoints")]
-    let failpoint_gate = cntryl_midge_core::failpoints::GateScope::enter();
+    let failpoint_gate = cntryl_midge_core::failpoints::GateScope::enter_or_pass();
     MutationGuard {
         _stripe: MUTATION_LOCKS[mutation_stripe(full_path)].lock(),
         #[cfg(feature = "failpoints")]

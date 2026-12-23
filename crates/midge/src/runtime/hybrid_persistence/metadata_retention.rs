@@ -170,7 +170,10 @@ pub(super) fn collect_after_commit(
     let io = BlockingCloud::new(context.cloud, context.deadline);
     let mut candidates = 0;
     for _ in 0..LIST_BUDGET {
-        if state.cursor >= cutoff || candidates >= CANDIDATE_BUDGET {
+        if state.cursor >= cutoff
+            || candidates >= CANDIDATE_BUDGET
+            || (candidates != 0 && context.publication_lock.capture_waits())
+        {
             break;
         }
         let ordinal = state.cursor;
@@ -191,6 +194,10 @@ pub(super) fn collect_after_commit(
                     .is_err()
             {
                 continue;
+            }
+            if candidates != 0 && context.publication_lock.capture_waits() {
+                // The next run lists this page again.
+                return;
             }
             candidates += 1;
             state.totals.probes += 1;

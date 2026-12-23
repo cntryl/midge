@@ -161,12 +161,15 @@ impl FsLeaderStore {
 
     /// Build the temp file name for CAS.
     ///
-    /// Includes PID, a per-process counter, and thread ID to ensure
-    /// uniqueness even when multiple threads/instances call concurrently.
+    /// The random part keeps it unique across processes too: two containers
+    /// can have the same process id, and the handoff mailbox is staged under
+    /// another lock than the leader record.
     fn temp_path() -> FsPath {
-        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        FsPath::new(format!(".midge_leader.{}.{}.tmp", std::process::id(), n))
+        FsPath::new(format!(
+            ".midge_leader.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ))
     }
 
     fn lock_contents(holder_id: &str, owner_token: &str, created_at: &str) -> String {
@@ -1183,6 +1186,8 @@ impl FsLeaderStore {
     ///
     /// Returns `Ok(())` if the record was refreshed, or an error if the
     /// current record does not match the expected holder/epoch.
+    /// `AcquisitionFailed` means only that another lease operation holds the
+    /// mutation lock: the record was neither read nor written.
     pub fn refresh_timestamp(
         &self,
         holder_id: &str,

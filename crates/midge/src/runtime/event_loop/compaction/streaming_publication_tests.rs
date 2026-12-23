@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 const LARGE_VALUE_BYTES: usize = 32 * 1024;
 const LARGE_ROW_COUNT: usize = 350;
-const UPLOAD_WAIT: Duration = Duration::from_secs(10);
-const SETTLE_WAIT: Duration = Duration::from_secs(30);
+const UPLOAD_WAIT: Duration = Duration::from_mins(2);
+const SETTLE_WAIT: Duration = Duration::from_mins(2);
 
 struct CorruptingMultipartBackend {
     inner: MockCloudBackend,
@@ -709,6 +709,10 @@ impl ExpiredRewrite {
         let completion = completed_rx
             .recv_timeout(SETTLE_WAIT)
             .expect("finished rewrite");
+        crate::runtime::event_loop::tests::wait_for_owned_compaction_ticket(
+            &event_loop,
+            std::time::Instant::now() + SETTLE_WAIT,
+        );
         let uploaded = backend.uploaded.lock()[0].0.clone();
         assert!(backend.holds(&uploaded));
         assert_ne!(local_sst_names(directory)?, initial_names);

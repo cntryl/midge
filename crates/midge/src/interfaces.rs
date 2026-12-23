@@ -86,7 +86,8 @@ pub trait EngineAdministration: EngineApi {
     /// Returns an error when cloud durability is unavailable.
     fn cloud_durable_sequence(&self) -> MidgeResult<u64>;
 
-    /// Wait for a sequence to become cloud durable.
+    /// Wait for a sequence to become cloud durable. A commit that skipped the
+    /// WAL does so with the published flush that covers it.
     ///
     /// # Errors
     /// Returns an error when the wait cannot be completed.

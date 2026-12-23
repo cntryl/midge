@@ -467,6 +467,7 @@ impl HybridStorage {
         let backend = self.cloud_backend_for_key(key);
         self.check_write_authority()
             .map_err(RemoteCasFailure::not_committed)?;
+        Self::record_upload(&self.counters, data.len());
         backend.submit_write_request(request, data, tx);
         match rx.recv_timeout(timeout) {
             Ok(StorageEvent::WriteComplete {

@@ -216,15 +216,31 @@ pub struct VerifiedWalPrefix {
 
 impl VerifiedWalPrefix {
     /// A complete inspection ending below the persisted sync floor has lost
-    /// acknowledged bytes even when its EOF falls exactly between frames.
+    /// acknowledged bytes even when its EOF falls exactly between frames. The
+    /// floor counts record bytes, so a footer does not reach it: on failure
+    /// the prefix ends with its last record.
     pub fn require_sync_floor(
-        self,
+        mut self,
         durable_bytes: Option<u64>,
     ) -> Result<Self, WalPrefixInspectionFailure> {
-        match validate_sync_floor(self.valid_bytes as u64, durable_bytes) {
+        let records_end = self.records_end();
+        match validate_sync_floor(records_end as u64, durable_bytes) {
             Ok(()) => Ok(self),
-            Err(error) => Err(wal_prefix_failure(self, error.into())),
+            Err(error) => {
+                self.valid_bytes = records_end;
+                Err(wal_prefix_failure(self, error.into()))
+            }
         }
+    }
+
+    /// Where the last verified record ends: before the footer, if there is
+    /// one.
+    fn records_end(&self) -> usize {
+        self.scan
+            .as_ref()
+            .and_then(|scan| scan.footer())
+            .and_then(|footer| usize::try_from(footer.data_len).ok())
+            .unwrap_or(self.valid_bytes)
     }
 
     /// The greatest sequence the verified records hold, or zero.
@@ -571,7 +587,11 @@ fn open_wal_replay_file<'a>(
 #[instrument(
     level = "debug",
     skip(memtables, record),
-    fields(cf_id = record.cf_id, seq = record.seq, op = ?record.op)
+    fields(
+        cf_id = cntryl_midge_core::telemetry::spans::number(record.cf_id),
+        seq = cntryl_midge_core::telemetry::spans::number(record.seq),
+        op = ?record.op
+    )
 )]
 fn apply_record<S: BuildHasher>(
     record: &WalRecord,

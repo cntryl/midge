@@ -118,6 +118,16 @@ impl SstReadView {
         }
     }
 
+    /// Every SST of the family, in no particular order.
+    #[cfg(feature = "otel")]
+    pub(crate) fn files(&self) -> impl Iterator<Item = &FileMeta> {
+        self.levels
+            .values()
+            .flat_map(|level| level.ordered.iter().chain(&level.fallback))
+            .chain(&self.l0)
+            .map(AsRef::as_ref)
+    }
+
     #[cfg(test)]
     fn record_metadata_comparison(&self) {
         self.metadata_comparisons.fetch_add(1, Ordering::Relaxed);

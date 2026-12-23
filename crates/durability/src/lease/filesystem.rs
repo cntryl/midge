@@ -17,6 +17,9 @@
 //! - Requires a writable filesystem (not suitable for read-only media)
 //! - Requires shared exclusive locks that are released when their owner exits
 //! - Leader record is a small file; no built-in expiry without heartbeat
+//! - Nothing proves that the process behind an unexpired record is gone, so a
+//!   restart after a crash waits for the lease TTL plus the clock-skew
+//!   tolerance. Only a clean release allows an immediate takeover.
 
 use super::clock::LeaseClock;
 use super::fs_leader_store::FsLeaderStore;
@@ -36,9 +39,22 @@ use std::time::Duration;
 #[cfg(any(test, feature = "internal-testing"))]
 const DEFAULT_TTL_SECS: u64 = 30;
 
-/// Per-process counter to ensure each `FileSystemLease` instance gets a unique
-/// `holder_id`, even when multiple Engine instances are opened in the same process.
+/// Per-process counter that tells the engines of one process apart in a
+/// `holder_id`. Uniqueness comes from its random part, see [`new_holder_id`].
 static LEASE_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A holder id that no other lease instance shares, in this process or in any
+/// other. Containers often run the application as process 1 and can report the
+/// same hostname, and every process counts its instances from zero, so those
+/// three values only help an operator to find the holder. Equality of holder
+/// ids lets an instance take its own record back without waiting, so it must
+/// never match by accident.
+fn new_holder_id(process: u32, instance: u64, hostname: &str) -> String {
+    format!(
+        "{process}.{instance}.{}@{hostname}",
+        uuid::Uuid::new_v4().simple()
+    )
+}
 
 /// Filesystem-based lease backed by a CAS-via-rename leader store.
 pub struct FileSystemLease {
@@ -120,13 +136,12 @@ impl FileSystemLease {
     ) -> Self {
         let fs = root;
         let instance = LEASE_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let holder_id = format!(
-            "{}.{}@{}",
+        let holder_id = new_holder_id(
             std::process::id(),
             instance,
-            hostname::get()
+            &hostname::get()
                 .unwrap_or_else(|_| std::ffi::OsString::from("unknown"))
-                .to_string_lossy()
+                .to_string_lossy(),
         );
 
         let leader_store = Arc::new(FsLeaderStore::with_timeout(
@@ -162,6 +177,7 @@ impl FileSystemLease {
             return Ok(());
         };
         super::handoff::validate_generation(&existing.holder_id, &self.holder_id)?;
+        // Every lease instance has its own id, so this record is ours.
         if existing.holder_id == self.holder_id {
             return Ok(());
         }
@@ -330,7 +346,8 @@ impl FileSystemLease {
                     |existing| self.validate_takeover_record(existing, true),
                     |_| Ok(()),
                     minimum_epoch,
-                );
+                )
+                .inspect_err(|_| self.release_failed_acquisition());
         };
         let mut cleanup_epoch = None;
         let result = {
@@ -350,6 +367,24 @@ impl FileSystemLease {
             Some(epoch) => self.cleanup_failed_acquisition(epoch, Some(scope), error),
             None => error,
         })
+    }
+
+    /// An untimed acquisition can fail after its record was published, for
+    /// example while it reads the record back. Release that record, so that a
+    /// retry does not have to wait for it. Holder ids are unique, so a record
+    /// with this id is the one this instance wrote.
+    fn release_failed_acquisition(&self) {
+        let released = self.leader_store.read_current().and_then(|current| {
+            current
+                .filter(|record| record.holder_id == self.holder_id)
+                .map_or(Ok(false), |record| {
+                    self.leader_store
+                        .release_if_owner(&self.holder_id, record.epoch)
+                })
+        });
+        if let Err(error) = released {
+            tracing::warn!(%error, "could not release the lease of a failed open; it expires at its TTL");
+        }
     }
 
     fn cleanup_failed_acquisition(
@@ -419,7 +454,15 @@ impl PrimaryLease for FileSystemLease {
                     )
                 })?;
             self.leader_store
-                .refresh_timestamp(&self.holder_id, our_epoch)?;
+                .refresh_timestamp(&self.holder_id, our_epoch)
+                .map_err(|error| match error {
+                    // Another lease operation, for example the late release
+                    // of a superseded writer, holds the mutation lock. That
+                    // says nothing about who owns the lease, and the record
+                    // was neither read nor written.
+                    LeaseError::AcquisitionFailed(message) => LeaseError::Indeterminate(message),
+                    other => other,
+                })?;
             self.validity.advance(our_epoch, valid_until)
         })();
         if let Err(error) = result {
@@ -601,6 +644,8 @@ mod tests {
         fail_next_rename: AtomicBool,
         effect_attempted: Option<std::sync::mpsc::SyncSender<()>>,
         cancel_after_leader_rename: Option<cntryl_midge_core::common::DeadlineScope>,
+        /// The next leader record is published, but its publisher gets an error.
+        lose_leader_rename_response: AtomicBool,
     }
 
     impl cntryl_midge_core::io::ReadFs for FlakyRenameFs {
@@ -704,6 +749,14 @@ mod tests {
                 if let Some(scope) = &self.cancel_after_leader_rename {
                     scope.cancel();
                 }
+                if self
+                    .lose_leader_rename_response
+                    .swap(false, Ordering::AcqRel)
+                {
+                    return Err(cntryl_midge_core::io::FsError::Unavailable(
+                        "injected lost rename response".to_string(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -719,6 +772,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: Some(attempted_tx),
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             fs.clone() as Arc<dyn Fs>,
@@ -810,6 +864,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: Some(scope.clone()),
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             fs as Arc<dyn Fs>,
@@ -838,6 +893,36 @@ mod tests {
     }
 
     #[test]
+    fn should_release_the_new_record_when_an_untimed_open_fails_after_publishing_it() {
+        // Arrange
+        let fs = Arc::new(FlakyRenameFs {
+            inner: MockFs::new(),
+            fail_next_rename: AtomicBool::new(false),
+            effect_attempted: None,
+            cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(true),
+        });
+        let open = || {
+            Arc::new(FileSystemLease::new_with_fs_for_test(
+                Arc::clone(&fs) as Arc<dyn Fs>,
+                Duration::from_secs(30),
+            ))
+            .try_acquire()
+        };
+
+        // Act
+        let failed = open().map(|_| ());
+        let retried = open().map(|_| ());
+
+        // Assert
+        assert!(
+            matches!(&failed, Err(LeaseError::IoError(message)) if message.contains("lost rename response")),
+            "{failed:?}"
+        );
+        assert!(retried.is_ok(), "{retried:?}");
+    }
+
+    #[test]
     fn should_keep_filesystem_lease_active_when_one_timestamp_write_fails() {
         // Arrange
         let fs = Arc::new(FlakyRenameFs {
@@ -845,6 +930,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             Arc::clone(&fs) as Arc<dyn cntryl_midge_core::io::Fs>,
@@ -873,6 +959,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             Arc::clone(&fs) as Arc<dyn cntryl_midge_core::io::Fs>,
@@ -1364,6 +1451,149 @@ mod validity_anchor_tests {
         assert!(
             renewed_until.duration_since(before_renew) <= ttl + slack,
             "renew validity counted the I/O stall"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shared_identity_tests {
+    use super::*;
+    use cntryl_midge_core::io::{Fs, MockFs};
+
+    #[test]
+    fn should_reject_takeover_of_a_live_lease_when_another_process_has_the_same_pid_and_hostname() {
+        // Arrange: two containers often both run as pid 1, and can report the
+        // same hostname. Each process starts its instance counter at zero, so
+        // both build their holder id from the same three values.
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let ttl = Duration::from_secs(30);
+        let container = || {
+            let mut lease = FileSystemLease::new_with_fs_for_test(Arc::clone(&fs), ttl);
+            lease.holder_id = new_holder_id(1, 0, "host");
+            Arc::new(lease)
+        };
+        let first = container();
+        let _first_guard = Arc::clone(&first).try_acquire().expect("first writer");
+        first.renew().expect("the first writer is alive");
+        let second = container();
+
+        // Act
+        let takeover = Arc::clone(&second).try_acquire().map(|_| second.epoch());
+        let first_renewal = first.renew();
+
+        // Assert
+        assert!(
+            matches!(takeover, Err(LeaseError::AcquisitionFailed(_))),
+            "holder {} took the live lease: {takeover:?}; first writer's renewal: {first_renewal:?}",
+            second.holder_id
+        );
+        first_renewal.expect("the live writer keeps its lease");
+    }
+
+    #[test]
+    fn should_wait_for_expiry_when_a_live_record_was_written_by_an_older_version() {
+        // Arrange: older versions wrote the holder id without a random part.
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let ttl = Duration::from_secs(30);
+        let old = FsLeaderStore::new(Arc::clone(&fs), LeaseClock::default());
+        let old_epoch = old.acquire_leadership("1.0@host").unwrap().epoch;
+        let mut restarted = FileSystemLease::new_with_fs_for_test(Arc::clone(&fs), ttl);
+        restarted.holder_id = new_holder_id(1, 0, "host");
+
+        // Act
+        let live = Arc::new(restarted).try_acquire().map(|_| ());
+        old.release_if_owner("1.0@host", old_epoch).unwrap();
+        let successor = Arc::new(FileSystemLease::new_with_fs_for_test(fs, ttl));
+        let released = Arc::clone(&successor).try_acquire();
+
+        // Assert
+        assert!(
+            matches!(&live, Err(LeaseError::AcquisitionFailed(message)) if message.contains("1.0@host")),
+            "{live:?}"
+        );
+        assert!(released.is_ok(), "a released record is free at once");
+        assert_eq!(successor.epoch(), old_epoch + 1);
+    }
+
+    #[test]
+    fn should_take_its_own_record_back_when_the_same_instance_acquires_again() {
+        // Arrange: the instance lost its local state, its record is still live.
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
+            fs,
+            Duration::from_secs(30),
+        ));
+        let guard = Arc::clone(&lease).try_acquire().unwrap();
+        let epoch = lease.epoch();
+        lease.validity.deactivate(epoch);
+        lease.acquired.store(false, Ordering::Release);
+
+        // Act
+        let again = Arc::clone(&lease).try_acquire();
+
+        // Assert
+        assert!(again.is_ok());
+        assert_eq!(lease.epoch(), epoch + 1);
+        guard.disarm_for_test();
+    }
+
+    #[test]
+    fn should_keep_the_writer_lease_when_another_lease_mutation_is_in_progress() {
+        // Arrange: a superseded writer's cleanup, or a losing opener, holds the
+        // mutation lock for a moment while the live writer renews.
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
+            Arc::clone(&fs),
+            Duration::from_secs(30),
+        ));
+        let _guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
+        let epoch = lease.epoch();
+        let before = lease.validity.snapshot();
+        let other = FsLeaderStore::new(fs, LeaseClock::default());
+
+        // Act
+        let contended = other
+            .with_exclusive_lock("other", || Ok(lease.renew()))
+            .expect("hold the mutation lock");
+        let after = lease.validity.snapshot();
+        let validity = lease.validity.remaining(epoch);
+        let retried = lease.renew();
+
+        // Assert
+        assert!(contended.is_err(), "the lock must be contended");
+        assert_eq!(after, before, "a failed renewal must not extend validity");
+        assert!(
+            validity.is_ok() && retried.is_ok(),
+            "contended renewal: {contended:?}; validity: {validity:?}; retry: {retried:?}"
+        );
+    }
+
+    #[test]
+    fn should_fence_the_writer_when_the_lease_expires_during_a_contended_renewal() {
+        // Arrange
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
+            Arc::clone(&fs),
+            Duration::from_secs(30),
+        ));
+        let _guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
+        let epoch = lease.epoch();
+        let other = FsLeaderStore::new(fs, LeaseClock::default());
+
+        // Act
+        let contended = other
+            .with_exclusive_lock("other", || {
+                lease.validity.expire_for_test();
+                Ok(lease.renew())
+            })
+            .expect("hold the mutation lock");
+        let retried = lease.renew();
+
+        // Assert
+        assert!(contended.is_err() && retried.is_err());
+        assert_eq!(
+            lease.validity.snapshot(),
+            super::super::traits::LeaseValidityState::Fenced { epoch }
         );
     }
 }

@@ -9,7 +9,7 @@ use super::super::IN_MEMORY_OPEN_COUNTER;
 use super::StartupStoragePath;
 use crate::config::Storage;
 use cntryl_midge_core::common::MidgeResult;
-use cntryl_midge_core::io::{Fs, FsError};
+use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -59,7 +59,22 @@ impl StartupStoragePath {
             db_path,
             memory_mode,
             root,
+            held_database: false,
         })
+    }
+
+    /// Note whether the directory already holds a database. The caller owns
+    /// the writer lease, so no other process can create one meanwhile, and
+    /// has not written a FORMAT marker yet.
+    pub(super) fn detect_database(&mut self) -> MidgeResult<()> {
+        self.held_database = !self.memory_mode
+            && self
+                .root
+                .exists(&FsPath::new(
+                    cntryl_midge_durability::metadata::files::FORMAT,
+                ))
+                .map_err(FsError::into_midge)?;
+        Ok(())
     }
 }
 

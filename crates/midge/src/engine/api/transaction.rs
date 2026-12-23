@@ -642,8 +642,9 @@ impl Transaction {
     /// For a commit with writes this is the sequence the write was assigned.
     /// A commit without writes allocates no sequence and returns the
     /// transaction's start sequence: everything it read is at or below it, so
-    /// waiting on it covers what the transaction depended on. Errors and their
-    /// meaning are those of [`Self::commit`].
+    /// waiting on it covers what the transaction depended on, except data that
+    /// `best_effort()` commits wrote and no flush has published yet. Errors and
+    /// their meaning are those of [`Self::commit`].
     ///
     /// # Errors
     ///
@@ -660,11 +661,12 @@ impl Transaction {
     pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         #[cfg(feature = "otel")]
         {
+            use cntryl_midge_core::telemetry::spans::number;
             let span = tracing::info_span!(
                 "midge.commit",
                 midge.durability = durability_kind(opts).as_str(),
-                midge.batch.operations = self.write_set.operation_count(),
-                midge.batch.bytes = self.write_set.operation_bytes(),
+                midge.batch.operations = number(self.write_set.operation_count()),
+                midge.batch.bytes = number(self.write_set.operation_bytes()),
                 error.type = tracing::field::Empty,
                 otel.status_code = tracing::field::Empty,
             );
@@ -702,7 +704,7 @@ impl Transaction {
         }
 
         let had_writes = self.has_writes();
-        let key_assertions = self.deduplicated_key_assertions();
+        let key_assertions = self.take_key_assertions();
 
         if !had_writes && key_assertions.is_empty() {
             let durability_started_at = CommitTiming::phase_start(timing.as_ref());
@@ -784,7 +786,8 @@ impl Transaction {
         collect_submit_timing: bool,
     ) -> MidgeResult<u64> {
         if self.write_set.has_spills() {
-            let source = self.write_set.take_source();
+            let mut source = self.write_set.take_source();
+            source.own_assertion_charge(self.assertion_charge.take());
             self.coordinator.submit_spilled_ops(
                 &self.runtime_handle,
                 crate::runtime::SpilledTransactionSubmission {
@@ -873,14 +876,17 @@ impl Transaction {
     /// `validate_assertions`. What the runtime checks is narrower: has this
     /// key's sequence advanced past `start_sequence` since then. See
     /// `KeyAssertion` for why that's the right (ABA-safe) check.
-    fn deduplicated_key_assertions(&self) -> Vec<KeyAssertion> {
+    ///
+    /// The keys move out, so the assertions' pool charge covers one copy.
+    fn take_key_assertions(&mut self) -> Vec<KeyAssertion> {
         let mut seen = std::collections::HashSet::with_capacity(self.assertions.len());
-        self.assertions
-            .iter()
-            .filter(|(key, _)| seen.insert(key.clone()))
-            .map(|(key, _)| KeyAssertion {
+        std::mem::take(&mut self.assertions)
+            .into_iter()
+            .map(|(key, _)| bytes::Bytes::from(key))
+            .filter(|key| seen.insert(key.clone()))
+            .map(|key| KeyAssertion {
                 cf_id: self.cf_id,
-                key: bytes::Bytes::from(key.clone()),
+                key,
             })
             .collect()
     }
@@ -928,19 +934,28 @@ impl Transaction {
     ) -> MidgeResult<()> {
         if self.cloud_mode {
             if opts.is_sync() || opts.is_cloud_strict() {
-                let response = self.runtime_handle.send_and_wait(
+                let request_id = crate::runtime::next_request_id()?;
+                // A commit without writes has no WAL record of its own. What it
+                // asserted may come from commits that skipped the WAL.
+                let message = if opts.is_cloud_strict() && !had_writes {
+                    crate::runtime::RuntimeMsg::WaitCloudDurable {
+                        request_id,
+                        sequence,
+                        asserted_family: Some(self.cf_id),
+                    }
+                } else {
                     crate::runtime::RuntimeMsg::SealWalForCloud {
-                        request_id: crate::runtime::next_request_id()?,
+                        request_id,
                         sequence,
                         wait_for_ack: opts.is_cloud_strict(),
-                    },
-                )?;
+                    }
+                };
 
-                return match response {
+                return match self.runtime_handle.send_and_wait(message)? {
                     crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
                     crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
                     _ => Err(MidgeError::Internal(
-                        "Unexpected response to SealWalForCloud".to_string(),
+                        "Unexpected response to a cloud durability request".to_string(),
                     )),
                 };
             }

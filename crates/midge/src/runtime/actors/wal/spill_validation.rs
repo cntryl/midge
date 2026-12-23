@@ -1,6 +1,6 @@
 //! Constant-size streamed validation, retaining no per-key result cache.
 
-use super::WalActor;
+use super::{ValidationCut, WalActor};
 use crate::runtime::read_snapshot::point_read::ValidationValue;
 use crate::runtime::state::{RecentDeleteRange, RuntimeState};
 use crate::runtime::transaction_spill::{IntentLookup, TransactionOpSource};
@@ -12,11 +12,35 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// The families a streamed check reads, at one applied cut.
+#[derive(Clone)]
+pub(crate) struct SpilledValidationSources {
+    pub(crate) cut: ValidationCut,
+    pub(crate) snapshots: HashMap<u32, Arc<ReadSnapshot>>,
+}
+
+impl SpilledValidationSources {
+    /// Whether none of these families was written or got another set of
+    /// sources since. The sources alone miss a write into the same memtable.
+    /// Changes in other families do not matter.
+    pub(crate) fn is_current(&self, state: &RuntimeState) -> bool {
+        self.cut.is_current(state)
+            && self.snapshots.iter().all(|(cf_id, snapshot)| {
+                state.get_cf(*cf_id).is_some_and(|family| {
+                    snapshot.has_sources(
+                        &family.memtable,
+                        &family.immutable_memtables,
+                        &state.manifest.read_view_for(*cf_id),
+                    )
+                })
+            })
+    }
+}
+
 pub(crate) struct SpilledValidationInput<'a> {
     pub source: &'a TransactionOpSource,
-    pub snapshots: &'a HashMap<u32, Arc<ReadSnapshot>>,
+    pub sources: &'a SpilledValidationSources,
     pub recent_ranges: &'a [RecentDeleteRange],
-    pub applied_sequence: u64,
     pub assertions: &'a [KeyAssertion],
     pub start_sequence: u64,
     pub conflict_policy: ConflictPolicy,
@@ -45,8 +69,7 @@ enum ValidationFailure {
 }
 
 pub(crate) struct SpilledValidationProof {
-    pub(crate) applied_sequence: u64,
-    snapshots: HashMap<u32, Arc<ReadSnapshot>>,
+    sources: SpilledValidationSources,
     family: u32,
     start_sequence: u64,
     // Only finite insertion conflicts before the first static error matter.
@@ -68,8 +91,7 @@ impl SpilledValidationProof {
         })?;
         let family = WalActor::transaction_family(families.into_iter())?;
         let mut proof = Self {
-            applied_sequence: input.applied_sequence,
-            snapshots: input.snapshots.clone(),
+            sources: input.sources.clone(),
             family,
             start_sequence: input.start_sequence,
             insertion_expires_at: None,
@@ -90,21 +112,12 @@ impl SpilledValidationProof {
         Ok(proof)
     }
 
-    pub(crate) fn matches_sources(&self, state: &RuntimeState) -> bool {
-        self.applied_sequence == state.applied_sequence
-            && self.snapshots.iter().all(|(cf_id, snapshot)| {
-                state.column_families.get(cf_id).is_some_and(|family| {
-                    snapshot.has_sources(
-                        &family.memtable,
-                        &family.immutable_memtables,
-                        &state.manifest.read_view_for(*cf_id),
-                    )
-                })
-            })
+    pub(crate) fn is_current(&self, state: &RuntimeState) -> bool {
+        self.sources.is_current(state)
     }
 
     pub(crate) fn validate(&self, state: &RuntimeState) -> MidgeResult<u32> {
-        if !self.matches_sources(state) {
+        if !self.is_current(state) {
             return Err(MidgeError::Internal(
                 "stale streamed validation reached WAL admission".into(),
             ));
@@ -120,7 +133,11 @@ impl SpilledValidationProof {
             Some(ValidationFailure::Duplicate) => {
                 Err(MidgeError::InvalidArgument("key already exists".into()))
             }
-            Some(ValidationFailure::Read(error)) => Err(error.replay()),
+            // The check comes before the first append, so a read that timed out
+            // says nothing about the WAL.
+            Some(ValidationFailure::Read(error)) => Err(
+                cntryl_midge_core::common::error::refuse_unqueued_commit(error.replay()),
+            ),
             Some(failure) => Err(self.conflict_error(state, failure)),
         }
     }
@@ -183,6 +200,7 @@ impl StreamValidation<'_, '_> {
 
     fn snapshot(&self, cf_id: u32) -> MidgeResult<&ReadSnapshot> {
         self.input
+            .sources
             .snapshots
             .get(&cf_id)
             .map(Arc::as_ref)
@@ -196,8 +214,12 @@ impl StreamValidation<'_, '_> {
         cf_id: u32,
         key: &[u8],
     ) -> MidgeResult<crate::runtime::read_snapshot::point_read::ValidationPointState> {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::validation::inject_spill_read_timeout",
+            |_| Err(MidgeError::Timeout("injected storage read timeout".into()))
+        );
         self.snapshot(cf_id)?
-            .validation_point_state(key, self.input.applied_sequence)
+            .validation_point_state(key, self.input.sources.cut.applied_sequence)
     }
 
     fn latest_point(&self, cf_id: u32, key: &[u8]) -> MidgeResult<Option<u64>> {

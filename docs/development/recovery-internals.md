@@ -102,6 +102,14 @@ end, and no verified fsync marker follows except the append's own, ending
 the file (#1251). A CRC mismatch without such a zero page, or with more
 markers after it, is corruption: a later completed sync made it durable.
 
+This rule needs proof that the journal belongs to durable history. Normally
+that is a verified marker before the record. A checkpoint empties the journal,
+so the first append after it has none. Replay then accepts a lost page in the
+first record only if a valid snapshot is beside the journal and the edit id of
+the append, from its marker or its first bytes, is at most one above the edit
+id that the snapshot covers (#1355). Without a snapshot, with a higher id, or
+with an id that cannot be read, the damaged first record is corruption.
+
 The record CRC covers only the payload, so a corrupt length field looks the
 same as a torn payload. If the bytes that length would swallow contain a
 verified fsync marker, the length is corrupt: durable edits follow it. Replay
@@ -118,6 +126,15 @@ Strict mode:
 
 - rejects non-salvageable WAL corruption
 - rejects unrecoverable manifest or intent-log publication ambiguity
+- refuses a local database that has lost its WAL (#1340). A first open creates
+  `wal/` before the `FORMAT` marker and `wal/LEDGER` before any metadata
+  changes, so a marker without the directory, or recorded metadata without the
+  ledger, means that something outside the engine removed the WAL. The refusal
+  creates nothing, so the next open does not take the database for a new one.
+  An interrupted first open, a database whose writes all skipped the WAL and a
+  cloud cache without a WAL still open. A database that never flushed, whose
+  `wal/` was emptied rather than removed, cannot be told from an interrupted
+  first open and opens as new
 - surfaces a recovery failure instead of silently continuing
 
 ### Salvage
@@ -127,15 +144,43 @@ Use salvage recovery when the operator would rather keep the valid prefix than f
 Salvage mode:
 
 - keeps the valid WAL prefix when possible
+- starts a new WAL for a local database that has lost its own, above every
+  sequence the manifest names, and reports degraded health
+- replays a sealed segment that is shorter than its persisted sync floor
+  record by record, as it does one of full length, and stops after the last
+  record that verifies; strict recovery refuses such a file before reading it
 - when WAL replay stops at a corrupt frame, moves every WAL file it did not
   reach into `wal/salvaged-<millis>/` (the file holding the corrupt frame is
   copied there in full, then truncated to its replayed prefix) and raises the
   recovered sequence above what those files hold, so new writes never land
   behind the corruption or reuse its sequences
+- can stop at any point and be repeated. Until the WAL ledger records the
+  set-aside, strict recovery keeps refusing and the next salvage keeps the
+  same prefix. The persisted sync floor counts record bytes, so the footer
+  that an interrupted salvage wrote after a shortened prefix never makes the
+  segment look complete
+- on cloud storage, cuts a damaged open segment in place after copying the
+  whole file to `wal/<segment>.salvage-retained`. The copy is durable before
+  the WAL ledger records the cut, because that record lets any later open,
+  strict or salvage, finish the cut. If the copy cannot be made, the open
+  fails and the segment stays as it is
+- on cloud storage, leaves the objects of the WAL segments it set aside at
+  `wal/epochs/<epoch>/<segment>.wal` and names their ids in the publication
+  catalog. Cleanup of retired WAL never deletes them, also after a reopen or
+  with another writer; an operator who no longer needs them deletes them by
+  hand. If an older release salvaged the database, the catalog does not say
+  which ids it dropped, and cleanup keeps every WAL object of that time that
+  it finds
 - keeps the durable manifest journal prefix up to the last fsync marker
   before a corrupt record, copies the corrupt journal to
   `manifest.journal.corrupt.<millis>`, and checkpoints the salvaged manifest
   into a fresh snapshot so later journal appends work again
+- copies a FORMAT 9 intent log that does not replay to
+  `intent_log.json.corrupt.<millis>` and replaces it by an empty one, so later
+  flushes work and the next strict open succeeds. No entry of the damaged log
+  is replayed. If the repair fails, for example on a full disk, the open
+  continues with no intents and the damaged log stays in place: flushes then
+  fail until another salvage open repairs it
 - preserves authoritative pre-publication SST state if interrupted output cannot be safely published
 - never deletes SST files missing from the recovered manifest; a salvaged
   manifest may be a fallback or truncated replay, so startup residue cleanup
@@ -200,6 +245,16 @@ Compaction follows the same publication pattern with a different state transitio
 - old input SSTs are obsolete but may still exist on disk
 - recovery or later GC deletes the obsolete files idempotently
 
+#### Column family dropped after a metadata-only move failed
+
+- a move that failed keeps its intent until the next open
+- a local drop of the family forgets that intent. If it cannot, or the
+  database is cloud backed, the intent outlives the family
+- recovery discards a move whose column family is gone: the drop already owns
+  its files, and a move writes none, so nothing is orphaned or brought back
+- a move whose sources left the manifest while their family is still live is
+  corruption, and recovery refuses it
+
 ## Incomplete SST Handling
 
 Midge treats manifest visibility, not raw file presence, as the authority boundary.
@@ -253,7 +308,10 @@ and cloud metadata barriers, with serialized publication and installation.
 The 0.5.0 candidate reserves ordinary runtime flush names ahead in blocks of 16.
 Background progress prewarms live families and starts another reservation when
 eight names remain. Its exact epoch completion admits the new bound; a queued
-or failed mirror does not admit names. Output launch consumes already admitted
+or failed mirror does not admit names. Only one metadata mirror runs at a time.
+A reservation that finds another one running writes no journal edit and counts
+no failure; the run loop tries it again when that mirror ends. Only a failed
+reservation starts the retry delay. Output launch consumes already admitted
 names without a journal append or cloud mirror. Exhaustion retains the output
 and waits for the owned asynchronous reservation. Compaction identities still
 follow the global WAL sequence, so arbitrary sequence jumps can require this

@@ -273,6 +273,23 @@ impl CacheShard {
         None
     }
 
+    /// Drop one entry for a read that needs its memory, data blocks first.
+    /// Returns the charged bytes, or `None` when the shard is empty.
+    pub fn evict_one(&self) -> Option<usize> {
+        use crate::sst::cache::CacheBlockKind;
+
+        let evicted = {
+            let _membership = self.membership_lock.write();
+            let evicted = self
+                .try_evict_victim(&[CacheBlockKind::Index, CacheBlockKind::Filter])
+                .or_else(|| self.try_evict_victim(&[]))?;
+            self.update_metrics_after_eviction(&evicted);
+            evicted
+        };
+        // The block and its charge are released outside the lock.
+        Some(evicted.size_bytes())
+    }
+
     /// Update metrics after eviction
     fn update_metrics_after_eviction(&self, evicted: &CacheValue) {
         self.metrics

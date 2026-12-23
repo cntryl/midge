@@ -1,4 +1,5 @@
-//! Rediscover the catalog's permanently closed WAL id range after queue loss.
+//! Rediscover the catalog's permanently closed WAL id range after queue loss,
+//! less the ids salvage set aside: their objects hold records no open replayed.
 
 use super::catalog::{load_and_repair_catalog_within, CatalogAuthority};
 use super::{InventoryCursor, OrphanSweepContext, OrphanSweepProgress};
@@ -72,7 +73,11 @@ pub(crate) fn sweep_retired_wal_within(
         cursor.pending = page.keys.into();
         cursor.continuation = page.continuation;
     }
-    for _ in 0..max_probes.min(8) {
+    for turn in 0..max_probes.min(8) {
+        // The rest stays in the cursor. One key each time keeps the sweep going.
+        if turn != 0 && context.publication_lock.capture_waits() {
+            break;
+        }
         let Some(key) = cursor.pending.pop_front() else {
             break;
         };
@@ -103,6 +108,9 @@ fn reclaim_candidate(
         || epoch > authority.catalog.fencing_epoch()
         || id == 0
         || id > authority.catalog.anchor().id
+        // The anchor passes what salvage set aside as it passes what a flush
+        // covered, but only the second is in SSTs (#1344).
+        || authority.catalog.may_be_set_aside(id)
     {
         retain(context, progress);
         return Ok(());

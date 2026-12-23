@@ -5,7 +5,11 @@ use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod restarted_payload;
 mod spilled_tests;
+
+/// Only ends a test that hangs.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
 
 struct HeldCallback {
     release: Sender<()>,
@@ -84,16 +88,17 @@ fn apply_and_flush_family(
         .router
         .register(request_id, "validation fixture write");
     WalCoordinator::apply_transaction(event_loop, &crossbeam::channel::never(), request, None);
-    assert!(matches!(
-        response.recv_timeout(Duration::from_secs(10)),
-        Ok(RuntimeResponse::TransactionApplied { .. })
-    ));
+    let write_result = response.recv_timeout(HANG_LIMIT);
+    assert!(
+        matches!(write_result, Ok(RuntimeResponse::TransactionApplied { .. })),
+        "unexpected validation fixture write result: {write_result:?}"
+    );
     let flush = event_loop
         .routing
         .router
         .register(request_id + 100, "validation fixture flush");
     FlushCoordinator::flush_memtable(event_loop, request_id + 100, cf_id);
-    let flush_result = flush.recv_timeout(Duration::from_secs(10));
+    let flush_result = flush.recv_timeout(HANG_LIMIT);
     assert!(
         matches!(flush_result, Ok(RuntimeResponse::Ok { .. })),
         "unexpected validation fixture flush result: {flush_result:?}"
@@ -560,10 +565,10 @@ fn should_keep_resident_validation_worker_running_between_completed_jobs() -> Mi
 
     // Act: leave the first completion unread while the worker processes the second job.
     let first = completions
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("first resident validation completion");
     let second = completions
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("resident worker continues without a completion acknowledgement");
 
     // Assert

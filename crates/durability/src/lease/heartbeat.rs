@@ -47,7 +47,7 @@ fn mark_unhealthy(
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(ttl_secs = ttl.as_secs()))]
+#[tracing::instrument(level = "debug", skip_all, fields(ttl_secs = cntryl_midge_core::telemetry::spans::number(ttl.as_secs())))]
 fn run_renewal_worker(
     lease: &dyn PrimaryLease,
     validity: Option<&super::traits::LeaseValidity>,

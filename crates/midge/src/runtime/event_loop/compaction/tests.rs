@@ -180,6 +180,16 @@ fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
     Ok(())
 }
 
+/// A write that needs the retained staging too must not wait for it.
+fn assert_no_write_waits_for_staging(hybrid: &cntryl_midge_storage::HybridStorage) {
+    let refused = hybrid.admit_write_wal(LOCAL_BUDGET - STAGING_BYTES + 1, || 0);
+    assert!(
+        matches!(refused, Err(MidgeError::NoSpace(_))),
+        "{refused:?}"
+    );
+    assert!(!hybrid.write_capacity_stalled(|| Some(0)));
+}
+
 struct UnknownScratchFactory;
 
 impl cntryl_midge_table::sst::SstFactory for UnknownScratchFactory {
@@ -270,6 +280,7 @@ fn should_retain_failed_compaction_admission_when_anonymous_scratch_cleanup_is_u
             STAGING_BYTES
         );
         assert_eq!(retained.usage.resident_sst_bytes, 0);
+        assert_no_write_waits_for_staging(&hybrid);
     }
     Ok(())
 }
@@ -439,10 +450,24 @@ fn should_settle_async_compaction_failure_according_to_owned_scratch() -> MidgeR
     Ok(())
 }
 
+/// Retry time that does not pass.
+struct StoppedClock(std::time::Instant);
+
+impl crate::runtime::retry_schedule::RetryClock for StoppedClock {
+    fn now(&self) -> std::time::Instant {
+        self.0
+    }
+}
+
 #[test]
-fn should_defer_failed_repair_until_the_next_maintenance_backoff() -> MidgeResult<()> {
+fn should_defer_failed_repair_until_its_family_retry_is_due() -> MidgeResult<()> {
     // Arrange
     let mut event_loop = create_test_local_event_loop()?;
+    event_loop.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            Arc::new(StoppedClock(std::time::Instant::now())),
+            |ceiling| ceiling,
+        );
     let inputs = ["repair-a.sst".to_string(), "repair-b.sst".to_string()];
     for (name, start, end) in [
         (&inputs[0], b"a".as_slice(), b"m".as_slice()),
@@ -496,12 +521,17 @@ fn should_defer_failed_repair_until_the_next_maintenance_backoff() -> MidgeResul
     // Assert
     assert!(event_loop.state.manifest_has_file(&inputs[0]));
     assert!(event_loop.state.manifest_has_file(&inputs[1]));
-    let minimum_retry =
-        BACKGROUND_COMPACTION_CHECK_INTERVAL.saturating_sub(std::time::Duration::from_secs(1));
-    assert!(
-        event_loop.background_maintenance_timeout() >= minimum_retry,
-        "retry timeout was {:?}",
-        event_loop.background_maintenance_timeout()
+    // The common timer stays due for the other families, and its pass leaves
+    // out the family that waits.
+    assert_eq!(
+        event_loop.background_maintenance_timeout(),
+        std::time::Duration::ZERO
+    );
+    event_loop.run_background_compaction_maintenance_if_due();
+    assert_eq!(event_loop.actors.compaction_actor.active_count(), 0);
+    assert_eq!(
+        event_loop.background_maintenance_timeout(),
+        std::time::Duration::from_secs(1)
     );
     Ok(())
 }
@@ -517,9 +547,10 @@ fn should_not_retry_repair_while_compaction_publication_is_degraded() -> MidgeRe
     event_loop.authority.compaction_fence.degrade();
 
     // Act
-    CompactionCoordinator::defer_failed_repair_retry(&mut event_loop, true, "publication");
+    event_loop.defer_automatic_compaction(0, 1, 2, &MidgeError::Internal("publication".into()));
 
     // Assert
+    assert!(event_loop.pipeline.compaction_retries.eligible(0));
     assert_eq!(
         event_loop.background_maintenance_timeout(),
         std::time::Duration::ZERO
@@ -579,7 +610,46 @@ fn should_keep_compaction_allowance_when_published_output_is_not_a_file() -> Mid
             "complete={complete}"
         );
         assert!(!event_loop.state.intent_log.is_empty());
+        if !complete {
+            assert_no_write_waits_for_staging(&hybrid);
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn should_stop_write_waits_when_overlap_repair_scratch_outlives_its_compaction() -> MidgeResult<()>
+{
+    // Arrange: the commit waits for the staging of a running compaction.
+    let directory = tempfile::tempdir()?;
+    let (event_loop, hybrid) = event_loop_with_storage(&directory, true)?;
+    let repair = event_loop
+        .state
+        .host_sst_dir()
+        .join(cntryl_midge_table::sst::fs::REPAIR_DIR_NAME);
+    std::fs::create_dir_all(&repair)?;
+    std::fs::write(repair.join("residue"), b"scratch")?;
+    let reservation = hybrid
+        .reserve_compaction_staging_with_token(STAGING_BYTES)
+        .expect("reserve compaction window");
+    let during = hybrid.admit_write_wal(LOCAL_BUDGET - STAGING_BYTES + 1, || 0);
+
+    // Act: it fails, and its scratch is still there.
+    event_loop
+        .actors
+        .compaction_actor
+        .settle_failed_compaction_reservation(hybrid.as_ref(), reservation);
+
+    // Assert
+    assert!(
+        matches!(during, Err(MidgeError::WriteStall(_))),
+        "{during:?}"
+    );
+    assert_eq!(
+        hybrid.budget_snapshot().total_committed_bytes,
+        STAGING_BYTES
+    );
+    assert_no_write_waits_for_staging(&hybrid);
     Ok(())
 }
 
@@ -630,9 +700,12 @@ fn should_account_resident_outputs_when_compaction_publication_retains_inputs() 
     Ok(())
 }
 
-struct NewerHolderLeaderStore;
+/// Names a newer holder as soon as `moved` is set.
+struct MovingLeaderStore {
+    moved: Arc<std::sync::atomic::AtomicBool>,
+}
 
-impl cntryl_midge_durability::lease::LeaderStore for NewerHolderLeaderStore {
+impl cntryl_midge_durability::lease::LeaderStore for MovingLeaderStore {
     fn acquire_leadership(
         &self,
         _holder_id: &str,
@@ -651,18 +724,32 @@ impl cntryl_midge_durability::lease::LeaderStore for NewerHolderLeaderStore {
         Option<cntryl_midge_durability::lease::LeaderRecord>,
         cntryl_midge_durability::lease::LeaseError,
     > {
+        let moved = self.moved.load(std::sync::atomic::Ordering::SeqCst);
         Ok(Some(cntryl_midge_durability::lease::LeaderRecord {
-            epoch: 2,
-            holder_id: "new-writer".to_string(),
+            epoch: if moved { 2 } else { 1 },
+            holder_id: if moved { "new-writer" } else { "old-writer" }.to_string(),
             acquired_at: "test".to_string(),
         }))
     }
 }
 
 fn stale_writer_event_loop(directory: &tempfile::TempDir) -> MidgeResult<EventLoop> {
+    writer_event_loop(
+        directory,
+        &Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+}
+
+/// A writer that loses its lease to a newer holder once `moved` is set.
+fn writer_event_loop(
+    directory: &tempfile::TempDir,
+    moved: &Arc<std::sync::atomic::AtomicBool>,
+) -> MidgeResult<EventLoop> {
     let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
     let leader_store: Arc<dyn cntryl_midge_durability::lease::LeaderStore> =
-        Arc::new(NewerHolderLeaderStore);
+        Arc::new(MovingLeaderStore {
+            moved: Arc::clone(moved),
+        });
     let config = crate::runtime::RuntimeConfig {
         writer_epoch: 1,
         lease_healthy: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
@@ -679,12 +766,8 @@ fn stale_writer_event_loop(directory: &tempfile::TempDir) -> MidgeResult<EventLo
     )
 }
 
-#[test]
-fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder() -> MidgeResult<()>
-{
-    // Arrange
-    let directory = tempfile::tempdir()?;
-    let mut event_loop = stale_writer_event_loop(&directory)?;
+/// Prepares a compaction of `input.sst` without outputs for publication.
+fn prepare_input_removal(event_loop: &mut EventLoop) -> MidgeResult<String> {
     let input = "input.sst".to_string();
     event_loop
         .state
@@ -703,8 +786,56 @@ fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder(
         .actors
         .compaction_actor
         .prepare_for_completion_test(&mut event_loop.state, std::slice::from_ref(&input))?;
+    Ok(input)
+}
+
+#[test]
+fn should_write_no_compaction_intent_when_writer_lease_already_moved() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let mut event_loop = stale_writer_event_loop(&directory)?;
+    let input = prepare_input_removal(&mut event_loop)?;
+    let intent_path = directory
+        .path()
+        .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
+    let before = std::fs::read(&intent_path).ok();
 
     // Act
+    let started = CompactionCoordinator::start_publication(
+        &mut event_loop,
+        7_328,
+        std::slice::from_ref(&input),
+        &[],
+        0,
+        1,
+    );
+
+    // Assert
+    assert!(matches!(started, Err(MidgeError::Fenced(_))), "{started:?}");
+    assert_eq!(
+        std::fs::read(&intent_path).ok(),
+        before,
+        "a stale writer must not write to the intent log of the new holder"
+    );
+    assert!(
+        event_loop.authority.compaction_fence.is_degraded(),
+        "a stale writer must not start another compaction"
+    );
+    let files = &event_loop.state.manifest.files;
+    assert!(files.iter().any(|file| file.name == input));
+    Ok(())
+}
+
+#[test]
+fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut event_loop = writer_event_loop(&directory, &moved)?;
+    let input = prepare_input_removal(&mut event_loop)?;
+
+    // Act: the lease moves right after the intent became durable.
     CompactionCoordinator::start_publication(
         &mut event_loop,
         7_329,
@@ -713,6 +844,7 @@ fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder(
         0,
         1,
     )?;
+    moved.store(true, std::sync::atomic::Ordering::SeqCst);
     CompactionCoordinator::drain_inline_publish_worker(&mut event_loop);
 
     // Assert

@@ -454,6 +454,18 @@ pub fn encode_range_tombstones(tombstones: &[RangeTombstone]) -> Vec<u8> {
     buf
 }
 
+/// Bytes that decoding `data` allocates: one entry per tombstone and a copy of
+/// every bound. The decoder rejects a count that the bytes cannot hold.
+pub(crate) fn range_tombstone_memory_bound(data: &[u8]) -> usize {
+    let count = data.first_chunk::<4>().map_or(0, |count| {
+        usize::try_from(u32::from_le_bytes(*count)).unwrap_or(usize::MAX)
+    });
+    count
+        .min(data.len() / 16)
+        .saturating_mul(std::mem::size_of::<RangeTombstone>())
+        .saturating_add(data.len())
+}
+
 /// Decode serialized range tombstones.
 ///
 /// # Errors

@@ -246,9 +246,10 @@ impl Worker {
             |_| ()
         );
         if let Ok(Some(current)) = self.mailbox.read(io) {
-            // Shutdown also closes the runtime. A pre-submission Busy remains a
-            // definite deferral, even when the runtime is already closing.
-            let deferred = self.runtime.is_open() || matches!(error, MidgeError::Busy(_));
+            // Shutdown also closes the runtime. A pre-submission Busy or Closed
+            // remains a definite deferral, even when the runtime is not open.
+            let deferred = self.runtime.is_open()
+                || matches!(error, MidgeError::Busy(_) | MidgeError::Closed(_));
             if current.candidate == attempt.candidate
                 && current.epoch == attempt.epoch
                 && current.phase != Phase::Cancelled
@@ -260,7 +261,9 @@ impl Worker {
                     Phase::Failed
                 };
                 let reason = match error {
-                    MidgeError::Busy(detail) => detail.chars().take(180).collect(),
+                    MidgeError::Busy(detail) | MidgeError::Closed(detail) => {
+                        detail.chars().take(180).collect()
+                    }
                     MidgeError::Timeout(_) => "checkpoint deadline expired".into(),
                     MidgeError::Fenced(_) => "writer lost authority or healthy storage".into(),
                     _ => "writer could not establish the final recovery point".into(),

@@ -558,13 +558,22 @@ impl LeaderStore for ProviderLeaderStore {
     }
 
     fn release_leadership(&self, holder_id: &str, expected_epoch: u64) -> Result<(), LeaseError> {
+        self.release_leadership_within(holder_id, expected_epoch, self.cloud.callback_timeout())
+    }
+
+    fn release_leadership_within(
+        &self,
+        holder_id: &str,
+        expected_epoch: u64,
+        timeout: Duration,
+    ) -> Result<(), LeaseError> {
         let release_offset = chrono::Duration::from_std(
             self.clock_skew_tolerance()
                 .saturating_add(Duration::from_millis(1)),
         )
         .unwrap_or(chrono::Duration::MAX);
         let deadline = Instant::now()
-            .checked_add(self.cloud.callback_timeout())
+            .checked_add(timeout.min(self.cloud.callback_timeout()))
             .ok_or_else(|| {
                 LeaseError::Internal("cloud lease release deadline is out of range".to_string())
             })?;

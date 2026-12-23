@@ -8,6 +8,7 @@ use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
+use cntryl_midge_durability::wal::encoding::TxnBatchSize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +36,8 @@ use scan::RunKeyCursor;
 pub(crate) use scan::{IntentEntry, IntentKeyScan};
 /// Spill runs live in this directory below the database root.
 const SPILL_DIR: &str = "txn";
+/// Private runs of ordered scratch queries, below [`SPILL_DIR`].
+const ORDERED_SCRATCH_DIR: &str = "ordered-scratch";
 const RUN_MAGIC: &[u8; 8] = b"MDGTXN01";
 const RUN_VERSION: u32 = 3;
 const RUN_HEADER_LEN: usize = 56;
@@ -63,6 +66,8 @@ pub(crate) struct TransactionMemoryPool {
     spill_memory: ResourceBudget,
     spill_staging: ResourceBudget,
     local_disk: SpillDiskBudget,
+    /// Replay memory for one batch record, when recovery bounds it.
+    batch_replay_limit: Option<usize>,
 }
 
 impl TransactionMemoryPool {
@@ -90,7 +95,23 @@ impl TransactionMemoryPool {
                 limit: disk_limit,
                 reserved: AtomicU64::new(0),
             })),
+            batch_replay_limit: None,
         }
+    }
+
+    /// Bound the replay memory of a transaction that is logged as one record.
+    /// Separate records need about half as much for the same payload.
+    pub(crate) fn with_batch_replay_limit(mut self, limit: Option<usize>) -> Self {
+        self.batch_replay_limit = limit;
+        self
+    }
+
+    /// Whether a transaction of this size can be logged as one WAL record.
+    fn accepts_one_record(&self, batch: TxnBatchSize) -> bool {
+        batch.fits_one_record()
+            && self
+                .batch_replay_limit
+                .is_none_or(|limit| batch.replay_bound() <= limit)
     }
 
     #[cfg(feature = "otel")]
@@ -395,6 +416,22 @@ pub(crate) enum IntentLookup {
     Deleted,
 }
 
+/// The size of `batch` with `op` as its next operation.
+fn batch_with(batch: TxnBatchSize, op: &TransactionOp) -> TxnBatchSize {
+    match op {
+        TransactionOp::Put {
+            key,
+            value,
+            ttl_seconds,
+            ..
+        } => batch.with_operation(key.len(), Some(value.len()), None, ttl_seconds.is_some()),
+        TransactionOp::Delete { key, .. } => batch.with_operation(key.len(), None, None, false),
+        TransactionOp::DeleteRange {
+            start_key, end_key, ..
+        } => batch.with_operation(start_key.len(), None, Some(end_key.len()), false),
+    }
+}
+
 /// Mutable transaction-local write set.
 #[derive(Debug)]
 pub(crate) struct TransactionWriteSet {
@@ -407,9 +444,14 @@ pub(crate) struct TransactionWriteSet {
     resident: Vec<OrdinalOp>,
     resident_index: ResidentIndex,
     resident_charge: Option<ResourceReservation>,
+    /// Size of the WAL record that would hold the resident operations.
+    resident_batch: TxnBatchSize,
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
+    /// Whether an insert-only operation was staged. One that was then refused
+    /// may set it too, which only costs a check at commit.
+    insert_only: bool,
     #[cfg(feature = "otel")]
     operation_bytes: usize,
     disk_budget: Option<SpillDiskBudget>,
@@ -418,8 +460,9 @@ pub(crate) struct TransactionWriteSet {
 
 impl TransactionWriteSet {
     #[must_use]
-    /// A write set that spills to `root` when the pool is full, or holds
-    /// every intent in memory for an in-memory database.
+    /// A write set that spills to `root` when the pool is full or the
+    /// transaction outgrows one WAL record, or holds every intent in memory
+    /// for an in-memory database.
     pub(crate) fn new(
         pool: Arc<TransactionMemoryPool>,
         root: &Arc<dyn Fs>,
@@ -434,9 +477,11 @@ impl TransactionWriteSet {
             resident: Vec::new(),
             resident_index: ResidentIndex::default(),
             resident_charge: None,
+            resident_batch: TxnBatchSize::default(),
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
+            insert_only: false,
             #[cfg(feature = "otel")]
             operation_bytes: 0,
             disk_budget: None,
@@ -495,11 +540,26 @@ impl TransactionWriteSet {
                 )?;
             }
         }
+        self.insert_only |= matches!(
+            &op,
+            TransactionOp::Put {
+                insert_only: true,
+                ..
+            }
+        );
         let ordinal_op = OrdinalOp {
             ordinal: self.next_ordinal,
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
+        if self.outgrows_one_record(&ordinal_op.op) {
+            if let Some(spill_root) = self.spill_root.clone() {
+                if self.resident.is_empty() {
+                    return self.spill_operation(&spill_root, ordinal_op, bytes);
+                }
+                self.spill_resident(&spill_root)?;
+            }
+        }
         let resident_budget = if self.resident_from_spill_allowance {
             &self.pool.spill_staging
         } else {
@@ -558,6 +618,15 @@ impl TransactionWriteSet {
         self.spill_operation(&spill_root, ordinal_op, bytes)
     }
 
+    /// Whether the transaction with `op` needs more than one WAL record. Only
+    /// a transaction that has spilled is logged as several.
+    fn outgrows_one_record(&self, op: &TransactionOp) -> bool {
+        self.runs.is_empty()
+            && !self
+                .pool
+                .accepts_one_record(batch_with(self.resident_batch, op))
+    }
+
     fn spill_operation(
         &mut self,
         spill_root: &SpillRoot,
@@ -587,6 +656,7 @@ impl TransactionWriteSet {
 
     fn admit_resident(&mut self, ordinal_op: OrdinalOp, bytes: usize) {
         self.resident_index.record(&ordinal_op);
+        self.resident_batch = batch_with(self.resident_batch, &ordinal_op.op);
         self.resident.push(ordinal_op);
         self.record_staged_operation(bytes);
     }
@@ -668,8 +738,10 @@ impl TransactionWriteSet {
             _resident: self.resident_charge.take(),
             _assertions: assertions,
         };
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
+        self.insert_only = false;
         #[cfg(feature = "otel")]
         {
             self.operation_bytes = 0;
@@ -683,8 +755,11 @@ impl TransactionWriteSet {
             runs: std::mem::take(&mut self.runs),
             resident: std::mem::take(&mut self.resident),
             _resident_charge: self.resident_charge.take().map(Box::new),
+            assertion_charge: None,
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
+            insert_only: std::mem::take(&mut self.insert_only),
         };
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
         source
@@ -702,6 +777,7 @@ impl TransactionWriteSet {
         self.resident = Vec::new();
         self.resident_index = ResidentIndex::default();
         self.resident_charge = None;
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
     }
 }
@@ -718,10 +794,27 @@ pub(crate) struct TransactionOpSource {
     runs: Vec<SpillRun>,
     resident: Vec<OrdinalOp>,
     _resident_charge: Option<Box<ResourceReservation>>,
+    /// The pool charge for the assertions submitted with this source.
+    assertion_charge: Option<Box<ResourceReservation>>,
     op_count: usize,
+    insert_only: bool,
 }
 
 impl TransactionOpSource {
+    /// Keep the charge for the commit's assertions as long as the source, so
+    /// a caller that times out does not release it under a pending check.
+    pub(crate) fn own_assertion_charge(&mut self, charge: Option<ResourceReservation>) {
+        self.assertion_charge = charge.map(Box::new);
+    }
+
+    pub(crate) fn owns_assertion_charge(&self) -> bool {
+        self.assertion_charge.is_some()
+    }
+
+    pub(crate) fn has_insert_only(&self) -> bool {
+        self.insert_only
+    }
+
     /// Proportional ceiling for one streamed pass. Actual allocations below
     /// are reserved individually and Bytes clones retain their own charge.
     /// The range walk keeps only indices on a fixed stack, never ancestor
@@ -855,13 +948,75 @@ impl Drop for TransactionOpSource {
     }
 }
 
-/// Remove every spill run a previous process left behind. Runs are private
-/// pre-commit scratch, so none of them can be authoritative after a restart.
-pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
-    match root.remove_dir_all(&FsPath::new(SPILL_DIR)) {
-        Ok(()) | Err(FsError::NotFound(_)) => Ok(()),
-        Err(error) => Err(error.into_midge()),
+fn is_run_id(id: &str, width: usize) -> bool {
+    id.len() == width && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Match the transaction and run numbers emitted by `write_run_with_reader_cache`.
+fn is_spill_file(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    name.strip_suffix(".run")
+        .or_else(|| name.strip_suffix(".ranges"))
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(txn, run)| is_run_id(txn, 16) && is_run_id(run, 8))
+}
+
+/// Ordered queries write numbered runs under a private query directory.
+/// Remove an entire directory only if every child was accounted for.
+fn cleanup_ordered_runs(root: &dyn Fs, dir: &FsPath) -> cntryl_midge_core::io::FsResult<()> {
+    let mut keep_parent = false;
+    for query in root.list_dir(dir)? {
+        if !query.is_dir
+            || (query.name.parse::<u64>().is_err() && uuid::Uuid::parse_str(&query.name).is_err())
+        {
+            keep_parent = true;
+            continue;
+        }
+        let path = FsPath::new(format!("{dir}/{}", query.name));
+        let mut keep_query = false;
+        for entry in root.list_dir(&path)? {
+            if !entry.is_dir
+                && entry
+                    .name
+                    .strip_suffix(".run")
+                    .is_some_and(|id| is_run_id(id, 16))
+            {
+                root.remove_file(&FsPath::new(format!("{path}/{}", entry.name)))?;
+            } else {
+                keep_query = true;
+            }
+        }
+        if keep_query {
+            keep_parent = true;
+        } else {
+            root.remove_dir_all(&path)?;
+        }
     }
+    if !keep_parent {
+        root.remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Remove only spill runs a previous process could have written (#1357, #1390).
+pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
+    let ignore_missing = |result| match result {
+        Ok(()) | Err(FsError::NotFound(_)) => Ok(()),
+        Err(error) => Err(FsError::into_midge(error)),
+    };
+    let entries = match root.list_dir(&FsPath::new(SPILL_DIR)) {
+        Ok(entries) => entries,
+        Err(FsError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error.into_midge()),
+    };
+    for entry in entries {
+        if entry.is_dir && entry.name == ORDERED_SCRATCH_DIR {
+            ignore_missing(cleanup_ordered_runs(root, &spill_path(&entry.name)))?;
+        } else if !entry.is_dir && is_spill_file(&entry.name) {
+            ignore_missing(root.remove_file(&spill_path(&entry.name)))?;
+        }
+    }
+    Ok(())
 }
 
 fn consider_lookup(ordinal_op: &OrdinalOp, key: &[u8], latest: &mut Option<(u64, IntentLookup)>) {

@@ -49,6 +49,13 @@ pub mod azure;
 mod azure_resolver;
 #[cfg(all(test, feature = "cloud-all"))]
 mod contract_tests;
+#[cfg(any(
+    feature = "cloud-aws",
+    feature = "cloud-oci",
+    feature = "cloud-azure",
+    feature = "cloud-gcp"
+))]
+mod credential_cache;
 #[cfg(feature = "cloud-common")]
 mod factory;
 #[cfg(feature = "cloud-gcp")]
@@ -258,6 +265,18 @@ pub(crate) mod test_support {
         )
     }
 
+    /// A credential endpoint that answers two requests with status 429.
+    pub(crate) fn spawn_throttled_token_server() -> ScriptedHttpServer {
+        spawn_scripted_http_response_server(vec![
+            (
+                429,
+                "application/json".to_string(),
+                r#"{"error":"too_many_requests"}"#.to_string(),
+            );
+            2
+        ])
+    }
+
     pub(crate) fn spawn_scripted_http_response_server(
         responses: Vec<(u16, String, String)>,
     ) -> ScriptedHttpServer {
@@ -372,6 +391,22 @@ pub(crate) mod test_support {
         });
 
         RecordingHttpServer { endpoint, handle }
+    }
+
+    /// Read one request, send `partial_response` and close the connection.
+    pub(crate) fn spawn_disconnecting_http_server(
+        partial_response: &'static [u8],
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind disconnecting HTTP server");
+        let endpoint = format!("http://{}", listener.local_addr().expect("server address"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept HTTP request");
+            let _request = read_complete_http_request(&mut stream);
+            stream
+                .write_all(partial_response)
+                .expect("write partial HTTP response");
+        });
+        (endpoint, handle)
     }
 
     pub(crate) fn receive_list_result(backend: &dyn CloudBackend) -> CloudOutcome<Vec<String>> {

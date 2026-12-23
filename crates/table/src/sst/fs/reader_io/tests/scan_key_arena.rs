@@ -35,7 +35,7 @@ fn should_hold_one_key_arena_when_decoding_an_interval_of_long_keys() -> MidgeRe
             &block,
             reader.format_version,
             0,
-            Some(&budget),
+            Some(&budget.clone().into()),
             &mut scratch,
         )?
     };

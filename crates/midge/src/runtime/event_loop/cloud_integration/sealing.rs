@@ -153,15 +153,7 @@ impl EventLoop {
                 "CloudAsync WAL seal deadline expired; admitted sync remains owned until completion".into(),
             );
             self.fence_wal_transition(&error, None);
-            for waiter in &pending.waiters {
-                self.respond(
-                    waiter.request_id,
-                    crate::runtime::RuntimeResponse::Error {
-                        request_id: waiter.request_id,
-                        error: error.replay(),
-                    },
-                );
-            }
+            self.fail_started_cloud_seal(std::mem::take(&mut pending.waiters), &error);
             pending.failed = true;
         }
         if pending.failed {
@@ -227,14 +219,14 @@ impl EventLoop {
             self.actors
                 .wal_actor
                 .release_fenced_writer_after_completion();
-            self.fail_cloud_seal_waiters(pending.waiters, &error);
+            self.fail_started_cloud_seal(pending.waiters, &error);
             return;
         }
         if let Err(error) = Self::after_cloud_flush_boundary() {
             let Err(error) = self.cancel_reversible_cloud_seal(pending.ticket, error) else {
                 unreachable!("a failed cloud flush boundary cannot succeed");
             };
-            self.fail_cloud_seal_waiters(pending.waiters, &error);
+            self.fail_started_cloud_seal(pending.waiters, &error);
             return;
         }
         if let Err(error) = self.validate_accepted_wal_authority_within(&pending.deadline) {
@@ -252,7 +244,7 @@ impl EventLoop {
                     self.fence_wal_transition(&error, None);
                 }
             }
-            self.fail_cloud_seal_waiters(pending.waiters, &error);
+            self.fail_started_cloud_seal(pending.waiters, &error);
             return;
         }
         match self.actors.wal_actor.submit_cloud_rotation_footer(
@@ -266,7 +258,7 @@ impl EventLoop {
             }
             Err(error) => {
                 self.settle_failed_seal_step(pending.ticket, &error);
-                self.fail_cloud_seal_waiters(pending.waiters, &error);
+                self.fail_started_cloud_seal(pending.waiters, &error);
             }
         }
     }
@@ -293,7 +285,7 @@ impl EventLoop {
                 self.actors
                     .wal_actor
                     .release_fenced_writer_after_completion();
-                self.fail_cloud_seal_waiters(pending.waiters, &error);
+                self.fail_started_cloud_seal(pending.waiters, &error);
                 return;
             }
         };
@@ -316,7 +308,7 @@ impl EventLoop {
                 self.actors
                     .wal_actor
                     .release_fenced_writer_after_completion();
-                self.fail_cloud_seal_waiters(pending.waiters, &error);
+                self.fail_started_cloud_seal(pending.waiters, &error);
             }
         }
     }
@@ -351,7 +343,7 @@ impl EventLoop {
                 self.actors
                     .wal_actor
                     .release_fenced_writer_after_completion();
-                self.fail_cloud_seal_waiters(pending.waiters, &error);
+                self.fail_started_cloud_seal(pending.waiters, &error);
                 return;
             }
         };
@@ -364,6 +356,21 @@ impl EventLoop {
             return;
         }
         self.finish_cloud_seal_upload(&plan, deadline, started, waiters);
+    }
+
+    /// Report a started seal that failed before its segment was sealed.
+    ///
+    /// The segment stays open and keeps its records. Nobody else sees the
+    /// result of a background seal, so the failure is logged here, and the next
+    /// attempt waits for the retry delay as it does when a seal cannot start.
+    fn fail_started_cloud_seal(
+        &mut self,
+        waiters: Vec<CloudSealWaiter>,
+        error: &cntryl_midge_core::common::MidgeError,
+    ) {
+        tracing::error!(%error, "CloudAsync: WAL seal failed after it started");
+        self.pipeline.durability.defer_cloud_seal_retry();
+        self.fail_cloud_seal_waiters(waiters, error);
     }
 
     fn fail_cloud_seal_waiters(
@@ -427,7 +434,9 @@ impl EventLoop {
             );
         });
         for waiter in waiters {
-            if waiter.sequence > plan.expected_max_sequence {
+            // A caller that only asked for the seal has it. Its sequence can lie
+            // above the sealed prefix when the newest commits have no WAL record.
+            if waiter.wait_for_ack && waiter.sequence > plan.expected_max_sequence {
                 self.respond(
                     waiter.request_id,
                     crate::runtime::RuntimeResponse::Error {
@@ -892,8 +901,23 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Whether a due background seal of the open segment may start.
+    ///
+    /// A fenced WAL never seals again. An older segment that still waits for
+    /// the upload queue holds a later one back, and the backlog's own retry
+    /// wakes the loop, so the seal runs as soon as the backlog is empty. A
+    /// deadline or a retry for a seal that cannot start would keep the idle
+    /// loop spinning.
+    pub(in crate::runtime::event_loop) fn background_cloud_seal_can_start(&self) -> bool {
+        !self.pipeline.wal_transition.is_fenced()
+            && self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
+    }
+
     pub(crate) fn maybe_flush_cloud_async_wal(&mut self) {
         if !self.actors.wal_actor.is_cloud_async() || self.wal_group_in_flight() {
+            return;
+        }
+        if !self.background_cloud_seal_can_start() {
             return;
         }
         if self.actors.cloud_coordinator.hybrid_storage.is_none() {

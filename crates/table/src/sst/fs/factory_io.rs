@@ -26,6 +26,7 @@ pub struct FsSstFactoryIo {
     compression_policy: CompressionPolicy,
     scratch_outstanding: Arc<std::sync::atomic::AtomicUsize>,
     compaction_scratch_directory: Option<std::path::PathBuf>,
+    reader_metadata_limit: Option<usize>,
 }
 
 impl FsSstFactoryIo {
@@ -57,6 +58,7 @@ impl FsSstFactoryIo {
             compression_policy: CompressionPolicy::default(),
             scratch_outstanding: Arc::default(),
             compaction_scratch_directory: None,
+            reader_metadata_limit: None,
         }
     }
 
@@ -73,6 +75,14 @@ impl FsSstFactoryIo {
     #[must_use]
     pub fn with_compaction_scratch_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.compaction_scratch_directory = Some(directory);
+        self
+    }
+
+    /// Let compaction start a new file before the index, filter and range
+    /// tombstones of the current one exceed `bytes`.
+    #[must_use]
+    pub fn with_reader_metadata_limit(mut self, bytes: Option<usize>) -> Self {
+        self.reader_metadata_limit = bytes;
         self
     }
 
@@ -110,6 +120,7 @@ impl FsSstFactoryIo {
         let start = std::time::Instant::now();
         let reader = if let Some(budget) = budget {
             super::SstFileIo::open_for_compaction(&path_str, Arc::clone(&self.fs), budget)?
+                .without_accelerators()
         } else {
             super::SstFileIo::open(&path_str, Arc::clone(&self.fs))?
         };
@@ -337,24 +348,23 @@ impl DynSstWriter for FsSstWriter {
         )
     }
 
+    fn reader_metadata_bytes(&self) -> usize {
+        self.streaming.as_ref().map_or(0, |streaming| {
+            streaming
+                .pipeline
+                .block_index_entries
+                .retained_bytes()
+                .saturating_add(streaming.pipeline.filter_bytes())
+        })
+    }
+
     fn estimated_size_bytes(&self) -> usize {
         if let Some(streaming) = &self.streaming {
             let pipeline = &streaming.pipeline;
             let persisted =
                 usize::try_from(streaming.sink.offset().unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
             let index = pipeline.block_index_entries.retained_bytes();
-            let current_bloom = if pipeline.current_block_keys.is_empty() {
-                0
-            } else {
-                crate::sst::bloom::BloomWriter::data_block_size_bytes(
-                    pipeline.current_block_keys.len(),
-                )
-                .saturating_add(13)
-            };
-            let bloom = pipeline
-                .block_bloom
-                .size_bytes()
-                .saturating_add(current_bloom);
+            let bloom = pipeline.filter_bytes();
             return persisted
                 .saturating_add(pipeline.current_block.len())
                 .saturating_add(index.saturating_mul(2))
@@ -641,8 +651,12 @@ impl SstFactory for FsSstFactoryIo {
             compression_policy: self.compression_policy.clone(),
             scratch_outstanding: Arc::default(),
             compaction_scratch_directory: self.compaction_scratch_directory.clone(),
+            reader_metadata_limit: self.reader_metadata_limit,
             write_limiter: self.write_limiter.clone(),
         }))
+    }
+    fn reader_metadata_limit(&self) -> Option<usize> {
+        self.reader_metadata_limit
     }
     fn output_fs(&self) -> Arc<dyn Fs> {
         self.fs

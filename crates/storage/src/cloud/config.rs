@@ -35,7 +35,11 @@ pub struct CloudWritePolicy {
     pub transient_retry: CloudRetryPolicy,
     /// Immutable WAL uploads may run concurrently; catalog commits stay serial.
     pub wal_upload_concurrency: usize,
-    /// Retained bodies, provider copies and fallback verification workspace.
+    /// Memory that running WAL uploads share: retained bodies, provider
+    /// copies and fallback verification workspace. An upload waits until
+    /// earlier ones free what it needs. A segment too large for all of it is
+    /// sent in parts; a store that takes only whole objects gets it with no
+    /// other upload beside it, and that one upload exceeds this limit.
     pub wal_upload_memory_bytes: usize,
     /// Flush a column family whose active memtable started this many WAL
     /// segments ago, bounding the cloud WAL catalog. Local mode bounds WAL

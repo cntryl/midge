@@ -19,6 +19,10 @@ pub(crate) struct WriteAdmission {
     pub(crate) slowdown_count: AtomicU64,
     pub(crate) limited_bytes: Arc<AtomicU64>,
     limiter: OnceLock<Arc<cntryl_midge_core::common::write_rate::BackgroundWriteLimiter>>,
+    /// The engine's level targets, so the debt gauge can compute its value
+    /// when the host collects.
+    #[cfg(feature = "otel")]
+    level_config: OnceLock<crate::compaction::LeveledCompactionConfig>,
 }
 
 impl WriteAdmission {
@@ -65,6 +69,25 @@ impl WriteAdmission {
             self.l0_slots.insert(cf, l0_slots);
             self.memory_bytes.store(memory, Ordering::Release);
         }
+    }
+
+    #[cfg(feature = "otel")]
+    pub(crate) fn set_level_config(&self, config: &crate::compaction::LeveledCompactionConfig) {
+        let _ = self.level_config.set(config.clone());
+    }
+
+    /// Bytes that wait for a compaction in the published SST catalogs. Unlike
+    /// [`Self::pending_bytes`] it does not depend on a configured limit, and
+    /// it costs the write path nothing.
+    #[cfg(feature = "otel")]
+    pub(crate) fn published_pending_bytes(
+        &self,
+        published: &crate::runtime::snapshot_cache::SnapshotCache,
+    ) -> Option<u64> {
+        let views = published.sst_views();
+        self.level_config.get().map(|config| {
+            config.estimated_pending_bytes(views.iter().flat_map(|view| view.files()))
+        })
     }
 
     pub(crate) fn update_manifest(&self, pending_bytes: u64) {

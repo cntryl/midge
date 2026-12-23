@@ -915,3 +915,58 @@ fn should_report_durable_append_when_stat_after_write_fails() {
         2
     );
 }
+
+/// An authority that refuses once `lost` is set, as a lease does after a
+/// takeover.
+fn revocable_authority(lost: &Arc<AtomicBool>) -> WriteAuthority {
+    let lost = Arc::clone(lost);
+    Arc::new(move |run: &mut dyn FnMut()| {
+        if lost.load(Ordering::SeqCst) {
+            return Err(MidgeError::Fenced("the lease moved to a successor".into()));
+        }
+        run();
+        Ok(())
+    })
+}
+
+#[test]
+fn should_write_nothing_when_the_writer_lost_its_authority() {
+    // Arrange: one durable edit, then a successor takes the database over.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = ManifestStore::new(observed(&directory));
+    let lost = Arc::new(AtomicBool::new(false));
+    store.set_write_authority(Some(revocable_authority(&lost)));
+    store.append(&add_sst(1)).expect("append as the owner");
+    let manifest = crate::metadata::ManifestPersistence::load(directory.path()).unwrap();
+    let files = || {
+        [
+            crate::metadata::files::JOURNAL,
+            crate::metadata::files::MANIFEST_SNAPSHOT,
+        ]
+        .map(|name| std::fs::read(directory.path().join(name)).ok())
+    };
+    let before = files();
+    lost.store(true, Ordering::SeqCst);
+
+    // Act
+    let ddl = store.append_ddl_for(Origin::Ddl, &add_sst(2));
+    let refused = [
+        store.append(&add_sst(2)).map(|_| ()),
+        store.append_batch(&[add_sst(2)]).map(|_| ()),
+        store.save_snapshot(&manifest).map(|_| ()),
+        store
+            .save_captured_snapshot_for(Origin::Unclassified, &manifest)
+            .map(|_| ()),
+        store.with_write_authority(|| panic!("a fenced writer must not reach the file")),
+    ];
+
+    // Assert: every writer is refused before it changes a byte, and a refused
+    // DDL edit has a known outcome.
+    assert!(ddl.is_err_and(
+        |failure| !failure.may_have_written && matches!(failure.error, MidgeError::Fenced(_))
+    ));
+    for result in refused {
+        assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
+    }
+    assert_eq!(files(), before);
+}

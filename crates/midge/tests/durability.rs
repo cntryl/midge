@@ -2936,6 +2936,83 @@ mod recovery_policy_api {
     }
 
     #[test]
+    fn should_reopen_strictly_when_salvage_opened_a_corrupt_intent_log() {
+        // Arrange: a flush leaves complete frames in the intent log, and one
+        // byte inside the first of them is damaged.
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path();
+        let open = |policy| {
+            Engine::open(
+                OpenOptions::local(db_path)
+                    .recovery_policy(policy)
+                    .build()
+                    .expect("build options"),
+            )
+        };
+        let put = |engine: &Engine, key: &[u8]| {
+            let mut tx = engine
+                .begin_tx(0, cntryl_midge::TransactionMode::ReadWrite)
+                .expect("begin tx");
+            tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
+            tx.commit(cntryl_midge::WriteOptions::sync())
+                .expect("sync commit");
+        };
+        {
+            let mut engine = open(RecoveryPolicy::Strict).expect("first open");
+            let cf = engine.get_column_family("default").expect("default family");
+            put(&engine, b"before");
+            engine.flush_cf(&cf).expect("flush before corruption");
+            engine.shutdown(Duration::from_secs(5)).expect("shutdown");
+        }
+        let intent_log = db_path.join("intent_log.json");
+        let mut bytes = fs::read(&intent_log).expect("read intent log");
+        bytes[20] ^= 0x01;
+        fs::write(&intent_log, &bytes).expect("damage intent log");
+        assert!(matches!(
+            open(RecoveryPolicy::Strict),
+            Err(MidgeError::RecoveryFailed(_))
+        ));
+
+        // Act: salvage accepts the database, so it must be usable again.
+        let mut engine = open(RecoveryPolicy::Salvage).expect("salvage open");
+        let cf = engine.get_column_family("default").expect("default family");
+        put(&engine, b"after");
+        let flush = engine.flush_cf(&cf);
+        let stopped = engine.shutdown(Duration::from_secs(5));
+        drop(engine);
+        let reopened = open(RecoveryPolicy::Strict);
+
+        // Assert
+        assert!(
+            flush.is_ok() && stopped.is_ok() && reopened.is_ok(),
+            "flush={flush:?} shutdown={stopped:?} strict reopen={:?}",
+            reopened.as_ref().err()
+        );
+        let reopened = reopened.expect("strict reopen");
+        let read = reopened
+            .begin_tx(0, cntryl_midge::TransactionMode::ReadOnly)
+            .expect("begin read");
+        for key in [b"before".as_slice(), b"after"] {
+            assert_eq!(
+                read.get(key).expect("read key").as_deref(),
+                Some(&b"value"[..])
+            );
+        }
+        let preserved: Vec<_> = fs::read_dir(db_path)
+            .expect("read database directory")
+            .map(|entry| entry.expect("directory entry"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("intent_log.json.corrupt.")
+            })
+            .map(|entry| fs::read(entry.path()).expect("read preserved intent log"))
+            .collect();
+        assert_eq!(preserved, [bytes], "the damaged log stays for inspection");
+    }
+
+    #[test]
     fn should_fail_strict_open_when_wal_is_corrupt() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");

@@ -295,7 +295,7 @@ impl CommitLinks {
         if self.commits > 0 {
             let create_linked = || {
                 let span = create_span();
-                span.record("midge.cloud.commits", self.commits);
+                span.record("midge.cloud.commits", super::spans::number(self.commits));
                 if !span.is_disabled() {
                     span.in_scope(|| {
                         opentelemetry::Context::map_current(|current| {

@@ -67,11 +67,9 @@ impl RuntimeDispatcher {
                 HandleOutcome::Continue
             }
             RuntimeMsg::WalSync { request_id } => WalCoordinator::sync(event_loop, request_id),
-            RuntimeMsg::SealWalForCloud {
-                request_id,
-                sequence,
-                wait_for_ack,
-            } => WalCoordinator::seal_for_cloud(event_loop, request_id, sequence, wait_for_ack),
+            msg @ (RuntimeMsg::SealWalForCloud { .. } | RuntimeMsg::WaitCloudDurable { .. }) => {
+                Self::request_cloud_durability(event_loop, &msg)
+            }
             RuntimeMsg::CompactAll { request_id } => {
                 CompactionCoordinator::compact_all(event_loop, request_id)
             }
@@ -171,6 +169,27 @@ impl RuntimeDispatcher {
             wal_durability_policy,
             wal_batch_config,
         })
+    }
+
+    fn request_cloud_durability(event_loop: &mut EventLoop, msg: &RuntimeMsg) -> HandleOutcome {
+        match *msg {
+            RuntimeMsg::SealWalForCloud {
+                request_id,
+                sequence,
+                wait_for_ack,
+            } => WalCoordinator::seal_for_cloud(event_loop, request_id, sequence, wait_for_ack),
+            RuntimeMsg::WaitCloudDurable {
+                request_id,
+                sequence,
+                asserted_family,
+            } => WalCoordinator::wait_cloud_durable(
+                event_loop,
+                request_id,
+                sequence,
+                asserted_family,
+            ),
+            _ => unreachable!("other message routed to request_cloud_durability"),
+        }
     }
 
     fn flush_memtable(

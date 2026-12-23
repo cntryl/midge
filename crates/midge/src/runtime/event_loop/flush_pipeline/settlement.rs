@@ -233,6 +233,9 @@ impl EventLoop {
     }
 
     pub(in crate::runtime::event_loop) fn drain_inline_flush_worker(&mut self) {
+        // Inline jobs are drained to completion. This only ends a hung fixture.
+        const HANG_LIMIT: Duration = Duration::from_mins(2);
+
         if !self.pipeline.inline_flush_worker {
             return;
         }
@@ -240,7 +243,7 @@ impl EventLoop {
             match self
                 .pipeline
                 .flush_worker_result_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_LIMIT)
             {
                 Ok(result) => self.handle_flush_worker_result(result),
                 Err(_) => break,

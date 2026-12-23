@@ -55,14 +55,30 @@ options before opening. Public builder controls include `goal`,
 ## Entry size admission
 
 `Transaction::put`, `insert`, and point `delete` reject entries whose full key,
-value, and SST V4 entry header exceed 64 MiB, returning `MidgeError::ResourceLimit`
+value, and SST V5 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
 before adding the operation to the transaction or spilling it to disk. A rejected
 operation leaves previously staged operations intact. The check uses the full key
 because any entry can start a block after flush or compaction.
 
-The header occupies 26 bytes, or 34 bytes for keys longer than 65,535 bytes; TTL
-presence does not change its size. For a three-byte key, the maximum value size
-is therefore 67,108,835 bytes. Memory/admission budgets can impose smaller limits.
+The framing takes 26 bytes plus the key length and the value length as variable
+length integers, which take one to four bytes each: one byte up to 127, two up
+to 16,383, three up to 2,097,151, and four above. Those 26 bytes always include
+the eight bytes of an expiration time, so a TTL does not change the limit. For a
+three-byte key, the maximum value size is therefore 67,108,830 bytes.
+Memory/admission budgets can impose smaller limits.
+A commit that needs a check (`insert`, `ConflictPolicy::AbortOnWriteConflict` or
+`assert_value`) has no smaller limit than one that does not.
+
+A transaction has no size limit of its own. One that outgrows a single 64 MiB WAL
+record, or the transaction memory pool, moves to spill files on the local disk and
+is logged as several records. Cloud mode also refuses a transaction that recovery
+could not replay: one above 1/16 of the memory budget or half of the local storage
+budget.
+
+Except in an in-memory database, an entry also has to fit into a WAL record. When
+key and value exceed 67,108,797 bytes together, that can depend on whether the
+value compresses. If it does not fit, the commit returns
+`MidgeError::ResourceLimit` and logs nothing.
 The admission ceiling applies regardless of the selected compression policy.
 `delete_range` applies point-key limits to both endpoints and limits their
 combined encoded range block to 64 MiB, including its 20-byte header. Rejection
@@ -71,8 +87,8 @@ also leaves previously staged operations intact.
 Readable legacy uncompressed entries larger than this admission ceiling remain
 readable and compactable when the compaction memory budget can hold their working
 buffers. Compaction writes oversized blocks uncompressed, even when compression
-is configured. This preserves SST V4 compatibility without relaxing compressed
-decoder limits or repairing previously written oversized compressed blocks.
+is configured. This keeps such files usable without relaxing compressed decoder
+limits or repairing previously written oversized compressed blocks.
 
 Disabling `background_compaction` suppresses ordinary automatic work. Reaching
 the hard L0 admission ceiling still schedules pressure-recovery compaction during
@@ -155,7 +171,9 @@ caller timeout remains outcome-ambiguous.
 
 Explicit `compact_all()` work shares one caller deadline across queueing,
 filename reservation, compute, output uploads, and all publication phases and
-column families. Expiry returns `MidgeError::Timeout` and refuses new publication
+column families. A column-family drop that waits for a running compaction goes
+first; the call then continues, and it returns success only when no work is
+left. Expiry returns `MidgeError::Timeout` and refuses new publication
 work for that caller. Compute observes expiry at its safe stop points.
 Accepted workers retain their inputs, payloads, reservations, and
 lease until safe settlement; an uncertain remote publication keeps both data
@@ -196,8 +214,10 @@ against the dropped column family.
 and `MidgeError::licenses_unflushed_discard` is the supported way to test for
 it. In particular `MidgeError::Busy` from this API does **not** mean there is
 unflushed data: it also reports in-flight flush publication, a remote DDL
-registry CAS conflict, an active storage-verification barrier, and shutdown.
-Those clear on their own, so retry the safe drop rather than escalating.
+registry CAS conflict, an active storage-verification barrier, and a shutdown
+that is still running. Retry the safe drop rather than escalating. The other
+conditions clear on their own; a shutdown ends in `MidgeError::Closed`, which
+means the engine has stopped and no retry can succeed.
 
 If a submitted create or drop outlives the caller's runtime response deadline,
 or the runtime exits before responding, it returns `MidgeError::OutcomeUnknown`:
@@ -303,7 +323,9 @@ cloud wait only where it matters, commit with `cloud_async` through
 `Transaction::commit_with_sequence`, then call
 `Engine::wait_cloud_durable(sequence, timeout)` where the caller needs the
 write to survive loss of the local cache; `Engine::cloud_durable_sequence`
-reports the frontier directly. Cloud provider
+reports the frontier directly. The frontier counts WAL records, so it says
+nothing about a `best_effort` commit; a wait for such a commit ends after the
+flush that covers it is published. Cloud provider
 configuration is exposed through `CloudProviderConfig` and feature-specific
 credential source types; see [cloud setup](../operations/cloud-setup.md).
 Provider payloads are private-field typed configurations, so invalid

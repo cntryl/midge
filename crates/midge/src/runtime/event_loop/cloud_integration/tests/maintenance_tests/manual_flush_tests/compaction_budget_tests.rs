@@ -29,7 +29,8 @@ const CALLER_BUDGET: Duration = Duration::from_secs(5);
 // Target-phase expiry must not require wasting time in an unrelated earlier
 // phase just to make its remaining allowance smaller than the provider cap.
 const PROVIDER_CAP: Duration = Duration::from_secs(8);
-const FIXTURE_WAIT: Duration = Duration::from_secs(8);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const FIXTURE_WAIT: Duration = Duration::from_mins(2);
 const MANUAL_REQUEST: u64 = 92_400;
 const COMMITTED_POINTER_KEY: &str = "metadata/committed-pointer.v1";
 
@@ -511,6 +512,7 @@ impl BudgetFixture {
         }
         let (_, messages) = crossbeam::channel::unbounded();
         self.el.handle_runtime_msg(completion, &messages);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut self.el);
     }
 
     fn complete_actual_phase(&mut self, next_hold: Option<MetadataHold>) -> PhaseEvidence {
@@ -532,7 +534,18 @@ impl BudgetFixture {
             self.backend.arm(hold.phase, hold.until);
         }
         CompactionCoordinator::handle_publication_completion(&mut self.el, completion);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut self.el);
+        // A failed publication is kept and finishes in the background, which
+        // clears its intent. Hold it until `finish_publication`.
+        self.retry_phase_in(Duration::from_hours(1));
         observed
+    }
+
+    fn retry_phase_in(&mut self, delay: Duration) {
+        let publication = &mut self.el.publication.compaction_publication;
+        if let Some(pending) = publication.get_mut() {
+            pending.retry_phase_in_for_test(delay);
+        }
     }
 
     fn committed_manifest(&mut self) -> MidgeResult<cntryl_midge_durability::metadata::Manifest> {
@@ -592,6 +605,7 @@ impl BudgetFixture {
 
     /// Drive the loop until the kept publication has settled.
     fn finish_publication(&mut self) {
+        self.retry_phase_in(Duration::ZERO);
         let until = Instant::now() + FIXTURE_WAIT;
         let (_, messages) = crossbeam::channel::unbounded();
         while self.el.publication.compaction_publication.is_active() {

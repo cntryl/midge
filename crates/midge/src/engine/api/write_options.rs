@@ -65,6 +65,13 @@ impl WriteOptions {
     /// 3. Switch to `buffered()` or `sync()` for measured workload
     /// 4. If engine restarts, reload initial dataset from scratch
     ///
+    /// # Cloud-backed storage
+    /// The cloud durability frontier counts WAL records, so it says nothing
+    /// about these commits. `Engine::wait_cloud_durable` reports one as durable
+    /// once a flush that covers it is published. A `cloud_strict()` commit that
+    /// only asserts values fails with a retryable `MidgeError::Busy` while its
+    /// column family holds such commits unflushed.
+    ///
     #[must_use]
     pub fn best_effort() -> Self {
         Self {

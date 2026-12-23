@@ -134,6 +134,13 @@ pub trait SstStateReader: Send + Sync {
     /// Return all range tombstones stored in this SST.
     fn range_tombstones(&self) -> Vec<RangeTombstone>;
 
+    /// Move the range tombstones out of a reader of which only the raw
+    /// versions are still needed. The reader keeps their memory charge, so it has to
+    /// outlive them. A reader that does not hold them returns a copy.
+    fn take_range_tombstones(&mut self) -> Vec<RangeTombstone> {
+        self.range_tombstones()
+    }
+
     /// The highest sequence of a range tombstone in this SST, visible at
     /// `snapshot_seq`, that covers `key`. Readers that hold their tombstones
     /// override this to avoid the copy.
@@ -290,6 +297,12 @@ pub trait DynSstWriter: Send {
     /// Retained/encoded size used for soft compaction rollover.
     fn estimated_size_bytes(&self) -> usize;
 
+    /// Bytes of index and filter that a reader of this file will load, so far.
+    /// A writer that does not know leaves its output to the size target alone.
+    fn reader_metadata_bytes(&self) -> usize {
+        0
+    }
+
     /// Conservative final file size, including all data, indexes, filters,
     /// tombstones and framing, or `None` when the writer cannot establish one.
     /// Bounded local staging rejects a `None` before finalization. Required, so
@@ -404,6 +417,11 @@ pub trait SstFactory: Send + Sync {
     /// Independent scratch ownership for one background worker, retaining the
     /// same filesystem, compression and shared I/O admission configuration.
     fn fork_for_worker(&self) -> Option<std::sync::Arc<dyn SstFactory>> {
+        None
+    }
+    /// The most file metadata one compaction output should give its readers.
+    /// `None` leaves the output to the size target alone.
+    fn reader_metadata_limit(&self) -> Option<usize> {
         None
     }
     /// Filesystem that owns SST outputs and their metadata, identity and cleanup.

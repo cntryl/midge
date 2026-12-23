@@ -1,3 +1,4 @@
+use super::compaction::CompactionCoordinator;
 use super::*;
 use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::TestRuntimeMsg;
@@ -36,6 +37,20 @@ pub(super) fn wait_for_owned_compaction_ticket(el: &EventLoop, deadline: Instant
             "owned compaction ticket did not settle"
         );
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+/// Wait until the publication worker has the phase that was just submitted.
+///
+/// A delete worker can have the metadata lock at that moment. The event loop
+/// then tries the capture again on a later turn, which a fixture that steps the
+/// publication by hand does not run.
+pub(super) fn admit_deferred_publication(el: &mut EventLoop) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while CompactionCoordinator::has_pending_capture(el) {
+        assert!(Instant::now() < deadline, "the capture was never admitted");
+        std::thread::sleep(Duration::from_millis(1));
+        CompactionCoordinator::retry_pending_publication(el);
     }
 }
 
@@ -412,7 +427,8 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_fa
     let shared_metadata = Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::from_object_store(
             shared_metadata_store,
-            Duration::from_secs(5),
+            // Only ends a request that hangs. A slow machine does not reach it.
+            Duration::from_mins(2),
         ),
     );
     let inventory: Arc<dyn cntryl_midge_storage::inventory::ObjectInventory> = cloud.clone();
@@ -1937,6 +1953,60 @@ fn should_capture_runtime_health_at_verification_barrier_acquisition() {
     ));
 }
 
+/// Both requests that freeze the storage layout.
+const BEGIN_LAYOUT_BARRIER: [fn(&mut EventLoop, u64) -> HandleOutcome; 2] = [
+    EventLoop::begin_storage_verification,
+    EventLoop::begin_backup_capture,
+];
+
+#[test]
+fn should_not_hold_a_barrier_when_its_caller_stopped_waiting_first() {
+    for begin in BEGIN_LAYOUT_BARRIER {
+        // Arrange: the caller timed out, and its end request came first.
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+        let router = Arc::clone(&event_loop.routing.router);
+        let _late = router.register(104, "TestRequest");
+        assert!(router.abandon(104, Duration::from_millis(1)));
+        let end = router.register(105, "TestRequest");
+        event_loop.end_storage_verification(105, 104);
+
+        // Act
+        begin(&mut event_loop, 104);
+
+        // Assert: the next caller gets the barrier.
+        assert!(matches!(
+            end.try_recv(),
+            Ok(RuntimeResponse::Error {
+                error: cntryl_midge_core::common::MidgeError::InvalidArgument(_),
+                ..
+            })
+        ));
+        assert_eq!(event_loop.publication.verification_barrier.token, None);
+        let next = router.register(106, "TestRequest");
+        begin(&mut event_loop, 106);
+        assert!(matches!(
+            next.try_recv(),
+            Ok(RuntimeResponse::StorageVerificationBarrier { token: 106, .. })
+        ));
+        assert_eq!(event_loop.publication.verification_barrier.token, Some(106));
+    }
+}
+
+#[test]
+fn should_not_hold_a_barrier_when_nobody_receives_the_answer() {
+    for begin in BEGIN_LAYOUT_BARRIER {
+        // Arrange: the caller is still registered, but its receiver is gone.
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+        drop(event_loop.routing.router.register(104, "TestRequest"));
+
+        // Act
+        begin(&mut event_loop, 104);
+
+        // Assert
+        assert_eq!(event_loop.publication.verification_barrier.token, None);
+    }
+}
+
 #[test]
 fn should_reject_storage_verification_while_flush_publication_is_active() {
     // Arrange
@@ -2626,7 +2696,8 @@ fn verify_bounded_recovered_wal_upload_queue() -> cntryl_midge_core::common::Mid
         .backlog()
         .len();
     let queued_after_open = storage.pending_upload_count();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Only ends a test that hangs. A slow machine does not reach it.
+    let deadline = Instant::now() + Duration::from_mins(2);
     while Instant::now() < deadline
         && (!event_loop
             .actors
@@ -2907,6 +2978,240 @@ fn should_keep_drop_deferred_when_compaction_notification_precedes_owned_ticket(
     verify_deferred_drop_order(true);
 }
 
+#[test]
+fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
+    // Arrange: two families hold overlapping L0 files; a third one is empty.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    event_loop
+        .actors
+        .compaction_actor
+        .configure_concurrency(1)
+        .expect("one compaction worker");
+    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    event_loop.state.set_compaction_enabled(false);
+    let busy =
+        ["first", "second"].map(|name| create_event_loop_test_column_family(&mut event_loop, name));
+    let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
+    for cf_id in busy {
+        for sequence in 1..=2 {
+            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, sequence);
+            let bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
+            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
+                .expect("write input SST");
+            add_event_loop_test_sst_metadata(
+                &mut event_loop,
+                name,
+                0,
+                cf_id,
+                &bytes,
+                (b"key", b"key"),
+                sequence,
+            );
+        }
+    }
+    let l0_files = |event_loop: &EventLoop| {
+        event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.level == 0)
+            .map(|file| file.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let compact = register_event_loop_test_response(&event_loop, 8_301, "CompactAll");
+    let dropped = register_event_loop_test_response(&event_loop, 8_302, "TestRequest");
+    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
+    event_loop.handle_runtime_msg(RuntimeMsg::CompactAll { request_id: 8_301 }, &msg_rx);
+    event_loop.handle_runtime_msg(
+        RuntimeMsg::ManifestDropColumnFamily {
+            request_id: 8_302,
+            cf_id: victim,
+            discard_unflushed: false,
+        },
+        &msg_rx,
+    );
+    assert_one_deferred_publication_message(&event_loop);
+
+    // Act: run the loop's own steps until compact_all is answered.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while compact.is_empty() && Instant::now() < deadline {
+        if let Ok(message) = worker_rx.try_recv() {
+            event_loop.handle_runtime_msg(message, &msg_rx);
+        } else {
+            event_loop.restore_publication_deferred_message();
+            if event_loop.process_pending_message(&msg_rx).is_none() {
+                event_loop.run_request_fairness_slot();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    // Assert
+    let response = compact.try_recv().expect("compact_all response");
+    let remaining = l0_files(&event_loop);
+    assert!(
+        matches!(response, RuntimeResponse::Ok { .. }),
+        "{response:?}"
+    );
+    assert!(
+        remaining.is_empty(),
+        "compact_all reported success with L0 files left: {remaining:?}; drop answered: {}",
+        !dropped.is_empty()
+    );
+    let dropped = dropped.try_recv().expect("the drop went first");
+    assert!(matches!(dropped, RuntimeResponse::Ok { .. }), "{dropped:?}");
+}
+
+#[test]
+fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() {
+    use super::compaction::CompactionCoordinator;
+
+    // Arrange: the drop needs a flush that is still being built, and
+    // compact_all left its turn to the drop.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
+    event_loop.state.sequence = 1;
+    let family = event_loop.state.get_cf(victim).expect("family");
+    family
+        .memtable
+        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)
+        .expect("row");
+    let flush_id = event_loop
+        .freeze_active_memtable(victim)
+        .expect("freeze")
+        .expect("frozen memtable");
+    let (_, flush) = event_loop
+        .state
+        .immutable_flush_by_id_mut(flush_id)
+        .expect("immutable flush");
+    flush.phase = crate::runtime::state::ImmutableFlushPhase::Building;
+    let compact = register_event_loop_compaction_waiter(&mut event_loop, 8_311);
+    event_loop
+        .publication
+        .publication_gate
+        .defer(RuntimeMsg::ManifestDropColumnFamily {
+            request_id: 8_312,
+            cf_id: victim,
+            discard_unflushed: false,
+        });
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_hours(1));
+
+    // Act
+    let ready_behind_the_flush =
+        CompactionCoordinator::manual_compaction_ready_to_resume(&event_loop);
+    let busy_behind_the_flush = event_loop.has_actionable_work();
+    event_loop.publication.publication_gate.take_deferred();
+    let ready_after_the_drop =
+        CompactionCoordinator::manual_compaction_ready_to_resume(&event_loop);
+
+    // Assert: only the flush can wake the loop, and compact_all goes on after
+    // the drop.
+    assert!(!ready_behind_the_flush);
+    assert!(!busy_behind_the_flush, "the loop turns without any work");
+    assert!(ready_after_the_drop);
+    assert!(compact.is_empty(), "compact_all is still owed its work");
+}
+
+/// Retry time that does not pass.
+struct StoppedRetryClock(Instant);
+
+impl crate::runtime::retry_schedule::RetryClock for StoppedRetryClock {
+    fn now(&self) -> Instant {
+        self.0
+    }
+}
+
+#[test]
+fn should_compact_another_family_next_when_a_local_repair_fails() {
+    // Arrange: one family needs an overlap repair whose inputs are damaged,
+    // and another has a full L0.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    event_loop
+        .actors
+        .compaction_actor
+        .set_l0_file_count_threshold(3);
+    event_loop.pipeline.compaction_retries = super::compaction_retry::CompactionRetryState::new(
+        Arc::new(StoppedRetryClock(Instant::now())),
+        |ceiling| ceiling,
+    );
+    let damaged = create_event_loop_test_column_family(&mut event_loop, "damaged");
+    let healthy = create_event_loop_test_column_family(&mut event_loop, "healthy");
+    for (cf_id, level) in [(damaged, 1), (healthy, 0)] {
+        for sequence in 1..=3 {
+            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, level, sequence);
+            let mut bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
+            if cf_id == damaged {
+                bytes = b"damaged".to_vec();
+            }
+            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
+                .expect("write input SST");
+            add_event_loop_test_sst_metadata(
+                &mut event_loop,
+                name,
+                level,
+                cf_id,
+                &bytes,
+                (b"key", b"key"),
+                sequence,
+            );
+        }
+    }
+    // Only files with complete bounds can show an overlap to repair.
+    for file in &mut event_loop.state.manifest.test_mut().files {
+        file.key_bounds_complete = true;
+    }
+    let turn = |event_loop: &mut EventLoop| {
+        event_loop.run_background_compaction_maintenance_if_due();
+        if event_loop.actors.compaction_actor.active_count() == 0 {
+            return "nothing started";
+        }
+        let repair = event_loop
+            .actors
+            .compaction_actor
+            .active_same_level_repair();
+        // A completion message only wakes the loop, which then polls the job.
+        let hang_limit = Instant::now() + Duration::from_mins(2);
+        while event_loop.actors.compaction_actor.active_count() > 0 {
+            assert!(Instant::now() < hang_limit, "the compaction must end");
+            event_loop.reap_compaction_compute_results();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if repair {
+            "repair"
+        } else {
+            "merge"
+        }
+    };
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .mark_due();
+
+    // Act: two turns, while the retry of the failed repair is not due yet.
+    let jobs = [turn(&mut event_loop), turn(&mut event_loop)];
+
+    // Assert
+    let level_0 = |cf_id| {
+        event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.cf_id == cf_id && file.level == 0)
+            .count()
+    };
+    assert_eq!(jobs, ["repair", "merge"]);
+    assert_eq!(level_0(healthy), 0);
+    assert!(!event_loop.pipeline.compaction_retries.eligible(damaged));
+}
+
 fn launch_compaction_with_followup_debt(event_loop: &mut EventLoop, cf_id: u32) {
     let current_input = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
     for (name, key, sequence) in
@@ -2972,10 +3277,10 @@ fn verify_deferred_drop_order(early_notification: bool) {
     event_loop
         .pipeline
         .background_compaction_schedule
-        .defer_for(std::time::Duration::from_secs(30));
+        .defer_for(Duration::from_hours(1));
 
     // Act
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_mins(2);
     let completion = if early_notification {
         worker_rx
             .recv_deadline(deadline)
@@ -3817,4 +4122,154 @@ fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_
         // Assert
         assert_eq!(actor.max_grandparent_overlap_bytes(), configured);
     }
+}
+
+/// Append one commit under `policy`, and queue a caller that waits for its sync.
+fn append_commit_with_sync_waiter(
+    event_loop: &mut EventLoop,
+    policy: cntryl_midge_durability::wal::DurabilityPolicy,
+) -> crossbeam::channel::Receiver<crate::runtime::RuntimeResponse> {
+    let request_id = 98_990;
+    let response = event_loop.routing.router.register(request_id, "WalAppend");
+    let _ = event_loop.actors.wal_actor.append_transaction(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::TransactionAppendParams {
+            request_id,
+            ops: vec![crate::runtime::TransactionOp::Put {
+                cf_id: 0,
+                key: bytes::Bytes::from_static(b"key"),
+                value: bytes::Bytes::from_static(b"value"),
+                ttl_seconds: None,
+                insert_only: false,
+            }],
+            assertions: Vec::new(),
+            durability_policy: Some(policy),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    );
+    event_loop.pipeline.durability.queue_waiter(
+        crate::runtime::durability::DurabilityWaiter::Test(
+            crate::runtime::durability::TestDurabilityWaiter::WalAppend {
+                request_id,
+                sequence: 1,
+            },
+        ),
+    );
+    response
+}
+
+/// Wait until the batch window is over, then run the sync it makes due.
+fn run_due_batched_sync(event_loop: &mut EventLoop) {
+    let window = event_loop
+        .actors
+        .wal_actor
+        .sync_deadline_timeout()
+        .unwrap_or_default();
+    std::thread::sleep(window + Duration::from_millis(20));
+    let (_requests, msg_rx) = crossbeam::channel::unbounded::<crate::runtime::RuntimeMsg>();
+    event_loop.progress_pass(&msg_rx);
+}
+
+/// The caller has its error, the loop has nothing left to do, and shutdown
+/// still reports that buffered records did not become durable.
+fn assert_fenced_loop_goes_idle(
+    event_loop: &mut EventLoop,
+    waiter: &crossbeam::channel::Receiver<crate::runtime::RuntimeResponse>,
+    context: &str,
+) {
+    assert!(event_loop.pipeline.wal_transition.is_fenced(), "{context}");
+    assert!(
+        matches!(
+            waiter.try_recv(),
+            Ok(crate::runtime::RuntimeResponse::Error { .. })
+        ),
+        "{context}: the caller that waits for the sync gets the error"
+    );
+    assert!(
+        event_loop.actors.wal_actor.has_pending_data(),
+        "{context}: the records stay unsynced"
+    );
+
+    // Everything else a pass does ends after a few passes.
+    let (_requests, msg_rx) = crossbeam::channel::unbounded::<crate::runtime::RuntimeMsg>();
+    let mut passes = 0;
+    while passes < 1000 && event_loop.run_actionable_pass(&msg_rx, 64).is_some() {
+        passes += 1;
+    }
+    assert!(passes < 1000, "{context}: the loop never went idle");
+    assert_ne!(
+        event_loop.idle_progress_timeout(),
+        Some(Duration::ZERO),
+        "{context}: the loop does not sleep"
+    );
+    assert!(event_loop.publication.verification_barrier.activate(7));
+    assert!(!event_loop.has_actionable_work(), "{context}: verification");
+    assert_ne!(event_loop.idle_progress_timeout(), Some(Duration::ZERO));
+    let _ = event_loop.publication.verification_barrier.release(7);
+
+    let shutdown = event_loop.routing.router.register(98_991, "Shutdown");
+    event_loop.handle_shutdown(Some(98_991));
+    assert!(
+        matches!(
+            shutdown.try_recv(),
+            Ok(crate::runtime::RuntimeResponse::Error { .. })
+        ),
+        "{context}: shutdown reports the loss"
+    );
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_go_idle_when_a_failed_sync_has_fenced_the_local_wal(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    for policy in [
+        cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+        cntryl_midge_durability::wal::DurabilityPolicy::Strict,
+    ] {
+        // Arrange: one commit whose WAL sync finds the disk full.
+        let mut event_loop = create_test_local_event_loop()?;
+        fail::cfg("midge::wal::inject_no_space_on_sync", "return").expect("inject sync failure");
+        let waiter = append_commit_with_sync_waiter(&mut event_loop, policy);
+
+        // Act
+        run_due_batched_sync(&mut event_loop);
+        fail::remove("midge::wal::inject_no_space_on_sync");
+
+        // Assert
+        assert_fenced_loop_goes_idle(&mut event_loop, &waiter, &format!("{policy:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_go_idle_when_the_lease_is_lost_before_a_batched_sync(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: a buffered commit, then the writer loses its lease.
+    let mut event_loop = create_test_local_event_loop()?;
+    let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
+    validity
+        .activate(
+            event_loop.authority.fencing.writer_epoch,
+            Instant::now() + Duration::from_mins(1),
+        )
+        .expect("activate the lease");
+    event_loop
+        .actors
+        .wal_actor
+        .set_lease_validity(Some(Arc::clone(&validity)));
+    let waiter = append_commit_with_sync_waiter(
+        &mut event_loop,
+        cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+    );
+    assert!(event_loop.actors.wal_actor.has_pending_data());
+    validity.expire_for_test();
+
+    // Act
+    run_due_batched_sync(&mut event_loop);
+
+    // Assert
+    assert_fenced_loop_goes_idle(&mut event_loop, &waiter, "lost lease");
+    Ok(())
 }

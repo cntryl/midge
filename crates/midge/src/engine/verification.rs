@@ -351,7 +351,10 @@ pub(super) fn verify_storage_path(
     runtime_health: Option<EngineHealth>,
 ) -> MidgeResult<StorageVerificationReport> {
     let root = super::startup::existing_host_root(db_path)?;
-    verify_storage_root(&root, db_path, runtime_health, None, None)
+    let report = verify_storage_root(&root, db_path, runtime_health, None, None)?;
+    // A missing WAL replays nothing, as an empty one does (#1340).
+    super::startup::lost_wal::verify(&root, db_path)?;
+    Ok(report)
 }
 
 /// Verify the database served by `fs`; `db_path` names it in errors.
@@ -573,13 +576,37 @@ impl Drop for VerificationBarrierGuard {
         let token = self.token;
         let spawn_result = std::thread::Builder::new()
             .name("midge-verification-barrier-reaper".to_string())
-            .spawn(move || {
-                if let Err(error) = runtime_handle.release_storage_verification_barrier(token) {
-                    tracing::warn!(%error, token, "verification barrier reaper could not release token");
-                }
-            });
+            .spawn(move || release_abandoned_barrier(&runtime_handle, token));
         if let Err(error) = spawn_result {
             tracing::error!(%error, token, "failed to spawn verification barrier reaper");
+            // Nobody else ends this barrier, so this thread has to try.
+            if let Err(error) = self
+                .runtime_handle
+                .release_storage_verification_barrier(token)
+            {
+                tracing::warn!(%error, token, "could not release an abandoned verification barrier");
+            }
+        }
+    }
+}
+
+/// End a barrier whose owner no longer waits for the result.
+///
+/// Commits fail with `Busy` until it ends, so a runtime that is too busy to
+/// take the request is asked again for as long as it runs.
+fn release_abandoned_barrier(runtime_handle: &crate::runtime::RuntimeHandle, token: u64) {
+    loop {
+        match runtime_handle.release_storage_verification_barrier(token) {
+            // An unknown token holds no barrier: the runtime dropped the begin
+            // request, or an earlier end request was slow to be answered.
+            Ok(()) | Err(MidgeError::InvalidArgument(_)) => return,
+            Err(error @ MidgeError::Timeout(_)) => {
+                tracing::warn!(%error, token, "still releasing an abandoned verification barrier");
+            }
+            Err(error) => {
+                tracing::warn!(%error, token, "verification barrier reaper could not release token");
+                return;
+            }
         }
     }
 }
@@ -740,6 +767,34 @@ mod tests {
     }
 
     #[test]
+    fn should_release_an_abandoned_barrier_when_the_request_queue_was_full_at_first() {
+        // Arrange: nothing takes requests, and each attempt has 5 ms.
+        let (_runtime, mut handle) =
+            crate::runtime::Runtime::new_with_response_timeout(std::time::Duration::from_millis(5));
+        let (requests, queue) = crossbeam::channel::bounded(1);
+        handle.msg_tx = requests;
+        handle
+            .send(crate::runtime::RuntimeMsg::RetryGc)
+            .expect("fill the queue");
+
+        // Act
+        drop(super::VerificationBarrierGuard::pending(&handle, 41));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let first = queue.recv_timeout(std::time::Duration::from_secs(10));
+        let second = queue.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Assert
+        assert!(matches!(first, Ok(crate::runtime::RuntimeMsg::RetryGc)));
+        assert!(
+            matches!(
+                second,
+                Ok(crate::runtime::RuntimeMsg::EndStorageVerification { token: 41, .. })
+            ),
+            "{second:?}"
+        );
+    }
+
+    #[test]
     fn should_reject_memory_mode_without_constructing_engine() {
         // Arrange
         let timeout = std::time::Duration::from_secs(1);
@@ -861,6 +916,9 @@ mod tests {
             ..FileMeta::default()
         }];
         ManifestPersistence::save(&db_path, &manifest).expect("save manifest fixture");
+        crate::engine::startup::lost_wal::create_empty_wal_for_test(
+            &cntryl_midge_core::io::real::test_root(&db_path),
+        );
 
         VerificationFixture {
             _temp_dir: temp_dir,

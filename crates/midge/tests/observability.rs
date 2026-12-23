@@ -1190,9 +1190,10 @@ mod config_api {
 
         // Assert
         assert_eq!(opts.goal(), Goal::Latency);
-        assert!(
-            opts.block_size() <= 32 * 1024,
-            "Latency goal should use small blocks"
+        assert_eq!(
+            opts.block_size(),
+            64 * 1024,
+            "every goal writes 64 KiB blocks"
         );
     }
 
@@ -1208,9 +1209,10 @@ mod config_api {
 
         // Assert
         assert_eq!(opts.goal(), Goal::Throughput);
-        assert!(
-            opts.block_size() >= 64 * 1024,
-            "Throughput goal should use larger blocks"
+        assert_eq!(
+            opts.block_size(),
+            64 * 1024,
+            "every goal writes 64 KiB blocks"
         );
     }
 
@@ -1361,9 +1363,10 @@ mod config_api {
 
         // Assert
         assert_eq!(range_scan.workload(), WorkloadProfile::RangeScan);
-        assert!(
-            range_scan.block_size() >= normal.block_size(),
-            "Range scan should use larger blocks"
+        assert_eq!(
+            range_scan.block_size(),
+            normal.block_size(),
+            "the block size does not depend on the workload"
         );
     }
 
@@ -1406,10 +1409,10 @@ mod config_api {
             .expect("build throughput options");
 
         // Assert
-        assert_ne!(
+        assert_eq!(
             latency_opts.block_size(),
             throughput_opts.block_size(),
-            "Latency and throughput should use different block sizes"
+            "the block size does not depend on the goal"
         );
         assert_ne!(
             latency_opts.memtable_size_limit(),

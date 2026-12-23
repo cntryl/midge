@@ -22,6 +22,7 @@ impl StartedRuntime {
         let (runtime_inst, _) = Runtime::new();
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
+        recovered.state.limits.range_tombstone_flush_threshold = memory.reader_metadata_limit();
         memory.account_recovered_tables(&recovered.state)?;
         recovered.state.memory = Some(memory.clone());
         if let Some(storage) = &recovered.runtime_config.hybrid_storage {
@@ -75,6 +76,7 @@ impl FacadeAssembly {
             opts.otel_meter(),
             &handle.diagnostics,
             &handle.write_admission,
+            &handle.snapshot_cache,
             &handle.pending_cloud_uploads,
         );
     }
@@ -131,12 +133,19 @@ impl FacadeAssembly {
         };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
+        // Only cloud recovery bounds the replay memory of one transaction.
+        let batch_replay_limit = matches!(
+            opts.storage(),
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
+        )
+        .then(|| super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts));
         let transaction_memory_pool = Arc::new(
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
                 started.memory.transactions.clone(),
                 started.memory.transaction_spill.clone(),
                 opts.local_storage_budget_bytes(),
-            ),
+            )
+            .with_batch_replay_limit(batch_replay_limit),
         );
         #[cfg(feature = "otel")]
         Self::attach_otel(opts, &started.runtime_handle, &transaction_memory_pool);
@@ -218,7 +227,7 @@ impl EngineStartup {
         check_scope(scope, "startup entry")?;
         let memory = crate::runtime::memory::EngineMemory::new(opts);
         Self::trace_open(opts);
-        let storage_path = StartupStoragePath::resolve(opts)?;
+        let mut storage_path = StartupStoragePath::resolve(opts)?;
         check_scope(scope, "storage path preparation")?;
         let cache = crate::engine::handoff::PrivateCache::reserve(opts, &storage_path.root)?;
         check_scope(scope, "private cache reservation")?;
@@ -250,7 +259,8 @@ impl EngineStartup {
             startup_lease.leader_store.as_deref(),
             scope,
         )?;
-        if !storage_path.memory_mode {
+        storage_path.detect_database()?;
+        if storage_path.held_database {
             crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
         }
         check_scope(scope, "orphaned spill cleanup")?;
@@ -274,12 +284,14 @@ impl EngineStartup {
                 if let Some(scope) = scope {
                     RuntimeRecoveryMaterialization::replay_and_repair_within(
                         materialized,
+                        storage_path.held_database,
                         opts.recovery_policy(),
                         scope,
                     )
                 } else {
                     RuntimeRecoveryMaterialization::replay_and_repair(
                         materialized,
+                        storage_path.held_database,
                         opts.recovery_policy(),
                     )
                 }

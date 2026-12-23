@@ -4,7 +4,7 @@
 //! `complete_durability_waiters` helper that deduplicates the waiter-completion
 //! pattern used by cloud ack, WAL sync, and forced sync code paths.
 
-use super::super::durability::{DurabilityWaiter, TestDurabilityWaiter};
+use super::super::durability::{DurabilityWaiter, FlushDurabilityWait, TestDurabilityWaiter};
 use super::super::RuntimeMsg;
 use super::super::RuntimeResponse;
 use super::EventLoop;
@@ -101,6 +101,61 @@ impl EventLoop {
         }
     }
 
+    /// The last sequence that has a WAL record, or `None` when that is unknown.
+    /// A fenced writer may already have given up its open segment.
+    pub(super) fn last_logged_sequence(&self) -> Option<u64> {
+        if self.actors.wal_actor.is_fenced() || self.pipeline.wal_transition.is_fenced() {
+            return None;
+        }
+        self.actors.wal_actor.open_tail().last_seq.or_else(|| {
+            let open = self.state.wal.history.ledger().open_member().open;
+            (self.state.wal.pending_writes == 0).then_some(open.prev.last_seq)
+        })
+    }
+
+    /// Whether a caller that waited for a flush can go on, or can only fail
+    /// because this writer lost its authority.
+    pub(super) fn has_flushed_cloud_wait(&self) -> bool {
+        let waits = self.pipeline.durability.flush_waits();
+        !waits.is_empty()
+            && (self.check_accepted_work_authority().is_err()
+                || waits
+                    .iter()
+                    .any(|wait| !self.state.awaits_flush_for_durability(wait.sequence)))
+    }
+
+    /// Continue every wait whose flush is published or whose family is gone.
+    /// Records of the commits before it may still have to reach the cloud.
+    pub(super) fn resume_flushed_cloud_waits(&mut self) {
+        if !self.has_flushed_cloud_wait() {
+            return;
+        }
+        let authority_lost = self.check_accepted_work_authority().is_err();
+        let state = &self.state;
+        let ready = self.pipeline.durability.take_flush_waits(|sequence| {
+            authority_lost || !state.awaits_flush_for_durability(sequence)
+        });
+        for FlushDurabilityWait {
+            request_id,
+            sequence,
+        } in ready
+        {
+            if self.routing.router.registered_at(request_id).is_none() {
+                continue;
+            }
+            // The wait before this one may have started a seal. This one then
+            // has to follow the seal, as a new request would.
+            let message = RuntimeMsg::WaitCloudDurable {
+                request_id,
+                sequence,
+                asserted_family: None,
+            };
+            if self.gate_message_for_wal_pipeline(message).is_some() {
+                super::wal::WalCoordinator::wait_cloud_durable(self, request_id, sequence, None);
+            }
+        }
+    }
+
     pub(in crate::runtime::event_loop) fn fail_durability_waiters_after_generation_drift(
         &mut self,
         next_generation: u64,
@@ -156,6 +211,8 @@ impl EventLoop {
     /// Failure outcomes:
     /// - before fsync: nothing moved, the protocol returns to `Ready`, and the
     ///   waiters stay queued for a retry;
+    /// - lost writer authority: the actor and protocol fence together and every
+    ///   waiter fails, because no retry can succeed;
     /// - after fsync: the actor and protocol fence together, every waiter of
     ///   the sealed generation fails exactly once, and the coordinator key is
     ///   realigned to the generation the actor can still prove.
@@ -184,7 +241,10 @@ impl EventLoop {
         {
             Ok(receipt) => receipt,
             Err(error) => {
-                if self.actors.wal_actor.is_fenced() {
+                // Lost authority never comes back, so a retry cannot succeed.
+                let authority_lost =
+                    error.severity() == cntryl_midge_core::common::Severity::Fenced;
+                if self.actors.wal_actor.is_fenced() || authority_lost {
                     self.fence_sync_transition(&error, sealed_generation);
                 } else if let Err(finish_error) = self.pipeline.wal_transition.finish_sync(ticket) {
                     self.fence_sync_transition(&finish_error, sealed_generation);
@@ -294,6 +354,25 @@ impl EventLoop {
         })
     }
 
+    /// Whether the batched WAL sync is due.
+    ///
+    /// A fenced WAL never syncs again. The fence already failed every waiter,
+    /// and the unsynced records stay counted for shutdown to report, so a sync
+    /// that stayed due would only keep the idle loop spinning. A fence that only
+    /// the actor holds keeps the sync due: that attempt fences the transition
+    /// and fails the waiters.
+    pub(super) fn batched_sync_due(&self) -> bool {
+        !self.pipeline.wal_transition.is_fenced() && self.actors.wal_actor.should_sync_batch()
+    }
+
+    /// How long the loop can sleep before the batched WAL sync is due.
+    pub(super) fn batched_sync_deadline_timeout(&self) -> Option<std::time::Duration> {
+        if self.pipeline.wal_transition.is_fenced() {
+            return None;
+        }
+        self.actors.wal_actor.sync_deadline_timeout()
+    }
+
     /// Sync batched WAL if threshold exceeded or if there are pending writes.
     /// In group commit mode, this completes all waiters for the sealed generation.
     pub(super) fn sync_batched_wal_if_needed(&mut self, msg_rx: &Receiver<RuntimeMsg>) {
@@ -324,7 +403,7 @@ impl EventLoop {
         // Durable waiters will be satisfied when the batch window elapses.
         let has_pending_waiters = self.pipeline.durability.has_pending_waiters();
 
-        let should_sync = self.actors.wal_actor.should_sync_batch();
+        let should_sync = self.batched_sync_due();
 
         if !should_sync {
             return;

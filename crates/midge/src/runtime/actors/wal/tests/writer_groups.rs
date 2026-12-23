@@ -260,7 +260,10 @@ fn should_remain_retryable_when_native_strict_group_admission_times_out() -> Mid
     pinned.join().unwrap();
 
     // Assert: no physical effect started, so admission can be retried.
-    assert!(matches!(timed_out, Err(MidgeError::Timeout(_))));
+    assert!(
+        matches!(timed_out, Err(MidgeError::Busy(_))),
+        "a timeout reads as a possible append"
+    );
     assert!(actor.is_open());
     assert!(!actor.authority_lost());
     assert_eq!(

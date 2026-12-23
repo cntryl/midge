@@ -1,7 +1,8 @@
 //! Bounded detached commit reads and their exact generation handoff.
 //!
 //! A receipt is current while every family it read retains its applied revision.
-//! Writes to those families invalidate both positive and negative results.
+//! Writes to those families invalidate both positive and negative results; a
+//! commit that keeps losing its receipt holds them back for a while (`hold`).
 //! Original transaction pins retain post-start conflict history across flush;
 //! these job pins additionally protect the exact sources used during I/O.
 
@@ -18,8 +19,13 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 const MAX_VALIDATION_JOBS: usize = 16;
+/// Bounds what the pending checks hold on top of their transactions' charges.
 const VALIDATION_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+/// One captured family: its snapshot, source pins and revision.
+const FAMILY_CAPTURE_BYTES: usize = 512;
 
+mod hold;
+use hold::FamilyHolds;
 mod spilled;
 use spilled::SpilledValidationJob;
 
@@ -33,7 +39,7 @@ pub(super) struct ValidationJob {
     writer_epoch: u64,
     deadline: OperationDeadline,
     _pins: Vec<OwnedSnapshotPin>,
-    _reservation: ResourceReservation,
+    reservation: ResourceReservation,
 }
 
 enum ValidationTask {
@@ -174,6 +180,7 @@ pub(super) struct ValidationCoordinator {
     completions: Receiver<ValidationCompletion>,
     pending: usize,
     callers: HashSet<u64>,
+    holds: FamilyHolds,
     memory: ResourceBudget,
 }
 
@@ -197,6 +204,7 @@ impl ValidationCoordinator {
             completions,
             pending: 0,
             callers: HashSet::new(),
+            holds: FamilyHolds::default(),
             memory,
         }
     }
@@ -251,6 +259,47 @@ fn validation_families(request: &ApplyTransactionRequest) -> impl Iterator<Item 
         .chain(request.assertions.iter().map(|assertion| assertion.cf_id))
 }
 
+fn distinct_validation_families(request: &ApplyTransactionRequest) -> Vec<u32> {
+    let mut families = validation_families(request).collect::<Vec<_>>();
+    families.sort_unstable();
+    families.dedup();
+    families
+}
+
+/// Memory a detached check adds to what its transaction already holds.
+///
+/// The pool charge of an engine transaction moves with the request, so it
+/// covers the payload until the job ends, also when the caller has timed out.
+/// Its overhead per operation and assertion paid for the intent index, which
+/// the commit released, and pays for the proof's entry instead. Charging
+/// either again would refuse a commit that the pool admitted.
+fn resident_retained_bytes(request: &ApplyTransactionRequest) -> usize {
+    let captured = distinct_validation_families(request)
+        .len()
+        .saturating_mul(FAMILY_CAPTURE_BYTES);
+    if request.charge.is_some() {
+        return captured;
+    }
+    let operations = request.ops.iter().fold(captured, |total, op| {
+        let payload = match op {
+            TransactionOp::Put { key, value, .. } => key.len().saturating_add(value.len()),
+            TransactionOp::Delete { key, .. } => key.len(),
+            TransactionOp::DeleteRange {
+                start_key, end_key, ..
+            } => start_key.len().saturating_add(end_key.len()),
+        };
+        total.saturating_add(512).saturating_add(payload)
+    });
+    request
+        .assertions
+        .iter()
+        .fold(operations, |total, assertion| {
+            total
+                .saturating_add(512)
+                .saturating_add(assertion.key.len())
+        })
+}
+
 impl EventLoop {
     fn needs_detached_validation(&self, request: &ApplyTransactionRequest) -> bool {
         validation_families(request).any(|cf_id| {
@@ -266,7 +315,7 @@ impl EventLoop {
     /// sequence is allocated and no WAL bytes are submitted before readiness.
     pub(super) fn prepare_detached_validation(
         &mut self,
-        mut request: ApplyTransactionRequest,
+        request: ApplyTransactionRequest,
     ) -> Option<ApplyTransactionRequest> {
         if self.shutdown.shutting_down {
             self.respond(
@@ -290,6 +339,7 @@ impl EventLoop {
             );
             return None;
         }
+        let mut request = self.wait_for_family_hold(request)?;
         if request
             .validation
             .as_ref()
@@ -309,11 +359,12 @@ impl EventLoop {
     }
 
     pub(super) fn validation_would_defer(&self, request: &ApplyTransactionRequest) -> bool {
-        self.needs_detached_validation(request)
-            && request
-                .validation
-                .as_ref()
-                .is_none_or(|proof| !proof.is_current(&self.state))
+        self.write_waits_for_hold(request)
+            || (self.needs_detached_validation(request)
+                && request
+                    .validation
+                    .as_ref()
+                    .is_none_or(|proof| !proof.is_current(&self.state)))
     }
 
     fn enqueue_validation(&mut self, request: ApplyTransactionRequest) -> MidgeResult<()> {
@@ -323,35 +374,17 @@ impl EventLoop {
                 "detached transaction validation queue is full".into(),
             ));
         }
-        // A timed-out caller can release its transaction while this job still
-        // owns Bytes handles. Charge their payloads through read completion.
-        let metadata_bytes = request
-            .ops
-            .iter()
-            .fold(0usize, |total, op| {
-                let payload = match op {
-                    TransactionOp::Put { key, value, .. } => key.len().saturating_add(value.len()),
-                    TransactionOp::Delete { key, .. } => key.len(),
-                    TransactionOp::DeleteRange {
-                        start_key, end_key, ..
-                    } => start_key.len().saturating_add(end_key.len()),
-                };
-                total.saturating_add(512).saturating_add(payload)
-            })
-            .saturating_add(request.assertions.iter().fold(0usize, |total, assertion| {
-                total
-                    .saturating_add(512)
-                    .saturating_add(assertion.key.len())
-            }));
-        let reservation = self
-            .pipeline
-            .validation
-            .memory
-            .reserve(metadata_bytes, "detached transaction validation")?;
+        let reservation = self.pipeline.validation.memory.reserve(
+            resident_retained_bytes(&request),
+            "detached transaction validation",
+        )?;
         let job = self.capture_validation_job(request, reservation)?;
+        let families = Arc::clone(&job.cut.revisions);
         self.pipeline
             .validation
-            .submit(request_id, ValidationTask::Resident(job))
+            .submit(request_id, ValidationTask::Resident(job))?;
+        self.note_validation_pass(request_id, families.iter().map(|(family, _)| *family));
+        Ok(())
     }
 
     fn capture_validation_job(
@@ -362,9 +395,7 @@ impl EventLoop {
         let applied_sequence = self.state.applied_sequence;
         let registry = Arc::clone(&self.state.snapshot_pins);
         let acquisition = registry.begin_acquisition(applied_sequence);
-        let mut families = validation_families(&request).collect::<Vec<_>>();
-        families.sort_unstable();
-        families.dedup();
+        let families = distinct_validation_families(&request);
         let mut snapshots = HashMap::with_capacity(families.len());
         let mut pins = Vec::with_capacity(families.len());
         let mut revisions = Vec::with_capacity(families.len());
@@ -395,7 +426,7 @@ impl EventLoop {
             writer_epoch: self.state.writer_epoch,
             deadline,
             _pins: pins,
-            _reservation: reservation,
+            reservation,
         })
     }
 
@@ -437,12 +468,8 @@ impl EventLoop {
     ) {
         let requires_worker_acknowledgement = completion.requires_worker_acknowledgement();
         self.pipeline.validation.pending = self.pipeline.validation.pending.saturating_sub(1);
-        if !self
-            .pipeline
-            .validation
-            .callers
-            .remove(&completion.request_id())
-        {
+        let request_id = completion.request_id();
+        if !self.pipeline.validation.callers.remove(&request_id) {
             drop(completion);
             if requires_worker_acknowledgement {
                 self.release_validation_worker();
@@ -457,6 +484,7 @@ impl EventLoop {
                 self.complete_spilled_validation(job, proof, msg_rx);
             }
         }
+        self.release_family_holds(request_id);
         if requires_worker_acknowledgement {
             self.release_validation_worker();
         }
@@ -503,20 +531,23 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
         }
-        if !job.cut.is_current(&self.state) {
-            // An SST read, including a negative/error result, has no authority
-            // over writes applied after its captured cut. Re-enter admission
-            // so requests that no longer need detached reads also settle.
-            WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
-            return;
-        }
-        match proof {
-            Ok(proof) => {
-                job.request.validation = Some(Arc::new(proof));
-                WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
+        // An SST read, including a negative/error result, has no authority over
+        // writes applied after its captured cut. Re-enter admission without the
+        // proof then, so requests that no longer need detached reads also settle.
+        if job.cut.is_current(&self.state) {
+            match proof {
+                Ok(proof) => job.request.validation = Some(Arc::new(proof)),
+                Err(error) => {
+                    // A retry needs the memory of the refused commit.
+                    drop(job);
+                    self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                    return;
+                }
             }
-            Err(error) => self.respond(request_id, RuntimeResponse::Error { request_id, error }),
         }
+        // This pass is over, and admission may start the next one.
+        drop(job.reservation);
+        WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
     }
 
     pub(super) fn fail_validation_requests_on_shutdown(&mut self) {
@@ -530,7 +561,8 @@ impl EventLoop {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         let callers = std::mem::take(&mut self.pipeline.validation.callers);
-        for request_id in callers {
+        let waiting = self.pipeline.validation.holds.abandon();
+        for request_id in callers.into_iter().chain(waiting) {
             self.respond(
                 request_id,
                 RuntimeResponse::Error {

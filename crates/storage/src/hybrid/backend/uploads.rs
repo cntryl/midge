@@ -1,5 +1,7 @@
 //! WAL upload scheduling, worker execution, retries, and acknowledgements.
 
+use super::upload_body::{BodyKind, UploadBody};
+use super::upload_intake::UploadIntake;
 use super::{
     cb, mpsc, thread, Arc, BoundedEventQueue, Duration, HeldUploads, HybridStorage, Instant,
     JoinHandle, Mutex, StorageBackend, StorageEvent, StorageOutcome, UploadQueue, UploadState,
@@ -10,7 +12,7 @@ use crate::CloudUploadFailureKind;
 #[derive(Debug)]
 pub(super) struct VerifiedUpload {
     key: String,
-    size: usize,
+    size: u64,
     checksum: u32,
 }
 
@@ -21,11 +23,13 @@ pub(super) struct WalUploadWorkerConfig {
     pub(super) timeout: Duration,
     pub(super) concurrency: usize,
     pub(super) memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    pub(super) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(super) struct UploadAttemptAdmission {
     pub(super) timeout: Duration,
     pub(super) memory: Option<Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>>,
+    pub(super) body: BodyKind,
 }
 
 impl HybridStorage {
@@ -59,7 +63,7 @@ impl HybridStorage {
             .remove(&id)
             .is_some_and(|proof| {
                 proof.key == key
-                    && proof.size == bytes.len()
+                    && proof.size == bytes.len() as u64
                     && proof.checksum == crc32c::crc32c(bytes)
             })
     }
@@ -417,11 +421,11 @@ impl HybridStorage {
         config: &WalUploadWorkerConfig,
         verified_uploads: &VerifiedUploads,
     ) -> (Vec<JoinHandle<()>>, bool) {
-        let receiver = Arc::new(Mutex::new(wal_upload_rx));
+        let intake = Arc::new(Mutex::new(UploadIntake::new(wal_upload_rx)));
         let mut handles = Vec::with_capacity(config.concurrency);
         for ordinal in 0..config.concurrency {
             let worker_counters = counters.clone();
-            let receiver = Arc::clone(&receiver);
+            let intake = Arc::clone(&intake);
             let cloud = Arc::clone(cloud);
             let event_queue = Arc::clone(event_queue);
             let external_event_tx = external_event_tx.cloned();
@@ -432,25 +436,28 @@ impl HybridStorage {
                 .name(format!("midge-wal-uploader-{ordinal}"))
                 .spawn(move || {
                     gate.run(|| loop {
-                        // Release the receive lock before any filesystem/provider
+                        // Release the intake lock before any filesystem/provider
                         // work, allowing the other fixed workers to make progress.
-                        let Ok(upload) = receiver.lock().recv() else {
+                        let Some((upload, admitted)) =
+                            intake
+                                .lock()
+                                .next(cloud.as_ref(), &config.memory, &config.stopping)
+                        else {
                             break;
                         };
-                        let memory =
-                            match reserve_upload_memory(&upload, cloud.as_ref(), &config.memory) {
-                                Ok(memory) => memory,
-                                Err(error) => {
-                                    Self::emit_wal_upload_failure(
-                                        &upload,
-                                        &error.to_string(),
-                                        CloudUploadFailureKind::Other,
-                                        &event_queue,
-                                        external_event_tx.as_ref(),
-                                    );
-                                    continue;
-                                }
-                            };
+                        let (body, memory) = match admitted {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                Self::emit_wal_upload_failure(
+                                    &upload,
+                                    &error.to_string(),
+                                    CloudUploadFailureKind::Other,
+                                    &event_queue,
+                                    external_event_tx.as_ref(),
+                                );
+                                continue;
+                            }
+                        };
                         Self::process_wal_upload_attempt(
                             &worker_counters,
                             &upload,
@@ -460,6 +467,7 @@ impl HybridStorage {
                             &UploadAttemptAdmission {
                                 timeout: config.timeout,
                                 memory: Some(memory),
+                                body,
                             },
                             &verified_uploads,
                         );
@@ -525,7 +533,7 @@ impl HybridStorage {
                 parent: None,
                 "midge.cloud.upload",
                 midge.cloud.object_kind = "wal",
-                midge.cloud.bytes = upload.size_bytes,
+                midge.cloud.bytes = cntryl_midge_core::telemetry::spans::number(upload.size_bytes),
                 midge.cloud.commits = tracing::field::Empty,
                 error.type = tracing::field::Empty,
                 otel.status_code = tracing::field::Empty,
@@ -551,8 +559,8 @@ impl HybridStorage {
         });
 
         Self::log_wal_upload_start(upload, true);
-        let data = match Self::read_wal_file(upload) {
-            Ok(data) => data,
+        let body = match UploadBody::read(upload, admission.body) {
+            Ok(body) => body,
             Err(error) => {
                 return Self::wal_upload_failure_event(
                     upload,
@@ -562,7 +570,7 @@ impl HybridStorage {
             }
         };
 
-        Self::record_wal_bytes(counters, &data);
+        Self::record_upload(counters, usize::try_from(body.size()).unwrap_or(usize::MAX));
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_upload");
         if cntryl_midge_core::failpoints::is_active("midge::cloud::inject_fail_wal_upload") {
             counters.record(|m| {
@@ -575,7 +583,6 @@ impl HybridStorage {
             );
         }
 
-        let expected_data = data.clone();
         let object_key = upload.object_key.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut request = crate::StorageRequest::new(
@@ -587,7 +594,7 @@ impl HybridStorage {
         if let Some(memory) = &admission.memory {
             request = request.with_reservation(Arc::clone(memory));
         }
-        cloud.submit_write_receipt_request(request, data, tx);
+        body.submit(cloud.as_ref(), request, tx);
 
         let mut provider_confirmed = false;
         let result = Self::handle_wal_upload_result(
@@ -598,7 +605,7 @@ impl HybridStorage {
             callback_timeout,
             |receipt| {
                 if let Some(receipt) = receipt {
-                    return if receipt.matches(&expected_data) {
+                    return if receipt.matches_identity(body.size(), body.checksum()) {
                         provider_confirmed = true;
                         Ok(())
                     } else {
@@ -608,7 +615,7 @@ impl HybridStorage {
                         ))
                     };
                 }
-                verify_upload_ranges(cloud, &object_key, &expected_data, admission)
+                body.verify_stored(cloud, &object_key, admission)
             },
         );
         if provider_confirmed && matches!(result, StorageEvent::CloudAck { .. }) {
@@ -622,8 +629,8 @@ impl HybridStorage {
                     upload.segment_id,
                     VerifiedUpload {
                         key: object_key,
-                        size: expected_data.len(),
-                        checksum: crc32c::crc32c(&expected_data),
+                        size: body.size(),
+                        checksum: body.checksum(),
                     },
                 );
             }
@@ -651,19 +658,16 @@ impl HybridStorage {
         }
     }
 
-    fn record_wal_bytes(counters: &cntryl_midge_core::telemetry::CounterSink, data: &[u8]) {
-        let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    /// Count one upload attempt. Call it at every place that hands a body to
+    /// the provider, for each attempt, because each one uses bandwidth.
+    pub(super) fn record_upload(
+        counters: &cntryl_midge_core::telemetry::CounterSink,
+        bytes: usize,
+    ) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         counters.record(|m| {
             m.record_cloud_upload(bytes);
         });
-    }
-
-    fn read_wal_file(upload: &UploadState) -> Result<Vec<u8>, String> {
-        upload
-            .source
-            .read_exact_size(upload.size_bytes)
-            .map(Vec::from)
-            .map_err(|error| format!("read {}: {error}", upload.source))
     }
 
     fn emit_wal_upload_failure(
@@ -787,80 +791,4 @@ impl HybridStorage {
             }
         }
     }
-}
-
-fn reserve_upload_memory(
-    upload: &UploadState,
-    cloud: &dyn StorageBackend,
-    budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
-) -> cntryl_midge_core::MidgeResult<
-    Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
-> {
-    // Source, retained expected bytes and conservative fallback readback,
-    // plus every body copy the provider advertises. Reserve before reading.
-    let bytes = usize::try_from(upload.size_bytes)
-        .ok()
-        .and_then(|size| size.checked_mul(3usize.saturating_add(cloud.write_payload_copies())))
-        .ok_or_else(|| {
-            cntryl_midge_core::MidgeError::ResourceLimit(
-                "WAL upload memory size overflows address space".into(),
-            )
-        })?;
-    budget
-        .reserve(bytes, "WAL upload bodies and verification")
-        .map(Arc::new)
-}
-
-fn verify_upload_ranges(
-    cloud: &Arc<dyn StorageBackend>,
-    key: &str,
-    expected: &[u8],
-    admission: &UploadAttemptAdmission,
-) -> Result<(), crate::StorageError> {
-    use crate::{StorageError, StorageErrorKind, StoragePrecondition, StorageRequest};
-    let deadline = cntryl_midge_core::OperationDeadline::from_budget(admission.timeout);
-    let metadata = HybridStorage::head_range_object_from_backend(cloud, key, deadline.remaining())?;
-    if metadata.size != expected.len() as u64 || !metadata.same_version(&metadata) {
-        return Err(StorageError::new(
-            StorageErrorKind::Corruption,
-            "WAL upload identity is incomplete or has a conflicting size",
-        ));
-    }
-    for (ordinal, chunk) in expected.chunks(64 * 1024).enumerate() {
-        let mut request = StorageRequest::new(key, deadline, admission.timeout)
-            .with_precondition(StoragePrecondition::IfMatch(metadata.clone()));
-        if let Some(memory) = &admission.memory {
-            request = request.with_reservation(Arc::clone(memory));
-        }
-        let start = (ordinal * 64 * 1024) as u64;
-        let (tx, rx) = mpsc::channel();
-        cloud.submit_range_read_request(request, start..start + chunk.len() as u64, tx);
-        let bytes = rx.recv_timeout(deadline.remaining()).map_err(|error| {
-            crate::storage_timeout_error(format!("WAL upload range verification: {error}"))
-        })??;
-        if deadline.is_expired() {
-            return Err(crate::storage_timeout_error(
-                "WAL upload verification deadline exhausted",
-            ));
-        }
-        if bytes != chunk {
-            return Err(StorageError::new(
-                StorageErrorKind::Corruption,
-                format!("remote object '{key}' differs from uploaded bytes"),
-            ));
-        }
-    }
-    let current = HybridStorage::head_range_object_from_backend(cloud, key, deadline.remaining())?;
-    if deadline.is_expired() {
-        return Err(crate::storage_timeout_error(
-            "WAL upload verification deadline exhausted",
-        ));
-    }
-    if !metadata.same_version(&current) {
-        return Err(StorageError::new(
-            StorageErrorKind::Corruption,
-            "WAL object changed during verification",
-        ));
-    }
-    Ok(())
 }

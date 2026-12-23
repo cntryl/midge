@@ -146,7 +146,7 @@ fn should_open_unrelated_cold_sst_while_another_open_is_blocked() -> MidgeResult
         independent.is_ok_and(|result| result.is_ok()),
         "unrelated cold SST must complete before slow SST is released"
     );
-    assert!(resources.metadata_budget.peak() <= resources.metadata_budget.limit());
+    assert!(resources.metadata_budget.share().peak() <= resources.metadata_budget.share().limit());
     Ok(())
 }
 
@@ -206,7 +206,126 @@ fn should_allow_new_open_after_owner_fails_or_unwinds() -> MidgeResult<()> {
             "failed open must release ownership, including unwind"
         );
         assert_eq!(fs.blocked_opens.load(Ordering::SeqCst), 2);
-        assert!(resources.metadata_budget.peak() <= resources.metadata_budget.limit());
+        assert!(
+            resources.metadata_budget.share().peak() <= resources.metadata_budget.share().limit()
+        );
     }
+    Ok(())
+}
+
+/// The coordination allowance is refused by an ancestor pool although
+/// no open is in flight, and the memory is released afterwards.
+#[test]
+fn should_finish_reader_open_when_parent_pool_is_full_then_released() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let meta = super::tests::write_test_sst(&directory, "cold.sst")?;
+    let foreground = ResourceBudget::new(1024 * 1024);
+    let reads = foreground.child(512 * 1024);
+    let resources = Arc::new(ReadResources::with_budget(
+        Arc::new(
+            cntryl_midge_core::io::RealFs::new(directory.path())
+                .map_err(cntryl_midge_core::io::FsError::into_midge)?,
+        ),
+        PathBuf::new(),
+        &reads,
+        None,
+        CachePolicyType::Lru,
+        Arc::default(),
+    ));
+    let memtables = foreground.reserve(foreground.limit(), "memtables")?;
+
+    // Act
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let opener = Arc::clone(&resources);
+    std::thread::spawn(move || {
+        let _ = sender.send(opener.reader_for(&meta).map(|_| ()));
+    });
+    let while_full = receiver.recv_timeout(Duration::from_secs(1));
+    drop(memtables);
+    let result = while_full.or_else(|_| receiver.recv_timeout(Duration::from_secs(5)));
+
+    // Assert
+    match result {
+        Ok(Ok(()) | Err(MidgeError::ResourceLimit(_))) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(wait) => {
+            panic!("the open still waited 5 seconds after the memory was released: {wait}")
+        }
+    }
+}
+
+/// Concurrent cold opens choose the same idle reader to evict.
+#[test]
+fn should_open_cold_ssts_when_concurrent_opens_evict_idle_readers() -> MidgeResult<()> {
+    // Arrange: many more files than the metadata budget holds readers for.
+    const FILES: usize = 1200;
+    const THREADS: usize = 8;
+    let directory = tempfile::tempdir()?;
+    let first = super::tests::write_test_sst(&directory, "0000.sst")?;
+    let files: Vec<FileMeta> = (0..FILES)
+        .map(|index| {
+            let name = format!("{index:04}.sst");
+            if index > 0 {
+                std::fs::copy(
+                    directory.path().join("0000.sst"),
+                    directory.path().join(&name),
+                )?;
+            }
+            Ok(FileMeta {
+                name,
+                ..first.clone()
+            })
+        })
+        .collect::<MidgeResult<_>>()?;
+    let resources = ReadResources::new(
+        Arc::new(
+            cntryl_midge_core::io::RealFs::new(directory.path())
+                .map_err(cntryl_midge_core::io::FsError::into_midge)?,
+        ),
+        PathBuf::new(),
+        1024 * 1024,
+        CachePolicyType::Lru,
+    );
+    for file in &files {
+        resources.reader_for(file)?;
+    }
+    let idle = resources.cached_reader_count();
+    assert!(
+        idle > 8 * THREADS && idle < FILES / 2,
+        "{idle} cached readers"
+    );
+
+    // Act: every thread opens its own cold files; no reader is kept.
+    let refused = std::sync::Mutex::new(Vec::new());
+    let barrier = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let (files, resources, refused, barrier) = (&files, &resources, &refused, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..4 {
+                    for file in files.iter().skip(thread).step_by(THREADS) {
+                        if let Err(error) = resources.reader_for(file) {
+                            refused
+                                .lock()
+                                .unwrap()
+                                .push((error.to_string(), resources.cached_reader_count()));
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Assert: idle readers were always there to evict, so no open may fail.
+    let refused = refused.into_inner().unwrap();
+    assert!(
+        refused.is_empty(),
+        "{} of {} opens failed, with idle readers cached; first: {:?}",
+        refused.len(),
+        4 * FILES,
+        refused.first()
+    );
     Ok(())
 }

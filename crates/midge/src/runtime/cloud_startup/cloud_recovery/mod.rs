@@ -400,47 +400,6 @@ impl CloudStartupRecovery {
         ))
     }
 
-    /// Durably copy a local WAL file beside itself before salvage rewrites
-    /// it, so the discarded bytes stay available for inspection. The caller
-    /// syncs the WAL directory before cutting the original.
-    pub(crate) fn retain_local_wal_copy(
-        fs: &dyn cntryl_midge_core::io::Fs,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> MidgeResult<()> {
-        let retained_path = Self::unused_retained_path(fs, path)?;
-        cntryl_midge_core::io::copy_durably(fs, path, &retained_path)
-            .map(|_| ())
-            .map_err(|error| {
-                if let FsError::Timeout(message) = error {
-                    return MidgeError::Timeout(message);
-                }
-                MidgeError::RecoveryFailed(format!(
-                    "failed to retain a copy of local WAL '{}' as '{}': {error}",
-                    path.0, retained_path.0
-                ))
-            })
-    }
-
-    fn unused_retained_path(
-        fs: &dyn cntryl_midge_core::io::Fs,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> MidgeResult<cntryl_midge_core::io::FsPath> {
-        for suffix in 0_u32..=u32::MAX {
-            let retained_path = if suffix == 0 {
-                cntryl_midge_core::io::FsPath::new(format!("{}.salvage-retained", path.0))
-            } else {
-                cntryl_midge_core::io::FsPath::new(format!("{}.salvage-retained.{suffix}", path.0))
-            };
-            if !fs.exists(&retained_path).map_err(FsError::into_midge)? {
-                return Ok(retained_path);
-            }
-        }
-        Err(MidgeError::RecoveryFailed(format!(
-            "could not allocate quarantine name for local WAL alias '{}'",
-            path.0
-        )))
-    }
-
     /// Check every manifest SST against the object store by size alone.
     /// SST metadata and data blocks are checked when a reader requests them;
     /// ordinary startup must not scan or copy the object-store dataset.

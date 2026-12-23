@@ -1,5 +1,7 @@
 // Responsibilities for this WAL actor slice stay within the actor namespace.
-use super::{FloorEdit, SyncCadence, WalActor, WalSyncReceipt, WalTransitionOperation};
+use super::{
+    FloorEdit, SyncCadence, TxnSequencePlan, WalActor, WalSyncReceipt, WalTransitionOperation,
+};
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
@@ -12,11 +14,11 @@ impl WalActor {
         &mut self,
         state: &mut RuntimeState,
         effective_durability: DurabilityPolicy,
-        last_sequence: u64,
+        sequence_plan: &TxnSequencePlan,
     ) -> MidgeResult<()> {
         match effective_durability {
             DurabilityPolicy::Strict => {
-                self.apply_strict_transaction_group_durability(state, last_sequence)?;
+                self.apply_strict_transaction_group_durability(state, sequence_plan.commit_seq)?;
             }
             DurabilityPolicy::Batched => {
                 state.begin_pending_transaction();
@@ -24,7 +26,13 @@ impl WalActor {
                     m.record_pending_txn_started();
                 });
             }
-            DurabilityPolicy::CloudAsync | DurabilityPolicy::BestEffort => {}
+            DurabilityPolicy::BestEffort => {
+                // Before the apply: a record too many only delays an answer.
+                if self.is_cloud_async() {
+                    state.record_unlogged_commit(sequence_plan.cf_id, sequence_plan.range());
+                }
+            }
+            DurabilityPolicy::CloudAsync => {}
         }
         Ok(())
     }

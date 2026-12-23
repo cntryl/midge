@@ -100,6 +100,7 @@ impl UploadState {
 #[derive(Debug, Clone, Copy)]
 pub struct HybridQueueLimits {
     pub upload_entries: usize,
+    /// Bytes of queued uploads. One larger upload may join an empty queue.
     pub upload_bytes: u64,
     pub worker_entries: usize,
     pub worker_concurrency: usize,
@@ -163,9 +164,7 @@ impl UploadQueue {
         &mut self,
         additional_bytes: u64,
     ) -> cntryl_midge_core::MidgeResult<()> {
-        if self.entries.len() < self.max_entries
-            && self.pending_bytes.saturating_add(additional_bytes) <= self.max_bytes
-        {
+        if self.has_room(additional_bytes) {
             return Ok(());
         }
         self.blocked_upload_bytes = Some(additional_bytes);
@@ -176,6 +175,15 @@ impl UploadQueue {
             self.pending_bytes,
             self.max_bytes
         )))
+    }
+
+    /// Whether an upload of `additional_bytes` may join the queue. An empty
+    /// queue takes any size: a segment above the byte limit is durable
+    /// locally already, so the cloud must get it too.
+    fn has_room(&self, additional_bytes: u64) -> bool {
+        self.entries.len() < self.max_entries
+            && (self.entries.is_empty()
+                || self.pending_bytes.saturating_add(additional_bytes) <= self.max_bytes)
     }
 
     pub(super) fn is_stalled(&self, held: HeldUploads) -> bool {
@@ -216,10 +224,10 @@ impl UploadQueue {
             retain
         });
         self.pending_bytes = retained_bytes;
-        if self.blocked_upload_bytes.is_some_and(|additional_bytes| {
-            self.entries.len() < self.max_entries
-                && self.pending_bytes.saturating_add(additional_bytes) <= self.max_bytes
-        }) {
+        if self
+            .blocked_upload_bytes
+            .is_some_and(|additional_bytes| self.has_room(additional_bytes))
+        {
             self.blocked_upload_bytes = None;
         }
     }

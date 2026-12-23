@@ -25,6 +25,7 @@ fn should_reopen_populated_fixture_contents_when_encoded_as_format_nine() {
         &[],
     )
     .unwrap();
+    crate::engine::startup::lost_wal::create_empty_wal_for_test(&fs);
     std::fs::create_dir_all(directory.path().join("sst")).unwrap();
     for file in &manifest.files {
         std::fs::copy(

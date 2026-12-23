@@ -693,3 +693,41 @@ fn should_keep_unfinished_slots_when_idle_cleanup_overlaps_a_publication() {
         .iter()
         .all(|object| !object_is_present(&fixture, &object.object_key)));
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_leave_old_metadata_for_the_next_run_when_a_capture_waits_for_the_lock() {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    // Arrange: the event loop tries a capture before each deletion.
+    let fixture = Fixture::new();
+    for sequence in 1..=10 {
+        fixture.publish(sequence, true);
+    }
+    fixture.lock.lock().retention.interval = Duration::ZERO;
+    let lock = fixture.lock.clone();
+    let fs = Arc::clone(&fixture.fs);
+    fail::cfg_callback(
+        "midge::cloud::before_metadata_retention_delete",
+        move || {
+            let capture = lock.capture_control_cut(
+                &fs,
+                1,
+                &OperationDeadline::from_budget(Duration::from_millis(100)),
+            );
+            assert!(capture.is_err(), "the cleanup holds the lock");
+        },
+    )
+    .unwrap();
+    let deadline = OperationDeadline::unbounded();
+    let run = || {
+        collect_selected_metadata_within(&fixture.context(&deadline), |_| Ok(())).unwrap();
+        fixture.lock.lock().retention.totals.deleted
+    };
+
+    // Act
+    let deleted = [run(), run(), run()];
+
+    // Assert: each run gave way after one file, and the next one continued.
+    assert_eq!(deleted, [1, 2, 3]);
+}

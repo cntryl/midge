@@ -140,8 +140,6 @@ pub(crate) fn salvage_edits_after_with_fs_unlocked_within(
 pub(crate) fn preserve_corrupt_journal_with_fs_unlocked(
     fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
 ) -> MidgeResult<String> {
-    use cntryl_midge_core::io::traits::FsPath;
-
     let Some(file) = open_journal_for_replay(fs)? else {
         return Err(cntryl_midge_core::common::MidgeError::Internal(
             "manifest journal disappeared before it could be preserved".to_string(),
@@ -150,13 +148,36 @@ pub(crate) fn preserve_corrupt_journal_with_fs_unlocked(
     let len = file.len().map_err(FsError::into_midge)?;
     let bytes = file.read_at(0, len).map_err(FsError::into_midge)?;
     drop(file);
-    let preserved = format!("{JOURNAL_FILE}.corrupt.{}", millis_since_epoch());
-    cntryl_midge_core::io::staging::stage_bytes(
+    preserve_corrupt_file(fs, JOURNAL_FILE, &bytes)
+}
+
+/// Durably copy the damaged `bytes` of `file_name` to
+/// `<file_name>.corrupt.<millis>`, without replacing an earlier copy.
+/// Returns the name of the copy.
+pub(crate) fn preserve_corrupt_file(
+    fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
+    file_name: &str,
+    bytes: &[u8],
+) -> MidgeResult<String> {
+    use cntryl_midge_core::io::traits::FsPath;
+
+    let mut millis = millis_since_epoch();
+    let preserved = loop {
+        let name = format!("{file_name}.corrupt.{millis}");
+        if !fs
+            .exists(&FsPath::new(&name))
+            .map_err(FsError::into_midge)?
+        {
+            break name;
+        }
+        millis = millis.wrapping_add(1);
+    };
+    cntryl_midge_core::io::staging::stage_bytes_typed(
         fs,
         &FsPath::new(format!("{preserved}.tmp")),
         &FsPath::new(&preserved),
-        &bytes,
-        cntryl_midge_core::common::MidgeError::Internal,
+        bytes,
+        || Ok(()),
     )?;
     Ok(preserved)
 }

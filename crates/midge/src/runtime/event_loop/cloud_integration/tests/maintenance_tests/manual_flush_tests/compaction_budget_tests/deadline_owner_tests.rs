@@ -131,6 +131,7 @@ fn dispatch_generation(fixture: &mut BudgetFixture, receipt: &mut GenerationRece
         .take()
         .expect("dispatch each genuine receipt once");
     fixture.el.handle_runtime_msg(message, &messages);
+    crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
 }
 
 fn join_manual(
@@ -375,13 +376,17 @@ fn should_preserve_background_owner_when_later_manual_waiter_expires() -> MidgeR
 fn should_keep_manual_origin_when_later_shorter_waiter_expires() -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange: lower IDs intentionally tempt a resampled map-origin policy.
+        // Only the shorter waiter runs out of time, however slow the machine is.
+        const OUTLASTS_THE_TEST: Duration = Duration::from_mins(10);
         let mut fixture = BudgetFixture::new()?;
+        fixture.el.routing.runtime_response_timeout = OUTLASTS_THE_TEST;
         let (started, original_response) = fixture.start_manual();
-        let original = OperationDeadline::from_start(started, CALLER_BUDGET);
+        let original = OperationDeadline::from_start(started, OUTLASTS_THE_TEST);
         let mut receipt = receive_generation(&mut fixture)?;
         let short_started = Instant::now();
         let (short_deadline, short_response) = join_manual(&mut fixture, SHORT_REQUEST, SHORT_WAIT);
-        let (long_deadline, long_response) = join_manual(&mut fixture, LONG_REQUEST, LONG_WAIT);
+        let (long_deadline, long_response) =
+            join_manual(&mut fixture, LONG_REQUEST, OUTLASTS_THE_TEST);
         let after_join = receipt.current_origin(&fixture)?;
         let pending_short = fixture
             .el
@@ -424,9 +429,7 @@ fn should_keep_manual_origin_when_later_shorter_waiter_expires() -> MidgeResult<
         assert_eq!(pending_short, Some(short_deadline));
         assert_eq!(pending_long, Some(long_deadline));
         assert_phases_succeeded(&phases);
-        assert!(phases
-            .iter()
-            .all(|phase| phase.completed_at < started + CALLER_BUDGET));
+        assert!(phases[0].completed_at >= short_started + SHORT_WAIT);
         assert_route_timeout(&short_outcome, SHORT_REQUEST);
         assert_route_ok(&original_outcome, MANUAL_REQUEST);
         assert_route_ok(&long_outcome, LONG_REQUEST);

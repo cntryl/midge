@@ -281,11 +281,12 @@ impl Engine {
                 "ordered scratch requires a persistent engine".into(),
             ));
         }
-        self.lease_state
-            .ordered_scratch
-            .as_ref()
-            .ok_or_else(|| MidgeError::Busy("engine is shutting down".into()))?
-            .open(self, limits)
+        let Some(owners) = self.lease_state.ordered_scratch.as_ref() else {
+            // Shutdown has taken the owners. The runtime may still be closing.
+            self.runtime_handle.ensure_open()?;
+            return Err(MidgeError::Busy("engine is shutting down".into()));
+        };
+        owners.open(self, limits)
     }
 }
 

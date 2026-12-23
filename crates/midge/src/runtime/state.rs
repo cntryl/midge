@@ -24,6 +24,7 @@ mod flush;
 mod manifest;
 mod recovery;
 mod snapshots;
+mod unlogged;
 
 pub(crate) use accounting::FlushPublicationAccounting;
 pub(crate) use manifest::FlushManifestPublication;
@@ -67,6 +68,8 @@ pub(crate) struct ImmutableFlush {
     pub sst_name: Option<String>,
     pub sst_seq: Option<u64>,
     pub sequence: u64,
+    /// Commits in `memtable` that only this flush can make durable.
+    unlogged: Arc<unlogged::UnloggedCommits>,
     pub phase: ImmutableFlushPhase,
     pub built: Option<crate::runtime::actors::flush::FlushBuildOutput>,
     pub waiting_for_staging: Option<u64>,
@@ -148,6 +151,8 @@ pub struct ColumnFamilyState {
     /// frontier at or past the commit, and restart would then skip the unit
     /// as flushed, so the family refuses to freeze until restart replays it.
     partially_applied_commit: Option<u64>,
+    /// Commits in the active memtable that skipped the WAL.
+    unlogged: unlogged::UnloggedCommits,
 }
 
 /// Root directory for SSTs a salvage open kept but could not prove
@@ -172,6 +177,7 @@ impl ColumnFamilyState {
             active_memtable_started_in_segment: 1,
             active_memtable_started_at_wal_bytes: 0,
             partially_applied_commit: None,
+            unlogged: unlogged::UnloggedCommits::default(),
         }
     }
 
@@ -221,6 +227,17 @@ impl SstNameAllocation {
 
     pub(crate) fn reservation_succeeded(&mut self) {
         self.reservation_retry.reset(Self::FIRST_RETRY_DELAY);
+    }
+
+    /// Whether the family's next name is already covered by a reservation.
+    pub(crate) fn has_reserved_name(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    ) -> bool {
+        self.cursor
+            .get(&cf_id)
+            .zip(self.reserved_through.get(&cf_id))
+            .is_some_and(|(next, bound)| next < bound)
     }
 
     /// How long a flush without a caller still waits before it reserves again.
@@ -430,6 +447,10 @@ pub struct CompactionConfig {
 pub struct RuntimeLimits {
     pub memtable_size_limit: usize,
     pub memtable_flush_threshold: usize,
+    /// Resident range tombstone bytes that make a memtable due for a flush.
+    /// They become one block that a reader has to hold completely, so it must
+    /// stay small beside the read memory for file metadata.
+    pub(crate) range_tombstone_flush_threshold: usize,
     pub eventual_flush_segment_gap: u64,
     pub max_immutable_memtables: usize,
     pub(crate) l0_compaction_trigger: usize,
@@ -441,6 +462,7 @@ impl RuntimeLimits {
         Self {
             memtable_size_limit: 64 * 1024 * 1024,
             memtable_flush_threshold: 64 * 1024 * 1024,
+            range_tombstone_flush_threshold: usize::MAX,
             eventual_flush_segment_gap: crate::runtime::CloudRuntimePolicy::default()
                 .eventual_flush_segment_gap,
             max_immutable_memtables: crate::config::DEFAULT_MAX_IMMUTABLE_MEMTABLES,
@@ -1275,7 +1297,13 @@ impl RuntimeState {
         self.check_startup_scope("startup residue completion")
     }
 
+    /// Delete the temporary files an interrupted run left in the database
+    /// root, by the names midge gives them and no others (#1357).
     fn cleanup_root_staging_residue(&mut self) -> MidgeResult<()> {
+        use crate::runtime::storage_residue::{
+            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
+        };
+
         self.check_startup_scope("root staging residue")?;
         let root = FsPath::new("");
         let mut temp_files = Vec::new();
@@ -1286,13 +1314,10 @@ impl RuntimeState {
                 for entry in entries {
                     self.check_startup_scope("startup residue entry")?;
                     if entry.is_dir {
-                        if entry.name == "cloud_recovery" {
-                            staging_dirs.push(entry.name);
+                        if entry.name == RETIRED_STAGING_PARENT {
+                            staging_dirs.push(RETIRED_WAL_STAGING_DIR);
                         }
-                    } else if std::path::Path::new(&entry.name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-                    {
+                    } else if is_root_staging_file(&entry.name) {
                         temp_files.push(entry.name);
                     }
                 }
@@ -1305,7 +1330,7 @@ impl RuntimeState {
         }
 
         temp_files.sort();
-        staging_dirs.sort();
+        staging_dirs.sort_unstable();
 
         for temp_name in temp_files {
             self.check_startup_scope("startup residue entry")?;
@@ -1330,18 +1355,16 @@ impl RuntimeState {
         for dir_name in staging_dirs {
             self.check_startup_scope("startup residue entry")?;
             let path = FsPath::new(dir_name);
-            let result = if cntryl_midge_core::failpoints::with_read_gate(|| {
-                cntryl_midge_core::failpoints::is_active(
-                    "midge::recovery::inject_root_staging_delete_failure",
-                )
-            }) {
+            let result = if cntryl_midge_core::failpoints::is_active(
+                "midge::recovery::inject_root_staging_delete_failure",
+            ) {
                 Err(FsError::Io("injected root staging cleanup failure".into()))
             } else {
-                self.fs.remove_dir_all(&path)
+                crate::runtime::storage_residue::cleanup_staged_wal(self.fs.as_ref(), &path)
             };
             match result {
                 Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "deleted stale staging directory");
+                    tracing::info!(path = %path.0.as_str(), "cleaned staged WAL files");
                 }
                 Err(FsError::NotFound(_)) => {}
                 Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
@@ -1361,6 +1384,10 @@ impl RuntimeState {
     /// Physical scratch left after startup cleanup. Nested SST/WAL staging
     /// remains in their own resident-byte totals and must not be counted twice.
     pub(crate) fn retained_startup_scratch_bytes(&self) -> MidgeResult<u64> {
+        use crate::runtime::storage_residue::{
+            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
+        };
+
         if self.mode.persistence.is_memory() {
             return Ok(0);
         }
@@ -1371,23 +1398,23 @@ impl RuntimeState {
             self.check_startup_scope("startup scratch directory")?;
             for entry in self.fs.list_dir(&directory).map_err(FsError::into_midge)? {
                 self.check_startup_scope("startup scratch entry")?;
-                if directory == root {
-                    let is_scratch = if entry.is_dir {
-                        matches!(entry.name.as_str(), "cloud_recovery" | "txn")
-                    } else {
-                        std::path::Path::new(&entry.name)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-                    };
-                    if !is_scratch {
-                        continue;
-                    }
-                }
                 let path = if directory == root {
                     FsPath::new(entry.name)
                 } else {
                     FsPath::new(format!("{}/{}", directory.0, entry.name))
                 };
+                let is_scratch = if directory == root {
+                    if entry.is_dir {
+                        matches!(path.0.as_str(), RETIRED_STAGING_PARENT | "txn")
+                    } else {
+                        is_root_staging_file(&path.0)
+                    }
+                } else {
+                    directory.0 != RETIRED_STAGING_PARENT || path.0 == RETIRED_WAL_STAGING_DIR
+                };
+                if !is_scratch {
+                    continue;
+                }
                 if entry.is_dir {
                     directories.push(path);
                 } else {

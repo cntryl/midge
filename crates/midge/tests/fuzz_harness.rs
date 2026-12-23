@@ -48,15 +48,21 @@ fn should_complete_recovery_when_replaying_the_preserved_intent_timeout_input() 
         include_bytes!("fixtures/fuzz/intent_timeout_18.bin"),
     );
 
-    // Act
+    // Act: the harness opens strictly, and then with the salvage policy, which
+    // sets the damaged log aside (#1339).
+    let strict = Engine::open(OpenOptions::local(directory.path()).build().unwrap());
     harness::exercise_open_and_verify(directory.path());
+    let salvaged = Engine::open(OpenOptions::local(directory.path()).build().unwrap());
 
     // Assert
-    let result = Engine::open(OpenOptions::local(directory.path()).build().unwrap());
     assert!(matches!(
-        result,
+        strict,
         Err(cntryl_midge::MidgeError::RecoveryFailed(_))
     ));
+    salvaged
+        .expect("a salvaged database opens strictly")
+        .shutdown(Duration::from_secs(10))
+        .unwrap();
 }
 
 #[test]

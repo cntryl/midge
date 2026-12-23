@@ -71,6 +71,7 @@ impl EventLoop {
         self.publication.deferred_compaction_result.is_some()
             || !self.pipeline.deferred_flush_results.is_empty()
             || self.flush_mirror_retry_timeout() == DUE
+            || self.waiting_mirror_timeout() == DUE
             || CompactionCoordinator::publication_retry_timeout(self) == DUE
     }
 
@@ -118,6 +119,8 @@ impl EventLoop {
         // publication gate. Give the run loop a chance to dispatch it before
         // another maintenance prune reacquires the gate; otherwise a steady
         // stream of eligible WAL segments can defer the same request forever.
+        // A drop that still waits for its flushes holds cleanup back as well:
+        // their results need the gate, which cleanup keeps for its remote work.
         if self.routing.pending_msg.is_some()
             || !self
                 .publication

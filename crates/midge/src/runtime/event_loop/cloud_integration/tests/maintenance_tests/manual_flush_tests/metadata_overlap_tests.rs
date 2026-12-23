@@ -408,10 +408,7 @@ impl Fixture {
     }
 
     fn progress(&mut self) {
-        while let Ok(message) = self.workers.try_recv() {
-            self.el.process_one(message, &self.messages);
-        }
-        self.el.background_progress(Some(&self.messages));
+        self.el.run_turn_for_test(&self.workers, &self.messages);
     }
 
     /// Finish a WAL seal that is already under way. The runtime defers a flush
@@ -610,6 +607,12 @@ impl Fixture {
                 std::fs::write(cold.path().join("sst").join(&name), bytes)?;
             }
         }
+        // A local database always has a WAL, and a strict open refuses one that
+        // lost it. The commits this test reads are all in the hydrated SSTs.
+        let wal = cntryl_midge_core::io::FsPath::new(cntryl_midge_durability::wal::WAL_DIR);
+        fs.create_dir_all(&wal).map_err(FsError::into_midge)?;
+        let wal = cntryl_midge_core::io::subdirectory(Arc::clone(&fs), &wal.0);
+        crate::runtime::wal_history::WalHistory::open(wal, 1, 1)?;
         let mut reopened = crate::Engine::open(
             crate::OpenOptions::local(cold.path())
                 .background_compaction(false)

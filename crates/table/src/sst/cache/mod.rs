@@ -59,6 +59,9 @@ pub struct BlockCache {
     shards: Vec<Arc<CacheShard>>,
     /// Number of shards
     num_shards: usize,
+    /// Where the next eviction on demand starts, so that all shards give up
+    /// memory in turn.
+    next_eviction: std::sync::atomic::AtomicUsize,
     /// Eviction policy used for all shards.
     #[cfg(any(test, feature = "internal-testing"))]
     policy_type: CachePolicyType,
@@ -90,6 +93,7 @@ impl BlockCache {
         Self {
             shards,
             num_shards,
+            next_eviction: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "internal-testing"))]
             policy_type,
         }
@@ -136,6 +140,18 @@ impl BlockCache {
             .iter()
             .map(|shard| shard.remove_sst(sst_id))
             .sum()
+    }
+
+    /// Drop one cached block, taking the shards in turn, to make room for a
+    /// read. Returns its charged bytes, or `None` when every shard is empty.
+    /// A read that still holds the block keeps its memory charged.
+    pub fn evict_one(&self) -> Option<usize> {
+        let first = self
+            .next_eviction
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (0..self.num_shards).find_map(|offset| {
+            self.shards[first.wrapping_add(offset) % self.num_shards].evict_one()
+        })
     }
 
     /// Clear all entries from all shards
@@ -372,6 +388,33 @@ mod tests {
         assert!(cache.get(&target_data).is_none());
         assert!(cache.get(&target_index).is_none());
         assert!(cache.get(&other_data).is_some());
+    }
+
+    #[test]
+    fn should_give_up_every_block_when_a_read_evicts_one_at_a_time() {
+        for policy in [
+            CachePolicyType::Lru,
+            CachePolicyType::TinyLfu,
+            CachePolicyType::ClockPro,
+        ] {
+            // Arrange: data blocks in every shard, and one protected block.
+            let cache = BlockCache::new(1024 * 1024, 4, policy);
+            let value = Bytes::from(vec![1_u8; 1024]);
+            for offset in 0..32 {
+                assert!(cache.put(CacheKey::for_data(1, offset * 4096), &value));
+            }
+            assert!(cache.put(CacheKey::for_index(1, 0), &value));
+            let held = cache.size_bytes();
+
+            // Act
+            let freed: Vec<usize> = std::iter::from_fn(|| cache.evict_one()).collect();
+
+            // Assert: the freed bytes match what the cache had charged.
+            assert_eq!(freed.len(), 33, "{policy:?}");
+            assert_eq!(freed.iter().sum::<usize>() as u64, held);
+            assert_eq!(cache.size_bytes(), 0);
+            assert!(cache.is_empty());
+        }
     }
 
     #[test]

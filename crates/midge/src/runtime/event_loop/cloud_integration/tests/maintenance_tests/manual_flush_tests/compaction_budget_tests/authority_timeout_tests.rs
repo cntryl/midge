@@ -158,6 +158,7 @@ fn begin_held_manifest_phase(
         .backend
         .arm_cas(started + CALLER_BUDGET + Duration::from_millis(500));
     CompactionCoordinator::handle_publication_completion(&mut fixture.el, completion);
+    crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
     Ok(evidence)
 }
 

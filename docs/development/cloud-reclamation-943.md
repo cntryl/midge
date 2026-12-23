@@ -14,6 +14,12 @@ has a retry deadline, in addition to the snapshot-release wakeup.
 
 The worker requires the original checksum and length. It HEADs a candidate,
 then computes CRC32C through 256 KiB exact-range reads pinned to that identity.
+`storage_io_timeout` limits each of these requests, not the whole read-back. An
+attempt that fails or stops keeps its offset and checksum in memory, and the
+next one continues there if the HEAD still reports the same identity. Its
+warning names the offset, so a retry without progress is visible. Shutdown lets
+running read-backs continue for one `storage_io_timeout`, and a writer handoff
+stops them after the current request; an unverified object is retained.
 A replacement length, checksum mismatch, missing checksum or failed range read
 retains the object. The final DELETE validates writer authority and names the
 pinned provider identity. A bare HEAD never grants deletion authority. Unknown
@@ -48,6 +54,11 @@ to pin-registration gap. Capture admission and physical reclamation share the
 local publication mutex. Each physical turn defers while any unresolved control
 cut remains admitted, and keeps that mutex through its final checks and effects.
 Known-retired local SST/WAL deletion and cloud SST workers apply the same rule.
+A cloud SST worker reads its object back before it takes the mutex. The event
+loop never waits for the mutex: a capture that finds it taken is refused and
+tried again after a few milliseconds. Meanwhile a discovery or metadata cleanup
+turn stops after its current candidate and leaves the rest for its next turn,
+and a delete worker lets the capture go first.
 Idle maintenance reads already selected authority without publishing another
 control cut, immutable body or pointer CAS. It therefore creates no history
 while reclaiming a write-idle backlog and has no source cut to self-block on.
@@ -88,7 +99,10 @@ identities per worker, retaining the rest for scheduled retry.
 
 The WAL scan loads the admitted primary/mirror catalog under its mutation
 owner and requires the current writer epoch. Its anchor permanently closes
-every segment id at or below the anchor id. Recovery selects only catalog
+every segment id at or below the anchor id. That range also holds the ids that
+salvage set aside once later segments retire past them; the catalog names them
+in `set_aside`, and the scan keeps their objects, because no SST covers their
+records (#1344). Recovery selects only catalog
 membership; future publication must advance past this closed range. The scan
 accepts only canonical epoch/id keys, rejects future epochs, and reads the
 128-byte CRC/version-checked header under the probed identity. Header epoch/id,

@@ -8,6 +8,7 @@ use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::metadata::FileMeta;
 use cntryl_midge_table::sst::cache::{BlockCache, CachePolicyType};
 use cntryl_midge_table::sst::fs::SstFileIo;
+use cntryl_midge_table::sst::read_memory::{IdleReadMemory, ReadMemory, ReadShare};
 use dashmap::DashMap;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -34,18 +35,14 @@ pub(super) fn sst_read_path(prefix: &Path, name: &str) -> String {
 pub(crate) struct ReadResources {
     sst_fs: Arc<dyn Fs>,
     sst_path_prefix: PathBuf,
-    block_cache: Arc<BlockCache>,
-    /// Sharded so concurrent point reads do not serialize on one lock; a hit
-    /// is looked up by the manifest entry's borrowed fields without copying
-    /// its name (#919).
-    readers: DashMap<ReaderCacheKey, CachedReader>,
+    idle: Arc<IdleReads>,
     /// The block-cache id of every live manifest entry. It outlives reader
     /// eviction, so a reopened reader finds its warm blocks and pruning a dead
     /// SST purges its blocks even when its reader was already evicted under
     /// metadata pressure.
     block_cache_ids: Mutex<HashMap<ReaderCacheKey, u64>>,
-    metadata_budget: ResourceBudget,
-    data_budget: ResourceBudget,
+    metadata_budget: ReadMemory,
+    data_budget: ReadMemory,
     reader_admission: OpenAdmission,
     access_clock: std::sync::atomic::AtomicU64,
     /// Source of block-cache identities: an entry takes the next value the
@@ -55,6 +52,16 @@ pub(crate) struct ReadResources {
     diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
     #[cfg(test)]
     prune_calls: std::sync::atomic::AtomicUsize,
+}
+
+/// The read memory kept for later reads. A read that finds no room drops
+/// these entries before it borrows or fails.
+struct IdleReads {
+    block_cache: Arc<BlockCache>,
+    /// Sharded so concurrent point reads do not serialize on one lock; a hit
+    /// is looked up by the manifest entry's borrowed fields without copying
+    /// its name (#919).
+    readers: DashMap<ReaderCacheKey, CachedReader>,
 }
 
 struct CachedReader {
@@ -166,6 +173,58 @@ impl<'a> Borrow<dyn ReaderKey + 'a> for ReaderCacheKey {
     }
 }
 
+impl IdleReads {
+    /// Drop the least recently used reader nobody holds. Readers are shared
+    /// through `Arc`s, so an evicted reader stays usable by in-flight reads and
+    /// its file handle closes when the last one finishes.
+    ///
+    /// Another read may take or evict the chosen reader first. That says
+    /// nothing about the others, so the search goes on until no idle reader is
+    /// left.
+    fn evict_reader(&self) -> Option<usize> {
+        loop {
+            let oldest = self
+                .readers
+                .iter()
+                .filter(|entry| Arc::strong_count(&entry.value().reader) == 1)
+                .min_by_key(|entry| {
+                    entry
+                        .value()
+                        .last_used
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .map(|entry| entry.key().clone())?;
+            let evicted = self
+                .readers
+                .remove_if(&oldest, |_, cached| Arc::strong_count(&cached.reader) == 1);
+            if let Some((_, cached)) = evicted {
+                return Some(cached.reader.metadata_bytes());
+            }
+        }
+    }
+}
+
+impl IdleReadMemory for IdleReads {
+    fn idle_bytes(&self, kind: ReadShare) -> usize {
+        match kind {
+            ReadShare::Metadata => self
+                .readers
+                .iter()
+                .filter(|entry| Arc::strong_count(&entry.value().reader) == 1)
+                .map(|entry| entry.value().reader.metadata_bytes())
+                .sum(),
+            ReadShare::Data => usize::try_from(self.block_cache.size_bytes()).unwrap_or(usize::MAX),
+        }
+    }
+
+    fn evict(&self, kind: ReadShare) -> Option<usize> {
+        match kind {
+            ReadShare::Metadata => self.evict_reader(),
+            ReadShare::Data => self.block_cache.evict_one(),
+        }
+    }
+}
+
 impl ReadResources {
     #[cfg(test)]
     pub(crate) fn new(
@@ -195,15 +254,20 @@ impl ReadResources {
             sst_fs,
             sst_path_prefix,
             &ResourceBudget::new(block_cache_size),
+            None,
             block_cache_policy,
             diagnostics,
         )
     }
 
+    /// Split `memory`, the read pool: a quarter for file metadata, the rest
+    /// for data blocks, half of which may stay cached. `engine` lends idle
+    /// working memory to a read that needs more than the pool has.
     pub(crate) fn with_budget(
         sst_fs: Arc<dyn Fs>,
         sst_path_prefix: PathBuf,
         memory: &ResourceBudget,
+        engine: Option<ResourceBudget>,
         block_cache_policy: CachePolicyType,
         diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
     ) -> Self {
@@ -224,18 +288,31 @@ impl ReadResources {
         diagnostics
             .memory_pools()
             .register_block_cache(&block_cache, block_cache_bytes);
+        let idle = Arc::new(IdleReads {
+            block_cache,
+            readers: DashMap::new(),
+        });
+        let lender: Arc<dyn IdleReadMemory> = idle.clone();
         Self {
             sst_fs,
             sst_path_prefix,
-            block_cache,
-            readers: DashMap::new(),
+            idle,
             block_cache_ids: Mutex::new(HashMap::new()),
-            metadata_budget: memory.child(metadata_bytes),
-            data_budget: memory.child(data_bytes),
-            reader_admission: OpenAdmission::with_budget(
-                metadata_bytes,
-                memory.child(metadata_bytes / 8),
+            metadata_budget: ReadMemory::new(
+                ReadShare::Metadata,
+                memory.child(metadata_bytes),
+                memory.clone(),
+                engine.clone(),
+                Arc::downgrade(&lender),
             ),
+            data_budget: ReadMemory::new(
+                ReadShare::Data,
+                memory.child(data_bytes),
+                memory.clone(),
+                engine,
+                Arc::downgrade(&lender),
+            ),
+            reader_admission: OpenAdmission::new(metadata_bytes),
             access_clock: std::sync::atomic::AtomicU64::new(0),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             diagnostics,
@@ -248,7 +325,7 @@ impl ReadResources {
         Arc::clone(&self.diagnostics)
     }
 
-    pub(crate) fn data_budget(&self) -> &ResourceBudget {
+    pub(crate) fn data_budget(&self) -> &ReadMemory {
         &self.data_budget
     }
 
@@ -268,19 +345,11 @@ impl ReadResources {
             return Ok(reader);
         }
         let cache_key = ReaderCacheKey::for_file(file_meta);
-        let attempt = loop {
-            match self
-                .reader_admission
-                .begin(&cache_key, &self.metadata_budget)
-            {
-                Err(error @ MidgeError::ResourceLimit(_)) => {
-                    if !self.evict_idle_reader() {
-                        return Err(error);
-                    }
-                }
-                result => break result?,
-            }
-        };
+        let attempt = self
+            .metadata_budget
+            .admit(OpenAdmission::coordination_bytes(&cache_key), |memory| {
+                self.reader_admission.begin(&cache_key, memory)
+            })?;
         let owner = match attempt {
             OpenAttempt::Owner(owner) => owner,
             OpenAttempt::Shared(pending) => return pending.wait(),
@@ -305,21 +374,11 @@ impl ReadResources {
         cache_key: ReaderCacheKey,
     ) -> MidgeResult<Arc<SstFileIo>> {
         let path_str = sst_read_path(&self.sst_path_prefix, &file_meta.name);
-        let opened = loop {
-            match SstFileIo::open_for_compaction(
-                &path_str,
-                Arc::clone(&self.sst_fs),
-                self.metadata_budget.clone(),
-            ) {
-                Ok(reader) => break reader,
-                Err(error @ MidgeError::ResourceLimit(_)) => {
-                    if !self.evict_idle_reader() {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let opened = SstFileIo::open_for_compaction(
+            &path_str,
+            Arc::clone(&self.sst_fs),
+            self.metadata_budget.clone(),
+        )?;
         if file_meta.size_bytes != 0 && opened.file_size() != file_meta.size_bytes {
             return Err(MidgeError::Corruption(format!(
                 "SST '{}' size differs from its manifest",
@@ -338,11 +397,14 @@ impl ReadResources {
             });
         let reader = Arc::new(
             opened
-                .with_block_cache(Arc::clone(&self.block_cache), sst_id)
+                .with_block_cache(Arc::clone(&self.idle.block_cache), sst_id)
                 .with_data_budget(self.data_budget.clone())
                 .with_read_path_diagnostics(self.diagnostics.clone()),
         );
-        self.readers.insert(
+        if !reader.is_reusable() {
+            return Ok(reader);
+        }
+        self.idle.readers.insert(
             cache_key,
             CachedReader {
                 reader: Arc::clone(&reader),
@@ -355,31 +417,14 @@ impl ReadResources {
         Ok(reader)
     }
 
-    /// Drop the least recently used reader nobody holds. Readers are shared
-    /// through `Arc`s, so an evicted reader stays usable by in-flight reads and
-    /// its file handle closes when the last one finishes.
+    #[cfg(test)]
     fn evict_idle_reader(&self) -> bool {
-        let oldest = self
-            .readers
-            .iter()
-            .filter(|entry| Arc::strong_count(&entry.value().reader) == 1)
-            .min_by_key(|entry| {
-                entry
-                    .value()
-                    .last_used
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-            .map(|entry| entry.key().clone());
-        oldest.is_some_and(|oldest| {
-            self.readers
-                .remove_if(&oldest, |_, cached| Arc::strong_count(&cached.reader) == 1)
-                .is_some()
-        })
+        self.idle.evict_reader().is_some()
     }
 
     /// A cache hit takes one shard's read lock and never copies the key.
     fn cached_reader(&self, key: &dyn ReaderKey) -> Option<Arc<SstFileIo>> {
-        self.readers.get(key).map(|cached| {
+        self.idle.readers.get(key).map(|cached| {
             cached.last_used.store(
                 self.access_clock
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -401,7 +446,8 @@ impl ReadResources {
         // A poisoned lock only means another thread panicked mid-update; the
         // maps stay structurally valid, and skipping the prune would leak
         // dead readers and blocks.
-        self.readers
+        self.idle
+            .readers
             .retain(|key, _reader| live_names.contains(&key.name));
         let mut stale_sst_ids = Vec::new();
         self.block_cache_ids
@@ -415,18 +461,18 @@ impl ReadResources {
                 live
             });
         for sst_id in stale_sst_ids {
-            let _ = self.block_cache.remove_sst(sst_id);
+            let _ = self.idle.block_cache.remove_sst(sst_id);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn cached_reader_count(&self) -> usize {
-        self.readers.len()
+        self.idle.readers.len()
     }
 
     #[cfg(test)]
     pub(crate) fn block_cache(&self) -> Arc<BlockCache> {
-        Arc::clone(&self.block_cache)
+        Arc::clone(&self.idle.block_cache)
     }
 }
 

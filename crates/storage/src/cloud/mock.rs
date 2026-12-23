@@ -407,6 +407,9 @@ impl crate::cloud::CloudListCapability for MockCloudBackend {
 impl crate::cloud::CloudHeadCapability for MockCloudBackend {
     fn submit_head(&self, key: &str, callback: CloudCallback) {
         let key = key.to_string();
+        // A put changes the data before the generation. Without this lock a
+        // HEAD between the two names new data by its old version.
+        let _guard = self.mutation_lock.lock();
         let result = self
             .storage
             .lock()
@@ -430,3 +433,40 @@ impl crate::cloud::CloudHeadCapability for MockCloudBackend {
 }
 
 impl CloudBackend for MockCloudBackend {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::{CloudHeadCapability, CloudWriteCapability};
+
+    #[test]
+    fn should_name_new_data_by_its_new_version_when_head_meets_a_running_put() {
+        // Arrange: a second put has stored its data, but not its generation.
+        let cloud = MockCloudBackend::new();
+        let (put, _put_result) = std::sync::mpsc::channel();
+        cloud.submit_put("object", vec![1], Vec::new(), put);
+        let running_put = cloud.mutation_lock.lock();
+        cloud.storage.lock().insert("object".into(), vec![2; 2]);
+        let (callback, head) = std::sync::mpsc::channel();
+
+        // Act
+        let (early, settled) = std::thread::scope(|scope| {
+            scope.spawn(|| cloud.submit_head("object", callback));
+            let early = head.recv_timeout(std::time::Duration::from_millis(50));
+            cloud.gens.lock().insert("object".into(), 2);
+            drop(running_put);
+            (early, head.recv_timeout(std::time::Duration::from_secs(30)))
+        });
+
+        // Assert
+        assert!(early.is_err(), "HEAD answered during the put: {early:?}");
+        assert!(
+            matches!(
+                &settled,
+                Ok(CloudEvent::Head { result: CloudOutcome::Ok(object), .. })
+                    if object.size == 2 && object.etag == "mock-gen-2"
+            ),
+            "{settled:?}"
+        );
+    }
+}

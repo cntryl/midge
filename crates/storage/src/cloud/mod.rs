@@ -26,6 +26,7 @@
 mod blocking;
 mod config;
 mod list_page;
+pub(crate) mod redact;
 #[cfg(any(
     feature = "cloud-aws",
     feature = "cloud-azure",

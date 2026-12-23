@@ -26,6 +26,34 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// Whether the captured files belong to one column family that is gone.
+    /// Such a move has nothing left to publish: the drop owns the family's
+    /// files and removes them from the manifest. A move never owns a file, so
+    /// forgetting it cannot orphan one or bring one back.
+    pub(in crate::runtime::state) fn sst_move_lost_its_family(
+        &self,
+        captured: &[FileMeta],
+    ) -> bool {
+        captured.first().is_some_and(|first| {
+            self.get_cf(first.cf_id).is_none()
+                && captured.iter().all(|file| file.cf_id == first.cf_id)
+        })
+    }
+
+    /// Forget the unfinished moves of families that are gone.
+    pub(crate) fn clear_sst_moves_of_dropped_families(&mut self) -> MidgeResult<()> {
+        let mut intents = self.intent_log.clone();
+        intents.retain(|intent| {
+            !matches!(intent, IntentLogEntry::MoveSstsPublish { captured, .. }
+                if self.sst_move_lost_its_family(captured))
+        });
+        if intents.len() != self.intent_log.len() {
+            self.persist_intent_entries(&intents)?;
+            self.intent_log = intents;
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_sst_move_intent(
         &mut self,
         captured: &[FileMeta],

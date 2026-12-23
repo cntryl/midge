@@ -803,3 +803,375 @@ fn should_start_a_flush_when_its_name_was_reserved_before_the_outage() -> MidgeR
     assert!(named, "the flush waits for a reservation it does not need");
     Ok(())
 }
+
+impl AbandonedCut {
+    /// Production cloud settings, with no idle retention turn in the way.
+    fn settle_retention_and_enable_maintenance(&mut self) {
+        let cloud = &mut self.event_loop.actors.cloud_coordinator;
+        cloud.metadata_mirror.retention_due = Instant::now() + Duration::from_secs(600);
+        let storage = cloud.hybrid_storage.as_ref().unwrap();
+        storage.enable_ephemeral_sst_cache(64 * 1024 * 1024);
+    }
+
+    /// A caller of `flush_cf` that waits for everything written so far.
+    fn wait_for_flush(&mut self, cf_id: u32, request_id: u64) {
+        self.event_loop
+            .publication
+            .flush_barrier_waiters
+            .entry(cf_id)
+            .or_default()
+            .push(crate::runtime::event_loop::flush::FlushBarrierWaiter {
+                request_id,
+                frontier: self.event_loop.state.sequence,
+            });
+    }
+
+    /// Two families whose flushes have callers, and no family has a name.
+    fn with_two_waiting_flushes() -> MidgeResult<(Self, u32)> {
+        let mut fixture = Self::new()?;
+        fixture.settle_retention_and_enable_maintenance();
+        let other = fixture.create_family("second")?;
+        let _clock = fixture.without_reserved_names();
+        fixture.freeze_row()?;
+        fixture.freeze_row_in(other)?;
+        fixture.wait_for_flush(0, 93_031);
+        fixture.wait_for_flush(other, 93_032);
+        Ok((fixture, other))
+    }
+}
+
+#[cfg(feature = "failpoints")]
+impl AbandonedCut {
+    const HOLD: &'static str = "midge::metadata_mirror::before_provider";
+
+    /// Loop passes and journal edits while one reservation mirror is held and
+    /// two families wait for a file name.
+    fn passes_while_two_callers_wait() -> MidgeResult<(u32, u64)> {
+        let (mut fixture, _) = Self::with_two_waiting_flushes()?;
+        fail::cfg(Self::HOLD, "pause").unwrap();
+        fixture.event_loop.schedule_next_flush_worker();
+        let mirror = &fixture.event_loop.actors.cloud_coordinator.metadata_mirror;
+        assert!(mirror.is_running());
+        let before = fixture.event_loop.state.manifest.edit_checkpoint_id;
+
+        let mut busy = 0;
+        for _ in 0..200 {
+            if fixture.event_loop.has_actionable_work() {
+                busy += 1;
+                fixture
+                    .event_loop
+                    .progress_pass(&crossbeam::channel::never());
+            }
+        }
+
+        let appended = fixture.event_loop.state.manifest.edit_checkpoint_id - before;
+        fixture.release_mirror()?;
+        Ok((busy, appended))
+    }
+
+    /// A store without failures whose running mirror is held, and no family
+    /// has a name. The retry clock stands still.
+    fn with_held_healthy_mirror() -> MidgeResult<Self> {
+        let mut fixture = Self::new()?;
+        fixture.settle_retention_and_enable_maintenance();
+        let _clock = fixture.without_reserved_names();
+        fail::cfg(Self::HOLD, "pause").unwrap();
+        let el = &mut fixture.event_loop;
+        el.mirror_committed_ddl_within("a family change", &OperationDeadline::unbounded())?;
+        assert!(el.actors.cloud_coordinator.metadata_mirror.is_running());
+        Ok(fixture)
+    }
+
+    fn release_mirror(&mut self) -> MidgeResult<()> {
+        fail::remove(Self::HOLD);
+        self.event_loop
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())
+    }
+
+    /// The phase of a queued flush after one flush turn behind a running mirror.
+    fn phase_behind_a_running_mirror(
+        prepare: impl FnOnce(&mut Self),
+    ) -> MidgeResult<crate::runtime::state::ImmutableFlushPhase> {
+        let mut fixture = Self::with_held_healthy_mirror()?;
+        fixture.freeze_row()?;
+        prepare(&mut fixture);
+        fixture.event_loop.schedule_next_flush_worker();
+        let phase = fixture.queued_flush().phase;
+        fixture.release_mirror()?;
+        Ok(phase)
+    }
+
+    /// Reservations that one flush turn starts right after a healthy metadata
+    /// publication, during which an idle prefetch may have come due.
+    fn reservations_after_a_healthy_mirror(prefetch: bool) -> MidgeResult<u64> {
+        let mut fixture = Self::with_held_healthy_mirror()?;
+        if prefetch {
+            fixture.event_loop.prefetch_flush_sst_names_if_due();
+        }
+        fixture.release_mirror()?;
+        fixture.freeze_row()?;
+        fixture.flush_turn()
+    }
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_wait_for_the_running_mirror_when_two_families_need_a_file_name() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: `flush_cf` waits for both families.
+    // Act
+    let (busy, appended) = AbandonedCut::passes_while_two_callers_wait()?;
+    scenario.teardown();
+
+    // Assert: the running mirror covers the only edit, and the loop sleeps.
+    assert_eq!(
+        appended, 0,
+        "journal edits in {busy} busy passes behind one mirror"
+    );
+    assert!(busy < 10, "{busy} of 200 passes were busy");
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_reserve_a_flush_name_at_once_when_a_prefetch_only_met_a_running_mirror() -> MidgeResult<()>
+{
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: the same steps without the prefetch.
+    let control = AbandonedCut::reservations_after_a_healthy_mirror(false)?;
+
+    // Act
+    let reserved = AbandonedCut::reservations_after_a_healthy_mirror(true)?;
+    scenario.teardown();
+
+    // Assert: the store never failed, so nothing has to wait.
+    assert_eq!(control, 1, "control must reserve at once");
+    assert_eq!(reserved, 1, "the flush waits although the store is healthy");
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_prefetch_names_without_a_new_event_when_the_running_mirror_ends() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: a prefetch comes due while a mirror runs.
+    let mut fixture = AbandonedCut::with_held_healthy_mirror()?;
+    let edits = fixture.event_loop.state.manifest.edit_checkpoint_id;
+    fixture.event_loop.prefetch_flush_sst_names_if_due();
+    let appended = fixture.event_loop.state.manifest.edit_checkpoint_id - edits;
+    let waits = !fixture.event_loop.has_actionable_work();
+
+    // Act: the mirror ends, and nothing else happens.
+    fixture.release_mirror()?;
+    let before = fixture.mirrors_started();
+    let wakes = fixture.event_loop.has_actionable_work();
+    fixture
+        .event_loop
+        .progress_pass(&crossbeam::channel::never());
+    let reserving = fixture.mirrors_started() - before;
+    fixture.release_mirror()?;
+    scenario.teardown();
+
+    // Assert
+    assert_eq!(appended, 0, "a refused reservation must not write an edit");
+    assert!(waits, "the loop must sleep while the mirror runs");
+    assert!(wakes, "the loop must wake for the prefetch it held back");
+    assert_eq!(reserving, 1);
+    let names = &fixture.event_loop.state.sst_names;
+    assert!(names.reserved_through.contains_key(&0));
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_start_only_flushes_that_have_a_name_when_a_mirror_is_running() -> MidgeResult<()> {
+    use crate::runtime::state::ImmutableFlushPhase;
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: a queued flush meets a held mirror each time.
+    // Act
+    let without_name = AbandonedCut::phase_behind_a_running_mirror(|_| {})?;
+    let family_has_names = AbandonedCut::phase_behind_a_running_mirror(|fixture| {
+        let names = &mut fixture.event_loop.state.sst_names;
+        let next = names.cursor.get(&0).copied().unwrap_or(1);
+        names.cursor.insert(0, next);
+        names.reserved_through.insert(0, next + 1);
+    })?;
+    let named_before = AbandonedCut::phase_behind_a_running_mirror(|fixture| {
+        let flush_id = fixture.queued_flush().flush_id;
+        let state = &mut fixture.event_loop.state;
+        let (_, flush) = state.immutable_flush_by_id_mut(flush_id).expect("flush");
+        flush.sst_name = Some(cntryl_midge_core::cloud_layout::file_name(0, 0, 1));
+        flush.sst_seq = Some(1);
+    })?;
+    scenario.teardown();
+
+    // Assert
+    assert_eq!(without_name, ImmutableFlushPhase::Queued);
+    assert_eq!(family_has_names, ImmutableFlushPhase::Building);
+    assert_eq!(named_before, ImmutableFlushPhase::Building);
+    Ok(())
+}
+
+/// Two families need a name, and only the first one can ask for it. After its
+/// reservation ended, the loop must serve both by its own wake-ups.
+fn assert_both_families_get_names(first_reservation_fails: bool) -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange
+    let (mut fixture, other) = AbandonedCut::with_two_waiting_flushes()?;
+    fixture
+        .down
+        .store(first_reservation_fails, Ordering::Release);
+    for _ in 0..2 {
+        fixture.event_loop.schedule_next_flush_worker();
+    }
+    fixture
+        .event_loop
+        .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+    let failures = fixture.event_loop.state.flush_metrics.failures_total;
+
+    // Act
+    fixture.down.store(false, Ordering::Release);
+    let limit = Instant::now() + Duration::from_secs(120);
+    let has_names = |fixture: &AbandonedCut, cf_id: u32| {
+        let names = &fixture.event_loop.state.sst_names;
+        names.reserved_through.contains_key(&cf_id)
+    };
+    while !(has_names(&fixture, 0) && has_names(&fixture, other)) {
+        assert!(Instant::now() < limit, "a family never got a file name");
+        if fixture.event_loop.has_actionable_work() {
+            fixture
+                .event_loop
+                .progress_pass(&crossbeam::channel::never());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Assert: only the flush that asked for the reservation fails with it.
+    assert_eq!(failures, u64::from(first_reservation_fails));
+    Ok(())
+}
+
+#[test]
+fn should_name_both_waiting_flushes_when_the_running_mirror_succeeds() -> MidgeResult<()> {
+    assert_both_families_get_names(false)
+}
+
+#[test]
+fn should_name_both_waiting_flushes_when_the_running_mirror_fails() -> MidgeResult<()> {
+    assert_both_families_get_names(true)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_keep_the_loop_responsive_when_the_store_is_slow_to_delete_a_file() -> MidgeResult<()> {
+    const HELD: Duration = Duration::from_secs(2);
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange: the deletion of a retired file waits for the store.
+    let mut fixture = AbandonedCut::new()?;
+    let (entered_tx, entered) = crossbeam::channel::bounded(1);
+    fail::cfg_callback("midge::cloud::inject_fail_sst_delete", move || {
+        if entered_tx.try_send(()).is_ok() {
+            std::thread::sleep(HELD);
+        }
+    })
+    .unwrap();
+    fixture.idle_until("started a deletion", |_| !entered.is_empty());
+    assert!(fixture.remote_sst.exists());
+    fixture.settle_retention_and_enable_maintenance();
+    fixture.freeze_row()?;
+
+    // Act: only production progress runs until the flush has settled.
+    let limit = Instant::now() + Duration::from_secs(30);
+    let mut longest = Duration::ZERO;
+    while fixture.queued_flushes() != 0 && Instant::now() < limit {
+        let started = Instant::now();
+        fixture.event_loop.background_progress(None);
+        longest = longest.max(started.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let settled = fixture.queued_flushes() == 0;
+    scenario.teardown();
+
+    // Assert: #907 allows 100 ms behind a provider that is a second late.
+    assert!(settled, "the flush never finished");
+    assert!(
+        longest < HELD / 4,
+        "one loop pass took {longest:?} behind a {HELD:?} store request"
+    );
+    Ok(())
+}
+
+#[test]
+fn should_space_out_compaction_name_reservations_when_the_store_refuses_them() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: a merge is due, needs a name, and the store refuses writes.
+    let mut fixture = AbandonedCut::new()?;
+    let clock = fixture.without_reserved_names();
+    fixture.settle_retention_and_enable_maintenance();
+    let el = &mut fixture.event_loop;
+    el.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            clock.clone(),
+            |ceiling| ceiling,
+        );
+    for sst_seq in 1..=4 {
+        el.state
+            .manifest
+            .test_mut()
+            .add_file(cntryl_midge_durability::metadata::FileMeta {
+                name: cntryl_midge_core::cloud_layout::file_name(0, 0, sst_seq),
+                level: 0,
+                cf_id: 0,
+                sst_seq,
+                size_bytes: 64,
+                smallest_key: Some(b"a".to_vec()),
+                largest_key: Some(b"z".to_vec()),
+                ..Default::default()
+            });
+    }
+    el.actors.compaction_actor.set_l0_file_count_threshold(4);
+    el.state.limits.l0_compaction_trigger = 4;
+    el.state.set_compaction_enabled(true);
+    let (tx, _rx) = crossbeam::channel::unbounded();
+    el.pipeline.worker_msg_tx = Some(tx);
+    fixture.down.store(true, Ordering::Release);
+
+    // Act: forty passes while the retry clock stands still, then recovery.
+    let passes = |fixture: &mut AbandonedCut, count| -> MidgeResult<u64> {
+        let before = fixture.mirrors_started();
+        for _ in 0..count {
+            fixture.event_loop.background_progress(None);
+            fixture
+                .event_loop
+                .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+        }
+        Ok(fixture.mirrors_started() - before)
+    };
+    let during_outage = passes(&mut fixture, 40)?;
+    let started_early = fixture.event_loop.compaction_compute_owned();
+    fixture.down.store(false, Ordering::Release);
+    clock.advance(Duration::from_secs(1));
+    let after_outage = passes(&mut fixture, 1)?;
+
+    // Assert
+    assert_eq!(
+        (during_outage, after_outage),
+        (1, 1),
+        "metadata publications during and after the outage"
+    );
+    assert!(!started_early);
+    assert!(
+        fixture.event_loop.compaction_compute_owned(),
+        "the merge resumes once its name is reserved"
+    );
+    Ok(())
+}

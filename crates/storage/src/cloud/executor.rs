@@ -1,3 +1,4 @@
+use crate::cloud::redact::url_without_secrets;
 use crate::cloud::{CloudCallback, CloudEvent, CloudRetryPolicy};
 use cntryl_midge_core::{MidgeError, MidgeResult};
 use reqwest::{Client, Method};
@@ -735,7 +736,7 @@ impl CloudExecutor {
                     while let Some(chunk) = resp
                         .chunk()
                         .await
-                        .map_err(|err| RequestError::from_reqwest(&err))?
+                        .map_err(|err| RequestError::from_reqwest(err, &request))?
                     {
                         observation.response_body_bytes = observation
                             .response_body_bytes
@@ -755,7 +756,7 @@ impl CloudExecutor {
                         body,
                     })
                 }
-                Err(err) => Err(RequestError::from_reqwest(&err)),
+                Err(err) => Err(RequestError::from_reqwest(err, &request)),
             }
         }
         .await;
@@ -775,8 +776,7 @@ fn oversized_response_message(request: &CloudRequest, status: u16) -> String {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("range"))
         .map(|(_, value)| value.as_str());
-    // The query string can carry signed credentials; keep it out.
-    let target = request.url.split('?').next().unwrap_or_default();
+    let target = url_without_secrets(&request.url);
     match range {
         Some(range) if status != 206 => format!(
             "range request not honored: expected 206 Partial Content, got {status} for {range} at {target}"
@@ -823,7 +823,9 @@ impl RequestError {
         }
     }
 
-    fn from_reqwest(error: &reqwest::Error) -> Self {
+    /// The error's own text names the full request URL, whose query can carry
+    /// a SAS token or an upload session. Name the target without it.
+    fn from_reqwest(error: reqwest::Error, request: &CloudRequest) -> Self {
         let transient = error.is_timeout()
             || error.is_connect()
             || error.is_request()
@@ -832,7 +834,12 @@ impl RequestError {
         Self {
             transient,
             timed_out: error.is_timeout(),
-            message: format!("cloud request failed: {error}"),
+            message: format!(
+                "cloud request failed: {} {}: {}",
+                request.method,
+                url_without_secrets(&request.url),
+                error.without_url()
+            ),
         }
     }
 }

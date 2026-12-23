@@ -212,6 +212,7 @@ fn write_current_fixture(directory: &Path) -> MidgeResult<()> {
         &[],
     )
     .map_err(MidgeError::Internal)?;
+    crate::engine::startup::lost_wal::create_empty_wal_for_test(&fs);
     Ok(())
 }
 

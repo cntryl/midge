@@ -30,7 +30,13 @@ pub(super) fn assemble_sst_resources(
     };
     let factory: Arc<dyn cntryl_midge_table::sst::SstFactory> = Arc::new(
         compaction_sst_factory(fs, config.compression_policy.clone())
-            .with_write_limiter(state.write_pressure.admission.limiter()),
+            .with_write_limiter(state.write_pressure.admission.limiter())
+            .with_reader_metadata_limit(
+                state
+                    .memory
+                    .as_ref()
+                    .map(crate::runtime::memory::EngineMemory::reader_metadata_limit),
+            ),
     );
     let reads = if memory_mode {
         None
@@ -51,6 +57,10 @@ pub(super) fn assemble_sst_resources(
                 .unwrap_or_else(|| Arc::clone(&state.fs)),
             sst_path_prefix,
             &memory,
+            state
+                .memory
+                .as_ref()
+                .map(|memory| memory.read_overflow.clone()),
             config.block_cache_policy,
             Arc::clone(&state.diagnostics),
         )))
@@ -67,7 +77,7 @@ pub(super) fn compaction_sst_factory(
 ) -> cntryl_midge_table::sst::FsSstFactoryIo {
     cntryl_midge_table::sst::FsSstFactoryIo::new(
         cntryl_midge_core::io::subdirectory(fs, cntryl_midge_table::sst::fs::SST_DIR),
-        64 * 1024,
+        crate::config::SST_BLOCK_SIZE,
     )
     .with_compaction_scratch_directory(std::path::PathBuf::from(
         cntryl_midge_table::sst::fs::STAGING_DIR_NAME,

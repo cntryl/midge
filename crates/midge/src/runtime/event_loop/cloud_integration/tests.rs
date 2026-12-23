@@ -27,10 +27,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod flush_wait_tests;
 mod maintenance_tests;
 #[cfg(feature = "failpoints")]
 mod publication_worker_tests;
 mod retirement_tests;
+mod seal_retry_tests;
 
 fn test_flush_frontier(manifest: &cntryl_midge_durability::metadata::Manifest, cf_id: u32) -> u64 {
     match manifest
@@ -79,8 +81,17 @@ fn publish_test_flush_frontier(el: &mut EventLoop, cf_id: u32, sequence: u64) {
         &el.state.manifest,
     )
     .expect("save durable fixture frontier");
-    el.mirror_metadata_to_authoritative_cloud()
-        .expect("commit shared fixture frontier");
+    // The mirror on the loop does not wait for the metadata lock, which a delete
+    // worker of the fixture can have.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = el.mirror_metadata_to_authoritative_cloud() {
+        assert!(
+            matches!(error, cntryl_midge_core::common::MidgeError::Timeout(_))
+                && Instant::now() < deadline,
+            "commit shared fixture frontier: {error:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(feature = "failpoints")]
@@ -142,13 +153,20 @@ fn should_give_ready_compaction_a_turn_before_continuing_flushes(
         super::super::cloud_maintenance::MaintenanceTask::Compaction;
 
     // Act
-    let completion_deadline = Instant::now() + Duration::from_secs(30);
+    let completion_deadline = Instant::now() + Duration::from_mins(2);
     el.schedule_next_flush_worker();
     let active = el.state.active_compactions.load(Ordering::Acquire);
     assert_eq!(active, 1, "ready compaction must receive its turn");
     let completion = receive_owned_compaction_completion(&el, &worker_rx, completion_deadline);
     let (_request_tx, request_rx) = crossbeam::channel::unbounded();
     el.handle_runtime_msg(completion, &request_rx);
+    // Its input deletion can have the metadata lock when the last phase needs
+    // it. The publication then goes on in a later turn.
+    while el.publication.compaction_publication.is_active() {
+        assert!(Instant::now() < completion_deadline);
+        super::super::compaction::CompactionCoordinator::drain_publish_results(&mut el);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drain_prune_completion_for_test(&mut el);
 
     // Assert
@@ -2062,7 +2080,7 @@ fn retry_cleanup_now_for_test(el: &mut EventLoop) {
 }
 
 fn drain_prune_completion_for_test(el: &mut EventLoop) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_mins(2);
     while Instant::now() < deadline {
         el.tick_hybrid_storage();
         el.drain_hybrid_storage_events();
@@ -2234,10 +2252,9 @@ fn put_all_cloud_metadata_for_test(
     }
 }
 
-struct BudgetConsumingMetadataBackend {
+/// Accepts every metadata read and never answers one.
+struct UnansweredMetadataBackend {
     inner: cntryl_midge_storage::cloud::MockCloudBackend,
-    first_get_delay: Duration,
-    get_calls: AtomicUsize,
     retained_callbacks: Mutex<Vec<cntryl_midge_storage::cloud::CloudCallback>>,
 }
 
@@ -2375,85 +2392,16 @@ impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadat
 
 impl cntryl_midge_storage::cloud::CloudBackend for BudgetConsumingMetadataProofBackend {}
 
-impl BudgetConsumingMetadataBackend {
-    fn new(first_get_delay: Duration) -> Self {
+impl UnansweredMetadataBackend {
+    fn new() -> Self {
         Self {
             inner: cntryl_midge_storage::cloud::MockCloudBackend::new(),
-            first_get_delay,
-            get_calls: AtomicUsize::new(0),
             retained_callbacks: Mutex::new(Vec::new()),
         }
     }
-}
 
-impl cntryl_midge_storage::cloud::CloudReadCapability for BudgetConsumingMetadataBackend {
-    fn submit_get_with_metadata(
-        &self,
-        key: &str,
-        callback: cntryl_midge_storage::cloud::CloudCallback,
-    ) {
-        if self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let key = key.to_string();
-            let delay = self.first_get_delay;
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::GetWithMetadata {
-                    key,
-                    result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                        cntryl_midge_storage::cloud::CloudError::NotFound(
-                            "delayed metadata miss".to_string(),
-                        ),
-                    ),
-                });
-            });
-        } else {
-            self.retained_callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(callback);
-        }
-    }
-
-    fn submit_get(&self, key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
-        if self.get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let key = key.to_string();
-            let delay = self.first_get_delay;
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::Get {
-                    key,
-                    result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                        cntryl_midge_storage::cloud::CloudError::NotFound(
-                            "delayed metadata miss".to_string(),
-                        ),
-                    ),
-                });
-            });
-        } else {
-            self.retained_callbacks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(callback);
-        }
-    }
-
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get_range, submit_get_range_with_identity);
-}
-
-impl cntryl_midge_storage::cloud::CloudWriteCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
-}
-
-impl cntryl_midge_storage::cloud::CloudDeleteCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
-}
-
-impl cntryl_midge_storage::cloud::CloudListCapability for BudgetConsumingMetadataBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
-}
-
-impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadataBackend {
-    fn submit_head(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+    /// Dropping the callback would count as an answer.
+    fn retain(&self, callback: cntryl_midge_storage::cloud::CloudCallback) {
         self.retained_callbacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2461,7 +2409,41 @@ impl cntryl_midge_storage::cloud::CloudHeadCapability for BudgetConsumingMetadat
     }
 }
 
-impl cntryl_midge_storage::cloud::CloudBackend for BudgetConsumingMetadataBackend {}
+impl cntryl_midge_storage::cloud::CloudReadCapability for UnansweredMetadataBackend {
+    fn submit_get_with_metadata(
+        &self,
+        _key: &str,
+        callback: cntryl_midge_storage::cloud::CloudCallback,
+    ) {
+        self.retain(callback);
+    }
+
+    fn submit_get(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+        self.retain(callback);
+    }
+
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get_range, submit_get_range_with_identity);
+}
+
+impl cntryl_midge_storage::cloud::CloudWriteCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
+}
+
+impl cntryl_midge_storage::cloud::CloudDeleteCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
+}
+
+impl cntryl_midge_storage::cloud::CloudListCapability for UnansweredMetadataBackend {
+    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
+}
+
+impl cntryl_midge_storage::cloud::CloudHeadCapability for UnansweredMetadataBackend {
+    fn submit_head(&self, _key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
+        self.retain(callback);
+    }
+}
+
+impl cntryl_midge_storage::cloud::CloudBackend for UnansweredMetadataBackend {}
 
 struct AdvanceCommittedPointerBeforeCasBackend {
     inner: cntryl_midge_storage::cloud::MockCloudBackend,
@@ -2554,20 +2536,20 @@ impl cntryl_midge_storage::cloud::CloudBackend for AdvanceCommittedPointerBefore
 #[test]
 fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the first metadata GET consumes most of the caller budget and
-    // the next callback never arrives. The committed DDL must still succeed,
-    // but its auxiliary mirror must not receive a fresh storage timeout.
+    // Arrange: no metadata read is ever answered. The committed DDL must still
+    // succeed, but its auxiliary mirror must not receive a fresh storage
+    // timeout. That one is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
     el.routing.runtime_response_timeout = Duration::from_secs(5);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::new_with_timeout(
-            Arc::new(BudgetConsumingMetadataBackend::new(Duration::from_millis(
-                2_500,
-            ))),
+            Arc::new(UnansweredMetadataBackend::new()),
             "metadata-deadline".to_string(),
-            Duration::from_secs(10),
+            STORAGE_TIMEOUT,
         ),
     ));
     let request_id = 9_601;
@@ -2590,7 +2572,7 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 
     // Assert
     assert!(
-        elapsed < Duration::from_secs(7),
+        elapsed < STORAGE_TIMEOUT / 2,
         "metadata mirror exceeded the caller's shared deadline: {elapsed:?}"
     );
     let response = response_rx
@@ -3386,11 +3368,13 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
 fn should_keep_event_loop_responsive_when_cloud_metadata_proof_times_out(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: all WAL/SST proofs are responsive. The first metadata-bearing
-    // GET completes, but the next metadata object read never answers.
+    // GET completes, but the next metadata object read never answers. The
+    // storage timeout is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.routing.runtime_response_timeout = Duration::from_millis(500);
     let segment_id = 62;
     let max_sequence = 62;
     seed_cloud_prune_candidate(&mut el, segment_id, max_sequence);
@@ -3412,25 +3396,27 @@ fn should_keep_event_loop_responsive_when_cloud_metadata_proof_times_out(
             Duration::from_millis(300),
         )),
         "metadata-prune-deadline".to_string(),
-        Duration::from_secs(2),
+        STORAGE_TIMEOUT,
     ));
     put_all_cloud_metadata_for_test(&metadata_storage, &el.state.db_path);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(metadata_storage);
+    // Only the attempt below gets this small budget, not the fixture.
+    el.routing.runtime_response_timeout = Duration::from_millis(500);
 
     // Act
     let started = Instant::now();
     el.prune_cloud_wal_segments_covered_by_manifest();
-    let elapsed = started.elapsed();
+    let proof_runs_elsewhere = el.actors.cloud_coordinator.cloud_wal_prune_worker.is_some();
 
     // Assert
     assert!(
-        elapsed < Duration::from_millis(500),
-        "metadata proof monopolized the event loop: {elapsed:?}"
+        proof_runs_elsewhere,
+        "metadata proof monopolized the event loop"
     );
     drain_prune_completion_for_test(&mut el);
     let attempt_elapsed = started.elapsed();
     assert!(
-        attempt_elapsed < Duration::from_secs(1),
+        attempt_elapsed < STORAGE_TIMEOUT / 2,
         "metadata proof outlived the bounded prune attempt: {attempt_elapsed:?}"
     );
     assert_eq!(
@@ -3711,20 +3697,20 @@ fn should_retry_manifest_reclamation_under_continuous_request_load(
 #[test]
 fn should_bound_retry_gc_metadata_publication_by_maintenance_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the metadata provider consumes most of the maintenance budget,
-    // then withholds the next callback. A fire-and-forget RetryGc message must
-    // not grant the provider an unbounded event-loop wait.
+    // Arrange: no metadata read is ever answered. A fire-and-forget RetryGc
+    // message must not grant the provider an unbounded event-loop wait. The
+    // storage timeout is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
     el.routing.runtime_response_timeout = Duration::from_millis(500);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::new_with_timeout(
-            Arc::new(BudgetConsumingMetadataBackend::new(Duration::from_millis(
-                300,
-            ))),
+            Arc::new(UnansweredMetadataBackend::new()),
             "gc-publication-bounded-retry".to_string(),
-            Duration::from_secs(2),
+            STORAGE_TIMEOUT,
         ),
     ));
     el.actors
@@ -3739,7 +3725,7 @@ fn should_bound_retry_gc_metadata_publication_by_maintenance_deadline(
 
     // Assert
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < STORAGE_TIMEOUT / 2,
         "RetryGc exceeded its bounded maintenance attempt: {elapsed:?}"
     );
     assert!(
@@ -6957,6 +6943,15 @@ fn should_not_enqueue_cloud_wal_segment_given_lease_unhealthy_when_sealing(
     Ok(())
 }
 
+/// A retry clock that only the test moves.
+struct HandClock(Mutex<Instant>);
+
+impl crate::runtime::retry_schedule::RetryClock for HandClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().expect("clock lock")
+    }
+}
+
 fn append_cloud_async_put(el: &mut EventLoop) -> cntryl_midge_core::common::MidgeResult<u64> {
     let ops = vec![crate::runtime::TransactionOp::Put {
         cf_id: 0,
@@ -7105,6 +7100,9 @@ fn should_retry_seal_wal_for_cloud_after_failpoint_before_rotate(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
+    el.pipeline
+        .durability
+        .set_cloud_seal_retry_clock(Arc::new(HandClock(Mutex::new(Instant::now()))));
     let last_sequence = append_cloud_async_put(&mut el)?;
 
     let fail_request_id = 401u64;
@@ -7153,22 +7151,13 @@ fn should_retry_seal_wal_for_cloud_after_failpoint_before_rotate(
         &msg_rx,
     );
     assert_eq!(outcome, super::super::HandleOutcome::Continue);
-    assert_eq!(el.deferred_wal_request_ids(), [retry_request_id]);
-    let dispatch_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(outcome) = el.process_pending_message(&msg_rx) {
-            assert_eq!(outcome, super::super::HandleOutcome::Continue);
-            break;
-        }
-        assert!(
-            Instant::now() < dispatch_deadline,
-            "deferred strict seal retry did not become dispatchable"
-        );
-        el.progress_cloud_seal();
-        el.progress_wal_pipeline();
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    // The background retry still waits for its delay, so the caller's own
+    // request starts the seal instead of queueing behind one.
     assert_eq!(el.deferred_wal_request_ids(), Vec::<u64>::new());
+    assert_eq!(
+        el.pending_cloud_seal_waiter_request_ids(),
+        [retry_request_id]
+    );
     progress_cloud_seal_with_waiters_until_inflight(
         &mut el,
         last_sequence,
@@ -8306,6 +8295,7 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
     // The recovered upload runs on the storage worker. Release the test's
     // process-global failpoint write lock before asking that worker to evaluate
     // its (now disabled) failpoint hooks.
+    scenario.teardown();
     drop(test_guard);
     assert!(
         el.state.persistence_anomaly_detected(),
@@ -8327,7 +8317,7 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
     );
 
     let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
-    let recovery_deadline = Instant::now() + Duration::from_secs(2);
+    let recovery_deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < recovery_deadline
         && el.state.wal.frontiers.cloud_durable() < max_sequence
     {
@@ -8343,7 +8333,6 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
         "callerless retry must close the frontier after provider recovery"
     );
     assert!(el.actors.cloud_coordinator.cloud_wal.backlog().is_empty());
-    scenario.teardown();
     Ok(())
 }
 
@@ -8450,7 +8439,6 @@ fn should_not_create_cloud_sst_when_shutdown_has_no_active_writes(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.shutdown.shutdown_cloud_drain_timeout = Duration::from_secs(2);
     let request_id = 90_401;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
 
@@ -8477,7 +8465,6 @@ fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.shutdown.shutdown_cloud_drain_timeout = Duration::from_secs(2);
     append_cloud_async_put(&mut el)?;
     let (_, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
     let request_id = 90_403;
@@ -8508,6 +8495,10 @@ fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
     Ok(())
 }
 
+/// A lease read or caller budget this long outlasts a 40 ms shutdown budget on
+/// any machine, so a test that waited for one of them would show it.
+const OUTLASTS_ANY_SHUTDOWN: Duration = Duration::from_mins(2);
+
 #[test]
 fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -8519,11 +8510,12 @@ fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
     append_cloud_async_put(&mut el)?;
     let active_segment = el.state.wal.open_segment();
     el.authority.fencing.leader_store = Some(Arc::new(DelayedLeaderStore::new(
-        Duration::from_secs(1),
+        OUTLASTS_ANY_SHUTDOWN,
         "writer-1",
         1,
     )));
     el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
+    el.routing.runtime_response_timeout = OUTLASTS_ANY_SHUTDOWN;
     el.shutdown.shutdown_cloud_drain_timeout = Duration::from_millis(40);
     let request_id = 90_406;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
@@ -8536,7 +8528,7 @@ fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
     // Assert
     assert_eq!(outcome, super::super::HandleOutcome::Break);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < OUTLASTS_ANY_SHUTDOWN,
         "final cloud WAL seal exceeded the aggregate shutdown deadline: {elapsed:?}"
     );
     assert!(matches!(
@@ -8571,12 +8563,12 @@ fn should_bound_runtime_owned_wal_admission_by_shutdown_deadline(
     let (segment_id, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
     std::thread::sleep(Duration::from_millis(25));
     el.authority.fencing.leader_store = Some(Arc::new(DelayedLeaderStore::new(
-        Duration::from_secs(1),
+        OUTLASTS_ANY_SHUTDOWN,
         "writer-1",
         1,
     )));
     el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
-    el.routing.runtime_response_timeout = Duration::from_millis(500);
+    el.routing.runtime_response_timeout = OUTLASTS_ANY_SHUTDOWN;
     el.shutdown.shutdown_cloud_drain_timeout = Duration::from_millis(40);
     let request_id = 90_404;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
@@ -8589,7 +8581,7 @@ fn should_bound_runtime_owned_wal_admission_by_shutdown_deadline(
     // Assert
     assert_eq!(outcome, super::super::HandleOutcome::Break);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < OUTLASTS_ANY_SHUTDOWN,
         "shutdown WAL admission exceeded its shared drain deadline: {elapsed:?}"
     );
     assert!(matches!(

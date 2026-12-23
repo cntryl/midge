@@ -193,7 +193,11 @@ pub struct SkipList {
     seed: u64,
     retained_bytes: AtomicUsize,
     reclamation: Option<RwLock<u64>>,
-    /// Nodes visited by range scans, so tests can pin a scan's cost (#920).
+    /// Versions behind a newer one of their key: all that reclamation can
+    /// free. Counted only when the list reclaims versions.
+    superseded_versions: AtomicUsize,
+    /// Nodes visited by range scans and by version reclamation, so tests can
+    /// pin their cost (#920, #1359).
     #[cfg(any(test, feature = "internal-testing"))]
     nodes_visited: AtomicUsize,
 }
@@ -223,6 +227,7 @@ impl SkipList {
             seed,
             retained_bytes: AtomicUsize::new(0),
             reclamation: None,
+            superseded_versions: AtomicUsize::new(0),
             #[cfg(any(test, feature = "internal-testing"))]
             nodes_visited: AtomicUsize::new(0),
         }
@@ -241,14 +246,19 @@ impl SkipList {
         let Some(mut previous) = self.reclamation.as_ref().and_then(RwLock::try_write) else {
             return 0;
         };
-        if horizon <= *previous {
+        // Without a superseded version the walk would visit every key and free
+        // nothing, on every commit that only adds keys.
+        if horizon <= *previous || self.superseded_versions.load(AO::Relaxed) == 0 {
             return 0;
         }
         let mut freed = 0;
+        let mut freed_versions = 0;
         let mut current = self.head.next.load(AO::Acquire);
         // SAFETY: key nodes remain published until list drop. The exclusive
         // guard prevents version traversal and insertion during reclamation.
         while let Some(node) = unsafe { current.as_ref() } {
+            #[cfg(any(test, feature = "internal-testing"))]
+            self.note_node_visited();
             if let Some(anchor) = Self::visible_version(&node.versions_head, horizon) {
                 let mut obsolete = anchor.next.swap(ptr::null_mut(), AO::Relaxed);
                 // Only the detached chain is ours to free. The anchor remains
@@ -256,6 +266,7 @@ impl SkipList {
                 while let Some(version) = unsafe { obsolete.as_ref() } {
                     let next = version.next.load(AO::Relaxed);
                     freed += Self::version_retained_bytes(version.val.as_ref());
+                    freed_versions += 1;
                     unsafe { drop(Box::from_raw(obsolete)) };
                     obsolete = next;
                 }
@@ -263,6 +274,8 @@ impl SkipList {
             current = node.next.load(AO::Acquire);
         }
         self.retained_bytes.fetch_sub(freed, AO::Relaxed);
+        self.superseded_versions
+            .fetch_sub(freed_versions, AO::Relaxed);
         *previous = horizon;
         freed
     }
@@ -715,6 +728,11 @@ impl SkipList {
             };
 
             if result.is_ok() {
+                // The caller holds the shared reclamation guard, so no walk
+                // runs between the link above and this count.
+                if self.reclamation.is_some() {
+                    self.superseded_versions.fetch_add(1, AO::Relaxed);
+                }
                 return true;
             }
             // The insertion window changed; retry from a fresh chain snapshot

@@ -3482,7 +3482,8 @@ fn should_retain_physical_writer_validity_after_rotation() -> MidgeResult<()> {
         result,
         Err(cntryl_midge_durability::wal::traits::WalAppendError {
             error: MidgeError::Fenced(_),
-            unchanged: true
+            unchanged: true,
+            refused: false
         })
     ));
     assert_eq!(

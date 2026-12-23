@@ -10,6 +10,9 @@ mod capture_queue_tests;
 mod moves_tests;
 mod publication_queue_tests;
 
+/// Only ends a test that hangs. A slow machine does not reach it.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 struct ConcurrentFixture {
     event_loop: EventLoop,
     workers: crossbeam::channel::Receiver<RuntimeMsg>,
@@ -188,14 +191,12 @@ impl ConcurrentFixture {
     }
 
     fn progress(&mut self) {
-        while let Ok(message) = self.workers.try_recv() {
-            self.event_loop.process_one(message, &self.requests);
-        }
-        self.event_loop.background_progress(Some(&self.requests));
+        self.event_loop
+            .run_turn_for_test(&self.workers, &self.requests);
     }
 
     fn next_compute(&mut self, held: &HeldComputes) -> std::thread::ThreadId {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         loop {
             self.progress();
             if let Ok(worker) = held.entered.try_recv() {
@@ -210,7 +211,7 @@ impl ConcurrentFixture {
     }
 
     fn drain(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_LIMIT;
         while self.event_loop.actors.compaction_actor.active_count() > 0
             || self
                 .event_loop
@@ -263,7 +264,7 @@ impl ConcurrentFixture {
             expected
         );
         drop(transaction);
-        reopened.shutdown(Duration::from_secs(5))?;
+        reopened.shutdown(HANG_LIMIT)?;
         Ok(())
     }
 }
@@ -600,7 +601,7 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
 
     held.release.send(()).unwrap();
     fixture.drain();
-    let result = response.recv_timeout(Duration::from_secs(5)).unwrap();
+    let result = response.recv_timeout(HANG_LIMIT).unwrap();
     assert!(matches!(result, RuntimeResponse::Ok { request_id: id } if id == request_id));
     assert!(fixture.event_loop.state.pending_compaction_waits.is_empty());
 
@@ -608,6 +609,57 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
     drop(held);
     scenario.teardown();
     Ok(())
+}
+
+#[test]
+fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_gate(
+) -> MidgeResult<()> {
+    // Arrange: the new manifest is installed, so the compute slot is free, and
+    // the last publication phase is out with the publisher, so the gate is too.
+    let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
+    fixture.file(0, 1, b"key", b"old", 1)?;
+    fixture.file(0, 2, b"key", b"new", 2)?;
+    fixture.persist()?;
+    let event_loop = &mut fixture.event_loop;
+    event_loop.routing.runtime_response_timeout = HANG_LIMIT;
+    let request_id = 91_714;
+    let response =
+        event_loop
+            .routing
+            .router
+            .register_at_for_test(request_id, "CompactAll", Instant::now());
+    CompactionCoordinator::compact_all(event_loop, request_id);
+    let deadline = Instant::now() + HANG_LIMIT;
+    while event_loop
+        .publication
+        .compaction_publication
+        .get()
+        .is_none_or(|pending| pending.expected_phase != CompactionPublishPhase::IntentCleared)
+    {
+        assert!(Instant::now() < deadline, "the last phase must start");
+        event_loop.reap_compaction_compute_results();
+        let phase = event_loop
+            .publication
+            .compaction_publish_result_rx
+            .try_recv();
+        if let Ok(completion) = phase {
+            CompactionCoordinator::handle_publication_completion(event_loop, completion);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!event_loop.compaction_compute_owned());
+    assert!(!event_loop.publication.publication_gate.is_active());
+
+    // Act
+    CompactionCoordinator::resume_manual_compaction_if_ready(event_loop);
+    let early = response.try_recv();
+    fixture.drain();
+
+    // Assert
+    assert!(early.is_err(), "answered before it was settled: {early:?}");
+    let result = response.recv_timeout(HANG_LIMIT).unwrap();
+    assert!(matches!(result, RuntimeResponse::Ok { request_id: id } if id == request_id));
+    fixture.assert_rows(&[(b"key", b"new")])
 }
 
 #[test]
@@ -771,7 +823,7 @@ impl HeldComputes {
     }
     fn enter(&self) -> std::thread::ThreadId {
         self.entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_LIMIT)
             .expect("compute worker entered")
     }
 }

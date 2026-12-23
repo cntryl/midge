@@ -13,6 +13,11 @@ pub(super) struct OpenAdmission {
     pending: Mutex<HashMap<ReaderCacheKey, Arc<PendingOpen>>>,
     available: Condvar,
     max_owners: usize,
+    /// Limits the owners by the size of their keys. Only owners hold it, so a
+    /// caller that waits for it always waits for an open that will end. It
+    /// must not be a child of a shared pool: other work could fill that pool
+    /// while no open is active, and then nothing would wake the caller. The
+    /// memory itself is charged to the budget given to `begin`.
     coordination_budget: ResourceBudget,
 }
 
@@ -40,12 +45,7 @@ fn copy_result(result: &OpenResult) -> OpenResult {
 }
 
 impl OpenAdmission {
-    #[cfg(test)]
     pub(super) fn new(metadata_bytes: usize) -> Self {
-        Self::with_budget(metadata_bytes, ResourceBudget::new(metadata_bytes / 8))
-    }
-
-    pub(super) fn with_budget(metadata_bytes: usize, coordination_budget: ResourceBudget) -> Self {
         // Keep provider fan-out finite and leave at least seven eighths of the
         // pool for actual reader metadata during active opens. Completed shared
         // results retain their actual metadata charge until the last waiter
@@ -57,20 +57,28 @@ impl OpenAdmission {
             pending: Mutex::new(HashMap::new()),
             available: Condvar::new(),
             max_owners,
-            coordination_budget,
+            coordination_budget: ResourceBudget::new(metadata_bytes / 8),
         }
     }
 
+    /// Bytes that one open needs for its coordination with other callers.
+    pub(super) fn coordination_bytes(key: &ReaderCacheKey) -> usize {
+        std::mem::size_of::<PendingOpen>()
+            .saturating_add(std::mem::size_of::<OpenOwner<'_>>())
+            .saturating_add(std::mem::size_of::<ReaderCacheKey>())
+            .saturating_add(key.name.len().saturating_mul(2))
+            .saturating_add(128)
+    }
+
+    /// Become the owner of the open for `key`, or share the one in progress.
+    /// The coordination memory is charged to `budget`. This waits for other
+    /// opens, never for memory: a full `budget` is refused at once.
     pub(super) fn begin<'a>(
         &'a self,
         key: &ReaderCacheKey,
         budget: &ResourceBudget,
     ) -> MidgeResult<OpenAttempt<'a>> {
-        let bytes = std::mem::size_of::<PendingOpen>()
-            .saturating_add(std::mem::size_of::<OpenOwner<'_>>())
-            .saturating_add(std::mem::size_of::<ReaderCacheKey>())
-            .saturating_add(key.name.len().saturating_mul(2))
-            .saturating_add(128);
+        let bytes = Self::coordination_bytes(key);
         let mut pending = self.pending.lock();
         let coordination = loop {
             if let Some(shared) = pending.get(key) {

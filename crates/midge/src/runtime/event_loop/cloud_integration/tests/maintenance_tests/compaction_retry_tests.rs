@@ -4,7 +4,8 @@ use crate::runtime::event_loop::cloud_maintenance::MaintenanceTask;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, OperationDeadline};
 
-const WAIT: Duration = Duration::from_secs(5);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const WAIT: Duration = Duration::from_mins(2);
 
 mod accounting;
 mod admission;
@@ -33,7 +34,7 @@ impl PressureFixture {
 
     fn with_retirement(files: u64) -> MidgeResult<Self> {
         let (mut el, worker, _) = cloud_debt(files)?;
-        el.drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
+        el.drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
         el.state
             .manifest
             .test_mut()
@@ -493,10 +494,11 @@ fn should_defer_critical_l0_recovery_when_background_compaction_is_disabled() ->
 }
 
 #[test]
-fn should_defer_stalled_compute_but_keep_non_resource_errors_eligible() -> MidgeResult<()> {
-    for (error, deferred) in [
-        (MidgeError::Internal("worker error".into()), false),
-        (MidgeError::WriteStall("staging pressure".into()), true),
+fn should_defer_automatic_compaction_when_compute_fails_for_any_reason() -> MidgeResult<()> {
+    for error in [
+        MidgeError::Internal("worker error".into()),
+        MidgeError::Corruption("damaged input".into()),
+        MidgeError::WriteStall("staging pressure".into()),
     ] {
         // Arrange
         let mut fixture = PressureFixture::new(4)?;
@@ -527,11 +529,42 @@ fn should_defer_stalled_compute_but_keep_non_resource_errors_eligible() -> Midge
         );
 
         // Assert
-        assert_eq!(el.compaction_compute_owned(), !deferred);
-        if !deferred {
-            fixture.publish();
-        }
+        assert!(!el.compaction_compute_owned());
+        fixture.clock.advance(Duration::from_millis(500));
+        fixture.el.run_background_compaction_maintenance_if_due();
+        fixture.publish();
     }
+    Ok(())
+}
+
+#[test]
+fn should_defer_automatic_compaction_when_its_publication_cannot_start() -> MidgeResult<()> {
+    // Arrange: the merge finished, but its inputs changed in the meantime.
+    let mut fixture = PressureFixture::new(4)?;
+    fixture.launch();
+    let message =
+        receive_owned_compaction_completion(&fixture.el, &fixture.worker, Instant::now() + WAIT);
+    assert!(matches!(
+        &message,
+        RuntimeMsg::CompactionComplete {
+            succeeded: true,
+            ..
+        }
+    ));
+    fixture.el.state.manifest.test_mut().files[0].sst_seq += 100;
+    let next = fixture.el.next_sst_name(0)?;
+
+    // Act
+    fixture
+        .el
+        .handle_runtime_msg(message, &crossbeam::channel::never());
+
+    // Assert
+    fixture.assert_idle(next);
+    assert!(!fixture.el.authority.compaction_fence.is_degraded());
+    fixture.clock.advance(Duration::from_millis(500));
+    fixture.el.run_background_compaction_maintenance_if_due();
+    fixture.publish();
     Ok(())
 }
 
@@ -744,5 +777,48 @@ fn should_wake_for_remaining_family_when_earliest_compaction_retry_is_dropped() 
     clock.advance(Duration::from_millis(500));
     assert!(el.has_actionable_work());
     assert_eq!(el.idle_progress_timeout(), Some(Duration::ZERO));
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_defer_automatic_compaction_when_the_store_refuses_its_upload() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange: an ordinary L0 merge is due, and the store refuses every file.
+    let mut fixture = PressureFixture::new(4)?;
+    fail::cfg("midge::cloud::inject_fail_sst_upload", "return").unwrap();
+    let first = fixture.el.next_sst_name(0)?;
+
+    // Act: the retry clock stands still.
+    fixture.launch();
+    let mut merges = 0;
+    while fixture.el.compaction_compute_owned() && merges < 12 {
+        let message = receive_owned_compaction_completion(
+            &fixture.el,
+            &fixture.worker,
+            Instant::now() + WAIT,
+        );
+        assert!(matches!(
+            &message,
+            RuntimeMsg::CompactionComplete {
+                succeeded: false,
+                ..
+            }
+        ));
+        fixture
+            .el
+            .handle_runtime_msg(message, &crossbeam::channel::never());
+        merges += 1;
+    }
+    let names = fixture.el.next_sst_name(0)? - first;
+    scenario.teardown();
+
+    // Assert
+    assert_eq!(
+        (merges, names),
+        (1, 1),
+        "the same merge ran again without a delay"
+    );
     Ok(())
 }

@@ -142,6 +142,7 @@ pub struct Metrics {
     pub cloud_uploads: Arc<AtomicU64>,
     #[cfg(test)]
     pub cloud_downloads: Arc<AtomicU64>,
+    /// Body bytes of every upload attempt, failed and repeated ones included.
     pub cloud_bytes_uploaded: Arc<AtomicU64>,
     pub cloud_orphan_list_attempts: Arc<AtomicU64>,
     pub cloud_orphan_probes: Arc<AtomicU64>,
@@ -661,7 +662,7 @@ impl Metrics {
         }
     }
 
-    /// Record cloud upload
+    /// Record one cloud upload attempt
     #[inline]
     pub fn record_cloud_upload(&self, bytes: u64) {
         if self.enabled {

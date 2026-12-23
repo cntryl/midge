@@ -9,15 +9,17 @@ macro_rules! fail_point {
     ($name:expr) => {{
         #[cfg(feature = "failpoints")]
         {
-            let _midge_failpoint_read_guard = $crate::failpoints::read_gate();
-            $crate::failpoints::fail::fail_point!($name);
+            if let Some(_midge_failpoint_turn) = $crate::failpoints::enter_point() {
+                $crate::failpoints::fail::fail_point!($name);
+            }
         }
     }};
     ($name:expr, $($rest:tt)*) => {{
         #[cfg(feature = "failpoints")]
         {
-            let _midge_failpoint_read_guard = $crate::failpoints::read_gate();
-            $crate::failpoints::fail::fail_point!($name, $($rest)*);
+            if let Some(_midge_failpoint_turn) = $crate::failpoints::enter_point() {
+                $crate::failpoints::fail::fail_point!($name, $($rest)*);
+            }
         }
     }};
 }
@@ -27,13 +29,17 @@ pub use crate::fail_point;
 #[cfg(feature = "failpoints")]
 pub use fail;
 
-/// Return whether a boolean failpoint is active.
+/// Return whether a boolean failpoint is active for this thread.
+///
+/// While a failpoint test holds the gate, its settings are only meant for that
+/// test and its workers. Any other thread sees the failpoint as inactive. It
+/// does not wait for the gate, because callers may hold a subsystem lock.
 #[inline]
 #[must_use]
 pub fn is_active(name: &str) -> bool {
     #[cfg(feature = "failpoints")]
     {
-        fail::eval(name, |_| true).unwrap_or(false)
+        enter_point().is_some_and(|_turn| fail::eval(name, |_| true).unwrap_or(false))
     }
 
     #[cfg(not(feature = "failpoints"))]
@@ -74,6 +80,8 @@ thread_local! {
     static OWNS_FAILPOINT_GATE: Cell<bool> = const { Cell::new(false) };
     static FAILPOINT_READ_SCOPE_DEPTH: Cell<u32> = const { Cell::new(0) };
     static INHERITED_GATE_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+    // The outermost scope began while another test held the gate.
+    static PASSES_FAILPOINTS: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(feature = "failpoints")]
@@ -137,7 +145,33 @@ fn gate() -> &'static RecursiveRwLock<()> {
     FAILPOINT_GATE.get_or_init(|| RecursiveRwLock::new(()))
 }
 
-/// Read-side gate held while production code evaluates a failpoint.
+/// A thread's turn to evaluate one failpoint.
+#[cfg(feature = "failpoints")]
+#[must_use]
+pub struct PointTurn {
+    _read: Option<RecursiveRwLockReadGuard<'static, ()>>,
+}
+
+/// Enter one failpoint, or pass it by while another test holds the gate.
+///
+/// Its settings are only meant for that test and its workers. Waiting for the
+/// test to end would stall whatever this thread does: several long failpoint
+/// tests in a row could hold up a lease renewal until the lease expired.
+#[cfg(feature = "failpoints")]
+#[must_use]
+pub fn enter_point() -> Option<PointTurn> {
+    if PASSES_FAILPOINTS.with(Cell::get) {
+        return None;
+    }
+    if skips_gate() {
+        return Some(PointTurn { _read: None });
+    }
+    gate()
+        .try_read()
+        .map(|read| PointTurn { _read: Some(read) })
+}
+
+/// Read-side gate that waits until no other test holds the write side.
 ///
 /// Failpoint configuration is process-global. The test guard below takes the
 /// write side so unrelated tests cannot observe a configured failure while a
@@ -169,9 +203,11 @@ pub fn read_gate() -> Option<RecursiveRwLockReadGuard<'static, ()>> {
 #[must_use]
 pub struct GateScope {
     #[cfg(feature = "failpoints")]
-    _read: Option<RecursiveRwLockReadGuard<'static, ()>>,
+    read: Option<RecursiveRwLockReadGuard<'static, ()>>,
     #[cfg(feature = "failpoints")]
     owned: bool,
+    #[cfg(feature = "failpoints")]
+    passes: bool,
 }
 
 #[cfg(not(feature = "failpoints"))]
@@ -179,20 +215,45 @@ impl GateScope {
     pub fn enter() -> Self {
         Self {}
     }
+
+    pub fn enter_or_pass() -> Self {
+        Self {}
+    }
 }
 
 #[cfg(feature = "failpoints")]
 impl GateScope {
+    /// Wait until no other test holds the gate. This is for tests that must not
+    /// run beside a failpoint test.
     pub fn enter() -> Self {
-        let (read, owned) = if FAILPOINT_READ_SCOPE_DEPTH.with(Cell::get) > 0 {
-            (None, false)
-        } else if Self::enter_as_owner() {
-            (None, true)
-        } else {
-            (Some(gate().read()), false)
+        Self::enter_with(read_gate)
+    }
+
+    /// Enter without waiting. While another test holds the gate, failpoints in
+    /// this scope are passed by. Engine code uses this one: a wait here would
+    /// stall a whole operation, for example the read of a lease renewal.
+    pub fn enter_or_pass() -> Self {
+        Self::enter_with(|| gate().try_read())
+    }
+
+    fn enter_with(acquire: impl FnOnce() -> Option<RecursiveRwLockReadGuard<'static, ()>>) -> Self {
+        let mut scope = Self {
+            read: None,
+            owned: false,
+            passes: false,
         };
+        if FAILPOINT_READ_SCOPE_DEPTH.with(Cell::get) == 0 {
+            scope.owned = Self::enter_as_owner();
+            if !scope.owned {
+                scope.read = acquire();
+                scope.passes = scope.read.is_none();
+            }
+        }
+        if scope.passes {
+            PASSES_FAILPOINTS.with(|passes| passes.set(true));
+        }
         FAILPOINT_READ_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self { _read: read, owned }
+        scope
     }
 
     fn enter_as_owner() -> bool {
@@ -208,6 +269,9 @@ impl GateScope {
 impl Drop for GateScope {
     fn drop(&mut self) {
         FAILPOINT_READ_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if self.passes {
+            PASSES_FAILPOINTS.with(|passes| passes.set(false));
+        }
         if self.owned {
             *OWNED_SCOPES.lock() -= 1;
             OWNED_SCOPE_ENDED.notify_all();
@@ -215,7 +279,8 @@ impl Drop for GateScope {
     }
 }
 
-/// Keep a multi-step operation inside one failpoint read-side scope.
+/// Keep a multi-step operation inside one failpoint read-side scope, after no
+/// other test holds the gate. Tests use it like [`GateScope::enter`].
 ///
 /// This establishes a consistent lock order for operations that also acquire
 /// subsystem mutexes. Individual failpoint evaluations inside the scope reuse
@@ -434,6 +499,85 @@ mod tests {
         worker.join().expect("worker");
         assert!(!started_early, "the next test must wait for the scope");
         assert!(scope_had_ended);
+    }
+
+    #[test]
+    fn should_hide_a_boolean_failpoint_when_another_test_configured_it() {
+        // Arrange
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        let point = "midge::adapter::isolated_boolean";
+        fail::cfg(point, "return").expect("configure boolean failpoint");
+        let inherited = super::worker_gate();
+
+        // Act
+        let unrelated = std::thread::spawn(move || super::is_active(point));
+        let own_worker = std::thread::spawn(move || inherited.run(|| super::is_active(point)));
+        let unrelated = unrelated.join().expect("unrelated thread");
+        let own_worker = own_worker.join().expect("own worker");
+        scenario.teardown();
+        drop(guard);
+
+        // Assert
+        assert!(!unrelated, "another test must not see this failpoint");
+        assert!(own_worker, "a worker of this test must see it");
+    }
+
+    #[test]
+    fn should_pass_a_failpoint_at_once_when_another_test_holds_the_gate() {
+        // Arrange
+        fn point() -> Result<(), &'static str> {
+            crate::fail_point!("midge::adapter::isolated_return", |_| Err("injected"));
+            Ok(())
+        }
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        fail::cfg("midge::adapter::isolated_return", "return").expect("configure the failpoint");
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+
+        // Act
+        let unrelated = std::thread::spawn(move || result_tx.send(point()));
+        let passed = result_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let owned = point();
+        scenario.teardown();
+        drop(guard);
+        let _ = unrelated.join();
+
+        // Assert
+        assert_eq!(passed, Ok(Ok(())), "another test's thread had to wait");
+        assert_eq!(owned, Err("injected"));
+    }
+
+    #[test]
+    fn should_pass_failpoints_in_an_engine_scope_when_another_test_holds_the_gate() {
+        // Arrange
+        let point = "midge::adapter::isolated_scope";
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        fail::cfg(point, "return").expect("configure the failpoint");
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+
+        // Act
+        let unrelated = std::thread::spawn(move || {
+            let outer = super::GateScope::enter_or_pass();
+            let nested = super::GateScope::enter_or_pass();
+            drop(nested);
+            let seen = super::is_active(point);
+            drop(outer);
+            let _ = result_tx.send((seen, super::PASSES_FAILPOINTS.with(super::Cell::get)));
+        });
+        let result = result_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let owned = {
+            let _scope = super::GateScope::enter_or_pass();
+            super::is_active(point)
+        };
+        scenario.teardown();
+        drop(guard);
+        let _ = unrelated.join();
+
+        // Assert
+        assert_eq!(result, Ok((false, false)), "another test's thread waited");
+        assert!(owned, "the test's own scope must see its failpoint");
     }
 
     #[test]

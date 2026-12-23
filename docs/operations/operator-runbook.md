@@ -16,6 +16,11 @@ production endorsement.
   the commit must survive a local process or machine crash after acknowledgement.
 - Keep the database path private to one active engine writer. Midge is not a
   multi-process lock coordinator.
+- Do not keep other files in the database directory. An open deletes nothing in
+  a directory that held no database. In a directory that holds one, startup
+  removes only what an interrupted run left under a name that Midge writes, for
+  example `manifest.snapshot.json.tmp` or `txn/*.run`, and unreferenced files in
+  its own `sst/` directory. Other files stay where they are.
 
 ## Normal operation
 
@@ -31,6 +36,10 @@ On open, Midge validates metadata and replays recoverable WAL state according to
 the configured `RecoveryPolicy`. Preserve the complete database directory and
 its WAL when recovery reports an error. Copy it for diagnosis, record the exact
 error, and use `StorageVerifier::verify_path` on a copy when verification is appropriate.
+A local database whose WAL is gone does not open under `RecoveryPolicy::Strict`.
+Put the original `wal/` directory back or restore a backup before you consider
+salvage; see [The WAL is lost](../user-guides/troubleshooting.md#the-wal-is-lost).
+
 Do not delete a database directory, WAL, manifest, or lock as a generic recovery
 step.
 
@@ -67,7 +76,17 @@ application; the callback must not block the lease thread. Polling
 
 The default wall-clock skew allowance is 15 seconds (half the 30-second lease
 TTL). Increasing it delays legitimate takeover by the same amount; values over
-one TTL are rejected. Filesystem mutation locks are intentionally never broken
+one TTL are rejected.
+
+A clean shutdown releases the lease, and the next open takes it at once. After a
+crash, nothing proves that the old process is gone. Every open then returns
+`MidgeError::LeaseHeld` until the TTL and the skew allowance have passed since
+the last renewal, by default 45 seconds. This also holds for a container that
+restarts with the same process ID and hostname: each opened engine has a holder
+ID with a random part, so two containers never count as the same holder. Set a
+shorter `lease_ttl` if a local database has to restart faster after a crash.
+
+Filesystem mutation locks are intentionally never broken
 automatically because an NFS/SMB rename already in flight cannot be cancelled.
 If a process crashes while holding `.midge_leader.lock`, fence and stop every
 possible writer, preserve the database, and remove the lock only as an explicit

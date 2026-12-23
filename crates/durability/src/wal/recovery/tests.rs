@@ -2126,3 +2126,42 @@ fn replay_fixture(
 ) -> MidgeResult<RecoveryStats> {
     replay_fixture_with_policy(storage, segments, memtables, ReplayPolicy::Strict)
 }
+
+#[test]
+fn should_end_the_prefix_at_its_last_record_when_a_footer_only_reaches_the_sync_floor() {
+    // Arrange: two records under a footer, and a sync floor that the footer's
+    // bytes reach but the records do not.
+    let (bytes, _) = crate::wal::format::segment::SegmentBuilder::new(
+        1,
+        0,
+        crate::wal::format::ChainLink::GENESIS,
+    )
+    .record(&put_record(b"first", 1))
+    .record(&put_record(b"second", 2))
+    .seal();
+    let directory = TempDir::new().unwrap();
+    append_raw_bytes(&directory.path().join("segment.wal"), &bytes);
+    let fs = RealFs::new(directory.path()).unwrap();
+    let path = FsPath::new("segment.wal");
+    let file = fs.open_read(&path).expect("open segment");
+    let inspect = || {
+        streaming::inspect_wal_file(
+            file.as_ref(),
+            &path,
+            streaming::StreamingReplayLimits::local(),
+        )
+        .expect("a whole segment")
+    };
+    let records_end = inspect().records_end();
+    assert!(records_end < bytes.len());
+
+    // Act
+    let reached = inspect().require_sync_floor(Some(records_end as u64));
+    let missed = inspect().require_sync_floor(Some(bytes.len() as u64));
+
+    // Assert
+    assert_eq!(reached.expect("floor reached").valid_bytes, bytes.len());
+    let failure = missed.expect_err("the footer holds no record");
+    assert!(matches!(failure.error(), MidgeError::Corruption(_)));
+    assert_eq!(failure.verified_prefix().valid_bytes, records_end);
+}

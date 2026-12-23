@@ -236,3 +236,150 @@ fn should_retain_wal_when_catalog_epoch_changes_before_conditional_delete() {
     assert!(matches!(result, Err(MidgeError::Fenced(_))));
     assert!(fixture.object(1, 1).is_some());
 }
+
+/// Publish segment `id`, holding one record, by the writer of the fixture's
+/// catalog, and retire every segment the catalog names, as a flush that covers
+/// them does.
+fn publish_and_retire(fixture: &mut Fixture, id: u64) {
+    let epoch = fixture.catalog.fencing_epoch();
+    let head = fixture.catalog.head();
+    let record = cntryl_midge_durability::wal::WalRecord::new(
+        cntryl_midge_durability::wal::WalOpKind::Put,
+        Bytes::from_static(b"key"),
+        Some(Bytes::from_static(b"value")),
+        head.last_seq + 2,
+    );
+    let (bytes, _) = SegmentBuilder::new(id, epoch, head).record(&record).seal();
+    let key = cntryl_midge_durability::wal::segment_object_key(id, epoch);
+    let valid =
+        cntryl_midge_durability::wal::cloud_segment::validate_segment_bytes(&key, &bytes).unwrap();
+    let entry = CatalogEntry::describing(&valid, &bytes);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+    BlockingCloud::new(&fixture.cloud, &deadline)
+        .put_with_headers(&key, bytes, Vec::new())
+        .unwrap();
+    fixture.catalog.append_run(epoch, &[entry]).unwrap();
+    let retired = fixture.catalog.entries().to_vec();
+    fixture
+        .catalog
+        .retire_prefix(
+            epoch,
+            &retired,
+            cntryl_midge_durability::lease::SharedGenerationId::FIRST,
+        )
+        .unwrap();
+    fixture.write_catalog(&fixture.catalog);
+}
+
+#[test]
+fn should_keep_set_aside_wal_when_the_anchor_later_passes_its_id() {
+    // Arrange: salvage sets aside segment 4, the writer goes on with segment 5,
+    // and a flush later retires segment 5.
+    let mut fixture = Fixture::new();
+    let set_aside = fixture.catalog.entries().to_vec();
+    assert_eq!(set_aside.len(), 1);
+    assert!(fixture
+        .catalog
+        .set_aside_suffix(2, Some(4), &set_aside, 4)
+        .unwrap());
+    fixture.write_catalog(&fixture.catalog);
+    let before_new_writes = fixture.sweep(InventoryCursor::default()).unwrap();
+    assert_eq!(before_new_writes.deleted, 3);
+    assert!(fixture.object(1, 4).is_some());
+
+    publish_and_retire(&mut fixture, 5);
+
+    // Act
+    let progress = fixture.sweep(InventoryCursor::default()).unwrap();
+
+    // Assert: the retired segment goes, the one salvage never replayed stays.
+    assert!(
+        fixture.object(2, 5).is_none(),
+        "deleted={}",
+        progress.deleted
+    );
+    assert!(
+        fixture.object(1, 4).is_some(),
+        "the sweep deleted WAL that salvage set aside: deleted={}",
+        progress.deleted
+    );
+}
+
+#[test]
+fn should_keep_set_aside_wal_when_another_writer_reopens_the_catalog() {
+    for salvaged_by_older_build in [false, true] {
+        // Arrange: salvage sets aside segment 4 and the process ends. An
+        // older build did not name what it set aside.
+        let mut fixture = Fixture::new();
+        let set_aside = fixture.catalog.entries().to_vec();
+        fixture
+            .catalog
+            .set_aside_suffix(2, Some(4), &set_aside, 4)
+            .unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fixture.catalog.encode().unwrap()).unwrap();
+        if salvaged_by_older_build {
+            document.as_object_mut().unwrap().remove("set_aside");
+        }
+        fixture.catalog =
+            WalPublicationCatalog::decode(&serde_json::to_vec(&document).unwrap()).unwrap();
+
+        // Act: the next writer takes the catalog over, and a flush retires
+        // the segment it publishes.
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+        let successor = fixture
+            .shared
+            .orphan_context(&fixture.storage, &deadline)
+            .authority
+            .store
+            .acquire_leadership("writer")
+            .unwrap();
+        assert!(successor.epoch > 2);
+        fixture.catalog.fence_to(successor.epoch).unwrap();
+        publish_and_retire(&mut fixture, 5);
+        let mut context = fixture.shared.orphan_context(&fixture.storage, &deadline);
+        context.authority.writer_epoch = successor.epoch;
+        sweep_retired_wal_within(context, InventoryCursor::default(), 8, |_| Ok(())).unwrap();
+
+        // Assert
+        assert!(fixture.object(successor.epoch, 5).is_none());
+        assert!(
+            fixture.object(1, 4).is_some(),
+            "salvaged_by_older_build={salvaged_by_older_build}"
+        );
+    }
+}
+
+#[test]
+fn should_leave_retired_wal_for_the_next_turn_when_a_capture_waits_for_the_lock() {
+    // Arrange: the event loop tries a capture before each deletion.
+    let fixture = Fixture::new();
+    let deadline = OperationDeadline::unbounded();
+    let context = fixture.shared.orphan_context(&fixture.storage, &deadline);
+    let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(cntryl_midge_core::io::MockFs::new());
+    let sweep = |cursor| {
+        sweep_retired_wal_within(context, cursor, 8, |_| {
+            let capture = context.publication_lock.capture_control_cut(
+                &fs,
+                2,
+                &OperationDeadline::from_budget(Duration::from_millis(100)),
+            );
+            assert!(capture.is_err(), "the sweep holds the lock");
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    // Act
+    let first = sweep(InventoryCursor::default());
+    let deleted = first.deleted;
+    let second = sweep(first.cursor);
+    sweep(second.cursor);
+
+    // Assert: each turn gave way after one file, and none was forgotten.
+    assert_eq!((deleted, second.deleted), (1, 1));
+    for id in 1..=3 {
+        assert!(fixture.object(1, id).is_none());
+    }
+    assert!(fixture.object(1, 4).is_some());
+}

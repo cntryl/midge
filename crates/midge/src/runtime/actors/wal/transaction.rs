@@ -12,6 +12,9 @@ use super::{
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_durability::wal::frame::{
+    WAL_FRAME_HEADER_LEN, WAL_MAX_RECORD_LEN, WAL_MAX_VALUE_LEN,
+};
 use cntryl_midge_durability::wal::DurabilityPolicy;
 #[cfg(all(test, feature = "failpoints"))]
 use std::sync::atomic::Ordering;
@@ -303,7 +306,7 @@ impl WalActor {
                 if let Err(error) = self.apply_transaction_durability(
                     state,
                     prepared.effective_durability,
-                    prepared.sequence_plan.commit_seq,
+                    &prepared.sequence_plan,
                 ) {
                     let unapplied = std::iter::once(&prepared)
                         .chain(pending.as_slice())
@@ -443,7 +446,10 @@ impl WalActor {
                         true,
                     );
                 }
-                Err(error)
+                // The group comes before the first append of its commits.
+                Err(cntryl_midge_core::common::error::refuse_unqueued_commit(
+                    error,
+                ))
             }
         }
     }
@@ -707,12 +713,17 @@ impl WalActor {
                 .collect(),
         };
         let payload_len = unit.nested_payload_len()?;
-        if payload_len > cntryl_midge_durability::wal::frame::WAL_MAX_VALUE_LEN {
+        let frame_bound = unit.frame_size_bound()?;
+        // Writing the frame would refuse a record above the limit as well, but
+        // after the append began, and that stops the writer.
+        if payload_len > WAL_MAX_VALUE_LEN
+            || frame_bound > WAL_FRAME_HEADER_LEN + WAL_MAX_RECORD_LEN
+        {
             return Err(MidgeError::ResourceLimit(format!(
                 "transaction batch {} encodes to {} bytes; WAL replay accepts at most {} bytes",
                 sequence_plan.txn_id,
-                payload_len,
-                cntryl_midge_durability::wal::frame::WAL_MAX_VALUE_LEN
+                frame_bound - WAL_FRAME_HEADER_LEN,
+                WAL_MAX_RECORD_LEN
             )));
         }
 
@@ -722,7 +733,6 @@ impl WalActor {
         );
         // Replay rejects the batch if either its frame or its decoded
         // allocation exceeds the budget; check the larger of the two.
-        let frame_bound = unit.frame_size_bound()?;
         self.ensure_replayable_transaction(frame_bound.max(decoded_bound))?;
         Ok(Some(unit))
     }
@@ -779,7 +789,11 @@ impl WalActor {
                 None => writer.append_batch_accounted(&records),
             };
             if let Err(failure) = append_result {
+                let refused = failure.refused;
                 let error = self.settle_failed_wal_append(admitted, failure);
+                if refused {
+                    return Err(error);
+                }
                 self.fence_transition(state, format!("WAL batch append failed: {error}"));
                 // One write carries every unit's frames. When it may have
                 // left some of them in the file, replay may apply them.

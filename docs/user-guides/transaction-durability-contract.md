@@ -41,6 +41,14 @@ that wait does not give the BestEffort write a WAL durability guarantee.
 Use `Engine::shutdown(timeout)` for explicit graceful shutdown. It returns
 `Busy` while transactions remain live, and cleanup can be retried after those
 transactions finish. A caller timeout does not cancel admitted storage work.
+After an internal panic of the engine every call returns an error, because the
+last commits may not have reached the storage that their durability level names.
+
+While the engine shuts down, other calls return `Busy`. Once it has stopped,
+every call on the engine, and on a metrics or verification handle taken from
+it, returns `MidgeError::Closed`. `severity()` does not class that error as
+retryable: open the database again instead. Calling `shutdown` again returns
+the result of the first shutdown.
 
 Dropping an Engine delegates cleanup to an owned reaper. Its transaction wait
 defaults to 30 seconds and is configured with
@@ -177,6 +185,10 @@ define the acknowledgment boundary on a successful return.
 Every engine tracks three monotonic sequence frontiers. A write at sequence
 `s` has crossed a frontier once the frontier is at or above `s`.
 
+The two durable frontiers count WAL records. A `best_effort()` commit has none:
+a durable frontier can pass its sequence while the commit is only in memory.
+Such a commit becomes durable with the published flush of its column family.
+
 | Frontier | Meaning | How to observe |
 |---|---|---|
 | visible | new readers see the write | `begin_tx` snapshots |
@@ -204,10 +216,22 @@ timeout elapsed, or the runtime reported backpressure or a transient failure
 while it keeps retrying the covering upload. Neither is final; call again
 later. A wait may seal the open WAL segment early so the covering upload
 starts, as `cloud_strict()` does.
-Both calls return `MidgeError::InvalidArgument` on storage that is not
-cloud-backed. A `MidgeError::Fenced` from the wait means this writer lost
-authority and can no longer prove cloud durability for anything above the
-frontier it last published.
+
+A wait for the sequence of a `best_effort()` commit returns `Ok(true)` only
+after a flush that covers the commit is published to the cloud. The wait does
+not start that flush: call `Engine::flush_cf`, before the wait or from another
+thread. A wait for a later sequence does not vouch for the `best_effort()`
+commits before it. Once the column family is dropped, the wait returns
+`Ok(true)`: the cloud holds the drop, and a successor sees the same state. Ask
+the engine that made the commit, because the record of commits without a WAL
+record is not kept across a reopen. A sequence that no commit has reached
+returns `Ok(false)`.
+
+`Engine::cloud_durable_sequence` and `Engine::wait_cloud_durable` return
+`MidgeError::InvalidArgument` on storage that is not cloud-backed. A
+`MidgeError::Fenced` from the wait means this writer lost authority and can no
+longer prove cloud durability for anything above the frontier it last
+published.
 
 Reads do not take a durability level: a reader sees every visible write,
 including `cloud_async()` writes that are not yet cloud durable. A read
@@ -223,11 +247,11 @@ application-level idempotency check before writing it again. A plain
 `MidgeError::Timeout` from `commit()` comes only from commits that cannot have
 changed state.
 
-A writer timeout that carries proof of no physical effects, such as rejection
-before enqueue or a durably completed rollback, therefore remains a typed
-`Timeout` through the runtime response and transaction API. The caller-side
-wait alone has no such proof. WAL append failures retain their existing
-fencing behavior regardless of the error shown to the caller.
+A commit that times out before anything is queued for the WAL, for example while
+a lease renewal holds the writer lock, reports `MidgeError::Busy`. Nothing was
+written, the writer keeps working, and the commit can be retried. The caller-side
+wait alone has no such proof. A failure after the append was queued still stops
+the writer, whatever error the caller sees.
 
 When a commit with writes has crossed the WAL or visibility boundary but Midge
 cannot confirm its requested durability, `commit()` reports
@@ -367,6 +391,11 @@ At return:
 
 Use `best_effort()` only for data that can be rebuilt or safely discarded.
 
+On cloud-backed storage, `Engine::wait_cloud_durable` tells when a
+`best_effort()` commit has reached the cloud: after the flush that covers it is
+published. `Engine::cloud_durable_sequence` does not tell, because it counts WAL
+records only.
+
 ### `WriteOptions::cloud_strict()`
 
 `cloud_strict()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
@@ -380,6 +409,8 @@ At return:
 - the transaction has been atomically published locally
 - the transaction is covered by the cloud durability frontier
 - restart after local cache loss should recover the transaction from uploaded WAL or already-published SST state
+
+A cloud-backed `cloud_strict()` transaction that only asserts values has no WAL record of its own. `commit()` returns once the cloud holds every logged commit at or below its sequence. If its column family also holds `best_effort()` commits that no published flush covers yet, `commit()` returns the retryable `MidgeError::Busy` at once: flush the family, then retry. Unflushed commits of other families do not matter.
 
 Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a WAL record. Empty non-cloud `cloud_strict()` transactions still reject the option.
 
@@ -399,6 +430,8 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 `Strict` is the supported production recovery policy for the local-first target.
 
 - open fails on untrustworthy manifest, intent-log, or WAL state
+- open fails when a local database that was used before has lost its WAL; see
+  [The WAL is lost](troubleshooting.md#the-wal-is-lost)
 - corruption and compatibility failures are treated as hard-stop conditions
 - operators are expected to inspect and repair or restore rather than continue on an uncertain prefix
 

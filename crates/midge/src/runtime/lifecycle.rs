@@ -49,6 +49,21 @@ impl ShutdownCoordinator {
             changed: std::sync::Condvar::new(),
         }
     }
+
+    /// Give every shutdown call `error`, unless a result is already known.
+    ///
+    /// For an event loop that ended without its shutdown steps. The callers
+    /// find no loop to ask, and would otherwise take that for a clean end.
+    pub(crate) fn fail(&self, error: MidgeError) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*state, ShutdownState::Terminal(_)) {
+            *state = ShutdownState::Terminal(ShutdownTerminal::Error(error));
+            self.changed.notify_all();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,16 +211,31 @@ impl RuntimeLifecycle {
         RuntimeLifecycleState::load(&self.state)
     }
 
+    /// Refuse new work unless the runtime is open. While it closes, the error
+    /// is `Busy`. Once it has stopped, the error is `Closed`, which does not
+    /// advise a retry.
     pub(crate) fn ensure_open(&self) -> MidgeResult<()> {
         match self.state() {
             RuntimeLifecycleState::Open => Ok(()),
             RuntimeLifecycleState::Fenced => Err(MidgeError::Fenced(
                 "engine was dropped after its transaction wait expired".into(),
             )),
-            RuntimeLifecycleState::Closing | RuntimeLifecycleState::Closed => {
+            RuntimeLifecycleState::Closing => {
                 Err(MidgeError::Busy("engine is shutting down".into()))
             }
+            RuntimeLifecycleState::Closed => self.ensure_not_closed(),
         }
+    }
+
+    /// Refuse a call on a stopped engine before a check that a stopped engine
+    /// fails with another error, for example because its lease is released.
+    pub(crate) fn ensure_not_closed(&self) -> MidgeResult<()> {
+        if self.state() == RuntimeLifecycleState::Closed {
+            return Err(MidgeError::Closed(
+                "the engine has shut down; open the database again".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_readable(&self) -> MidgeResult<()> {

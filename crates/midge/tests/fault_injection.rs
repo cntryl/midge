@@ -37,6 +37,9 @@ mod cloud_wait_timeout;
 #[path = "fault_injection/manifest_torn_page.rs"]
 mod manifest_torn_page;
 
+#[path = "fault_injection/lease_loss_release.rs"]
+mod lease_loss_release;
+
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{
@@ -2707,6 +2710,137 @@ mod failure_injection {
         );
     }
 
+    /// Four disjoint level-zero files move to level one by metadata alone. The
+    /// move fails at `point` after its intent is durable, then the family is
+    /// dropped and the database closes cleanly. With `keep_intent` the drop
+    /// cannot save the intent log, so the move intent outlives its family, as
+    /// it always did in older versions.
+    fn reopen_after_dropping_family_with_failed_move(
+        point: &str,
+        policy: cntryl_midge::RecoveryPolicy,
+        keep_intent: bool,
+    ) -> (TempDir, cntryl_midge::MidgeResult<Engine>) {
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let engine = open_local_engine(temp_dir.path());
+        let kept = default_cf(&engine);
+        write_cf_value(&engine, &kept, b"kept", b"value");
+        let family = engine
+            .create_column_family("dropped-after-failed-move")
+            .expect("create column family");
+        for batch in 0..4 {
+            write_cf_value(
+                &engine,
+                &family,
+                format!("disjoint-{batch}").as_bytes(),
+                b"value",
+            );
+            engine.flush_cf(&family).expect("flush disjoint file");
+        }
+        let scenario = fail::FailScenario::setup();
+        fail::cfg(point, "return").expect("configure move failure");
+        let moved = engine.compact_all();
+        fail::remove(point);
+        assert!(moved.is_err(), "the move must fail at {point}");
+
+        if keep_intent {
+            fail::cfg("midge::intent::inject_no_space_on_save", "return")
+                .expect("configure intent save failure");
+        }
+        engine
+            .drop_column_family(family.id())
+            .expect("drop column family after the failed move");
+        fail::remove("midge::intent::inject_no_space_on_save");
+        scenario.teardown();
+        shutdown_engine(engine);
+        let report = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
+            .expect("verify the closed database");
+        assert_eq!(report.intent_entries_loaded, usize::from(keep_intent));
+        let reopened = Engine::open(
+            OpenOptions::local(temp_dir.path())
+                .background_compaction(false)
+                .recovery_policy(policy)
+                .build()
+                .expect("build options"),
+        );
+        (temp_dir, reopened)
+    }
+
+    fn assert_dropped_family_stays_gone(reopened: cntryl_midge::MidgeResult<Engine>) {
+        let reopened =
+            reopened.expect("a leftover move intent of a dropped family must not block open");
+        assert!(reopened
+            .get_column_family("dropped-after-failed-move")
+            .is_none());
+        assert_visible(&reopened, &default_cf(&reopened), b"kept", b"value");
+    }
+
+    #[test]
+    fn should_reopen_when_family_is_dropped_after_its_move_failed_before_the_manifest_edit() {
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
+            cntryl_midge::RecoveryPolicy::Strict,
+            true,
+        );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
+    }
+
+    #[test]
+    fn should_reopen_when_family_is_dropped_after_its_move_failed_after_the_manifest_edit() {
+        // Arrange
+        let failure = "midge::compaction::inject_failure_after_manifest_batch";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
+            cntryl_midge::RecoveryPolicy::Strict,
+            true,
+        );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
+    }
+
+    #[test]
+    fn should_salvage_when_family_is_dropped_after_its_move_failed() {
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
+            cntryl_midge::RecoveryPolicy::Salvage,
+            true,
+        );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
+    }
+
+    #[test]
+    fn should_forget_the_failed_move_when_its_family_is_dropped() {
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
+            cntryl_midge::RecoveryPolicy::Strict,
+            false,
+        );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
+    }
+
     #[test]
     fn should_recover_cloud_compaction_when_intent_save_fails() {
         // Arrange
@@ -4372,6 +4506,22 @@ mod chaos_real {
         committed
     }
 
+    /// Give a closed database the WAL of a new one. Without any WAL, strict
+    /// recovery refuses it.
+    fn empty_wal(db_path: &Path) {
+        let new = TempDir::new().expect("new database directory");
+        open_local_engine(new.path())
+            .shutdown(std::time::Duration::from_secs(5))
+            .expect("shutdown new database");
+        let wal = db_path.join("wal");
+        fs::remove_dir_all(&wal).expect("remove fixture WAL");
+        fs::create_dir(&wal).expect("create empty WAL directory");
+        for entry in fs::read_dir(new.path().join("wal")).expect("list new WAL") {
+            let entry = entry.expect("new WAL entry");
+            fs::copy(entry.path(), wal.join(entry.file_name())).expect("copy new WAL");
+        }
+    }
+
     #[test]
     fn should_recover_acknowledged_sst_data_when_crashing_with_deferred_local_checkpoint() {
         // Arrange
@@ -4387,9 +4537,9 @@ mod chaos_real {
             fs::read(db_path.join("manifest.journal")).unwrap(),
             Vec::<u8>::new()
         );
-        // Every tracked write was already flushed. Removing WAL in this
+        // Every tracked write was already flushed. Emptying the WAL in this
         // private fixture prevents WAL replay from masking missing SST authority.
-        fs::remove_dir_all(db_path.join("wal")).expect("remove flushed fixture WAL");
+        empty_wal(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert
@@ -4444,7 +4594,7 @@ mod chaos_real {
         expire_crashed_process_lease(db_path);
         let committed = read_committed_records(db_path);
         let journal = fs::read(db_path.join("manifest.journal")).unwrap();
-        fs::remove_dir_all(db_path.join("wal")).expect("remove acknowledged fixture WAL");
+        empty_wal(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert: WAL replay cannot mask missing SST or frontier authority.
@@ -10481,7 +10631,7 @@ mod cloud_ddl_two_phase_hardening {
 
     fn shutdown(mut engine: Engine) {
         engine
-            .shutdown(Duration::from_secs(3))
+            .shutdown(Duration::from_mins(2))
             .expect("shutdown cloud engine");
     }
 
@@ -12612,7 +12762,7 @@ mod observability_api {
         // Assert: a closed engine must reject the request rather than hang until
         // the deadline.
         assert!(
-            matches!(result, Err(MidgeError::Busy(_) | MidgeError::Internal(_))),
+            matches!(result, Err(MidgeError::Closed(_))),
             "expected a closed-runtime rejection, got: {result:?}"
         );
     }
@@ -13326,7 +13476,8 @@ mod storage_verification_hardening {
         write_empty_storage_fixture(temp_dir.path());
         let wal_dir = temp_dir.path().join("wal");
         let sst_dir = temp_dir.path().join("sst");
-        assert!(!wal_dir.exists());
+        // Without `wal/` the database has lost its WAL and does not verify.
+        std::fs::create_dir(&wal_dir).expect("create empty WAL directory");
         assert!(!sst_dir.exists());
 
         // Act
@@ -13334,9 +13485,12 @@ mod storage_verification_hardening {
             .expect("verify empty storage fixture");
 
         // Assert
-        assert!(
-            !wal_dir.exists(),
-            "offline verification must not create wal/"
+        assert_eq!(
+            std::fs::read_dir(&wal_dir)
+                .expect("list WAL directory")
+                .count(),
+            0,
+            "offline verification must not create WAL files"
         );
         assert!(
             !sst_dir.exists(),
@@ -13412,6 +13566,15 @@ mod storage_verification_hardening {
     fn should_report_local_storage_as_authoritative_when_recovery_intents_remain() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("create temp directory");
+        // Metadata without a WAL does not verify; a first open creates one.
+        Engine::open(
+            OpenOptions::local(temp_dir.path())
+                .build()
+                .expect("build local options"),
+        )
+        .expect("open new database")
+        .shutdown(Duration::from_secs(5))
+        .expect("close new database");
         write_empty_storage_fixture(temp_dir.path());
         std::fs::write(
             temp_dir.path().join("intent_log.json"),
@@ -13575,6 +13738,153 @@ mod storage_verification_hardening {
         engine
             .shutdown(Duration::from_secs(2))
             .expect("shutdown after barrier cleanup");
+    }
+
+    #[cfg(feature = "failpoints")]
+    type UseAfterProbe = [Result<(), MidgeError>; 3];
+
+    /// Hold a sync commit in its fsync, let `probe` time out behind it, then
+    /// finish the fsync. Returns the next commit, the next verification and
+    /// the shutdown.
+    #[cfg(feature = "failpoints")]
+    fn use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+        options: impl FnOnce(&Path) -> OpenOptions,
+        durability: WriteOptions,
+        probe: impl Fn(&Engine) -> bool,
+    ) -> UseAfterProbe {
+        let _guard = FAILPOINT_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let mut engine = Engine::open(options(temp_dir.path())).expect("open engine");
+        let cf = engine.get_column_family("default").expect("default").id();
+        let write = |key: &[u8]| {
+            let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+            tx.put(key.to_vec(), b"value".to_vec(), None)?;
+            tx.commit(durability)
+        };
+        let (entered, entry) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+        let held = Mutex::new(held);
+        let point = "midge::wal::before_physical_sync";
+        fail::cfg_callback(point, move || {
+            let _ = entered.try_send(());
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })
+        .expect("hold the fsync");
+        let timed_out = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| write(b"slow"));
+            entry.recv_timeout(Duration::from_secs(5)).expect("fsync");
+            let timed_out = probe(&engine);
+            // Let the caller's cleanup reach the runtime before the fsync ends.
+            std::thread::sleep(Duration::from_millis(300));
+            fail::remove(point);
+            release.send(()).expect("finish the fsync");
+            slow.join().expect("writer").expect("slow commit succeeds");
+            timed_out
+        });
+        assert!(timed_out, "the probe must time out behind the fsync");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let commit = loop {
+            match write(b"next") {
+                Err(MidgeError::Busy(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
+        let verification = engine
+            .storage_verifier()
+            .verify_storage(Duration::from_secs(30))
+            .map(|_| ());
+        let shutdown = engine.shutdown(Duration::from_secs(5));
+        scenario.teardown();
+        [commit, verification, shutdown]
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn local_options(path: &Path) -> OpenOptions {
+        OpenOptions::local(path).build().expect("local options")
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn cloud_options(path: &Path) -> OpenOptions {
+        OpenOptions::cloud_simulated(path, "bucket", "lost-barrier")
+            .background_compaction(false)
+            .build()
+            .expect("cloud options")
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn verification_times_out(engine: &Engine) -> bool {
+        matches!(
+            engine
+                .storage_verifier()
+                .verify_storage(Duration::from_millis(100)),
+            Err(MidgeError::Timeout(_))
+        )
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn backup_times_out(engine: &Engine) -> bool {
+        let parent = tempfile::tempdir().expect("backup parent");
+        matches!(
+            engine.backup_to(parent.path().join("backup"), Duration::from_millis(100)),
+            Err(MidgeError::Timeout(_))
+        )
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = local_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::sync(),
+            verification_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_writes_when_a_backup_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = local_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::sync(),
+            backup_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_cloud_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = cloud_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::cloud_strict(),
+            verification_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     }
 
     #[cfg(feature = "failpoints")]
@@ -14113,8 +14423,11 @@ mod transaction_spill_hardening {
             .expect("shutdown initialized engine");
         let txn_dir = temp.path().join("txn");
         fs::create_dir_all(&txn_dir).expect("create txn dir");
-        fs::write(txn_dir.join("orphan.run"), b"uncommitted spill residue")
-            .expect("write orphan spill run");
+        fs::write(
+            txn_dir.join("0000000000000001-00000000.run"),
+            b"uncommitted spill residue",
+        )
+        .expect("write orphan spill run");
 
         // Act
         let mut reopened = open_local(temp.path(), SMALL_POOL_BYTES);

@@ -1,4 +1,5 @@
 use super::cloud_maintenance::MaintenanceTask;
+use super::compaction_retry::is_resource_pressure;
 use super::{
     EventLoop, HandleOutcome, BACKGROUND_COMPACTION_CHECK_INTERVAL, STARTUP_CLOUD_MAINTENANCE_DELAY,
 };
@@ -26,13 +27,6 @@ pub(super) enum CompactionLaunch {
     Started,
     WaitingForMetadata,
     Deferred(MidgeError),
-}
-
-fn admission_pressure(error: &MidgeError) -> bool {
-    matches!(
-        error,
-        MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
-    )
 }
 
 impl EventLoop {
@@ -166,7 +160,27 @@ impl EventLoop {
         self.launch_compaction_with_original_deadline(plan, manual_deadline)
     }
 
+    /// Launch an admitted plan. A launch that fails holds back the family of
+    /// an automatic plan, so the next pick cannot repeat it at once. A manual
+    /// plan reports to its caller instead.
     fn launch_compaction_with_original_deadline(
+        &mut self,
+        plan: crate::compaction::CompactionPlan,
+        manual_deadline: Option<OperationDeadline>,
+    ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
+        let (cf_id, target_level) = (plan.cf_id, plan.target_level);
+        let input_count = plan.input_files.len();
+        let launched = self.try_launch_compaction(plan, manual_deadline);
+        if manual_deadline.is_none() {
+            if let Ok(CompactionLaunch::Deferred(error)) | Err(error) = &launched {
+                self.defer_automatic_compaction(cf_id, target_level, input_count, error);
+                self.check_families_beside_deferred(cf_id);
+            }
+        }
+        launched
+    }
+
+    fn try_launch_compaction(
         &mut self,
         mut plan: crate::compaction::CompactionPlan,
         manual_deadline: Option<OperationDeadline>,
@@ -217,20 +231,7 @@ impl EventLoop {
             manual_deadline,
         ) {
             Ok(_) => Ok(CompactionLaunch::Started),
-            Err(error)
-                if manual_deadline.is_none()
-                    && !matches!(
-                        plan.purpose,
-                        crate::compaction::strategy::CompactionPurpose::Repair
-                    )
-                    && admission_pressure(&error) =>
-            {
-                self.defer_automatic_compaction(
-                    plan.cf_id,
-                    plan.target_level,
-                    plan.input_files.len(),
-                    &error,
-                );
+            Err(error) if manual_deadline.is_none() && is_resource_pressure(&error) => {
                 Ok(CompactionLaunch::Deferred(error))
             }
             Err(error) => Err(error),
@@ -276,10 +277,25 @@ impl EventLoop {
                 return;
             }
         }
-        let result = result.and_then(|()| {
-            self.authority.compaction_fence.admit_compaction()?;
-            self.launch_compaction_with_original_deadline(plan, deadline)
-        });
+        let result = match result {
+            Ok(()) => self
+                .authority
+                .compaction_fence
+                .admit_compaction()
+                .and_then(|()| self.launch_compaction_with_original_deadline(plan, deadline)),
+            Err(error) => {
+                if deadline.is_none() {
+                    self.defer_automatic_compaction(
+                        plan.cf_id,
+                        plan.target_level,
+                        plan.input_files.len(),
+                        &error,
+                    );
+                    self.check_families_beside_deferred(plan.cf_id);
+                }
+                Err(error)
+            }
+        };
         match result {
             Ok(CompactionLaunch::Deferred(error)) => {
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
@@ -732,6 +748,8 @@ impl CompactionCoordinator {
                         request_id,
                         &input_ssts,
                         &output_ssts,
+                        cf_id,
+                        target_level,
                         &error,
                     );
                 }
@@ -763,18 +781,18 @@ impl CompactionCoordinator {
                 "compaction worker failed without an error".to_string(),
             )
         });
-        let pressure = admission_pressure(&error);
-        if pressure
-            && !repair
-            && !event_loop
-                .actors
-                .compaction_actor
-                .active_manual_compaction()
-        {
+        let pressure = is_resource_pressure(&error);
+        let automatic = !event_loop
+            .actors
+            .compaction_actor
+            .active_manual_compaction();
+        if automatic {
             // Set this before releasing ownership. Flush draining below can
             // synchronously dispatch a fresh cloud maintenance turn.
-            event_loop.defer_automatic_compaction(cf_id, target_level, input_ssts.len(), &error);
-        } else {
+            Self::defer_failed_automatic(event_loop, cf_id, target_level, input_ssts.len(), &error);
+        }
+        // The deferral above summarizes pressure, which can repeat for long.
+        if !(automatic && pressure) || event_loop.authority.compaction_fence.is_degraded() {
             tracing::warn!(
                 %error,
                 repair,
@@ -785,7 +803,6 @@ impl CompactionCoordinator {
                 "compaction worker failed or aborted; leaving manifest unchanged"
             );
         }
-        Self::defer_failed_repair_retry(event_loop, repair, "worker");
         // Partitions uploaded before the failure are named by a reserved,
         // never-reused generation and referenced by no manifest or
         // intent. Reclaim them now, or every retry of a deterministically
@@ -861,6 +878,10 @@ impl CompactionCoordinator {
             }
             Err(error) => {
                 Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
+                if crate::runtime::actors::wal::WalActor::is_authority_failure(&error) {
+                    // The lease is gone, so no later attempt can publish.
+                    event_loop.authority.compaction_fence.degrade();
+                }
                 event_loop
                     .publication
                     .publication_gate
@@ -1774,6 +1795,7 @@ impl CompactionCoordinator {
                 }
                 Err(error) => {
                     tracing::warn!(%error, ?token, "retaining compaction staging allowance because published output residency cannot be measured");
+                    hybrid.retain_failed_compaction(token);
                 }
             }
             tracing::warn!(
@@ -1841,7 +1863,10 @@ impl CompactionCoordinator {
             let moved = !pending.move_sources.is_empty();
             span.record("midge.compaction.trivial_move", moved);
             if let Some(bytes) = if moved { Some(0) } else { output_bytes } {
-                span.record("midge.compaction.bytes_written", bytes);
+                span.record(
+                    "midge.compaction.bytes_written",
+                    cntryl_midge_core::telemetry::spans::number(bytes),
+                );
             }
         }
         if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
@@ -1879,16 +1904,22 @@ impl CompactionCoordinator {
         request_id: u64,
         input_ssts: &[String],
         output_ssts: &[String],
+        cf_id: u32,
+        target_level: u32,
         error: &cntryl_midge_core::common::MidgeError,
     ) {
         #[cfg(feature = "otel")]
         if let Some(span) = event_loop.actors.compaction_actor.active_span() {
             cntryl_midge_core::telemetry::spans::record_failure(span, error);
         }
-        let repair = event_loop
+        if !event_loop
             .actors
             .compaction_actor
-            .active_same_level_repair();
+            .active_manual_compaction()
+        {
+            // As in `finish_failed_compute`: before ownership is released.
+            Self::defer_failed_automatic(event_loop, cf_id, target_level, input_ssts.len(), error);
+        }
         let reservation = event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             input_ssts,
@@ -1903,7 +1934,6 @@ impl CompactionCoordinator {
                 .compaction_actor
                 .settle_failed_compaction_reservation(hybrid.as_ref(), token);
         }
-        Self::defer_failed_repair_retry(event_loop, repair, "publication start");
         let wait_error = error.replay();
         Self::record_publish_failure(event_loop, request_id, error);
         Self::complete_pending_waits(event_loop, false, Some(&wait_error));
@@ -1933,10 +1963,10 @@ impl CompactionCoordinator {
             Self::finish_failed_intent_clear(event_loop, error);
             return;
         }
-        let repair = event_loop
+        let automatic = !event_loop
             .actors
             .compaction_actor
-            .active_same_level_repair();
+            .active_manual_compaction();
         let input_ssts = &pending.token.input_ssts;
         let output_ssts = &pending.token.output_ssts;
         if !pending.move_sources.is_empty() {
@@ -1973,7 +2003,17 @@ impl CompactionCoordinator {
                     .settle_failed_compaction_reservation(hybrid.as_ref(), token);
             }
         }
-        Self::defer_failed_repair_retry(event_loop, repair && !authoritative, "publication");
+        // Nothing above starts a compaction. An unsettled publication has
+        // degraded the fence by now, and then no attempt follows.
+        if automatic {
+            Self::defer_failed_automatic(
+                event_loop,
+                pending.token.cf_id,
+                pending.token.target_level,
+                input_ssts.len(),
+                error,
+            );
+        }
         let wait_error = error.replay();
         Self::record_publish_failure(event_loop, pending.token.request_id, error);
         Self::complete_pending_waits(event_loop, false, Some(&wait_error));
@@ -1983,20 +2023,21 @@ impl CompactionCoordinator {
         event_loop.wake_write_stall_waiters();
     }
 
-    fn defer_failed_repair_retry(event_loop: &mut EventLoop, repair: bool, phase: &'static str) {
-        if !repair || event_loop.authority.compaction_fence.is_degraded() {
-            return;
+    /// Hold back the family of an automatic job that failed after it started,
+    /// and give the other families the next turn.
+    fn defer_failed_automatic(
+        event_loop: &mut EventLoop,
+        cf_id: u32,
+        target_level: u32,
+        input_count: usize,
+        error: &MidgeError,
+    ) {
+        event_loop.defer_automatic_compaction(cf_id, target_level, input_count, error);
+        // The flush draining that ends every failure path dispatches the next
+        // cloud maintenance turn. A local database has only the timer.
+        if !event_loop.cloud_maintenance_enabled() {
+            event_loop.check_families_beside_deferred(cf_id);
         }
-        let retry_after = BACKGROUND_COMPACTION_CHECK_INTERVAL;
-        event_loop
-            .pipeline
-            .background_compaction_schedule
-            .defer_for(retry_after);
-        tracing::info!(
-            phase,
-            retry_after_ms = u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
-            "deferred failed overlap repair until the next maintenance retry"
-        );
     }
 
     /// The manifest is published, inputs were handed to GC, and the local
@@ -2143,17 +2184,20 @@ impl CompactionCoordinator {
         }
 
         let mut emergent_scheduled = false;
-        // Publication-deferred work (notably CF drops) has already waited for
-        // this authority switch. Let the run loop restore it before taking the
-        // global compaction slot again, otherwise steady compaction debt can
-        // starve destructive DDL indefinitely.
-        if allow_emergent_followup
-            && Self::has_manual_compaction_waiters(event_loop)
-            && event_loop
+        if allow_emergent_followup && Self::has_manual_compaction_waiters(event_loop) {
+            // Publication-deferred work (notably CF drops) has already waited
+            // for this authority switch. Let the run loop restore it before
+            // taking the global compaction slot again, otherwise steady
+            // compaction debt can starve destructive DDL indefinitely. The
+            // callers keep waiting for the rest of their work, which
+            // `resume_manual_compaction_if_ready` picks up after it.
+            if !event_loop
                 .publication
                 .publication_gate
                 .deferred_messages_is_empty()
-        {
+            {
+                return;
+            }
             loop {
                 let plan = match event_loop
                     .actors
@@ -2194,6 +2238,42 @@ impl CompactionCoordinator {
                 pending.len()
             );
         }
+    }
+
+    /// Whether a local `compact_all` that left its turn to a deferred message
+    /// can go on. Nothing runs for its caller, and no completion would resume
+    /// it. A cloud database continues in its fair maintenance turns instead.
+    ///
+    /// A publication releases the compute slot when the manifest is installed,
+    /// and the gate while a phase is out with the publisher. Neither shows that
+    /// it is settled, so ask for the publication itself.
+    pub(super) fn manual_compaction_ready_to_resume(event_loop: &EventLoop) -> bool {
+        !event_loop.state.pending_compaction_waits.is_empty()
+            && !event_loop.shutdown.shutting_down
+            && !event_loop.cloud_maintenance_enabled()
+            && !event_loop.optional_metadata_work_blocked()
+            && !event_loop.compaction_compute_owned()
+            && !event_loop.publication.compaction_publication.is_active()
+            && event_loop.publication.deferred_compaction_result.is_none()
+            && event_loop
+                .actors
+                .cloud_coordinator
+                .metadata_mirror
+                .pending_compactions
+                .is_empty()
+    }
+
+    /// Start the rest of that work, or answer the callers if none is left.
+    pub(super) fn resume_manual_compaction_if_ready(event_loop: &mut EventLoop) {
+        if !Self::manual_compaction_ready_to_resume(event_loop) {
+            return;
+        }
+        // The deferred message may have changed what a new request is checked for.
+        if let Err(error) = Self::validate_manual_compaction_request(event_loop) {
+            Self::fail_pending_compaction_waits(event_loop, &error);
+            return;
+        }
+        Self::complete_pending_waits(event_loop, true, None);
     }
 
     pub(super) fn has_manual_compaction_waiters(event_loop: &EventLoop) -> bool {

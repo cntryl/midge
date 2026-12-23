@@ -13,6 +13,9 @@ fn idle_cloud_loop() -> cntryl_midge_core::common::MidgeResult<EventLoop> {
     Ok(el)
 }
 
+/// The next tick, after 30 seconds, would hide a missing wake-up.
+const BEFORE_MAINTENANCE_TICK: Duration = Duration::from_secs(20);
+
 #[test]
 fn should_complete_manual_waiter_when_prune_event_precedes_worker_exit(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -43,7 +46,7 @@ fn should_complete_manual_waiter_when_prune_event_precedes_worker_exit(
             event_sent.send(()).expect("report terminal event queued");
             release.recv().expect("release completed worker");
         }));
-        event_ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        event_ready.recv_timeout(HANG_LIMIT).unwrap();
         el.tick_hybrid_storage();
         el.drain_hybrid_storage_events();
         assert_eq!(el.actors.cloud_coordinator.cloud_wal.prunes().len(), 0);
@@ -67,12 +70,12 @@ fn should_complete_manual_waiter_when_prune_event_precedes_worker_exit(
         ))
     });
     let (response, active_worker_poll, release_worker) = initialization
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(HANG_LIMIT)
         .expect("runtime initialized");
 
     // Act: no later event or user request wakes the completed worker.
     release_worker.send(()).unwrap();
-    let completion = response.recv_timeout(Duration::from_secs(1));
+    let completion = response.recv_timeout(BEFORE_MAINTENANCE_TICK);
     // Always release the test loop, including the RED timeout path.
     drop(requests);
     let (worker_reaped, gate_released, waits_empty) = runtime
@@ -98,7 +101,7 @@ fn should_observe_finished_prune_worker_when_no_other_work_can_wake_runtime(
         .publication_gate
         .try_acquire(crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune);
     el.actors.cloud_coordinator.cloud_wal_prune_worker = Some(std::thread::spawn(|| {}));
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + HANG_LIMIT;
     while !el
         .actors
         .cloud_coordinator

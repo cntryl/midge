@@ -225,7 +225,10 @@ impl RuntimeState {
             Some(scope) => cntryl_midge_core::io::scope_fs(root, scope.clone()),
             None => root,
         };
-        Self::initialize_recovery_core(
+        let write_authority = wal_fence
+            .as_ref()
+            .map(crate::runtime::wal_history::WalHistoryFence::write_authority);
+        let state = Self::initialize_recovery_core(
             db_path,
             memory_mode,
             recovery_policy,
@@ -236,7 +239,9 @@ impl RuntimeState {
             fs,
             format_version,
             scope,
-        )
+        )?;
+        state.manifest_store.set_write_authority(write_authority);
+        Ok(state)
     }
 
     fn initialize_recovery_core(
@@ -381,7 +386,24 @@ impl RuntimeState {
                 intent_log: intents.clone(),
             }
         } else {
-            Self::load_recovery_state(db_path, persistence.is_memory(), recovery_policy, fs, scope)?
+            let load = || {
+                Self::load_recovery_state(
+                    db_path,
+                    persistence.is_memory(),
+                    recovery_policy,
+                    fs,
+                    scope,
+                )
+            };
+            match &wal_fence {
+                // Salvage rewrites the metadata files that it repairs.
+                Some(fence)
+                    if recovery_policy == cntryl_midge_durability::RecoveryPolicy::Salvage =>
+                {
+                    fence.with_writer_effect(load)?
+                }
+                _ => load()?,
+            }
         };
         let column_families = Self::bootstrap_column_families(&manifest, persistence.is_memory());
         let wal_recovery = match wal {
@@ -578,24 +600,19 @@ impl RuntimeState {
                 *opened_in_salvage_mode = true;
                 tracing::warn!(
                     error = %error,
-                    "failed to load intent log strictly, retrying in salvage mode"
+                    "failed to load intent log strictly, repairing it in salvage mode"
                 );
-                Ok(
-                    cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::load_with_fs_and_policy_typed(
-                        fs,
-                        cntryl_midge_durability::RecoveryPolicy::Salvage,
-                    )
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::salvage_with_fs(fs)
                     .or_else(|salvage_error| {
                         if matches!(salvage_error, MidgeError::Timeout(_)) {
                             return Err(salvage_error);
                         }
                         tracing::warn!(
                             error = %salvage_error,
-                            "failed to load intent log in salvage mode, starting empty"
+                            "failed to repair the intent log in salvage mode, starting empty; flushes can fail until a salvage open repairs it"
                         );
                         Ok(Vec::new())
-                    })?,
-                )
+                    })
             }
         }
     }
@@ -1367,14 +1384,20 @@ impl RuntimeState {
         );
     }
 
-    /// Replay intent log to recover incomplete mutations
-    /// Called during startup to apply any interrupted manifest or durability changes
     fn replay_sst_move_intent(
         &self,
         phase: PublicationPhase,
         captured: &[cntryl_midge_durability::metadata::FileMeta],
         target: u32,
     ) -> MidgeResult<()> {
+        if self.sst_move_lost_its_family(captured) {
+            tracing::info!(
+                cf_id = captured[0].cf_id,
+                source_count = captured.len(),
+                "discarded a leftover SST move of a dropped column family"
+            );
+            return Ok(());
+        }
         // The journal alone changes authority. A pre-edit intent retains all
         // sources; a published intent must already be fully reflected.
         let reflected = cntryl_midge_durability::metadata::manifest::validate_sst_move(
@@ -1390,6 +1413,8 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// Replay intent log to recover incomplete mutations
+    /// Called during startup to apply any interrupted manifest or durability changes
     pub fn replay_intent_log(&mut self) -> MidgeResult<()> {
         self.check_startup_scope("intent replay")?;
         if self.intent_log.is_empty() {
@@ -1510,16 +1535,21 @@ impl RuntimeState {
         // New intents will be written during normal operation
         self.check_startup_scope("intent log clear")?;
         if !self.is_memory_mode() {
-            if let Err(error) = cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                &self.fs,
-                &[],
-                self.manifest_store.uses_format_10(),
-            ) {
+            let cleared = self.manifest_store.with_write_authority(|| {
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
+                    &self.fs,
+                    &[],
+                    self.manifest_store.uses_format_10(),
+                )
+            });
+            if let Err(error) = cleared {
                 if self.manifest_store.uses_format_10() {
                     self.fence_metadata_until_reloaded();
                     return Err(error);
                 }
-                if matches!(error, MidgeError::Timeout(_)) {
+                if matches!(error, MidgeError::Timeout(_))
+                    || crate::runtime::actors::wal::WalActor::is_authority_failure(&error)
+                {
                     return Err(error);
                 }
                 let _ = self.handle_recovery_issue(format!(
