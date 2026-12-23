@@ -47,8 +47,8 @@ fn remote_block_cache(
     if share == 0 {
         return None;
     }
-    // Opening the cache empties its directory. One that was here before the
-    // database is not midge's to empty (#1357).
+    // Leave a pre-existing directory alone even if its files look like
+    // cache entries. Reopens also check each name before cleanup (#1390).
     let cache_dir =
         cntryl_midge_core::io::FsPath::new(cntryl_midge_storage::remote_block_cache::CACHE_DIR);
     if !path.held_database && !matches!(path.root.exists(&cache_dir), Ok(false)) {

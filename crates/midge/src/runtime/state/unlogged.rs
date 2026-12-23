@@ -7,7 +7,6 @@
 
 use super::RuntimeState;
 use cntryl_midge_core::types::ColumnFamilyId;
-use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
 /// Sequence ranges of the commits without a WAL record in one memtable.
@@ -19,30 +18,27 @@ use std::ops::RangeInclusive;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UnloggedCommits {
     /// Disjoint and ascending.
-    ranges: VecDeque<RangeInclusive<u64>>,
+    ranges: Vec<RangeInclusive<u64>>,
 }
 
 impl UnloggedCommits {
-    /// More ranges than this are joined, oldest first. A joined range also
-    /// covers the logged commits in between, which then count as not durable
-    /// until the flush. That is the safe direction.
-    const MAX_RANGES: usize = 4096;
+    /// Freeze the memtable at this threshold. A batch can cross it before the
+    /// freeze, so keep every gap exact until publication (#1391).
+    const FLUSH_THRESHOLD: usize = 4096;
+
+    pub(super) fn flush_due(&self) -> bool {
+        self.ranges.len() >= Self::FLUSH_THRESHOLD
+    }
 
     fn record(&mut self, commit: RangeInclusive<u64>) {
-        if let Some(last) = self.ranges.back_mut() {
+        if let Some(last) = self.ranges.last_mut() {
             if *commit.start() <= last.end().saturating_add(1) {
                 let end = *commit.end().max(last.end());
                 *last = *last.start()..=end;
                 return;
             }
         }
-        self.ranges.push_back(commit);
-        if self.ranges.len() > Self::MAX_RANGES {
-            if let (Some(first), Some(second)) = (self.ranges.pop_front(), self.ranges.front_mut())
-            {
-                *second = *first.start()..=*second.end();
-            }
-        }
+        self.ranges.push(commit);
     }
 
     fn contains(&self, sequence: u64) -> bool {
@@ -54,7 +50,7 @@ impl UnloggedCommits {
 
     fn any_through(&self, sequence: u64) -> bool {
         self.ranges
-            .front()
+            .first()
             .is_some_and(|range| *range.start() <= sequence)
     }
 }
@@ -130,23 +126,26 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_every_unlogged_sequence_when_the_record_is_full() {
+    fn should_keep_logged_gaps_when_a_batch_crosses_the_flush_threshold() {
         // Arrange
-        let mut commits = UnloggedCommits::default();
-        let count = u64::try_from(UnloggedCommits::MAX_RANGES).expect("small") + 100;
+        let dir = tempfile::tempdir().expect("directory");
+        let mut state = RuntimeState::new(dir.path().to_path_buf(), true);
+        let count = u64::try_from(UnloggedCommits::FLUSH_THRESHOLD).expect("small") + 100;
+        let table = Arc::clone(&state.get_cf(0).expect("default").memtable);
+        table
+            .put_with_seq(b"key".to_vec(), vec![1], 1, None)
+            .expect("write");
+        assert_eq!(state.needs_flush(), None);
 
         // Act: every second commit is logged.
         for index in 0..count {
-            commits.record(index * 10..=index * 10 + 2);
+            state.record_unlogged_commit(0, index * 10..=index * 10 + 2);
         }
 
         // Assert
-        assert_eq!(commits.ranges.len(), UnloggedCommits::MAX_RANGES);
-        assert!((0..count).all(|index| commits.contains(index * 10 + 1)));
-        assert!(
-            !commits.contains((count - 1) * 10 - 5),
-            "only the oldest ranges are joined"
-        );
+        assert_eq!(state.needs_flush(), Some(0));
+        assert!((0..count).all(|index| state.awaits_flush_for_durability(index * 10 + 1)));
+        assert!((0..count).all(|index| !state.awaits_flush_for_durability(index * 10 + 5)));
     }
 
     #[test]

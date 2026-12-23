@@ -70,7 +70,12 @@ fn should_delete_only_its_own_temporary_files_when_reopening_a_database() {
         "thesis.tmp",
         "manifest.journal.corrupt.1766500000000",
         "cloud_recovery/keys.txt",
+        "cloud_recovery/wal/notes.txt",
         "txn/ledger.csv",
+        "txn/analysis.run",
+        "txn/input.ranges.tmp",
+        "txn/ordered-scratch/user.txt",
+        "txn/ordered-scratch/4711/notes.txt",
     ];
     for name in residue.iter().chain(&foreign) {
         let path = directory.path().join(name);

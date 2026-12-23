@@ -27,6 +27,9 @@ points under "Changed" before you upgrade.
 
 ### Changed
 
+- To preserve rollback for a previously salvaged cloud database, take a
+  [backup](docs/user-guides/backup-and-restore.md) before the first 0.11.4
+  writer opens it. Even a strict open can upgrade both WAL catalogs (#1393).
 - Calls on a stopped engine return the new `MidgeError::Closed`. Code that
   matched another error after `shutdown` needs a change (#1370).
 - `build()` rejects a `lease_ttl` under 250 milliseconds for local and in-memory
@@ -82,7 +85,12 @@ points under "Changed" before you upgrade.
 - `wait_cloud_durable` no longer reports a `best_effort` commit as durable while
   it is only in memory. It returns `true` for such a commit after the flush that
   covers it is published. `cloud_durable_sequence` counts write-ahead log
-  records only, and its documentation now says so (#1354).
+  records only, and its documentation now says so (#1354). Repeated waits for
+  an acknowledged logged write still succeed after many interleaved
+  `best_effort` writes in other column families (#1391).
+- Cloud shutdown waits for a flush to retry publishing its metadata when
+  memory was temporarily busy. Previously it could report a stalled
+  checkpoint before the retry was due (#1394).
 - A failed background compaction no longer starts again at once. Before, a store
   outage could make the same compaction run and upload many times without a
   delay. Each failure now holds back only its own column family, for up to 1
@@ -125,7 +133,9 @@ points under "Changed" before you upgrade.
   commit, while a smaller pool let it through. It now moves to spill files when
   it outgrows one write-ahead log record. An entry too large for a record of its
   own is refused with `ResourceLimit` before anything is written; before, it
-  stopped the writer until the database was reopened (#1363).
+  stopped the writer until the database was reopened (#1363). Cloud commits
+  accept entries that fit a record after compression, just as local commits
+  do, subject to the cloud replay and storage budgets (#1392).
 - A commit that times out before anything is queued for the write-ahead log, for
   example while a lease renewal holds the writer lock, returns `Busy` and can be
   retried. Before, it returned `Timeout` and every later write failed until the
@@ -174,9 +184,9 @@ points under "Changed" before you upgrade.
   publish. The documentation promised 64 MiB, but the real limit depends on the
   memory budget and is at most 8 MiB under FORMAT 10 and 16 MiB under FORMAT 9.
   The performance tuning guide now lists the limits (#1356).
-- An open no longer deletes files that Midge did not write. Before, it removed
-  every `*.tmp` file and the folders `cloud_recovery` and `txn` from the given
-  directory, even if that directory never held a database (#1357).
+- Startup preserves unrelated temporary files and files in `cloud_recovery`,
+  `txn`, and `sst-cache` across reopens. The remote block cache stays disabled
+  when its directory contains unrelated files (#1357, #1390).
 - A salvage that was interrupted can be repeated. Before, a crash after salvage
   shortened a damaged write-ahead log segment and before it recorded that could
   make every later salvage fail, and a strict open could accept the shortened
@@ -370,10 +380,14 @@ points under "Changed" before you upgrade.
 
 ### Rollback
 
-- Rollback to 0.11.3 is supported with one constraint. The format version is
-  unchanged, but a salvage of a cloud database with this release writes the new
-  catalog field `set_aside`, and older versions refuse to open such a database.
-  Take a backup before you salvage if you may need to go back.
+- Rollback to 0.11.3 is supported for local databases and cloud databases whose
+  WAL catalogs lack the new `set_aside` field. Version 0.11.3 rejects that
+  field even when the list is empty.
+- For a cloud database salvaged by an older version, back up **before the
+  first 0.11.4 writer opens it**. A normal open can add `set_aside`. For a
+  database that has never been salvaged, back up before running salvage in
+  0.11.4. Once the field is present, restore the earlier backup with 0.11.3.
+  Writes made after the backup will be absent (#1393).
 
 ## [0.11.3] - 2026-12-17
 

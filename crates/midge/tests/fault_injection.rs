@@ -14423,8 +14423,11 @@ mod transaction_spill_hardening {
             .expect("shutdown initialized engine");
         let txn_dir = temp.path().join("txn");
         fs::create_dir_all(&txn_dir).expect("create txn dir");
-        fs::write(txn_dir.join("orphan.run"), b"uncommitted spill residue")
-            .expect("write orphan spill run");
+        fs::write(
+            txn_dir.join("0000000000000001-00000000.run"),
+            b"uncommitted spill residue",
+        )
+        .expect("write orphan spill run");
 
         // Act
         let mut reopened = open_local(temp.path(), SMALL_POOL_BYTES);

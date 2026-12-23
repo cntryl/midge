@@ -608,7 +608,14 @@ impl EventLoop {
                 continue;
             }
 
-            if let Some(retry_after) = self.flush_retry_timeout(true) {
+            // A flush waiting for metadata capture owns its immutable but
+            // has no worker in flight. Honor its separate retry timer (#1394).
+            let retry = self
+                .flush_retry_timeout(true)
+                .into_iter()
+                .chain(self.flush_mirror_retry_timeout())
+                .min();
+            if let Some(retry_after) = retry {
                 let sleep_for = deadline.remaining().min(retry_after);
                 if !sleep_for.is_zero() {
                     std::thread::sleep(sleep_for);

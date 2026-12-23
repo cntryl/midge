@@ -14,6 +14,27 @@ pub(crate) const RETIRED_STAGING_PARENT: &str = "cloud_recovery";
 /// writes it any more.
 pub(crate) const RETIRED_WAL_STAGING_DIR: &str = "cloud_recovery/wal";
 
+/// Older cache roots can contain six-digit or full-width WAL segment names.
+/// Never remove a whole staging directory based only on the name of its parent.
+pub(super) fn cleanup_staged_wal(
+    fs: &dyn Fs,
+    path: &FsPath,
+) -> cntryl_midge_core::io::FsResult<()> {
+    for entry in fs.list_dir(path)? {
+        let legacy = entry
+            .name
+            .strip_suffix(".wal")
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_digit()));
+        if !entry.is_dir
+            && (legacy
+                || cntryl_midge_durability::wal::parse_segment_file_name(&entry.name).is_some())
+        {
+            fs.remove_file(&FsPath::new(format!("{path}/{}", entry.name)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `name` is a temporary file that midge itself stages in the
 /// database root: a metadata file, its set-aside damaged copy, or a lease
 /// record. Any other name belongs to somebody else and is never deleted

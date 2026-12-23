@@ -85,6 +85,33 @@ fn range_reads(store: &SimulatedObjectStore) -> u64 {
         .unwrap_or(0)
 }
 
+#[test]
+fn should_preserve_foreign_files_when_reopening_a_cloud_cache() {
+    // Arrange
+    let seed = tempfile::tempdir().expect("initial cache");
+    let store = SimulatedObjectStore::eager();
+    Engine::open(provider_options(seed.path(), &store))
+        .expect("seed database")
+        .shutdown(Duration::from_secs(10))
+        .expect("close seed");
+    let dir = tempfile::tempdir().expect("new cache");
+    let cache = dir.path().join("sst-cache");
+    std::fs::create_dir(&cache).expect("pre-existing directory");
+    let file = cache.join("notes.txt");
+    std::fs::write(&file, b"user data").expect("pre-existing file");
+
+    // Act
+    for _ in 0..2 {
+        Engine::open(provider_options(dir.path(), &store))
+            .expect("open")
+            .shutdown(Duration::from_secs(10))
+            .expect("close");
+
+        // Assert
+        assert_eq!(std::fs::read(&file).expect("retained file"), b"user data");
+    }
+}
+
 fn requests(store: &SimulatedObjectStore) -> BTreeMap<Operation, u64> {
     store.request_counts()
 }
