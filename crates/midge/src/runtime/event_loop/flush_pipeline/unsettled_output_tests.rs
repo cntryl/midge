@@ -26,6 +26,11 @@ fn fail_metadata_copy(event_loop: &mut EventLoop) {
     };
     mirror.result = Err(MidgeError::Timeout("the store did not answer".into()));
     event_loop.handle_flush_worker_result(FlushWorkerResult::Mirror(mirror));
+    // Only `retry_flush` runs the retry, however slow the machine is.
+    let family = event_loop.state.get_cf_mut(0).unwrap();
+    for flush in &mut family.immutable_flushes {
+        flush.retry.defer_for(Duration::from_hours(1));
+    }
 }
 
 fn retry_flush(event_loop: &mut EventLoop) {
@@ -34,8 +39,7 @@ fn retry_flush(event_loop: &mut EventLoop) {
     event_loop.drain_inline_flush_worker();
 }
 
-/// Runs `compact_all` to its answer. No flush gets a turn, so the retry
-/// cannot come first.
+/// Runs `compact_all` to its answer.
 fn compact_all(event_loop: &mut EventLoop) -> RuntimeResponse {
     let request_id = 93_100;
     let response = event_loop.routing.router.register(request_id, "CompactAll");
@@ -54,6 +58,9 @@ fn compact_all(event_loop: &mut EventLoop) -> RuntimeResponse {
         if let Ok(completion) = completed_rx.recv_timeout(Duration::from_millis(1)) {
             event_loop.process_one(completion, &crossbeam::channel::never());
         }
+        // The completion is ignored while its worker thread still exits, so
+        // look again on every turn, as the engine's loop does.
+        event_loop.reap_compaction_compute_results();
         CompactionCoordinator::drain_publish_results(event_loop);
     }
 }

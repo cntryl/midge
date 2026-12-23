@@ -1840,6 +1840,43 @@ fn should_not_restore_a_flushed_file_when_compaction_already_replaced_it() {
 }
 
 #[test]
+fn should_not_restore_a_flushed_file_when_its_family_was_dropped() {
+    // Arrange: the family was dropped before the flush record was cleared.
+    use cntryl_midge_durability::metadata::intent::IntentLogEntry;
+    let directory = tempfile::tempdir().expect("create recovery directory");
+    let mut state = RuntimeState::new(directory.path().to_path_buf(), false);
+    let manifest = state.manifest.test_mut();
+    let cf_id = manifest.create_column_family("dropped".to_string());
+    assert!(manifest.delete_column_family_with_reclamation(cf_id, 1, Vec::new()));
+    let name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
+    let mut output = write_valid_sst_for_recovery_test(&state, &name, 0, b"dropped", 1);
+    output.cf_id = cf_id;
+    cntryl_midge_durability::metadata::ManifestPersistence::save(directory.path(), &state.manifest)
+        .expect("persist manifest");
+    state
+        .append_intent(IntentLogEntry::FlushPublish {
+            phase: PublicationPhase::ManifestPublished,
+            cf_id,
+            sequence: 1,
+            file_meta: output,
+        })
+        .expect("persist flush record");
+    drop(state);
+    let policy = cntryl_midge_durability::RecoveryPolicy::Strict;
+    let mut reopened =
+        RuntimeState::try_new(directory.path(), false, policy).expect("reopen state");
+
+    // Act
+    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&reopened);
+    let replay = reopened.replay_intent_log();
+
+    // Assert
+    assert!(replay.is_ok(), "{replay:?}");
+    assert!(!reopened.manifest_has_file(&name));
+    assert!(proofs.is_empty(), "startup must not require the old file");
+}
+
+#[test]
 fn should_restore_a_flushed_file_when_the_frontier_does_not_cover_it() {
     // Arrange: the manifest never recorded the flush.
     let directory = tempfile::tempdir().expect("create recovery directory");
