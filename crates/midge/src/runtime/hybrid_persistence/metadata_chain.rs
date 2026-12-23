@@ -422,6 +422,7 @@ fn publish_bytes(
         let timeout = deadline
             .clamp_nonzero(cloud.callback_timeout())
             .ok_or_else(|| MidgeError::Timeout("cloud manifest PUT deadline exhausted".into()))?;
+        cloud.record_direct_upload(bytes.len());
         cloud.submit_write_receipt_request(request, bytes.to_vec(), tx);
         let outcome = rx.recv_timeout(timeout);
         let failure = match outcome {
@@ -648,6 +649,38 @@ mod publish_tests {
             None,
         )
         .expect_err("a refused PUT must not publish")
+    }
+
+    #[test]
+    fn should_count_every_upload_attempt_when_the_store_refuses_a_manifest() {
+        // Arrange
+        let backend = std::sync::Arc::new(FailedConditionalPut {
+            inner: MockCloudBackend::new(),
+            applies: false,
+            puts: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
+        });
+        let cloud = CloudStorage::new(backend.clone(), String::new());
+        let metrics = std::sync::Arc::new(cntryl_midge_core::telemetry::Metrics::new(
+            &cntryl_midge_core::telemetry::TelemetryConfig::default().with_enabled(true),
+        ));
+        cloud
+            .direct_upload_counters()
+            .attach(std::sync::Arc::clone(&metrics));
+        let bytes = b"exact immutable catalog body";
+        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(5));
+
+        // Act
+        let refused = publish_bytes(&cloud, "metadata/refused", bytes, &deadline, None);
+
+        // Assert: each attempt sent the whole body.
+        assert!(refused.is_err());
+        let attempts = backend.puts.load(Ordering::Relaxed);
+        assert!(attempts > 1, "control: the PUT was repeated");
+        assert_eq!(
+            metrics.cloud_bytes_uploaded.load(Ordering::Relaxed),
+            u64::try_from(attempts * bytes.len()).expect("small test body")
+        );
     }
 
     #[test]

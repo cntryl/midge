@@ -1112,3 +1112,57 @@ fn should_export_compaction_debt_when_no_backpressure_limit_is_configured() -> M
     assert_eq!(metrics.estimated_pending_compaction_bytes, 0);
     Ok(())
 }
+
+#[cfg(feature = "cloud-common")]
+#[test]
+fn should_count_uploaded_sst_bytes_when_a_cloud_flush_completes() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let host = MetricsHost::new();
+    let engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "bytes")
+            .otel_meter(host.meter())
+            .build()?,
+    )?;
+    let uploaded = || -> f64 {
+        host.points("midge.cloud.bytes")
+            .iter()
+            .filter(|point| point.has("midge.cloud.direction", "upload"))
+            .map(|point| point.value)
+            .sum()
+    };
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let mut seed = 1_u64;
+    for row in 0..64_u32 {
+        let value: Vec<u8> = std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()
+        })
+        .take(2048)
+        .flatten()
+        .collect();
+        tx.put(row.to_be_bytes().to_vec(), value, None)?;
+    }
+    tx.commit(WriteOptions::cloud_strict())?;
+    let after_wal = uploaded();
+
+    // Act
+    engine.flush_cf(&engine.get_column_family("default").expect("default family"))?;
+
+    // Assert
+    let sst_bytes = engine.metrics().get_runtime_metrics()?.sst_bytes;
+    let after_flush = uploaded();
+    assert!(after_wal > 0.0, "control: WAL uploads are counted");
+    assert!(
+        sst_bytes > 1024 * 1024,
+        "control: the SST has {sst_bytes} bytes"
+    );
+    let sst_bytes = f64::from(u32::try_from(sst_bytes).expect("small test SST"));
+    assert!(
+        after_flush - after_wal > sst_bytes,
+        "an SST of {sst_bytes} bytes and its metadata were uploaded, but the upload counter went from {after_wal} to {after_flush}"
+    );
+    Ok(())
+}

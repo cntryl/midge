@@ -111,6 +111,10 @@ impl HybridStorage {
     ) -> Result<Option<StorageWriteReceipt>, crate::StorageError> {
         admission.timeout(self, source.key)?;
         let (tx, rx) = mpsc::channel();
+        Self::record_upload(
+            &self.counters,
+            usize::try_from(source.size).unwrap_or(usize::MAX),
+        );
         self.stores.sst.submit_file_write_receipt_request(
             StorageRequest::new(source.key, admission.deadline, self.callback_timeout)
                 .with_precondition(StoragePrecondition::IfAbsent)

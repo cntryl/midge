@@ -570,9 +570,10 @@ impl HybridStorage {
             }
         };
 
-        counters.record(|m| {
-            m.record_cloud_upload(body.size());
-        });
+        Self::record_upload(
+            counters,
+            usize::try_from(body.size()).unwrap_or(usize::MAX),
+        );
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_upload");
         if cntryl_midge_core::failpoints::is_active("midge::cloud::inject_fail_wal_upload") {
             counters.record(|m| {
@@ -658,6 +659,18 @@ impl HybridStorage {
                 );
             }
         }
+    }
+
+    /// Count one upload attempt. Call it at every place that hands a body to
+    /// the provider, for each attempt, because each one uses bandwidth.
+    pub(super) fn record_upload(
+        counters: &cntryl_midge_core::telemetry::CounterSink,
+        bytes: usize,
+    ) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        counters.record(|m| {
+            m.record_cloud_upload(bytes);
+        });
     }
 
     fn emit_wal_upload_failure(

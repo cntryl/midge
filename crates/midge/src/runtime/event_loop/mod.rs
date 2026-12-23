@@ -279,6 +279,9 @@ impl EventLoop {
         if let Some(storage) = &config.hybrid_storage {
             state.diagnostics.attach(storage.counters());
         }
+        if let Some(metadata) = &config.cloud_metadata_storage {
+            state.diagnostics.attach(metadata.direct_upload_counters());
+        }
     }
 
     #[cfg(test)]

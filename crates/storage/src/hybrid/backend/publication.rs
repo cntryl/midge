@@ -51,6 +51,7 @@ impl HybridStorage {
             self.callback_timeout,
             deadline,
         )?;
+        Self::record_upload(&self.counters, upload.len());
         self.stores.sst.submit_write_request(
             crate::StorageRequest::new(key, *deadline, timeout)
                 .with_precondition(crate::StoragePrecondition::IfAbsent),

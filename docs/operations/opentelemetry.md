@@ -128,3 +128,8 @@ manifest uploads do not have spans.
   without a write backpressure limit.
 - `midge.memory.pool` uses `memtable`, `block_cache`, or `write_buffer` when the pool exists.
 - `midge.cloud.direction` uses `upload` or `download`, and `midge.conflict.kind` uses `point` or `range`.
+- `midge.cloud.bytes` with `upload` counts the body bytes that the running engine
+  sends: WAL segments, SSTs, metadata and the WAL catalog. Each attempt counts,
+  also one that fails or is repeated, because it uses bandwidth too. The small
+  leader lease and metadata pointer records are not counted. `download` counts the
+  bytes of remote SST range reads.
