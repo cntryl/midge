@@ -169,7 +169,7 @@ impl WalCoordinator {
                 touched_cfs,
             );
         } else {
-            match event_loop
+            let appended = event_loop
                 .actors
                 .wal_actor
                 .append_spilled_transaction_with_proof(
@@ -177,7 +177,10 @@ impl WalCoordinator {
                     &source,
                     &params,
                     validation.as_deref(),
-                ) {
+                );
+            // The caller's next transaction needs the memory of this one.
+            drop(source);
+            match appended {
                 Ok((last_sequence, op_count, deferred)) => {
                     event_loop.note_logged_commit(caller, durability_policy, op_count);
                     event_loop.publish_snapshots_for(&touched_cfs);
@@ -301,7 +304,7 @@ impl WalCoordinator {
                 MAX_COALESCED_TRANSACTIONS_AFTER_WAKE,
             );
         } else {
-            match event_loop.actors.wal_actor.append_transaction_with_proof(
+            let appended = event_loop.actors.wal_actor.append_transaction_with_proof(
                 &mut event_loop.state,
                 crate::runtime::actors::wal::TransactionAppendParams {
                     request_id,
@@ -312,7 +315,10 @@ impl WalCoordinator {
                     conflict_policy,
                 },
                 validation.as_deref(),
-            ) {
+            );
+            // The caller's next transaction needs the memory of this one.
+            drop(charge);
+            match appended {
                 Ok((last_sequence, op_count, deferred)) => {
                     event_loop.note_logged_commit(caller, durability_policy, op_count);
                     event_loop.publish_snapshots_for(&touched_cfs);
@@ -331,7 +337,6 @@ impl WalCoordinator {
                     event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
                 }
             }
-            drop(charge);
         }
 
         if !event_loop.actors.wal_actor.is_cloud_async() {

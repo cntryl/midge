@@ -6,6 +6,7 @@ use super::*;
 const LARGE_VALUE: usize = 9 * 1024 * 1024;
 /// Enough entries that 512 bytes for each exceed the 8 MiB check budget.
 const MANY_ENTRIES: u32 = 20_000;
+const SMALL_POOL: usize = 8 * 1024 * 1024;
 
 fn open(directory: &std::path::Path, transaction_pool: Option<usize>) -> MidgeResult<Engine> {
     let mut options =
@@ -139,7 +140,7 @@ fn should_commit_many_value_assertions_when_family_has_an_sst() -> MidgeResult<(
 fn should_commit_spilled_write_with_many_value_assertions_when_family_has_an_sst() -> MidgeResult<()>
 {
     // Arrange: the pool holds the assertions but not the values beside them.
-    let pool = Some(8 * 1024 * 1024);
+    let pool = Some(SMALL_POOL);
     let spilled = |write: &mut Transaction, round| {
         for index in 0..MANY_ENTRIES {
             write.assert_value(numbered_key(round, index), None)?;
@@ -155,4 +156,64 @@ fn should_commit_spilled_write_with_many_value_assertions_when_family_has_an_sst
 
     // Assert
     result
+}
+
+/// Commit on an engine that stops for a moment after every answer, and report
+/// whether the caller then finds the whole transaction pool free again. With
+/// `conflict`, another commit breaks the assertion first.
+#[cfg(feature = "failpoints")]
+fn commit_with_slow_turns(
+    [spilled, with_sst, conflict]: [bool; 3],
+    options: WriteOptions,
+) -> MidgeResult<(MidgeResult<()>, MidgeResult<()>)> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let engine = open(directory.path(), Some(SMALL_POOL))?;
+    let family = engine.create_column_family("answered")?;
+    put(&engine, &family, b"seed")?;
+    if with_sst {
+        engine.flush_cf(&family)?;
+    }
+    let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    write.assert_value(b"absent".to_vec(), None)?;
+    for index in 0..if spilled { 12 } else { 1 } {
+        write.put(vec![b'k', index], vec![index; 1024 * 1024], None)?;
+    }
+    if conflict {
+        put(&engine, &family, b"absent")?;
+    }
+    fail::cfg("midge::runtime::after_response", "sleep(300)").expect("slow turns");
+
+    let committed = write.commit(options);
+
+    let pool = &engine.transaction_memory_pool;
+    let free = pool.reserve(SMALL_POOL, "the next transaction").map(drop);
+    fail::remove("midge::runtime::after_response");
+    Ok((committed, free))
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_free_the_transaction_pool_before_the_caller_has_its_answer() -> MidgeResult<()> {
+    let mut late = Vec::new();
+    for case in 0..8_u8 {
+        for options in [WriteOptions::sync(), WriteOptions::buffered()] {
+            // Arrange
+            let [spilled, with_sst, conflict] = [1, 2, 4].map(|bit| case & bit != 0);
+            let name =
+                format!("spilled: {spilled}, SST: {with_sst}, conflict: {conflict}, {options:?}");
+
+            // Act
+            let (committed, free) = commit_with_slow_turns([spilled, with_sst, conflict], options)?;
+
+            // Assert
+            assert_eq!(committed.is_err(), conflict, "{name}: {committed:?}");
+            if let Err(error) = free {
+                late.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    assert!(late.is_empty(), "{}", late.join("\n"));
+    Ok(())
 }

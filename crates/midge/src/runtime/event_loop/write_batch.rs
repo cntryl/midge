@@ -919,7 +919,11 @@ impl EventLoop {
                 );
                 self.finish_coalesced_transaction_batch(batch);
             }
-            Err(error) => self.finish_drained_write(request_id, Err(error)),
+            Err(error) => {
+                // A retry needs the memory of the refused commit.
+                drop(request.charge);
+                self.finish_drained_write(request_id, Err(error));
+            }
         }
     }
 

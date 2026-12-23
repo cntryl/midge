@@ -216,6 +216,8 @@ impl EventLoop {
             match proof {
                 Ok(proof) => job.request.validation = Some(Arc::new(proof)),
                 Err(error) => {
+                    // A retry needs the memory of the refused commit.
+                    drop(job);
                     self.respond(request_id, RuntimeResponse::Error { request_id, error });
                     return;
                 }

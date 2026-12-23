@@ -494,6 +494,8 @@ impl EventLoop {
                 } else if let Err(finish) = self.pipeline.wal_transition.finish_sync(ticket) {
                     self.fence_wal_transition(&finish, None);
                 }
+                // A retry needs the memory of the refused commit.
+                drop(source);
                 self.finish_coalesced_transaction_outcome(batch, Err(error), None);
                 return;
             }
@@ -744,7 +746,7 @@ impl EventLoop {
         drop(io); // release lexical native root before apply/transitions
         if let Some(spill) = spill {
             let request_id = spill.prepared.request_id;
-            match completed.and_then(|()| {
+            let applied = completed.and_then(|()| {
                 self.actors
                     .wal_actor
                     .apply_spilled_strict_after_pipeline_sync(
@@ -753,7 +755,11 @@ impl EventLoop {
                         spill.prepared,
                         &spill.workspace,
                     )
-            }) {
+            });
+            // The caller may start its next transaction as soon as it has the
+            // answer, and that one needs the memory of this one.
+            drop(spill.source);
+            match applied {
                 Ok((last_sequence, op_count, touched_cfs)) => {
                     self.publish_snapshots_for(&touched_cfs);
                     self.ack_applied_transaction(

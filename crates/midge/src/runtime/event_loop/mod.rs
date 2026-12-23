@@ -1067,6 +1067,7 @@ impl EventLoop {
     #[inline]
     pub(super) fn respond(&self, request_id: u64, resp: RuntimeResponse) {
         self.routing.respond(request_id, resp);
+        cntryl_midge_core::failpoints::fail_point!("midge::runtime::after_response");
 
         // Optional trace
         if self.diagnostics.trace_enabled {
