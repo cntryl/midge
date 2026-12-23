@@ -231,6 +231,16 @@ Compaction follows the same publication pattern with a different state transitio
 - old input SSTs are obsolete but may still exist on disk
 - recovery or later GC deletes the obsolete files idempotently
 
+#### Column family dropped after a metadata-only move failed
+
+- a move that failed keeps its intent until the next open
+- a local drop of the family forgets that intent. If it cannot, or the
+  database is cloud backed, the intent outlives the family
+- recovery discards a move whose column family is gone: the drop already owns
+  its files, and a move writes none, so nothing is orphaned or brought back
+- a move whose sources left the manifest while their family is still live is
+  corruption, and recovery refuses it
+
 ## Incomplete SST Handling
 
 Midge treats manifest visibility, not raw file presence, as the authority boundary.

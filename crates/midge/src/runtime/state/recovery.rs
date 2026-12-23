@@ -1367,8 +1367,6 @@ impl RuntimeState {
         );
     }
 
-    /// Replay intent log to recover incomplete mutations
-    /// Called during startup to apply any interrupted manifest or durability changes
     fn replay_sst_move_intent(
         &self,
         phase: PublicationPhase,
@@ -1390,6 +1388,8 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// Replay intent log to recover incomplete mutations
+    /// Called during startup to apply any interrupted manifest or durability changes
     pub fn replay_intent_log(&mut self) -> MidgeResult<()> {
         self.check_startup_scope("intent replay")?;
         if self.intent_log.is_empty() {
@@ -1462,6 +1462,14 @@ impl RuntimeState {
                     captured,
                     target_level,
                 } => {
+                    if self.sst_move_lost_its_family(captured) {
+                        tracing::info!(
+                            cf_id = captured[0].cf_id,
+                            source_count = captured.len(),
+                            "discarded a leftover SST move of a dropped column family"
+                        );
+                        continue;
+                    }
                     self.replay_sst_move_intent(*phase, captured, *target_level)?;
                 }
                 cntryl_midge_durability::metadata::intent::IntentLogEntry::CompactionApplied {

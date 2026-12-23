@@ -326,6 +326,7 @@ impl ManifestCoordinator {
         #[cfg(feature = "otel")]
         event_loop.state.flush_metrics.clear_caller(cf_id);
         Self::cancel_column_family_pending_work(event_loop, cf_id);
+        Self::forget_failed_moves_of_dropped_family(event_loop, cf_id);
         event_loop.publish_snapshot();
         event_loop.publish_family_catalog();
         event_loop.wake_write_stall_waiters();
@@ -356,6 +357,25 @@ impl ManifestCoordinator {
             event_loop.state.mark_persistence_anomaly();
             event_loop.publish_snapshot();
             tracing::warn!(%error, cf_id, "column-family drop committed but metadata mirror remains degraded");
+        }
+    }
+
+    /// A move that failed keeps its intent, and the files it names now leave
+    /// the manifest with their family. Recovery discards such an intent, so a
+    /// failure here changes nothing. A running publication still owns its
+    /// intent, and a cloud metadata cut may not lose one that was never
+    /// published, so both keep it until the next open.
+    fn forget_failed_moves_of_dropped_family(
+        event_loop: &mut EventLoop,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    ) {
+        if event_loop.actors.cloud_coordinator.hybrid_storage.is_some()
+            || event_loop.publication.compaction_publication.is_active()
+        {
+            return;
+        }
+        if let Err(error) = event_loop.state.clear_sst_moves_of_dropped_families() {
+            tracing::warn!(%error, cf_id, "a failed SST move of a dropped family stays in the intent log until the next open");
         }
     }
 

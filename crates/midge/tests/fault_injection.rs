@@ -2707,6 +2707,113 @@ mod failure_injection {
         );
     }
 
+    /// Four disjoint level-zero files move to level one by metadata alone. The
+    /// move fails at `point` after its intent is durable, then the family is
+    /// dropped and the database closes cleanly. With `keep_intent` the drop
+    /// cannot save the intent log, so the move intent outlives its family, as
+    /// it always did in older versions.
+    fn reopen_after_dropping_family_with_failed_move(
+        point: &str,
+        policy: cntryl_midge::RecoveryPolicy,
+        keep_intent: bool,
+    ) {
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Arrange
+        let temp_dir = TempDir::new().expect("temp dir");
+        let engine = open_local_engine(temp_dir.path());
+        let kept = default_cf(&engine);
+        write_cf_value(&engine, &kept, b"kept", b"value");
+        let family = engine
+            .create_column_family("dropped-after-failed-move")
+            .expect("create column family");
+        for batch in 0..4 {
+            write_cf_value(
+                &engine,
+                &family,
+                format!("disjoint-{batch}").as_bytes(),
+                b"value",
+            );
+            engine.flush_cf(&family).expect("flush disjoint file");
+        }
+        let scenario = fail::FailScenario::setup();
+        fail::cfg(point, "return").expect("configure move failure");
+        let moved = engine.compact_all();
+        fail::remove(point);
+        assert!(moved.is_err(), "the move must fail at {point}");
+
+        // Act
+        if keep_intent {
+            fail::cfg("midge::intent::inject_no_space_on_save", "return")
+                .expect("configure intent save failure");
+        }
+        engine
+            .drop_column_family(family.id())
+            .expect("drop column family after the failed move");
+        fail::remove("midge::intent::inject_no_space_on_save");
+        scenario.teardown();
+        shutdown_engine(engine);
+        let report = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
+            .expect("verify the closed database");
+        assert_eq!(report.intent_entries_loaded, usize::from(keep_intent));
+        let reopened = Engine::open(
+            OpenOptions::local(temp_dir.path())
+                .background_compaction(false)
+                .recovery_policy(policy)
+                .build()
+                .expect("build options"),
+        );
+
+        // Assert
+        let reopened =
+            reopened.expect("a leftover move intent of a dropped family must not block open");
+        assert!(reopened
+            .get_column_family("dropped-after-failed-move")
+            .is_none());
+        assert_visible(&reopened, &default_cf(&reopened), b"kept", b"value");
+    }
+
+    #[test]
+    fn should_reopen_when_family_is_dropped_after_its_move_failed_before_the_manifest_edit() {
+        // Arrange, act and assert: see the helper.
+        reopen_after_dropping_family_with_failed_move(
+            "midge::manifest::inject_no_space_on_move_edit",
+            cntryl_midge::RecoveryPolicy::Strict,
+            true,
+        );
+    }
+
+    #[test]
+    fn should_reopen_when_family_is_dropped_after_its_move_failed_after_the_manifest_edit() {
+        // Arrange, act and assert: see the helper.
+        reopen_after_dropping_family_with_failed_move(
+            "midge::compaction::inject_failure_after_manifest_batch",
+            cntryl_midge::RecoveryPolicy::Strict,
+            true,
+        );
+    }
+
+    #[test]
+    fn should_salvage_when_family_is_dropped_after_its_move_failed() {
+        // Arrange, act and assert: see the helper.
+        reopen_after_dropping_family_with_failed_move(
+            "midge::manifest::inject_no_space_on_move_edit",
+            cntryl_midge::RecoveryPolicy::Salvage,
+            true,
+        );
+    }
+
+    #[test]
+    fn should_forget_the_failed_move_when_its_family_is_dropped() {
+        // Arrange, act and assert: see the helper.
+        reopen_after_dropping_family_with_failed_move(
+            "midge::manifest::inject_no_space_on_move_edit",
+            cntryl_midge::RecoveryPolicy::Strict,
+            false,
+        );
+    }
+
     #[test]
     fn should_recover_cloud_compaction_when_intent_save_fails() {
         // Arrange
