@@ -103,9 +103,6 @@ impl RuntimeState {
         if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
             return None;
         }
-        if flush.failures > 0 {
-            self.flush_metrics.retries_total = self.flush_metrics.retries_total.saturating_add(1);
-        }
         flush.phase = if flush.built.is_some() {
             ImmutableFlushPhase::Publishing
         } else {

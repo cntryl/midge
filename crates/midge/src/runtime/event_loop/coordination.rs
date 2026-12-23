@@ -527,6 +527,16 @@ impl ManifestPublicationGate {
             .collect()
     }
 
+    /// Whether a caller waits to drop this column family.
+    pub(super) fn has_deferred_drop(
+        &self,
+        family: cntryl_midge_core::types::ColumnFamilyId,
+    ) -> bool {
+        self.deferred_messages.iter().any(|message| {
+            matches!(message, RuntimeMsg::ManifestDropColumnFamily { cf_id, .. } if *cf_id == family)
+        })
+    }
+
     /// Index of the next deferred message that may run. A drop waits until
     /// its column family's flush and compaction pipeline drains, but the
     /// messages that drain it (`CompactionComplete` in particular) must not

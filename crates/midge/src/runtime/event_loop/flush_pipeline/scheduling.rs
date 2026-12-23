@@ -196,6 +196,10 @@ impl EventLoop {
                 return;
             }
         }
+        if flush.failures > 0 {
+            let metrics = &mut self.state.flush_metrics;
+            metrics.retries_total = metrics.retries_total.saturating_add(1);
+        }
         let (sst_name, sst_seq) = match self.ensure_flush_sst_identity(identity) {
             Ok(identity) => identity,
             Err(cntryl_midge_core::common::MidgeError::Busy(_))
@@ -239,7 +243,8 @@ impl EventLoop {
 
     /// How long this flush must wait before it reserves a name. Each failed
     /// reservation publishes the metadata again, so in an outage they are
-    /// spaced out. A flush that a caller waits for keeps its own short retry.
+    /// spaced out. A flush that `flush_cf` or a drop waits for keeps its own
+    /// short retry.
     fn name_reservation_wait(
         &self,
         flush: &ImmutableFlush,
@@ -253,8 +258,8 @@ impl EventLoop {
             .is_some_and(|(next, bound)| next < bound);
         if flush.sst_name.is_some()
             || has_reserved_name
-            || self.actors.cloud_coordinator.hybrid_storage.is_none()
             || self.publication.flush_barrier_waiters.contains_key(&cf_id)
+            || self.publication.publication_gate.has_deferred_drop(cf_id)
         {
             return None;
         }

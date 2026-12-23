@@ -836,8 +836,10 @@ impl CompactionCoordinator {
         target_level: u32,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         // Outputs rejected before any intent names them are unreferenced and
-        // safe to delete. Once intent persistence is attempted, retain them:
-        // startup reconciles the residue against whatever reached disk.
+        // safe to delete. In cloud mode the GC still retains them, because it
+        // has no recorded identity for them. Once intent persistence is
+        // attempted, retain them: startup reconciles the residue against
+        // whatever reached disk.
         let (mut pending, publication_owner) = match Self::prepare_publication(
             event_loop,
             request_id,
