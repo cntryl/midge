@@ -10,6 +10,7 @@ use crate::config::Storage;
 use crate::engine::OpenOptions;
 use crate::runtime::hybrid_persistence::{
     publish_format10_closure, read_committed_metadata_bodies_within,
+    reclaim_failed_format10_upgrades, CloudMetadataMirrorAuthority,
 };
 use crate::runtime::{IntentPersistence, MetadataPublicationLock};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
@@ -54,6 +55,16 @@ pub(super) fn upgrade_cloud(opts: &OpenOptions, timeout: Duration) -> MidgeResul
     let candidate_bodies = prepare_candidate(bodies, &source_sha256, &scope)?;
     drop(admission);
     let admission = memory.reserve_metadata_body_memory(encoded_size(&candidate_bodies)?)?;
+    reclaim_failed_format10_upgrades(
+        &cloud,
+        &deadline,
+        CloudMetadataMirrorAuthority {
+            store,
+            holder_id: &holder,
+            writer_epoch: epoch,
+        },
+        &source,
+    )?;
     let operation = uuid::Uuid::new_v4();
     let (manifest_horizon, objects) = publish_format10_closure(
         &cloud,

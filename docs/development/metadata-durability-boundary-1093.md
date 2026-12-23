@@ -106,16 +106,34 @@ The four closure allowances cap payload storage at 256 MiB and 64 objects.
 Lease, selector, and reservation records have separate bounded encodings.
 
 Every reservation identifies its publication UUID and exact keys, lengths,
-and checksums. A pending reservation survives failed writes, lease changes,
-and restart. The writer records a completed upload only after each PUT has
+and checksums. The writer records a completed upload only after each PUT has
 a positive terminal result. It marks the reservation finished after the
 publication attempt is settled. The pending migration retains both source
-and candidate through activation. Under the writer lease, the collector
-releases a finished reservation only after proving that its objects are
-unselected, unpinned, and removed. A missing body cannot release a pending
-reservation because a delayed PUT can still arrive. If all slots are held,
-admission fails without sending a new body PUT. A backup is a separate copied
-artifact and holds live objects only during capture.
+and candidate through activation.
+
+A reservation outlives a failed write, a lease change, and a restart. Its slot
+is released only once its publication can never be selected. That holds for a
+finished reservation, for one from an earlier writer epoch, and for one from
+the current epoch when the writer holds its publication turn and has no
+unanswered pointer switch for it. Idle cleanup does not hold that turn, so it
+leaves unfinished reservations of its own epoch alone.
+
+- **Finished or uploaded.** Under the writer lease, the collector proves that
+  the objects are unselected and unpinned, removes them, and frees the slot.
+- **Pending.** A missing body proves nothing, because a delayed PUT can still
+  arrive. The collector puts an empty object at every planned key and then
+  frees the slot. Body PUTs are create-only, so a delayed one fails. The empty
+  objects are never removed: that would let the delayed PUT in. A publication
+  that fails during its uploads therefore leaves at most 16 empty objects.
+- **Unanswered pointer switch.** The switch is conditional on its predecessor,
+  so it can still take effect until the pointer moves. Before staging anything
+  new, the writer sends the same switch again. Once the pointer has moved, the
+  old switch has taken effect or never can.
+
+The explicit upgrade releases the slots of earlier failed upgrades in the same
+way before it reserves its own. If all slots are still held, admission fails
+without sending a new body PUT. A backup is a separate copied artifact and
+holds live objects only during capture.
 
 ## Append and checkpoint lifecycle
 

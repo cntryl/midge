@@ -1,10 +1,11 @@
 //! Reclaim only manifest versions that can no longer become selected history.
 
-use super::format10_admission::{AdmissionPhase, Format10AdmissionStore};
-use super::metadata_snapshot::CloudMetadataMirrorContext;
-use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use super::format10_admission::{AdmissionPhase, AdmissionRecord, Format10AdmissionStore};
+use super::format10_writer::Format10Writer;
+use super::metadata_snapshot::{CloudMetadataMirrorAuthority, CloudMetadataMirrorContext};
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::lease::{CloudMetadataGeneration, CloudMetadataHead};
-use cntryl_midge_storage::cloud::BlockingCloud;
+use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
 use cntryl_midge_storage::{
     StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome, StoragePrecondition,
     StorageRequest,
@@ -16,6 +17,7 @@ const RETAIN_ORDINALS: u64 = 3;
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const LIST_BUDGET: usize = 4;
 const CANDIDATE_BUDGET: usize = 8;
+const BLOCK_ATTEMPTS: usize = 3;
 
 /// Idle maintenance observes already selected history. It must not publish a
 /// new cut merely to reclaim old ones, or write-idle history never converges.
@@ -62,7 +64,9 @@ pub(crate) fn collect_selected_metadata_within(
         }
     };
     if let CloudMetadataHead::Committed(generation) = head {
-        collect_after_commit(context, &generation, &mut guard.retention);
+        // This turn does not exclude a running publication, so it must leave
+        // the slots of its own epoch alone.
+        collect_after_commit(context, &generation, &mut guard.retention, None);
     }
     Ok(())
 }
@@ -139,13 +143,14 @@ pub(super) fn collect_after_commit(
     context: &CloudMetadataMirrorContext<'_>,
     generation: &CloudMetadataGeneration,
     state: &mut MetadataRetentionState,
+    writer: Option<&Format10Writer>,
 ) {
     if context.publication_lock.pending_captures() != 0 {
         return;
     }
     if generation.uses_format_10() {
         if state.begin_format_10() {
-            if let Err(error) = reclaim_finished_format10_stages(context, generation) {
+            if let Err(error) = reclaim_format10_stages(context, generation, writer) {
                 tracing::debug!(%error, "retaining unsettled FORMAT 10 stages");
             }
         }
@@ -213,12 +218,38 @@ pub(super) fn collect_after_commit(
     );
 }
 
-/// Reclaim only terminal reservation members. The caller holds the local
-/// publication lock, and runtime staging serializes FORMAT 10 through CAS.
-/// This keeps captured provider reads and pointer selection clear of cleanup.
-pub(super) fn reclaim_finished_format10_stages(
+/// Release the slots that failed upgrades to FORMAT 10 left behind. Each upgrade
+/// runs under its own writer epoch and no migration is pending, so every slot
+/// belongs to an upgrade that can no longer complete.
+pub(crate) fn reclaim_failed_format10_upgrades(
+    cloud: &CloudStorage,
+    deadline: &OperationDeadline,
+    authority: CloudMetadataMirrorAuthority<'_>,
+    source: &CloudMetadataGeneration,
+) -> MidgeResult<()> {
+    let context = CloudMetadataMirrorContext {
+        cloud,
+        fs: &cntryl_midge_core::io::MockFs::new(),
+        publication_lock: &crate::runtime::MetadataPublicationLock::default(),
+        lock_wait_budget: Duration::ZERO,
+        deadline,
+        authority,
+    };
+    reclaim_format10_stages(&context, source, None)
+}
+
+/// Release the slots of publications that can never be selected. The caller
+/// holds the local publication lock, which keeps captured provider reads and
+/// pointer selection clear of cleanup.
+///
+/// A slot is judged by who could still select it:
+/// - An earlier epoch cannot. This writer has claimed the pointer.
+/// - This epoch cannot either, if `writer` is held and has no unanswered switch
+///   for the slot. Without `writer`, its publication may still be running.
+pub(super) fn reclaim_format10_stages(
     context: &CloudMetadataMirrorContext<'_>,
     generation: &CloudMetadataGeneration,
+    writer: Option<&Format10Writer>,
 ) -> MidgeResult<()> {
     let admission = Format10AdmissionStore::new(context.cloud, context.deadline);
     let protected = generation
@@ -236,19 +267,22 @@ pub(super) fn reclaim_finished_format10_stages(
         {
             continue;
         }
-        if record.phase == AdmissionPhase::Uploaded
-            && record.writer_epoch < context.authority.writer_epoch
-        {
-            // The successor has claimed the pointer. This stage's bodies
-            // settled, and any delayed predecessor CAS can no longer select
-            // them. Startup resolves pending migration before runtime GC.
-            validate_current(context, generation)?;
-            record = admission.finish(record.publication_id)?;
-        }
-        if record.phase != AdmissionPhase::Finished {
+        // Startup resolves a pending migration before any of this runs.
+        let abandoned = record.writer_epoch < context.authority.writer_epoch
+            || writer.is_some_and(|writer| !writer.may_select(record.publication_id));
+        if record.phase != AdmissionPhase::Finished && !abandoned {
             continue;
         }
         validate_current(context, generation)?;
+        if record.phase == AdmissionPhase::Pending {
+            block_late_uploads(context, &io, &record)?;
+            validate_current(context, generation)?;
+            admission.delete_blocked(&record)?;
+            continue;
+        }
+        if record.phase == AdmissionPhase::Uploaded {
+            record = admission.finish(record.publication_id)?;
+        }
         let mut removed = BTreeSet::new();
         for object in &record.objects {
             if let Some(identity) = io.range_identity(&object.object_key)? {
@@ -262,6 +296,50 @@ pub(super) fn reclaim_finished_format10_stages(
     Ok(())
 }
 
+/// Put an empty object at every planned key. An upload is create-only, so one
+/// that is still on its way then fails, instead of leaving a body that no slot
+/// accounts for. The empty objects stay: removing one would let the upload in.
+fn block_late_uploads(
+    context: &CloudMetadataMirrorContext<'_>,
+    io: &BlockingCloud<'_>,
+    record: &AdmissionRecord,
+) -> MidgeResult<()> {
+    for object in &record.objects {
+        block_late_upload(context, io, &object.object_key)?;
+    }
+    Ok(())
+}
+
+fn block_late_upload(
+    context: &CloudMetadataMirrorContext<'_>,
+    io: &BlockingCloud<'_>,
+    key: &str,
+) -> MidgeResult<()> {
+    for _ in 0..BLOCK_ATTEMPTS {
+        let precondition = match io.range_identity(key)? {
+            Some(identity) if identity.size == 0 => return Ok(()),
+            Some(identity) => StoragePrecondition::IfMatch(identity),
+            None => StoragePrecondition::IfAbsent,
+        };
+        let request = request(context, key)?.with_precondition(precondition);
+        let timeout = request.remaining_timeout();
+        let (tx, rx) = std::sync::mpsc::channel();
+        context
+            .cloud
+            .submit_write_receipt_request(request, Vec::new(), tx);
+        // The upload may have won the key, or the reply may be lost. The next
+        // look at the key decides either way.
+        if let Ok(Ok(Some(receipt))) = rx.recv_timeout(timeout) {
+            if receipt.matches(&[]) {
+                return Ok(());
+            }
+        }
+    }
+    Err(MidgeError::OutcomeUnknown(format!(
+        "abandoned FORMAT 10 upload '{key}' could not be blocked"
+    )))
+}
+
 fn remove_format_10_member(
     context: &CloudMetadataMirrorContext<'_>,
     generation: &CloudMetadataGeneration,
@@ -269,6 +347,10 @@ fn remove_format_10_member(
     identity: StorageObjectMetadata,
 ) -> MidgeResult<()> {
     let key = &object.object_key;
+    if identity.size == 0 {
+        // This key was blocked before its writer marked the slot uploaded.
+        return Ok(());
+    }
     if identity.size != object.len
         || crc32c::crc32c(&read_identity(context, key, &identity)?) != object.crc32c
     {

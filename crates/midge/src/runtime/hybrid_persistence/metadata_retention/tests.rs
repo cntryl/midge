@@ -118,7 +118,7 @@ impl Fixture {
             std::thread::sleep(state.interval.saturating_sub(last.elapsed()));
         }
         let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
-        collect_after_commit(&self.context(&deadline), generation, state);
+        collect_after_commit(&self.context(&deadline), generation, state, None);
     }
 }
 
@@ -560,7 +560,7 @@ fn should_reclaim_only_finished_unselected_format_10_stages() {
 
     // Act: a pending body is still missing when cleanup checks ownership.
     let _turn = fixture.lock.lock();
-    reclaim_finished_format10_stages(&fixture.context(&deadline), &selected).unwrap();
+    reclaim_format10_stages(&fixture.context(&deadline), &selected, None).unwrap();
     let late_marker = pending
         .iter()
         .find(|object| object.file_name == files::FORMAT)
@@ -618,7 +618,7 @@ fn should_retain_format_10_candidate_when_pointer_changes_before_delete() {
 
     // Act
     let _turn = fixture.lock.lock();
-    let result = reclaim_finished_format10_stages(&fixture.context(&deadline), &selected);
+    let result = reclaim_format10_stages(&fixture.context(&deadline), &selected, None);
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))));
@@ -641,9 +641,10 @@ fn should_reclaim_uploaded_format_10_stage_after_writer_takeover() {
 
     // Act
     let _turn = fixture.lock.lock();
-    reclaim_finished_format10_stages(
+    reclaim_format10_stages(
         &fixture.context_at_epoch(&deadline, "successor", successor.epoch),
         &selected,
+        None,
     )
     .unwrap();
 
@@ -662,4 +663,33 @@ fn should_reclaim_uploaded_format_10_stage_after_writer_takeover() {
         1
     );
     read_committed_metadata_bodies_within(&fixture.cloud, &selected, &deadline).unwrap();
+}
+
+#[test]
+fn should_keep_unfinished_slots_when_idle_cleanup_overlaps_a_publication() {
+    // Arrange: a running publication has uploaded its files and not yet
+    // switched the pointer. Another one is still uploading.
+    let fixture = Fixture::new();
+    let selected = format_10_generation(&fixture, true);
+    publish_format_10_head(&fixture, &selected);
+    let uploaded = format_10_generation(&fixture, false);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+    let admission = Format10AdmissionStore::new(&fixture.cloud, &deadline);
+    let uploading_id = uuid::Uuid::new_v4();
+    let mut uploading = selected.objects.clone();
+    for object in &mut uploading {
+        object.object_key = format!("metadata/generations/{uploading_id}/{}", object.file_name);
+    }
+    admission.reserve(uploading_id, 1, &uploading).unwrap();
+    let before = admission.list_slots().unwrap();
+
+    // Act
+    collect_selected_metadata_within(&fixture.context(&deadline), |_| Ok(())).unwrap();
+
+    // Assert
+    assert_eq!(admission.list_slots().unwrap(), before);
+    read_committed_metadata_bodies_within(&fixture.cloud, &uploaded, &deadline).unwrap();
+    assert!(uploading
+        .iter()
+        .all(|object| !object_is_present(&fixture, &object.object_key)));
 }

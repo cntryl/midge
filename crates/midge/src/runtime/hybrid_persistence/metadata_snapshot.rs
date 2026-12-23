@@ -721,7 +721,7 @@ pub(crate) fn mirror_control_metadata_within(
     mut validate_lease: impl FnMut(&OperationDeadline) -> MidgeResult<()>,
 ) -> MidgeResult<()> {
     let format_10 = cntryl_midge_durability::metadata::format::is_format_10(context.fs)?;
-    let _format_10_writer = format_10
+    let mut writer = format_10
         .then(|| {
             context
                 .publication_lock
@@ -752,21 +752,52 @@ pub(crate) fn mirror_control_metadata_within(
     let mut guard = context.publication_lock.lock_for(timeout).ok_or_else(|| {
         MidgeError::Timeout("metadata mirror timed out acquiring publication lock".into())
     })?;
-    mirror_under_lock(&context, format_10, &mut guard.cached, &mut validate_lease)?;
+    mirror_under_lock(
+        &context,
+        writer.as_deref_mut(),
+        &mut guard.cached,
+        &mut validate_lease,
+    )?;
     if let Some(cached) = &guard.cached {
         let generation = cached.generation.clone();
         super::metadata_retention::collect_after_commit(
             &context,
             &generation,
             &mut guard.retention,
+            writer.as_deref(),
         );
     }
     Ok(())
 }
 
+/// `uncached` asks the store itself, after a switch that may have moved the
+/// pointer without the writer learning of it.
+fn selected_generation(
+    context: &CloudMetadataMirrorContext<'_>,
+    uncached: bool,
+) -> MidgeResult<Option<CloudMetadataGeneration>> {
+    let store = context.authority.store;
+    let head = if uncached {
+        store.read_committed_metadata(context.deadline.remaining())
+    } else {
+        store.read_committed_metadata_for_writer(
+            context.authority.holder_id,
+            context.authority.writer_epoch,
+            context.deadline.remaining(),
+        )
+    };
+    match head.map_err(|error| error.into_validation_error("cloud metadata pointer read"))? {
+        CloudMetadataHead::Committed(generation) => Ok(Some(generation)),
+        CloudMetadataHead::Uncommitted => Ok(None),
+        CloudMetadataHead::MissingLease => Err(MidgeError::Fenced(
+            "cloud metadata lease disappeared before publication".into(),
+        )),
+    }
+}
+
 fn mirror_under_lock(
     context: &CloudMetadataMirrorContext<'_>,
-    format_10: bool,
+    writer: Option<&mut super::Format10Writer>,
     cache: &mut Option<MetadataMirrorCache>,
     validate_lease: &mut impl FnMut(&OperationDeadline) -> MidgeResult<()>,
 ) -> MidgeResult<()> {
@@ -780,26 +811,19 @@ fn mirror_under_lock(
             context.deadline.remaining(),
         )
         .map_err(|error| error.into_validation_error("metadata publication lease"))?;
-    let previous = match context
-        .authority
-        .store
-        .read_committed_metadata_for_writer(
-            context.authority.holder_id,
-            context.authority.writer_epoch,
-            context.deadline.remaining(),
-        )
-        .map_err(|error| error.into_validation_error("cloud metadata pointer read"))?
-    {
-        CloudMetadataHead::Committed(generation) => Some(generation),
-        CloudMetadataHead::Uncommitted => None,
-        CloudMetadataHead::MissingLease => {
-            return Err(MidgeError::Fenced(
-                "cloud metadata lease disappeared before publication".into(),
-            ))
+    let mut previous = selected_generation(context, false)?;
+    if let Some(writer) = writer {
+        while writer.settle_unanswered(context, previous.as_ref())? {
+            validate_lease(context.deadline)?;
+            previous = selected_generation(context, true)?;
         }
-    };
-    if format_10 {
-        return mirror_format10_under_lock(context, cache, previous.as_ref(), validate_lease);
+        return mirror_format10_under_lock(
+            context,
+            writer,
+            cache,
+            previous.as_ref(),
+            validate_lease,
+        );
     }
     let local = capture_local_metadata(context)?;
     let candidate = decode_manifest_bodies(&local, context.deadline)?;
@@ -868,6 +892,7 @@ fn mirror_under_lock(
 
 fn mirror_format10_under_lock(
     context: &CloudMetadataMirrorContext<'_>,
+    writer: &mut super::Format10Writer,
     cache: &mut Option<MetadataMirrorCache>,
     previous: Option<&CloudMetadataGeneration>,
     validate_lease: &mut impl FnMut(&OperationDeadline) -> MidgeResult<()>,
@@ -935,7 +960,7 @@ fn mirror_format10_under_lock(
         })?;
     let publication_id = uuid::Uuid::new_v4();
     if let Some(previous) = previous {
-        super::metadata_retention::reclaim_finished_format10_stages(context, previous)?;
+        super::metadata_retention::reclaim_format10_stages(context, previous, Some(writer))?;
     }
     let (horizon, objects) = super::publish_format10_closure(
         context.cloud,
@@ -957,12 +982,9 @@ fn mirror_format10_under_lock(
         manifest_horizon: horizon,
         objects,
     };
+    writer.begin_switch(publication_id, previous, &generation);
     commit_metadata_generation(context, previous, generation.clone())?;
-    super::format10_closure::finish_format10_stage(
-        context.cloud,
-        context.deadline,
-        Some(publication_id),
-    );
+    writer.finish_switch(context);
     *cache = Some(MetadataMirrorCache::new(
         generation,
         context.authority.writer_epoch,

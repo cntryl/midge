@@ -229,6 +229,23 @@ impl<'a> Format10AdmissionStore<'a> {
                 "FORMAT 10 admission cleanup does not prove every planned body removed".into(),
             ));
         }
+        self.delete_exact(record)
+    }
+
+    /// Release the slot of a publication that stopped during its uploads. The
+    /// caller must have blocked every planned key and must know that the
+    /// publication can never be selected. The slot goes straight from pending
+    /// to empty: `Finished` would claim that the planned bodies were uploaded.
+    pub(crate) fn delete_blocked(&self, record: &AdmissionRecord) -> MidgeResult<bool> {
+        if record.phase != AdmissionPhase::Pending {
+            return Err(MidgeError::Fenced(
+                "only a pending FORMAT 10 admission can be released as blocked".into(),
+            ));
+        }
+        self.delete_exact(record)
+    }
+
+    fn delete_exact(&self, record: &AdmissionRecord) -> MidgeResult<bool> {
         validate_slot(record.slot)?;
         let key = slot_key(record.slot);
         let Some(current) = self.read_slot(record.slot)? else {
