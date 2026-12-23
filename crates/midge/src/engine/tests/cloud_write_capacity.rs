@@ -68,7 +68,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
     let write = || {
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(b"key".to_vec(), vec![7; 32 * 1024], None)?;
-        transaction.commit(WriteOptions::cloud_strict()).map(|_| ())
+        transaction.commit(WriteOptions::cloud_strict())
     };
 
     // Act
@@ -118,13 +118,13 @@ fn commit_large(engine: &Engine, mib: usize, options: WriteOptions) -> MidgeResu
             None,
         )?;
     }
-    transaction.commit(options).map(|_| ())
+    transaction.commit(options)
 }
 
 fn commit_small(engine: &Engine) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     transaction.put(b"small".to_vec(), b"value".to_vec(), None)?;
-    transaction.commit(WriteOptions::cloud_strict()).map(|_| ())
+    transaction.commit(WriteOptions::cloud_strict())
 }
 
 fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
@@ -235,7 +235,7 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
             incompressible(&mut state, 17 * 1024 * 1024),
             None,
         )?;
-        result = transaction.commit(options).map(|_| ());
+        result = transaction.commit(options);
     }
     result
 }

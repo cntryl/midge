@@ -360,12 +360,12 @@ fn should_stop_waiting_for_upload_memory_when_workers_shut_down() -> MidgeResult
         .expect("first upload");
 
     // Act
-    let (done, stopped) = cb::bounded(1);
+    let (done, reported) = cb::bounded(1);
     let stopper = std::thread::spawn(move || {
         storage.shutdown_wal_upload_worker();
         let _ = done.send(storage.process_uploads());
     });
-    let events = stopped.recv_timeout(Duration::from_secs(20));
+    let events = reported.recv_timeout(Duration::from_secs(20));
 
     // Assert: the shutdown ends, and the local segment stays owed.
     let events = events.expect("shutdown hung on an upload that waits for memory");
