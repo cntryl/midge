@@ -34,6 +34,9 @@ pub(super) struct MetadataMirrorPipeline {
     committed_ddl_pending: bool,
     retention_due: std::time::Instant,
     retention_interval: std::time::Duration,
+    /// Wait before an abandoned cut is published again. Doubles with each
+    /// attempt, since one can leave an unreferenced object behind.
+    settle_delay: std::time::Duration,
     orphan_cursor: crate::runtime::hybrid_persistence::InventoryCursor,
     wal_orphan_cursor: crate::runtime::hybrid_persistence::InventoryCursor,
 }
@@ -49,6 +52,7 @@ impl Default for MetadataMirrorPipeline {
             committed_ddl_pending: false,
             retention_due: std::time::Instant::now() + retention_interval,
             retention_interval,
+            settle_delay: retention::RECHECK_DELAY,
             orphan_cursor: crate::runtime::hybrid_persistence::InventoryCursor::default(),
             wal_orphan_cursor: crate::runtime::hybrid_persistence::InventoryCursor::default(),
         }

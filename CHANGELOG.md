@@ -36,8 +36,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - `wait_cloud_durable` calls that have timed out no longer hold places in the
   WAL queue, where enough of them made commits fail with `WriteStall` (#1289).
 - An object store outage no longer leaves metadata publication blocked until
-  reopen. Failed publications could use up all 64 capture slots, and nothing
-  released them once the store worked again (#1303).
+  reopen. Failed publications could use up all capture slots or their memory,
+  and nothing released them once the store worked again (#1303).
 - A timed-out metadata publication no longer keeps retired files in the object
   store while the engine is idle. Idle maintenance finishes it (#1292).
 - A failed deletion of a retired SST is always retried. A retry that ran while

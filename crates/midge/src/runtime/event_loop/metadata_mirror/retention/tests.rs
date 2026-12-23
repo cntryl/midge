@@ -248,9 +248,35 @@ impl AbandonedCut {
             .pending_captures()
     }
 
-    fn postpone_retention(&mut self) {
-        let pipeline = &mut self.event_loop.actors.cloud_coordinator.metadata_mirror;
-        pipeline.retention_due = Instant::now() + Duration::from_secs(3600);
+    /// Run idle turns until `done`. The limit only ends a test that would hang;
+    /// a slow machine does not reach it.
+    fn idle_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(120);
+        while !done(self) {
+            assert!(
+                Instant::now() < limit,
+                "idle engine never {what}: {}",
+                self.event_loop.actors.gc_actor.describe_pending_deletes()
+            );
+            self.idle_turn();
+        }
+    }
+
+    /// One retry of the first-use file-name reservation, run to its end. Only
+    /// the one-second wait between two retries is skipped.
+    fn retry_name_reservation(&mut self) -> MidgeResult<()> {
+        self.event_loop.state.sst_names.prefetch_retry_at = None;
+        self.event_loop.background_progress(None);
+        self.event_loop
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())
+    }
+
+    fn mirrors_started(&self) -> u64 {
+        self.event_loop
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .next_operation
     }
 
     /// Only production background progress and its own idle wakeups run.
@@ -307,105 +333,112 @@ fn should_delete_retired_files_on_idle_turns_when_a_publication_was_abandoned() 
     let mut fixture = AbandonedCut::new()?;
 
     // Act: nothing writes, flushes or compacts.
-    for _ in 0..1_000 {
-        if !fixture.remote_sst.exists() {
-            break;
-        }
-        fixture.idle_turn();
-    }
+    fixture.idle_until("deleted the file", |fixture| !fixture.remote_sst.exists());
 
     // Assert
-    assert_eq!(fixture.pending_cuts(), 0, "the abandoned cut never settled");
-    assert!(
-        !fixture.remote_sst.exists(),
-        "an idle engine kept a retired object: {}",
-        fixture
-            .event_loop
-            .actors
-            .gc_actor
-            .describe_pending_deletes()
-    );
+    assert_eq!(fixture.pending_cuts(), 0);
     Ok(())
 }
 
 #[test]
 fn should_hold_one_cut_when_idle_recovery_keeps_failing() -> MidgeResult<()> {
     let _gate = cntryl_midge_core::failpoints::GateScope::enter();
-    // Arrange: more failed attempts than the registry has room for cuts.
+    // Arrange
     let mut fixture = AbandonedCut::new()?;
     fixture.down.store(true, Ordering::Release);
 
     // Act
-    let mut turns = 0;
-    while fixture.refused.load(Ordering::Acquire) < 80 && turns < 10_000 {
-        fixture.idle_turn();
+    fixture.idle_until("kept trying", |fixture| {
         assert_eq!(fixture.pending_cuts(), 1, "a failed attempt added a cut");
-        turns += 1;
-    }
-    let refused = fixture.refused.load(Ordering::Acquire);
+        fixture.refused.load(Ordering::Acquire) >= 10
+    });
     let kept_during_outage = fixture.remote_sst.exists();
     fixture.down.store(false, Ordering::Release);
-    for _ in 0..1_000 {
-        if !fixture.remote_sst.exists() {
-            break;
-        }
-        fixture.idle_turn();
-    }
+    fixture.idle_until("deleted the file", |fixture| !fixture.remote_sst.exists());
 
     // Assert
-    assert!(refused >= 80, "idle recovery stopped after {refused} tries");
     assert!(kept_during_outage, "an unsettled cut protects its files");
     assert_eq!(fixture.pending_cuts(), 0);
-    assert!(!fixture.remote_sst.exists());
     Ok(())
 }
 
 #[test]
-fn should_publish_metadata_again_when_an_outage_used_every_cut_slot() -> MidgeResult<()> {
+fn should_publish_metadata_again_when_an_outage_outlasts_every_cut_slot() -> MidgeResult<()> {
     let _gate = cntryl_midge_core::failpoints::GateScope::enter();
     // Arrange: the store refuses writes while the engine keeps retrying its
-    // file-name reservation. Each failure keeps a cut, because the store may
-    // have applied it, until no slot is left for another capture.
+    // file-name reservation, more often than there are slots for cuts. Each
+    // failure leaves a cut, because the store may have applied it.
     let mut fixture = AbandonedCut::new()?;
-    let deadline = OperationDeadline::unbounded();
     fixture.down.store(true, Ordering::Release);
-    fixture.event_loop.state.sst_names.reserved_through.clear();
-    fixture.postpone_retention();
-    let slots = 64;
-    let mut turns = 0;
-    while fixture.pending_cuts() < slots && turns < 10_000 {
-        // Skip only the one-second wait between two of those retries.
-        fixture.event_loop.state.sst_names.prefetch_retry_at = None;
-        fixture.idle_turn();
-        turns += 1;
-    }
-    // The last attempt fails too. Its success would settle every other cut.
-    fixture.event_loop.drain_metadata_mirror_within(&deadline)?;
-    let stranded = fixture.pending_cuts();
-    fixture.down.store(false, Ordering::Release);
-    fixture.event_loop.make_metadata_retention_due_for_test();
-
-    // Act: the store is back and the engine is idle.
-    for _ in 0..1_000 {
-        if fixture.pending_cuts() == 0 {
-            break;
-        }
-        fixture.idle_turn();
-    }
     let event_loop = &mut fixture.event_loop;
-    event_loop.drain_metadata_mirror_within(&deadline)?;
-    let published = event_loop
-        .start_metadata_mirror(
-            MirrorContinuation::Auxiliary {
-                context: "column-family change".into(),
-            },
-            deadline,
-        )
-        .and_then(|_| event_loop.drain_metadata_mirror_within(&deadline));
+    event_loop.state.sst_names.reserved_through.clear();
+    event_loop
+        .actors
+        .cloud_coordinator
+        .metadata_mirror
+        .retention_due = Instant::now() + Duration::from_secs(3600);
+    let started = fixture.mirrors_started();
+    let mut most_pending = 0;
+    for _ in 0..80 {
+        fixture.retry_name_reservation()?;
+        most_pending = most_pending.max(fixture.pending_cuts());
+    }
+    let attempts = fixture.mirrors_started() - started;
+    fixture.down.store(false, Ordering::Release);
+
+    // Act: the store is back.
+    fixture.retry_name_reservation()?;
 
     // Assert
-    assert_eq!(stranded, slots, "the outage did not use every slot");
-    assert!(published.is_ok(), "{stranded} cuts left: {published:?}");
-    assert_eq!(fixture.pending_cuts(), 0);
+    assert_eq!(attempts, 80, "an attempt was refused before the store");
+    // The last failed cut, and the one being captured on top of it.
+    assert_eq!(most_pending, 2, "failed attempts kept superseded cuts");
+    assert_eq!(
+        fixture.pending_cuts(),
+        0,
+        "the store works, but nothing published"
+    );
+    Ok(())
+}
+
+#[test]
+fn should_back_off_when_an_abandoned_cut_cannot_be_published() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: a failed attempt can leave an object behind, so an idle engine
+    // must not retry at a fixed short interval for a whole outage.
+    let mut fixture = AbandonedCut::new()?;
+    fixture.down.store(true, Ordering::Release);
+    let interval = Duration::from_secs(30);
+    fixture
+        .event_loop
+        .actors
+        .cloud_coordinator
+        .metadata_mirror
+        .retention_interval = interval;
+
+    // Act
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        let event_loop = &mut fixture.event_loop;
+        event_loop.make_metadata_retention_due_for_test();
+        let before = Instant::now();
+        event_loop.schedule_metadata_retention_if_due();
+        let due = event_loop
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .retention_due;
+        waits.push((due - Instant::now(), due - before));
+        event_loop.drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+    }
+
+    // Assert: each exact delay lies between the two measurements around it.
+    let expected = [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs);
+    for ((at_most, at_least), expected) in waits.iter().zip(expected) {
+        assert!(
+            *at_most <= expected && expected <= *at_least,
+            "expected {expected:?} within {waits:?}"
+        );
+    }
     Ok(())
 }

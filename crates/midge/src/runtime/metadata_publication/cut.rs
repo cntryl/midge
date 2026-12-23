@@ -402,6 +402,7 @@ impl MetadataPublicationLock {
         let _local = self.lock_for(deadline.remaining()).ok_or_else(|| {
             MidgeError::Timeout("metadata cut capture waits for local turn".into())
         })?;
+        self.release_superseded_cuts();
         if cntryl_midge_durability::metadata::format::is_format_10(fs.as_ref())? {
             let captured = crate::runtime::hybrid_persistence::capture_selected_format10_closure(
                 fs.as_ref(),
@@ -552,13 +553,35 @@ impl MetadataPublicationLock {
         self.cuts.lock().pending.len()
     }
 
+    /// Release every abandoned cut that a newer pending cut covers.
+    ///
+    /// An abandoned cut's publication ended without a known outcome and nothing
+    /// will publish it again. The newer cut stays pending in any case, so it
+    /// keeps all protection until selected metadata covers both. Without this,
+    /// each failure during an outage would hold a slot and memory for good.
+    fn release_superseded_cuts(&self) {
+        let mut registry = self.cuts.lock();
+        let Some(newest) = registry
+            .pending
+            .last_key_value()
+            .map(|(_, cut)| cut.clone())
+        else {
+            return;
+        };
+        registry
+            .pending
+            .retain(|_, cut| Arc::strong_count(cut) > 1 || !newest.proof.covers(&cut.proof));
+        registry.owned.retain(|cut| cut.strong_count() > 0);
+        prune_intent_receipts(&mut registry, &newest.publication_intents);
+    }
+
     /// The newest pending cut, once no publication owns it any more.
     ///
-    /// Its publication ended without a known outcome, so the cut stays pending
-    /// until a selected cut covers it. Publishing this same cut again settles
-    /// it together with every older one, which it covers. That needs no free
-    /// capture slot, and cannot select anything the first attempt could not.
+    /// It stays pending until selected metadata covers it. Publishing this same
+    /// cut again settles it together with every older one, needs no new capture,
+    /// and selects only state that was already due for publication.
     pub(crate) fn abandoned_cut(&self) -> Option<Arc<CapturedMetadataCut>> {
+        self.release_superseded_cuts();
         let registry = self.cuts.lock();
         let (_, newest) = registry.pending.last_key_value()?;
         (Arc::strong_count(newest) == 1).then(|| Arc::clone(newest))

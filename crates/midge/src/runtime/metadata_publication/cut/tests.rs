@@ -268,3 +268,34 @@ fn should_bound_cut_witness_storage_before_decoding_announced_members() {
     assert_eq!(accepted.covers.len(), 63);
     accepted.validate(&bodies).unwrap();
 }
+
+#[test]
+fn should_keep_an_older_cut_when_its_publication_still_owns_it() {
+    // Arrange: the first and last publications ended without a known outcome;
+    // the middle one is still running and may yet be selected.
+    let directory = tempfile::tempdir().unwrap();
+    let fs = cntryl_midge_core::io::real::test_root(directory.path());
+    cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, directory.path())
+        .unwrap();
+    ManifestPersistence::save_with_fs(&fs, &Manifest::default()).unwrap();
+    let lock = MetadataPublicationLock::default();
+    let deadline = OperationDeadline::unbounded();
+    let capture = || lock.capture_control_cut(&fs, 1, &deadline).unwrap();
+    drop(capture());
+    let running = capture();
+    let newest = capture();
+    let while_newest_runs = lock.abandoned_cut().map(|cut| cut.cut_ordinal());
+    drop(newest);
+
+    // Act
+    let abandoned = lock.abandoned_cut().map(|cut| cut.cut_ordinal());
+
+    // Assert
+    let pending = lock.cuts.lock().pending.keys().copied().collect::<Vec<_>>();
+    assert_eq!(
+        while_newest_runs, None,
+        "a running publication is not idle work"
+    );
+    assert_eq!(abandoned, Some(3));
+    assert_eq!(pending, vec![running.cut_ordinal(), 3]);
+}

@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+/// First wait before looking again at work that could not finish this turn.
+pub(super) const RECHECK_DELAY: Duration = Duration::from_secs(1);
+
 impl EventLoop {
     pub(in crate::runtime::event_loop) fn metadata_retention_timeout(&self) -> Option<Duration> {
         if self
@@ -36,29 +39,38 @@ impl EventLoop {
         if self.metadata_retention_timeout() != Some(Duration::ZERO) {
             return;
         }
-        // A pending cut stops all collection and deletion, and holds a capture
-        // slot. While one is unsettled, look again soon.
+        // A pending cut stops all collection and deletion. If its publication
+        // was abandoned, this turn publishes it again. If one still owns it,
+        // leave it alone and look again soon.
         let lock = &self.publication.metadata_publication_lock;
         let unsettled = lock.pending_captures() != 0;
-        let owned = unsettled && lock.abandoned_cut().is_none();
-        let mut retry_soon = unsettled;
-        if !owned {
+        let abandoned = unsettled && lock.abandoned_cut().is_some();
+        let mut started = false;
+        if abandoned || !unsettled {
             let deadline = self.event_loop_cloud_deadline();
-            let continuation = if unsettled {
+            let continuation = if abandoned {
                 MirrorContinuation::Retention
             } else {
                 self.periodic_retention_continuation()
             };
-            if let Err(error) = self.start_metadata_mirror(continuation, deadline) {
-                tracing::debug!(%error, "cloud metadata retention remains scheduled");
-                retry_soon = true;
+            match self.start_metadata_mirror(continuation, deadline) {
+                Ok(_) => started = true,
+                Err(error) => {
+                    tracing::debug!(%error, "cloud metadata retention remains scheduled");
+                }
             }
         }
         let pipeline = &mut self.actors.cloud_coordinator.metadata_mirror;
-        let delay = if retry_soon {
-            pipeline.retention_interval.min(Duration::from_secs(1))
+        let interval = pipeline.retention_interval;
+        let delay = if !started {
+            RECHECK_DELAY.min(interval)
+        } else if abandoned {
+            let delay = pipeline.settle_delay.min(interval);
+            pipeline.settle_delay = delay.saturating_mul(2);
+            delay
         } else {
-            pipeline.retention_interval
+            pipeline.settle_delay = RECHECK_DELAY;
+            interval
         };
         pipeline.retention_due = Instant::now() + delay;
     }
