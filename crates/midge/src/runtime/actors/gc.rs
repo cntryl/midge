@@ -409,6 +409,20 @@ impl GcActor {
     /// Retry files retained by a previous GC pass. A still-pinned file is
     /// requeued by `delete_ssts`; no restart is required after the last pin is
     /// released.
+    /// What still holds back deletion of retired SSTs.
+    #[cfg(test)]
+    pub(crate) fn describe_pending_deletes(&self) -> String {
+        format!(
+            "queued={:?}, failed={:?}, inflight={:?}, unconfirmed={}, manifest_reclamation={}, captures={}",
+            self.pending_obsolete,
+            self.failed_cloud_deletes.lock(),
+            self.inflight_sst_deletes.lock(),
+            self.completed_sst_deletes.lock().len(),
+            self.has_manifest_reclamation(),
+            self.publication_lock.pending_captures(),
+        )
+    }
+
     pub fn retry_pending(
         &mut self,
         state: &mut RuntimeState,

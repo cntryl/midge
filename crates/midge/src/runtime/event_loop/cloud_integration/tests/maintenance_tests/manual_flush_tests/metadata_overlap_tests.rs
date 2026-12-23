@@ -199,13 +199,16 @@ impl Fixture {
             Duration::from_secs(5),
         ));
         let lease = Arc::new(
-            cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed(
+            // Nothing renews this lease, and its expiry is not under test.
+            cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
                 cntryl_midge_durability::lease::CloudLeaseConfig {
                     bucket: "test".into(),
                     prefix: "overlap".into(),
                 },
-                original.state.db_path.clone(),
                 Arc::clone(&metadata),
+                Duration::from_secs(1),
+                Duration::from_hours(1),
+                cntryl_midge_durability::lease::LeaseClock::default(),
             ),
         );
         let guard = Arc::clone(&lease)
@@ -989,6 +992,11 @@ fn drive_held_publication(
         fixture.progress();
         if flush_result.is_none() {
             if let Ok(receipt) = observed.try_recv() {
+                assert!(
+                    matches!(&receipt.result, Ok(RuntimeResponse::Ok { .. })),
+                    "the later flush failed: {:?}",
+                    receipt.result
+                );
                 flush_result = Some(ObservedFlush {
                     receipt,
                     observed_at: Instant::now(),
