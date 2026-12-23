@@ -29,6 +29,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Starting a child process while Midge releases a filesystem lock no longer
   keeps that lock held. A lease renewal that met such a lock counted as a lost
   lease and stopped the writer (#1297).
+- A read that fails while a streamed SST upload is being verified is reported as
+  `Internal`. It was reported as `Corruption`, although nothing showed that the
+  stored bytes were wrong. An object that is gone, replaced or different is still
+  reported as `Corruption` (#1291).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
 

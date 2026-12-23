@@ -174,12 +174,20 @@ impl HybridStorage {
                     MidgeError::Timeout(format!("streamed object range verification: {error}"))
                 })?
                 .map_err(|error| {
-                    if error.is_timeout() {
-                        MidgeError::Timeout(error.to_string())
-                    } else {
-                        MidgeError::Corruption(format!(
-                            "streamed object range verification failed: {error}"
-                        ))
+                    use crate::StorageErrorKind as Kind;
+                    let reason = format!("streamed object range verification failed: {error}");
+                    match error.kind() {
+                        Kind::Timeout => MidgeError::Timeout(reason),
+                        // The object is gone, replaced, or holds other bytes.
+                        Kind::NotFound | Kind::PreconditionFailed | Kind::Corruption => {
+                            MidgeError::Corruption(reason)
+                        }
+                        // The read failed, which says nothing about the bytes.
+                        Kind::Unauthorized
+                        | Kind::Transport
+                        | Kind::Protocol
+                        | Kind::Io
+                        | Kind::ResourceLimit => MidgeError::Internal(reason),
                     }
                 })?;
             if actual != expected {
