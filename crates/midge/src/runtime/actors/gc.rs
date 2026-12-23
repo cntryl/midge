@@ -117,9 +117,9 @@ impl GcActor {
     #[cfg(test)]
     pub(crate) fn retry_delays(&self) -> (Duration, Duration, Duration) {
         (
-            self.retired_wal_retry.configured_delay(),
-            self.manifest_reclamation_retry.configured_delay(),
-            self.failed_delete_retry.configured_delay(),
+            self.retired_wal_retry.delay(),
+            self.manifest_reclamation_retry.delay(),
+            self.failed_delete_retry.delay(),
         )
     }
 

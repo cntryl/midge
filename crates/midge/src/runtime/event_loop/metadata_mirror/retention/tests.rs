@@ -265,7 +265,7 @@ impl AbandonedCut {
     /// One retry of the first-use file-name reservation, run to its end. Only
     /// the wait between two retries is skipped.
     fn retry_name_reservation(&mut self) -> MidgeResult<()> {
-        self.event_loop.state.sst_names.prefetch_retry_at = None;
+        self.event_loop.state.sst_names.reservation_retry.mark_due();
         self.event_loop.background_progress(None);
         self.event_loop
             .drain_metadata_mirror_within(&OperationDeadline::unbounded())
@@ -443,23 +443,88 @@ fn should_back_off_when_an_abandoned_cut_cannot_be_published() -> MidgeResult<()
     Ok(())
 }
 
+/// Time that moves only when the test says so.
+struct ManualClock(std::sync::Mutex<Instant>);
+
+impl crate::runtime::retry_schedule::RetryClock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl ManualClock {
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl AbandonedCut {
+    /// Drop every reserved name, and pace later reservations by the result.
+    fn without_reserved_names(&mut self) -> Arc<ManualClock> {
+        let clock = Arc::new(ManualClock(std::sync::Mutex::new(Instant::now())));
+        let names = &mut self.event_loop.state.sst_names;
+        names.reserved_through.clear();
+        names.reservation_retry = crate::runtime::retry_schedule::RetrySchedule::with_clock(
+            Duration::from_secs(1),
+            clock.clone(),
+        );
+        clock
+    }
+
+    /// One turn with every queued flush due. Returns the publications started.
+    fn flush_turn(&mut self) -> MidgeResult<u64> {
+        self.flush_turn_with(EventLoop::schedule_next_flush_worker)
+    }
+
+    fn flush_turn_with(&mut self, schedule: fn(&mut EventLoop)) -> MidgeResult<u64> {
+        let before = self.mirrors_started();
+        self.event_loop.state.make_immutable_flush_retry_due(0);
+        schedule(&mut self.event_loop);
+        self.event_loop
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+        Ok(self.mirrors_started() - before)
+    }
+
+    fn freeze_row(&mut self) -> MidgeResult<()> {
+        let state = &mut self.event_loop.state;
+        let sequence = state.sequence + 1;
+        state.sequence = sequence;
+        state.applied_sequence = sequence;
+        let family = state.get_cf(0).expect("default family");
+        family
+            .memtable
+            .put_with_seq(b"key".to_vec(), b"value".to_vec(), sequence, None)?;
+        self.event_loop.freeze_active_memtable(0)?;
+        Ok(())
+    }
+
+    fn queued_flushes(&self) -> usize {
+        let family = self.event_loop.state.get_cf(0).expect("default family");
+        family.immutable_flushes.len()
+    }
+}
+
 #[test]
 fn should_back_off_when_idle_name_reservations_keep_failing() -> MidgeResult<()> {
     let _gate = cntryl_midge_core::failpoints::GateScope::enter();
     // Arrange
     let mut fixture = AbandonedCut::new()?;
-    let reserve = |fixture: &mut AbandonedCut| -> MidgeResult<Option<(Duration, Duration)>> {
+    let clock = fixture.without_reserved_names();
+    let reserve = |fixture: &mut AbandonedCut| -> MidgeResult<Option<Duration>> {
         // An empty reservation makes the first-use step due again.
         let names = &mut fixture.event_loop.state.sst_names;
         names.reserved_through.clear();
-        names.prefetch_retry_at = None;
-        let before = Instant::now();
+        clock.advance(names.reservation_retry.remaining().unwrap_or_default());
         fixture.event_loop.prefetch_flush_sst_names_if_due();
         fixture
             .event_loop
             .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
-        let retry_at = fixture.event_loop.state.sst_names.prefetch_retry_at;
-        Ok(retry_at.map(|at| (at - Instant::now(), at - before)))
+        Ok(fixture
+            .event_loop
+            .state
+            .sst_names
+            .reservation_retry
+            .remaining())
     };
 
     // Act: a long outage, a recovery, and another outage.
@@ -469,19 +534,137 @@ fn should_back_off_when_idle_name_reservations_keep_failing() -> MidgeResult<()>
         waits.push(reserve(&mut fixture)?);
     }
     fixture.down.store(false, Ordering::Release);
-    let recovered = reserve(&mut fixture)?;
+    waits.push(reserve(&mut fixture)?);
     fixture.down.store(true, Ordering::Release);
     waits.push(reserve(&mut fixture)?);
 
-    // Assert: each exact delay lies between the two measurements around it.
-    assert_eq!(recovered, None);
-    let expected = [1, 2, 4, 8, 16, 30, 30, 1].map(Duration::from_secs);
-    for (wait, expected) in waits.iter().zip(expected) {
-        let (at_most, at_least) = wait.expect("a failed reservation is retried");
-        assert!(
-            at_most <= expected && expected <= at_least,
-            "expected {expected:?} within {waits:?}"
-        );
+    // Assert
+    let expected = [1, 2, 4, 8, 16, 30, 30, 0, 1];
+    assert_eq!(
+        waits
+            .iter()
+            .map(|wait| wait.map_or(0, |wait| wait.as_secs()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn should_publish_less_often_when_a_flush_cannot_reserve_its_name() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: a queued flush needs a name, and the store refuses writes.
+    let mut fixture = AbandonedCut::new()?;
+    let clock = fixture.without_reserved_names();
+    fixture.freeze_row()?;
+    fixture.down.store(true, Ordering::Release);
+
+    // Act: two minutes in which the flush is due once a second.
+    let mut published_at = Vec::new();
+    for second in 0..120 {
+        for _ in 0..fixture.flush_turn()? {
+            published_at.push(second);
+        }
+        clock.advance(Duration::from_secs(1));
     }
+    let retained = fixture.queued_flushes();
+    fixture.down.store(false, Ordering::Release);
+    let mut waited = 0;
+    while fixture.flush_turn()? == 0 {
+        waited += 1;
+        clock.advance(Duration::from_secs(1));
+    }
+
+    // Assert: 1, 2, 4 and 8 seconds apart, then every 10.
+    let expected: Vec<_> = [0, 1, 3, 7]
+        .into_iter()
+        .chain((15..120).step_by(10))
+        .collect();
+    assert_eq!(published_at, expected);
+    assert_eq!(retained, 1, "the flush stays queued");
+    assert!(waited < 10, "resumed after {waited} seconds");
+    assert!(fixture
+        .event_loop
+        .state
+        .sst_names
+        .reserved_through
+        .contains_key(&0));
+    Ok(())
+}
+
+#[test]
+fn should_not_space_out_reservations_when_a_caller_waits_for_the_flush() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: the last reservation failed a moment ago.
+    let mut fixture = AbandonedCut::new()?;
+    let _clock = fixture.without_reserved_names();
+    fixture.freeze_row()?;
+    fixture.down.store(true, Ordering::Release);
+    fixture.flush_turn()?;
+    fixture.down.store(false, Ordering::Release);
+    let unattended = fixture.flush_turn()?;
+
+    // Act
+    fixture
+        .event_loop
+        .publication
+        .flush_barrier_waiters
+        .entry(0)
+        .or_default()
+        .push(crate::runtime::event_loop::flush::FlushBarrierWaiter {
+            request_id: 93_014,
+            frontier: fixture.event_loop.state.sequence,
+        });
+    let with_caller = fixture.flush_turn()?;
+
+    // Assert
+    assert_eq!((unattended, with_caller), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn should_not_space_out_reservations_when_shutdown_drains_the_flush() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: the last reservation failed a moment ago.
+    let mut fixture = AbandonedCut::new()?;
+    let _clock = fixture.without_reserved_names();
+    fixture.freeze_row()?;
+    fixture.down.store(true, Ordering::Release);
+    fixture.flush_turn()?;
+    fixture.down.store(false, Ordering::Release);
+    let running = fixture.flush_turn()?;
+
+    // Act
+    let draining =
+        fixture.flush_turn_with(EventLoop::schedule_next_flush_worker_during_shutdown)?;
+
+    // Assert
+    assert_eq!((running, draining), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn should_start_a_flush_when_its_name_was_reserved_before_the_outage() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: this family has reserved names, and a later reservation failed.
+    let mut fixture = AbandonedCut::new()?;
+    let _clock = fixture.without_reserved_names();
+    fixture.event_loop.prefetch_flush_sst_names_if_due();
+    fixture
+        .event_loop
+        .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+    fixture.freeze_row()?;
+    fixture.event_loop.state.sst_names.reservation_failed();
+
+    // Act
+    fixture.event_loop.schedule_next_flush_worker();
+
+    // Assert
+    let family = fixture.event_loop.state.get_cf(0).expect("default family");
+    let named = family
+        .immutable_flushes
+        .first()
+        .is_none_or(|flush| flush.sst_name.is_some());
+    assert!(named, "the flush waits for a reservation it does not need");
     Ok(())
 }

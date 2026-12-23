@@ -152,7 +152,7 @@ impl UploadBacklog {
 
     #[cfg(test)]
     pub(crate) fn retry_delay(&self) -> Duration {
-        self.retry.configured_delay()
+        self.retry.delay()
     }
 }
 

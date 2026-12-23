@@ -51,6 +51,13 @@ impl RetrySchedule {
         self.defer();
     }
 
+    /// Forget earlier failures: nothing is scheduled, and the next failure
+    /// waits for `delay`.
+    pub(crate) fn reset(&mut self, delay: Duration) {
+        self.at = None;
+        self.delay = delay;
+    }
+
     pub(crate) fn mark_due(&mut self) {
         self.at = Some(self.clock.now());
     }
@@ -76,8 +83,7 @@ impl RetrySchedule {
             .map(|at| at.saturating_duration_since(self.clock.now()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn configured_delay(&self) -> Duration {
+    pub(crate) fn delay(&self) -> Duration {
         self.delay
     }
 }

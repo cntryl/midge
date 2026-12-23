@@ -30,6 +30,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   manifest upload whose object is missing now reports the store's failure
   instead of `Corruption`, and the text of a `Fenced` error no longer always
   says that the writer epoch is stale (#1315).
+- A queued flush that cannot reserve its file name during a cloud outage no
+  longer uploads a full copy of the metadata every second. The wait between
+  tries now doubles from 1 second to 10 seconds, and is shared by all column
+  families. `flush_cf` and shutdown still try without that wait. After an
+  outage, a background flush can start up to 10 seconds later than before
+  (#1314).
 - A failed cloud write or a `compact_all` timeout during a compaction no longer
   stops all compaction until reopen. Before, L0 files built up after such a
   failure and writes ended in a permanent `WriteStall`. The interrupted

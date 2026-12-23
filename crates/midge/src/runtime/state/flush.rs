@@ -163,6 +163,14 @@ impl RuntimeState {
         Some(delay)
     }
 
+    /// Leave a flush that cannot start yet queued, without counting a failure.
+    pub(crate) fn defer_flush_for(&mut self, flush_id: u64, wait: Duration) {
+        if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
+            flush.phase = ImmutableFlushPhase::RetryPending;
+            flush.retry.defer_for(wait.min(MAX_FLUSH_RETRY_BACKOFF));
+        }
+    }
+
     pub(crate) fn defer_flush_until_staging_available(&mut self, flush_id: u64, bytes: u64) {
         if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
             flush.waiting_for_staging = Some(bytes);
