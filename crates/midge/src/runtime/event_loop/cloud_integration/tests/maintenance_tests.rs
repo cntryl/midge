@@ -113,6 +113,7 @@ fn complete_compaction(el: &mut EventLoop, worker: &crossbeam::channel::Receiver
     let completion = receive_owned_compaction_completion(el, worker, deadline);
     let (_tx, rx) = crossbeam::channel::unbounded();
     el.handle_runtime_msg(completion, &rx);
+    crate::runtime::event_loop::tests::admit_deferred_publication(el);
 }
 
 fn complete_compaction_publication(el: &mut EventLoop) {
@@ -129,6 +130,7 @@ fn complete_compaction_publication(el: &mut EventLoop) {
             completion.result.as_ref().err()
         );
         CompactionCoordinator::handle_publication_completion(el, completion);
+        crate::runtime::event_loop::tests::admit_deferred_publication(el);
     }
 }
 

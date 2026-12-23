@@ -131,6 +131,7 @@ fn dispatch_generation(fixture: &mut BudgetFixture, receipt: &mut GenerationRece
         .take()
         .expect("dispatch each genuine receipt once");
     fixture.el.handle_runtime_msg(message, &messages);
+    crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
 }
 
 fn join_manual(

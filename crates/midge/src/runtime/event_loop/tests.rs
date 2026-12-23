@@ -1,3 +1,4 @@
+use super::compaction::CompactionCoordinator;
 use super::*;
 use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::TestRuntimeMsg;
@@ -36,6 +37,20 @@ pub(super) fn wait_for_owned_compaction_ticket(el: &EventLoop, deadline: Instant
             "owned compaction ticket did not settle"
         );
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+/// Wait until the publication worker has the phase that was just submitted.
+///
+/// A delete worker can have the metadata lock at that moment. The event loop
+/// then tries the capture again on a later turn, which a fixture that steps the
+/// publication by hand does not run.
+pub(super) fn admit_deferred_publication(el: &mut EventLoop) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while CompactionCoordinator::has_pending_capture(el) {
+        assert!(Instant::now() < deadline, "the capture was never admitted");
+        std::thread::sleep(Duration::from_millis(1));
+        CompactionCoordinator::retry_pending_publication(el);
     }
 }
 

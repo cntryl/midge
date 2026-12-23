@@ -512,6 +512,7 @@ impl BudgetFixture {
         }
         let (_, messages) = crossbeam::channel::unbounded();
         self.el.handle_runtime_msg(completion, &messages);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut self.el);
     }
 
     fn complete_actual_phase(&mut self, next_hold: Option<MetadataHold>) -> PhaseEvidence {
@@ -533,6 +534,7 @@ impl BudgetFixture {
             self.backend.arm(hold.phase, hold.until);
         }
         CompactionCoordinator::handle_publication_completion(&mut self.el, completion);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut self.el);
         // A failed publication is kept and finishes in the background, which
         // clears its intent. Hold it until `finish_publication`.
         self.retry_phase_in(Duration::from_hours(1));

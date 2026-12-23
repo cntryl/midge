@@ -151,6 +151,13 @@ fn should_give_ready_compaction_a_turn_before_continuing_flushes(
     let completion = receive_owned_compaction_completion(&el, &worker_rx, completion_deadline);
     let (_request_tx, request_rx) = crossbeam::channel::unbounded();
     el.handle_runtime_msg(completion, &request_rx);
+    // Its input deletion can have the metadata lock when the last phase needs
+    // it. The publication then goes on in a later turn.
+    while el.publication.compaction_publication.is_active() {
+        assert!(Instant::now() < completion_deadline);
+        super::super::compaction::CompactionCoordinator::drain_publish_results(&mut el);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drain_prune_completion_for_test(&mut el);
 
     // Assert
