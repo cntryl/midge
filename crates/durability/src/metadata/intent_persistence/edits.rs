@@ -78,8 +78,7 @@ fn replay(
         bytes,
         ..IntentState::default()
     };
-    while let Some(frame) = codec::tail_frame_len(&state.bytes[state.valid_bytes..], codec::INTENT)?
-    {
+    while let Some(frame) = codec::tail_frame_len(&state.bytes, state.valid_bytes, codec::INTENT)? {
         if let Some(scope) = scope {
             scope.check("intent edit replay")?;
         }
@@ -588,6 +587,198 @@ mod tests {
                 assert_eq!(std::fs::read(&log.path)?, bytes);
             }
         }
+        Ok(())
+    }
+
+    /// Saves until the log ends near the end of its first page, then dies
+    /// between the next save's append and its sync. Power loss keeps the new
+    /// length and every page except `lost_page`. Returns the restarted load
+    /// and the intents whose save was acknowledged.
+    fn load_after_power_loss_dropped_page_of_unsynced_append(
+        lost_page: usize,
+    ) -> MidgeResult<(MidgeResult<Vec<IntentLogEntry>>, usize)> {
+        use cntryl_midge_core::simulation::crash_fs::{CrashDevice, Subject};
+        let device = CrashDevice::new();
+        let fs: Arc<dyn Fs> = Arc::new(device.fs());
+        let path = FsPath::new(super::super::IntentPersistence::INTENT_FILE);
+        let mut intents = Vec::new();
+        loop {
+            intents.push(entry(intents.len() as u64 + 1));
+            save(&fs, &intents)?;
+            if fs.metadata(&path).map_err(FsError::into_midge)?.len > 4096 - 256 {
+                break;
+            }
+        }
+        let durable = intents.len();
+        intents.extend((10_000..10_200).map(entry));
+        // The same append as `save_locked`, without the sync that follows it.
+        let encoded = encode_edit(&read_state(&fs)?, &intents)?;
+        let mut file = fs
+            .open(
+                &path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: true,
+                    create_new: false,
+                    truncate: false,
+                },
+            )
+            .map_err(FsError::into_midge)?;
+        file.append(bytes::Bytes::from(encoded))
+            .map_err(FsError::into_midge)?;
+        device.process_crash();
+        drop(file);
+        let mut lost = 0;
+        device.power_loss_with(|decision| match &decision.subject {
+            Subject::Page { page, .. } if *page == lost_page => {
+                lost += 1;
+                0
+            }
+            _ => decision.options - 1,
+        });
+        assert_eq!(lost, 1, "the append must reach page {lost_page}");
+        let restarted: Arc<dyn Fs> = Arc::new(device.fs());
+        Ok((strict_load(&restarted), durable))
+    }
+
+    #[test]
+    fn should_load_durable_intents_when_power_loss_drops_a_later_page_of_an_unsynced_save(
+    ) -> MidgeResult<()> {
+        // Arrange and act
+        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(1)?;
+
+        // Assert
+        let loaded = loaded.expect("the interrupted save is a torn tail");
+        assert_eq!(loaded.len(), durable);
+        Ok(())
+    }
+
+    #[test]
+    fn should_load_durable_intents_when_power_loss_drops_the_first_page_of_an_unsynced_save(
+    ) -> MidgeResult<()> {
+        // Arrange and act
+        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(0)?;
+
+        // Assert
+        let loaded = loaded.expect("the interrupted save is a torn tail");
+        assert_eq!(loaded.len(), durable);
+        Ok(())
+    }
+
+    /// A log of two acknowledged frames, then the full bytes of a third append
+    /// that spans three pages.
+    fn log_with_wide_final_append() -> MidgeResult<(Log, Vec<u8>)> {
+        let mut log = log_with_edits(2)?;
+        let intents = (1..=400).map(entry).collect::<Vec<_>>();
+        save(&log.fs, &intents)?;
+        let bytes = std::fs::read(&log.path)?;
+        assert!(bytes.len() > 2 * 4096, "len={}", bytes.len());
+        log.starts.push(bytes.len());
+        Ok((log, bytes))
+    }
+
+    #[test]
+    fn should_keep_prefix_and_accept_a_save_when_the_final_append_lost_any_page() -> MidgeResult<()>
+    {
+        // Arrange: each page of the final append in turn, clipped to the append.
+        let (log, bytes) = log_with_wide_final_append()?;
+        let start = log.starts[2];
+        for page in 0..=bytes.len() / 4096 {
+            let mut torn = bytes.clone();
+            let end = ((page + 1) * 4096).min(bytes.len());
+            torn[(page * 4096).max(start)..end].fill(0);
+            std::fs::write(&log.path, &torn)?;
+
+            // Act
+            let loaded = strict_load(&log.fs)?;
+            save(&log.fs, &[entry(1), entry(2), entry(3)])?;
+            let repaired = strict_load(&log.fs)?;
+
+            // Assert
+            assert_eq!(loaded.len(), 2, "page={page}");
+            assert_eq!(repaired.len(), 3, "page={page}");
+            let kept = std::fs::read(&log.path)?;
+            assert_eq!(kept[..start], bytes[..start], "page={page}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn should_fail_when_a_bad_final_frame_has_no_unwritten_page() -> MidgeResult<()> {
+        // Arrange: a flipped payload byte, a zero run that stops before the page
+        // boundary, one that starts after it, and a missing page behind a
+        // damaged length field.
+        let (log, bytes) = log_with_wide_final_append()?;
+        let length = log.starts[2] + 9;
+        let damage: [&dyn Fn(&mut Vec<u8>); 4] = [
+            &|bytes| bytes[5000] ^= 1,
+            &|bytes| bytes[4096..8191].fill(0),
+            &|bytes| bytes[4097..8192].fill(0),
+            &|bytes| {
+                bytes[4096..8192].fill(0);
+                let short = u32::try_from(bytes.len() - length - 9).unwrap();
+                bytes[length..length + 4].copy_from_slice(&short.to_le_bytes());
+            },
+        ];
+        for (case, damage) in damage.into_iter().enumerate() {
+            let mut damaged = bytes.clone();
+            damage(&mut damaged);
+            std::fs::write(&log.path, &damaged)?;
+
+            // Act
+            let loaded = strict_load(&log.fs);
+            let saved = save(&log.fs, &[entry(1), entry(9)]);
+
+            // Assert: the frame may be acknowledged, so nothing is dropped.
+            assert!(loaded.is_err(), "case={case} {loaded:?}");
+            assert!(saved.is_err(), "case={case}");
+            assert_eq!(std::fs::read(&log.path)?, damaged, "case={case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn should_fail_when_a_verified_frame_follows_an_unwritten_page() -> MidgeResult<()> {
+        // Arrange: a later save completed, so the page was durable once.
+        let (log, _) = log_with_wide_final_append()?;
+        save(&log.fs, &[entry(1)])?;
+        let bytes = std::fs::read(&log.path)?;
+        for hole in [log.starts[2]..4096, 4096..8192] {
+            let mut damaged = bytes.clone();
+            damaged[hole.clone()].fill(0);
+            std::fs::write(&log.path, &damaged)?;
+
+            // Act
+            let loaded = strict_load(&log.fs);
+            let saved = save(&log.fs, &[entry(1), entry(9)]);
+
+            // Assert
+            assert!(loaded.is_err(), "hole={hole:?} {loaded:?}");
+            assert!(saved.is_err(), "hole={hole:?}");
+            assert_eq!(std::fs::read(&log.path)?, damaged, "hole={hole:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn should_reject_upgrade_when_the_final_append_lost_a_page() -> MidgeResult<()> {
+        // Arrange
+        let (log, mut bytes) = log_with_wide_final_append()?;
+        bytes[4096..8192].fill(0);
+        std::fs::write(&log.path, &bytes)?;
+        let scope = cntryl_midge_core::common::DeadlineScope::new(
+            cntryl_midge_core::common::OperationDeadline::from_budget(
+                std::time::Duration::from_secs(5),
+            ),
+        );
+
+        // Act
+        let recovery = strict_load(&log.fs);
+        let upgrade = super::super::IntentPersistence::decode_for_upgrade(bytes.into(), &scope);
+
+        // Assert
+        assert_eq!(recovery?.len(), 2);
+        assert!(matches!(upgrade, Err(MidgeError::Corruption(_))));
         Ok(())
     }
 }

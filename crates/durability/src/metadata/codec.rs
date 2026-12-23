@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 const MAGIC: &[u8; 8] = b"MDGEMD09";
-const HEADER_BYTES: usize = 13;
+pub(crate) const HEADER_BYTES: usize = 13;
 const CHECKSUM_BYTES: usize = 4;
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 mod framing;
@@ -62,21 +62,31 @@ pub(crate) fn frame_len(bytes: &[u8]) -> MidgeResult<Option<usize>> {
     Ok((bytes.len() >= extent).then_some(extent))
 }
 
-/// Frame extent at the end of an append-only log's verified prefix, or `None`
-/// for a torn final append. A torn append is the only unacknowledged state, so
-/// the bytes after the verified prefix are classified:
+/// Page size at which unsynced appended data reaches the device.
+const WRITEBACK_PAGE_BYTES: usize = 4096;
+
+/// Extent of the frame of `kind` at `start`, the end of the verified prefix of
+/// an append-only `log`, or `None` for a torn final append. A torn append is
+/// the only unacknowledged state, so the bytes from `start` are classified:
 /// an all-zero remainder (an unsynced append that persisted its length but not
-/// its bytes) is torn; a frame whose announced extent overruns the end is
+/// its bytes) is torn; a final append with an unwritten page is torn (see
+/// [`final_append_lost_a_page`]); a frame whose announced extent overruns the end is
 /// corruption if a complete, checksum-valid frame of `kind` sits inside the
 /// bytes it would swallow (durable history follows), or if the frame verifies
 /// when its length is corrected to run exactly to the end (only the length
 /// field is damaged). Otherwise it is a torn append. A multi-field damage to a
 /// final frame remains indistinguishable from a torn append.
-pub(crate) fn tail_frame_len(bytes: &[u8], kind: u8) -> MidgeResult<Option<usize>> {
+pub(crate) fn tail_frame_len(log: &[u8], start: usize, kind: u8) -> MidgeResult<Option<usize>> {
+    let bytes = &log[start..];
     if bytes.iter().all(|byte| *byte == 0) {
         return Ok(None);
     }
-    let extent = frame_len(bytes)?;
+    let extent = frame_len(bytes);
+    let verified = matches!(extent, Ok(Some(extent)) if frame_crc_valid(&bytes[..extent]));
+    if !verified && final_append_lost_a_page(log, start, kind) {
+        return Ok(None);
+    }
+    let extent = extent?;
     if extent.is_none()
         && (contains_complete_frame(&bytes[1..], kind) || frame_runs_to_end(bytes, kind))
     {
@@ -85,6 +95,47 @@ pub(crate) fn tail_frame_len(bytes: &[u8], kind: u8) -> MidgeResult<Option<usize
         ));
     }
     Ok(extent)
+}
+
+/// Whether the bytes from `start` to the end of `log` are one unsynced append
+/// of `kind` of which writeback never persisted some page.
+///
+/// Writeback is per page, so an append that crosses a page boundary can reach
+/// the device without one of its pages, which then reads as zeros up to the
+/// page boundary or the end of the file. The append is one frame that ends the
+/// file, so its header is known: every written page must agree with it. A
+/// verified frame further on proves that a later sync completed, so the zeros
+/// are damage. A zero run that stops inside a page is damage too.
+fn final_append_lost_a_page(log: &[u8], start: usize, kind: u8) -> bool {
+    let append = &log[start..];
+    let Some(Ok(length)) = append
+        .len()
+        .checked_sub(HEADER_BYTES + CHECKSUM_BYTES)
+        .map(u32::try_from)
+    else {
+        return false;
+    };
+    let mut header = [0_u8; HEADER_BYTES];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[MAGIC.len()] = kind;
+    header[MAGIC.len() + 1..].copy_from_slice(&length.to_le_bytes());
+
+    let mut lost = false;
+    let mut from = 0;
+    while from < append.len() {
+        let page_end = ((start + from) / WRITEBACK_PAGE_BYTES + 1) * WRITEBACK_PAGE_BYTES;
+        let to = (page_end - start).min(append.len());
+        if append[from..to].iter().all(|byte| *byte == 0) {
+            lost = true;
+        } else if from < HEADER_BYTES {
+            let written = from..to.min(HEADER_BYTES);
+            if append[written.clone()] != header[written] {
+                return false;
+            }
+        }
+        from = to;
+    }
+    lost && !contains_complete_frame(append, kind)
 }
 
 fn frame_crc_valid(frame: &[u8]) -> bool {
@@ -236,6 +287,35 @@ mod tests {
                 decode::<serde_json::Value>(MANIFEST, &encoded),
                 Err(MidgeError::Corruption(_))
             ));
+        }
+    }
+
+    #[test]
+    fn should_call_the_append_torn_when_the_lost_page_holds_part_of_its_header() {
+        // Arrange: the header of the final frame spans a page boundary.
+        let frame = encode(INTENT, &vec![7_u8; 6000]).expect("encode frame");
+        for before in 1..HEADER_BYTES {
+            let start = WRITEBACK_PAGE_BYTES - before;
+            let mut log = vec![1_u8; start];
+            log.extend_from_slice(&frame);
+            let mut first_lost = log.clone();
+            first_lost[start..WRITEBACK_PAGE_BYTES].fill(0);
+            let mut second_lost = log.clone();
+            second_lost[WRITEBACK_PAGE_BYTES..2 * WRITEBACK_PAGE_BYTES].fill(0);
+            let mut damaged = second_lost.clone();
+            damaged[start] ^= 1;
+
+            // Act
+            let intact = tail_frame_len(&log, start, INTENT);
+            let torn = [first_lost, second_lost].map(|log| tail_frame_len(&log, start, INTENT));
+            let refused = tail_frame_len(&damaged, start, INTENT);
+
+            // Assert
+            assert_eq!(intact.expect("intact frame"), Some(frame.len()));
+            for torn in torn {
+                assert_eq!(torn.expect("torn append"), None, "before={before}");
+            }
+            assert!(refused.is_err(), "before={before}");
         }
     }
 

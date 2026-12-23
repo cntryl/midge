@@ -102,9 +102,13 @@ names its predecessor checksum and next sequence, retains a prefix of the prior
 intent set and records the replacement suffix. A torn final append retains the
 prior complete intent set (an all-zero tail, or an overrunning final length
 that neither hides a later complete valid frame nor verifies once corrected to
-end at EOF, counts as torn); a length that overruns EOF and hides a later
-complete valid frame or is the only damage to a final frame, an invalid
-complete frame, or a bad predecessor chain fails recovery. A subsequent append
+end at EOF, counts as torn). Writeback is per 4 KiB page, so a final append can
+also lose one page while the file already has its new length. A final frame that
+ends exactly at EOF and has such a page, zero up to the page boundary or EOF,
+counts as torn when the rest of its header is intact and no complete valid
+frame follows. A length that overruns EOF and hides a later complete valid
+frame or is the only damage to a final frame, any other invalid complete frame,
+or a bad predecessor chain fails recovery. A subsequent append
 first durably repairs any torn tail. At 1 MiB or 1,024 records the log
 atomically checkpoints its current intent set. Existing metadata filenames
 retain their historical `.json` suffix, but their contents are binary and there is no JSON fallback under FORMAT 9.
