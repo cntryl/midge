@@ -49,8 +49,11 @@ struct RealFsLock {
 impl Drop for RealFsLock {
     fn drop(&mut self) {
         // Release the OS/NFS lock before allowing another local descriptor to
-        // open the same path.
-        self.file.take();
+        // open the same path. Closing the file is not enough: a child process
+        // that is being started has a copy of it, which would keep the lock.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
         self.local.store(false, Ordering::Release);
     }
 }
@@ -104,6 +107,41 @@ pub fn test_root(path: impl AsRef<Path>) -> std::sync::Arc<dyn Fs> {
 }
 
 impl RealFs {
+    fn lock_file(&self, path: &FsPath) -> FsResult<RealFsLock> {
+        let full = self.full_path(path)?;
+        let local = local_file_lock(&full);
+        local
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .map_err(|_| FsError::AlreadyExists(path.0.clone()))?;
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&full)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                local.store(false, Ordering::Release);
+                return Err(file_op_err("open_lock", &full, &error));
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(RealFsLock {
+                file: Some(file),
+                local,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                local.store(false, Ordering::Release);
+                Err(FsError::AlreadyExists(path.0.clone()))
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                local.store(false, Ordering::Release);
+                Err(lock_error(&full, &error))
+            }
+        }
+    }
+
     /// Create a new real filesystem rooted at `base_path`
     ///
     /// # Note
@@ -299,38 +337,8 @@ impl Fs for RealFs {
     }
 
     fn try_lock_exclusive(&self, path: &FsPath) -> FsResult<Box<dyn FsLock>> {
-        let full = self.full_path(path)?;
-        let local = local_file_lock(&full);
-        local
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .map_err(|_| FsError::AlreadyExists(path.0.clone()))?;
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&full)
-        {
-            Ok(file) => file,
-            Err(error) => {
-                local.store(false, Ordering::Release);
-                return Err(file_op_err("open_lock", &full, &error));
-            }
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(Box::new(RealFsLock {
-                file: Some(file),
-                local,
-            })),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                local.store(false, Ordering::Release);
-                Err(FsError::AlreadyExists(path.0.clone()))
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                local.store(false, Ordering::Release);
-                Err(lock_error(&full, &error))
-            }
-        }
+        let lock = self.lock_file(path)?;
+        Ok(Box::new(lock))
     }
 
     fn open(&self, path: &FsPath, opts: OpenOptions) -> FsResult<Box<dyn File>> {
@@ -813,6 +821,26 @@ mod tests {
 
         // Assert
         assert!(matches!(mapped, FsError::Unsupported(_)), "{mapped:?}");
+    }
+
+    #[test]
+    fn should_free_a_lock_when_a_child_process_still_has_its_file() -> FsResult<()> {
+        // Arrange: a child that is being started has a copy of every open file
+        // of its parent, which shares the parent's lock.
+        let temp = TempDir::new().map_err(|error| FsError::Io(error.to_string()))?;
+        let fs = RealFs::new(temp.path())?;
+        let path = FsPath::new("inherited.lock");
+        let lock = fs.lock_file(&path)?;
+        let inherited = lock.file.as_ref().map(fs::File::try_clone);
+
+        // Act
+        drop(lock);
+        let again = fs.try_lock_exclusive(&path);
+
+        // Assert
+        assert!(matches!(inherited, Some(Ok(_))));
+        assert!(again.is_ok(), "a released lock must be free");
+        Ok(())
     }
 
     #[test]

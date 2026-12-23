@@ -26,6 +26,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   `Ok(false)`, the segment still uploads, and later commits succeed. A writer
   handoff that runs out of time during its seal no longer stops the incumbent
   either (#1280).
+- Starting a child process while Midge releases a filesystem lock no longer
+  keeps that lock held. A lease renewal that met such a lock counted as a lost
+  lease and stopped the writer (#1297).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
 
