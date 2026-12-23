@@ -33,6 +33,9 @@ provider's documented default chain over putting secrets in source. Midge does
 not manage secret rotation, a secret store, IAM policy, or network access.
 Errors and logs name a failed request by its method, host and object path. They
 leave out the URL query, which carries an Azure SAS token.
+Temporary credentials are refreshed in the background during their last five
+minutes. If that fails, Midge logs a warning, keeps using the current ones until
+they expire, and tries again after 30 seconds.
 Never commit credentials or place them in a checked-in example.
 
 ### Azure protocol version

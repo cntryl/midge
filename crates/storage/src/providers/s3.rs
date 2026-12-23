@@ -11,6 +11,7 @@ use super::super::cloud::{
     CloudBackend, CloudExecutor, CloudRequest, CloudRequestOptions, CloudResponse, CloudSigner,
 };
 use super::super::cloud::{CloudCallback, CloudError, CloudEvent, CloudOutcome};
+use super::credential_cache::{Credential, CredentialCache};
 use super::rest::{
     conditional_range_request, current_unix_secs, finish_paged_list, map_response,
     object_metadata_from_response, split_request_timeout, ListPageParser, PagedList,
@@ -33,7 +34,7 @@ use reqwest::Method;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -261,52 +262,28 @@ struct CachedAwsCredentials {
     expires_at: Option<u64>,
 }
 
-impl CachedAwsCredentials {
-    fn is_expired(&self) -> bool {
-        match self.expires_at {
-            Some(expiry) => {
-                let now = current_unix_secs();
-                now >= expiry.saturating_sub(300)
-            }
-            None => false,
-        }
+impl Credential for CachedAwsCredentials {
+    fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
 }
 
+#[derive(Clone)]
 struct DefaultAwsCredentialProvider {
     region: String,
-    cache: Arc<Mutex<Option<CachedAwsCredentials>>>,
+    cache: CredentialCache<CachedAwsCredentials>,
 }
 
 impl DefaultAwsCredentialProvider {
     fn new(region: String) -> Self {
         Self {
             region,
-            cache: Arc::new(Mutex::new(None)),
+            cache: CredentialCache::new(),
         }
     }
 
     fn resolve(&self) -> MidgeResult<AwsCredentials> {
-        {
-            let cache_guard = self
-                .cache
-                .lock()
-                .map_err(|_| MidgeError::Internal("aws credential cache mutex poisoned".into()))?;
-            if let Some(cached) = cache_guard.as_ref() {
-                if !cached.is_expired() {
-                    return Ok(cached.creds.clone());
-                }
-            }
-        }
-
-        let fresh = self.resolve_fresh()?;
-        let creds = fresh.creds.clone();
-        let mut cache_guard = self
-            .cache
-            .lock()
-            .map_err(|_| MidgeError::Internal("aws credential cache mutex poisoned".into()))?;
-        *cache_guard = Some(fresh);
-        Ok(creds)
+        Ok(self.cache.get(self, Self::resolve_fresh)?.creds)
     }
 
     fn resolve_fresh(&self) -> MidgeResult<CachedAwsCredentials> {
@@ -2057,6 +2034,7 @@ mod tests {
     use crate::providers::test_support::{
         receive_list_result, spawn_recording_http_server, spawn_recording_http_server_with_status,
         spawn_scripted_http_response_server, spawn_scripted_http_server,
+        spawn_throttled_token_server,
     };
     use reqwest::Method;
     use std::ffi::OsString;
@@ -2385,6 +2363,56 @@ mod tests {
             result,
             Err(MidgeError::InvalidArgument(message)) if message.contains("disabled")
         ));
+    }
+
+    #[test]
+    fn should_use_cached_aws_credentials_when_early_refresh_fails() {
+        // Arrange: the container credential endpoint throttles every request,
+        // and no earlier source of the default chain has credentials.
+        let _env_guard = s3_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = spawn_throttled_token_server();
+        let _environment = ScopedEnvironment::apply(&[
+            ("AWS_ACCESS_KEY_ID", None),
+            ("AWS_ACCESS_KEY", None),
+            ("AWS_SHARED_CREDENTIALS_FILE", Some("/nonexistent".into())),
+            ("AWS_CONFIG_FILE", Some("/nonexistent".into())),
+            ("AWS_ROLE_ARN", None),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", None),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", None),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                Some(server.endpoint.clone()),
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", None),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", None),
+        ]);
+        let credentials = |seconds| {
+            CredentialCache::with_current(Some(CachedAwsCredentials {
+                creds: AwsCredentials {
+                    access_key: "cached".into(),
+                    secret_key: "test-secret".into(),
+                    region: "us-east-1".into(),
+                    session_token: None,
+                },
+                expires_at: current_unix_secs().checked_add_signed(seconds),
+            }))
+        };
+        let mut provider = DefaultAwsCredentialProvider::new("us-east-1".into());
+
+        // Act: first credentials in their early refresh window, then expired ones.
+        provider.cache = credentials(200);
+        let early = provider.resolve().map(|creds| creds.access_key);
+        provider.cache.wait_for_refresh();
+        provider.cache = credentials(0);
+        let expired = provider.resolve().map(|creds| creds.access_key);
+
+        // Assert
+        assert_eq!(early.expect("the credentials are still valid"), "cached");
+        let error = expired.expect_err("expired credentials must not be used");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(server.finish(), 2);
     }
 
     #[test]

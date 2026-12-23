@@ -49,6 +49,13 @@ pub mod azure;
 mod azure_resolver;
 #[cfg(all(test, feature = "cloud-all"))]
 mod contract_tests;
+#[cfg(any(
+    feature = "cloud-aws",
+    feature = "cloud-oci",
+    feature = "cloud-azure",
+    feature = "cloud-gcp"
+))]
+mod credential_cache;
 #[cfg(feature = "cloud-common")]
 mod factory;
 #[cfg(feature = "cloud-gcp")]
@@ -256,6 +263,18 @@ pub(crate) mod test_support {
                 .map(|body| (200, "application/octet-stream".to_string(), body))
                 .collect(),
         )
+    }
+
+    /// A credential endpoint that answers two requests with status 429.
+    pub(crate) fn spawn_throttled_token_server() -> ScriptedHttpServer {
+        spawn_scripted_http_response_server(vec![
+            (
+                429,
+                "application/json".to_string(),
+                r#"{"error":"too_many_requests"}"#.to_string(),
+            );
+            2
+        ])
     }
 
     pub(crate) fn spawn_scripted_http_response_server(

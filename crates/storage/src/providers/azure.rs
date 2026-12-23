@@ -11,6 +11,7 @@ use super::super::cloud::{
     CloudBackend, CloudCallback, CloudError, CloudEvent, CloudExecutor, CloudOutcome, CloudRequest,
     CloudResponse, CloudSigner,
 };
+use super::credential_cache::{Credential, CredentialCache};
 use super::rest::{
     conditional_range_request, finish_paged_list, map_response, object_metadata_from_response,
     split_request_timeout, ListPageParser, PagedList, ProviderDialect,
@@ -29,7 +30,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use reqwest::Method;
 use sha2::Sha256;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ENCODE_SET: &AsciiSet = &CONTROLS
@@ -1790,14 +1791,9 @@ struct CachedToken {
     expires_at: u64, // Unix timestamp
 }
 
-impl CachedToken {
-    fn is_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        // Refresh 5 minutes before actual expiry
-        now >= self.expires_at.saturating_sub(300)
+impl Credential for CachedToken {
+    fn expires_at(&self) -> Option<u64> {
+        Some(self.expires_at)
     }
 }
 
@@ -1924,10 +1920,11 @@ impl AzureOAuthProvider {
     }
 }
 
+#[derive(Clone)]
 struct OAuthTokenSigner {
     provider: AzureOAuthProvider,
     default_authority: &'static str,
-    token_cache: Arc<Mutex<Option<CachedToken>>>,
+    token_cache: CredentialCache<CachedToken>,
 }
 
 impl OAuthTokenSigner {
@@ -1935,31 +1932,16 @@ impl OAuthTokenSigner {
         Self {
             provider,
             default_authority,
-            token_cache: Arc::new(Mutex::new(None)),
+            token_cache: CredentialCache::new(),
         }
     }
 
-    fn get_token(&self) -> MidgeResult<String> {
-        {
-            let cache = self
-                .token_cache
-                .lock()
-                .map_err(|_| MidgeError::Internal("Azure OAuth token cache poisoned".into()))?;
-            if let Some(token) = cache.as_ref() {
-                if !token.is_expired() {
-                    return Ok(token.access_token.clone());
-                }
-            }
-        }
+    fn fetch_token(&self) -> MidgeResult<CachedToken> {
+        self.provider.fetch_token(self.default_authority)
+    }
 
-        let fresh = self.provider.fetch_token(self.default_authority)?;
-        let token = fresh.access_token.clone();
-        let mut cache = self
-            .token_cache
-            .lock()
-            .map_err(|_| MidgeError::Internal("Azure OAuth token cache poisoned".into()))?;
-        *cache = Some(fresh);
-        Ok(token)
+    fn get_token(&self) -> MidgeResult<String> {
+        Ok(self.token_cache.get(self, Self::fetch_token)?.access_token)
     }
 }
 
@@ -2096,10 +2078,11 @@ fn json_u64(value: &serde_json::Value) -> Option<u64> {
 /// - User-assigned managed identity (via `client_id`)
 /// - Multiple IMDS endpoints (VM, App Service, Container Apps)
 /// - Token caching and automatic refresh
+#[derive(Clone)]
 struct ManagedIdentitySigner {
     client_id: Option<String>,
     /// Cached token with expiry tracking
-    token_cache: Arc<Mutex<Option<CachedToken>>>,
+    token_cache: CredentialCache<CachedToken>,
     /// IMDS endpoint (defaults to standard Azure IMDS)
     imds_endpoint: String,
     /// Authentication contract used by the selected managed identity endpoint.
@@ -2147,7 +2130,7 @@ impl ManagedIdentitySigner {
     ) -> Self {
         Self {
             client_id,
-            token_cache: Arc::new(Mutex::new(None)),
+            token_cache: CredentialCache::new(),
             imds_endpoint,
             endpoint_kind,
         }
@@ -2246,51 +2229,7 @@ impl ManagedIdentitySigner {
 
     /// Get a valid cached token, refreshing if necessary.
     fn get_token(&self) -> MidgeResult<String> {
-        // CRITICAL: Phase 3.1 - Azure token mutex contention fix
-        // Original code held the mutex lock while calling fetch_token() (HTTP request),
-        // blocking all other threads for up to 10 seconds during token refresh.
-        // This pattern is fixed by:
-        // 1. Check cache without holding lock across slow operation
-        // 2. Release lock before HTTP call to IMDS
-        // 3. Update cache atomically after fetch
-
-        // Fast path: check if cached token is still valid (minimal lock hold)
-        {
-            let cache = match self.token_cache.lock() {
-                Ok(guard) => guard,
-                Err(_poisoned) => {
-                    return Err(MidgeError::Internal(
-                        "Token cache mutex poisoned; token fetch failed in another thread. Restart required.".into()
-                    ))
-                }
-            };
-
-            if let Some(ref token) = *cache {
-                if !token.is_expired() {
-                    return Ok(token.access_token.clone());
-                }
-            }
-        } // Lock released here before fetch_token()
-
-        // Fetch fresh token WITHOUT holding the lock
-        // This allows other threads to check the cache while we wait for IMDS
-        let fresh_token = self.fetch_token()?;
-        let access_token = fresh_token.access_token.clone();
-
-        // Update cache atomically after fetch completes
-        {
-            let mut cache = match self.token_cache.lock() {
-                Ok(guard) => guard,
-                Err(_poisoned) => {
-                    return Err(MidgeError::Internal(
-                        "Token cache mutex poisoned during cache update".into(),
-                    ))
-                }
-            };
-            *cache = Some(fresh_token);
-        }
-
-        Ok(access_token)
+        Ok(self.token_cache.get(self, Self::fetch_token)?.access_token)
     }
 }
 
@@ -2474,9 +2413,11 @@ mod tests {
     }
 
     use super::*;
+    use crate::providers::rest::current_unix_secs;
     use crate::providers::test_support::{
         receive_list_result, spawn_recording_http_server, spawn_recording_http_server_with_status,
         spawn_scripted_http_response_server, spawn_scripted_http_server,
+        spawn_throttled_token_server,
     };
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
@@ -3596,6 +3537,77 @@ mod tests {
     }
 
     #[test]
+    fn should_use_cached_identity_token_when_early_refresh_fails() {
+        // Arrange: the identity endpoint throttles every request.
+        let server = spawn_throttled_token_server();
+        let token = |seconds| {
+            CredentialCache::with_current(Some(CachedToken {
+                access_token: "cached".into(),
+                expires_at: current_unix_secs()
+                    .checked_add_signed(seconds)
+                    .expect("test expiry"),
+            }))
+        };
+        let mut signer = ManagedIdentitySigner::with_endpoint(
+            None,
+            server.endpoint.clone(),
+            ManagedIdentityEndpointKind::VmImds,
+        );
+
+        // Act: first a token in its early refresh window, then an expired one.
+        signer.token_cache = token(200);
+        let early = signer.get_token();
+        signer.token_cache.wait_for_refresh();
+        signer.token_cache = token(0);
+        let expired = signer.get_token();
+
+        // Assert
+        assert_eq!(early.expect("the cached token is still valid"), "cached");
+        let error = expired.expect_err("an expired token must not be used");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(server.finish(), 2);
+    }
+
+    #[test]
+    fn should_use_cached_oauth_token_when_early_refresh_fails() {
+        // Arrange: the authority throttles every request.
+        let _env_guard = azure_client_id_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _authority = TestEnvVar::remove("AZURE_AUTHORITY_HOST");
+        let server = spawn_throttled_token_server();
+        let token = |seconds| {
+            CredentialCache::with_current(Some(CachedToken {
+                access_token: "cached".into(),
+                expires_at: current_unix_secs()
+                    .checked_add_signed(seconds)
+                    .expect("test expiry"),
+            }))
+        };
+        let mut signer = OAuthTokenSigner::new(
+            AzureOAuthProvider::ClientSecret {
+                tenant_id: "test-tenant".into(),
+                client_id: "test-client".into(),
+                client_secret: "test-secret".into(),
+            },
+            Box::leak(server.endpoint.clone().into_boxed_str()),
+        );
+
+        // Act: first a token in its early refresh window, then an expired one.
+        signer.token_cache = token(200);
+        let early = signer.get_token();
+        signer.token_cache.wait_for_refresh();
+        signer.token_cache = token(0);
+        let expired = signer.get_token();
+
+        // Assert
+        assert_eq!(early.expect("the cached token is still valid"), "cached");
+        let error = expired.expect_err("an expired token must not be used");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(server.finish(), 2);
+    }
+
+    #[test]
     fn should_honor_azure_authority_host_when_building_oauth_token_url() {
         // Arrange
         let _env_guard = azure_client_id_env_lock()
@@ -3988,10 +4000,10 @@ mod tests {
         // Arrange: cached test tokens exercise both production signers without
         // requiring an identity endpoint or deployment credentials.
         let cached = || {
-            Arc::new(Mutex::new(Some(CachedToken {
+            CredentialCache::with_current(Some(CachedToken {
                 access_token: "test-token".into(),
                 expires_at: 4_102_444_800,
-            })))
+            }))
         };
         let signers: [Box<dyn CloudSigner>; 2] = [
             Box::new(ManagedIdentitySigner {

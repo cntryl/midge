@@ -10,6 +10,7 @@ use super::super::cloud::{
     CloudBackend, CloudCallback, CloudError, CloudEvent, CloudExecutor, CloudOutcome, CloudRequest,
     CloudResponse, CloudSigner, ObjectMetadata,
 };
+use super::credential_cache::{Credential, CredentialCache};
 use super::rest::{
     conditional_range_request, current_unix_secs, finish_paged_list, map_response,
     split_request_timeout, ListPageParser, PagedList, ProviderDialect,
@@ -36,7 +37,6 @@ use serde_json::json;
 use sha1::Sha1;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // Credentials
@@ -298,12 +298,11 @@ impl CachedGcsToken {
             expires_at: Some(expires_at),
         }
     }
+}
 
-    fn is_expired(&self) -> bool {
-        match self.expires_at {
-            Some(expires_at) => current_unix_secs() >= expires_at.saturating_sub(300),
-            None => false,
-        }
+impl Credential for CachedGcsToken {
+    fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
 }
 
@@ -2176,7 +2175,7 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
 
 struct BearerTokenSigner {
     provider: GcsTokenProvider,
-    token_cache: Arc<Mutex<Option<CachedGcsToken>>>,
+    token_cache: CredentialCache<CachedGcsToken>,
 }
 
 impl BearerTokenSigner {
@@ -2187,31 +2186,15 @@ impl BearerTokenSigner {
     fn new_provider(provider: GcsTokenProvider) -> Self {
         Self {
             provider,
-            token_cache: Arc::new(Mutex::new(None)),
+            token_cache: CredentialCache::new(),
         }
     }
 
     fn get_token(&self) -> MidgeResult<String> {
-        {
-            let cache = self
-                .token_cache
-                .lock()
-                .map_err(|_| MidgeError::Internal("GCS token cache poisoned".into()))?;
-            if let Some(token) = cache.as_ref() {
-                if !token.is_expired() {
-                    return Ok(token.access_token.clone());
-                }
-            }
-        }
-
-        let fresh = self.provider.fetch_token()?;
-        let token = fresh.access_token.clone();
-        let mut cache = self
+        Ok(self
             .token_cache
-            .lock()
-            .map_err(|_| MidgeError::Internal("GCS token cache poisoned".into()))?;
-        *cache = Some(fresh);
-        Ok(token)
+            .get(&self.provider, GcsTokenProvider::fetch_token)?
+            .access_token)
     }
 }
 
@@ -2483,6 +2466,7 @@ mod tests {
     use crate::providers::test_support::{
         receive_list_result, spawn_recording_http_server, spawn_recording_http_server_with_status,
         spawn_scripted_http_response_server, spawn_scripted_http_server,
+        spawn_throttled_token_server,
     };
 
     const TEST_BEARER_TOKEN: &str = "gcs-json-test-token";
@@ -3534,7 +3518,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0_u8; 2048];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
-                let body = format!(r#"{{"access_token":"{token}","expires_in":1}}"#);
+                let body = format!(r#"{{"access_token":"{token}","expires_in":3600}}"#);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
@@ -3563,13 +3547,15 @@ mod tests {
         )
         .unwrap();
 
-        let signer =
+        let mut signer =
             BearerTokenSigner::new_provider(GcsTokenProvider::AuthorizedUserFile(path.clone()));
         let mut first = CloudRequest::new(
             Method::GET,
             "https://storage.googleapis.com/storage/v1/b/bucket/o/key".into(),
         );
         signer.sign(&mut first).unwrap();
+        signer.token_cache =
+            CredentialCache::with_current(Some(CachedGcsToken::expiring("token-one".into(), 0)));
         let mut second = CloudRequest::new(
             Method::GET,
             "https://storage.googleapis.com/storage/v1/b/bucket/o/key".into(),
@@ -3593,6 +3579,45 @@ mod tests {
         assert_eq!(second_auth, Some("Bearer token-two"));
         server.join().unwrap();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn should_use_cached_bearer_token_when_early_refresh_fails() {
+        // Arrange: the token endpoint throttles every request.
+        let server = spawn_throttled_token_server();
+        let mut adc_file = tempfile::NamedTempFile::new().unwrap();
+        let adc = json!({
+            "type": "authorized_user",
+            "client_id": "client",
+            "client_secret": "secret",
+            "refresh_token": "refresh",
+            "token_uri": server.endpoint,
+        });
+        std::io::Write::write_all(&mut adc_file, adc.to_string().as_bytes()).unwrap();
+        let token = |seconds| {
+            CredentialCache::with_current(Some(CachedGcsToken::expiring(
+                "cached".into(),
+                current_unix_secs()
+                    .checked_add_signed(seconds)
+                    .expect("test expiry"),
+            )))
+        };
+        let mut signer = BearerTokenSigner::new_provider(GcsTokenProvider::AuthorizedUserFile(
+            adc_file.path().to_path_buf(),
+        ));
+
+        // Act: first a token in its early refresh window, then an expired one.
+        signer.token_cache = token(200);
+        let early = signer.get_token();
+        signer.token_cache.wait_for_refresh();
+        signer.token_cache = token(0);
+        let expired = signer.get_token();
+
+        // Assert
+        assert_eq!(early.expect("the cached token is still valid"), "cached");
+        let error = expired.expect_err("an expired token must not be used");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(server.finish(), 2);
     }
 
     #[test]
