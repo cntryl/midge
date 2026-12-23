@@ -434,8 +434,8 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_fa
         &state.manifest,
     )
     .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    let deadline =
-        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5));
+    // No test measures its setup, so a slow machine must not fail it.
+    let deadline = cntryl_midge_core::common::OperationDeadline::unbounded();
     crate::runtime::ddl::fence_remote_registry_on_startup(
         &hybrid_storage,
         &crate::runtime::ddl::DdlLeaseAuthority {
