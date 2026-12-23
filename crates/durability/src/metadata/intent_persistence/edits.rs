@@ -816,19 +816,22 @@ mod tests {
         // damaged length field.
         let (log, bytes) = log_with_wide_final_append()?;
         let length = log.starts[2] + 9;
-        let damage: [&dyn Fn(&mut Vec<u8>); 4] = [
-            &|bytes| bytes[5000] ^= 1,
-            &|bytes| bytes[4096..8191].fill(0),
-            &|bytes| bytes[4097..8192].fill(0),
-            &|bytes| {
+        let damaged = |damage: &dyn Fn(&mut [u8])| {
+            let mut bytes = bytes.clone();
+            damage(&mut bytes);
+            bytes
+        };
+        let cases = [
+            damaged(&|bytes| bytes[5000] ^= 1),
+            damaged(&|bytes| bytes[4096..8191].fill(0)),
+            damaged(&|bytes| bytes[4097..8192].fill(0)),
+            damaged(&|bytes| {
                 bytes[4096..8192].fill(0);
                 let short = u32::try_from(bytes.len() - length - 9).unwrap();
                 bytes[length..length + 4].copy_from_slice(&short.to_le_bytes());
-            },
+            }),
         ];
-        for (case, damage) in damage.into_iter().enumerate() {
-            let mut damaged = bytes.clone();
-            damage(&mut damaged);
+        for (case, damaged) in cases.into_iter().enumerate() {
             std::fs::write(&log.path, &damaged)?;
 
             // Act

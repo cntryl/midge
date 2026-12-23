@@ -52,8 +52,6 @@ struct StartupLease {
 
 struct RuntimeStorageMaterialization {
     state: RuntimeState,
-    /// See [`StartupStoragePath::held_database`].
-    held_database: bool,
     runtime_config: crate::runtime::RuntimeConfig,
     /// The object store whose SSTs back the manifest, checked at startup.
     sst_inventory: Option<Arc<dyn cntryl_midge_storage::inventory::ObjectInventory>>,

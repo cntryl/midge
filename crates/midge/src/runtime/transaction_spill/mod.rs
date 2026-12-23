@@ -875,7 +875,12 @@ pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
             return entry.name == ORDERED_SCRATCH_DIR;
         }
         let name = entry.name.strip_suffix(".tmp").unwrap_or(&entry.name);
-        name.ends_with(".run") || name.ends_with(".ranges")
+        matches!(
+            std::path::Path::new(name)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str),
+            Some("run" | "ranges")
+        )
     });
     if foreign.is_empty() {
         return ignore_missing(root.remove_dir_all(&FsPath::new(SPILL_DIR)));

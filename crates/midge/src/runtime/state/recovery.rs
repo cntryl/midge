@@ -225,7 +225,10 @@ impl RuntimeState {
             Some(scope) => cntryl_midge_core::io::scope_fs(root, scope.clone()),
             None => root,
         };
-        Self::initialize_recovery_core(
+        let write_authority = wal_fence
+            .as_ref()
+            .map(crate::runtime::wal_history::WalHistoryFence::write_authority);
+        let state = Self::initialize_recovery_core(
             db_path,
             memory_mode,
             recovery_policy,
@@ -236,7 +239,9 @@ impl RuntimeState {
             fs,
             format_version,
             scope,
-        )
+        )?;
+        state.manifest_store.set_write_authority(write_authority);
+        Ok(state)
     }
 
     fn initialize_recovery_core(
@@ -249,9 +254,6 @@ impl RuntimeState {
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         let RecoveryWalInput { wal, fence } = wal_input;
-        let write_authority = fence
-            .as_ref()
-            .map(crate::runtime::wal_history::WalHistoryFence::write_authority);
         let persistence = RuntimePersistence::from_memory_mode(memory_mode);
         let RecoveredStartup {
             opened_in_salvage_mode,
@@ -348,7 +350,6 @@ impl RuntimeState {
             active_compactions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_compaction_waits: std::collections::BTreeMap::new(),
         };
-        state.manifest_store.set_write_authority(write_authority);
         Self::finish_recovery_state(&mut state, scope)?;
         Ok(state)
     }
@@ -1389,6 +1390,14 @@ impl RuntimeState {
         captured: &[cntryl_midge_durability::metadata::FileMeta],
         target: u32,
     ) -> MidgeResult<()> {
+        if self.sst_move_lost_its_family(captured) {
+            tracing::info!(
+                cf_id = captured[0].cf_id,
+                source_count = captured.len(),
+                "discarded a leftover SST move of a dropped column family"
+            );
+            return Ok(());
+        }
         // The journal alone changes authority. A pre-edit intent retains all
         // sources; a published intent must already be fully reflected.
         let reflected = cntryl_midge_durability::metadata::manifest::validate_sst_move(
@@ -1478,14 +1487,6 @@ impl RuntimeState {
                     captured,
                     target_level,
                 } => {
-                    if self.sst_move_lost_its_family(captured) {
-                        tracing::info!(
-                            cf_id = captured[0].cf_id,
-                            source_count = captured.len(),
-                            "discarded a leftover SST move of a dropped column family"
-                        );
-                        continue;
-                    }
                     self.replay_sst_move_intent(*phase, captured, *target_level)?;
                 }
                 cntryl_midge_durability::metadata::intent::IntentLogEntry::CompactionApplied {

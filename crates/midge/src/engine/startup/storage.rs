@@ -1214,7 +1214,6 @@ impl RuntimeStorageMaterialization {
 
         Ok(Self {
             state,
-            held_database: storage_path.held_database,
             runtime_config: recovered_cloud_wal_config(
                 runtime_config,
                 &wal_catalog,
@@ -1396,7 +1395,6 @@ impl RuntimeStorageMaterialization {
 
         Ok(Self {
             state,
-            held_database: storage_path.held_database,
             runtime_config: recovered_cloud_wal_config(
                 runtime_config,
                 &wal_catalog,
@@ -1497,7 +1495,6 @@ impl RuntimeStorageMaterialization {
             .map(|fence| super::streaming_recovery::StartupWalReplay::local(opts, &state, fence));
         Ok(Self {
             state,
-            held_database: storage_path.held_database,
             runtime_config,
             sst_inventory: None,
             cloud_storage_for_restore: None,

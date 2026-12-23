@@ -78,11 +78,12 @@ impl RuntimeRecoveryMaterialization {
     /// directory holds none.
     fn prepare_storage_for_wal_replay(
         materialized: &mut RuntimeStorageMaterialization,
+        held_database: bool,
     ) -> MidgeResult<()> {
         materialized
             .state
             .check_startup_scope("storage residue cleanup")?;
-        if materialized.held_database {
+        if held_database {
             materialized.state.cleanup_storage_residue_within()?;
         }
         materialized
@@ -119,6 +120,7 @@ impl RuntimeRecoveryMaterialization {
 
     pub(super) fn replay_and_repair(
         materialized: RuntimeStorageMaterialization,
+        held_database: bool,
         recovery_policy: RecoveryPolicy,
     ) -> MidgeResult<Self> {
         let scope = materialized
@@ -126,11 +128,13 @@ impl RuntimeRecoveryMaterialization {
             .startup_scope
             .clone()
             .unwrap_or_else(|| DeadlineScope::new(OperationDeadline::unbounded()));
-        Self::replay_and_repair_within(materialized, recovery_policy, &scope)
+        Self::replay_and_repair_within(materialized, held_database, recovery_policy, &scope)
     }
 
+    /// `held_database` is [`StartupStoragePath::held_database`](super::StartupStoragePath).
     pub(super) fn replay_and_repair_within(
         mut materialized: RuntimeStorageMaterialization,
+        held_database: bool,
         recovery_policy: RecoveryPolicy,
         scope: &DeadlineScope,
     ) -> MidgeResult<Self> {
@@ -213,7 +217,7 @@ impl RuntimeRecoveryMaterialization {
                 );
         }
 
-        Self::prepare_storage_for_wal_replay(&mut materialized)?;
+        Self::prepare_storage_for_wal_replay(&mut materialized, held_database)?;
         let cloud_wal_recovery_memory = materialized
             .streaming_wal
             .take()

@@ -275,12 +275,14 @@ impl EngineStartup {
                 if let Some(scope) = scope {
                     RuntimeRecoveryMaterialization::replay_and_repair_within(
                         materialized,
+                        storage_path.held_database,
                         opts.recovery_policy(),
                         scope,
                     )
                 } else {
                     RuntimeRecoveryMaterialization::replay_and_repair(
                         materialized,
+                        storage_path.held_database,
                         opts.recovery_policy(),
                     )
                 }

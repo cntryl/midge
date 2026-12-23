@@ -1325,7 +1325,7 @@ impl RuntimeState {
         }
 
         temp_files.sort();
-        staging_dirs.sort();
+        staging_dirs.sort_unstable();
 
         for temp_name in temp_files {
             self.check_startup_scope("startup residue entry")?;
