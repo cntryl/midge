@@ -172,6 +172,31 @@ fn should_preserve_uploaded_flush_when_shared_capture_memory_is_temporarily_owne
 }
 
 #[test]
+fn should_finish_a_pending_mirror_when_shutdown_starts_before_its_retry() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = ContendedFlush::new()?;
+    let published = fixture.el.state.flush_metrics.publish_count;
+    drop(fixture.held.take());
+    fixture.el.pipeline.pending_flush_mirrors[0].retry_at = Instant::now() + CAPTURE_RETRY_DELAY;
+    fixture.el.shutdown.shutting_down = true;
+
+    // Act
+    fixture
+        .el
+        .drain_shutdown_flush_pipeline_within(&OperationDeadline::from_budget(HANG_LIMIT))?;
+
+    // Assert
+    assert!(matches!(
+        fixture.response.recv_timeout(HANG_LIMIT),
+        Ok(RuntimeResponse::Ok { request_id: 91001 })
+    ));
+    assert_eq!(fixture.el.state.flush_metrics.publish_count, published);
+    assert!(fixture.el.pipeline.pending_flush_mirrors.is_empty());
+    assert!(fixture.el.state.immutable_flush_by_id(fixture.id).is_none());
+    Ok(())
+}
+
+#[test]
 fn should_expire_original_flush_mirror_deadline_without_resetting_queued_allowance(
 ) -> MidgeResult<()> {
     // Arrange
