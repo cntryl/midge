@@ -275,7 +275,7 @@ fn should_not_log_cloud_credentials_when_tracing_engine_startup() {
         .finish();
 
     // Act
-    tracing::subscriber::with_default(subscriber, || {
+    cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         for provider in providers {
             let topology = cntryl_midge_storage::config::CloudStorageTopology::new(
                 cntryl_midge_storage::config::CloudStorageLocation::new(provider, "prefix"),

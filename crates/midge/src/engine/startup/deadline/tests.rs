@@ -409,7 +409,7 @@ fn should_inherit_actual_caller_tracing_context_when_timed_startup_uses_worker()
     let caller = std::thread::current().id();
 
     // Act: the actual storage phases execute on the owned startup thread.
-    let mut engine = tracing::subscriber::with_default(subscriber, || {
+    let mut engine = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         tracing::info_span!("startup-original-caller").in_scope(|| Engine::open(options))
     })
     .unwrap();

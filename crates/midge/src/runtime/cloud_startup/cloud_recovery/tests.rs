@@ -372,7 +372,7 @@ fn should_not_report_recovery_progress_when_salvage_retains_local_sst_after_fail
 
     // Act: the remote inventory fails, but salvage proves and retains the
     // exact local SST. Observe only completed-work events from this call.
-    let result = tracing::subscriber::with_default(subscriber, || {
+    let result = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         CloudStartupRecovery::validate_manifest_ssts_in_store(&mut state, &FailedInventoryProbe)
     });
 

@@ -14,9 +14,8 @@ fn recorded<T>(operation: impl FnOnce() -> T) -> (T, Snapshot) {
             matches!(metadata.target(), "midge::cloud_io" | "midge::recovery")
         }),
     ));
-    let dispatch = tracing::Dispatch::new(subscriber);
     // The public timed open captures this caller dispatcher for its owned worker.
-    let result = tracing::dispatcher::with_default(&dispatch, operation);
+    let result = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, operation);
     (result, recorder.snapshot())
 }
 

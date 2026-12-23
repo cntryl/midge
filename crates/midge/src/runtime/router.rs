@@ -391,7 +391,7 @@ mod tests {
             .with_writer(captured.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, action);
+        cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, action);
 
         let logs = String::from_utf8(
             captured

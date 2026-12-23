@@ -592,15 +592,12 @@ fn should_keep_growing_retry_ceiling_when_jitter_samples_zero() -> MidgeResult<(
 fn capture_compaction_log(work: impl FnOnce() -> MidgeResult<()>) -> MidgeResult<String> {
     let capture = tempfile::NamedTempFile::new()?;
     let log = capture.reopen()?;
-    // Other tests can register these callsites on threads without a
-    // subscriber. Keep tracing's interest cache aware of both dispatches.
-    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .without_time()
         .with_writer(move || log.try_clone().unwrap())
         .finish();
-    tracing::subscriber::with_default(subscriber, work)?;
+    cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, work)?;
     Ok(std::fs::read_to_string(capture.path())?)
 }
 

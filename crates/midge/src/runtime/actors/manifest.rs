@@ -394,7 +394,7 @@ mod tests {
 
         // Act
         let mut persisted_checkpoints = Vec::new();
-        tracing::subscriber::with_default(subscriber, || {
+        cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
             for sequence in [1, 2] {
                 actor
                     .compaction_complete(&mut state, &[], &[sst_meta(sequence)])
@@ -621,7 +621,7 @@ mod tests {
             .finish();
 
         // Act
-        tracing::subscriber::with_default(subscriber, || {
+        cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
             for sequence in [1, 2] {
                 actor
                     .compaction_complete(&mut state, &[], &[sst_meta(sequence)])

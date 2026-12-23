@@ -49,7 +49,7 @@ fn should_record_cancelled_attempt_when_live_response_future_is_dropped() {
         .unwrap();
 
     // Act: cancel only after the server confirms an actual request was received.
-    tracing::subscriber::with_default(subscriber, || {
+    cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         runtime.block_on(async {
         let mut response = Box::pin(CloudExecutor::execute_request(Client::new(), request));
         tokio::select! {
@@ -114,7 +114,7 @@ fn should_observe_each_http_attempt_when_range_read_retries() {
         .unwrap();
 
     // Act
-    let response = tracing::subscriber::with_default(subscriber, || {
+    let response = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         runtime.block_on(CloudExecutor::execute_request(Client::new(), request))
     })
     .expect("successful retry");
