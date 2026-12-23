@@ -345,7 +345,7 @@ fn should_stop_an_accepted_upload_when_the_lease_is_lost_during_an_unsettled_cha
         );
 
         // Assert
-        assert!(published_wal_segments_for_test(&el)?.is_empty());
+        assert_eq!(published_wal_segments_for_test(&el)?, Vec::<u64>::new());
         assert!(el.state.wal.frontiers.cloud_durable() < max_sequence);
     }
     Ok(())
