@@ -1360,11 +1360,11 @@ impl RuntimeState {
             ) {
                 Err(FsError::Io("injected root staging cleanup failure".into()))
             } else {
-                self.fs.remove_dir_all(&path)
+                crate::runtime::storage_residue::cleanup_staged_wal(self.fs.as_ref(), &path)
             };
             match result {
                 Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "deleted stale staging directory");
+                    tracing::info!(path = %path.0.as_str(), "cleaned staged WAL files");
                 }
                 Err(FsError::NotFound(_)) => {}
                 Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),

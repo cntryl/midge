@@ -948,9 +948,57 @@ impl Drop for TransactionOpSource {
     }
 }
 
-/// Remove every spill run a previous process left behind. Runs are private
-/// pre-commit scratch, so none of them can be authoritative after a restart.
-/// Any other file in the directory is somebody else's and stays (#1357).
+fn is_run_id(id: &str, width: usize) -> bool {
+    id.len() == width && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Match the transaction and run numbers emitted by `write_run_with_reader_cache`.
+fn is_spill_file(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    name.strip_suffix(".run")
+        .or_else(|| name.strip_suffix(".ranges"))
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(txn, run)| is_run_id(txn, 16) && is_run_id(run, 8))
+}
+
+/// Ordered queries write numbered runs under a private query directory.
+/// Remove an entire directory only if every child was accounted for.
+fn cleanup_ordered_runs(root: &dyn Fs, dir: &FsPath) -> cntryl_midge_core::io::FsResult<()> {
+    let mut keep_parent = false;
+    for query in root.list_dir(dir)? {
+        if !query.is_dir
+            || (query.name.parse::<u64>().is_err() && uuid::Uuid::parse_str(&query.name).is_err())
+        {
+            keep_parent = true;
+            continue;
+        }
+        let path = FsPath::new(format!("{dir}/{}", query.name));
+        let mut keep_query = false;
+        for entry in root.list_dir(&path)? {
+            if !entry.is_dir
+                && entry
+                    .name
+                    .strip_suffix(".run")
+                    .is_some_and(|id| is_run_id(id, 16))
+            {
+                root.remove_file(&FsPath::new(format!("{path}/{}", entry.name)))?;
+            } else {
+                keep_query = true;
+            }
+        }
+        if keep_query {
+            keep_parent = true;
+        } else {
+            root.remove_dir_all(&path)?;
+        }
+    }
+    if !keep_parent {
+        root.remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Remove only spill runs a previous process could have written (#1357, #1390).
 pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
     let ignore_missing = |result| match result {
         Ok(()) | Err(FsError::NotFound(_)) => Ok(()),
@@ -961,28 +1009,12 @@ pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
         Err(FsError::NotFound(_)) => return Ok(()),
         Err(error) => return Err(error.into_midge()),
     };
-    let (scratch, foreign): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
-        if entry.is_dir {
-            return entry.name == ORDERED_SCRATCH_DIR;
+    for entry in entries {
+        if entry.is_dir && entry.name == ORDERED_SCRATCH_DIR {
+            ignore_missing(cleanup_ordered_runs(root, &spill_path(&entry.name)))?;
+        } else if !entry.is_dir && is_spill_file(&entry.name) {
+            ignore_missing(root.remove_file(&spill_path(&entry.name)))?;
         }
-        let name = entry.name.strip_suffix(".tmp").unwrap_or(&entry.name);
-        matches!(
-            std::path::Path::new(name)
-                .extension()
-                .and_then(std::ffi::OsStr::to_str),
-            Some("run" | "ranges")
-        )
-    });
-    if foreign.is_empty() {
-        return ignore_missing(root.remove_dir_all(&FsPath::new(SPILL_DIR)));
-    }
-    for entry in scratch {
-        let path = spill_path(&entry.name);
-        ignore_missing(if entry.is_dir {
-            root.remove_dir_all(&path)
-        } else {
-            root.remove_file(&path)
-        })?;
     }
     Ok(())
 }
