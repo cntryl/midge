@@ -1109,3 +1109,69 @@ fn should_keep_the_loop_responsive_when_the_store_is_slow_to_delete_a_file() -> 
     );
     Ok(())
 }
+
+#[test]
+fn should_space_out_compaction_name_reservations_when_the_store_refuses_them() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange: a merge is due, needs a name, and the store refuses writes.
+    let mut fixture = AbandonedCut::new()?;
+    let clock = fixture.without_reserved_names();
+    fixture.settle_retention_and_enable_maintenance();
+    let el = &mut fixture.event_loop;
+    el.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            clock.clone(),
+            |ceiling| ceiling,
+        );
+    for sst_seq in 1..=4 {
+        el.state
+            .manifest
+            .test_mut()
+            .add_file(cntryl_midge_durability::metadata::FileMeta {
+                name: cntryl_midge_core::cloud_layout::file_name(0, 0, sst_seq),
+                level: 0,
+                cf_id: 0,
+                sst_seq,
+                size_bytes: 64,
+                smallest_key: Some(b"a".to_vec()),
+                largest_key: Some(b"z".to_vec()),
+                ..Default::default()
+            });
+    }
+    el.actors.compaction_actor.set_l0_file_count_threshold(4);
+    el.state.limits.l0_compaction_trigger = 4;
+    el.state.set_compaction_enabled(true);
+    let (tx, _rx) = crossbeam::channel::unbounded();
+    el.pipeline.worker_msg_tx = Some(tx);
+    fixture.down.store(true, Ordering::Release);
+
+    // Act: forty passes while the retry clock stands still, then recovery.
+    let passes = |fixture: &mut AbandonedCut, count| -> MidgeResult<u64> {
+        let before = fixture.mirrors_started();
+        for _ in 0..count {
+            fixture.event_loop.background_progress(None);
+            fixture
+                .event_loop
+                .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+        }
+        Ok(fixture.mirrors_started() - before)
+    };
+    let during_outage = passes(&mut fixture, 40)?;
+    let started_early = fixture.event_loop.compaction_compute_owned();
+    fixture.down.store(false, Ordering::Release);
+    clock.advance(Duration::from_secs(1));
+    let after_outage = passes(&mut fixture, 1)?;
+
+    // Assert
+    assert_eq!(
+        (during_outage, after_outage),
+        (1, 1),
+        "metadata publications during and after the outage"
+    );
+    assert!(!started_early);
+    assert!(
+        fixture.event_loop.compaction_compute_owned(),
+        "the merge resumes once its name is reserved"
+    );
+    Ok(())
+}

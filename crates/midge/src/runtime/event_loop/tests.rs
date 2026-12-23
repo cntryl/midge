@@ -2963,6 +2963,101 @@ fn should_keep_drop_deferred_when_compaction_notification_precedes_owned_ticket(
     verify_deferred_drop_order(true);
 }
 
+/// Retry time that does not pass.
+struct StoppedRetryClock(Instant);
+
+impl crate::runtime::retry_schedule::RetryClock for StoppedRetryClock {
+    fn now(&self) -> Instant {
+        self.0
+    }
+}
+
+#[test]
+fn should_compact_another_family_next_when_a_local_repair_fails() {
+    // Arrange: one family needs an overlap repair whose inputs are damaged,
+    // and another has a full L0.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    event_loop
+        .actors
+        .compaction_actor
+        .set_l0_file_count_threshold(3);
+    event_loop.pipeline.compaction_retries = super::compaction_retry::CompactionRetryState::new(
+        Arc::new(StoppedRetryClock(Instant::now())),
+        |ceiling| ceiling,
+    );
+    let damaged = create_event_loop_test_column_family(&mut event_loop, "damaged");
+    let healthy = create_event_loop_test_column_family(&mut event_loop, "healthy");
+    for (cf_id, level) in [(damaged, 1), (healthy, 0)] {
+        for sequence in 1..=3 {
+            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, level, sequence);
+            let mut bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
+            if cf_id == damaged {
+                bytes = b"damaged".to_vec();
+            }
+            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
+                .expect("write input SST");
+            add_event_loop_test_sst_metadata(
+                &mut event_loop,
+                name,
+                level,
+                cf_id,
+                &bytes,
+                (b"key", b"key"),
+                sequence,
+            );
+        }
+    }
+    // Only files with complete bounds can show an overlap to repair.
+    for file in &mut event_loop.state.manifest.test_mut().files {
+        file.key_bounds_complete = true;
+    }
+    let turn = |event_loop: &mut EventLoop| {
+        event_loop.run_background_compaction_maintenance_if_due();
+        if event_loop.actors.compaction_actor.active_count() == 0 {
+            return "nothing started";
+        }
+        let repair = event_loop
+            .actors
+            .compaction_actor
+            .active_same_level_repair();
+        // A completion message only wakes the loop, which then polls the job.
+        let hang_limit = Instant::now() + Duration::from_mins(2);
+        while event_loop.actors.compaction_actor.active_count() > 0 {
+            assert!(Instant::now() < hang_limit, "the compaction must end");
+            event_loop.reap_compaction_compute_results();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if repair {
+            "repair"
+        } else {
+            "merge"
+        }
+    };
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .mark_due();
+
+    // Act: two turns, while the retry of the failed repair is not due yet.
+    let jobs = [turn(&mut event_loop), turn(&mut event_loop)];
+
+    // Assert
+    let level_0 = |cf_id| {
+        event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.cf_id == cf_id && file.level == 0)
+            .count()
+    };
+    assert_eq!(jobs, ["repair", "merge"]);
+    assert_eq!(level_0(healthy), 0);
+    assert!(!event_loop.pipeline.compaction_retries.eligible(damaged));
+}
+
 fn launch_compaction_with_followup_debt(event_loop: &mut EventLoop, cf_id: u32) {
     let current_input = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
     for (name, key, sequence) in

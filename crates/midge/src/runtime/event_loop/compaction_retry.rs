@@ -1,4 +1,5 @@
-//! Admission pressure belongs to a family, independent of the periodic picker.
+//! A failed automatic compaction holds back its own family, independent of the
+//! periodic picker and of every other family.
 use super::EventLoop;
 use crate::runtime::retry_schedule::{RetryClock, RetrySchedule, SystemRetryClock};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -44,12 +45,7 @@ impl CompactionRetryState {
         }
     }
 
-    fn defer(
-        &mut self,
-        cf_id: u32,
-        admitted_through: Option<u64>,
-        over_capacity: bool,
-    ) -> Option<(u64, Duration)> {
+    fn defer(&mut self, cf_id: u32, admitted_through: Option<u64>) -> (u64, Duration) {
         let retry = self
             .families
             .entry(cf_id)
@@ -68,20 +64,29 @@ impl CompactionRetryState {
         let delay = (self.sample)(retry.ceiling).max(MIN_DELAY);
         retry.wake.defer_for(delay);
         retry.failures = retry.failures.saturating_add(1);
+        (retry.failures, delay)
+    }
+
+    /// Whether resource pressure on this deferred family is worth a warning
+    /// now. It can last long, so its warnings are summarized.
+    fn pressure_warning_due(&mut self, cf_id: u32, over_capacity: bool) -> bool {
         let now = self.clock.now();
+        let Some(retry) = self.families.get_mut(&cf_id) else {
+            return false;
+        };
         if over_capacity {
             if retry.capacity_reported {
-                return None;
+                return false;
             }
             retry.capacity_reported = true;
         } else if retry
             .last_warning
             .is_some_and(|last| now.duration_since(last) < REPORT_INTERVAL)
         {
-            return None;
+            return false;
         }
         retry.last_warning = Some(now);
-        Some((retry.failures, delay))
+        true
     }
 
     pub(super) fn eligible(&self, cf_id: u32) -> bool {
@@ -129,12 +134,32 @@ impl CompactionRetryState {
             cf_id,
             target_level,
             failure_count = retry.failures,
-            "automatic compaction recovered after resource pressure"
+            "automatic compaction recovered after earlier failures"
         );
     }
 }
 
+pub(super) fn is_resource_pressure(error: &MidgeError) -> bool {
+    matches!(
+        error,
+        MidgeError::ResourceLimit(_) | MidgeError::WriteStall(_)
+    )
+}
+
 impl EventLoop {
+    /// Let the other families use the turn that a held-back family gave up.
+    /// Without this they wait for the timer, or for the retry of that family,
+    /// which can then win the turn again.
+    pub(super) fn check_families_beside_deferred(&mut self, cf_id: u32) {
+        if !self.pipeline.compaction_retries.eligible(cf_id) {
+            self.pipeline.background_compaction_schedule.mark_due();
+        }
+    }
+
+    /// Hold back a family whose automatic compaction failed, whatever the
+    /// cause, until its own retry is due. Other families stay eligible.
+    ///
+    /// Call this before anything can start the next compaction.
     pub(super) fn defer_automatic_compaction(
         &mut self,
         cf_id: u32,
@@ -142,15 +167,30 @@ impl EventLoop {
         input_count: usize,
         error: &MidgeError,
     ) {
-        let actor = &self.actors.compaction_actor;
-        let over_capacity = ResourceBudget::is_capacity_refusal(error);
-        let Some((failure_count, delay)) = self.pipeline.compaction_retries.defer(
-            cf_id,
-            actor.latest_active_job_id(),
-            over_capacity,
-        ) else {
+        // A degraded fence refuses every compaction until a reopen, and a
+        // dropped family has none left. Neither has a next attempt to space out.
+        if self.authority.compaction_fence.is_degraded() || self.state.get_cf(cf_id).is_none() {
             return;
-        };
+        }
+        let actor = &self.actors.compaction_actor;
+        let retries = &mut self.pipeline.compaction_retries;
+        let (failure_count, delay) = retries.defer(cf_id, actor.latest_active_job_id());
+        if !is_resource_pressure(error) {
+            tracing::info!(
+                %error,
+                cf_id,
+                target_level,
+                input_count,
+                failure_count,
+                retry_delay_ms = delay.as_millis(),
+                "automatic compaction failed, its column family waits before the next attempt"
+            );
+            return;
+        }
+        let over_capacity = ResourceBudget::is_capacity_refusal(error);
+        if !retries.pressure_warning_due(cf_id, over_capacity) {
+            return;
+        }
         let compute = actor.shared_memory_budget();
         let maintenance = self
             .actors

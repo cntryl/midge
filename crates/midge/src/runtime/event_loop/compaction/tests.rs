@@ -450,10 +450,24 @@ fn should_settle_async_compaction_failure_according_to_owned_scratch() -> MidgeR
     Ok(())
 }
 
+/// Retry time that does not pass.
+struct StoppedClock(std::time::Instant);
+
+impl crate::runtime::retry_schedule::RetryClock for StoppedClock {
+    fn now(&self) -> std::time::Instant {
+        self.0
+    }
+}
+
 #[test]
-fn should_defer_failed_repair_until_the_next_maintenance_backoff() -> MidgeResult<()> {
+fn should_defer_failed_repair_until_its_family_retry_is_due() -> MidgeResult<()> {
     // Arrange
     let mut event_loop = create_test_local_event_loop()?;
+    event_loop.pipeline.compaction_retries =
+        crate::runtime::event_loop::compaction_retry::CompactionRetryState::new(
+            Arc::new(StoppedClock(std::time::Instant::now())),
+            |ceiling| ceiling,
+        );
     let inputs = ["repair-a.sst".to_string(), "repair-b.sst".to_string()];
     for (name, start, end) in [
         (&inputs[0], b"a".as_slice(), b"m".as_slice()),
@@ -507,12 +521,17 @@ fn should_defer_failed_repair_until_the_next_maintenance_backoff() -> MidgeResul
     // Assert
     assert!(event_loop.state.manifest_has_file(&inputs[0]));
     assert!(event_loop.state.manifest_has_file(&inputs[1]));
-    let minimum_retry =
-        BACKGROUND_COMPACTION_CHECK_INTERVAL.saturating_sub(std::time::Duration::from_secs(1));
-    assert!(
-        event_loop.background_maintenance_timeout() >= minimum_retry,
-        "retry timeout was {:?}",
-        event_loop.background_maintenance_timeout()
+    // The common timer stays due for the other families, and its pass leaves
+    // out the family that waits.
+    assert_eq!(
+        event_loop.background_maintenance_timeout(),
+        std::time::Duration::ZERO
+    );
+    event_loop.run_background_compaction_maintenance_if_due();
+    assert_eq!(event_loop.actors.compaction_actor.active_count(), 0);
+    assert_eq!(
+        event_loop.background_maintenance_timeout(),
+        std::time::Duration::from_secs(1)
     );
     Ok(())
 }
@@ -528,9 +547,10 @@ fn should_not_retry_repair_while_compaction_publication_is_degraded() -> MidgeRe
     event_loop.authority.compaction_fence.degrade();
 
     // Act
-    CompactionCoordinator::defer_failed_repair_retry(&mut event_loop, true, "publication");
+    event_loop.defer_automatic_compaction(0, 1, 2, &MidgeError::Internal("publication".into()));
 
     // Assert
+    assert!(event_loop.pipeline.compaction_retries.eligible(0));
     assert_eq!(
         event_loop.background_maintenance_timeout(),
         std::time::Duration::ZERO

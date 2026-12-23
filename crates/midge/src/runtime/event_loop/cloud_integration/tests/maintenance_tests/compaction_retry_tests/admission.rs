@@ -174,3 +174,77 @@ fn should_keep_overlap_repair_priority_when_only_critical_l0_recovery_is_enabled
     fixture.assert_idle(next);
     Ok(())
 }
+
+#[test]
+fn should_compact_a_critical_family_when_another_family_has_a_repair_that_always_fails(
+) -> MidgeResult<()> {
+    // Arrange: one family needs an overlap repair whose input is unreadable.
+    let mut fixture = PressureFixture::new(4)?;
+    let other = *fixture
+        .el
+        .state
+        .column_families
+        .keys()
+        .find(|&&cf| cf != 0)
+        .unwrap();
+    fixture.add_overlapping_inputs(other, 3)?;
+    let el = &mut fixture.el;
+    let mut damaged = None;
+    for file in &mut el.state.manifest.test_mut().files {
+        if file.cf_id == other {
+            file.level = 1;
+            damaged.get_or_insert_with(|| file.name.clone());
+        }
+    }
+    let damaged = damaged.unwrap();
+    write_test_file(remote_sst_path_for_test(el, &damaged), b"damaged");
+    el.state.limits.l0_compaction_trigger = 3;
+    publish_test_flush_frontier(el, 0, 81);
+    el.state.limits.max_immutable_memtables = 0;
+    assert!(el.state.has_critical_l0_debt(0));
+    assert!(!el.state.has_critical_l0_debt(other));
+    let critical_inputs = |el: &EventLoop| {
+        el.state
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.cf_id == 0 && file.level == 0)
+            .count()
+    };
+    let before = critical_inputs(el);
+    let mut attempts = Vec::new();
+
+    // Act: give the scheduler several maintenance periods.
+    for _ in 0..5 {
+        fixture.clock.advance(Duration::from_mins(2));
+        fixture.el.actors.cloud_coordinator.cloud_maintenance.next = MaintenanceTask::Compaction;
+        fixture.el.run_background_compaction_maintenance_if_due();
+        if fixture.el.actors.compaction_actor.active_count() == 0 {
+            attempts.push("idle".to_string());
+            continue;
+        }
+        let repair = fixture
+            .el
+            .actors
+            .compaction_actor
+            .active_same_level_repair();
+        let message = receive_owned_compaction_completion(
+            &fixture.el,
+            &fixture.worker,
+            Instant::now() + WAIT,
+        );
+        let error = fixture.el.actors.compaction_actor.worker_error_for_test();
+        attempts.push(format!("repair={repair} error={error:?}"));
+        fixture
+            .el
+            .handle_runtime_msg(message, &crossbeam::channel::never());
+        complete_compaction_publication(&mut fixture.el);
+    }
+
+    // Assert
+    assert!(
+        critical_inputs(&fixture.el) < before,
+        "the critical family was never compacted; attempts: {attempts:#?}"
+    );
+    Ok(())
+}
