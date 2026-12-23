@@ -31,6 +31,7 @@ struct CorruptingMultipartBackend {
     mutate_local_output_before_upload: std::sync::atomic::AtomicBool,
     output_fs: parking_lot::Mutex<Option<Arc<CompactionOutputReadCountingFs>>>,
     local_output_mutations: AtomicUsize,
+    held_delete: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl CorruptingMultipartBackend {
@@ -45,7 +46,28 @@ impl CorruptingMultipartBackend {
             mutate_local_output_before_upload: std::sync::atomic::AtomicBool::new(false),
             output_fs: parking_lot::Mutex::new(None),
             local_output_mutations: AtomicUsize::new(0),
+            held_delete: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn upload_unaltered(&self) {
+        self.corrupt_uploaded_part.store(false, Ordering::Release);
+    }
+
+    /// The next delete waits until the returned sender is used.
+    fn hold_next_delete(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        *self.held_delete.lock() = Some(held);
+        release
+    }
+
+    fn holds(&self, key: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.inner.submit_head(key, tx);
+        matches!(
+            rx.recv().expect("HEAD completion"),
+            CloudEvent::Head { result: Ok(_), .. }
+        )
     }
 
     fn mutate_local_output_before_upload(&self) {
@@ -271,6 +293,7 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
         let mut bytes = Vec::with_capacity(capacity);
         let mut offset = 0_u64;
         let mut part_ordinal = 0_usize;
+        let mut part_was_corrupted = false;
         while offset < source.size {
             let end = offset
                 .saturating_add(source.part_size as u64)
@@ -294,6 +317,7 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
             };
             if part_ordinal == 0 && self.corrupt_uploaded_part.load(Ordering::Acquire) {
                 part[0] ^= 1;
+                part_was_corrupted = true;
                 self.corrupted_parts.fetch_add(1, Ordering::AcqRel);
             }
             bytes.extend_from_slice(&part);
@@ -301,9 +325,11 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
             part_ordinal += 1;
         }
         let checksum = crc32c::crc32c(&bytes);
-        assert_ne!(
-            checksum, source.content_crc32c,
-            "the corrupted multipart body must not match the finalized local SST"
+        let altered = part_was_corrupted || self.local_output_mutations.load(Ordering::Acquire) > 0;
+        assert_eq!(
+            checksum != source.content_crc32c,
+            altered,
+            "only an altered multipart body differs from the finalized local SST"
         );
         let uploaded_size = bytes.len();
         self.uploaded.lock().push((key.to_string(), uploaded_size));
@@ -355,7 +381,15 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
 }
 
 impl cntryl_midge_storage::cloud::CloudDeleteCapability for CorruptingMultipartBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
+    fn submit_delete(&self, key: &str, headers: Vec<(String, String)>, callback: CloudCallback) {
+        let held = self.held_delete.lock().take();
+        if let Some(release) = held {
+            release
+                .recv_timeout(SETTLE_WAIT)
+                .expect("the held delete is released");
+        }
+        self.inner.submit_delete(key, headers, callback);
+    }
 }
 
 impl cntryl_midge_storage::cloud::CloudListCapability for CorruptingMultipartBackend {
@@ -629,5 +663,107 @@ fn should_reject_completed_sst_mutated_before_streaming_upload() -> MidgeResult<
             .map_err(MidgeError::Internal)?;
     assert_eq!(manifest_names(&persisted), initial_names);
     assert!(event_loop.state.intent_log.is_empty());
+    Ok(())
+}
+
+fn local_sst_names(directory: &Path) -> MidgeResult<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(directory.join("sst"))? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// A cloud engine whose caller has expired just before the finished rewrite,
+/// already in the store, is handled.
+struct ExpiredRewrite {
+    event_loop: EventLoop,
+    backend: Arc<CorruptingMultipartBackend>,
+    hybrid: Arc<cntryl_midge_storage::HybridStorage>,
+    completion: crate::runtime::RuntimeMsg,
+    uploaded: String,
+    initial_names: Vec<String>,
+    committed_before: u64,
+    _caller: crossbeam::channel::Receiver<crate::runtime::RuntimeResponse>,
+}
+
+impl ExpiredRewrite {
+    fn new(directory: &Path) -> MidgeResult<Self> {
+        let backend = Arc::new(CorruptingMultipartBackend::new(Arc::default()));
+        backend.upload_unaltered();
+        let (mut event_loop, _fs) = event_loop_with_corrupting_storage(directory, &backend)?;
+        let hybrid = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
+        let hybrid = hybrid.expect("injected hybrid storage");
+        let (initial_names, plan) = add_large_inputs_and_plan(&mut event_loop, hybrid.as_ref())?;
+        let committed_before = hybrid.budget_snapshot().total_committed_bytes;
+        let (completed_tx, completed_rx) = crossbeam::channel::unbounded();
+        event_loop.pipeline.worker_msg_tx = Some(completed_tx);
+        let request_id = 93_024;
+        let caller = event_loop.routing.router.register(request_id, "compact");
+        event_loop.state.pending_compaction_waits.insert(
+            request_id,
+            cntryl_midge_core::common::OperationDeadline::unbounded(),
+        );
+        event_loop.launch_compaction(plan)?;
+        let completion = completed_rx
+            .recv_timeout(SETTLE_WAIT)
+            .expect("finished rewrite");
+        let uploaded = backend.uploaded.lock()[0].0.clone();
+        assert!(backend.holds(&uploaded));
+        assert_ne!(local_sst_names(directory)?, initial_names);
+        let actor = &mut event_loop.actors.compaction_actor;
+        actor.expire_manual_deadline_for_test();
+        Ok(Self {
+            event_loop,
+            backend,
+            hybrid,
+            completion,
+            uploaded,
+            initial_names,
+            committed_before,
+            _caller: caller,
+        })
+    }
+}
+
+#[test]
+fn should_delete_uploaded_outputs_when_the_caller_expires_before_publication() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let mut expired = ExpiredRewrite::new(directory.path())?;
+    let event_loop = &mut expired.event_loop;
+
+    // Act
+    event_loop.process_one(expired.completion, &crossbeam::channel::never());
+    event_loop.actors.gc_actor.shutdown_workers();
+
+    // Assert
+    let names = expired.initial_names;
+    assert_eq!(manifest_names(&event_loop.state.manifest), names);
+    assert_eq!(local_sst_names(directory.path())?, names);
+    assert!(!expired.backend.holds(&expired.uploaded));
+    let committed = expired.hybrid.budget_snapshot().total_committed_bytes;
+    assert_eq!(committed, expired.committed_before);
+    Ok(())
+}
+
+#[test]
+fn should_wait_for_the_delete_of_an_expired_output_when_workers_shut_down() -> MidgeResult<()> {
+    // Arrange: the store does not answer the delete yet.
+    let directory = tempfile::tempdir()?;
+    let mut expired = ExpiredRewrite::new(directory.path())?;
+    let release = expired.backend.hold_next_delete();
+    let event_loop = &mut expired.event_loop;
+
+    // Act
+    event_loop.process_one(expired.completion, &crossbeam::channel::never());
+    let settled_while_held = event_loop.actors.gc_actor.cloud_deletes_settled();
+    release.send(()).expect("the delete is still held");
+    event_loop.actors.gc_actor.shutdown_workers();
+
+    // Assert: the actor owned the worker, so shutdown waited for it.
+    assert!(!settled_while_held);
+    assert!(!expired.backend.holds(&expired.uploaded));
     Ok(())
 }
