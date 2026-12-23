@@ -46,7 +46,7 @@ impl EventLoop {
         if self.flush_mirror_retry_timeout() == Some(Duration::ZERO) {
             return true;
         }
-        if CompactionCoordinator::capture_retry_timeout(self) == Some(Duration::ZERO) {
+        if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO) {
             return true;
         }
 
@@ -228,7 +228,7 @@ impl EventLoop {
                 .retry_timeout(),
             self.cloud_local_retirement_retry_timeout(),
             self.flush_retry_timeout(false),
-            CompactionCoordinator::capture_retry_timeout(self),
+            CompactionCoordinator::publication_retry_timeout(self),
             Some(self.background_maintenance_timeout()),
         ]
         .into_iter()

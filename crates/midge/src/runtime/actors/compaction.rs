@@ -991,6 +991,13 @@ impl CompactionJobActor {
         matches!(self.active_operation, ActiveCompactionOperation::Repair)
     }
 
+    /// Let the caller of the active job time out now.
+    #[cfg(all(test, feature = "failpoints"))]
+    pub(crate) fn expire_manual_deadline_for_test(&mut self) {
+        self.active_manual_deadline =
+            Some(OperationDeadline::from_budget(std::time::Duration::ZERO));
+    }
+
     pub(crate) fn active_manual_compaction(&self) -> bool {
         self.active_manual_deadline.is_some()
     }

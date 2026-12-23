@@ -237,6 +237,74 @@ fn should_retain_live_identity_when_logical_move_is_canceled_before_publication(
 }
 
 #[test]
+fn should_admit_later_compactions_when_a_move_expired_before_recording_its_intent(
+) -> MidgeResult<()> {
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange: the move finished computing, but its caller has timed out.
+        let (mut fixture, name) = move_fixture()?;
+        fixture
+            .event_loop
+            .launch_compaction(fixture.plan(&name, 0, 1))?;
+        let completion = fixture
+            .workers
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            completion,
+            RuntimeMsg::CompactionComplete {
+                succeeded: true,
+                ..
+            }
+        ));
+        fixture
+            .event_loop
+            .actors
+            .compaction_actor
+            .expire_manual_deadline_for_test();
+
+        // Act: the loop polls for the result, because the message can arrive
+        // before the worker has returned.
+        fixture.drain();
+        let level_after_expiry = current_level(&fixture, &name);
+        let intents_after_expiry = fixture.event_loop.state.intent_log.len();
+        let refused = fixture.event_loop.authority.compaction_fence.is_degraded();
+        fixture
+            .event_loop
+            .launch_compaction(fixture.plan(&name, 0, 1))?;
+        fixture.drain();
+
+        // Assert
+        assert_eq!((level_after_expiry, intents_after_expiry), (0, 0));
+        assert!(!refused, "nothing was written, so nothing is unsettled");
+        assert_eq!(current_level(&fixture, &name), 1);
+        fixture.restart(&[(b"key", b"value")])
+    })
+}
+
+#[test]
+fn should_refuse_later_compactions_when_a_move_intent_may_have_been_recorded() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange
+    let (mut fixture, name) = move_fixture()?;
+    fail::cfg("midge::intent::inject_no_space_on_save", "return").unwrap();
+
+    // Act
+    fixture
+        .event_loop
+        .launch_compaction(fixture.plan(&name, 0, 1))?;
+    fixture.drain();
+    fail::remove("midge::intent::inject_no_space_on_save");
+
+    // Assert
+    assert_eq!(current_level(&fixture, &name), 0);
+    assert!(fixture.event_loop.authority.compaction_fence.is_degraded());
+    fixture.restart(&[(b"key", b"value")])?;
+    scenario.teardown();
+    Ok(())
+}
+
+#[test]
 fn should_preserve_newest_l0_visibility_when_hot_sources_overlap_cold_predecessors(
 ) -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();

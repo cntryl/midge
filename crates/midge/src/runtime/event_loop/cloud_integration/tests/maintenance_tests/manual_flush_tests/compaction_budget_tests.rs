@@ -590,6 +590,21 @@ impl BudgetFixture {
         }
     }
 
+    /// Drive the loop until the kept publication has settled.
+    fn finish_publication(&mut self) {
+        let until = Instant::now() + FIXTURE_WAIT;
+        let (_, messages) = crossbeam::channel::unbounded();
+        while self.el.publication.compaction_publication.is_active() {
+            self.drive_settlement_turn(&messages);
+            assert!(
+                Instant::now() < until,
+                "a publication must settle after its caller stopped waiting: {}",
+                describe_settle_state(&self.el)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn drive_settlement_turn(&mut self, messages: &crossbeam::channel::Receiver<RuntimeMsg>) {
         // Dispatch restored control work before offering a background turn.
         while let Ok(message) = self.compute.try_recv() {

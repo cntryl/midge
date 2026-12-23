@@ -21,6 +21,7 @@ const CHILD_ENV: &str = "MIDGE_AUTHORITY_RECOVERY_CONFIG";
 const CHILD_TEST: &str =
     "authority_publication::should_verify_acknowledged_state_in_fresh_recovery_process";
 const WAIT: Duration = Duration::from_secs(60);
+const INTENT_CLEAR_HOOK: &str = "slice6::after_manifest_persist_before_sst_gc";
 
 #[derive(Serialize, Deserialize)]
 struct RecoveryConfig {
@@ -145,7 +146,7 @@ impl CompactionFixture {
 
     fn arm_intent_clear_hook(&self) {
         let control = Arc::clone(&self.proxy.control);
-        fail::cfg_callback("slice6::after_manifest_persist_before_sst_gc", move || {
+        fail::cfg_callback(INTENT_CLEAR_HOOK, move || {
             control.arm();
         })
         .expect("arm intent-clear publication boundary");
@@ -171,6 +172,8 @@ impl CompactionFixture {
                 );
             }
             let manifest_put = self.proxy.control.reached();
+            // Later compactions must not be interrupted too.
+            fail::remove(INTENT_CLEAR_HOOK);
             assert_eq!(manifest_put.method, "PUT");
             assert!(manifest_put.path.contains("/manifest/"));
             let pointer_before_clear = read_committed_pointer(&self.bucket, self.prefix);
@@ -211,27 +214,27 @@ impl CompactionFixture {
                     !matches!(error, MidgeError::Timeout(_)),
                     "readback interruption should be reported as unresolved: {error:?}"
                 );
-                let compaction = self
-                    .recovered
+                self.recovered
                     .compact_all()
-                    .expect_err("unproven manifest publication must fence another compaction");
-                assert!(
-                    matches!(compaction, MidgeError::Fenced(_)),
-                    "unsettled publication must fence compaction: {compaction:?}"
+                    .expect_err("no compaction may finish while the outcome is unproven");
+                assert_eq!(
+                    read_committed_pointer(&self.bucket, self.prefix),
+                    pointer_before_clear,
+                    "a retry without readback must not select its metadata"
                 );
                 self.proxy.allow_pointer_readbacks();
             }
             _ => unreachable!("only manifest interruption schedules are used"),
         }
         assert_rows(&self.recovered);
-        if matches!(
-            self.boundary,
-            Boundary::LostResponse | Boundary::DisconnectBeforePut
-        ) {
-            self.recovered
-                .compact_all()
-                .expect("proven intent-clear publication leaves compaction live");
-        }
+        self.recovered
+            .compact_all()
+            .expect("compaction goes on once the intent-clear publication is proven");
+        assert_ne!(
+            read_committed_pointer(&self.bucket, self.prefix),
+            pointer_before_clear,
+            "the settled intent-clear metadata is selected"
+        );
     }
 
     fn recover_fresh_cache(&mut self) {
