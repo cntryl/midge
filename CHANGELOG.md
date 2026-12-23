@@ -20,6 +20,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A column family can be used normally when the store's reply to its creation
+  was lost. Before, the local journal did not record the family: flushing it
+  and shutting down failed, and after a crash the database could refuse to open
+  from its local directory with `flush frontier is missing for family`. The same
+  happened when the local journal write failed after the store had accepted the
+  creation (#1318).
 - A failed cloud write or a `compact_all` timeout during a compaction no longer
   stops all compaction until reopen. Before, L0 files built up after such a
   failure and writes ended in a permanent `WriteStall`. The interrupted

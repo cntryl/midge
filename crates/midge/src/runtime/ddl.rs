@@ -583,11 +583,7 @@ fn apply_remote_committed_visibility(
         return Ok(());
     }
     state.manifest.apply_edit(edit)?;
-    if let ManifestEdit::DropColumnFamilyAt { id, .. } = edit {
-        // The local journal lacks this drop until restart reconciliation
-        // replays it; retain the family's files until then.
-        state.recovery.unjournaled_family_drops.insert(*id);
-    }
+    state.recovery.unjournaled_family_change = Some(edit.clone());
     apply_family_visibility(state, edit);
     Ok(())
 }
@@ -609,7 +605,8 @@ fn apply_local_edit_for(
     origin: cntryl_midge_durability::metadata::accounting::Origin,
 ) -> MidgeResult<()> {
     if local_edit_matches(state, edit) {
-        return Ok(());
+        // Memory can show a committed change that the journal still lacks.
+        return state.journal_visible_family_change(origin);
     }
     let memory_mode = state.is_memory_mode();
     let prepared = state.manifest.prepare_edit(edit)?;
@@ -998,10 +995,8 @@ pub(crate) fn execute_within(
                             && authority.validate(deadline).is_ok()
                     }) =>
             {
-                apply_remote_committed_visibility(state, edit)?;
                 state.mark_persistence_anomaly();
-                tracing::warn!(%error, "remote DDL CAS committed despite a lost response; retaining prepare for local reconciliation");
-                return Ok(());
+                tracing::warn!(%error, "remote DDL CAS committed despite a lost response");
             }
             Ok(_) => {
                 state.mark_persistence_anomaly();
@@ -1045,6 +1040,10 @@ fn remote_cas_definitely_not_committed(
 #[cfg(test)]
 #[path = "ddl_drop_pressure_tests.rs"]
 mod drop_pressure_tests;
+
+#[cfg(test)]
+#[path = "ddl_journal_tests.rs"]
+mod journal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1535,6 +1534,37 @@ mod tests {
             registry.expect("committed registry").writer_epoch,
             Some(authority.writer_epoch)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn should_journal_a_create_when_its_registry_reply_was_lost() -> MidgeResult<()> {
+        // Arrange
+        let temp = tempfile::tempdir()?;
+        let state_path = temp.path().join("state");
+        let storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
+            Arc::new(LoseFirstRegistryCasCallback {
+                inner: Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock()),
+                armed: AtomicBool::new(true),
+                registry_writes: AtomicUsize::new(0),
+            }),
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        ));
+        let mut state = RuntimeState::new(state_path.clone(), false);
+        let create = create_edit(&state, "orders")?;
+        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
+            std::time::Duration::from_secs(30),
+        );
+
+        // Act
+        execute_within(&mut state, Some(&storage), &create, None, &deadline)?;
+
+        // Assert: nothing is left for a later step to settle.
+        let journaled = cntryl_midge_durability::metadata::ManifestPersistence::load(&state_path)
+            .map_err(MidgeError::Internal)?;
+        assert!(FamilyLifecycleEdit::of(&create)
+            .is_some_and(|create| create.is_reflected_in(&journaled)));
+        assert!(!local_prepare_exists(&state)?);
         Ok(())
     }
 

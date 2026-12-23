@@ -79,7 +79,13 @@ impl RuntimeState {
             .reclaimable_column_family_files(self.oldest_active_snapshot_sequence());
         // Journaling a reclaim for a family whose drop never reached the
         // journal would make replay fail; leaking its files is safe.
-        candidates.retain(|(cf_id, _)| !self.recovery.unjournaled_family_drops.contains(cf_id));
+        candidates.retain(|(cf_id, _)| {
+            !matches!(
+                &self.recovery.unjournaled_family_change,
+                Some(cntryl_midge_durability::metadata::ManifestEdit::DropColumnFamilyAt { id, .. })
+                    if id == cf_id
+            )
+        });
         let edits = candidates
             .iter()
             .map(|(cf_id, names)| {

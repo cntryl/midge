@@ -18,6 +18,11 @@ const SHUTDOWN: Duration = Duration::from_secs(20);
 const RESUME_LIMIT: Duration = Duration::from_mins(1);
 
 fn open(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> Engine {
+    open_process(cache, &store.process(), clock)
+}
+
+/// Open an engine that the caller can crash through `process`.
+fn open_process(cache: &Path, process: &SimulatedObjectStore, clock: &SimulatedClock) -> Engine {
     Engine::open(
         OpenOptions::cloud(
             cache,
@@ -26,7 +31,7 @@ fn open(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> E
                 "outage/",
             ),
         )
-        .object_store_for_testing(Arc::new(store.process()))
+        .object_store_for_testing(Arc::new(process.clone()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(1))
         .build()
@@ -82,6 +87,30 @@ fn interrupted<T>(
     let error = change().err();
     store.set_schedule(Schedule::Eager);
     error
+}
+
+/// Apply registry writes, but lose every reply, while `change` runs.
+fn unanswered<T>(
+    store: &SimulatedObjectStore,
+    change: impl FnOnce() -> MidgeResult<T>,
+) -> MidgeResult<T> {
+    store.set_schedule(Schedule::Seeded {
+        seed: 7,
+        fates: vec![Fate::FailAfter(Failure::Timeout)],
+        scope: vec![REGISTRY.into()],
+        operations: vec![Operation::Put],
+    });
+    let result = change();
+    store.set_schedule(Schedule::Eager);
+    result
+}
+
+/// End the process without a clean shutdown and let its lease run out.
+fn crash(mut engine: Engine, process: &SimulatedObjectStore, clock: &SimulatedClock) {
+    process.process_crash();
+    let _ = engine.shutdown(Duration::from_millis(200));
+    drop(engine);
+    clock.advance(Duration::from_mins(20));
 }
 
 /// Write until it is accepted, with no other call that could settle the change.
@@ -250,6 +279,67 @@ fn should_shut_down_when_an_interrupted_column_family_create_is_unsettled() {
         get(&reopened, "default").as_deref(),
         Some(b"before".as_slice())
     );
+    reopened
+        .shutdown(SHUTDOWN)
+        .expect("shut down recovered engine");
+}
+
+#[test]
+fn should_flush_a_new_family_when_the_reply_to_its_create_was_lost() {
+    // Arrange
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &store, &clock);
+    let orders = unanswered(&store, || engine.create_column_family("orders"))
+        .expect("the registry shows the create");
+    put(&engine, "orders", "first").expect("write to the new family");
+
+    // Act
+    let flushed = engine.flush_cf(&orders);
+    let shutdown = engine.shutdown(SHUTDOWN);
+
+    // Assert
+    flushed.expect("flush the new family");
+    shutdown.expect("shut down after the flush");
+    drop(engine);
+    let empty = tempfile::tempdir().expect("create empty cache");
+    for directory in [cache.path(), empty.path()] {
+        let mut reopened = open(directory, &store, &clock);
+        assert_eq!(
+            get(&reopened, "orders").as_deref(),
+            Some(b"first".as_slice())
+        );
+        reopened
+            .shutdown(SHUTDOWN)
+            .expect("shut down recovered engine");
+    }
+}
+
+#[test]
+fn should_reopen_the_same_directory_when_a_create_then_its_drop_lost_their_replies() {
+    // Arrange
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let process = store.process();
+    let engine = open_process(cache.path(), &process, &clock);
+    put(&engine, "default", "kept").expect("write before the changes");
+    let orders = unanswered(&store, || engine.create_column_family("orders"))
+        .expect("the registry shows the create");
+    unanswered(&store, || engine.drop_column_family(orders.id()))
+        .expect("the registry shows the drop");
+
+    // Act
+    crash(engine, &process, &clock);
+    let mut reopened = open(cache.path(), &store, &clock);
+
+    // Assert
+    assert_eq!(
+        get(&reopened, "default").as_deref(),
+        Some(b"kept".as_slice())
+    );
+    assert!(reopened.get_column_family("orders").is_none());
     reopened
         .shutdown(SHUTDOWN)
         .expect("shut down recovered engine");

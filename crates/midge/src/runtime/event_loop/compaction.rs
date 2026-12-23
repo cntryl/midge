@@ -172,7 +172,7 @@ impl EventLoop {
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
-        self.state.retry_metadata_reload()?;
+        self.state.sync_metadata_with_journal()?;
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
         if plan.output_seq == 0 {
             plan.output_seq = self.allocate_compaction_sst_name(plan.cf_id)?;

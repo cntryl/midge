@@ -385,9 +385,11 @@ pub struct RecoveryStatus {
     /// resolved. The event loop reads this instead of matching the phrase
     /// "DDL authority is ambiguous" in an error message.
     pub ddl_authority_ambiguous: bool,
-    /// Families whose committed drop is visible in memory but absent from the
-    /// local journal. Reclamation would journal an edit that replay rejects.
-    pub unjournaled_family_drops: std::collections::BTreeSet<u32>,
+    /// A committed column-family change that memory shows but the local journal
+    /// lacks. Replay rejects any later edit about the family, so the change is
+    /// journaled first. There is never a second one: the next change settles
+    /// this one before it starts.
+    pub unjournaled_family_change: Option<cntryl_midge_durability::metadata::ManifestEdit>,
     pub metadata: MetadataSync,
 }
 
@@ -398,7 +400,7 @@ impl RecoveryStatus {
             opened_in_salvage_mode,
             persistence_anomaly_detected: false,
             ddl_authority_ambiguous: false,
-            unjournaled_family_drops: std::collections::BTreeSet::new(),
+            unjournaled_family_change: None,
             metadata: MetadataSync::Current,
         }
     }
