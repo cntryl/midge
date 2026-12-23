@@ -55,14 +55,17 @@ options before opening. Public builder controls include `goal`,
 ## Entry size admission
 
 `Transaction::put`, `insert`, and point `delete` reject entries whose full key,
-value, and SST V5 entry header exceed 64 MiB, returning `MidgeError::ResourceLimit`
+value, and SST V5 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
 before adding the operation to the transaction or spilling it to disk. A rejected
 operation leaves previously staged operations intact. The check uses the full key
 because any entry can start a block after flush or compaction.
 
-Near that limit the header occupies 31 to 34 bytes, depending on both lengths; TTL
-presence does not change its size. For a three-byte key, the maximum value size
-is therefore 67,108,830 bytes. Memory/admission budgets can impose smaller limits.
+The framing takes 26 bytes plus the key length and the value length as variable
+length integers, which take one to four bytes each: one byte up to 127, two up
+to 16,383, three up to 2,097,151, and four above. Those 26 bytes always include
+the eight bytes of an expiration time, so a TTL does not change the limit. For a
+three-byte key, the maximum value size is therefore 67,108,830 bytes.
+Memory/admission budgets can impose smaller limits.
 A commit that needs a check (`insert`, `ConflictPolicy::AbortOnWriteConflict` or
 `assert_value`) has no smaller limit than one that does not.
 
@@ -76,7 +79,6 @@ Except in an in-memory database, an entry also has to fit into a WAL record. Whe
 key and value exceed 67,108,797 bytes together, that can depend on whether the
 value compresses. If it does not fit, the commit returns
 `MidgeError::ResourceLimit` and logs nothing.
-
 The admission ceiling applies regardless of the selected compression policy.
 `delete_range` applies point-key limits to both endpoints and limits their
 combined encoded range block to 64 MiB, including its 20-byte header. Rejection
@@ -85,8 +87,8 @@ also leaves previously staged operations intact.
 Readable legacy uncompressed entries larger than this admission ceiling remain
 readable and compactable when the compaction memory budget can hold their working
 buffers. Compaction writes oversized blocks uncompressed, even when compression
-is configured. This preserves SST V4 compatibility without relaxing compressed
-decoder limits or repairing previously written oversized compressed blocks.
+is configured. This keeps such files usable without relaxing compressed decoder
+limits or repairing previously written oversized compressed blocks.
 
 Disabling `background_compaction` suppresses ordinary automatic work. Reaching
 the hard L0 admission ceiling still schedules pressure-recovery compaction during
