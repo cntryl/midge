@@ -364,10 +364,19 @@ fn assert_expired_native_submission(request: TimedRequest) -> MidgeResult<()> {
 
     // Assert: an unsubmitted request has a definite unchanged outcome and
     // leaves the writer retryable rather than poisoning it with unknown I/O.
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::Timeout(_))
-    ));
+    // For an append that is a refusal; `Timeout` would read as a possible write.
+    let expected = match request {
+        TimedRequest::Append => {
+            matches!(result, Err(cntryl_midge_core::common::MidgeError::Busy(_)))
+        }
+        TimedRequest::Sync => {
+            matches!(
+                result,
+                Err(cntryl_midge_core::common::MidgeError::Timeout(_))
+            )
+        }
+    };
+    assert!(expected, "{result:?}");
     if let Some(unchanged) = unchanged {
         assert!(unchanged);
     }
