@@ -16,7 +16,7 @@ impl EventLoop {
             .cloud_coordinator
             .cloud_metadata_storage
             .is_none()
-            || self.cloud_maintenance_control_blocked()
+            || self.optional_metadata_work_blocked()
         {
             return None;
         }

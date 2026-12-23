@@ -118,6 +118,8 @@ impl EventLoop {
         // publication gate. Give the run loop a chance to dispatch it before
         // another maintenance prune reacquires the gate; otherwise a steady
         // stream of eligible WAL segments can defer the same request forever.
+        // A drop that still waits for its flushes holds cleanup back as well:
+        // their results need the gate, which cleanup keeps for its remote work.
         if self.routing.pending_msg.is_some()
             || !self
                 .publication

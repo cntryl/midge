@@ -143,7 +143,7 @@ impl EventLoop {
     /// turn. Completion, rather than this journal append, admits its names.
     pub(super) fn prefetch_flush_sst_names_if_due(&mut self) {
         if self.actors.cloud_coordinator.hybrid_storage.is_none()
-            || self.cloud_maintenance_control_blocked()
+            || self.optional_metadata_work_blocked()
             || self.compaction_compute_owned()
             || !self.state.sst_names.reservation_retry.is_ready()
         {

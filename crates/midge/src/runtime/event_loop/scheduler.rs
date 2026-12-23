@@ -513,19 +513,21 @@ impl EventLoop {
         outcome
     }
 
+    /// The request deferred behind publication that can run as soon as the
+    /// gate is free. A drop whose family still has work in flight cannot.
+    pub(super) fn next_restorable_deferred_message(&self) -> Option<usize> {
+        self.publication
+            .publication_gate
+            .next_restorable_index(|cf_id| self.column_family_publication_pipeline_active(cf_id))
+    }
+
     pub(super) fn restore_publication_deferred_message(&mut self) {
         if !self.shutdown.shutting_down
             && !self.publication.publication_gate.is_active()
             && self.publication.verification_barrier.token.is_none()
             && self.routing.pending_msg.is_none()
         {
-            if let Some(index) = self
-                .publication
-                .publication_gate
-                .next_restorable_index(|cf_id| {
-                    self.column_family_publication_pipeline_active(cf_id)
-                })
-            {
+            if let Some(index) = self.next_restorable_deferred_message() {
                 self.routing.pending_msg = self.publication.publication_gate.finish_at(index);
             }
         }
