@@ -13741,6 +13741,153 @@ mod storage_verification_hardening {
     }
 
     #[cfg(feature = "failpoints")]
+    type UseAfterProbe = [Result<(), MidgeError>; 3];
+
+    /// Hold a sync commit in its fsync, let `probe` time out behind it, then
+    /// finish the fsync. Returns the next commit, the next verification and
+    /// the shutdown.
+    #[cfg(feature = "failpoints")]
+    fn use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+        options: impl FnOnce(&Path) -> OpenOptions,
+        durability: WriteOptions,
+        probe: impl Fn(&Engine) -> bool,
+    ) -> UseAfterProbe {
+        let _guard = FAILPOINT_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let mut engine = Engine::open(options(temp_dir.path())).expect("open engine");
+        let cf = engine.get_column_family("default").expect("default").id();
+        let write = |key: &[u8]| {
+            let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
+            tx.put(key.to_vec(), b"value".to_vec(), None)?;
+            tx.commit(durability)
+        };
+        let (entered, entry) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+        let held = Mutex::new(held);
+        let point = "midge::wal::before_physical_sync";
+        fail::cfg_callback(point, move || {
+            let _ = entered.try_send(());
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })
+        .expect("hold the fsync");
+        let timed_out = std::thread::scope(|scope| {
+            let slow = scope.spawn(|| write(b"slow"));
+            entry.recv_timeout(Duration::from_secs(5)).expect("fsync");
+            let timed_out = probe(&engine);
+            // Let the caller's cleanup reach the runtime before the fsync ends.
+            std::thread::sleep(Duration::from_millis(300));
+            fail::remove(point);
+            release.send(()).expect("finish the fsync");
+            slow.join().expect("writer").expect("slow commit succeeds");
+            timed_out
+        });
+        assert!(timed_out, "the probe must time out behind the fsync");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let commit = loop {
+            match write(b"next") {
+                Err(MidgeError::Busy(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
+        let verification = engine
+            .storage_verifier()
+            .verify_storage(Duration::from_secs(30))
+            .map(|_| ());
+        let shutdown = engine.shutdown(Duration::from_secs(5));
+        scenario.teardown();
+        [commit, verification, shutdown]
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn local_options(path: &Path) -> OpenOptions {
+        OpenOptions::local(path).build().expect("local options")
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn cloud_options(path: &Path) -> OpenOptions {
+        OpenOptions::cloud_simulated(path, "bucket", "lost-barrier")
+            .background_compaction(false)
+            .build()
+            .expect("cloud options")
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn verification_times_out(engine: &Engine) -> bool {
+        matches!(
+            engine
+                .storage_verifier()
+                .verify_storage(Duration::from_millis(100)),
+            Err(MidgeError::Timeout(_))
+        )
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn backup_times_out(engine: &Engine) -> bool {
+        let parent = tempfile::tempdir().expect("backup parent");
+        matches!(
+            engine.backup_to(parent.path().join("backup"), Duration::from_millis(100)),
+            Err(MidgeError::Timeout(_))
+        )
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = local_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::sync(),
+            verification_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_writes_when_a_backup_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = local_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::sync(),
+            backup_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_accept_cloud_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
+        // Arrange
+        let options = cloud_options;
+
+        // Act
+        let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
+            options,
+            WriteOptions::cloud_strict(),
+            verification_times_out,
+        );
+
+        // Assert
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    }
+
+    #[cfg(feature = "failpoints")]
     #[test]
     fn should_retain_primary_lease_when_shutdown_overlaps_timed_out_verification() {
         // Arrange

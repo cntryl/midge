@@ -65,7 +65,7 @@ mod write_admission_tests;
 #[derive(Clone)]
 pub struct RuntimeHandle {
     pub(crate) write_admission: Arc<super::write_admission::WriteAdmission>,
-    pub(super) msg_tx: Sender<RuntimeMsg>,
+    pub(crate) msg_tx: Sender<RuntimeMsg>,
     pub(super) router: Arc<ResponseRouter>,
     /// Lock-free snapshot cache for read-path bypass.
     ///

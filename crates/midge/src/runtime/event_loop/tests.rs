@@ -1938,6 +1938,60 @@ fn should_capture_runtime_health_at_verification_barrier_acquisition() {
     ));
 }
 
+/// Both requests that freeze the storage layout.
+const BEGIN_LAYOUT_BARRIER: [fn(&mut EventLoop, u64) -> HandleOutcome; 2] = [
+    EventLoop::begin_storage_verification,
+    EventLoop::begin_backup_capture,
+];
+
+#[test]
+fn should_not_hold_a_barrier_when_its_caller_stopped_waiting_first() {
+    for begin in BEGIN_LAYOUT_BARRIER {
+        // Arrange: the caller timed out, and its end request came first.
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+        let router = Arc::clone(&event_loop.routing.router);
+        let _late = router.register(104, "TestRequest");
+        assert!(router.abandon(104, Duration::from_millis(1)));
+        let end = router.register(105, "TestRequest");
+        event_loop.end_storage_verification(105, 104);
+
+        // Act
+        begin(&mut event_loop, 104);
+
+        // Assert: the next caller gets the barrier.
+        assert!(matches!(
+            end.try_recv(),
+            Ok(RuntimeResponse::Error {
+                error: cntryl_midge_core::common::MidgeError::InvalidArgument(_),
+                ..
+            })
+        ));
+        assert_eq!(event_loop.publication.verification_barrier.token, None);
+        let next = router.register(106, "TestRequest");
+        begin(&mut event_loop, 106);
+        assert!(matches!(
+            next.try_recv(),
+            Ok(RuntimeResponse::StorageVerificationBarrier { token: 106, .. })
+        ));
+        assert_eq!(event_loop.publication.verification_barrier.token, Some(106));
+    }
+}
+
+#[test]
+fn should_not_hold_a_barrier_when_nobody_receives_the_answer() {
+    for begin in BEGIN_LAYOUT_BARRIER {
+        // Arrange: the caller is still registered, but its receiver is gone.
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+        drop(event_loop.routing.router.register(104, "TestRequest"));
+
+        // Act
+        begin(&mut event_loop, 104);
+
+        // Assert
+        assert_eq!(event_loop.publication.verification_barrier.token, None);
+    }
+}
+
 #[test]
 fn should_reject_storage_verification_while_flush_publication_is_active() {
     // Arrange

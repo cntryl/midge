@@ -125,11 +125,24 @@ impl EventLoop {
         self.begin_layout_barrier(request_id, true)
     }
 
+    /// Freeze the storage layout for the caller of `request_id`.
+    ///
+    /// The barrier has no time limit: only its caller ends it. This request can
+    /// wait behind a WAL sync for longer than its caller does, and the caller's
+    /// end request does not wait with it. So a caller that is gone gets no
+    /// barrier, whether it left before this runs or before the answer arrived.
     pub(super) fn begin_layout_barrier(
         &mut self,
         request_id: u64,
         sync_wal: bool,
     ) -> HandleOutcome {
+        if self.routing.router.registered_at(request_id).is_none() {
+            tracing::debug!(
+                request_id,
+                "dropping a storage barrier request whose caller stopped waiting"
+            );
+            return HandleOutcome::Continue;
+        }
         let active_compactions = self
             .state
             .active_compactions
@@ -164,18 +177,22 @@ impl EventLoop {
             return HandleOutcome::Continue;
         }
 
-        let activated = self.publication.verification_barrier.activate(request_id);
-        debug_assert!(activated);
         cntryl_midge_core::failpoints::fail_point!("midge::verification::before_barrier_response");
-        self.respond(
-            request_id,
-            RuntimeResponse::StorageVerificationBarrier {
+        // This thread makes every layout change, so none can come between the
+        // answer and the activation.
+        let delivered = self
+            .routing
+            .router
+            .deliver(RuntimeResponse::StorageVerificationBarrier {
                 request_id,
                 token: request_id,
                 health: self.state.health(),
                 sequence: self.state.sequence,
-            },
-        );
+            });
+        if delivered {
+            let activated = self.publication.verification_barrier.activate(request_id);
+            debug_assert!(activated);
+        }
         HandleOutcome::Continue
     }
 
