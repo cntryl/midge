@@ -8274,6 +8274,7 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
     // The recovered upload runs on the storage worker. Release the test's
     // process-global failpoint write lock before asking that worker to evaluate
     // its (now disabled) failpoint hooks.
+    scenario.teardown();
     drop(test_guard);
     assert!(
         el.state.persistence_anomaly_detected(),
@@ -8295,7 +8296,7 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
     );
 
     let msg_rx = crossbeam::channel::unbounded::<RuntimeMsg>().1;
-    let recovery_deadline = Instant::now() + Duration::from_secs(2);
+    let recovery_deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < recovery_deadline
         && el.state.wal.frontiers.cloud_durable() < max_sequence
     {
@@ -8311,7 +8312,6 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
         "callerless retry must close the frontier after provider recovery"
     );
     assert!(el.actors.cloud_coordinator.cloud_wal.backlog().is_empty());
-    scenario.teardown();
     Ok(())
 }
 

@@ -36,19 +36,24 @@ fn unchanged_family_mirror_work(families: u32) -> MidgeResult<usize> {
         Arc::new(MockCloudBackend::new()),
         "family-identities".into(),
     ));
-    let lease = Arc::new(CloudStorageLease::new_provider_backed(
-        CloudLeaseConfig {
-            bucket: "test".into(),
-            prefix: "family-identities".into(),
-        },
-        directory.path().to_path_buf(),
-        Arc::clone(&cloud),
-    ));
+    // Nothing renews this lease, so it has to outlast a slow machine.
+    let lease = Arc::new(
+        CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
+            CloudLeaseConfig {
+                bucket: "test".into(),
+                prefix: "family-identities".into(),
+            },
+            Arc::clone(&cloud),
+            Duration::from_secs(1),
+            Duration::from_mins(30),
+            cntryl_midge_durability::lease::LeaseClock::default(),
+        ),
+    );
     let _guard = Arc::clone(&lease).try_acquire()?;
     let store = lease.get_leader_store().expect("provider lease store");
     let lock = crate::runtime::MetadataPublicationLock::default();
     let holder = lease.holder_id();
-    let budget = Duration::from_secs(15);
+    let budget = Duration::from_mins(2);
     let mirror = || {
         mirror_control_metadata_within(
             CloudMetadataMirrorContext {

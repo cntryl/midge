@@ -27,13 +27,28 @@ pub use crate::fail_point;
 #[cfg(feature = "failpoints")]
 pub use fail;
 
-/// Return whether a boolean failpoint is active.
+/// Return whether a boolean failpoint is active for this thread.
+///
+/// While a failpoint test holds the gate, its settings are only meant for that
+/// test and its workers. Any other thread sees the failpoint as inactive. It
+/// does not wait for the gate, because callers may hold a subsystem lock.
 #[inline]
 #[must_use]
 pub fn is_active(name: &str) -> bool {
     #[cfg(feature = "failpoints")]
     {
-        fail::eval(name, |_| true).unwrap_or(false)
+        let read = if skips_gate() {
+            None
+        } else {
+            let read = gate().try_read();
+            if read.is_none() {
+                return false;
+            }
+            read
+        };
+        let active = fail::eval(name, |_| true).unwrap_or(false);
+        drop(read);
+        active
     }
 
     #[cfg(not(feature = "failpoints"))]
@@ -434,6 +449,28 @@ mod tests {
         worker.join().expect("worker");
         assert!(!started_early, "the next test must wait for the scope");
         assert!(scope_had_ended);
+    }
+
+    #[test]
+    fn should_hide_a_boolean_failpoint_when_another_test_configured_it() {
+        // Arrange
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        let point = "midge::adapter::isolated_boolean";
+        fail::cfg(point, "return").expect("configure boolean failpoint");
+        let inherited = super::worker_gate();
+
+        // Act
+        let unrelated = std::thread::spawn(move || super::is_active(point));
+        let own_worker = std::thread::spawn(move || inherited.run(|| super::is_active(point)));
+        let unrelated = unrelated.join().expect("unrelated thread");
+        let own_worker = own_worker.join().expect("own worker");
+        scenario.teardown();
+        drop(guard);
+
+        // Assert
+        assert!(!unrelated, "another test must not see this failpoint");
+        assert!(own_worker, "a worker of this test must see it");
     }
 
     #[test]

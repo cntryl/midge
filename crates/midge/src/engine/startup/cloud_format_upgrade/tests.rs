@@ -3,6 +3,9 @@ use cntryl_midge_durability::lease::PrimaryLease as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Only ends a test that hangs. A slow machine does not reach it.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 struct MigrationFixture {
     backend: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
     cloud: Arc<CloudStorage>,
@@ -54,12 +57,12 @@ impl MigrationFixture {
             lease.epoch(),
             None,
             source.clone(),
-            Duration::from_secs(2),
+            HANG_LIMIT,
         )?;
         let source_bodies = read_committed_metadata_bodies_within(
             &cloud,
             &source,
-            &OperationDeadline::from_budget(Duration::from_secs(2)),
+            &OperationDeadline::from_budget(HANG_LIMIT),
         )?;
         let candidate = stage_candidate(&cloud, &source_bodies)?;
         let migration_id = "81900000-0000-4000-8000-000000000001".to_string();
@@ -79,21 +82,21 @@ impl MigrationFixture {
             &cloud,
             &pending,
             &source,
-            &OperationDeadline::from_budget(Duration::from_secs(2)),
+            &OperationDeadline::from_budget(HANG_LIMIT),
         )?;
         if stage_descriptor {
             stage_candidate_descriptor(
                 &cloud,
                 &pending,
                 &candidate,
-                &OperationDeadline::from_budget(Duration::from_secs(2)),
+                &OperationDeadline::from_budget(HANG_LIMIT),
             )?;
         }
         store.install_format_10_pending(
             &lease.holder_id(),
             lease.epoch(),
             pending.clone(),
-            Duration::from_secs(2),
+            HANG_LIMIT,
         )?;
         backend.clear_history();
         Ok(Self {
@@ -114,13 +117,13 @@ impl MigrationFixture {
             self.store.as_ref(),
             &self.lease.holder_id(),
             self.lease.epoch(),
-            Duration::from_secs(3),
+            HANG_LIMIT,
             None,
         )
     }
 
     fn selected(&self) -> MidgeResult<Option<CloudMetadataGeneration>> {
-        match self.store.read_committed_metadata(Duration::from_secs(2))? {
+        match self.store.read_committed_metadata(HANG_LIMIT)? {
             CloudMetadataHead::Committed(generation) => Ok(Some(generation)),
             CloudMetadataHead::Uncommitted => Ok(None),
             CloudMetadataHead::MissingLease => Err(MidgeError::LeaseIndeterminate(
@@ -133,7 +136,7 @@ impl MigrationFixture {
         Ok(self.store.read_format_migration_gate(
             &self.lease.holder_id(),
             self.lease.epoch(),
-            Duration::from_secs(2),
+            HANG_LIMIT,
         )?)
     }
 
@@ -213,7 +216,7 @@ fn upload_generation(
     generation: &CloudMetadataGeneration,
     bodies: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> MidgeResult<()> {
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
+    let deadline = OperationDeadline::from_budget(HANG_LIMIT);
     for object in &generation.objects {
         let body = bodies
             .get(&object.file_name)
@@ -247,7 +250,7 @@ fn should_resume_pending_cloud_migration_from_exact_v9_predecessor() -> MidgeRes
         read_source_descriptor(
             &fixture.cloud,
             &fixture.pending,
-            &OperationDeadline::from_budget(Duration::from_secs(2)),
+            &OperationDeadline::from_budget(HANG_LIMIT),
         )?,
         fixture.source,
         "the exact v9 source descriptor remains outside the v10 body namespace GC"
@@ -265,7 +268,7 @@ fn should_finalize_pending_gate_when_exact_candidate_is_already_selected() -> Mi
         fixture.lease.epoch(),
         Some(&fixture.source),
         fixture.candidate.clone(),
-        Duration::from_secs(2),
+        HANG_LIMIT,
     )?;
     fixture.backend.clear_history();
 
@@ -333,7 +336,7 @@ fn should_refuse_migration_descriptor_when_successful_put_has_no_readback() -> M
         "return",
     )
     .map_err(MidgeError::Internal)?;
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
+    let deadline = OperationDeadline::from_budget(HANG_LIMIT);
 
     // Act
     let result = stage_candidate_descriptor(
@@ -365,7 +368,7 @@ fn should_reject_changed_candidate_descriptor_before_startup_catalog_mutation() 
     changed.manifest_horizon += 1;
     let wire = serde_json::to_vec(&CandidateDescriptor::from(&changed))
         .expect("encode changed descriptor");
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
+    let deadline = OperationDeadline::from_budget(HANG_LIMIT);
     BlockingCloud::new(&fixture.cloud, &deadline).put_with_headers(
         &fixture.pending.candidate.descriptor_key,
         wire,
@@ -397,7 +400,7 @@ fn should_reject_changed_candidate_object_before_startup_catalog_mutation() -> M
         .iter()
         .find(|object| object.file_name == "metadata/generations/upgrade-candidate/manifest/base")
         .expect("candidate manifest base object");
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
+    let deadline = OperationDeadline::from_budget(HANG_LIMIT);
     cntryl_midge_storage::cloud::BlockingCloud::new(&fixture.cloud, &deadline).put_with_headers(
         &object.object_key,
         b"changed candidate".to_vec(),
@@ -431,7 +434,7 @@ fn force_unexpected_pointer_selection(
     cloud: &CloudStorage,
     candidate: &CloudMetadataGeneration,
 ) -> MidgeResult<()> {
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
+    let deadline = OperationDeadline::from_budget(HANG_LIMIT);
     let wire = BlockingCloud::new(cloud, &deadline)
         .get_optional("metadata/committed-pointer.v1")?
         .ok_or(MidgeError::NotFound)?;

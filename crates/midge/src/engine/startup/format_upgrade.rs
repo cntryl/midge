@@ -361,7 +361,8 @@ mod tests {
         // staging the new closure but before selecting its FORMAT marker.
         let directory = tempfile::tempdir()?;
         let opts = crate::OpenOptions::local(directory.path()).build()?;
-        let timeout = Duration::from_secs(5);
+        // Other failpoint tests can hold the gate for a while.
+        let timeout = Duration::from_mins(2);
         let write = |key: &[u8]| -> MidgeResult<()> {
             let mut engine = Engine::open(opts.clone())?;
             let cf = engine.get_column_family("default").expect("default family");
