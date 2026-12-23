@@ -175,20 +175,29 @@ fn should_sort_locally_without_changing_durable_wal_manifest_or_cloud_objects() 
             OpenOptions::local(root.path())
         };
         let engine = Engine::open(builder.background_compaction(false).build()?)?;
-        let before = durable_files(root.path())?;
+        let deadline = std::time::Instant::now() + TIMEOUT;
 
-        // Act
-        let writer = write_scratch(&engine)?;
-        assert!(std::fs::read_dir(root.path().join(SCRATCH))?.count() > 0);
-        assert_scratch_output(writer)?;
+        // Act: a cloud database reserves its first SST names in the background
+        // soon after it opened, which also changes durable files. That happens
+        // once, so it cannot hide a sort that changes them in every round.
+        let changed = loop {
+            let before = durable_files(root.path())?;
+            let writer = write_scratch(&engine)?;
+            assert!(std::fs::read_dir(root.path().join(SCRATCH))?.count() > 0);
+            assert_scratch_output(writer)?;
+            let after = durable_files(root.path())?;
+            let changed: Vec<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .cloned()
+                .collect();
+            if changed.is_empty() || std::time::Instant::now() >= deadline {
+                break changed;
+            }
+        };
 
         // Assert
-        let after = durable_files(root.path())?;
-        let changed: Vec<_> = before
-            .keys()
-            .chain(after.keys())
-            .filter(|path| before.get(*path) != after.get(*path))
-            .collect();
         assert!(
             changed.is_empty(),
             "scratch changed durable files in cloud={cloud}: {changed:?}"
