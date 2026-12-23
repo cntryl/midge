@@ -170,6 +170,15 @@ a value of several MiB be read although its stored and its decoded form
 together exceed the read pool. A block read in borrowed memory is not cached,
 so frequent reads of such values need a larger memory budget.
 
+The filter and the lookup indexes of a file only save time. When they do not fit
+the share for file metadata, the file is read without them, which costs extra
+block reads for each lookup. The block index and the range deletes of a file are
+always loaded; a file whose range deletes need more than the read pool is opened
+again for each read. To avoid both, compaction starts a new file, and a memtable
+with many range deletes is flushed early, when the metadata of one file reaches
+about a quarter of that share. A database that was written with much more memory
+can still hold larger files until compaction rewrites them.
+
 A read never waits for memory. It fails with `ResourceLimit` when the bytes do
 not fit even without idle memory, for example while writers and compaction use
 the whole budget, or when a database is reopened with a budget that is too

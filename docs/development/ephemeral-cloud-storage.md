@@ -28,11 +28,20 @@ return the requested range, length, and identity; a whole-object response is
 rejected and its response buffering is capped. Arbitrary local SST files are
 not trusted as a cache of that identity.
 
-One quarter of the configured shared block-cache allowance is reserved for
-reader metadata. Idle readers are evicted under pressure; active readers keep
-their reservations until released. A read that cannot fit its required
-metadata fails with a resource error. The remaining allowance holds data
-blocks. A scan cannot leave every previously visited SST reader resident.
+One quarter of the configured shared block-cache allowance is the share for
+reader metadata. The remaining allowance holds data blocks. Idle readers are
+evicted under pressure; active readers keep their reservations until released.
+A read whose index or range tombstones exceed the share uses the rest of the
+allowance and then idle foreground memory, always charged; such a reader is
+closed after the read. It fails with a resource error only when the bytes fit
+nowhere. Filters, tries and the range-tombstone lookup index only save time, so
+a reader without room for them opens without them and checks the data itself.
+Range tombstones are never left out. A scan cannot leave every previously
+visited SST reader resident.
+
+New files stay small beside that share. Compaction starts another output, and
+an active memtable becomes due for a flush, when the metadata that a reader
+would load reaches about a quarter of the share.
 
 Reader admission deduplicates simultaneous opens of the same immutable SST.
 Independent SSTs can open concurrently within a small metadata-budget-derived

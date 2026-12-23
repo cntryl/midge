@@ -129,6 +129,12 @@ pub struct SstFileIo {
         Option<crate::memtable::range_tombstone_index::FragmentedRangeTombstones>,
     metadata_budget: Option<ReadMemory>,
     metadata_reservations: Vec<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+    /// Charges of the filter, the trie and the range tombstone index. These
+    /// never borrow memory.
+    accelerator_reservations: Vec<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+    /// A part that makes reads faster was left out only because other readers
+    /// held the memory at that moment.
+    accelerator_postponed: bool,
 }
 
 /// Exact immutable blocks emitted by the production SST writer for decoder
@@ -576,9 +582,12 @@ impl SstRawVersionScan {
         let (block, decompressed_reservation) = self.reader.read_framed_block(
             file,
             &handle,
-            self.budget
-                .as_ref()
-                .map(|budget| (budget, "compressed SST block")),
+            |size| {
+                self.budget
+                    .as_ref()
+                    .map(|budget| budget.reserve(size, "compressed SST block"))
+                    .transpose()
+            },
             |decoded_size| {
                 self.budget
                     .as_ref()
@@ -995,6 +1004,8 @@ impl SstFileIo {
             range_tombstone_index: None,
             metadata_budget: None,
             metadata_reservations: Vec::new(),
+            accelerator_reservations: Vec::new(),
+            accelerator_postponed: false,
         }
     }
 
@@ -1090,8 +1101,34 @@ impl SstFileIo {
     pub fn metadata_bytes(&self) -> usize {
         self.metadata_reservations
             .iter()
+            .chain(&self.accelerator_reservations)
             .map(ResourceReservation::bytes)
             .sum()
+    }
+
+    /// Release what only speeds up lookups. A reader that merges whole files
+    /// has no use for it once opening the file has checked it.
+    #[must_use]
+    pub fn without_accelerators(mut self) -> Self {
+        self.trie_reader = None;
+        self.block_bloom_filter = None;
+        self.range_tombstone_index = None;
+        self.accelerator_reservations = Vec::new();
+        self
+    }
+
+    /// Whether later reads may reuse this reader. One that holds borrowed
+    /// memory ends with the reads that share it, and one that missed the
+    /// memory for its filter or an index should be opened again.
+    #[must_use]
+    pub fn is_reusable(&self) -> bool {
+        !self.accelerator_postponed
+            && self.metadata_budget.as_ref().is_none_or(|memory| {
+                !self
+                    .metadata_reservations
+                    .iter()
+                    .any(|charge| memory.is_borrowed(charge))
+            })
     }
 
     pub fn file_size(&self) -> u64 {
@@ -1111,25 +1148,6 @@ impl SstFileIo {
         budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<SstFileSummary> {
         Self::open_for_compaction(path, fs, budget)?.into_streaming_summary()
-    }
-
-    /// Load block bloom filter from footer (if present)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the block bloom handle cannot be read or decoded.
-    pub fn load_block_bloom(&mut self) -> MidgeResult<()> {
-        if let Some(block_bloom_handle) = self
-            .footer
-            .as_ref()
-            .and_then(|footer| footer.block_bloom_handle)
-        {
-            let bloom_block = self.read_metadata_block(&block_bloom_handle, "SST block bloom")?;
-            let block_bloom = BlockBloomFilter::deserialize(&bloom_block.bytes)?;
-            self.retain_metadata(bloom_block, block_bloom.memory_usage(), "SST block bloom")?;
-            self.block_bloom_filter = Some(block_bloom);
-        }
-        Ok(())
     }
 
     /// Enable the block cache with a generation-scoped immutable SST identity.

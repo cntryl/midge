@@ -30,7 +30,13 @@ pub(super) fn assemble_sst_resources(
     };
     let factory: Arc<dyn cntryl_midge_table::sst::SstFactory> = Arc::new(
         compaction_sst_factory(fs, config.compression_policy.clone())
-            .with_write_limiter(state.write_pressure.admission.limiter()),
+            .with_write_limiter(state.write_pressure.admission.limiter())
+            .with_reader_metadata_limit(
+                state
+                    .memory
+                    .as_ref()
+                    .map(crate::runtime::memory::EngineMemory::reader_metadata_limit),
+            ),
     );
     let reads = if memory_mode {
         None

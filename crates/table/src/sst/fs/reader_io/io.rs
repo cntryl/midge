@@ -1,10 +1,11 @@
 use super::{BlockHandle, SstFileIo, SstSummaryProgress, SstVerificationStats};
+use crate::memtable::range_tombstone_index::FragmentedRangeTombstones;
 use crate::sst::bloom::BlockBloomFilter;
 use crate::sst::index::tuner::IndexKind;
-use crate::sst::read_memory::ReadMemory;
 use crate::sst::trie::TrieReader;
 use crate::sst::types::{
-    decode_range_tombstones, Footer, SstMetadata, SST_FOOTER_MAGIC, SST_FOOTER_SIZE,
+    decode_range_tombstones, range_tombstone_memory_bound, Footer, SstMetadata, SST_FOOTER_MAGIC,
+    SST_FOOTER_SIZE,
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::File;
@@ -181,19 +182,95 @@ impl SstFileIo {
             Self::validate_block_handle(handle, footer_offset, "block bloom")?;
         }
         self.footer = Some(footer);
+        // Correct reads need the bounds, the range tombstones and the index.
         self.load_sst_metadata()?;
+        self.load_index()?;
+        // The rest only makes them faster, and is left out when the memory
+        // for file metadata has no room for it.
+        self.load_trie()?;
         self.load_block_bloom()?;
-        let index_handle = self
+        self.index_range_tombstones()?;
+        self.settle_metadata();
+
+        Ok(())
+    }
+
+    fn load_index(&mut self) -> MidgeResult<()> {
+        let handle = self
             .footer
             .as_ref()
             .ok_or_else(|| MidgeError::Corruption("SST footer is missing".into()))?
             .index_handle;
-        let index_data = self.read_metadata_block(&index_handle, "SST index")?;
-        let index = self.decode_index_entries(&index_data.bytes)?;
+        let block = self.read_metadata_block(&handle, "SST index")?;
+        let parsed = self.reserve_metadata(
+            super::block_index::BlockIndex::memory_bound(&block.bytes),
+            "SST index",
+            Need::Required,
+        )?;
+        let index = self.decode_index_entries(&block.bytes)?;
+        drop(block);
         self.validate_nonoverlapping_references(&index)?;
-        self.retain_metadata(index_data, index.retained_bytes(), "SST index")?;
+        self.retain_metadata(parsed, index.retained_bytes(), "SST index", Need::Required)?;
         self.index_entries.store(Some(Arc::new(index)));
+        Ok(())
+    }
 
+    /// Load the trie of an SST that was written with one. Without it a lookup
+    /// searches the whole block index.
+    fn load_trie(&mut self) -> MidgeResult<()> {
+        let trie_handle = self.footer.as_ref().and_then(|footer| footer.trie_handle);
+        let handle = match (self.index_kind, trie_handle) {
+            (IndexKind::Trie, Some(handle)) => handle,
+            (IndexKind::Trie, None) => {
+                return Err(MidgeError::Corruption(
+                    "Trie-selected SST metadata is missing trie footer handle".into(),
+                ));
+            }
+            (IndexKind::Sparse, Some(_handle)) => {
+                return Err(MidgeError::Corruption(
+                    "Sparse-selected SST metadata should not carry trie footer handle".into(),
+                ));
+            }
+            (IndexKind::Sparse, None) => return Ok(()),
+        };
+        let trie = self.load_accelerator(
+            handle,
+            "SST trie",
+            |decoded| decoded.saturating_mul(3).saturating_add(256),
+            |decoded| {
+                let trie = TrieReader::new(decoded)?;
+                let retained = trie.memory_usage();
+                Ok((trie, retained))
+            },
+        )?;
+        self.trie_reader = trie.map(Arc::new);
+        Ok(())
+    }
+
+    /// Load the block filters. Without them a lookup reads every candidate
+    /// block, so a missing filter costs time but never hides a key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the filter block cannot be read or decoded.
+    fn load_block_bloom(&mut self) -> MidgeResult<()> {
+        let Some(handle) = self
+            .footer
+            .as_ref()
+            .and_then(|footer| footer.block_bloom_handle)
+        else {
+            return Ok(());
+        };
+        self.block_bloom_filter = self.load_accelerator(
+            handle,
+            "SST block bloom",
+            BlockBloomFilter::memory_bound,
+            |decoded| {
+                let filter = BlockBloomFilter::deserialize(decoded)?;
+                let retained = filter.memory_usage();
+                Ok((filter, retained))
+            },
+        )?;
         Ok(())
     }
 
@@ -246,7 +323,13 @@ impl SstFileIo {
             ));
         }
 
+        let parsed = self.reserve_metadata(
+            metadata_block.bytes.len().saturating_add(256),
+            "SST metadata",
+            Need::Required,
+        )?;
         let metadata = SstMetadata::decode(&metadata_block.bytes)?;
+        drop(metadata_block);
         self.format_version = metadata.format_version;
         self.index_kind = metadata.index_kind;
         self.smallest_key = metadata
@@ -263,65 +346,77 @@ impl SstFileIo {
             .flatten()
             .map(Vec::capacity)
             .sum();
-        self.retain_metadata(metadata_block, key_bytes, "SST metadata")?;
-        self.load_range_tombstones(metadata.range_tombstone_handle)?;
-        self.trie_reader = match (self.index_kind, footer.trie_handle) {
-            (IndexKind::Trie, Some(handle)) => {
-                let trie_block = self.read_metadata_block(&handle, "SST trie")?;
-                let trie = TrieReader::new(&trie_block.bytes)?;
-                self.retain_metadata(trie_block, trie.memory_usage(), "SST trie")?;
-                Some(Arc::new(trie))
-            }
-            (IndexKind::Trie, None) => {
-                return Err(MidgeError::Corruption(
-                    "Trie-selected SST metadata is missing trie footer handle".into(),
-                ));
-            }
-            (IndexKind::Sparse, Some(_handle)) => {
-                return Err(MidgeError::Corruption(
-                    "Sparse-selected SST metadata should not carry trie footer handle".into(),
-                ));
-            }
-            (IndexKind::Sparse, None) => None,
-        };
-
-        Ok(())
+        self.retain_metadata(parsed, key_bytes, "SST metadata", Need::Required)?;
+        self.load_range_tombstones(metadata.range_tombstone_handle)
     }
 
+    /// Range tombstones hide keys, so an SST that has them never opens
+    /// without all of them.
     fn load_range_tombstones(&mut self, handle: Option<BlockHandle>) -> MidgeResult<()> {
         self.range_tombstones = Vec::new();
-        let block = if let Some(handle) = handle {
-            Self::validate_block_handle(handle, self.block_region_end, "range tombstone")?;
-            let block = self.read_metadata_block(&handle, "SST range tombstones")?;
-            self.range_tombstones = decode_range_tombstones(&block.bytes)?;
-            Some(block)
-        } else {
-            None
+        let Some(handle) = handle else {
+            return Ok(());
         };
-        self.range_tombstone_index =
-            crate::memtable::range_tombstone_index::FragmentedRangeTombstones::build(
-                &self.range_tombstones,
-            );
-        if let Some(block) = block {
-            let retained = self.range_tombstones.iter().fold(
-                self.range_tombstones
-                    .capacity()
-                    .saturating_mul(
-                        std::mem::size_of::<cntryl_midge_core::types::RangeTombstone>(),
-                    ),
-                |total, range| {
-                    total
-                        .saturating_add(range.start.capacity())
-                        .saturating_add(range.end.capacity())
-                },
-            );
-            let retained = retained.saturating_add(self.range_tombstone_index.as_ref().map_or(
-                0,
-                crate::memtable::range_tombstone_index::FragmentedRangeTombstones::memory_usage,
-            ));
-            self.retain_metadata(block, retained, "SST range tombstones")?;
+        let resource = "SST range tombstones";
+        Self::validate_block_handle(handle, self.block_region_end, "range tombstone")?;
+        let block = self.read_metadata_block(&handle, resource)?;
+        let parsed = self.reserve_metadata(
+            range_tombstone_memory_bound(&block.bytes),
+            resource,
+            Need::Required,
+        )?;
+        self.range_tombstones = decode_range_tombstones(&block.bytes)?;
+        drop(block);
+        let retained = self.range_tombstones.iter().fold(
+            self.range_tombstones
+                .capacity()
+                .saturating_mul(std::mem::size_of::<cntryl_midge_core::types::RangeTombstone>()),
+            |total, range| {
+                total
+                    .saturating_add(range.start.capacity())
+                    .saturating_add(range.end.capacity())
+            },
+        );
+        self.retain_metadata(parsed, retained, resource, Need::Required)
+    }
+
+    /// Build the lookup index over the range tombstones. Without it a lookup
+    /// compares its key with every tombstone.
+    fn index_range_tombstones(&mut self) -> MidgeResult<()> {
+        let resource = "SST range tombstone index";
+        if self.range_tombstones.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let built = {
+            let reserve = |bytes| self.reserve_metadata(bytes, resource, Need::Optional);
+            FragmentedRangeTombstones::build_charged(&self.range_tombstones, reserve)
+        };
+        match built {
+            Ok(Some((index, charge))) => {
+                let retained = index.memory_usage();
+                self.range_tombstone_index = Some(index);
+                self.retain_metadata(charge, retained, resource, Need::Optional)
+            }
+            Ok(None) => Ok(()),
+            Err(MidgeError::ResourceLimit(_)) => {
+                self.note_missing_accelerator(FragmentedRangeTombstones::memory_bound(
+                    &self.range_tombstones,
+                ));
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remember that a part was left out although its `needed` bytes fit the
+    /// share for file metadata beside what this reader holds. Only other
+    /// readers were in the way then, and a later open can have it.
+    fn note_missing_accelerator(&mut self, needed: usize) {
+        let needed = needed.saturating_add(self.metadata_bytes());
+        self.accelerator_postponed |= self
+            .metadata_budget
+            .as_ref()
+            .is_some_and(|memory| needed <= memory.share().limit());
     }
 
     pub(super) fn validate_nonoverlapping_references(
@@ -427,13 +522,17 @@ impl SstFileIo {
         file: Option<&dyn File>,
     ) -> MidgeResult<(bytes::Bytes, bool)> {
         self.with_block_file(file, |file| {
-            let compressed = self
-                .data_budget
-                .as_ref()
-                .map(|budget| (budget, "SST block frame"));
-            let (bytes, charge) = self.read_framed_block(file, handle, compressed, |size| {
-                self.reserve_decoded_data(size)
-            })?;
+            let (bytes, charge) = self.read_framed_block(
+                file,
+                handle,
+                |size| {
+                    self.data_budget
+                        .as_ref()
+                        .map(|budget| budget.reserve(size, "SST block frame"))
+                        .transpose()
+                },
+                |size| self.reserve_decoded_data(size),
+            )?;
             // The stored frame is gone, so the block may fit read memory now.
             let charge = self
                 .data_budget
@@ -478,65 +577,118 @@ impl SstFileIo {
         }
     }
 
-    pub(super) fn read_metadata_block(
-        &mut self,
+    /// Read one metadata block that correct reads need. Its stored form is
+    /// charged while it is decoded, its decoded form until the returned block
+    /// is dropped.
+    fn read_metadata_block(
+        &self,
         handle: &BlockHandle,
         resource: &'static str,
     ) -> MidgeResult<MetadataBlock> {
-        let Some(budget) = self.metadata_budget.clone() else {
-            return Ok(MetadataBlock {
-                bytes: self.read_block(handle)?,
-                charge: None,
-            });
-        };
-
-        let (decoded, retained_reservation) = {
-            let transient;
-            let file: &dyn File = if let Some(owned) = &self.handle {
-                owned.as_ref()
-            } else {
-                transient = self
-                    .fs
-                    .open(
-                        &self.path,
-                        cntryl_midge_core::io::OpenOptions {
-                            mode: cntryl_midge_core::io::OpenMode::ReadOnly,
-                            create: false,
-                            create_new: false,
-                            truncate: false,
-                        },
-                    )
-                    .map_err(FsError::into_midge)?;
-                transient.as_ref()
-            };
-            self.read_framed_block(file, handle, Some((&budget, resource)), |decoded_size| {
-                budget.reserve(decoded_size.saturating_mul(4).saturating_add(256), resource)
-            })?
-        };
-        // The decoded bytes are transient, but the reader structure parsed
-        // from them stays live. This conservative charge bounds the parse;
-        // `retain_metadata` then holds exactly what the structure keeps.
+        let reserve = |bytes| self.reserve_metadata(bytes, resource, Need::Required);
+        let (bytes, charge) = self.with_block_file(None, |file| {
+            self.read_framed_block(file, handle, reserve, reserve)
+        })?;
         Ok(MetadataBlock {
-            bytes: decoded,
-            charge: Some(retained_reservation),
+            bytes,
+            _charge: charge,
         })
     }
 
-    /// Keep `retained` bytes of `block`'s charge with the reader for the
-    /// structure parsed from it, releasing the rest of its parse charge.
-    pub(super) fn retain_metadata(
+    /// Charge file metadata before it is allocated. A reader without a
+    /// budget is not charged.
+    fn reserve_metadata(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+        need: Need,
+    ) -> MidgeResult<Option<super::ResourceReservation>> {
+        self.metadata_budget
+            .as_ref()
+            .map(|memory| match need {
+                Need::Required => memory.reserve(bytes, resource),
+                Need::Optional => memory.reserve_optional(bytes, resource),
+            })
+            .transpose()
+    }
+
+    /// Keep `retained` bytes of a parse charge with the reader for the
+    /// structure that was parsed, and release the rest.
+    fn retain_metadata(
         &mut self,
-        block: MetadataBlock,
+        parsed: Option<super::ResourceReservation>,
         retained: usize,
         resource: &'static str,
+        need: Need,
     ) -> MidgeResult<()> {
-        let MetadataBlock { bytes, charge } = block;
-        drop(bytes);
-        if let Some(mut charge) = charge {
+        if let Some(mut charge) = parsed {
             charge.resize(retained, resource)?;
-            self.metadata_reservations.push(charge);
+            match need {
+                Need::Required => self.metadata_reservations.push(charge),
+                Need::Optional => self.accelerator_reservations.push(charge),
+            }
         }
         Ok(())
+    }
+
+    /// Load a part that only makes reads faster, or `None` when there is no
+    /// room for it. Damage is still an error.
+    fn load_accelerator<T>(
+        &mut self,
+        handle: BlockHandle,
+        resource: &'static str,
+        memory_bound: impl Fn(usize) -> usize,
+        parse: impl FnOnce(&[u8]) -> MidgeResult<(T, usize)>,
+    ) -> MidgeResult<Option<T>> {
+        let stored = usize::try_from(handle.size).unwrap_or(usize::MAX);
+        // All three forms of the block at once. The decoded size is a guess
+        // until the stored block has been read.
+        let needed = std::cell::Cell::new(stored.saturating_mul(3));
+        let load = |reader: &Self| {
+            let (bytes, _decoded) = reader.with_block_file(None, |file| {
+                reader.read_framed_block(
+                    file,
+                    &handle,
+                    |stored| reader.reserve_metadata(stored, resource, Need::Optional),
+                    |decoded| {
+                        needed.set(
+                            stored
+                                .saturating_add(decoded)
+                                .saturating_add(memory_bound(decoded)),
+                        );
+                        reader.reserve_metadata(decoded, resource, Need::Optional)
+                    },
+                )
+            })?;
+            let charge =
+                reader.reserve_metadata(memory_bound(bytes.len()), resource, Need::Optional)?;
+            let (part, retained) = parse(&bytes)?;
+            Ok((part, retained, charge))
+        };
+        let loaded = load(self).and_then(|(part, retained, charge)| {
+            self.retain_metadata(charge, retained, resource, Need::Optional)?;
+            Ok(part)
+        });
+        match loaded {
+            Ok(part) => Ok(Some(part)),
+            Err(MidgeError::ResourceLimit(reason)) if self.metadata_budget.is_some() => {
+                tracing::debug!(path = %self.path.0, resource, %reason, "reading an SST without an accelerator");
+                self.note_missing_accelerator(needed.get());
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Move what was borrowed while the temporary buffers existed back into
+    /// the read pool, as far as it fits.
+    fn settle_metadata(&mut self) {
+        if let Some(memory) = &self.metadata_budget {
+            self.metadata_reservations = std::mem::take(&mut self.metadata_reservations)
+                .into_iter()
+                .map(|charge| memory.settle(charge))
+                .collect();
+        }
     }
 
     pub(super) fn read_block_from(
@@ -544,29 +696,25 @@ impl SstFileIo {
         file: &dyn File,
         handle: &BlockHandle,
     ) -> MidgeResult<bytes::Bytes> {
-        self.read_framed_block(file, handle, None, |_| Ok(()))
+        self.read_framed_block(file, handle, |_| Ok(()), |_| Ok(()))
             .map(|(block, ())| block)
     }
 
     /// Read and decode one handle through the same checked framing as all
     /// other SST readers. The caller reserves its retained decoded form before
     /// decompression so metadata and recovery can keep different lifetimes.
-    pub(super) fn read_framed_block<R>(
+    pub(super) fn read_framed_block<S, R>(
         &self,
         file: &dyn File,
         handle: &BlockHandle,
-        compressed_budget: Option<(&ReadMemory, &'static str)>,
+        reserve_stored: impl FnOnce(usize) -> MidgeResult<S>,
         reserve_decoded: impl FnOnce(usize) -> MidgeResult<R>,
     ) -> MidgeResult<(bytes::Bytes, R)> {
         Self::validate_block_handle(*handle, self.block_region_end, "referenced")?;
-        let compressed_reservation = compressed_budget
-            .map(|(budget, resource)| {
-                let size = usize::try_from(handle.size).map_err(|_| {
-                    MidgeError::ResourceLimit(format!("{resource} exceeds addressable memory"))
-                })?;
-                budget.reserve(size, resource)
-            })
-            .transpose()?;
+        let stored_size = usize::try_from(handle.size).map_err(|_| {
+            MidgeError::ResourceLimit("stored SST block exceeds addressable memory".into())
+        })?;
+        let compressed_reservation = reserve_stored(stored_size)?;
         let buffer = file
             .read_at(handle.offset, handle.size)
             .map_err(FsError::into_midge)?;
@@ -642,8 +790,16 @@ impl AsRef<[u8]> for ChargedBytes {
     }
 }
 
-/// A decoded metadata block and the parse charge covering it.
-pub(super) struct MetadataBlock {
-    pub(super) bytes: bytes::Bytes,
-    charge: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+/// A decoded metadata block and the charge for its bytes.
+struct MetadataBlock {
+    bytes: bytes::Bytes,
+    _charge: Option<super::ResourceReservation>,
+}
+
+/// Whether reads would be wrong without a part of the file's metadata, or
+/// only slower.
+#[derive(Clone, Copy)]
+enum Need {
+    Required,
+    Optional,
 }

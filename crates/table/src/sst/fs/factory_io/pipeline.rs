@@ -103,6 +103,17 @@ impl BlockPipeline {
         }
     }
 
+    /// Filter bytes of the finished blocks and of the current one.
+    pub(super) fn filter_bytes(&self) -> usize {
+        let current = if self.current_block_keys.is_empty() {
+            0
+        } else {
+            crate::sst::bloom::BloomWriter::data_block_size_bytes(self.current_block_keys.len())
+                .saturating_add(13)
+        };
+        self.block_bloom.size_bytes().saturating_add(current)
+    }
+
     fn append_block<S: BlockSink>(
         sink: &mut S,
         block_bytes: &[u8],

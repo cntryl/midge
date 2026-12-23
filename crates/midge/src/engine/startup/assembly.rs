@@ -22,6 +22,7 @@ impl StartedRuntime {
         let (runtime_inst, _) = Runtime::new();
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
+        recovered.state.limits.range_tombstone_flush_threshold = memory.reader_metadata_limit();
         memory.account_recovered_tables(&recovered.state)?;
         recovered.state.memory = Some(memory.clone());
         if let Some(storage) = &recovered.runtime_config.hybrid_storage {

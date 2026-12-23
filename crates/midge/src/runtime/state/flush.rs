@@ -311,6 +311,15 @@ impl RuntimeState {
             .max(1)
     }
 
+    /// Whether an active memtable holds as much as one flush should write.
+    fn memtable_flush_due(
+        &self,
+        memtable: &cntryl_midge_table::memtable::SkipListMemtable,
+    ) -> bool {
+        memtable.size_bytes() >= self.memtable_flush_trigger_bytes()
+            || memtable.range_tombstone_bytes() >= self.limits.range_tombstone_flush_threshold
+    }
+
     pub fn is_immutable_memtable_queue_full(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
@@ -438,10 +447,9 @@ impl RuntimeState {
         if usage > ceiling {
             return true;
         }
-        self.column_families.get(&cf_id).is_none_or(|cf| {
-            cf.memtable.size_bytes() == 0
-                || cf.memtable.size_bytes() >= self.memtable_flush_trigger_bytes()
-        })
+        self.column_families
+            .get(&cf_id)
+            .is_none_or(|cf| cf.memtable.size_bytes() == 0 || self.memtable_flush_due(&cf.memtable))
     }
 
     #[cfg(test)]
@@ -653,10 +661,8 @@ impl RuntimeState {
             .column_families
             .iter()
             .filter(|(cf_id, _cf_state)| !attempted_cfs.contains(cf_id))
-            .filter_map(|(cf_id, cf_state)| {
-                let size = cf_state.memtable.size_bytes();
-                (size >= flush_threshold).then_some((*cf_id, size))
-            })
+            .filter(|(_cf_id, cf_state)| self.memtable_flush_due(&cf_state.memtable))
+            .map(|(cf_id, cf_state)| (*cf_id, cf_state.memtable.size_bytes()))
             .max_by_key(|(cf_id, size)| (*size, std::cmp::Reverse(*cf_id)));
 
         if let Some((cf_id, _)) = size_candidate {
@@ -817,6 +823,34 @@ mod retention_tests {
 
         // Assert
         assert!(stalled);
+    }
+
+    #[test]
+    fn should_flush_a_small_memtable_when_its_range_deletes_reach_their_threshold() {
+        // Arrange: the memtable stays far below the size threshold.
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = RuntimeState::new(directory.path().to_path_buf(), true);
+        state.limits.range_tombstone_flush_threshold = 4096;
+        let memtable = Arc::clone(&state.get_cf(0).unwrap().memtable);
+        memtable
+            .put_with_seq(b"point".to_vec(), vec![1; 8192], 1, None)
+            .unwrap();
+        let before = state.next_flush_candidate(EventualFlush::Disabled);
+
+        // Act
+        for sequence in 2..100 {
+            memtable
+                .delete_range_with_seq(b"start", b"stop", sequence)
+                .unwrap();
+        }
+        let after = state.next_flush_candidate(EventualFlush::Disabled);
+
+        // Assert
+        assert!(before.is_none());
+        assert_eq!(
+            after.map(|candidate| candidate.reason),
+            Some(FlushReason::SizeThreshold)
+        );
     }
 
     #[test]

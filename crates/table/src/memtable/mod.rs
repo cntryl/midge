@@ -758,13 +758,20 @@ impl SkipListMemtable {
         self.range_tombstones.read().clone()
     }
 
+    /// Resident bytes of the range tombstones alone. A flush writes them into
+    /// one block that every reader of the file has to hold.
+    #[must_use]
+    pub fn range_tombstone_bytes(&self) -> usize {
+        self.size_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Return the conservatively accounted resident bytes retained by this
     /// memtable.
     #[must_use]
     pub fn size_bytes(&self) -> usize {
         self.skiplist
             .retained_bytes()
-            .saturating_add(self.size_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .saturating_add(self.range_tombstone_bytes())
     }
 }
 

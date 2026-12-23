@@ -83,6 +83,13 @@ impl EngineMemory {
         }
     }
 
+    /// The most metadata one new SST should give its readers: a quarter of
+    /// the read memory for file metadata, which is itself a quarter of the
+    /// read pool. A reader needs about three times this while it opens.
+    pub(crate) fn reader_metadata_limit(&self) -> usize {
+        self.reads.limit() / 16
+    }
+
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {
         for family in state.column_families.values() {
             for table in std::iter::once(&family.memtable).chain(&family.immutable_memtables) {

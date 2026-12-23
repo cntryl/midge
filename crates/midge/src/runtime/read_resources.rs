@@ -41,7 +41,7 @@ pub(crate) struct ReadResources {
     /// SST purges its blocks even when its reader was already evicted under
     /// metadata pressure.
     block_cache_ids: Mutex<HashMap<ReaderCacheKey, u64>>,
-    metadata_budget: ResourceBudget,
+    metadata_budget: ReadMemory,
     data_budget: ReadMemory,
     reader_admission: OpenAdmission,
     access_clock: std::sync::atomic::AtomicU64,
@@ -289,7 +289,13 @@ impl ReadResources {
             sst_path_prefix,
             idle,
             block_cache_ids: Mutex::new(HashMap::new()),
-            metadata_budget: memory.child(metadata_bytes),
+            metadata_budget: ReadMemory::new(
+                ReadShare::Metadata,
+                memory.child(metadata_bytes),
+                memory.clone(),
+                engine.clone(),
+                Arc::downgrade(&lender),
+            ),
             data_budget: ReadMemory::new(
                 ReadShare::Data,
                 memory.child(data_bytes),
@@ -336,7 +342,7 @@ impl ReadResources {
         let attempt = loop {
             match self
                 .reader_admission
-                .begin(&cache_key, &self.metadata_budget)
+                .begin(&cache_key, self.metadata_budget.share())
             {
                 Err(error @ MidgeError::ResourceLimit(_)) => {
                     if !self.evict_idle_reader() {
@@ -370,21 +376,11 @@ impl ReadResources {
         cache_key: ReaderCacheKey,
     ) -> MidgeResult<Arc<SstFileIo>> {
         let path_str = sst_read_path(&self.sst_path_prefix, &file_meta.name);
-        let opened = loop {
-            match SstFileIo::open_for_compaction(
-                &path_str,
-                Arc::clone(&self.sst_fs),
-                self.metadata_budget.clone(),
-            ) {
-                Ok(reader) => break reader,
-                Err(error @ MidgeError::ResourceLimit(_)) => {
-                    if !self.evict_idle_reader() {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let opened = SstFileIo::open_for_compaction(
+            &path_str,
+            Arc::clone(&self.sst_fs),
+            self.metadata_budget.clone(),
+        )?;
         if file_meta.size_bytes != 0 && opened.file_size() != file_meta.size_bytes {
             return Err(MidgeError::Corruption(format!(
                 "SST '{}' size differs from its manifest",
@@ -407,6 +403,9 @@ impl ReadResources {
                 .with_data_budget(self.data_budget.clone())
                 .with_read_path_diagnostics(self.diagnostics.clone()),
         );
+        if !reader.is_reusable() {
+            return Ok(reader);
+        }
         self.idle.readers.insert(
             cache_key,
             CachedReader {

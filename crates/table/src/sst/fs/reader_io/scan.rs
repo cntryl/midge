@@ -226,6 +226,11 @@ impl crate::sst::SstStateReader for SstFileIo {
         self.range_tombstones.clone()
     }
 
+    fn take_range_tombstones(&mut self) -> Vec<cntryl_midge_core::types::RangeTombstone> {
+        self.range_tombstone_index = None;
+        std::mem::take(&mut self.range_tombstones)
+    }
+
     fn max_covering_tombstone_seq(&self, key: &[u8], snapshot_seq: u64) -> Option<u64> {
         match &self.range_tombstone_index {
             Some(index) => index.max_covering_seq(key, snapshot_seq),

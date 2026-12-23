@@ -447,6 +447,10 @@ pub struct CompactionConfig {
 pub struct RuntimeLimits {
     pub memtable_size_limit: usize,
     pub memtable_flush_threshold: usize,
+    /// Resident range tombstone bytes that make a memtable due for a flush.
+    /// They become one block that a reader has to hold completely, so it must
+    /// stay small beside the read memory for file metadata.
+    pub(crate) range_tombstone_flush_threshold: usize,
     pub eventual_flush_segment_gap: u64,
     pub max_immutable_memtables: usize,
     pub(crate) l0_compaction_trigger: usize,
@@ -458,6 +462,7 @@ impl RuntimeLimits {
         Self {
             memtable_size_limit: 64 * 1024 * 1024,
             memtable_flush_threshold: 64 * 1024 * 1024,
+            range_tombstone_flush_threshold: usize::MAX,
             eventual_flush_segment_gap: crate::runtime::CloudRuntimePolicy::default()
                 .eventual_flush_segment_gap,
             max_immutable_memtables: crate::config::DEFAULT_MAX_IMMUTABLE_MEMTABLES,

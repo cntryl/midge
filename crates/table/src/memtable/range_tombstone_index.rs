@@ -12,6 +12,7 @@
 //! tombstone count so its memory stays `O(T)`; callers then fall back to the
 //! linear scan.
 
+use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::types::RangeTombstone;
 
 /// Half-open key interval and the sequences of every tombstone covering it,
@@ -37,52 +38,43 @@ impl FragmentedRangeTombstones {
     /// Build the index, or `None` when the tombstones nest too deeply for the
     /// memory bound.
     pub(crate) fn build(tombstones: &[RangeTombstone]) -> Option<Self> {
-        let mut by_start: Vec<&RangeTombstone> = tombstones
-            .iter()
-            .filter(|tombstone| tombstone.start < tombstone.end)
-            .collect();
-        by_start.sort_by(|left, right| left.start.cmp(&right.start));
+        Fragmenter::new(tombstones).build(0)
+    }
 
-        let mut bounds: Vec<&[u8]> = Vec::with_capacity(by_start.len() * 2);
-        for tombstone in &by_start {
-            bounds.push(&tombstone.start);
-            bounds.push(&tombstone.end);
-        }
-        bounds.sort_unstable();
-        bounds.dedup();
+    /// Build the index after charging its workspace and its exact size
+    /// through `reserve`. The returned charge covers the index.
+    pub(crate) fn build_charged<R>(
+        tombstones: &[RangeTombstone],
+        reserve: impl Fn(usize) -> MidgeResult<R>,
+    ) -> MidgeResult<Option<(Self, R)>> {
+        let _workspace = reserve(Fragmenter::workspace_bytes(tombstones.len()))?;
+        let fragmenter = Fragmenter::new(tombstones);
+        let Some((fragments, bytes)) = fragmenter.measure() else {
+            return Ok(None);
+        };
+        let charge = reserve(bytes)?;
+        Ok(fragmenter.build(fragments).map(|index| (index, charge)))
+    }
 
-        let allowance = (by_start.len() * Self::MAX_SEQ_ENTRIES_PER_TOMBSTONE)
+    /// An upper bound on what `build_charged` reserves. Every bound can end
+    /// one fragment and start the next.
+    pub(crate) fn memory_bound(tombstones: &[RangeTombstone]) -> usize {
+        let entries = tombstones
+            .len()
+            .saturating_mul(Self::MAX_SEQ_ENTRIES_PER_TOMBSTONE)
             .max(Self::MIN_SEQ_ENTRY_ALLOWANCE);
-        let mut seq_entries = 0usize;
-        let mut fragments = Vec::new();
-        let mut next = 0usize;
-        // Tombstones whose start is at or before the fragment and whose end is
-        // past it. Ends are bounds, so an active tombstone covers the whole
-        // fragment.
-        let mut active: Vec<(&[u8], u64)> = Vec::new();
-        for window in bounds.windows(2) {
-            let (lo, hi) = (window[0], window[1]);
-            while let Some(tombstone) = by_start.get(next).filter(|t| t.start.as_slice() <= lo) {
-                active.push((&tombstone.end, tombstone.seq));
-                next += 1;
-            }
-            active.retain(|(end, _)| *end > lo);
-            if active.is_empty() {
-                continue;
-            }
-            seq_entries += active.len();
-            if seq_entries > allowance {
-                return None;
-            }
-            let mut seqs: Vec<u64> = active.iter().map(|(_, seq)| *seq).collect();
-            seqs.sort_unstable_by(|left, right| right.cmp(left));
-            fragments.push(Fragment {
-                start: lo.to_vec(),
-                end: hi.to_vec(),
-                seqs,
-            });
-        }
-        Some(Self { fragments })
+        tombstones.iter().fold(
+            Fragmenter::workspace_bytes(tombstones.len())
+                .saturating_add(entries.saturating_mul(std::mem::size_of::<u64>())),
+            |total, tombstone| {
+                total.saturating_add(
+                    std::mem::size_of::<Fragment>()
+                        .saturating_add(tombstone.start.len())
+                        .saturating_add(tombstone.end.len())
+                        .saturating_mul(2),
+                )
+            },
+        )
     }
 
     /// The highest sequence visible at `snapshot_seq` among the tombstones
@@ -124,6 +116,105 @@ impl FragmentedRangeTombstones {
     #[cfg(test)]
     pub(crate) fn fragment_count(&self) -> usize {
         self.fragments.len()
+    }
+}
+
+/// The tombstones in start order and the bounds that split them.
+struct Fragmenter<'a> {
+    by_start: Vec<&'a RangeTombstone>,
+    bounds: Vec<&'a [u8]>,
+}
+
+impl<'a> Fragmenter<'a> {
+    fn new(tombstones: &'a [RangeTombstone]) -> Self {
+        let mut by_start: Vec<&RangeTombstone> = Vec::with_capacity(tombstones.len());
+        by_start.extend(
+            tombstones
+                .iter()
+                .filter(|tombstone| tombstone.start < tombstone.end),
+        );
+        by_start.sort_by(|left, right| left.start.cmp(&right.start));
+
+        let mut bounds: Vec<&[u8]> = Vec::with_capacity(by_start.len() * 2);
+        for tombstone in &by_start {
+            bounds.push(&tombstone.start);
+            bounds.push(&tombstone.end);
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        Self { by_start, bounds }
+    }
+
+    /// Temporary memory for `count` tombstones: their references, the buffer
+    /// that sorts them, two bounds each, and the growing set of active ones.
+    fn workspace_bytes(count: usize) -> usize {
+        let references = 5 * std::mem::size_of::<&RangeTombstone>();
+        let bounds = 2 * std::mem::size_of::<&[u8]>();
+        count.saturating_mul(references + bounds)
+    }
+
+    /// Visit every fragment in key order with the tombstones that cover it.
+    /// Returns false once they nest too deeply for the memory bound.
+    fn visit(&self, mut fragment: impl FnMut(&[u8], &[u8], &[&RangeTombstone])) -> bool {
+        let allowance = (self.by_start.len()
+            * FragmentedRangeTombstones::MAX_SEQ_ENTRIES_PER_TOMBSTONE)
+            .max(FragmentedRangeTombstones::MIN_SEQ_ENTRY_ALLOWANCE);
+        let mut seq_entries = 0usize;
+        let mut next = 0usize;
+        // Tombstones whose start is at or before the fragment and whose end is
+        // past it. Ends are bounds, so an active tombstone covers the whole
+        // fragment.
+        let mut active: Vec<&RangeTombstone> = Vec::new();
+        for window in self.bounds.windows(2) {
+            let (lo, hi) = (window[0], window[1]);
+            while let Some(tombstone) = self
+                .by_start
+                .get(next)
+                .filter(|tombstone| tombstone.start.as_slice() <= lo)
+            {
+                active.push(tombstone);
+                next += 1;
+            }
+            active.retain(|tombstone| tombstone.end.as_slice() > lo);
+            if active.is_empty() {
+                continue;
+            }
+            seq_entries += active.len();
+            if seq_entries > allowance {
+                return false;
+            }
+            fragment(lo, hi, &active);
+        }
+        true
+    }
+
+    /// The number of fragments and the heap bytes of the index.
+    fn measure(&self) -> Option<(usize, usize)> {
+        let mut fragments = 0_usize;
+        let mut bytes = 0_usize;
+        self.visit(|lo, hi, active| {
+            fragments += 1;
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<Fragment>())
+                .saturating_add(lo.len())
+                .saturating_add(hi.len())
+                .saturating_add(active.len() * std::mem::size_of::<u64>());
+        })
+        .then_some((fragments, bytes))
+    }
+
+    fn build(&self, capacity: usize) -> Option<FragmentedRangeTombstones> {
+        let mut fragments = Vec::with_capacity(capacity);
+        self.visit(|lo, hi, active| {
+            let mut seqs: Vec<u64> = active.iter().map(|tombstone| tombstone.seq).collect();
+            seqs.sort_unstable_by(|left, right| right.cmp(left));
+            fragments.push(Fragment {
+                start: lo.to_vec(),
+                end: hi.to_vec(),
+                seqs,
+            });
+        })
+        .then_some(FragmentedRangeTombstones { fragments })
     }
 }
 
@@ -179,6 +270,33 @@ mod tests {
 
         // Assert
         assert!(index.is_none());
+    }
+
+    #[test]
+    fn should_reserve_the_exact_index_size_when_memory_is_charged() {
+        // Arrange: disjoint ranges, and ranges that share bounds and nest.
+        let disjoint = (0..100_u32).map(|i| (i * 10, i * 10 + 5));
+        let nested = (0..30_u32).map(|i| (2_000 + i / 2, 2_200 - i / 3));
+        let tombstones: Vec<RangeTombstone> = disjoint
+            .chain(nested)
+            .zip(1_u64..)
+            .map(|((start, end), seq)| {
+                RangeTombstone::new(start.to_be_bytes().into(), end.to_be_bytes().into(), seq)
+            })
+            .collect();
+        let reserved = std::cell::Cell::new(0_usize);
+
+        // Act
+        let (index, charge) = FragmentedRangeTombstones::build_charged(&tombstones, |bytes| {
+            reserved.set(reserved.get() + bytes);
+            Ok(bytes)
+        })
+        .unwrap()
+        .expect("bounded index");
+
+        // Assert
+        assert_eq!(charge, index.memory_usage());
+        assert!(reserved.get() <= FragmentedRangeTombstones::memory_bound(&tombstones));
     }
 
     proptest::proptest! {
