@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[path = "tests/adapter_admission.rs"]
 mod adapter_admission;
+#[path = "tests/format10_outage.rs"]
+mod format10_outage;
 
 struct HeldManifestBackend {
     inner: Arc<MockCloudBackend>,

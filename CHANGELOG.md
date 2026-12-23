@@ -20,6 +20,14 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Failed cloud metadata publications no longer block a FORMAT 10 database. Two
+  failed uploads, at any time apart, used up the fixed upload slots for good:
+  every later flush, compaction and column-family change failed with
+  `all FORMAT 10 cloud admission slots are occupied`, also after reopening.
+  Three failed upgrades from FORMAT 9 blocked the upgrade in the same way. Both
+  now release the slots of publications that can no longer complete, and a
+  database that is already blocked recovers. FORMAT 9, the default, was not
+  affected (#1306).
 - A `wait_cloud_durable` timeout that expires while the WAL segment is being
   sealed no longer stops the writer. The seal runs under
   `runtime_response_timeout`, whatever the caller's timeout, so the wait returns

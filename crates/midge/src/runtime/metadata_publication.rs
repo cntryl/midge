@@ -13,7 +13,7 @@ pub(crate) use cut::{CapturedMetadataCut, MetadataCutProof, SelectedTerminalWitn
 #[derive(Clone, Default)]
 pub(crate) struct MetadataPublicationLock {
     state: Arc<Mutex<MetadataPublicationState>>,
-    format_10_writer: Arc<Mutex<()>>,
+    format_10_writer: Arc<Mutex<crate::runtime::hybrid_persistence::Format10Writer>>,
     cuts: Arc<Mutex<cut::CutRegistry>>,
     capture_memory: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
     capture_slots: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
@@ -100,7 +100,9 @@ impl MetadataPublicationLock {
     pub(crate) fn lock_format_10_writer(
         &self,
         timeout: std::time::Duration,
-    ) -> cntryl_midge_core::common::MidgeResult<MutexGuard<'_, ()>> {
+    ) -> cntryl_midge_core::common::MidgeResult<
+        MutexGuard<'_, crate::runtime::hybrid_persistence::Format10Writer>,
+    > {
         self.format_10_writer.try_lock_for(timeout).ok_or_else(|| {
             cntryl_midge_core::common::MidgeError::Timeout(
                 "FORMAT 10 publication waits for staging authority".into(),

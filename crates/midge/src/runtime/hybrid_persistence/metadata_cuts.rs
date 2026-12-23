@@ -1,6 +1,6 @@
 //! Optimistic metadata publication of locally ordered, immutable control cuts.
 
-use super::format10_closure::finish_format10_stage;
+use super::format10_writer::Format10Writer;
 use super::metadata_snapshot::{capture_local_metadata, ManifestSuccessor, MetadataMirrorCache};
 use super::{decode_generation_manifest, CloudMetadataMirrorContext};
 use crate::runtime::CapturedMetadataCut;
@@ -44,7 +44,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
     let format_10 = local
         .get(cntryl_midge_durability::metadata::files::FORMAT)
         .is_some_and(|format| format == b"midge-format-version=10\n");
-    let _format_10_writer = format_10
+    let mut writer = format_10
         .then(|| {
             context
                 .publication_lock
@@ -63,14 +63,26 @@ pub(crate) fn mirror_captured_control_metadata_within(
         let selected = selected_with_admission(&context, fresh)?;
         if covered(&selected, cut)? {
             cut.mark_committed();
-            collect_if_idle(&context, selected.generation.as_ref());
+            collect_if_idle(&context, selected.generation.as_ref(), writer.as_deref());
             return Ok(());
         }
         if let Some(cache) = &selected.cache {
             successor.validate(&cache.manifest)?;
         }
-        let (generation, publication_id) =
-            stage_cut(&context, &local, &candidate, &selected, cut, format_10)?;
+        if let Some(writer) = &mut writer {
+            if writer.settle_unanswered(&context, selected.generation.as_ref())? {
+                fresh = true;
+                continue;
+            }
+        }
+        let (generation, publication_id) = stage_cut(
+            &context,
+            &local,
+            &candidate,
+            &selected,
+            cut,
+            writer.as_deref(),
+        )?;
         let mut staged = MetadataMirrorCache::new(
             generation.clone(),
             context.authority.writer_epoch,
@@ -81,6 +93,9 @@ pub(crate) fn mirror_captured_control_metadata_within(
         staged.terminal_witnesses = cut.terminal_witnesses();
         cut.remember_staged(staged.clone());
         validate_publication_authority(&context, &mut validate_lease)?;
+        if let (Some(writer), Some(publication_id)) = (&mut writer, publication_id) {
+            writer.begin_switch(publication_id, selected.generation.as_ref(), &generation);
+        }
         match context.authority.store.publish_committed_metadata(
             context.authority.holder_id,
             context.authority.writer_epoch,
@@ -92,14 +107,14 @@ pub(crate) fn mirror_captured_control_metadata_within(
                 // A native validated checksum receipt, or the store's exact
                 // pinned readback, proves this cut selected even when a later
                 // cut has already advanced the pointer before this returns.
-                finish_format10_stage(context.cloud, context.deadline, publication_id);
+                finish_switch(&context, writer.as_deref_mut());
                 install_cache(&context, staged)?;
                 cut.mark_committed();
-                collect_if_idle(&context, Some(&generation));
+                collect_if_idle(&context, Some(&generation), writer.as_deref());
                 return Ok(());
             }
             Err(LeaseError::AcquisitionFailed(_)) => {
-                finish_format10_stage(context.cloud, context.deadline, publication_id);
+                finish_switch(&context, writer.as_deref_mut());
                 fresh = true;
             }
             Err(
@@ -110,11 +125,17 @@ pub(crate) fn mirror_captured_control_metadata_within(
                 // Unknown effects remain owned unless an exact later selected
                 // body proves coverage. Do not retry their write blindly.
                 resolve_uncertain(&context, cut, error, &mut validate_lease)?;
-                finish_format10_stage(context.cloud, context.deadline, publication_id);
+                finish_switch(&context, writer.as_deref_mut());
                 return Ok(());
             }
             Err(error) => return Err(error.into_validation_error("captured metadata publication")),
         }
+    }
+}
+
+fn finish_switch(context: &CloudMetadataMirrorContext<'_>, writer: Option<&mut Format10Writer>) {
+    if let Some(writer) = writer {
+        writer.finish_switch(context);
     }
 }
 
@@ -353,7 +374,7 @@ fn stage_cut(
     candidate: &cntryl_midge_durability::metadata::Manifest,
     selected: &SelectedCut,
     cut: &CapturedMetadataCut,
-    format_10: bool,
+    writer: Option<&Format10Writer>,
 ) -> MidgeResult<(CloudMetadataGeneration, Option<uuid::Uuid>)> {
     let id = selected
         .generation
@@ -364,7 +385,7 @@ fn stage_cut(
         .ok_or_else(|| {
             MidgeError::ResourceLimit("shared metadata generation ordinal exhausted".into())
         })?;
-    let publication_id = format_10.then(uuid::Uuid::new_v4);
+    let publication_id = writer.map(|_| uuid::Uuid::new_v4());
     let objects = if let Some(publication_id) = publication_id {
         if let Some(previous) = &selected.generation {
             let _turn = context
@@ -373,7 +394,7 @@ fn stage_cut(
                 .ok_or_else(|| {
                     MidgeError::Timeout("FORMAT 10 staging waits for retention authority".into())
                 })?;
-            super::metadata_retention::reclaim_finished_format10_stages(context, previous)?;
+            super::metadata_retention::reclaim_format10_stages(context, previous, writer)?;
         }
         let proof_body = cut.proof.cloud_body()?;
         let (horizon, objects) = super::publish_format10_closure(
@@ -472,6 +493,7 @@ fn resolve_uncertain(
 fn collect_if_idle(
     context: &CloudMetadataMirrorContext<'_>,
     generation: Option<&CloudMetadataGeneration>,
+    writer: Option<&Format10Writer>,
 ) {
     let Some(generation) = generation else {
         return;
@@ -480,6 +502,11 @@ fn collect_if_idle(
         return;
     };
     if context.publication_lock.pending_captures() == 0 {
-        super::metadata_retention::collect_after_commit(context, generation, &mut guard.retention);
+        super::metadata_retention::collect_after_commit(
+            context,
+            generation,
+            &mut guard.retention,
+            writer,
+        );
     }
 }
