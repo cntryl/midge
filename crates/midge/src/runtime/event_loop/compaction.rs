@@ -1774,6 +1774,7 @@ impl CompactionCoordinator {
                 }
                 Err(error) => {
                     tracing::warn!(%error, ?token, "retaining compaction staging allowance because published output residency cannot be measured");
+                    hybrid.retain_failed_compaction(token);
                 }
             }
             tracing::warn!(

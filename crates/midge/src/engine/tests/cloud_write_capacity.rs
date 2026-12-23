@@ -50,6 +50,41 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
     Ok(())
 }
 
+#[test]
+fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> MidgeResult<()> {
+    // Arrange: the same write fits as soon as the compaction returns its staging.
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "write-capacity", "compaction-held")
+            .local_storage_budget(512 * 1024)
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let storage = engine.lease_state.storage.as_ref().expect("hybrid storage");
+    let free = storage.budget_snapshot().free_bytes;
+    let staging = storage
+        .reserve_compaction_staging_with_token(free - 32 * 1024)
+        .expect("compaction staging");
+    let write = || {
+        let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        transaction.put(b"key".to_vec(), vec![7; 32 * 1024], None)?;
+        transaction.commit(WriteOptions::cloud_strict()).map(|_| ())
+    };
+
+    // Act
+    let during = write();
+    storage.compaction_aborted_with_token(staging);
+    let after = write();
+
+    // Assert
+    assert!(after.is_ok(), "write after the compaction: {after:?}");
+    assert!(
+        matches!(during, Err(MidgeError::WriteStall(_))),
+        "write during the compaction: {during:?}"
+    );
+    Ok(())
+}
+
 const LARGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Options whose replay limit admits the large transactions below.

@@ -161,6 +161,8 @@ pub(crate) trait CompactionStorage: Send + Sync {
         output_sizes: &[u64],
     );
     fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
+    /// Keep the charge for staging whose removal is unproven.
+    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
     fn maintenance_memory(
         &self,
     ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget>;
@@ -257,6 +259,10 @@ impl CompactionStorage for cntryl_midge_storage::HybridStorage {
 
     fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
         self.compaction_aborted_with_token(token);
+    }
+
+    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
+        self.retain_failed_compaction(token);
     }
 
     fn maintenance_memory(
@@ -844,6 +850,7 @@ impl CompactionJobActor {
                 ?token,
                 "retaining compaction staging allowance because scratch cleanup is unverified"
             );
+            hybrid.retain_staging(token);
         } else {
             self.settle_failed_compaction_reservation(hybrid, token);
         }
@@ -856,6 +863,7 @@ impl CompactionJobActor {
     ) {
         if hybrid.ephemeral_sst_cache_enabled() && !self.repair_scratch_cleanup_verified() {
             tracing::warn!(?token, "retaining compaction staging allowance because overlap-repair scratch cleanup is unverified");
+            hybrid.retain_staging(token);
             return;
         }
         if !hybrid.ephemeral_sst_cache_enabled() {
@@ -871,6 +879,7 @@ impl CompactionJobActor {
                 // An unreadable directory cannot prove cleanup. Leaving the
                 // token charged is a safe capacity leak until startup readback.
                 tracing::warn!(%error, ?token, "retaining compaction staging allowance because residue cannot be measured");
+                hybrid.retain_staging(token);
             }
         }
     }
@@ -1141,6 +1150,7 @@ impl CompactionJobActor {
                     ?token,
                     "retaining canceled compaction staging allowance after cleanup failure"
                 );
+                hybrid.retain_staging(token);
             } else {
                 self.settle_failed_compaction_reservation(hybrid.as_ref(), token);
             }

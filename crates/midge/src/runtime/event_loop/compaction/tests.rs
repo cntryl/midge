@@ -180,6 +180,16 @@ fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
     Ok(())
 }
 
+/// A write that needs the retained staging too must not wait for it.
+fn assert_no_write_waits_for_staging(hybrid: &cntryl_midge_storage::HybridStorage) {
+    let refused = hybrid.admit_write_wal(LOCAL_BUDGET - STAGING_BYTES + 1, || 0);
+    assert!(
+        matches!(refused, Err(MidgeError::NoSpace(_))),
+        "{refused:?}"
+    );
+    assert!(!hybrid.write_capacity_stalled(|| Some(0)));
+}
+
 struct UnknownScratchFactory;
 
 impl cntryl_midge_table::sst::SstFactory for UnknownScratchFactory {
@@ -270,6 +280,7 @@ fn should_retain_failed_compaction_admission_when_anonymous_scratch_cleanup_is_u
             STAGING_BYTES
         );
         assert_eq!(retained.usage.resident_sst_bytes, 0);
+        assert_no_write_waits_for_staging(&hybrid);
     }
     Ok(())
 }
@@ -579,7 +590,46 @@ fn should_keep_compaction_allowance_when_published_output_is_not_a_file() -> Mid
             "complete={complete}"
         );
         assert!(!event_loop.state.intent_log.is_empty());
+        if !complete {
+            assert_no_write_waits_for_staging(&hybrid);
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn should_stop_write_waits_when_overlap_repair_scratch_outlives_its_compaction() -> MidgeResult<()>
+{
+    // Arrange: the commit waits for the staging of a running compaction.
+    let directory = tempfile::tempdir()?;
+    let (event_loop, hybrid) = event_loop_with_storage(&directory, true)?;
+    let repair = event_loop
+        .state
+        .host_sst_dir()
+        .join(cntryl_midge_table::sst::fs::REPAIR_DIR_NAME);
+    std::fs::create_dir_all(&repair)?;
+    std::fs::write(repair.join("residue"), b"scratch")?;
+    let reservation = hybrid
+        .reserve_compaction_staging_with_token(STAGING_BYTES)
+        .expect("reserve compaction window");
+    let during = hybrid.admit_write_wal(LOCAL_BUDGET - STAGING_BYTES + 1, || 0);
+
+    // Act: it fails, and its scratch is still there.
+    event_loop
+        .actors
+        .compaction_actor
+        .settle_failed_compaction_reservation(hybrid.as_ref(), reservation);
+
+    // Assert
+    assert!(
+        matches!(during, Err(MidgeError::WriteStall(_))),
+        "{during:?}"
+    );
+    assert_eq!(
+        hybrid.budget_snapshot().total_committed_bytes,
+        STAGING_BYTES
+    );
+    assert_no_write_waits_for_staging(&hybrid);
     Ok(())
 }
 

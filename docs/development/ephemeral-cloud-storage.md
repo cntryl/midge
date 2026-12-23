@@ -79,6 +79,12 @@ WAL, spill, and compaction cannot consume the last space needed to publish an
 accepted memtable. Pressure across many small column families starts flushes
 even when no individual family reaches its usual threshold.
 
+A commit that fits once running work returns its space is refused with the
+retryable `WriteStall` before WAL append, and `wait_for_write_stall_clear`
+waits for that work: retirable WAL, a flush, or a compaction. It gets `NoSpace`
+when it would not fit even then. Staging whose removal could not be proven
+stays charged until the next startup, so no commit waits for it.
+
 The existing runtime metrics expose a nested `local_storage` snapshot. It
 separates resident WAL, transaction spill, SST cache, startup residue, active
 flush staging, reusable flush headroom, compaction staging, and WAL reservations.
