@@ -31,6 +31,9 @@ pub(super) struct MetadataMirrorPipeline {
     pub(super) pending_compactions:
         std::collections::VecDeque<(crate::compaction::CompactionPlan, Option<OperationDeadline>)>,
     pub(super) pending_flush: Option<u64>,
+    /// A file-name prefetch found this pipeline running. The run loop takes
+    /// one more pass when the running mirror ends, so that it can start then.
+    pub(super) prefetch_waiting: bool,
     committed_ddl_pending: bool,
     retention_due: std::time::Instant,
     retention_interval: std::time::Duration,
@@ -49,6 +52,7 @@ impl Default for MetadataMirrorPipeline {
             running: None,
             pending_compactions: std::collections::VecDeque::default(),
             pending_flush: None,
+            prefetch_waiting: false,
             committed_ddl_pending: false,
             retention_due: std::time::Instant::now() + retention_interval,
             retention_interval,
@@ -62,6 +66,9 @@ impl Default for MetadataMirrorPipeline {
 impl MetadataMirrorPipeline {
     pub(super) fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+    pub(super) fn has_ready_prefetch(&self) -> bool {
+        self.prefetch_waiting && !self.is_running()
     }
     pub(super) fn has_ready_result(&self) -> bool {
         self.running

@@ -114,6 +114,14 @@ impl EventLoop {
         if self.background_maintenance_timeout() == Duration::ZERO {
             return true;
         }
+        if self
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .has_ready_prefetch()
+        {
+            return true;
+        }
         if self.metadata_retention_timeout() == Some(Duration::ZERO) {
             return true;
         }

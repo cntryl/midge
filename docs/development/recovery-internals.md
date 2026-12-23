@@ -253,7 +253,10 @@ and cloud metadata barriers, with serialized publication and installation.
 The 0.5.0 candidate reserves ordinary runtime flush names ahead in blocks of 16.
 Background progress prewarms live families and starts another reservation when
 eight names remain. Its exact epoch completion admits the new bound; a queued
-or failed mirror does not admit names. Output launch consumes already admitted
+or failed mirror does not admit names. Only one metadata mirror runs at a time.
+A reservation that finds another one running writes no journal edit and counts
+no failure; the run loop tries it again when that mirror ends. Only a failed
+reservation starts the retry delay. Output launch consumes already admitted
 names without a journal append or cloud mirror. Exhaustion retains the output
 and waits for the owned asynchronous reservation. Compaction identities still
 follow the global WAL sequence, so arbitrary sequence jumps can require this

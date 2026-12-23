@@ -803,3 +803,103 @@ fn should_start_a_flush_when_its_name_was_reserved_before_the_outage() -> MidgeR
     assert!(named, "the flush waits for a reservation it does not need");
     Ok(())
 }
+
+impl AbandonedCut {
+    /// Production cloud settings, with no idle retention turn in the way.
+    fn settle_retention_and_enable_maintenance(&mut self) {
+        let cloud = &mut self.event_loop.actors.cloud_coordinator;
+        cloud.metadata_mirror.retention_due = Instant::now() + Duration::from_secs(600);
+        let storage = cloud.hybrid_storage.as_ref().unwrap();
+        storage.enable_ephemeral_sst_cache(64 * 1024 * 1024);
+    }
+}
+
+#[cfg(feature = "failpoints")]
+impl AbandonedCut {
+    const HOLD: &'static str = "midge::metadata_mirror::before_provider";
+
+    /// A store without failures whose running mirror is held, and no family
+    /// has a name. The retry clock stands still.
+    fn with_held_healthy_mirror() -> MidgeResult<Self> {
+        let mut fixture = Self::new()?;
+        fixture.settle_retention_and_enable_maintenance();
+        let _clock = fixture.without_reserved_names();
+        fail::cfg(Self::HOLD, "pause").unwrap();
+        let el = &mut fixture.event_loop;
+        el.mirror_committed_ddl_within("a family change", &OperationDeadline::unbounded())?;
+        assert!(el.actors.cloud_coordinator.metadata_mirror.is_running());
+        Ok(fixture)
+    }
+
+    fn release_mirror(&mut self) -> MidgeResult<()> {
+        fail::remove(Self::HOLD);
+        self.event_loop
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())
+    }
+
+    /// Reservations that one flush turn starts right after a healthy metadata
+    /// publication, during which an idle prefetch may have come due.
+    fn reservations_after_a_healthy_mirror(prefetch: bool) -> MidgeResult<u64> {
+        let mut fixture = Self::with_held_healthy_mirror()?;
+        if prefetch {
+            fixture.event_loop.prefetch_flush_sst_names_if_due();
+        }
+        fixture.release_mirror()?;
+        fixture.freeze_row()?;
+        fixture.flush_turn()
+    }
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_reserve_a_flush_name_at_once_when_a_prefetch_only_met_a_running_mirror() -> MidgeResult<()>
+{
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: the same steps without the prefetch.
+    let control = AbandonedCut::reservations_after_a_healthy_mirror(false)?;
+
+    // Act
+    let reserved = AbandonedCut::reservations_after_a_healthy_mirror(true)?;
+    scenario.teardown();
+
+    // Assert: the store never failed, so nothing has to wait.
+    assert_eq!(control, 1, "control must reserve at once");
+    assert_eq!(reserved, 1, "the flush waits although the store is healthy");
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_prefetch_names_without_a_new_event_when_the_running_mirror_ends() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+
+    // Arrange: a prefetch comes due while a mirror runs.
+    let mut fixture = AbandonedCut::with_held_healthy_mirror()?;
+    let edits = fixture.event_loop.state.manifest.edit_checkpoint_id;
+    fixture.event_loop.prefetch_flush_sst_names_if_due();
+    let appended = fixture.event_loop.state.manifest.edit_checkpoint_id - edits;
+    let waits = !fixture.event_loop.has_actionable_work();
+
+    // Act: the mirror ends, and nothing else happens.
+    fixture.release_mirror()?;
+    let before = fixture.mirrors_started();
+    let wakes = fixture.event_loop.has_actionable_work();
+    fixture
+        .event_loop
+        .progress_pass(&crossbeam::channel::never());
+    let reserving = fixture.mirrors_started() - before;
+    fixture.release_mirror()?;
+    scenario.teardown();
+
+    // Assert
+    assert_eq!(appended, 0, "a refused reservation must not write an edit");
+    assert!(waits, "the loop must sleep while the mirror runs");
+    assert!(wakes, "the loop must wake for the prefetch it held back");
+    assert_eq!(reserving, 1);
+    let names = &fixture.event_loop.state.sst_names;
+    assert!(names.reserved_through.contains_key(&0));
+    Ok(())
+}
