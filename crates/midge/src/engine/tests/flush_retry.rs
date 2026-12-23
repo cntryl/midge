@@ -79,7 +79,7 @@ impl PublicationGate {
     fn wait_for_start(&self) -> bool {
         let (state, _) = self
             .changed
-            .wait_timeout_while(self.lock(), WORKER_WAIT, |state| state.requests.is_empty())
+            .wait_timeout_while(self.lock(), HANG_BOUND, |state| state.requests.is_empty())
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         !state.requests.is_empty()
     }
