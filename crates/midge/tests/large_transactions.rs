@@ -119,6 +119,9 @@ fn should_keep_accepting_writes_when_one_entry_is_too_large_for_a_wal_record() -
     let directory = tempfile::tempdir()?;
     let options = options(directory.path(), None)?;
     let mut engine = Engine::open(options.clone())?;
+    let family = engine
+        .get_column_family("default")
+        .expect("the default family exists");
     let put = |engine: &Engine, key: &[u8], value: Vec<u8>| -> MidgeResult<()> {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), value, None)?;
@@ -128,9 +131,12 @@ fn should_keep_accepting_writes_when_one_entry_is_too_large_for_a_wal_record() -
 
     // Act
     let refused = put(&engine, b"raw", incompressible(largest_admitted, 5));
-    let compressed = put(&engine, b"one", vec![7; largest_admitted]);
-    let fitting = put(&engine, b"fit", incompressible(WAL_RECORD - 3 - 60, 7));
     let later = put(&engine, b"new", b"value".to_vec());
+    // Each large entry is flushed, so that no write meets a full memtable.
+    let compressed = put(&engine, b"one", vec![7; largest_admitted]);
+    engine.flush_cf(&family)?;
+    let fitting = put(&engine, b"fit", incompressible(WAL_RECORD - 3 - 60, 7));
+    engine.flush_cf(&family)?;
     engine.shutdown(Duration::from_secs(60))?;
     drop(engine);
 
