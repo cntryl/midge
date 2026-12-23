@@ -82,6 +82,30 @@ impl IntentPersistence {
         Ok(intents)
     }
 
+    /// Load the intent log for a salvage open, and leave a log behind that
+    /// later saves can append to.
+    ///
+    /// Every save replays the log first, so a damaged FORMAT 9 log would fail
+    /// each later flush of the opened engine. Such a log is copied to
+    /// `intent_log.json.corrupt.<millis>` and replaced by an empty one. None
+    /// of its entries is used: after damage in the middle, the entries before
+    /// it can be obsolete. The FORMAT 10 stream is selected together with the
+    /// manifest by one head, and is not repaired on its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable storage, a damaged FORMAT 10 stream, or
+    /// a repair that could not be made durable. The damaged log then stays in
+    /// place.
+    pub fn salvage_with_fs(
+        fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
+    ) -> MidgeResult<Vec<IntentLogEntry>> {
+        if crate::metadata::format::is_format_10(fs.as_ref())? {
+            return Self::load_with_fs_and_policy_typed(fs, crate::RecoveryPolicy::Salvage);
+        }
+        edits::salvage(fs)
+    }
+
     pub fn validate_cloud_format_10_bodies(
         bodies: &std::collections::BTreeMap<String, Vec<u8>>,
     ) -> MidgeResult<()> {

@@ -175,6 +175,12 @@ Salvage mode:
   before a corrupt record, copies the corrupt journal to
   `manifest.journal.corrupt.<millis>`, and checkpoints the salvaged manifest
   into a fresh snapshot so later journal appends work again
+- copies a FORMAT 9 intent log that does not replay to
+  `intent_log.json.corrupt.<millis>` and replaces it by an empty one, so later
+  flushes work and the next strict open succeeds. No entry of the damaged log
+  is replayed. If the repair fails, for example on a full disk, the open
+  continues with no intents and the damaged log stays in place: flushes then
+  fail until another salvage open repairs it
 - preserves authoritative pre-publication SST state if interrupted output cannot be safely published
 - never deletes SST files missing from the recovered manifest; a salvaged
   manifest may be a fallback or truncated replay, so startup residue cleanup

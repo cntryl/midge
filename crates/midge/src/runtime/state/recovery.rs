@@ -599,24 +599,19 @@ impl RuntimeState {
                 *opened_in_salvage_mode = true;
                 tracing::warn!(
                     error = %error,
-                    "failed to load intent log strictly, retrying in salvage mode"
+                    "failed to load intent log strictly, repairing it in salvage mode"
                 );
-                Ok(
-                    cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::load_with_fs_and_policy_typed(
-                        fs,
-                        cntryl_midge_durability::RecoveryPolicy::Salvage,
-                    )
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::salvage_with_fs(fs)
                     .or_else(|salvage_error| {
                         if matches!(salvage_error, MidgeError::Timeout(_)) {
                             return Err(salvage_error);
                         }
                         tracing::warn!(
                             error = %salvage_error,
-                            "failed to load intent log in salvage mode, starting empty"
+                            "failed to repair the intent log in salvage mode, starting empty; flushes can fail until a salvage open repairs it"
                         );
                         Ok(Vec::new())
-                    })?,
-                )
+                    })
             }
         }
     }

@@ -310,7 +310,7 @@ pub use recovery::highest_edit_id_with_fs;
 pub(crate) use recovery::salvage_edits_after_with_fs_unlocked;
 pub(crate) use recovery::{
     highest_edit_id_with_fs_unlocked, highest_edit_id_with_repair_with_fs_unlocked,
-    next_edit_id_after, preserve_corrupt_journal_with_fs_unlocked,
+    next_edit_id_after, preserve_corrupt_file, preserve_corrupt_journal_with_fs_unlocked,
     replay_edits_after_with_fs_unlocked, replay_identified_edits_after_with_fs_unlocked,
     replay_identified_edits_after_with_fs_unlocked_within,
     salvage_edits_after_with_fs_unlocked_within,

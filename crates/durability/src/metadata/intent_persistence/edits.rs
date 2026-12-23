@@ -58,16 +58,52 @@ pub(super) fn decode_for_upgrade(
     })
 }
 
+pub(super) fn salvage(fs: &Arc<dyn Fs>) -> MidgeResult<Vec<IntentLogEntry>> {
+    crate::metadata::journal::with_manifest_writer_lock(fs, || {
+        let Some(bytes) = read_log(fs)? else {
+            return Ok(Vec::new());
+        };
+        let damage = match replay(bytes.clone(), None).and_then(|state| {
+            super::IntentPersistence::validate_persisted_sst_names(&state.intents)
+                .map_err(MidgeError::RecoveryFailed)?;
+            Ok(state.intents)
+        }) {
+            Ok(intents) => return Ok(intents),
+            Err(damage) => damage,
+        };
+        // The copy is durable before the log changes, so a crash in between
+        // leaves the damaged log to the next open.
+        let preserved = crate::metadata::journal::preserve_corrupt_file(
+            fs,
+            super::IntentPersistence::INTENT_FILE,
+            &bytes,
+        )?;
+        replace(fs, &encode_edit(&IntentState::default(), &[])?)?;
+        tracing::warn!(
+            error = %damage,
+            preserved = %preserved,
+            "replaced a damaged intent log by an empty one and preserved the damaged log"
+        );
+        Ok(Vec::new())
+    })
+}
+
 fn read_state(fs: &Arc<dyn Fs>) -> MidgeResult<IntentState> {
+    read_log(fs)?.map_or_else(|| Ok(IntentState::default()), |bytes| replay(bytes, None))
+}
+
+/// The bytes of the log, or `None` when there is none.
+fn read_log(fs: &Arc<dyn Fs>) -> MidgeResult<Option<bytes::Bytes>> {
     let path = FsPath::new(super::IntentPersistence::INTENT_FILE);
     let file = match fs.open(&path, OpenOptions::READ_ONLY) {
         Ok(file) => file,
-        Err(FsError::NotFound(_)) => return Ok(IntentState::default()),
+        Err(FsError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(super::recovery_io_error(error, "open intent edits")),
     };
     let length = file.len().map_err(FsError::into_midge)?;
-    let bytes = file.read_at(0, length).map_err(FsError::into_midge)?;
-    replay(bytes, None)
+    file.read_at(0, length)
+        .map(Some)
+        .map_err(FsError::into_midge)
 }
 
 fn replay(
@@ -197,6 +233,71 @@ mod tests {
             seqno: sequence,
             cf_id: 0,
         }
+    }
+
+    #[test]
+    fn should_accept_a_save_when_a_damaged_log_was_salvaged() -> MidgeResult<()> {
+        // Arrange: the first of two complete frames is damaged.
+        let directory = tempfile::tempdir()?;
+        let fs = cntryl_midge_core::io::real::test_root(directory.path());
+        save(&fs, &[entry(1)])?;
+        save(&fs, &[entry(1), entry(2)])?;
+        let path = directory
+            .path()
+            .join(super::super::IntentPersistence::INTENT_FILE);
+        let mut damaged = std::fs::read(&path)?;
+        damaged[20] ^= 1;
+        std::fs::write(&path, &damaged)?;
+        assert!(load(&fs).is_err(), "strict load refuses the damage");
+
+        // Act
+        let salvaged = salvage(&fs)?;
+        let salvaged_again = salvage(&fs)?;
+        save(&fs, &[entry(3)])?;
+
+        // Assert
+        assert!(salvaged.is_empty() && salvaged_again.is_empty());
+        assert!(matches!(
+            load(&fs)?.as_slice(),
+            [IntentLogEntry::SeqnoAllocated { seqno: 3, .. }]
+        ));
+        let mut copies = Vec::new();
+        for file in std::fs::read_dir(directory.path())? {
+            let file = file?;
+            if file
+                .file_name()
+                .to_string_lossy()
+                .starts_with("intent_log.json.corrupt.")
+            {
+                copies.push(std::fs::read(file.path())?);
+            }
+        }
+        assert_eq!(copies, [damaged]);
+        Ok(())
+    }
+
+    #[test]
+    fn should_keep_every_intact_entry_when_salvaged() -> MidgeResult<()> {
+        // Arrange: a torn final append is no damage.
+        let directory = tempfile::tempdir()?;
+        let fs = cntryl_midge_core::io::real::test_root(directory.path());
+        save(&fs, &[entry(1), entry(2)])?;
+        let path = directory
+            .path()
+            .join(super::super::IntentPersistence::INTENT_FILE);
+        let intact = std::fs::read(&path)?;
+        let mut torn = intact.clone();
+        torn.extend_from_slice(&intact[..20]);
+        std::fs::write(&path, &torn)?;
+
+        // Act
+        let salvaged = salvage(&fs)?;
+
+        // Assert
+        assert_eq!(salvaged.len(), 2);
+        assert_eq!(std::fs::read(&path)?, torn);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -644,8 +745,11 @@ mod tests {
     #[test]
     fn should_load_durable_intents_when_power_loss_drops_a_later_page_of_an_unsynced_save(
     ) -> MidgeResult<()> {
-        // Arrange and act
-        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(1)?;
+        // Arrange
+        let later_page = 1;
+
+        // Act
+        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(later_page)?;
 
         // Assert
         let loaded = loaded.expect("the interrupted save is a torn tail");
@@ -656,8 +760,11 @@ mod tests {
     #[test]
     fn should_load_durable_intents_when_power_loss_drops_the_first_page_of_an_unsynced_save(
     ) -> MidgeResult<()> {
-        // Arrange and act
-        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(0)?;
+        // Arrange
+        let first_page = 0;
+
+        // Act
+        let (loaded, durable) = load_after_power_loss_dropped_page_of_unsynced_append(first_page)?;
 
         // Assert
         let loaded = loaded.expect("the interrupted save is a torn tail");
@@ -678,8 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_prefix_and_accept_a_save_when_the_final_append_lost_any_page() -> MidgeResult<()>
-    {
+    fn should_accept_a_save_when_the_final_append_lost_any_page() -> MidgeResult<()> {
         // Arrange: each page of the final append in turn, clipped to the append.
         let (log, bytes) = log_with_wide_final_append()?;
         let start = log.starts[2];
