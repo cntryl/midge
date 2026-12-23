@@ -364,7 +364,7 @@ fn put_small_entries(engine: &Engine, entries: u32) {
     }
 }
 
-fn session_key(index: u32, suffix: &str) -> Vec<u8> {
+fn nested_name(index: u32, suffix: &str) -> Vec<u8> {
     format!("tenant/{index:07}/session/{index:0>38}{suffix}").into_bytes()
 }
 
@@ -373,7 +373,7 @@ fn delete_sessions(engine: &Engine, sessions: std::ops::Range<u32>) -> MidgeResu
     let family = engine.get_column_family("default").unwrap();
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     for index in sessions {
-        transaction.delete_range(session_key(index, "/"), session_key(index, "0"))?;
+        transaction.delete_range(nested_name(index, "/"), nested_name(index, "0"))?;
     }
     transaction.commit(WriteOptions::buffered())
 }
@@ -419,7 +419,7 @@ fn should_keep_a_family_usable_when_one_flush_held_many_range_deletes() {
     let engine = open_with_memory(path.path(), 64 * 1024 * 1024);
     let family = engine.get_column_family("default").unwrap();
     put_synced(&engine, b"tenant/0000000/live", b"value".to_vec()).unwrap();
-    let deleted = session_key(12_345, "/deleted");
+    let deleted = nested_name(12_345, "/deleted");
     put_synced(&engine, &deleted, b"value".to_vec()).unwrap();
     for batch in 0..200 {
         delete_sessions(&engine, batch * 100 + 1..(batch + 1) * 100 + 1).unwrap();
@@ -447,7 +447,7 @@ fn should_read_existing_files_when_the_engine_reopens_with_less_memory() {
     // read memory for file metadata after the reopen, about 0.7 MiB.
     const ENTRIES: u32 = 400_000;
     let path = tempfile::tempdir().unwrap();
-    let deleted = session_key(4_321, "/deleted");
+    let deleted = nested_name(4_321, "/deleted");
     {
         let mut engine = open_with_memory(path.path(), 512 * 1024 * 1024);
         put_small_entries(&engine, ENTRIES);

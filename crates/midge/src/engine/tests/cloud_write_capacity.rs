@@ -213,7 +213,8 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
 }
 
 /// `earlier` cloud-async segments are uploading to a healthy store that takes
-/// two seconds for each; then a cloud-strict commit fills one more segment.
+/// two seconds for each; then a cloud-strict commit fills one more segment. The
+/// disk is slow too, so sealing a segment takes a while.
 #[cfg(feature = "failpoints")]
 fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
@@ -221,6 +222,8 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
     fail::cfg("midge::cloud::before_wal_upload", "sleep(2000)").expect("slow uploads");
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(upload_memory_options(&directory, "busy-uploads").build()?)?;
+    // Each commit finds the segment of the one before it still being sealed.
+    fail::cfg("midge::wal::before_physical_sync", "sleep(300)").expect("slow seals");
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut result = Ok(());
     for index in 0..=earlier {

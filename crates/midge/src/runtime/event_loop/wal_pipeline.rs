@@ -58,6 +58,8 @@ pub(super) struct WalCommitPipeline {
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
     admitting: Vec<ResourceReservation>,
+    /// Bytes of the queued writes that the next group already took.
+    admitting_bytes: usize,
 }
 
 impl Default for WalCommitPipeline {
@@ -77,6 +79,7 @@ impl WalCommitPipeline {
             memory,
             queued_memory,
             admitting: Vec::new(),
+            admitting_bytes: 0,
         }
     }
 
@@ -104,6 +107,7 @@ impl WalCommitPipeline {
 
     pub(super) fn release_admitting(&mut self) {
         self.admitting.clear();
+        self.admitting_bytes = 0;
     }
 }
 
@@ -139,6 +143,22 @@ fn mutation_bytes(message: &RuntimeMsg) -> usize {
             })
         }
         _ => base,
+    }
+}
+
+/// What a waiting message costs the queue. A commit that carries the charge of
+/// its transaction pool has paid for its payload, so it may be larger than the
+/// queue's own budget.
+fn queued_bytes(message: &RuntimeMsg) -> usize {
+    let paid = match message {
+        RuntimeMsg::ApplyTransaction { charge, .. } => charge.is_some(),
+        RuntimeMsg::ApplySpilledTransaction { source, .. } => source.owns_assertion_charge(),
+        _ => false,
+    };
+    if paid {
+        std::mem::size_of::<RuntimeMsg>()
+    } else {
+        mutation_bytes(message)
     }
 }
 
@@ -188,13 +208,13 @@ impl EventLoop {
 
     /// Take only leading resident transactions. A spill or layout/control
     /// barrier stays in place and prevents collection from the newer inbox.
+    /// So does a write that would make the group larger than its byte limit.
     pub(super) fn take_deferred_transaction_for_wal_group(&mut self) -> Option<RuntimeMsg> {
-        if !self
-            .pipeline
-            .wal_commits
-            .deferred
-            .front()
-            .is_some_and(|pending| matches!(pending.message, RuntimeMsg::ApplyTransaction { .. }))
+        let commits = &self.pipeline.wal_commits;
+        let next = &commits.deferred.front()?.message;
+        if !matches!(next, RuntimeMsg::ApplyTransaction { .. })
+            || commits.admitting_bytes.saturating_add(mutation_bytes(next))
+                > MAX_INFLIGHT_GROUP_BYTES
         {
             return None;
         }
@@ -202,10 +222,12 @@ impl EventLoop {
     }
 
     fn take_deferred_wal_message(&mut self) -> Option<RuntimeMsg> {
-        let pending = self.pipeline.wal_commits.deferred.pop_front()?;
-        if let Some(reservation) = pending.reservation {
-            self.pipeline.wal_commits.admitting.push(reservation);
-        }
+        let commits = &mut self.pipeline.wal_commits;
+        let pending = commits.deferred.pop_front()?;
+        commits.admitting_bytes = commits
+            .admitting_bytes
+            .saturating_add(mutation_bytes(&pending.message));
+        commits.admitting.extend(pending.reservation);
         Some(pending.message)
     }
 
@@ -297,7 +319,7 @@ impl EventLoop {
                 .pipeline
                 .wal_commits
                 .queued_memory
-                .reserve(mutation_bytes(&message), "ordered WAL deferred writes")
+                .reserve(queued_bytes(&message), "ordered WAL deferred writes")
             {
                 Some(reservation)
             } else {
@@ -810,7 +832,7 @@ impl EventLoop {
         if self.wal_group_in_flight() || self.routing.pending_msg.is_some() {
             return;
         }
-        self.pipeline.wal_commits.admitting.clear();
+        self.pipeline.wal_commits.release_admitting();
         self.routing.pending_msg = self.take_deferred_wal_message();
     }
 }

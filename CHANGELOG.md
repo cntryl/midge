@@ -79,6 +79,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   (#1330).
 - A commit gives its transaction memory back before its caller gets the answer. A caller that committed large
   transactions one after another could have the next one refused with `ResourceLimit` (#1330).
+- A commit above 16 MiB waits its turn while an earlier commit or a segment seal is under way. Before, it was refused
+  with `WriteStall`, although its transaction had already paid for the memory (#1372).
 - A spilled commit now finishes while other writes go on. Before, every write in
   any column family made its check start again, so under steady writes it could
   run until it timed out. Now only a write to the families it checks does that,
