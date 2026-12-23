@@ -108,16 +108,27 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
 }
 
 #[test]
-fn should_keep_the_database_usable_when_a_late_renewal_releases_the_lease_during_a_manifest_append(
-) -> MidgeResult<()> {
-    // The renewal returns after the TTL and releases the lease early.
-    finish_a_stalled_flush_after_takeover(TTL + TTL / 4)
+fn should_keep_the_database_usable_when_a_late_renewal_releases_the_lease_during_a_manifest_append()
+{
+    // Arrange: the renewal returns after the TTL and releases the lease early.
+    let renewal = TTL + TTL / 4;
+
+    // Act
+    let outcome = finish_a_stalled_flush_after_takeover(renewal);
+
+    // Assert
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
-fn should_keep_the_database_usable_when_the_lease_expires_during_a_manifest_append(
-) -> MidgeResult<()> {
-    // The renewal outlasts the takeover, so the successor waits out the full
-    // TTL and skew tolerance.
-    finish_a_stalled_flush_after_takeover(TTL * 4)
+fn should_keep_the_database_usable_when_the_lease_expires_during_a_manifest_append() {
+    // Arrange: the renewal outlasts the takeover, so the successor waits out
+    // the full TTL and skew tolerance.
+    let renewal = TTL * 4;
+
+    // Act
+    let outcome = finish_a_stalled_flush_after_takeover(renewal);
+
+    // Assert
+    assert!(outcome.is_ok(), "{outcome:?}");
 }

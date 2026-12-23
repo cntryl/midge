@@ -286,7 +286,7 @@ const FIRST_PAGE: std::ops::Range<usize> = 0..4096;
 const SECOND_PAGE: std::ops::Range<usize> = 4096..8192;
 
 #[test]
-fn should_load_the_checkpoint_and_append_when_the_first_append_lost_a_page() {
+fn should_append_after_the_checkpoint_when_the_first_append_lost_a_page() {
     // Arrange: the lost page with the header, and a later one, with and
     // without the marker that ends the append.
     for (lost, keep_marker) in [

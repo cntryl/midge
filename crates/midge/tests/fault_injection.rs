@@ -2716,11 +2716,10 @@ mod failure_injection {
         point: &str,
         policy: cntryl_midge::RecoveryPolicy,
         keep_intent: bool,
-    ) {
+    ) -> (TempDir, cntryl_midge::MidgeResult<Engine>) {
         let _guard = failpoint_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let engine = open_local_engine(temp_dir.path());
         let kept = default_cf(&engine);
@@ -2743,7 +2742,6 @@ mod failure_injection {
         fail::remove(point);
         assert!(moved.is_err(), "the move must fail at {point}");
 
-        // Act
         if keep_intent {
             fail::cfg("midge::intent::inject_no_space_on_save", "return")
                 .expect("configure intent save failure");
@@ -2764,8 +2762,10 @@ mod failure_injection {
                 .build()
                 .expect("build options"),
         );
+        (temp_dir, reopened)
+    }
 
-        // Assert
+    fn assert_dropped_family_stays_gone(reopened: cntryl_midge::MidgeResult<Engine>) {
         let reopened =
             reopened.expect("a leftover move intent of a dropped family must not block open");
         assert!(reopened
@@ -2776,42 +2776,66 @@ mod failure_injection {
 
     #[test]
     fn should_reopen_when_family_is_dropped_after_its_move_failed_before_the_manifest_edit() {
-        // Arrange, act and assert: see the helper.
-        reopen_after_dropping_family_with_failed_move(
-            "midge::manifest::inject_no_space_on_move_edit",
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
             cntryl_midge::RecoveryPolicy::Strict,
             true,
         );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
     }
 
     #[test]
     fn should_reopen_when_family_is_dropped_after_its_move_failed_after_the_manifest_edit() {
-        // Arrange, act and assert: see the helper.
-        reopen_after_dropping_family_with_failed_move(
-            "midge::compaction::inject_failure_after_manifest_batch",
+        // Arrange
+        let failure = "midge::compaction::inject_failure_after_manifest_batch";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
             cntryl_midge::RecoveryPolicy::Strict,
             true,
         );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
     }
 
     #[test]
     fn should_salvage_when_family_is_dropped_after_its_move_failed() {
-        // Arrange, act and assert: see the helper.
-        reopen_after_dropping_family_with_failed_move(
-            "midge::manifest::inject_no_space_on_move_edit",
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
             cntryl_midge::RecoveryPolicy::Salvage,
             true,
         );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
     }
 
     #[test]
     fn should_forget_the_failed_move_when_its_family_is_dropped() {
-        // Arrange, act and assert: see the helper.
-        reopen_after_dropping_family_with_failed_move(
-            "midge::manifest::inject_no_space_on_move_edit",
+        // Arrange
+        let failure = "midge::manifest::inject_no_space_on_move_edit";
+
+        // Act
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
+            failure,
             cntryl_midge::RecoveryPolicy::Strict,
             false,
         );
+
+        // Assert
+        assert_dropped_family_stays_gone(reopened);
     }
 
     #[test]
