@@ -71,7 +71,17 @@ application; the callback must not block the lease thread. Polling
 
 The default wall-clock skew allowance is 15 seconds (half the 30-second lease
 TTL). Increasing it delays legitimate takeover by the same amount; values over
-one TTL are rejected. Filesystem mutation locks are intentionally never broken
+one TTL are rejected.
+
+A clean shutdown releases the lease, and the next open takes it at once. After a
+crash, nothing proves that the old process is gone. Every open then returns
+`MidgeError::LeaseHeld` until the TTL and the skew allowance have passed since
+the last renewal, by default 45 seconds. This also holds for a container that
+restarts with the same process ID and hostname: each opened engine has a holder
+ID with a random part, so two containers never count as the same holder. Set a
+shorter `lease_ttl` if a local database has to restart faster after a crash.
+
+Filesystem mutation locks are intentionally never broken
 automatically because an NFS/SMB rename already in flight cannot be cancelled.
 If a process crashes while holding `.midge_leader.lock`, fence and stop every
 possible writer, preserve the database, and remove the lock only as an explicit

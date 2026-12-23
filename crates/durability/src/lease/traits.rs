@@ -630,7 +630,7 @@ pub trait PrimaryLease: Send + Sync {
 pub struct LeaderRecord {
     /// Monotonically increasing fencing token.
     pub epoch: u64,
-    /// Unique identity of the current holder (e.g. `pid@hostname`).
+    /// Identity of the current holder, for example `pid.instance.random@hostname`.
     pub holder_id: String,
     /// RFC-3339 timestamp when leadership was acquired.
     pub acquired_at: String,

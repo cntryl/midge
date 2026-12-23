@@ -345,7 +345,8 @@ pub struct CloudStorageLease {
     assigned_epoch: Option<u64>,
     /// Cloud provider configuration.
     config: CloudLeaseConfig,
-    /// Unique identity of this holder (pid@hostname).
+    /// Name of this holder (`pid@hostname`, or a handoff id). Two processes can
+    /// share it, so ownership always also compares `owner_token`.
     holder_id: String,
     /// Random per-instance token exposed to backend-focused tests.
     #[cfg(test)]
