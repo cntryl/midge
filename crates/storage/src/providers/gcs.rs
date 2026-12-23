@@ -2303,10 +2303,9 @@ impl Goog1HmacSigner {
         request.headers.push(("Date".into(), date.to_string()));
 
         let string_to_sign = Self::string_to_sign(request, date)?;
-        let key = BASE64
-            .decode(&self.secret)
-            .unwrap_or_else(|_| self.secret.as_bytes().to_vec());
-        let mut mac = Hmac::<Sha1>::new_from_slice(&key)
+        // The key is the text of the secret. It looks like base64, but it is not
+        // to be decoded.
+        let mut mac = Hmac::<Sha1>::new_from_slice(self.secret.as_bytes())
             .map_err(|_| cntryl_midge_core::MidgeError::Internal("gcs hmac init".to_string()))?;
         mac.update(string_to_sign.as_bytes());
         let signature = BASE64.encode(mac.finalize().into_bytes());
@@ -3147,7 +3146,81 @@ mod tests {
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                 .map(|(_, value)| value.as_str()),
-            Some("GOOG1 GOOG123:rkS054NuU5pCTrAsV8U7cjpRaOY=")
+            Some("GOOG1 GOOG123:1KFeQ6RDOzoCDOc3YLfbtLL1ccc=")
+        );
+    }
+
+    #[test]
+    fn should_sign_with_utf8_secret_when_gcs_hmac_secret_is_valid_base64() {
+        // Arrange: a real GCS HMAC secret is a 40-character base64 string. The
+        // HMAC key is that text itself, as for the other GOOG1 clients. The
+        // secret is the example in Google's HMAC key documentation, and the
+        // expected value was computed with OpenSSL, not with this signer.
+        // https://docs.cloud.google.com/storage/docs/authentication/hmackeys
+        let signer = Goog1HmacSigner::new(
+            "GOOG123".into(),
+            "bGoa+V7g/yqDXvKRqq+JTFn4uQZbPiQJo4pf9RzJ".into(),
+        );
+        let mut request = CloudRequest::new(
+            Method::PUT,
+            "https://storage.googleapis.com/bucket/lease/primary".into(),
+        )
+        .with_header("Content-Type", "application/octet-stream")
+        .with_header("x-goog-if-generation-match", "42");
+
+        // Act
+        signer
+            .sign_with_date(&mut request, "Sat, 08 Aug 2026 12:00:00 GMT")
+            .expect("sign GOOG1 request");
+
+        // Assert
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str()),
+            Some("GOOG1 GOOG123:Hy2L/CZN6G14aFcAlhWufia2eUw=")
+        );
+    }
+
+    #[test]
+    fn should_match_published_signatures_when_signing_v2_example_requests() {
+        // Arrange: GOOG1 is the scheme of S3 signature version 2 with other
+        // header names. boto signs both with the same code. The secret, the
+        // requests and the signatures are the "Object GET" and "Object PUT"
+        // examples of "Signing and authenticating REST requests" in the Amazon
+        // S3 User Guide, whose secret also decodes as base64.
+        // https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
+        let signer = Goog1HmacSigner::new(
+            "AKIAIOSFODNN7EXAMPLE".into(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        );
+        let url = "https://storage.googleapis.com/awsexamplebucket1/photos/puppy.jpg";
+        let get = CloudRequest::new(Method::GET, url.into());
+        let put =
+            CloudRequest::new(Method::PUT, url.into()).with_header("Content-Type", "image/jpeg");
+
+        // Act
+        let signatures = [
+            (get, "Tue, 27 Mar 2007 19:36:42 +0000"),
+            (put, "Tue, 27 Mar 2007 21:15:45 +0000"),
+        ]
+        .map(|(mut request, date)| {
+            signer
+                .sign_with_date(&mut request, date)
+                .expect("sign example request");
+            let (_, authorization) = request.headers.pop().expect("authorization header");
+            authorization
+        });
+
+        // Assert
+        assert_eq!(
+            signatures,
+            [
+                "GOOG1 AKIAIOSFODNN7EXAMPLE:qgk2+6Sv9/oM7G3qLEjTH1a1l1g=",
+                "GOOG1 AKIAIOSFODNN7EXAMPLE:iqRzw+ileNPu1fhspnRs8nOjjIA=",
+            ]
         );
     }
 

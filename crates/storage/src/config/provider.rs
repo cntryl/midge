@@ -316,7 +316,8 @@ impl GcsCredentialSource {
         }
     }
 
-    /// Use a GCS HMAC access ID / secret pair through the XML API.
+    /// Use a GCS HMAC access ID / secret pair through the XML API. Pass the
+    /// secret as Google issued it; its base64 text is the signing key.
     pub fn hmac_key(access_id: impl Into<String>, secret: impl Into<String>) -> Self {
         Self::HmacKey {
             access_id: access_id.into(),
