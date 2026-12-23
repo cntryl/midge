@@ -34,7 +34,9 @@ fn open_process(cache: &Path, process: &SimulatedObjectStore, clock: &SimulatedC
         )
         .object_store_for_testing(Arc::new(process.clone()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
-        .lease_ttl(Duration::from_mins(1))
+        // Renewed every third of this, so no renewal reads the lease during a
+        // test that fails one read of it by its position.
+        .lease_ttl(Duration::from_mins(10))
         .build()
         .expect("build simulated cloud options"),
     )
