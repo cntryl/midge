@@ -48,7 +48,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             hold.entered.send(Instant::now()).unwrap();
             // The backend retains this actual immutable PUT and its callback;
             // unrelated writes use the same inner provider concurrently.
-            let _ = hold.release.recv();
+            let _ = hold.release.recv_timeout(HOLD_LIMIT);
             self.held.store(false, Ordering::Release);
         }
         let pointer = key
@@ -67,7 +67,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             pointer.gate.entered.send(Instant::now()).unwrap();
             // The real conditional mutation has succeeded. Only its genuine
             // callback is delayed/duplicated/lost, never its selected effect.
-            let _ = pointer.gate.release.recv();
+            let _ = pointer.gate.release.recv_timeout(HOLD_LIMIT);
             self.held.store(false, Ordering::Release);
             if matches!(pointer.delivery, HoldKind::PointerDuplicate) {
                 let _ = callback.send(actual.clone());
@@ -106,8 +106,11 @@ impl Drop for PutRelease {
 /// Longest wait for work that nothing holds back; reaching it is a hang.
 const SETTLE: Duration = Duration::from_secs(30);
 
-/// How long the engine waits for the provider. It outlasts every wait during a
-/// hold, so that only the test, and never a timeout, ends a held PUT.
+/// Longest hold of a PUT. It outlasts every wait during a hold, so only the
+/// test ends one, unless the engine sends the PUT from the thread that would.
+const HOLD_LIMIT: Duration = Duration::from_mins(2);
+
+/// How long the engine waits for the provider: past the longest hold.
 const PROVIDER_WAIT: Duration = Duration::from_mins(5);
 
 struct Fixture {
