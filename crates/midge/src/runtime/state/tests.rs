@@ -1287,12 +1287,11 @@ fn should_get_mutable_column_family() {
 #[test]
 fn should_load_intent_log_on_startup() {
     // Arrange: write an intent file to the test dir and then create RuntimeState
-    let test_dir = std::env::temp_dir().join("midge_state_intent_test");
-    let _ = std::fs::remove_dir_all(&test_dir);
-    std::fs::create_dir_all(&test_dir).expect("create test dir");
+    let directory = tempfile::tempdir().expect("create test dir");
+    let test_dir = directory.path();
     cntryl_midge_durability::metadata::ensure_or_create_format_marker(
-        &cntryl_midge_core::io::real::test_root(&test_dir),
-        &test_dir,
+        &cntryl_midge_core::io::real::test_root(test_dir),
+        test_dir,
     )
     .expect("create format marker");
 
@@ -1303,12 +1302,12 @@ fn should_load_intent_log_on_startup() {
         },
     ];
     cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save(
-        &test_dir, &intents,
+        test_dir, &intents,
     )
     .expect("save intents");
 
     // Act: create runtime state for that path (not memory mode)
-    let state = RuntimeState::new(test_dir.clone(), false);
+    let state = RuntimeState::new(test_dir.to_path_buf(), false);
 
     // Assert: intent log was loaded
     assert!(

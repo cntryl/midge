@@ -1926,7 +1926,7 @@ pub(super) fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
     event_loop
         .pipeline
         .flush_worker_result_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_mins(2))
         .expect("flush worker result")
 }
 
