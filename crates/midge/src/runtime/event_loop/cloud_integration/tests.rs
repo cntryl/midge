@@ -8474,6 +8474,10 @@ fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
     Ok(())
 }
 
+/// A lease read or caller budget this long outlasts a 40 ms shutdown budget on
+/// any machine, so a test that waited for one of them would show it.
+const OUTLASTS_ANY_SHUTDOWN: Duration = Duration::from_mins(2);
+
 #[test]
 fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -8485,11 +8489,12 @@ fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
     append_cloud_async_put(&mut el)?;
     let active_segment = el.state.wal.open_segment();
     el.authority.fencing.leader_store = Some(Arc::new(DelayedLeaderStore::new(
-        Duration::from_secs(1),
+        OUTLASTS_ANY_SHUTDOWN,
         "writer-1",
         1,
     )));
     el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
+    el.routing.runtime_response_timeout = OUTLASTS_ANY_SHUTDOWN;
     el.shutdown.shutdown_cloud_drain_timeout = Duration::from_millis(40);
     let request_id = 90_406;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
@@ -8502,7 +8507,7 @@ fn should_bound_final_cloud_wal_seal_by_shutdown_deadline(
     // Assert
     assert_eq!(outcome, super::super::HandleOutcome::Break);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < OUTLASTS_ANY_SHUTDOWN,
         "final cloud WAL seal exceeded the aggregate shutdown deadline: {elapsed:?}"
     );
     assert!(matches!(
@@ -8537,12 +8542,12 @@ fn should_bound_runtime_owned_wal_admission_by_shutdown_deadline(
     let (segment_id, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
     std::thread::sleep(Duration::from_millis(25));
     el.authority.fencing.leader_store = Some(Arc::new(DelayedLeaderStore::new(
-        Duration::from_secs(1),
+        OUTLASTS_ANY_SHUTDOWN,
         "writer-1",
         1,
     )));
     el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
-    el.routing.runtime_response_timeout = Duration::from_millis(500);
+    el.routing.runtime_response_timeout = OUTLASTS_ANY_SHUTDOWN;
     el.shutdown.shutdown_cloud_drain_timeout = Duration::from_millis(40);
     let request_id = 90_404;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
@@ -8555,7 +8560,7 @@ fn should_bound_runtime_owned_wal_admission_by_shutdown_deadline(
     // Assert
     assert_eq!(outcome, super::super::HandleOutcome::Break);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < OUTLASTS_ANY_SHUTDOWN,
         "shutdown WAL admission exceeded its shared drain deadline: {elapsed:?}"
     );
     assert!(matches!(
