@@ -1534,7 +1534,12 @@ mod cloud_wal_salvage_prefix {
             std::fs::read(source.join("cloud_store/metadata/committed-pointer.v1"))
                 .expect("committed pointer")
         };
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
         loop {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "manifest publications never paused for a copy"
+            );
             let before = committed();
             copy_dir(source, destination);
             if committed() == before {

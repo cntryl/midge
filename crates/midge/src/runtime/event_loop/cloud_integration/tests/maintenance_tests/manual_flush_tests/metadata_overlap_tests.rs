@@ -48,7 +48,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             hold.entered.send(Instant::now()).unwrap();
             // The backend retains this actual immutable PUT and its callback;
             // unrelated writes use the same inner provider concurrently.
-            let _ = hold.release.recv_timeout(Duration::from_secs(5));
+            let _ = hold.release.recv();
             self.held.store(false, Ordering::Release);
         }
         let pointer = key
@@ -67,7 +67,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             pointer.gate.entered.send(Instant::now()).unwrap();
             // The real conditional mutation has succeeded. Only its genuine
             // callback is delayed/duplicated/lost, never its selected effect.
-            let _ = pointer.gate.release.recv_timeout(Duration::from_secs(5));
+            let _ = pointer.gate.release.recv();
             self.held.store(false, Ordering::Release);
             if matches!(pointer.delivery, HoldKind::PointerDuplicate) {
                 let _ = callback.send(actual.clone());
@@ -105,6 +105,10 @@ impl Drop for PutRelease {
 
 /// Longest wait for work that nothing holds back; reaching it is a hang.
 const SETTLE: Duration = Duration::from_secs(30);
+
+/// How long the engine waits for the provider. It outlasts every wait during a
+/// hold, so that only the test, and never a timeout, ends a held PUT.
+const PROVIDER_WAIT: Duration = Duration::from_mins(5);
 
 struct Fixture {
     el: EventLoop,
@@ -196,7 +200,7 @@ impl Fixture {
         let metadata = Arc::new(CloudStorage::new_with_timeout(
             provider.clone(),
             String::new(),
-            Duration::from_secs(5),
+            PROVIDER_WAIT,
         ));
         let lease = Arc::new(
             // Nothing renews this lease, and its expiry is not under test.
@@ -299,7 +303,7 @@ impl Fixture {
         let reads = Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
             Arc::clone(&state.fs),
             hybrid.remote_sst_backend(),
-            Duration::from_secs(5),
+            PROVIDER_WAIT,
         ));
         let (completed, workers) = crossbeam::channel::unbounded();
         let config = crate::runtime::RuntimeConfig {
@@ -314,7 +318,7 @@ impl Fixture {
             cloud_metadata_storage: Some(Arc::clone(&metadata)),
             sst_read_fs: Some(reads),
             wal_durability_policy: DurabilityPolicy::CloudAsync,
-            runtime_response_timeout: Duration::from_secs(5),
+            runtime_response_timeout: PROVIDER_WAIT,
             ..crate::runtime::RuntimeConfig::default()
         };
         let mut el = EventLoop::new(
@@ -440,7 +444,7 @@ impl Fixture {
             },
             &self.messages,
         );
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + SETTLE;
         loop {
             self.progress();
             if let Ok(result) = response.try_recv() {
@@ -485,7 +489,7 @@ impl Fixture {
             }
         }
         self.el.launch_compaction(plan)?;
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + SETTLE;
         let held_at = loop {
             self.progress();
             if let Ok(held_at) = arrived.try_recv() {
@@ -1020,7 +1024,7 @@ fn drive_held_publication(
 }
 
 fn finish_released_publication(fixture: &mut Fixture) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + SETTLE;
     loop {
         fixture.progress();
         if fixture.el.state.active_compactions.load(Ordering::Acquire) == 0

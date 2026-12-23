@@ -406,9 +406,6 @@ impl GcActor {
         // retry on the API queue when it ends.
     }
 
-    /// Retry files retained by a previous GC pass. A still-pinned file is
-    /// requeued by `delete_ssts`; no restart is required after the last pin is
-    /// released.
     /// What still holds back deletion of retired SSTs.
     #[cfg(test)]
     pub(crate) fn describe_pending_deletes(&self) -> String {
@@ -423,6 +420,9 @@ impl GcActor {
         )
     }
 
+    /// Retry files retained by a previous GC pass. A still-pinned file is
+    /// requeued by `delete_ssts`; no restart is required after the last pin is
+    /// released.
     pub fn retry_pending(
         &mut self,
         state: &mut RuntimeState,
