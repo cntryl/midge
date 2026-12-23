@@ -23,5 +23,8 @@ mod tests;
 mod retry_order_tests;
 
 #[cfg(test)]
+mod unsettled_output_tests;
+
+#[cfg(test)]
 #[path = "flush_pipeline/accounting_tests.rs"]
 mod accounting_tests;

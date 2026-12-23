@@ -111,6 +111,29 @@ impl RuntimeState {
         Some(flush.clone())
     }
 
+    /// The files that compaction may take. A file belongs to its flush until
+    /// the flush settles: a retry publishes the same file again, and after a
+    /// crash its record is replayed. Settling starts compaction again.
+    pub(crate) fn compactable_files(
+        &self,
+    ) -> std::borrow::Cow<'_, [cntryl_midge_durability::metadata::FileMeta]> {
+        let files = &self.manifest.files;
+        let unsettled: Vec<&str> = self
+            .column_families
+            .values()
+            .flat_map(|family| &family.immutable_flushes)
+            .filter_map(|flush| flush.sst_name.as_deref())
+            .collect();
+        let is_unsettled = |file: &cntryl_midge_durability::metadata::FileMeta| {
+            unsettled.contains(&file.name.as_str())
+        };
+        if unsettled.is_empty() || !files.iter().any(is_unsettled) {
+            return files.as_slice().into();
+        }
+        let settled = files.iter().filter(|file| !is_unsettled(file));
+        settled.cloned().collect::<Vec<_>>().into()
+    }
+
     /// A retained family head owns publication order even during backoff or
     /// another physical phase. Readiness never licenses a younger generation
     /// to advance that family's frontier over its unpersisted predecessor.

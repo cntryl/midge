@@ -1780,6 +1780,80 @@ fn should_retain_inputs_for_output_durable_remove_only_compaction_after_crash() 
     assert!(reopened.host_sst_dir().join(input_name).exists());
 }
 
+/// A crash after a flush reached the manifest and compaction replaced its
+/// file, but before the flush record was cleared. The file is still on disk.
+fn state_with_replaced_flush_output(
+    root: &std::path::Path,
+    frontier: u64,
+) -> (RuntimeState, String) {
+    let mut state = RuntimeState::new(root.to_path_buf(), false);
+    let name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
+    let output = write_valid_sst_for_recovery_test(&state, &name, 0, b"deleted-later", 1);
+    if frontier > 0 {
+        let published = cntryl_midge_durability::metadata::ManifestEdit::Batch(vec![
+            cntryl_midge_durability::metadata::ManifestEdit::BumpNextSstSeq {
+                cf_id: 0,
+                next_seq: 2,
+            },
+            cntryl_midge_durability::metadata::ManifestEdit::AddSst((&output).into()),
+            cntryl_midge_durability::metadata::ManifestEdit::AdvanceFlushFrontier {
+                cf_id: 0,
+                freeze_sequence: frontier,
+            },
+        ]);
+        let edit = state.manifest.prepare_edit(&published);
+        edit.expect("publish flush").commit();
+        state.manifest.test_mut().files.clear();
+    }
+    cntryl_midge_durability::metadata::ManifestPersistence::save(root, &state.manifest)
+        .expect("persist manifest");
+    state
+        .append_intent(
+            cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
+                phase: PublicationPhase::ManifestPublished,
+                cf_id: 0,
+                sequence: 1,
+                file_meta: output,
+            },
+        )
+        .expect("persist flush record");
+    drop(state);
+    let reopened =
+        RuntimeState::try_new(root, false, cntryl_midge_durability::RecoveryPolicy::Strict)
+            .expect("reopen state");
+    (reopened, name)
+}
+
+#[test]
+fn should_not_restore_a_flushed_file_when_compaction_already_replaced_it() {
+    // Arrange: the durable frontier covers the flush.
+    let directory = tempfile::tempdir().expect("create recovery directory");
+    let (mut state, name) = state_with_replaced_flush_output(directory.path(), 1);
+
+    // Act
+    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&state);
+    state.replay_intent_log().expect("replay flush record");
+
+    // Assert: restoring it could bring back keys that were deleted since.
+    assert!(!state.manifest_has_file(&name));
+    assert!(proofs.is_empty(), "startup must not require the old file");
+}
+
+#[test]
+fn should_restore_a_flushed_file_when_the_frontier_does_not_cover_it() {
+    // Arrange: the manifest never recorded the flush.
+    let directory = tempfile::tempdir().expect("create recovery directory");
+    let (mut state, name) = state_with_replaced_flush_output(directory.path(), 0);
+
+    // Act
+    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&state);
+    state.replay_intent_log().expect("replay flush record");
+
+    // Assert
+    assert!(state.manifest_has_file(&name));
+    assert_eq!(proofs.len(), 1);
+}
+
 #[test]
 fn should_publish_remove_only_compaction_after_manifest_phase_crash() {
     // Arrange

@@ -1922,7 +1922,7 @@ fn should_retry_flush_publication_when_ddl_authority_ambiguity_clears_after_comp
     Ok(())
 }
 
-fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
+pub(super) fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
     event_loop
         .pipeline
         .flush_worker_result_rx
@@ -1930,7 +1930,7 @@ fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
         .expect("flush worker result")
 }
 
-type PendingPublish = (
+pub(super) type PendingPublish = (
     EventLoop,
     Arc<cntryl_midge_storage::HybridStorage>,
     u64,
@@ -1940,7 +1940,7 @@ type PendingPublish = (
 
 /// Freezes one flush, runs the real inline worker through its build and hands
 /// back the publish result before the loop has handled it.
-fn event_loop_with_publish_result_pending(
+pub(super) fn event_loop_with_publish_result_pending(
     directory: &tempfile::TempDir,
 ) -> cntryl_midge_core::common::MidgeResult<PendingPublish> {
     let (mut event_loop, hybrid) = event_loop_with_hybrid_storage(directory)?;

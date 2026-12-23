@@ -979,6 +979,25 @@ impl RuntimeState {
         }
     }
 
+    /// Whether the flush reached the manifest and its file has left it since.
+    /// One edit adds the file and moves the frontier, so a covered flush with
+    /// no file was compacted or dropped. Adding the file back could bring back
+    /// deleted keys.
+    pub(crate) fn flushed_file_was_replaced(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        sequence: u64,
+        sst_name: &str,
+    ) -> bool {
+        use cntryl_midge_durability::metadata::frontiers::FamilyFrontier;
+        let covered = match self.manifest.flush_frontiers().get(cf_id) {
+            Ok(FamilyFrontier::Live { through_sequence }) => through_sequence >= sequence,
+            Ok(FamilyFrontier::Dropped) => true,
+            Err(_) => false,
+        };
+        covered && !self.manifest_has_file(sst_name)
+    }
+
     fn replay_flush_publish_intent(
         &mut self,
         phase: PublicationPhase,
@@ -1386,6 +1405,17 @@ impl RuntimeState {
         for (intent_index, intent) in intents.iter().enumerate() {
             self.check_startup_scope("intent replay decision")?;
             match intent {
+                cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
+                    cf_id,
+                    sequence,
+                    file_meta,
+                    ..
+                } if self.flushed_file_was_replaced(*cf_id, *sequence, &file_meta.name) => {
+                    tracing::info!(
+                        sst_name = %file_meta.name,
+                        "flushed file was already replaced; leaving it out of the manifest"
+                    );
+                }
                 cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
                     phase,
                     file_meta,
