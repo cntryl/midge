@@ -3820,3 +3820,153 @@ fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_
         assert_eq!(actor.max_grandparent_overlap_bytes(), configured);
     }
 }
+
+/// Append one commit under `policy`, and queue a caller that waits for its sync.
+fn append_commit_with_sync_waiter(
+    event_loop: &mut EventLoop,
+    policy: cntryl_midge_durability::wal::DurabilityPolicy,
+) -> crossbeam::channel::Receiver<crate::runtime::RuntimeResponse> {
+    let request_id = 98_990;
+    let response = event_loop.routing.router.register(request_id, "WalAppend");
+    let _ = event_loop.actors.wal_actor.append_transaction(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::TransactionAppendParams {
+            request_id,
+            ops: vec![crate::runtime::TransactionOp::Put {
+                cf_id: 0,
+                key: bytes::Bytes::from_static(b"key"),
+                value: bytes::Bytes::from_static(b"value"),
+                ttl_seconds: None,
+                insert_only: false,
+            }],
+            assertions: Vec::new(),
+            durability_policy: Some(policy),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    );
+    event_loop.pipeline.durability.queue_waiter(
+        crate::runtime::durability::DurabilityWaiter::Test(
+            crate::runtime::durability::TestDurabilityWaiter::WalAppend {
+                request_id,
+                sequence: 1,
+            },
+        ),
+    );
+    response
+}
+
+/// Wait until the batch window is over, then run the sync it makes due.
+fn run_due_batched_sync(event_loop: &mut EventLoop) {
+    let window = event_loop
+        .actors
+        .wal_actor
+        .sync_deadline_timeout()
+        .unwrap_or_default();
+    std::thread::sleep(window + Duration::from_millis(20));
+    let (_requests, msg_rx) = crossbeam::channel::unbounded::<crate::runtime::RuntimeMsg>();
+    event_loop.progress_pass(&msg_rx);
+}
+
+/// The caller has its error, the loop has nothing left to do, and shutdown
+/// still reports that buffered records did not become durable.
+fn assert_fenced_loop_goes_idle(
+    event_loop: &mut EventLoop,
+    waiter: &crossbeam::channel::Receiver<crate::runtime::RuntimeResponse>,
+    context: &str,
+) {
+    assert!(event_loop.pipeline.wal_transition.is_fenced(), "{context}");
+    assert!(
+        matches!(
+            waiter.try_recv(),
+            Ok(crate::runtime::RuntimeResponse::Error { .. })
+        ),
+        "{context}: the caller that waits for the sync gets the error"
+    );
+    assert!(
+        event_loop.actors.wal_actor.has_pending_data(),
+        "{context}: the records stay unsynced"
+    );
+
+    // Everything else a pass does ends after a few passes.
+    let (_requests, msg_rx) = crossbeam::channel::unbounded::<crate::runtime::RuntimeMsg>();
+    let mut passes = 0;
+    while passes < 1000 && event_loop.run_actionable_pass(&msg_rx, 64).is_some() {
+        passes += 1;
+    }
+    assert!(passes < 1000, "{context}: the loop never went idle");
+    assert_ne!(
+        event_loop.idle_progress_timeout(),
+        Some(Duration::ZERO),
+        "{context}: the loop does not sleep"
+    );
+    assert!(event_loop.publication.verification_barrier.activate(7));
+    assert!(!event_loop.has_actionable_work(), "{context}: verification");
+    assert_ne!(event_loop.idle_progress_timeout(), Some(Duration::ZERO));
+    let _ = event_loop.publication.verification_barrier.release(7);
+
+    let shutdown = event_loop.routing.router.register(98_991, "Shutdown");
+    event_loop.handle_shutdown(Some(98_991));
+    assert!(
+        matches!(
+            shutdown.try_recv(),
+            Ok(crate::runtime::RuntimeResponse::Error { .. })
+        ),
+        "{context}: shutdown reports the loss"
+    );
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_go_idle_when_a_failed_sync_has_fenced_the_local_wal(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    for policy in [
+        cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+        cntryl_midge_durability::wal::DurabilityPolicy::Strict,
+    ] {
+        // Arrange: one commit whose WAL sync finds the disk full.
+        let mut event_loop = create_test_local_event_loop()?;
+        fail::cfg("midge::wal::inject_no_space_on_sync", "return").expect("inject sync failure");
+        let waiter = append_commit_with_sync_waiter(&mut event_loop, policy);
+
+        // Act
+        run_due_batched_sync(&mut event_loop);
+        fail::remove("midge::wal::inject_no_space_on_sync");
+
+        // Assert
+        assert_fenced_loop_goes_idle(&mut event_loop, &waiter, &format!("{policy:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_go_idle_when_the_lease_is_lost_before_a_batched_sync(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: a buffered commit, then the writer loses its lease.
+    let mut event_loop = create_test_local_event_loop()?;
+    let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
+    validity
+        .activate(
+            event_loop.authority.fencing.writer_epoch,
+            Instant::now() + Duration::from_mins(1),
+        )
+        .expect("activate the lease");
+    event_loop
+        .actors
+        .wal_actor
+        .set_lease_validity(Some(Arc::clone(&validity)));
+    let waiter = append_commit_with_sync_waiter(
+        &mut event_loop,
+        cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+    );
+    assert!(event_loop.actors.wal_actor.has_pending_data());
+    validity.expire_for_test();
+
+    // Act
+    run_due_batched_sync(&mut event_loop);
+
+    // Assert
+    assert_fenced_loop_goes_idle(&mut event_loop, &waiter, "lost lease");
+    Ok(())
+}

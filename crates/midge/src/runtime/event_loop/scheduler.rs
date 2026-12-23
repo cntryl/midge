@@ -92,7 +92,7 @@ impl EventLoop {
             return true;
         }
 
-        if self.actors.wal_actor.should_sync_batch() {
+        if self.batched_sync_due() {
             return true;
         }
         if self.floor_deadline_timeout() == Some(Duration::ZERO) {
@@ -135,7 +135,7 @@ impl EventLoop {
     }
 
     fn has_actionable_verification_work(&self) -> bool {
-        let due_sync = self.actors.wal_actor.should_sync_batch()
+        let due_sync = self.batched_sync_due()
             && (self.actors.wal_actor.has_pending_data()
                 || self.pipeline.durability.has_pending_waiters());
         due_sync
@@ -176,7 +176,7 @@ impl EventLoop {
             // message instead of repeatedly timing out at zero duration. The
             // batched WAL sync deadline still applies.
             return [
-                self.actors.wal_actor.sync_deadline_timeout(),
+                self.batched_sync_deadline_timeout(),
                 self.floor_deadline_timeout(),
                 authority_poll,
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
@@ -187,7 +187,7 @@ impl EventLoop {
         }
 
         [
-            self.actors.wal_actor.sync_deadline_timeout(),
+            self.batched_sync_deadline_timeout(),
             self.floor_deadline_timeout(),
             self.retry_deadlines().min(),
             self.flush_mirror_retry_timeout(),

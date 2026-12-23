@@ -156,6 +156,8 @@ impl EventLoop {
     /// Failure outcomes:
     /// - before fsync: nothing moved, the protocol returns to `Ready`, and the
     ///   waiters stay queued for a retry;
+    /// - lost writer authority: the actor and protocol fence together and every
+    ///   waiter fails, because no retry can succeed;
     /// - after fsync: the actor and protocol fence together, every waiter of
     ///   the sealed generation fails exactly once, and the coordinator key is
     ///   realigned to the generation the actor can still prove.
@@ -184,7 +186,10 @@ impl EventLoop {
         {
             Ok(receipt) => receipt,
             Err(error) => {
-                if self.actors.wal_actor.is_fenced() {
+                // Lost authority never comes back, so a retry cannot succeed.
+                let authority_lost =
+                    error.severity() == cntryl_midge_core::common::Severity::Fenced;
+                if self.actors.wal_actor.is_fenced() || authority_lost {
                     self.fence_sync_transition(&error, sealed_generation);
                 } else if let Err(finish_error) = self.pipeline.wal_transition.finish_sync(ticket) {
                     self.fence_sync_transition(&finish_error, sealed_generation);
@@ -294,6 +299,25 @@ impl EventLoop {
         })
     }
 
+    /// Whether the batched WAL sync is due.
+    ///
+    /// A fenced WAL never syncs again. The fence already failed every waiter,
+    /// and the unsynced records stay counted for shutdown to report, so a sync
+    /// that stayed due would only keep the idle loop spinning. A fence that only
+    /// the actor holds keeps the sync due: that attempt fences the transition
+    /// and fails the waiters.
+    pub(super) fn batched_sync_due(&self) -> bool {
+        !self.pipeline.wal_transition.is_fenced() && self.actors.wal_actor.should_sync_batch()
+    }
+
+    /// How long the loop can sleep before the batched WAL sync is due.
+    pub(super) fn batched_sync_deadline_timeout(&self) -> Option<std::time::Duration> {
+        if self.pipeline.wal_transition.is_fenced() {
+            return None;
+        }
+        self.actors.wal_actor.sync_deadline_timeout()
+    }
+
     /// Sync batched WAL if threshold exceeded or if there are pending writes.
     /// In group commit mode, this completes all waiters for the sealed generation.
     pub(super) fn sync_batched_wal_if_needed(&mut self, msg_rx: &Receiver<RuntimeMsg>) {
@@ -324,7 +348,7 @@ impl EventLoop {
         // Durable waiters will be satisfied when the batch window elapses.
         let has_pending_waiters = self.pipeline.durability.has_pending_waiters();
 
-        let should_sync = self.actors.wal_actor.should_sync_batch();
+        let should_sync = self.batched_sync_due();
 
         if !should_sync {
             return;
