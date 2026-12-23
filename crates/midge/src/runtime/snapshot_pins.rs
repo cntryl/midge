@@ -116,6 +116,10 @@ pub(crate) struct SnapshotPinRegistry {
     /// whose generation is still held stays independent of the pinned count.
     #[cfg(test)]
     membership_probes: std::sync::atomic::AtomicUsize,
+    /// Test-only step that runs once between the two scans of a horizon
+    /// sample, so a test can let a reader start exactly there.
+    #[cfg(test)]
+    between_horizon_scans: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) struct SnapshotAcquisitionGuard<'a> {
@@ -448,10 +452,25 @@ impl SnapshotPinRegistry {
         )
     }
 
+    /// The oldest sequence that a registered or a starting reader can use.
+    ///
+    /// The order of the two scans matters. A reader registers its pin before
+    /// it releases its floor, so one whose floor is already gone from the
+    /// first scan has its pin in the second. The other order misses a reader
+    /// that moves from floor to pin between the scans, and a compaction could
+    /// then drop versions that it still reads.
     fn sample_oldest_sequence(&self) -> Option<u64> {
-        let pinned = self.active.iter().map(|entry| entry.value().sequence);
-        let inflight = self.inflight_floors.iter().map(|entry| *entry.value());
-        pinned.chain(inflight).min()
+        let inflight = self
+            .inflight_floors
+            .iter()
+            .map(|entry| *entry.value())
+            .min();
+        #[cfg(test)]
+        if let Some(step) = self.between_horizon_scans.lock().take() {
+            step();
+        }
+        let pinned = self.active.iter().map(|entry| entry.value().sequence).min();
+        inflight.into_iter().chain(pinned).min()
     }
 
     pub(crate) fn oldest_age_seconds(&self, now: Instant) -> Option<u64> {
@@ -579,6 +598,41 @@ mod tests {
             "compaction must not drop versions an in-flight snapshot can still read"
         );
         assert_eq!(after, Some(42));
+    }
+
+    #[test]
+    fn should_report_a_reader_when_it_registers_while_the_horizon_is_sampled() {
+        // Arrange: a starting reader holds its floor. Between the two scans of
+        // one sample it registers its pin and then releases the floor, so it
+        // is protected without a gap.
+        use std::sync::mpsc::channel;
+        let registry = SnapshotPinRegistry::default();
+        let (started, reader_started) = channel();
+        let (scanned, first_scan_done) = channel();
+        let (registered, reader_registered) = channel();
+
+        // Act
+        let horizon = std::thread::scope(|scope| {
+            let registry = &registry;
+            scope.spawn(move || {
+                let acquisition = registry.begin_acquisition(5);
+                started.send(()).expect("sampler waits");
+                first_scan_done.recv().expect("first scan");
+                assert!(registry.register_while_acquired(1, 5, Arc::new(HashSet::new())));
+                drop(acquisition);
+                registered.send(()).expect("sampler waits");
+            });
+            reader_started.recv().expect("reader started");
+            *registry.between_horizon_scans.lock() = Some(Box::new(move || {
+                scanned.send(()).expect("reader waits");
+                reader_registered.recv().expect("reader registered");
+            }));
+            registry.oldest_sequence()
+        });
+
+        // Assert
+        assert!(registry.inflight_floors.is_empty());
+        assert_eq!(horizon, Some(5));
     }
 
     #[test]
