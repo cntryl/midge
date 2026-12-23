@@ -1186,6 +1186,8 @@ impl FsLeaderStore {
     ///
     /// Returns `Ok(())` if the record was refreshed, or an error if the
     /// current record does not match the expected holder/epoch.
+    /// `AcquisitionFailed` means only that another lease operation holds the
+    /// mutation lock: the record was neither read nor written.
     pub fn refresh_timestamp(
         &self,
         holder_id: &str,

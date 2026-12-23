@@ -435,7 +435,15 @@ impl PrimaryLease for FileSystemLease {
                     )
                 })?;
             self.leader_store
-                .refresh_timestamp(&self.holder_id, our_epoch)?;
+                .refresh_timestamp(&self.holder_id, our_epoch)
+                .map_err(|error| match error {
+                    // Another lease operation, for example the late release
+                    // of a superseded writer, holds the mutation lock. That
+                    // says nothing about who owns the lease, and the record
+                    // was neither read nor written.
+                    LeaseError::AcquisitionFailed(message) => LeaseError::Indeterminate(message),
+                    other => other,
+                })?;
             self.validity.advance(our_epoch, valid_until)
         })();
         if let Err(error) = result {
@@ -1464,5 +1472,65 @@ mod shared_identity_tests {
         assert!(again.is_ok());
         assert_eq!(lease.epoch(), epoch + 1);
         guard.disarm_for_test();
+    }
+
+    #[test]
+    fn should_keep_the_writer_lease_when_another_lease_mutation_is_in_progress() {
+        // Arrange: a superseded writer's cleanup, or a losing opener, holds the
+        // mutation lock for a moment while the live writer renews.
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
+            Arc::clone(&fs),
+            Duration::from_secs(30),
+        ));
+        let _guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
+        let epoch = lease.epoch();
+        let before = lease.validity.snapshot();
+        let other = FsLeaderStore::new(fs, LeaseClock::default());
+
+        // Act
+        let contended = other
+            .with_exclusive_lock("other", || Ok(lease.renew()))
+            .expect("hold the mutation lock");
+        let after = lease.validity.snapshot();
+        let validity = lease.validity.remaining(epoch);
+        let retried = lease.renew();
+
+        // Assert
+        assert!(contended.is_err(), "the lock must be contended");
+        assert_eq!(after, before, "a failed renewal must not extend validity");
+        assert!(
+            validity.is_ok() && retried.is_ok(),
+            "contended renewal: {contended:?}; validity: {validity:?}; retry: {retried:?}"
+        );
+    }
+
+    #[test]
+    fn should_fence_the_writer_when_the_lease_expires_during_a_contended_renewal() {
+        // Arrange
+        let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+        let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
+            Arc::clone(&fs),
+            Duration::from_secs(30),
+        ));
+        let _guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
+        let epoch = lease.epoch();
+        let other = FsLeaderStore::new(fs, LeaseClock::default());
+
+        // Act
+        let contended = other
+            .with_exclusive_lock("other", || {
+                lease.validity.expire_for_test();
+                Ok(lease.renew())
+            })
+            .expect("hold the mutation lock");
+        let retried = lease.renew();
+
+        // Assert
+        assert!(contended.is_err() && retried.is_err());
+        assert_eq!(
+            lease.validity.snapshot(),
+            super::super::traits::LeaseValidityState::Fenced { epoch }
+        );
     }
 }
