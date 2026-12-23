@@ -35,6 +35,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   reported as `Corruption` (#1291).
 - `wait_cloud_durable` calls that have timed out no longer hold places in the
   WAL queue, where enough of them made commits fail with `WriteStall` (#1289).
+- A failed deletion of a retired SST is always retried. A retry that ran while
+  the failure was being recorded could forget the file, which then stayed in the
+  object store until reopen (#1301).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
 

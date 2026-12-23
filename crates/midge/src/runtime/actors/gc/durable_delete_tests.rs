@@ -134,6 +134,28 @@ impl Fixture {
         }
     }
 
+    /// Publishes a captured cut, after which it protects nothing any more.
+    fn publish(&self, cut: &crate::runtime::metadata_publication::CapturedMetadataCut) {
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
+        crate::runtime::hybrid_persistence::mirror_captured_control_metadata_within(
+            CloudMetadataMirrorContext {
+                cloud: &self.cloud,
+                fs: self.state.fs.as_ref(),
+                publication_lock: &self.publication_lock,
+                lock_wait_budget: Duration::from_secs(30),
+                deadline: &deadline,
+                authority: CloudMetadataMirrorAuthority {
+                    store: self.store.as_ref(),
+                    holder_id: "writer",
+                    writer_epoch: 1,
+                },
+            },
+            cut,
+            |_| Ok(()),
+        )
+        .unwrap();
+    }
+
     fn remote(&self) -> Option<Vec<u8>> {
         BlockingCloud::new(
             &self.cloud,
@@ -181,28 +203,63 @@ fn should_defer_known_retired_sst_until_admitted_metadata_cut_commits() {
         .retired_ssts
         .contains_key(&fixture.file.name));
 
-    crate::runtime::hybrid_persistence::mirror_captured_control_metadata_within(
-        CloudMetadataMirrorContext {
-            cloud: &fixture.cloud,
-            fs: fixture.state.fs.as_ref(),
-            publication_lock: &fixture.publication_lock,
-            lock_wait_budget: Duration::from_secs(5),
-            deadline: &deadline,
-            authority: CloudMetadataMirrorAuthority {
-                store: fixture.store.as_ref(),
-                holder_id: "writer",
-                writer_epoch: 1,
-            },
-        },
-        &cut,
-        |_| Ok(()),
-    )
-    .unwrap();
+    fixture.publish(&cut);
     actor.retry_pending(&mut fixture.state, Some(Arc::clone(&fixture.storage)));
     actor.shutdown_workers();
     actor.retry_pending(&mut fixture.state, Some(Arc::clone(&fixture.storage)));
     assert!(fixture.remote().is_none());
     assert!(fixture.state.manifest.retired_ssts.is_empty());
+}
+
+#[test]
+fn should_keep_a_failed_delete_when_its_retry_runs_before_the_worker_moves_on() {
+    // Arrange: an admitted metadata cut makes the worker's delete fail. The
+    // worker is held right after it has reported that.
+    let mut fixture = Fixture::new();
+    let mut actor = GcActor::new();
+    actor.set_metadata_publication_lock(fixture.publication_lock.clone());
+    let (start_worker, start) = crossbeam::channel::bounded(1);
+    let (release_worker, release) = crossbeam::channel::bounded(1);
+    // Restoring deletions from the manifest happens once, at startup.
+    actor.durable_reclamation_restored = true;
+    actor.hold_before_sst_delete = Some(start);
+    actor.hold_after_failed_delete = Some(release);
+    actor.delete_ssts(
+        &mut fixture.state,
+        std::slice::from_ref(&fixture.file.name),
+        Some(Arc::clone(&fixture.storage)),
+    );
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
+    let cut = fixture
+        .publication_lock
+        .capture_control_cut(&fixture.state.fs, 1, &deadline)
+        .unwrap();
+    start_worker.send(()).unwrap();
+    while actor.failed_cloud_deletes.lock().is_empty() && !deadline.is_expired() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fixture.publish(&cut);
+
+    // Act: the retry is due now, and once more after the worker has moved on.
+    let mut retry = |actor: &mut GcActor| {
+        actor.failed_delete_retry.mark_due();
+        actor.retry_failed_cloud_deletes_if_due(
+            &mut fixture.state,
+            Some(Arc::clone(&fixture.storage)),
+        );
+    };
+    retry(&mut actor);
+    release_worker.send(()).unwrap();
+    actor.shutdown_workers();
+    retry(&mut actor);
+    actor.shutdown_workers();
+
+    // Assert
+    assert!(
+        fixture.remote().is_none(),
+        "nothing will delete the object: {}",
+        actor.describe_pending_deletes()
+    );
 }
 
 #[test]
