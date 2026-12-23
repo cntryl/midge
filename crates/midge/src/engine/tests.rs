@@ -2,6 +2,7 @@ use super::*;
 use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::lease::PrimaryLease;
 
+mod block_size_goal;
 #[cfg(feature = "failpoints")]
 mod checked_commit_progress;
 mod cloud_read_fencing;

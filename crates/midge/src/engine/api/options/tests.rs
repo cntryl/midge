@@ -845,22 +845,19 @@ fn should_derive_parameters_when_building() {
 }
 
 #[test]
-fn should_use_different_block_sizes_for_different_goals() {
-    // Arrange
-    // (no setup required)
+fn should_report_the_written_block_size_when_goal_or_workload_changes() {
+    for goal in [Goal::Latency, Goal::Throughput, Goal::Economy] {
+        for workload in [WorkloadProfile::Mixed, WorkloadProfile::RangeScan] {
+            // Arrange
+            let builder = OpenOptions::in_memory().goal(goal).workload(workload);
 
-    // Act
-    let latency_opts = OpenOptions::in_memory()
-        .goal(Goal::Latency)
-        .build()
-        .expect("build latency options");
-    let throughput_opts = OpenOptions::in_memory()
-        .goal(Goal::Throughput)
-        .build()
-        .expect("build throughput options");
+            // Act
+            let options = builder.build().expect("build options");
 
-    // Assert
-    assert_ne!(latency_opts.block_size(), throughput_opts.block_size());
+            // Assert: flush and compaction write 64 KiB blocks for all of them.
+            assert_eq!(options.block_size(), 64 * 1024, "{goal:?} {workload:?}");
+        }
+    }
 }
 
 #[test]

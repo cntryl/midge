@@ -9,7 +9,7 @@
 //! 1. **What's the performance goal?** (`Goal::Latency` | `Goal::Throughput` | `Goal::Economy`)
 //! 2. **How much memory?** (`MemoryBudget::Auto` | `MemoryBudget::Bytes(n)`)
 //!
-//! All other parameters (block sizes, buffer sizes, compaction triggers, cache allocation, etc.)
+//! All other parameters (buffer sizes, compaction triggers, cache allocation, etc.)
 //! are **derived automatically** from these three inputs plus optional workload hints.
 //! Advanced callers can also override runtime memtable sizing explicitly while
 //! leaving `MemoryBudget` semantics unchanged.
@@ -52,7 +52,6 @@ use cntryl_midge_table::sst::cache::{CachePolicyConfig, CachePolicyType};
 pub enum Goal {
     /// Optimize for low latency (p99 < 10ms for point queries).
     ///
-    /// - Smaller block sizes (16 KiB)
     /// - More aggressive bloom filters
     /// - Lower compaction trigger thresholds
     /// - Higher cache allocation
@@ -61,7 +60,6 @@ pub enum Goal {
 
     /// Optimize for high throughput (MB/s for bulk operations).
     ///
-    /// - Larger block sizes (64 KiB)
     /// - Larger memtables (256 MB)
     /// - Higher compaction concurrency
     /// - Larger SST files
@@ -148,7 +146,6 @@ pub enum WorkloadProfile {
 
     /// Range scan workload.
     ///
-    /// - Larger block sizes
     /// - Sequential access optimization
     /// - Lower bloom filter priority (not useful for ranges)
     RangeScan,
@@ -502,7 +499,10 @@ impl OpenOptions {
         self.recovery_policy
     }
 
-    /// Return the derived block size.
+    /// Return the target size of an SST data block before compression.
+    ///
+    /// It is 64 KiB for every goal and workload. An entry that is larger gets
+    /// a block of its own.
     #[must_use]
     pub fn block_size(&self) -> usize {
         self.cache.block_size
@@ -1243,12 +1243,6 @@ impl OpenOptionsBuilder {
         let (flush_workers, compaction_workers) =
             cpu_budget.maintenance_workers(&pools, total_memory);
 
-        let block_size = match (self.goal, self.workload) {
-            (Goal::Latency, _) => 16 * 1024,
-            (Goal::Economy, _) => 32 * 1024,
-            (Goal::Throughput, WorkloadProfile::RangeScan) => 128 * 1024,
-            (Goal::Throughput, _) => 64 * 1024,
-        };
         let target_sst_size = self.derive_target_sst_size();
         let wal_buffer_size = match self.goal {
             Goal::Latency => 128 * 1024,
@@ -1298,7 +1292,11 @@ impl OpenOptionsBuilder {
                 flush_threshold: pools.memtable_flush_threshold,
                 transaction_pool_size: pools.transaction_memory_pool_size,
             },
-            cache: CachePolicyConfig::new(block_size, pools.block_cache_size, self.cache.policy),
+            cache: CachePolicyConfig::new(
+                crate::config::SST_BLOCK_SIZE,
+                pools.block_cache_size,
+                self.cache.policy,
+            ),
             compaction: crate::compaction::OpenCompactionConfig::new(
                 target_sst_size,
                 pools.compaction_memory_pool_size,

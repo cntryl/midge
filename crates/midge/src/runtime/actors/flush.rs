@@ -367,12 +367,15 @@ impl FlushActor {
             // Scratch cleanup belongs to this worker, while memory and write
             // throttling share their original engine-wide admission ledgers.
             let factory = Arc::new(
-                cntryl_midge_table::sst::FsSstFactoryIo::new(Arc::clone(fs), 64 * 1024)
-                    .with_write_limiter(limiter.cloned())
-                    .with_compression_policy(compression_policy.clone())
-                    .with_compaction_scratch_directory(PathBuf::from(
-                        cntryl_midge_table::sst::fs::FLUSH_STAGING_DIR,
-                    )),
+                cntryl_midge_table::sst::FsSstFactoryIo::new(
+                    Arc::clone(fs),
+                    crate::config::SST_BLOCK_SIZE,
+                )
+                .with_write_limiter(limiter.cloned())
+                .with_compression_policy(compression_policy.clone())
+                .with_compaction_scratch_directory(PathBuf::from(
+                    cntryl_midge_table::sst::fs::FLUSH_STAGING_DIR,
+                )),
             );
             let task_rx = task_rx.clone();
             let completion_tx = completion_tx.clone();

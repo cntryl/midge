@@ -77,7 +77,7 @@ pub(super) fn compaction_sst_factory(
 ) -> cntryl_midge_table::sst::FsSstFactoryIo {
     cntryl_midge_table::sst::FsSstFactoryIo::new(
         cntryl_midge_core::io::subdirectory(fs, cntryl_midge_table::sst::fs::SST_DIR),
-        64 * 1024,
+        crate::config::SST_BLOCK_SIZE,
     )
     .with_compaction_scratch_directory(std::path::PathBuf::from(
         cntryl_midge_table::sst::fs::STAGING_DIR_NAME,
