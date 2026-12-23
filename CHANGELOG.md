@@ -9,6 +9,11 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-23
+
+This release fixes the bugs that a review of the whole engine found. Check the
+points under "Changed" before you upgrade.
+
 ### Added
 
 - `MidgeError::Closed` says that an engine has stopped. An exhaustive `match` on
@@ -19,6 +24,29 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   per engine, and need the host bridge's OpenTelemetry context activation,
   which `tracing-opentelemetry` enables by default. Commit spans are not held
   open for them (#1278).
+
+### Changed
+
+- Calls on a stopped engine return the new `MidgeError::Closed`. Code that
+  matched another error after `shutdown` needs a change (#1370).
+- `build()` rejects a `lease_ttl` under 250 milliseconds for local and in-memory
+  databases, and a `storage_io_timeout` over `u64::MAX` milliseconds (#1369,
+  #1377).
+- After a crash, a container that restarts with the same process ID waits until
+  the old lease has expired, by default 45 seconds. A clean shutdown still
+  releases the lease at once (#1375).
+- A strict open refuses a used local database whose `wal/` directory is missing
+  (#1340).
+- `wait_cloud_durable` for a `best_effort` commit now waits until a flush has
+  published it. An assertion-only `cloud_strict` commit returns `Busy` while its
+  family holds unflushed `best_effort` commits (#1353, #1354).
+- A commit that times out before it is queued returns `Busy` instead of
+  `Timeout`, and a cloud write that waits for a compaction to free disk space
+  returns `WriteStall` instead of `NoSpace`. Both can be retried (#1337, #1382).
+- GCS HMAC secrets are used exactly as Google issues them. A base64-encoded copy
+  of the secret stops working (#1361).
+- Numeric span attributes are exported as numbers, and `midge.cloud.bytes` counts
+  all uploads. Dashboards and filters may need a change (#1286, #1384).
 
 ### Fixed
 
@@ -77,10 +105,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   Before, such a commit was refused with `ResourceLimit` above 8 MiB once its
   column family had an SST file, although the same commit without a check worked
   (#1330).
-- A commit gives its transaction memory back before its caller gets the answer. A caller that committed large
-  transactions one after another could have the next one refused with `ResourceLimit` (#1330).
-- A commit above 16 MiB waits its turn while an earlier commit or a segment seal is under way. Before, it was refused
-  with `WriteStall`, although its transaction had already paid for the memory (#1372).
+- A commit gives its transaction memory back before its caller gets the answer.
+  Before, a caller that committed large transactions one after another could
+  have the next one refused with `ResourceLimit` (#1330).
+- A commit above 16 MiB waits its turn while an earlier commit or the closing of
+  a write-ahead log segment is under way. Before, it was refused with
+  `WriteStall`, although its transaction had already paid for the memory (#1372).
 - A spilled commit now finishes while other writes go on. Before, every write in
   any column family made its check start again, so under steady writes it could
   run until it timed out. Now only a write to the families it checks does that,
@@ -337,6 +367,13 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   object store until reopen (#1301).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
+
+### Rollback
+
+- Rollback to 0.11.3 is supported with one constraint. The format version is
+  unchanged, but a salvage of a cloud database with this release writes the new
+  catalog field `set_aside`, and older versions refuse to open such a database.
+  Take a backup before you salvage if you may need to go back.
 
 ## [0.11.3] - 2026-12-17
 
