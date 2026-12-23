@@ -128,13 +128,19 @@ impl NotificationFixture {
         self.el.handle_runtime_msg(receipt.message, &messages);
     }
 
-    fn dispatch_across_capture(&mut self, receipt: Receipt) -> MidgeResult<()> {
+    fn dispatch_across_capture(&mut self, receipt: Receipt, settles: bool) -> MidgeResult<()> {
         let inputs = receipt.inputs.clone();
         let outputs = receipt.outputs.clone();
         let (release, hold) = crossbeam::channel::bounded(1);
         self.el.actors.gc_actor.hold_before_sst_delete = Some(hold);
         self.dispatch(receipt);
-        self.assert_settled();
+        assert_eq!(
+            self.el.publication.compaction_publication.get().is_none(),
+            settles
+        );
+        if settles {
+            self.assert_settled();
+        }
         let deadline = OperationDeadline::from_budget(WAIT);
         self.el.drain_metadata_mirror_within(&deadline)?;
         let lock = &self.el.publication.metadata_publication_lock;
@@ -158,6 +164,17 @@ impl NotificationFixture {
             );
         }
         Ok(())
+    }
+
+    /// Run the kept publication until its retry has settled it.
+    fn finish_interrupted_publication(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        while self.el.publication.compaction_publication.is_active() {
+            self.el.run_request_fairness_slot();
+            assert!(Instant::now() < deadline, "the retry never settled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.el.actors.gc_actor.shutdown_workers();
     }
 
     fn settle_retirement(&mut self, inputs: &[String]) -> MidgeResult<()> {
@@ -322,7 +339,7 @@ fn should_publish_background_compaction_without_routing_its_notification() -> Mi
         let notification_id = receipt.notification_id;
 
         // Act
-        fixture.dispatch_across_capture(receipt)?;
+        fixture.dispatch_across_capture(receipt, true)?;
         fixture.settle_retirement(&inputs)?;
 
         // Assert: real immutable publication and GC precede the routing check.
@@ -494,7 +511,7 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
         fixture.dispatch(receipt);
         fixture.el.actors.gc_actor.shutdown_workers();
     } else {
-        fixture.dispatch_across_capture(receipt)?;
+        fixture.dispatch_across_capture(receipt, false)?;
     }
     let result = assert_one_manual_response(&response);
     assert!(
@@ -522,6 +539,15 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
         assert!(outputs
             .iter()
             .all(|name| remote_sst_path_for_test(&fixture.el, name).exists()));
+        assert_eq!(
+            fixture.el.state.active_compactions.load(Ordering::Acquire),
+            1,
+            "the interrupted compaction still owns its inputs"
+        );
+        backend.recovered.store(true, Ordering::Release);
+        fixture.finish_interrupted_publication();
+        fixture.assert_output_row(&outputs)?;
+        assert!(!fixture.el.state.manifest_has_file(&fixture.input));
     } else {
         fixture.assert_output_row(&outputs)?;
         assert!(!fixture.el.state.manifest_has_file(&fixture.input));
@@ -536,14 +562,15 @@ fn mirror_failure_case(fail_first: bool) -> MidgeResult<()> {
         );
         assert!(matches!(&result, RuntimeResponse::Error { error, .. }
             if error.to_string().contains("failed to mirror cleared compaction publication intent")));
-        assert!(fixture.el.authority.compaction_fence.is_degraded());
         backend.recovered.store(true, Ordering::Release);
-        fixture.settle_retirement(&inputs)?;
+        fixture.finish_interrupted_publication();
         assert!(committed_intents(&cloud, &lease)?.is_empty());
+        fixture.settle_retirement(&inputs)?;
         fixture.assert_output_row(&outputs)?;
     }
     fixture.assert_settled();
-    assert!(fixture.el.authority.compaction_fence.is_degraded());
+    assert!(fixture.el.state.intent_log.is_empty());
+    assert!(!fixture.el.authority.compaction_fence.is_degraded());
     lease.release()?;
     fixture.lease = None;
     assert_eq!(fixture.el.routing.router.pending_len(), 0);

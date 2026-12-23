@@ -8,13 +8,13 @@ struct QueuedEvidence {
     rows: MidgeResult<Vec<(Bytes, KeyState)>>,
     committed: MidgeResult<cntryl_midge_durability::metadata::Manifest>,
     local_files: std::collections::BTreeSet<String>,
-    inputs: Vec<String>,
     outputs: Vec<String>,
-    retained_inputs: Vec<bool>,
     retired_inputs: Vec<bool>,
     has_intent: bool,
     no_phase: bool,
     active: usize,
+    degraded: bool,
+    failures: u64,
     reservations: usize,
     staging_reserved: u64,
     uploads_before: Vec<(String, u64)>,
@@ -33,12 +33,10 @@ fn capture_queued_evidence(
     fixture: &mut BudgetFixture,
     response: &crossbeam::channel::Receiver<RuntimeResponse>,
     uploads_before: Vec<(String, u64)>,
-    terminal_clear: bool,
 ) -> MidgeResult<QueuedEvidence> {
     let outcome = fixture.drive_manual_response(response);
-    if terminal_clear {
-        fixture.drain_retired_inputs_after_clear()?;
-    }
+    fixture.finish_publication();
+    fixture.drain_retired_inputs_after_clear()?;
     fixture.el.actors.gc_actor.shutdown_workers();
     let inputs = input_names(fixture);
     let quotas = fixture
@@ -63,16 +61,7 @@ fn capture_queued_evidence(
             .iter()
             .map(|file| file.name.clone())
             .collect(),
-        inputs: inputs.clone(),
         outputs: fixture.outputs.clone(),
-        retained_inputs: fixture
-            .inputs
-            .iter()
-            .map(|(name, bytes)| {
-                std::fs::read(remote_sst_path_for_test(&fixture.el, name))
-                    .is_ok_and(|actual| actual == *bytes)
-            })
-            .collect(),
         retired_inputs: fixture
             .inputs
             .iter()
@@ -95,6 +84,8 @@ fn capture_queued_evidence(
                 .get()
                 .is_none(),
         active: fixture.el.state.active_compactions.load(Ordering::Acquire),
+        degraded: fixture.el.authority.compaction_fence.is_degraded(),
+        failures: fixture.el.state.diagnostics.counters().compaction_failures,
         reservations: quotas.usage.reservations,
         staging_reserved: quotas.usage.compaction_staging_reserved_bytes,
         uploads_before,
@@ -161,21 +152,14 @@ fn delayed_success_case_inner(phase: CompactionPublishPhase) -> MidgeResult<Queu
     if let Some(duplicate) = duplicate {
         CompactionCoordinator::handle_publication_completion(&mut fixture.el, duplicate);
     }
-    capture_queued_evidence(
-        &mut fixture,
-        &response,
-        uploads_before,
-        phase == CompactionPublishPhase::IntentCleared,
-    )
+    capture_queued_evidence(&mut fixture, &response, uploads_before)
 }
 
-fn assert_common_queued_evidence(evidence: &QueuedEvidence) {
-    assert!(evidence.no_phase);
-    assert_eq!(evidence.active, 0);
-    assert_eq!(
-        evidence.uploads_after, evidence.uploads_before,
-        "delayed coordinator delivery admits no new authority write"
-    );
+/// The caller gets its timeout, and the compaction it started still finishes.
+fn assert_finished_after_caller_timeout(
+    evidence: QueuedEvidence,
+    failed_attempts: u64,
+) -> MidgeResult<()> {
     assert!(
         matches!(
             evidence.outcome,
@@ -187,6 +171,17 @@ fn assert_common_queued_evidence(evidence: &QueuedEvidence) {
         "actual caller route: {:?}",
         evidence.outcome
     );
+    assert!(evidence.no_phase && !evidence.degraded);
+    assert_eq!(evidence.failures, failed_attempts);
+    assert_eq!(evidence.active, 0);
+    assert!(!evidence.has_intent && evidence.retired_inputs.iter().all(|retired| *retired));
+    assert_eq!(evidence.reservations, 0);
+    assert_eq!(evidence.staging_reserved, 0);
+    let expected = evidence.outputs.into_iter().collect();
+    assert_eq!(evidence.local_files, expected);
+    assert_eq!(names(&evidence.committed?.files), expected);
+    assert_one_exact_fixture_row(evidence.rows);
+    Ok(())
 }
 
 fn names(
@@ -196,37 +191,25 @@ fn names(
 }
 
 #[test]
-fn should_retain_input_authority_when_live_output_receipt_is_delivered_after_deadline(
-) -> MidgeResult<()> {
+fn should_finish_compaction_when_live_output_receipt_is_delivered_after_deadline() -> MidgeResult<()>
+{
     // Arrange: the actual output worker finishes within the original budget.
     // Act: defer only delivery of its genuine success until original expiry.
     let evidence = delayed_success_case(CompactionPublishPhase::OutputDurable)?;
 
-    // Assert: no manifest replacement or GC; exact completed output/input data.
-    assert_common_queued_evidence(&evidence);
-    assert!(evidence.has_intent && evidence.retained_inputs.iter().all(|retained| *retained));
-    let expected = evidence.inputs.into_iter().collect();
-    assert_eq!(evidence.local_files, expected);
-    assert_eq!(names(&evidence.committed?.files), expected);
-    assert_one_exact_fixture_row(evidence.rows);
-    Ok(())
+    // Assert
+    assert_finished_after_caller_timeout(evidence, 0)
 }
 
 #[test]
-fn should_retain_remote_inputs_when_live_manifest_receipt_is_delivered_after_deadline(
+fn should_finish_compaction_when_live_manifest_receipt_is_delivered_after_deadline(
 ) -> MidgeResult<()> {
     // Arrange: real output and manifest phases genuinely complete while live.
     // Act: defer only the actual successful manifest receipt across expiry.
     let evidence = delayed_success_case(CompactionPublishPhase::ManifestPublished)?;
 
-    // Assert: real committed outputs cover the row; no new GC/final provider task.
-    assert_common_queued_evidence(&evidence);
-    assert!(evidence.has_intent && evidence.retained_inputs.iter().all(|retained| *retained));
-    let expected = evidence.outputs.into_iter().collect();
-    assert_eq!(evidence.local_files, expected);
-    assert_eq!(names(&evidence.committed?.files), expected);
-    assert_one_exact_fixture_row(evidence.rows);
-    Ok(())
+    // Assert
+    assert_finished_after_caller_timeout(evidence, 0)
 }
 
 #[test]
@@ -236,16 +219,9 @@ fn should_settle_completed_clear_when_actual_final_receipt_is_delivered_after_de
     // Act: delayed final receipt and explicit replay only passively settle owner.
     let evidence = delayed_success_case(CompactionPublishPhase::IntentCleared)?;
 
-    // Assert: caller expires, exact published row survives, owner settles once.
-    assert_common_queued_evidence(&evidence);
-    assert!(!evidence.has_intent && evidence.retired_inputs.iter().all(|retired| *retired));
-    assert_eq!(evidence.reservations, 0);
-    assert_eq!(evidence.staging_reserved, 0);
-    let expected = evidence.outputs.into_iter().collect();
-    assert_eq!(evidence.local_files, expected);
-    assert_eq!(names(&evidence.committed?.files), expected);
-    assert_one_exact_fixture_row(evidence.rows);
-    Ok(())
+    // Assert: a phase that already succeeded is not published again.
+    assert_eq!(evidence.uploads_after, evidence.uploads_before);
+    assert_finished_after_caller_timeout(evidence, 0)
 }
 
 fn final_clear_timeout_case(
@@ -302,7 +278,7 @@ fn final_clear_timeout_case(
     assert!(reads[0]
         .provider_budget
         .is_some_and(|budget| !budget.is_zero() && budget <= final_budget_bound));
-    let evidence = capture_queued_evidence(&mut fixture, &response, uploads_before, true)?;
+    let evidence = capture_queued_evidence(&mut fixture, &response, uploads_before)?;
     Ok((evidence, reads, phase))
 }
 
@@ -371,32 +347,25 @@ fn complete_manifest_after_real_input_retirement(
 }
 
 #[test]
-fn should_keep_typed_timeout_when_actual_final_clear_mirror_exhausts_original_budget(
+fn should_finish_clear_after_typed_timeout_when_final_mirror_exhausts_original_budget(
 ) -> MidgeResult<()> {
     // Arrange: real output/manifest phases leave less than the ordinary I/O cap.
     // Act: the final metadata write returns late; replay its actual error receipt.
     let (evidence, reads, phase) =
         cntryl_midge_core::failpoints::with_read_gate(final_clear_timeout_case)?;
 
-    // Assert: safe settled authority and exact row precede error classification.
-    assert_common_queued_evidence(&evidence);
+    // Assert
     assert!(
         reads.len() == 1
             && reads.iter().all(|read| read.genuine_success
                 && read.forwarded_at.duration_since(read.delegated_at) < PROVIDER_CAP)
     );
     assert_eq!(reads[0].phase, CompactionPublishPhase::IntentCleared);
-    assert!(!evidence.has_intent && evidence.retired_inputs.iter().all(|retired| *retired));
-    assert_eq!(evidence.reservations, 0);
-    assert_eq!(evidence.staging_reserved, 0);
-    let expected = evidence.outputs.iter().cloned().collect();
-    assert_eq!(evidence.local_files, expected);
-    assert_eq!(names(&evidence.committed?.files), expected);
-    assert_one_exact_fixture_row(evidence.rows);
     assert_eq!(phase.phase, CompactionPublishPhase::IntentCleared);
     assert!(
         matches!(phase.error, Some(MidgeError::Timeout(_))),
         "actual final phase: {phase:?}"
     );
-    Ok(())
+    // The replayed receipt is not a second failure.
+    assert_finished_after_caller_timeout(evidence, 1)
 }

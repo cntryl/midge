@@ -49,6 +49,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
         owner.clone(),
         PendingCompactionPublication {
             capture_retry: None,
+            phase_retry: PhaseRetry::default(),
             #[cfg(feature = "otel")]
             span: None,
             move_sources: Vec::new(),
@@ -789,6 +790,7 @@ fn should_retain_compaction_intent_when_validity_expires_before_gc() -> MidgeRes
         event_loop.authority.fencing.lease_validity = Some(Arc::clone(&validity));
         let pending = PendingCompactionPublication {
             capture_retry: None,
+            phase_retry: PhaseRetry::default(),
             #[cfg(feature = "otel")]
             span: None,
             move_sources: Vec::new(),

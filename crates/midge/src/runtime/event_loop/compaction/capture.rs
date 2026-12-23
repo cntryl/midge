@@ -31,6 +31,11 @@ impl CompactionCoordinator {
             .compaction_publication
             .get_mut()
             .ok_or_else(|| MidgeError::Internal("publication lost capture ownership".into()))?;
+        // A timeout is not cancellation: once its intent is durable, the
+        // publication outlives its caller and continues on its own allowance.
+        pending.manual_deadline = pending
+            .manual_deadline
+            .filter(|deadline| !deadline.is_expired());
         let deadline = pending
             .capture_retry
             .filter(|_| pending.expected_phase == phase)
@@ -84,17 +89,19 @@ impl CompactionCoordinator {
         }
     }
 
-    pub(in crate::runtime::event_loop) fn capture_retry_timeout(
+    /// Time until the pending publication may run its current phase, when it
+    /// waits for a metadata cut or for the delay after a failed attempt.
+    pub(in crate::runtime::event_loop) fn publication_retry_timeout(
         event_loop: &EventLoop,
     ) -> Option<Duration> {
         if event_loop.publication.publication_gate.is_active() {
             return None;
         }
-        let retry = event_loop
-            .publication
-            .compaction_publication
-            .get()?
-            .capture_retry?;
+        let pending = event_loop.publication.compaction_publication.get()?;
+        if let Some(delay) = pending.phase_retry.remaining() {
+            return Some(delay);
+        }
+        let retry = pending.capture_retry?;
         Some(
             retry
                 .deadline
@@ -111,8 +118,8 @@ impl CompactionCoordinator {
             .is_some_and(|pending| pending.capture_retry.is_some())
     }
 
-    pub(super) fn retry_publication_capture(event_loop: &mut EventLoop) {
-        if Self::capture_retry_timeout(event_loop) != Some(Duration::ZERO)
+    pub(super) fn retry_pending_publication(event_loop: &mut EventLoop) {
+        if Self::publication_retry_timeout(event_loop) != Some(Duration::ZERO)
             || event_loop.actors.compaction_publish_actor.is_inflight()
         {
             return;
@@ -128,6 +135,9 @@ impl CompactionCoordinator {
         }
         if !event_loop.publication.publication_gate.try_acquire(owner) {
             return;
+        }
+        if let Some(pending) = event_loop.publication.compaction_publication.get_mut() {
+            pending.phase_retry.begin();
         }
         if let Err(error) = Self::submit_publication_phase(event_loop, phase) {
             Self::finish_failed_publication(event_loop, &error);

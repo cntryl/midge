@@ -1,8 +1,10 @@
 //! The compaction-publication fence.
 //!
-//! A compaction whose manifest authority switch completed, or whose
-//! publication intent may have reached durable storage, but which could not
-//! be fully settled leaves restart recovery as the only safe reconciler.
+//! A publication whose phase failed stays in flight and is tried again
+//! (`phase_retry`), which already keeps other compactions from publishing.
+//! The fence is for the rest: the writer lost its authority, or a local
+//! intent or manifest write has an unknown result. If such a compaction may
+//! have reached durable storage, restart recovery is the only safe reconciler.
 //! Further compaction could consume that output and make recovery
 //! ambiguous, so once degraded the fence refuses every new compaction for
 //! the life of the process. Only reopening, which replays the durable

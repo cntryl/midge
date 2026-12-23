@@ -228,7 +228,7 @@ fn describe_settle_state(el: &EventLoop) -> String {
         })
         .collect();
     let publication = el.publication.compaction_publication.get().is_some();
-    let capture_retry = CompactionCoordinator::capture_retry_timeout(el);
+    let capture_retry = CompactionCoordinator::publication_retry_timeout(el);
     format!(
         "db={:?}, compute={}, flush_worker={}, publisher={}, publication={publication:?}, capture_retry={capture_retry:?}, gate={}, deferred={:?}, pending={:?}, prune={}, flushes={flushes:?}",
         el.state.db_path,

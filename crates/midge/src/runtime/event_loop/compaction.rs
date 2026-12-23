@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 mod capture;
 mod compute;
+mod phase_retry;
 use capture::{CaptureAdmission, CaptureRetry};
+use phase_retry::PhaseRetry;
 #[cfg(all(test, feature = "failpoints"))]
 mod concurrency_tests;
 
@@ -516,6 +518,7 @@ pub(super) struct CompactionCompleteRequest {
 #[derive(Clone)]
 pub(crate) struct PendingCompactionPublication {
     capture_retry: Option<CaptureRetry>,
+    phase_retry: PhaseRetry,
     /// The actor can release the job before the final intent clear settles.
     #[cfg(feature = "otel")]
     span: Option<tracing::Span>,
@@ -900,6 +903,7 @@ impl CompactionCoordinator {
             };
         let pending = PendingCompactionPublication {
             capture_retry: None,
+            phase_retry: PhaseRetry::default(),
             #[cfg(feature = "otel")]
             span: event_loop.actors.compaction_actor.active_span().cloned(),
             move_sources,
@@ -1412,7 +1416,10 @@ impl CompactionCoordinator {
             tracing::warn!(?completion.phase, "ignored stale compaction publication completion");
             return;
         };
-        if pending.token != completion.token || pending.expected_phase != completion.phase {
+        if pending.token != completion.token
+            || pending.expected_phase != completion.phase
+            || pending.waiting_phase().is_some()
+        {
             // A late/duplicate result has no authority over the current job,
             // worker ticket, reservation, publication owner or durable intent.
             tracing::warn!(?completion.phase, "ignored mismatched compaction publication completion");
@@ -1437,8 +1444,13 @@ impl CompactionCoordinator {
         }
         event_loop.actors.compaction_publish_actor.finish_task();
         if let Err(error) = completion.result {
-            Self::finish_failed_publication(event_loop, &error);
+            if !Self::retry_failed_phase(event_loop, completion.phase, &error) {
+                Self::finish_failed_publication(event_loop, &error);
+            }
             return;
+        }
+        if let Some(active) = event_loop.publication.compaction_publication.get_mut() {
+            active.phase_retry = PhaseRetry::default();
         }
         if event_loop.authority.fencing.writer_epoch != pending.token.writer_epoch {
             Self::finish_failed_publication(
@@ -1475,7 +1487,6 @@ impl CompactionCoordinator {
         event_loop: &mut EventLoop,
         pending: &PendingCompactionPublication,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        Self::check_manual_deadline(pending.manual_deadline)?;
         if event_loop.state.get_cf(pending.token.cf_id).is_none() {
             return Err(cntryl_midge_core::common::MidgeError::Fenced(
                 "compaction column family was removed while publication was pending".to_string(),
@@ -1502,7 +1513,6 @@ impl CompactionCoordinator {
             pending.token.target_level,
         )?;
         event_loop.check_lease_health()?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         if pending.move_sources.is_empty() {
             event_loop.actors.manifest_actor.compaction_complete(
                 &mut event_loop.state,
@@ -1523,7 +1533,6 @@ impl CompactionCoordinator {
             ))
         );
         event_loop.check_lease_health()?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         if pending.move_sources.is_empty() {
             event_loop.state.transition_compaction_publication_intent(
                 &pending.token.input_ssts,
@@ -1543,7 +1552,6 @@ impl CompactionCoordinator {
             "slice6::after_compaction_update_before_manifest_persist"
         );
         event_loop.check_lease_health()?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         Self::submit_publication_phase(event_loop, CompactionPublishPhase::ManifestPublished)
     }
 
@@ -1553,12 +1561,10 @@ impl CompactionCoordinator {
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         cntryl_midge_core::failpoints::fail_point!("slice6::after_manifest_persist_before_sst_gc");
         event_loop.check_lease_health()?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         event_loop.publish_snapshot();
         let output_sizes =
             Self::resident_output_sizes(event_loop.state.fs.as_ref(), &pending.token.output_ssts)?;
         event_loop.check_lease_health()?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         let reservation = event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             &pending.token.input_ssts,
@@ -1598,7 +1604,18 @@ impl CompactionCoordinator {
         Self::submit_publication_phase(event_loop, CompactionPublishPhase::IntentCleared)
     }
 
+    /// Hand `phase` to the publisher, or keep it for a later attempt.
     fn submit_publication_phase(
+        event_loop: &mut EventLoop,
+        phase: CompactionPublishPhase,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        match Self::try_submit_publication_phase(event_loop, phase) {
+            Err(error) if Self::retry_failed_phase(event_loop, phase, &error) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn try_submit_publication_phase(
         event_loop: &mut EventLoop,
         phase: CompactionPublishPhase,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -1616,7 +1633,6 @@ impl CompactionCoordinator {
                     "compaction publication state disappeared before worker submission".to_string(),
                 )
             })?;
-        Self::check_manual_deadline(pending.manual_deadline)?;
         pending.expected_phase = phase;
         let checkpoint = (phase == CompactionPublishPhase::ManifestPublished
             && !event_loop.state.is_memory_mode()
@@ -1945,14 +1961,8 @@ impl CompactionCoordinator {
         );
         event_loop.authority.compaction_fence.degrade();
         event_loop.publish_snapshot();
-        let response_error = if matches!(error, MidgeError::Timeout(_)) {
-            error.replay()
-        } else {
-            MidgeError::Internal(format!(
-                "failed to mirror cleared compaction publication intent: {error}"
-            ))
-        };
-        let wait_error = response_error.replay();
+        let wait_error =
+            Self::phase_failure_for_caller(CompactionPublishPhase::IntentCleared, error);
         Self::complete_pending_waits(event_loop, false, Some(&wait_error));
         event_loop.restore_publication_deferred_message();
         event_loop.schedule_next_flush_worker();
@@ -2239,7 +2249,7 @@ impl CompactionCoordinator {
     }
 
     pub(super) fn drain_publish_results(event_loop: &mut EventLoop) {
-        Self::retry_publication_capture(event_loop);
+        Self::retry_pending_publication(event_loop);
         if !event_loop.publication.publication_gate.is_active() {
             if let Some(completion) = event_loop.publication.deferred_compaction_result.take() {
                 Self::handle_publication_completion(event_loop, completion);

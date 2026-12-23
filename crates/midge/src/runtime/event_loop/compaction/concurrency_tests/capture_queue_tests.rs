@@ -88,13 +88,13 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
 }
 
 #[test]
-fn should_fail_expired_capture_admission_without_deleting_accepted_input() -> MidgeResult<()> {
+fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
-        // Arrange: the original short allowance is consumed by actual contention.
+        // Arrange: actual contention consumes the caller's short allowance.
         let (mut fixture, memory, input) = capture_fixture()?;
         let held = memory.reserve(memory.limit(), "held metadata workspace")?;
         let deadline = OperationDeadline::from_budget(Duration::from_secs(2));
-        let _caller = fixture
+        let caller = fixture
             .event_loop
             .routing
             .router
@@ -108,24 +108,29 @@ fn should_fail_expired_capture_admission_without_deleting_accepted_input() -> Mi
         fixture.event_loop.launch_compaction(plan)?;
         wait_for_capture_retry(&mut fixture);
 
-        // Act: keep progressing until the actual absolute deadline expires.
+        // Act: keep progressing until the caller's deadline ends its wait.
         let until = Instant::now() + Duration::from_secs(5);
-        while fixture
-            .event_loop
-            .publication
-            .compaction_publication
-            .is_active()
-        {
+        let answer = loop {
             fixture.progress();
-            assert!(
-                Instant::now() < until,
-                "expired capture must settle without a fresh allowance"
-            );
+            if let Ok(answer) = caller.try_recv() {
+                break answer;
+            }
+            assert!(Instant::now() < until, "the caller was never answered");
             std::thread::sleep(Duration::from_millis(1));
-        }
+        };
 
-        // Assert: no provider task started or authority switch deleted the source.
+        // Assert: the source stays live and owned until its replacement is.
         assert!(deadline.is_expired());
+        assert!(
+            matches!(
+                answer,
+                crate::runtime::RuntimeResponse::Error {
+                    error: MidgeError::Timeout(_),
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
         assert!(fixture.event_loop.state.manifest_has_file(&input));
         assert!(fixture
             .event_loop
@@ -133,20 +138,19 @@ fn should_fail_expired_capture_admission_without_deleting_accepted_input() -> Mi
             .host_sst_dir()
             .join(&input)
             .exists());
-        assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 0);
-        assert!(!fixture
-            .event_loop
-            .actors
-            .compaction_publish_actor
-            .is_inflight());
+        assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
+        assert!(!fixture.event_loop.publication.publication_gate.is_active());
         fixture.assert_rows(&[(b"a", b"accepted")])?;
         drop(held);
+        fixture.drain();
+        assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        assert!(!fixture.event_loop.authority.compaction_fence.is_degraded());
         fixture.restart(&[(b"a", b"accepted")])
     })
 }
 
 #[test]
-fn should_retain_sibling_compute_owner_when_another_capture_retry_expires() -> MidgeResult<()> {
+fn should_keep_both_compute_owners_when_one_capture_retry_expires() -> MidgeResult<()> {
     // Arrange: A waits for capture memory; B owns a disjoint native worker.
     let guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
@@ -177,42 +181,35 @@ fn should_retain_sibling_compute_owner_when_another_capture_retry_expires() -> M
     while !deadline.is_expired() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    CompactionCoordinator::retry_publication_capture(&mut fixture.event_loop);
+    CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
 
-    // Assert: only A settles; B's exact registry/input ownership survives.
-    assert!(!fixture
+    // Assert: A waits for another attempt, and neither job loses its inputs.
+    assert!(fixture
         .event_loop
         .publication
         .compaction_publication
-        .is_active());
-    assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
+        .get()
+        .is_some_and(|pending| pending.waiting_phase().is_some()));
+    assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 2);
     let protected = fixture
         .event_loop
         .actors
         .compaction_actor
         .protected_sst_names();
-    assert!(
-        protected.contains(&second),
-        "held sibling lost its input guard"
-    );
-    assert!(!protected.contains(&first), "expired owner was not settled");
-    assert!(fixture
-        .event_loop
-        .state
-        .compaction
-        .compacting_ssts
-        .contains(&second));
-    assert!(!fixture
-        .event_loop
-        .state
-        .compaction
-        .compacting_ssts
-        .contains(&first));
-    assert!(fixture.event_loop.state.manifest_has_file(&first));
-    assert!(fixture.event_loop.state.manifest_has_file(&second));
+    for input in [&first, &second] {
+        assert!(protected.contains(input), "{input} lost its input guard");
+        assert!(fixture
+            .event_loop
+            .state
+            .compaction
+            .compacting_ssts
+            .contains(input));
+        assert!(fixture.event_loop.state.manifest_has_file(input));
+    }
     drop(held_memory);
     held_compute.release.send(()).unwrap();
     fixture.drain();
+    assert!(!fixture.event_loop.state.manifest_has_file(&first));
     assert!(!fixture.event_loop.state.manifest_has_file(&second));
     drop(held_compute);
     scenario.teardown();

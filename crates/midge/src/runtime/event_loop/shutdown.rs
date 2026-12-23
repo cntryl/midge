@@ -473,6 +473,7 @@ impl EventLoop {
     fn drain_shutdown_compaction_publication(
         &mut self,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        crate::runtime::event_loop::compaction::CompactionCoordinator::abandon_waiting_phase(self);
         while self.actors.compaction_publish_actor.is_inflight()
             || crate::runtime::event_loop::compaction::CompactionCoordinator::has_pending_capture(
                 self,

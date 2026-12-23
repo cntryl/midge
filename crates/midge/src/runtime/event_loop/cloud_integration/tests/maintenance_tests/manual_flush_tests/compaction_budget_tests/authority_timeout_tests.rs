@@ -11,7 +11,7 @@ struct RetainedEvidence {
     local_files: BTreeSet<String>,
     has_intent: bool,
     durable_intents: MidgeResult<Vec<cntryl_midge_durability::metadata::intent::IntentLogEntry>>,
-    no_final_phase: bool,
+    waits_in_manifest_phase: bool,
     rows: MidgeResult<Vec<(Bytes, KeyState)>>,
     cas: Vec<CasEvidence>,
 }
@@ -177,7 +177,7 @@ fn capture_retained_evidence(fixture: &BudgetFixture) -> RetainedEvidence {
             &fixture.el.state.fs,
             cntryl_midge_durability::RecoveryPolicy::Strict,
         ),
-        no_final_phase: !fixture.el.actors.compaction_publish_actor.is_inflight()
+        waits_in_manifest_phase: !fixture.el.actors.compaction_publish_actor.is_inflight()
             && fixture
                 .el
                 .publication
@@ -188,7 +188,9 @@ fn capture_retained_evidence(fixture: &BudgetFixture) -> RetainedEvidence {
                 .publication
                 .compaction_publication
                 .get()
-                .is_none(),
+                .is_some_and(|pending| {
+                    pending.waiting_phase() == Some(CompactionPublishPhase::ManifestPublished)
+                }),
         rows: fixture.exact_output_rows(),
         cas: fixture.backend.cas_writes.lock().unwrap().clone(),
     }
@@ -340,8 +342,8 @@ fn should_retain_both_generations_when_committed_metadata_cas_response_exceeds_m
             "actual manual route: {outcome:?}"
         );
         assert!(
-            evidence.no_final_phase,
-            "no fresh IntentCleared phase after expiry"
+            evidence.waits_in_manifest_phase,
+            "an unproven manifest phase must not advance to the intent clear"
         );
         assert_retained_remote_bytes(&recovery, &output_bytes)?;
         assert!(evidence.has_intent);

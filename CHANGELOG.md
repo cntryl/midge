@@ -20,6 +20,13 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A failed cloud write or a `compact_all` timeout during a compaction no longer
+  stops all compaction until reopen. Before, L0 files built up after such a
+  failure and writes ended in a permanent `WriteStall`. The interrupted
+  compaction now stays pending and is tried again after 1 second, then up to
+  every 10 seconds. No other compaction is published until it has finished. A
+  `compact_all` that times out still returns `Timeout`, and the compaction it
+  started finishes in the background (#1310).
 - Failed cloud metadata publications no longer block a FORMAT 10 database. Two
   failed uploads, at any time apart, used up the fixed upload slots for good:
   every later flush, compaction and column-family change failed with
