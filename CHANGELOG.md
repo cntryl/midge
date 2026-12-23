@@ -33,6 +33,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   `Internal`. It was reported as `Corruption`, although nothing showed that the
   stored bytes were wrong. An object that is gone, replaced or different is still
   reported as `Corruption` (#1291).
+- `wait_cloud_durable` calls that have timed out no longer hold places in the
+  WAL queue, where enough of them made commits fail with `WriteStall` (#1289).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
 
