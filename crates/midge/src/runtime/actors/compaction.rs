@@ -64,8 +64,9 @@ pub(crate) struct PreparedCompactionOutput {
     pub(crate) proof: Option<cntryl_midge_storage::hybrid::backend::GuardedObjectProof>,
 }
 
-type PreparedCompactionOutputs =
-    Arc<parking_lot::Mutex<std::collections::HashMap<String, PreparedCompactionOutput>>>;
+pub(crate) type PreparedOutputsByName = std::collections::HashMap<String, PreparedCompactionOutput>;
+
+type PreparedCompactionOutputs = Arc<parking_lot::Mutex<PreparedOutputsByName>>;
 
 fn cleanup_failed_prepared_outputs(
     prepared: &PreparedCompactionOutputs,
@@ -992,7 +993,7 @@ impl CompactionJobActor {
     }
 
     /// Let the caller of the active job time out now.
-    #[cfg(all(test, feature = "failpoints"))]
+    #[cfg(test)]
     pub(crate) fn expire_manual_deadline_for_test(&mut self) {
         self.active_manual_deadline =
             Some(OperationDeadline::from_budget(std::time::Duration::ZERO));
@@ -1667,6 +1668,13 @@ impl CompactionJobActor {
             .drain()
             .map(|(name, _)| name)
             .collect()
+    }
+
+    /// The outputs of the current job, which owns this list alone: every
+    /// admission empties it. Before the job's intent is recorded, nothing
+    /// else names them.
+    pub(crate) fn take_prepared_outputs(&self) -> PreparedOutputsByName {
+        std::mem::take(&mut *self.prepared_outputs.lock())
     }
 
     /// Clone the exact outputs produced by the active worker. The runtime

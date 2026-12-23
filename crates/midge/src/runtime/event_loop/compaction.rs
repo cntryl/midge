@@ -836,10 +836,8 @@ impl CompactionCoordinator {
         target_level: u32,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         // Outputs rejected before any intent names them are unreferenced and
-        // safe to delete. In cloud mode the GC still retains them, because it
-        // has no recorded identity for them. Once intent persistence is
-        // attempted, retain them: startup reconciles the residue against
-        // whatever reached disk.
+        // safe to delete. Once intent persistence is attempted, retain them:
+        // startup reconciles the residue against whatever reached disk.
         let (mut pending, publication_owner) = match Self::prepare_publication(
             event_loop,
             request_id,
@@ -851,11 +849,7 @@ impl CompactionCoordinator {
             Ok(prepared) => prepared,
             Err(error) => {
                 if !event_loop.actors.compaction_actor.active_trivial_move() {
-                    event_loop.actors.gc_actor.delete_ssts(
-                        &mut event_loop.state,
-                        output_ssts,
-                        event_loop.actors.cloud_coordinator.hybrid_storage.clone(),
-                    );
+                    Self::delete_refused_outputs(event_loop, output_ssts);
                 }
                 return Err(error);
             }
@@ -887,6 +881,20 @@ impl CompactionCoordinator {
             return Err(error);
         }
         Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+    }
+
+    fn delete_refused_outputs(event_loop: &mut EventLoop, output_ssts: &[String]) {
+        let actors = &mut event_loop.actors;
+        let Some(storage) = actors.cloud_coordinator.hybrid_storage.clone() else {
+            actors
+                .gc_actor
+                .delete_ssts(&mut event_loop.state, output_ssts, None);
+            return;
+        };
+        let outputs = actors.compaction_actor.take_prepared_outputs();
+        actors
+            .gc_actor
+            .delete_unpublished_outputs(&event_loop.state, storage, outputs);
     }
 
     /// Everything a publication needs before its intent is recorded. An error

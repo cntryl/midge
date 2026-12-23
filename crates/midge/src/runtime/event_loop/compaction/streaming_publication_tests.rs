@@ -48,6 +48,19 @@ impl CorruptingMultipartBackend {
         }
     }
 
+    fn upload_unaltered(&self) {
+        self.corrupt_uploaded_part.store(false, Ordering::Release);
+    }
+
+    fn holds(&self, key: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.inner.submit_head(key, tx);
+        matches!(
+            rx.recv().expect("HEAD completion"),
+            CloudEvent::Head { result: Ok(_), .. }
+        )
+    }
+
     fn mutate_local_output_before_upload(&self) {
         self.corrupt_uploaded_part.store(false, Ordering::Release);
         self.mutate_local_output_before_upload
@@ -271,6 +284,7 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
         let mut bytes = Vec::with_capacity(capacity);
         let mut offset = 0_u64;
         let mut part_ordinal = 0_usize;
+        let mut part_was_corrupted = false;
         while offset < source.size {
             let end = offset
                 .saturating_add(source.part_size as u64)
@@ -294,6 +308,7 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
             };
             if part_ordinal == 0 && self.corrupt_uploaded_part.load(Ordering::Acquire) {
                 part[0] ^= 1;
+                part_was_corrupted = true;
                 self.corrupted_parts.fetch_add(1, Ordering::AcqRel);
             }
             bytes.extend_from_slice(&part);
@@ -301,9 +316,11 @@ impl CloudWriteCapability for CorruptingMultipartBackend {
             part_ordinal += 1;
         }
         let checksum = crc32c::crc32c(&bytes);
-        assert_ne!(
-            checksum, source.content_crc32c,
-            "the corrupted multipart body must not match the finalized local SST"
+        let altered = part_was_corrupted || self.local_output_mutations.load(Ordering::Acquire) > 0;
+        assert_eq!(
+            checksum != source.content_crc32c,
+            altered,
+            "only an altered multipart body differs from the finalized local SST"
         );
         let uploaded_size = bytes.len();
         self.uploaded.lock().push((key.to_string(), uploaded_size));
@@ -629,5 +646,55 @@ fn should_reject_completed_sst_mutated_before_streaming_upload() -> MidgeResult<
             .map_err(MidgeError::Internal)?;
     assert_eq!(manifest_names(&persisted), initial_names);
     assert!(event_loop.state.intent_log.is_empty());
+    Ok(())
+}
+
+fn local_sst_names(directory: &Path) -> MidgeResult<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(directory.join("sst"))? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn should_delete_uploaded_outputs_when_the_caller_expires_before_publication() -> MidgeResult<()> {
+    // Arrange: the rewrite has finished, and its output is in the store.
+    let directory = tempfile::tempdir()?;
+    let backend = Arc::new(CorruptingMultipartBackend::new(Arc::default()));
+    backend.upload_unaltered();
+    let (mut event_loop, _fs) = event_loop_with_corrupting_storage(directory.path(), &backend)?;
+    let hybrid = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
+    let hybrid = hybrid.expect("injected hybrid storage");
+    let (initial_names, plan) = add_large_inputs_and_plan(&mut event_loop, hybrid.as_ref())?;
+    let committed = hybrid.budget_snapshot().total_committed_bytes;
+    let (completed_tx, completed_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(completed_tx);
+    let request_id = 93_024;
+    let _response = event_loop.routing.router.register(request_id, "compact");
+    event_loop.state.pending_compaction_waits.insert(
+        request_id,
+        cntryl_midge_core::common::OperationDeadline::unbounded(),
+    );
+    event_loop.launch_compaction(plan)?;
+    let completion = completed_rx
+        .recv_timeout(SETTLE_WAIT)
+        .expect("finished rewrite");
+    let uploaded = backend.uploaded.lock()[0].0.clone();
+    assert!(backend.holds(&uploaded));
+    assert_ne!(local_sst_names(directory.path())?, initial_names);
+
+    // Act
+    let actor = &mut event_loop.actors.compaction_actor;
+    actor.expire_manual_deadline_for_test();
+    event_loop.process_one(completion, &crossbeam::channel::never());
+    event_loop.actors.gc_actor.shutdown_workers();
+
+    // Assert
+    assert_eq!(manifest_names(&event_loop.state.manifest), initial_names);
+    assert_eq!(local_sst_names(directory.path())?, initial_names);
+    assert!(!backend.holds(&uploaded), "the store still has {uploaded}");
+    assert_eq!(hybrid.budget_snapshot().total_committed_bytes, committed);
     Ok(())
 }

@@ -6,6 +6,7 @@
 //! - Coordinating with snapshots to avoid deleting live data
 
 use super::super::state::RuntimeState;
+use crate::runtime::actors::compaction::CompactionStorage as _;
 use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::RuntimeMsg;
 use cntryl_midge_core::common::MidgeResult;
@@ -321,6 +322,46 @@ impl GcActor {
                 skipped = skipped_count,
                 "GC deletion batch complete"
             );
+        }
+    }
+
+    /// Delete uploaded compaction outputs that no intent or manifest names.
+    /// The local copies go first, so the caller can settle the job's disk
+    /// reservation next. A worker then deletes exactly the objects that the
+    /// job uploaded. What it cannot delete stays until the next open.
+    pub(crate) fn delete_unpublished_outputs(
+        &mut self,
+        state: &RuntimeState,
+        storage: Arc<cntryl_midge_storage::HybridStorage>,
+        mut outputs: crate::runtime::actors::compaction::PreparedOutputsByName,
+    ) {
+        outputs.retain(|name, _| !state.manifest.files.iter().any(|file| file.name == *name));
+        if outputs.is_empty() {
+            return;
+        }
+        for name in outputs.keys() {
+            let path = cntryl_midge_table::sst::fs::sst_key(name);
+            match state.fs.remove_file(&path) {
+                Ok(()) | Err(cntryl_midge_core::io::FsError::NotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(name, %error, "retaining local copy of unpublished output");
+                }
+            }
+        }
+        self.reap_finished_cloud_delete_workers();
+        let failpoint_gate = cntryl_midge_core::failpoints::worker_gate();
+        let worker = std::thread::Builder::new()
+            .name("midge-sst-gc".to_string())
+            .spawn(move || {
+                failpoint_gate.run(|| storage.cleanup_failed_outputs(&mut outputs));
+            });
+        match worker {
+            // A name without a recorded identity cannot be retried.
+            Ok(worker) => self.cloud_delete_workers.push(SstDeleteWorker {
+                worker,
+                names: Vec::new(),
+            }),
+            Err(error) => tracing::warn!(%error, "retaining unpublished compaction outputs"),
         }
     }
 
@@ -1030,6 +1071,43 @@ mod tests {
             drop(receiver);
             worker.join().expect("join notification worker");
         });
+    }
+
+    #[test]
+    fn should_keep_a_published_file_when_deleting_unpublished_outputs() {
+        // Arrange: the manifest names one of the two outputs.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+        std::fs::create_dir_all(state.host_sst_dir()).expect("sst dir");
+        let outputs = [1, 2].map(|generation| {
+            let name = cntryl_midge_core::cloud_layout::file_name(0, 1, generation);
+            std::fs::write(state.host_sst_dir().join(&name), b"output").expect("local output");
+            let metadata = cntryl_midge_durability::metadata::FileMeta {
+                name: name.clone(),
+                level: 1,
+                ..Default::default()
+            };
+            let output = crate::runtime::actors::compaction::PreparedCompactionOutput {
+                metadata: (&metadata).into(),
+                proof: None,
+            };
+            (name, output)
+        });
+        let [published, unpublished] = [0, 1].map(|index: usize| outputs[index].0.clone());
+        state.manifest.add_file((&outputs[0].1.metadata).into());
+        let storage = Arc::new(HybridStorage::with_policy(
+            Arc::new(CloudStorage::with_mock()),
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+        ));
+        let mut actor = GcActor::new();
+
+        // Act
+        actor.delete_unpublished_outputs(&state, storage, outputs.into_iter().collect());
+        actor.shutdown_workers();
+
+        // Assert
+        assert!(state.host_sst_dir().join(published).exists());
+        assert!(!state.host_sst_dir().join(unpublished).exists());
     }
 
     #[test]
