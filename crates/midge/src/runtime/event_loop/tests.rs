@@ -3049,6 +3049,57 @@ fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
     assert!(matches!(dropped, RuntimeResponse::Ok { .. }), "{dropped:?}");
 }
 
+#[test]
+fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() {
+    // Arrange: the drop needs a flush that is still being built, and
+    // compact_all left its turn to the drop.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
+    event_loop.state.sequence = 1;
+    let family = event_loop.state.get_cf(victim).expect("family");
+    family
+        .memtable
+        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)
+        .expect("row");
+    let flush_id = event_loop
+        .freeze_active_memtable(victim)
+        .expect("freeze")
+        .expect("frozen memtable");
+    let (_, flush) = event_loop
+        .state
+        .immutable_flush_by_id_mut(flush_id)
+        .expect("immutable flush");
+    flush.phase = crate::runtime::state::ImmutableFlushPhase::Building;
+    let compact = register_event_loop_compaction_waiter(&mut event_loop, 8_311);
+    event_loop
+        .publication
+        .publication_gate
+        .defer(RuntimeMsg::ManifestDropColumnFamily {
+            request_id: 8_312,
+            cf_id: victim,
+            discard_unflushed: false,
+        });
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_hours(1));
+
+    // Act
+    let ready_behind_the_flush =
+        CompactionCoordinator::manual_compaction_ready_to_resume(&event_loop);
+    let busy_behind_the_flush = event_loop.has_actionable_work();
+    event_loop.publication.publication_gate.take_deferred();
+    let ready_after_the_drop =
+        CompactionCoordinator::manual_compaction_ready_to_resume(&event_loop);
+
+    // Assert: only the flush can wake the loop, and compact_all goes on after
+    // the drop.
+    assert!(!ready_behind_the_flush);
+    assert!(!busy_behind_the_flush, "the loop turns without any work");
+    assert!(ready_after_the_drop);
+    assert!(compact.is_empty(), "compact_all is still owed its work");
+}
+
 /// Retry time that does not pass.
 struct StoppedRetryClock(Instant);
 

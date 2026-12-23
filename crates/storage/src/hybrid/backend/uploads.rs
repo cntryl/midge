@@ -570,10 +570,7 @@ impl HybridStorage {
             }
         };
 
-        Self::record_upload(
-            counters,
-            usize::try_from(body.size()).unwrap_or(usize::MAX),
-        );
+        Self::record_upload(counters, usize::try_from(body.size()).unwrap_or(usize::MAX));
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_upload");
         if cntryl_midge_core::failpoints::is_active("midge::cloud::inject_fail_wal_upload") {
             counters.record(|m| {

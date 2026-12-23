@@ -2251,7 +2251,7 @@ impl CompactionCoordinator {
         !event_loop.state.pending_compaction_waits.is_empty()
             && !event_loop.shutdown.shutting_down
             && !event_loop.cloud_maintenance_enabled()
-            && !event_loop.cloud_maintenance_control_blocked()
+            && !event_loop.optional_metadata_work_blocked()
             && !event_loop.compaction_compute_owned()
             && !event_loop.publication.compaction_publication.is_active()
             && event_loop.publication.deferred_compaction_result.is_none()
