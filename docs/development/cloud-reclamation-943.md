@@ -88,7 +88,10 @@ identities per worker, retaining the rest for scheduled retry.
 
 The WAL scan loads the admitted primary/mirror catalog under its mutation
 owner and requires the current writer epoch. Its anchor permanently closes
-every segment id at or below the anchor id. Recovery selects only catalog
+every segment id at or below the anchor id. That range also holds the ids that
+salvage set aside once later segments retire past them; the catalog names them
+in `set_aside`, and the scan keeps their objects, because no SST covers their
+records (#1344). Recovery selects only catalog
 membership; future publication must advance past this closed range. The scan
 accepts only canonical epoch/id keys, rejects future epochs, and reads the
 128-byte CRC/version-checked header under the probed identity. Header epoch/id,

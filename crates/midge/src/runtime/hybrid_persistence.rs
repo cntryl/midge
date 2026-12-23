@@ -295,7 +295,9 @@ impl CloudPersistence {
     /// cataloged segments from `from`, which must be `expected` as planning
     /// saw them, and raise the sequence floor to at least `floor`, so no
     /// later open replays them or reuses their sequences. Their objects stay
-    /// in place. `validate` is the writer's authority check.
+    /// in place, and the catalog names their ids, so the retired-WAL sweep
+    /// never takes them for retired segments. `validate` is the writer's
+    /// authority check.
     ///
     /// # Errors
     ///

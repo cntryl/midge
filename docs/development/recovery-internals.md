@@ -145,6 +145,13 @@ Salvage mode:
   the WAL ledger records the cut, because that record lets any later open,
   strict or salvage, finish the cut. If the copy cannot be made, the open
   fails and the segment stays as it is
+- on cloud storage, leaves the objects of the WAL segments it set aside at
+  `wal/epochs/<epoch>/<segment>.wal` and names their ids in the publication
+  catalog. Cleanup of retired WAL never deletes them, also after a reopen or
+  with another writer; an operator who no longer needs them deletes them by
+  hand. If an older release salvaged the database, the catalog does not say
+  which ids it dropped, and cleanup keeps every WAL object of that time that
+  it finds
 - keeps the durable manifest journal prefix up to the last fsync marker
   before a corrupt record, copies the corrupt journal to
   `manifest.journal.corrupt.<millis>`, and checkpoints the salvaged manifest

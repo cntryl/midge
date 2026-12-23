@@ -200,7 +200,13 @@ Epochs never fall and none passes the fencing epoch. `next_segment_id` passes
 the head and never falls, so retiring entries never loses the chain or hands
 out a published id again. Retirement removes only the oldest entries and moves
 the anchor; salvage removes only a suffix and raises `seq_floor` over what it
-set aside. A cloud object must be the sealed segment its entry names: the same
+set aside. From its first salvage on, the document also has `set_aside`, the
+segment ids that salvage dropped, as ascending runs of `first` (included) to
+`end` (excluded), at most 64. Cleanup keeps the objects of those ids. A
+document without the field but with a raised `seq_floor` was salvaged by an
+older build that did not name the ids, so the next writer names every id below
+`next_segment_id`. Builds that do not know the field refuse a document that has
+it. A cloud object must be the sealed segment its entry names: the same
 size and CRC32C, and a header and footer naming the entry's epoch, `prev` and
 `link`.
 
