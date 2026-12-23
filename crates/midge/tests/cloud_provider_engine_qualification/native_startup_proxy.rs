@@ -13,8 +13,11 @@ use std::time::{Duration, Instant};
 const CATALOG: &str = "/wal/publication-catalog.v1.json";
 const MIRROR: &str = "/wal/publication-catalog.v1.mirror.json";
 const LEASE: &str = "/midge_primary_lease.json";
-const SOCKET_WAIT: Duration = Duration::from_secs(4);
-const POST_OPEN_WAL_DELAY: Duration = Duration::from_millis(1_600);
+const SOCKET_WAIT: Duration = Duration::from_secs(30);
+/// Two of these outlast the open budget; one alone does not.
+const DISCOVERY_DELAY: Duration = Duration::from_millis(2_500);
+/// Outlasts the open budget, and is well below the request limit.
+const POST_OPEN_WAL_DELAY: Duration = Duration::from_millis(4_500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelayMode {
@@ -23,6 +26,14 @@ pub enum DelayMode {
     ConfirmedRecovery,
     PostOpenWalOnce,
     CommittedLeaseResponse,
+}
+
+/// How long the proxy keeps a request before it forwards it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    No,
+    For(Duration),
+    UntilClientCloses,
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +112,6 @@ pub struct Control {
     completed: Condvar,
     committed_lease: Mutex<Option<LeasePutProof>>,
     committed_response_hold: Mutex<bool>,
-    committed_response_changed: Condvar,
 }
 
 impl Control {
@@ -112,36 +122,36 @@ impl Control {
         self.release_committed_response();
     }
 
-    fn delay(&self, method: &str, path: &str) -> Duration {
+    fn hold(&self, method: &str, path: &str) -> Hold {
         if *self.mode.lock().unwrap() == DelayMode::PostOpenWalOnce {
             return if method == "PUT"
                 && std::path::Path::new(path).extension() == Some(std::ffi::OsStr::new("wal"))
                 && self.delayed_count.fetch_add(1, Ordering::AcqRel) == 0
             {
-                POST_OPEN_WAL_DELAY
+                Hold::For(POST_OPEN_WAL_DELAY)
             } else {
-                Duration::ZERO
+                Hold::No
             };
         }
         if method != "HEAD" || (!path.ends_with(CATALOG) && !path.ends_with(MIRROR)) {
-            return Duration::ZERO;
+            return Hold::No;
         }
         match *self.mode.lock().unwrap() {
-            DelayMode::Fast | DelayMode::CommittedLeaseResponse => Duration::ZERO,
+            DelayMode::Fast | DelayMode::CommittedLeaseResponse => Hold::No,
             DelayMode::DiscoveryPair => {
                 if self.delayed_count.fetch_add(1, Ordering::AcqRel) < 2 {
-                    Duration::from_millis(350)
+                    Hold::For(DISCOVERY_DELAY)
                 } else {
-                    Duration::ZERO
+                    Hold::No
                 }
             }
             DelayMode::ConfirmedRecovery => {
                 if self.confirmed_lease_epoch.load(Ordering::Acquire) > 0
                     && self.delayed_count.fetch_add(1, Ordering::AcqRel) == 0
                 {
-                    Duration::from_millis(1100)
+                    Hold::UntilClientCloses
                 } else {
-                    Duration::ZERO
+                    Hold::No
                 }
             }
             DelayMode::PostOpenWalOnce => unreachable!("handled before catalog classification"),
@@ -194,19 +204,11 @@ impl Control {
 
     pub fn release_committed_response(&self) {
         *self.committed_response_hold.lock().unwrap() = false;
-        self.committed_response_changed.notify_all();
     }
 
-    fn hold_committed_response(&self) {
-        let (mut held, _) = self
-            .committed_response_changed
-            .wait_timeout_while(
-                self.committed_response_hold.lock().unwrap(),
-                Duration::from_millis(1100),
-                |held| *held,
-            )
-            .unwrap();
-        *held = false;
+    /// Keeps the response until the client gives up or the test releases it.
+    fn hold_committed_response(&self, stream: &TcpStream) -> io::Result<()> {
+        wait_for_client_to_close(stream, || *self.committed_response_hold.lock().unwrap())
     }
 
     fn should_hold_committed_response(&self, observation: &RequestObservation) -> bool {
@@ -270,7 +272,6 @@ impl NativeStartupProxy {
             completed: Condvar::new(),
             committed_lease: Mutex::new(None),
             committed_response_hold: Mutex::new(mode == DelayMode::CommittedLeaseResponse),
-            committed_response_changed: Condvar::new(),
         });
         let stopping = Arc::new(AtomicBool::new(false));
         let request_workers = Arc::new(Mutex::new(Vec::new()));
@@ -414,6 +415,16 @@ fn client_closed(stream: &TcpStream) -> io::Result<bool> {
     result
 }
 
+/// Waits while `held` until the client closes its connection. Bounded, so that
+/// an engine that never gives up fails the test instead of hanging it.
+fn wait_for_client_to_close(stream: &TcpStream, held: impl Fn() -> bool) -> io::Result<()> {
+    let until = Instant::now() + SOCKET_WAIT;
+    while held() && Instant::now() < until && !client_closed(stream)? {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 pub(crate) fn forward(request: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
     let mut upstream = TcpStream::connect_timeout(&address, SOCKET_WAIT)?;
     upstream.set_read_timeout(Some(SOCKET_WAIT))?;
@@ -429,15 +440,21 @@ fn handle_request(mut stream: TcpStream, control: &Control) {
     let Ok((method, path, request)) = read_request(&mut stream) else {
         return;
     };
-    let delay = control.delay(&method, &path);
-    std::thread::sleep(delay);
+    let hold = control.hold(&method, &path);
+    match hold {
+        Hold::No => {}
+        Hold::For(delay) => std::thread::sleep(delay),
+        Hold::UntilClientCloses => {
+            let _ = wait_for_client_to_close(&stream, || true);
+        }
+    }
     let lease_put = (method == "PUT" && path.ends_with(LEASE))
         .then(|| LeasePutProof::parse(&request))
         .flatten();
     let mut observation = RequestObservation {
         method,
         path,
-        delayed: !delay.is_zero(),
+        delayed: hold != Hold::No,
         started,
         completed: Instant::now(),
         status: None,
@@ -481,7 +498,7 @@ fn serve_response(
     let hold_response = control.should_hold_committed_response(observation);
     if control.should_hold_readback(observation) {
         observation.delayed = true;
-        control.hold_committed_response();
+        control.hold_committed_response(stream)?;
     }
     if !hold_response && client_closed(stream)? {
         observation.client_cancelled = true;
@@ -500,7 +517,7 @@ fn serve_response(
     if hold_response && observation.status == Some(200) {
         observation.delayed = true;
         (*control.committed_lease.lock().unwrap()).clone_from(&observation.lease_put);
-        control.hold_committed_response();
+        control.hold_committed_response(stream)?;
     }
     if client_closed(stream)? {
         observation.client_cancelled = true;
