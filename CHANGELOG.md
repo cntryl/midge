@@ -9,6 +9,11 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-23
+
+This release fixes the bugs that a review of the whole engine found. Check the
+points under "Changed" before you upgrade.
+
 ### Added
 
 - `MidgeError::Closed` says that an engine has stopped. An exhaustive `match` on
@@ -19,6 +24,32 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   per engine, and need the host bridge's OpenTelemetry context activation,
   which `tracing-opentelemetry` enables by default. Commit spans are not held
   open for them (#1278).
+
+### Changed
+
+- To preserve rollback for a previously salvaged cloud database, take a
+  [backup](docs/user-guides/backup-and-restore.md) before the first 0.11.4
+  writer opens it. Even a strict open can upgrade both WAL catalogs (#1393).
+- Calls on a stopped engine return the new `MidgeError::Closed`. Code that
+  matched another error after `shutdown` needs a change (#1370).
+- `build()` rejects a `lease_ttl` under 250 milliseconds for local and in-memory
+  databases, and a `storage_io_timeout` over `u64::MAX` milliseconds (#1369,
+  #1377).
+- After a crash, a container that restarts with the same process ID waits until
+  the old lease has expired, by default 45 seconds. A clean shutdown still
+  releases the lease at once (#1375).
+- A strict open refuses a used local database whose `wal/` directory is missing
+  (#1340).
+- `wait_cloud_durable` for a `best_effort` commit now waits until a flush has
+  published it. An assertion-only `cloud_strict` commit returns `Busy` while its
+  family holds unflushed `best_effort` commits (#1353, #1354).
+- A commit that times out before it is queued returns `Busy` instead of
+  `Timeout`, and a cloud write that waits for a compaction to free disk space
+  returns `WriteStall` instead of `NoSpace`. Both can be retried (#1337, #1382).
+- GCS HMAC secrets are used exactly as Google issues them. A base64-encoded copy
+  of the secret stops working (#1361).
+- Numeric span attributes are exported as numbers, and `midge.cloud.bytes` counts
+  all uploads. Dashboards and filters may need a change (#1286, #1384).
 
 ### Fixed
 
@@ -54,7 +85,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - `wait_cloud_durable` no longer reports a `best_effort` commit as durable while
   it is only in memory. It returns `true` for such a commit after the flush that
   covers it is published. `cloud_durable_sequence` counts write-ahead log
-  records only, and its documentation now says so (#1354).
+  records only, and its documentation now says so (#1354). Repeated waits for
+  an acknowledged logged write still succeed after many interleaved
+  `best_effort` writes in other column families (#1391).
+- Cloud shutdown waits for a flush to retry publishing its metadata when
+  memory was temporarily busy. Previously it could report a stalled
+  checkpoint before the retry was due (#1394).
 - A failed background compaction no longer starts again at once. Before, a store
   outage could make the same compaction run and upload many times without a
   delay. Each failure now holds back only its own column family, for up to 1
@@ -77,10 +113,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   Before, such a commit was refused with `ResourceLimit` above 8 MiB once its
   column family had an SST file, although the same commit without a check worked
   (#1330).
-- A commit gives its transaction memory back before its caller gets the answer. A caller that committed large
-  transactions one after another could have the next one refused with `ResourceLimit` (#1330).
-- A commit above 16 MiB waits its turn while an earlier commit or a segment seal is under way. Before, it was refused
-  with `WriteStall`, although its transaction had already paid for the memory (#1372).
+- A commit gives its transaction memory back before its caller gets the answer.
+  Before, a caller that committed large transactions one after another could
+  have the next one refused with `ResourceLimit` (#1330).
+- A commit above 16 MiB waits its turn while an earlier commit or the closing of
+  a write-ahead log segment is under way. Before, it was refused with
+  `WriteStall`, although its transaction had already paid for the memory (#1372).
 - A spilled commit now finishes while other writes go on. Before, every write in
   any column family made its check start again, so under steady writes it could
   run until it timed out. Now only a write to the families it checks does that,
@@ -95,7 +133,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   commit, while a smaller pool let it through. It now moves to spill files when
   it outgrows one write-ahead log record. An entry too large for a record of its
   own is refused with `ResourceLimit` before anything is written; before, it
-  stopped the writer until the database was reopened (#1363).
+  stopped the writer until the database was reopened (#1363). Cloud commits
+  accept entries that fit a record after compression, just as local commits
+  do, subject to the cloud replay and storage budgets (#1392).
 - A commit that times out before anything is queued for the write-ahead log, for
   example while a lease renewal holds the writer lock, returns `Busy` and can be
   retried. Before, it returned `Timeout` and every later write failed until the
@@ -144,9 +184,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   publish. The documentation promised 64 MiB, but the real limit depends on the
   memory budget and is at most 8 MiB under FORMAT 10 and 16 MiB under FORMAT 9.
   The performance tuning guide now lists the limits (#1356).
-- An open no longer deletes files that Midge did not write. Before, it removed
-  every `*.tmp` file and the folders `cloud_recovery` and `txn` from the given
-  directory, even if that directory never held a database (#1357).
+- Startup preserves unrelated temporary files and files in `cloud_recovery`,
+  `txn`, and `sst-cache` across reopens. The remote block cache stays disabled
+  when its directory contains unrelated files (#1357, #1390).
 - A salvage that was interrupted can be repeated. Before, a crash after salvage
   shortened a damaged write-ahead log segment and before it recorded that could
   make every later salvage fail, and a strict open could accept the shortened
@@ -337,6 +377,17 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   object store until reopen (#1301).
 - Linking a flush to a commit no longer re-enters the commit's span, which
   moved the exported end of `midge.commit` to the start of the flush.
+
+### Rollback
+
+- Rollback to 0.11.3 is supported for local databases and cloud databases whose
+  WAL catalogs lack the new `set_aside` field. Version 0.11.3 rejects that
+  field even when the list is empty.
+- For a cloud database salvaged by an older version, back up **before the
+  first 0.11.4 writer opens it**. A normal open can add `set_aside`. For a
+  database that has never been salvaged, back up before running salvage in
+  0.11.4. Once the field is present, restore the earlier backup with 0.11.3.
+  Writes made after the backup will be absent (#1393).
 
 ## [0.11.3] - 2026-12-17
 
