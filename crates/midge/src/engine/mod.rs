@@ -713,7 +713,9 @@ impl Engine {
     /// retryable; callers may release active transactions or wait for blocked
     /// storage I/O and invoke this method again. A cloud-upload drain `Timeout`
     /// is the runtime's terminal durability result and is replayed on later
-    /// calls. The caller timeout does not cancel in-flight durability I/O.
+    /// calls. So is the `Internal` error after a panic of the event loop: its
+    /// final flush did not run. The caller timeout does not cancel in-flight
+    /// durability I/O.
     /// Writer fencing remains held until every runtime worker has exited.
     /// Dropping the Engine instead uses the configured transaction wait window
     /// (30 seconds by default), then fences outliving transactions and drains
@@ -744,7 +746,12 @@ impl Engine {
                     .runtime_handle
                     .shutdown(timeout.saturating_sub(started.elapsed()));
             }
-            self.lease_state.schedule_cleanup(Ok(()))?;
+            // The runtime ended in an earlier call that could not release the
+            // lease. Its result still counts.
+            let terminal_result = self
+                .runtime_handle
+                .shutdown(timeout.saturating_sub(started.elapsed()));
+            self.lease_state.schedule_cleanup(terminal_result)?;
             return self
                 .lease_state
                 .wait_for_cleanup(timeout.saturating_sub(started.elapsed()));

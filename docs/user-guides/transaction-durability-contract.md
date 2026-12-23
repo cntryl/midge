@@ -41,6 +41,8 @@ that wait does not give the BestEffort write a WAL durability guarantee.
 Use `Engine::shutdown(timeout)` for explicit graceful shutdown. It returns
 `Busy` while transactions remain live, and cleanup can be retried after those
 transactions finish. A caller timeout does not cancel admitted storage work.
+After an internal panic of the engine every call returns an error, because the
+last commits may not have reached the storage that their durability level names.
 
 While the engine shuts down, other calls return `Busy`. Once it has stopped,
 every call on the engine, and on a metrics or verification handle taken from

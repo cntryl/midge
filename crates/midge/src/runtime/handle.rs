@@ -426,7 +426,8 @@ impl RuntimeHandle {
     /// A successful cloud-backed shutdown seals and publishes the active WAL,
     /// checkpoints non-empty memtables through SST/manifest publication, and
     /// conservatively retires covered WAL authority. Any checkpoint failure is
-    /// returned while the WAL is retained for recovery.
+    /// returned while the WAL is retained for recovery. After a panic of the
+    /// event loop none of this ran, so every call returns an error.
     pub fn shutdown(&self, timeout: Duration) -> MidgeResult<()> {
         let deadline = OperationDeadline::from_budget(timeout);
 
@@ -437,8 +438,12 @@ impl RuntimeHandle {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A panic settles the result while transactions can still be open,
+            // and they keep the engine's resources in use.
             if let ShutdownState::Terminal(terminal) = &*shutdown {
-                return terminal.replay();
+                if self.lifecycle.active_transaction_count() == 0 {
+                    return terminal.replay();
+                }
             }
         }
 
@@ -524,6 +529,10 @@ impl RuntimeHandle {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let ShutdownState::Terminal(terminal) = &*shutdown {
+                    self.router.cancel(request_id);
+                    return terminal.replay();
+                }
                 *shutdown = ShutdownState::Receiving { request_id };
                 drop(shutdown);
                 self.receive_shutdown_response(request_id, response_rx, deadline)
@@ -565,6 +574,10 @@ impl RuntimeHandle {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let ShutdownState::Terminal(terminal) = &*shutdown {
+                    self.router.cancel(request_id);
+                    return terminal.replay();
+                }
                 debug_assert!(matches!(
                     &*shutdown,
                     ShutdownState::Receiving {
@@ -618,7 +631,9 @@ impl RuntimeHandle {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *shutdown = ShutdownState::Idle;
+        if !matches!(*shutdown, ShutdownState::Terminal(_)) {
+            *shutdown = ShutdownState::Idle;
+        }
         self.lifecycle.shutdown.changed.notify_all();
     }
 

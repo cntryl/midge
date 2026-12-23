@@ -49,6 +49,21 @@ impl ShutdownCoordinator {
             changed: std::sync::Condvar::new(),
         }
     }
+
+    /// Give every shutdown call `error`, unless a result is already known.
+    ///
+    /// For an event loop that ended without its shutdown steps. The callers
+    /// find no loop to ask, and would otherwise take that for a clean end.
+    pub(crate) fn fail(&self, error: MidgeError) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*state, ShutdownState::Terminal(_)) {
+            *state = ShutdownState::Terminal(ShutdownTerminal::Error(error));
+            self.changed.notify_all();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

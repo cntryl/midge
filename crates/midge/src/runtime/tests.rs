@@ -2775,3 +2775,187 @@ fn should_classify_test_hooks_through_the_test_table_when_verification_barrier_c
     assert_eq!(deferred_action, VerificationBarrierAction::Defer);
     assert_eq!(allowed_action, VerificationBarrierAction::Allow);
 }
+
+/// Commit one row on a cloud engine, optionally panic the event loop, shut
+/// down, lose the local disk, and read the row back from the cloud.
+#[cfg(feature = "failpoints")]
+fn row_after_shutdown_and_lost_disk(
+    panic: bool,
+) -> (crate::MidgeResult<()>, Duration, Option<bytes::Bytes>) {
+    let directory = tempfile::tempdir().expect("engine directory");
+    let options = || {
+        crate::OpenOptions::cloud_simulated(directory.path(), "shutdown-panic", "db")
+            .background_compaction(false)
+            .build()
+            .expect("cloud options")
+    };
+    let mut engine = crate::Engine::open(options()).expect("open engine");
+    let mut write = engine
+        .begin_tx(0, crate::TransactionMode::ReadWrite)
+        .expect("begin");
+    write
+        .put(b"acknowledged".to_vec(), b"value".to_vec(), None)
+        .expect("put");
+    write
+        .commit(crate::WriteOptions::cloud_async())
+        .expect("commit");
+    if panic {
+        fail::cfg_callback(
+            "midge::runtime::before_get_runtime_metrics_response",
+            || {
+                panic!("deterministic event-loop panic");
+            },
+        )
+        .expect("configure panic");
+        assert!(engine.metrics().get_runtime_metrics().is_err());
+        fail::remove("midge::runtime::before_get_runtime_metrics_response");
+    }
+    let started = Instant::now();
+    // The documentation asks the caller to repeat a shutdown that timed out.
+    let mut shutdown = engine.shutdown(Duration::from_secs(2));
+    if matches!(shutdown, Err(MidgeError::Timeout(_))) {
+        shutdown = engine.shutdown(Duration::from_secs(2));
+    }
+    let waited = started.elapsed();
+    drop(engine);
+    let cloud = cntryl_midge_storage::simulated::simulated_cloud_root(directory.path());
+    for entry in std::fs::read_dir(directory.path()).expect("list engine directory") {
+        let path = entry.expect("entry").path();
+        if cloud.starts_with(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("lose local directory");
+        } else {
+            std::fs::remove_file(&path).expect("lose local file");
+        }
+    }
+    // The lease may be released by a detached worker after shutdown returns.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let engine = loop {
+        match crate::Engine::open(options()) {
+            Ok(engine) => break engine,
+            Err(MidgeError::LeaseHeld(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("reopen: {error}; shutdown {shutdown:?} after {waited:?}"),
+        }
+    };
+    let row = engine
+        .begin_tx(0, crate::TransactionMode::ReadOnly)
+        .expect("begin read")
+        .get(b"acknowledged")
+        .expect("read");
+    (shutdown, waited, row)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_not_report_clean_shutdown_when_the_event_loop_panicked() {
+    if std::env::var(RUNTIME_PANIC_CHILD).as_deref() != Ok("clean-shutdown") {
+        run_runtime_panic_child(
+            "clean-shutdown",
+            "runtime::tests::should_not_report_clean_shutdown_when_the_event_loop_panicked",
+        );
+        return;
+    }
+
+    // Arrange
+    let scenario = fail::FailScenario::setup();
+    let control = row_after_shutdown_and_lost_disk(false);
+    assert!(control.0.is_ok() && control.2.is_some(), "{control:?}");
+
+    // Act
+    let (shutdown, waited, row) = row_after_shutdown_and_lost_disk(true);
+
+    // Assert: success means that the last commits reached the cloud.
+    scenario.teardown();
+    assert!(
+        shutdown.is_err() || row.is_some(),
+        "shutdown {shutdown:?} after {waited:?}, row recovered from the cloud {row:?}"
+    );
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_fail_every_shutdown_when_the_event_loop_panicked() {
+    if std::env::var(RUNTIME_PANIC_CHILD).as_deref() != Ok("every-shutdown") {
+        run_runtime_panic_child(
+            "every-shutdown",
+            "runtime::tests::should_fail_every_shutdown_when_the_event_loop_panicked",
+        );
+        return;
+    }
+
+    // Arrange: a transaction outlives the event loop.
+    let scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir().expect("engine directory");
+    let options = crate::OpenOptions::local(directory.path())
+        .build()
+        .expect("local options");
+    let mut engine = crate::Engine::open(options).expect("open engine");
+    let transaction = engine
+        .begin_tx(0, crate::TransactionMode::ReadWrite)
+        .expect("begin");
+    let point = "midge::runtime::before_get_runtime_metrics_response";
+    fail::cfg_callback(point, || panic!("deterministic event-loop panic"))
+        .expect("configure panic");
+    assert!(engine.metrics().get_runtime_metrics().is_err());
+
+    // Act
+    let open_transaction = engine.shutdown(HANG_LIMIT);
+    drop(transaction);
+    let results = [
+        engine.shutdown(HANG_LIMIT),
+        engine.shutdown(HANG_LIMIT),
+        engine.shutdown(HANG_LIMIT),
+    ];
+    scenario.teardown();
+
+    // Assert
+    assert!(
+        matches!(open_transaction, Err(MidgeError::Busy(_))),
+        "{open_transaction:?}"
+    );
+    for result in results {
+        assert!(
+            matches!(&result, Err(MidgeError::Internal(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn should_keep_the_panic_result_when_a_shutdown_caller_is_waiting() {
+    // A full queue keeps the caller sending, an empty one lets it receive.
+    for queue_is_full in [true, false] {
+        // Arrange
+        let (runtime, mut handle) = Runtime::new();
+        let (requests, queue) = crossbeam::channel::bounded(1);
+        handle.msg_tx = requests;
+        handle.lifecycle.mark_running();
+        if queue_is_full {
+            handle.msg_tx.send(RuntimeMsg::RetryGc).expect("fill queue");
+        }
+        let caller = handle.clone();
+        let waiting = thread::spawn(move || caller.shutdown(Duration::from_secs(1)));
+        while handle.router.pending_len() == 0 || queue.is_empty() {
+            thread::yield_now();
+        }
+
+        // Act: no response will come, and the caller waits until its deadline.
+        let panicked = || MidgeError::Internal("event loop panicked".into());
+        handle.lifecycle.shutdown.fail(panicked());
+        let _ = waiting.join().expect("join shutdown caller");
+        handle.lifecycle.mark_closed();
+        let later = handle.shutdown(Duration::from_secs(1));
+
+        // Assert
+        assert!(
+            matches!(&later, Err(MidgeError::Internal(message)) if message == "event loop panicked"),
+            "{later:?}"
+        );
+        assert_eq!(handle.router.pending_len(), 0);
+        drop(runtime);
+    }
+}

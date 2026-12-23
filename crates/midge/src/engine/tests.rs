@@ -2742,3 +2742,28 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
     }
     Ok(())
 }
+
+#[test]
+fn should_repeat_the_shutdown_error_when_only_the_lease_is_left_to_release() -> MidgeResult<()> {
+    // Arrange: the runtime failed, and its lease cleanup could not start then.
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let failure = MidgeError::Internal("event loop panicked".into());
+    engine.runtime_handle.lifecycle.shutdown.fail(failure);
+    drop(engine.runtime.take());
+    assert!(engine.lease_state.has_resources());
+
+    // Act
+    let first = engine.shutdown(Duration::from_secs(30));
+    let second = engine.shutdown(Duration::from_secs(30));
+
+    // Assert
+    assert!(!engine.lease_state.has_resources());
+    for result in [first, second] {
+        assert!(
+            matches!(&result, Err(MidgeError::Internal(_))),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
