@@ -109,6 +109,7 @@ impl MetadataPublicationLock {
                         "FORMAT 10 stream decode and publication workspace",
                     )?;
             }
+            self.warn_near_capacity(encoded, memory.bytes(), limit);
             return Ok(());
         }
         let snapshot = bodies
@@ -147,7 +148,27 @@ impl MetadataPublicationLock {
                 })?
                 .resize(typed, "typed metadata decode and publication workspace")?;
         }
+        self.warn_near_capacity(encoded, memory.bytes(), limit);
         Ok(())
+    }
+
+    /// A publication that needs more than the whole pool is refused, and then
+    /// nothing can make the metadata smaller: flushes and compactions publish
+    /// too. Warn while the metadata can still double (#1356). One warning
+    /// covers the time until the need falls below half of the pool again.
+    fn warn_near_capacity(&self, encoded: usize, required: usize, limit: usize) {
+        let near = required > limit / 2;
+        let warned = self
+            .near_capacity
+            .swap(near, std::sync::atomic::Ordering::Relaxed);
+        if near && !warned {
+            tracing::warn!(
+                encoded_bytes = encoded,
+                required_bytes = required,
+                pool_bytes = limit,
+                "metadata publication needs more than half of its memory pool and fails when it needs all of it; raise the memory budget or use larger SSTs"
+            );
+        }
     }
 }
 

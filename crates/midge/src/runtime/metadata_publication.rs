@@ -17,6 +17,8 @@ pub(crate) struct MetadataPublicationLock {
     cuts: Arc<Mutex<cut::CutRegistry>>,
     capture_memory: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
     capture_slots: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
+    /// The last capture needed more than half of the capture memory.
+    near_capacity: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
