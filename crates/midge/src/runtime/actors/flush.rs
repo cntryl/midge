@@ -752,6 +752,9 @@ impl FlushActor {
                         ))
                     }
                 };
+                // The loop may admit new work by the memory that is free once
+                // it has the result, so the cut goes first.
+                drop(task.metadata_cut);
                 finished.store(true, Ordering::Release);
                 let _ = completion_tx.send(FlushWorkerResult::Mirror(FlushMirrorCompletion {
                     phase: task.phase,

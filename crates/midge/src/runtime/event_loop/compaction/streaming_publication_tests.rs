@@ -709,6 +709,10 @@ impl ExpiredRewrite {
         let completion = completed_rx
             .recv_timeout(SETTLE_WAIT)
             .expect("finished rewrite");
+        crate::runtime::event_loop::tests::wait_for_owned_compaction_ticket(
+            &event_loop,
+            std::time::Instant::now() + SETTLE_WAIT,
+        );
         let uploaded = backend.uploaded.lock()[0].0.clone();
         assert!(backend.holds(&uploaded));
         assert_ne!(local_sst_names(directory)?, initial_names);

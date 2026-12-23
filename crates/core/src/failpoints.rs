@@ -9,15 +9,17 @@ macro_rules! fail_point {
     ($name:expr) => {{
         #[cfg(feature = "failpoints")]
         {
-            let _midge_failpoint_read_guard = $crate::failpoints::read_gate();
-            $crate::failpoints::fail::fail_point!($name);
+            if let Some(_midge_failpoint_turn) = $crate::failpoints::enter_point() {
+                $crate::failpoints::fail::fail_point!($name);
+            }
         }
     }};
     ($name:expr, $($rest:tt)*) => {{
         #[cfg(feature = "failpoints")]
         {
-            let _midge_failpoint_read_guard = $crate::failpoints::read_gate();
-            $crate::failpoints::fail::fail_point!($name, $($rest)*);
+            if let Some(_midge_failpoint_turn) = $crate::failpoints::enter_point() {
+                $crate::failpoints::fail::fail_point!($name, $($rest)*);
+            }
         }
     }};
 }
@@ -37,18 +39,7 @@ pub use fail;
 pub fn is_active(name: &str) -> bool {
     #[cfg(feature = "failpoints")]
     {
-        let read = if skips_gate() {
-            None
-        } else {
-            let read = gate().try_read();
-            if read.is_none() {
-                return false;
-            }
-            read
-        };
-        let active = fail::eval(name, |_| true).unwrap_or(false);
-        drop(read);
-        active
+        enter_point().is_some_and(|_turn| fail::eval(name, |_| true).unwrap_or(false))
     }
 
     #[cfg(not(feature = "failpoints"))]
@@ -152,7 +143,30 @@ fn gate() -> &'static RecursiveRwLock<()> {
     FAILPOINT_GATE.get_or_init(|| RecursiveRwLock::new(()))
 }
 
-/// Read-side gate held while production code evaluates a failpoint.
+/// A thread's turn to evaluate one failpoint.
+#[cfg(feature = "failpoints")]
+#[must_use]
+pub struct PointTurn {
+    _read: Option<RecursiveRwLockReadGuard<'static, ()>>,
+}
+
+/// Enter one failpoint, or pass it by while another test holds the gate.
+///
+/// Its settings are only meant for that test and its workers. Waiting for the
+/// test to end would stall whatever this thread does: several long failpoint
+/// tests in a row could hold up a lease renewal until the lease expired.
+#[cfg(feature = "failpoints")]
+#[must_use]
+pub fn enter_point() -> Option<PointTurn> {
+    if skips_gate() {
+        return Some(PointTurn { _read: None });
+    }
+    gate()
+        .try_read()
+        .map(|read| PointTurn { _read: Some(read) })
+}
+
+/// Read-side gate that waits until no other test holds the write side.
 ///
 /// Failpoint configuration is process-global. The test guard below takes the
 /// write side so unrelated tests cannot observe a configured failure while a
@@ -471,6 +485,31 @@ mod tests {
         // Assert
         assert!(!unrelated, "another test must not see this failpoint");
         assert!(own_worker, "a worker of this test must see it");
+    }
+
+    #[test]
+    fn should_pass_a_failpoint_at_once_when_another_test_holds_the_gate() {
+        // Arrange
+        fn point() -> Result<(), &'static str> {
+            crate::fail_point!("midge::adapter::isolated_return", |_| Err("injected"));
+            Ok(())
+        }
+        let guard = super::test_failpoint_guard();
+        let scenario = fail::FailScenario::setup();
+        fail::cfg("midge::adapter::isolated_return", "return").expect("configure the failpoint");
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+
+        // Act
+        let unrelated = std::thread::spawn(move || result_tx.send(point()));
+        let passed = result_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let owned = point();
+        scenario.teardown();
+        drop(guard);
+        let _ = unrelated.join();
+
+        // Assert
+        assert_eq!(passed, Ok(Ok(())), "another test's thread had to wait");
+        assert_eq!(owned, Err("injected"));
     }
 
     #[test]
