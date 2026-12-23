@@ -39,7 +39,7 @@ pub(super) struct ValidationJob {
     writer_epoch: u64,
     deadline: OperationDeadline,
     _pins: Vec<OwnedSnapshotPin>,
-    _reservation: ResourceReservation,
+    reservation: ResourceReservation,
 }
 
 enum ValidationTask {
@@ -426,7 +426,7 @@ impl EventLoop {
             writer_epoch: self.state.writer_epoch,
             deadline,
             _pins: pins,
-            _reservation: reservation,
+            reservation,
         })
     }
 
@@ -531,20 +531,21 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
         }
-        if !job.cut.is_current(&self.state) {
-            // An SST read, including a negative/error result, has no authority
-            // over writes applied after its captured cut. Re-enter admission
-            // so requests that no longer need detached reads also settle.
-            WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
-            return;
-        }
-        match proof {
-            Ok(proof) => {
-                job.request.validation = Some(Arc::new(proof));
-                WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
+        // An SST read, including a negative/error result, has no authority over
+        // writes applied after its captured cut. Re-enter admission without the
+        // proof then, so requests that no longer need detached reads also settle.
+        if job.cut.is_current(&self.state) {
+            match proof {
+                Ok(proof) => job.request.validation = Some(Arc::new(proof)),
+                Err(error) => {
+                    self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                    return;
+                }
             }
-            Err(error) => self.respond(request_id, RuntimeResponse::Error { request_id, error }),
         }
+        // This pass is over, and admission may start the next one.
+        drop(job.reservation);
+        WalCoordinator::apply_transaction(self, msg_rx, job.request, None);
     }
 
     pub(super) fn fail_validation_requests_on_shutdown(&mut self) {

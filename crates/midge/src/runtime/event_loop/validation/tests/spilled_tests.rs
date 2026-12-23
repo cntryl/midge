@@ -6,7 +6,7 @@ mod progress;
 #[path = "spilled_source_memory.rs"]
 mod source_memory;
 
-fn spill_request(
+pub(super) fn spill_request(
     event_loop: &EventLoop,
     request_id: u64,
     ops: Vec<TransactionOp>,

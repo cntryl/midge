@@ -23,7 +23,7 @@ pub(in crate::runtime::event_loop) struct SpilledValidationJob {
     deadline: OperationDeadline,
     memory: ResourceBudget,
     _pins: Vec<OwnedSnapshotPin>,
-    _reservation: ResourceReservation,
+    reservation: ResourceReservation,
 }
 
 impl SpilledValidationJob {
@@ -177,7 +177,7 @@ impl EventLoop {
             deadline,
             memory,
             _pins: pins,
-            _reservation: reservation,
+            reservation,
         })
     }
 
@@ -209,20 +209,21 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
         }
-        if self.wal_group_in_flight() || !job.sources.is_current(&self.state) {
-            // The coordinator's existing drained spill barrier discards the
-            // old proof while a group is pending; otherwise capture fresh
-            // sources before performing another bounded streaming read.
-            WalCoordinator::apply_spilled_transaction(self, msg_rx, job.request, None);
-            return;
-        }
-        match proof {
-            Ok(proof) => {
-                job.request.validation = Some(Arc::new(proof));
-                WalCoordinator::apply_spilled_transaction(self, msg_rx, job.request, None);
+        // The coordinator's existing drained spill barrier discards the old
+        // proof while a group is pending; otherwise stale sources are captured
+        // afresh before another bounded streaming read.
+        if !self.wal_group_in_flight() && job.sources.is_current(&self.state) {
+            match proof {
+                Ok(proof) => job.request.validation = Some(Arc::new(proof)),
+                Err(error) => {
+                    self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                    return;
+                }
             }
-            Err(error) => self.respond(request_id, RuntimeResponse::Error { request_id, error }),
         }
+        // This pass is over, and admission may start the next one.
+        drop(job.reservation);
+        WalCoordinator::apply_spilled_transaction(self, msg_rx, job.request, None);
     }
 }
 
