@@ -3051,6 +3051,8 @@ fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
 
 #[test]
 fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() {
+    use super::compaction::CompactionCoordinator;
+
     // Arrange: the drop needs a flush that is still being built, and
     // compact_all left its turn to the drop.
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");

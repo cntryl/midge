@@ -609,7 +609,7 @@ impl Fixture {
         }
         // A local database always has a WAL, and a strict open refuses one that
         // lost it. The commits this test reads are all in the hydrated SSTs.
-        let wal = FsPath::new(cntryl_midge_durability::wal::WAL_DIR);
+        let wal = cntryl_midge_core::io::FsPath::new(cntryl_midge_durability::wal::WAL_DIR);
         fs.create_dir_all(&wal).map_err(FsError::into_midge)?;
         let wal = cntryl_midge_core::io::subdirectory(Arc::clone(&fs), &wal.0);
         crate::runtime::wal_history::WalHistory::open(wal, 1, 1)?;

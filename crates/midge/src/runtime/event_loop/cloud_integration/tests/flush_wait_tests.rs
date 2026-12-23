@@ -108,7 +108,7 @@ fn should_answer_a_wait_for_an_unlogged_commit_when_its_memtable_retires(
         response.try_recv(),
         Ok(RuntimeResponse::Ok { request_id: 701 })
     ));
-    assert!(el.pipeline.durability.flush_waits().is_empty());
+    assert_eq!(el.pipeline.durability.flush_waits(), []);
     Ok(())
 }
 
@@ -155,7 +155,7 @@ fn should_fail_a_wait_for_an_unlogged_commit_when_no_flush_can_come(
         };
         let busy = matches!(error, cntryl_midge_core::common::MidgeError::Busy(_));
         assert_eq!(busy, retryable, "{name}: {error:?}");
-        assert!(el.pipeline.durability.flush_waits().is_empty(), "{name}");
+        assert_eq!(el.pipeline.durability.flush_waits(), [], "{name}");
     }
     Ok(())
 }

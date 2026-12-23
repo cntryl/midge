@@ -96,7 +96,7 @@ impl EventLoop {
         }) {
             return Some(request);
         }
-        if let Err(error) = self.enqueue_spilled_validation(request, families) {
+        if let Err(error) = self.enqueue_spilled_validation(request, &families) {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
         }
         None
@@ -105,7 +105,7 @@ impl EventLoop {
     fn enqueue_spilled_validation(
         &mut self,
         request: SpilledTransactionRequest,
-        families: HashSet<u32>,
+        families: &HashSet<u32>,
     ) -> MidgeResult<()> {
         if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
             return Err(MidgeError::WriteStall(
@@ -113,13 +113,13 @@ impl EventLoop {
             ));
         }
         let request_id = request.request_id;
-        let bytes = spill_retained_bytes(&request, &self.state.recent_delete_ranges, &families)?;
+        let bytes = spill_retained_bytes(&request, &self.state.recent_delete_ranges, families)?;
         let reservation = self
             .pipeline
             .validation
             .memory
             .reserve(bytes, "detached spill validation metadata")?;
-        let job = self.capture_spilled_validation_job(request, &families, reservation)?;
+        let job = self.capture_spilled_validation_job(request, families, reservation)?;
         self.pipeline
             .validation
             .submit(request_id, ValidationTask::Spilled(job))?;
