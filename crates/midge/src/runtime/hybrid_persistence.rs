@@ -52,6 +52,7 @@ pub(crate) use orphan_sweep::{
     sweep_sst_orphans_within, InventoryCursor, OrphanSweepContext, OrphanSweepProgress,
     SstOrphanProtection,
 };
+pub(crate) use retired_sst::RetiredSstReadBack;
 
 /// Largest uploaded segment that is read back in one piece. A single
 /// transaction can make a segment larger than one provider read returns.

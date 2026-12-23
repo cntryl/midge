@@ -145,11 +145,24 @@ impl NotificationFixture {
         let deadline = OperationDeadline::unbounded();
         self.el.drain_metadata_mirror_within(&deadline)?;
         let lock = &self.el.publication.metadata_publication_lock;
-        let _cut = lock.capture_control_cut(
-            &self.el.state.fs,
-            self.el.authority.fencing.writer_epoch,
-            &deadline,
-        )?;
+        // A metadata worker can still have the lock, so try again like the
+        // event loop does.
+        let give_up = Instant::now() + WAIT;
+        let _cut = loop {
+            match lock.capture_control_cut(
+                &self.el.state.fs,
+                self.el.authority.fencing.writer_epoch,
+                &deadline,
+            ) {
+                Err(error)
+                    if crate::runtime::MetadataPublicationLock::is_capture_turn_taken(&error) =>
+                {
+                    assert!(Instant::now() < give_up, "the lock never became free");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                captured => break captured?,
+            }
+        };
         assert!(lock.pending_captures() > 0);
         assert!(self.el.actors.gc_actor.hold_before_sst_delete.is_none());
         release.send(()).expect("release scheduled SST delete");

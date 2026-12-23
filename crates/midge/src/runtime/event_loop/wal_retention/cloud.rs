@@ -71,6 +71,7 @@ impl EventLoop {
         self.publication.deferred_compaction_result.is_some()
             || !self.pipeline.deferred_flush_results.is_empty()
             || self.flush_mirror_retry_timeout() == DUE
+            || self.waiting_mirror_timeout() == DUE
             || CompactionCoordinator::publication_retry_timeout(self) == DUE
     }
 

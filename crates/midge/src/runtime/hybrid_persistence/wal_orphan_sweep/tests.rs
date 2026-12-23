@@ -349,3 +349,37 @@ fn should_keep_set_aside_wal_when_another_writer_reopens_the_catalog() {
         );
     }
 }
+
+#[test]
+fn should_leave_retired_wal_for_the_next_turn_when_a_capture_waits_for_the_lock() {
+    // Arrange: the event loop tries a capture before each deletion.
+    let fixture = Fixture::new();
+    let deadline = OperationDeadline::unbounded();
+    let context = fixture.shared.orphan_context(&fixture.storage, &deadline);
+    let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(cntryl_midge_core::io::MockFs::new());
+    let sweep = |cursor| {
+        sweep_retired_wal_within(context, cursor, 8, |_| {
+            let capture = context.publication_lock.capture_control_cut(
+                &fs,
+                2,
+                &OperationDeadline::from_budget(Duration::from_millis(100)),
+            );
+            assert!(capture.is_err(), "the sweep holds the lock");
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    // Act
+    let first = sweep(InventoryCursor::default());
+    let deleted = first.deleted;
+    let second = sweep(first.cursor);
+    sweep(second.cursor);
+
+    // Assert: each turn gave way after one file, and none was forgotten.
+    assert_eq!((deleted, second.deleted), (1, 1));
+    for id in 1..=3 {
+        assert!(fixture.object(1, id).is_none());
+    }
+    assert!(fixture.object(1, 4).is_some());
+}

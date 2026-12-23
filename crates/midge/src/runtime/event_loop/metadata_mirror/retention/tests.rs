@@ -1068,3 +1068,44 @@ fn should_name_both_waiting_flushes_when_the_running_mirror_succeeds() -> MidgeR
 fn should_name_both_waiting_flushes_when_the_running_mirror_fails() -> MidgeResult<()> {
     assert_both_families_get_names(true)
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_keep_the_loop_responsive_when_the_store_is_slow_to_delete_a_file() -> MidgeResult<()> {
+    const HELD: Duration = Duration::from_secs(2);
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange: the deletion of a retired file waits for the store.
+    let mut fixture = AbandonedCut::new()?;
+    let (entered_tx, entered) = crossbeam::channel::bounded(1);
+    fail::cfg_callback("midge::cloud::inject_fail_sst_delete", move || {
+        if entered_tx.try_send(()).is_ok() {
+            std::thread::sleep(HELD);
+        }
+    })
+    .unwrap();
+    fixture.idle_until("started a deletion", |_| !entered.is_empty());
+    assert!(fixture.remote_sst.exists());
+    fixture.settle_retention_and_enable_maintenance();
+    fixture.freeze_row()?;
+
+    // Act: only production progress runs until the flush has settled.
+    let limit = Instant::now() + Duration::from_secs(30);
+    let mut longest = Duration::ZERO;
+    while fixture.queued_flushes() != 0 && Instant::now() < limit {
+        let started = Instant::now();
+        fixture.event_loop.background_progress(None);
+        longest = longest.max(started.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let settled = fixture.queued_flushes() == 0;
+    scenario.teardown();
+
+    // Assert: #907 allows 100 ms behind a provider that is a second late.
+    assert!(settled, "the flush never finished");
+    assert!(
+        longest < HELD / 4,
+        "one loop pass took {longest:?} behind a {HELD:?} store request"
+    );
+    Ok(())
+}

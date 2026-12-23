@@ -73,7 +73,11 @@ pub(crate) fn sweep_retired_wal_within(
         cursor.pending = page.keys.into();
         cursor.continuation = page.continuation;
     }
-    for _ in 0..max_probes.min(8) {
+    for turn in 0..max_probes.min(8) {
+        // The rest stays in the cursor. One key each time keeps the sweep going.
+        if turn != 0 && context.publication_lock.capture_waits() {
+            break;
+        }
         let Some(key) = cursor.pending.pop_front() else {
             break;
         };

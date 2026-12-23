@@ -150,7 +150,9 @@ impl EventLoop {
         let layout_is_changing = active_compactions > 0
             || !self.state.compaction.compacting_ssts.is_empty()
             || self.actors.flush_actor.is_inflight()
-            || self.publication.publication_gate.is_active();
+            || self.publication.publication_gate.is_active()
+            // Its capture could not run until the barrier ends.
+            || self.actors.cloud_coordinator.metadata_mirror.is_waiting();
         if self.publication.verification_barrier.token.is_some() || layout_is_changing {
             self.respond(
                 request_id,

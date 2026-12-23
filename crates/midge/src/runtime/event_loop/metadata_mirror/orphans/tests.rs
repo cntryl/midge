@@ -369,3 +369,42 @@ fn should_keep_new_identity_when_an_orphan_changes_after_its_probe() -> MidgeRes
     );
     Ok(())
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_leave_orphans_for_the_next_turn_when_a_capture_waits_for_the_lock() -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    // Arrange: the event loop tries a capture before each deletion.
+    let mut event_loop = fixture()?;
+    let names = (1..=3)
+        .map(|sequence| cntryl_midge_core::cloud_layout::file_name(0, 1, sequence))
+        .collect::<Vec<_>>();
+    for name in &names {
+        put(&event_loop, name);
+    }
+    let lock = event_loop.publication.metadata_publication_lock.clone();
+    let fs = Arc::clone(&event_loop.state.fs);
+    fail::cfg_callback("midge::cloud::before_orphan_sweep_delete", move || {
+        let capture = lock.capture_control_cut(
+            &fs,
+            1,
+            &OperationDeadline::from_budget(Duration::from_millis(100)),
+        );
+        assert!(capture.is_err(), "the sweep holds the lock");
+    })
+    .unwrap();
+    let left =
+        |event_loop: &EventLoop| names.iter().filter(|name| exists(event_loop, name)).count();
+
+    // Act
+    run_sweep(&mut event_loop)?;
+    let after_one_turn = left(&event_loop);
+    run_sweep(&mut event_loop)?;
+    run_sweep(&mut event_loop)?;
+
+    // Assert: the turn gave way after one file, and none was forgotten.
+    assert_eq!(after_one_turn, 2);
+    assert_eq!(left(&event_loop), 0);
+    Ok(())
+}

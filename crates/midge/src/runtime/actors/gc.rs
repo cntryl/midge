@@ -7,12 +7,12 @@
 
 use super::super::state::RuntimeState;
 use crate::runtime::actors::compaction::CompactionStorage as _;
-use crate::runtime::hybrid_persistence::CloudPersistence;
+use crate::runtime::hybrid_persistence::{CloudPersistence, RetiredSstReadBack};
 use crate::runtime::RuntimeMsg;
-use cntryl_midge_core::common::MidgeResult;
-use std::collections::HashSet;
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,8 +22,17 @@ const MAX_SSTS_PER_DELETE_WORKER: usize = 8;
 struct SstDeleteWorker {
     worker: JoinHandle<()>,
     names: Vec<String>,
+    read_back_limit: ReadBackLimit,
 }
 
+/// When set, the time at which a worker stops reading files back. A read-back
+/// has no limit of its own, but shutdown and handoff wait for the worker.
+type ReadBackLimit = Arc<OnceLock<OperationDeadline>>;
+
+/// Unfinished read-backs by file name, for the next attempt.
+type ReadBacks = Arc<parking_lot::Mutex<HashMap<String, RetiredSstReadBack>>>;
+
+#[derive(Default)]
 struct SstDeleteWorkerState {
     #[cfg(test)]
     hold: Option<crossbeam::channel::Receiver<()>>,
@@ -34,6 +43,8 @@ struct SstDeleteWorkerState {
     inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     notifier: Option<crossbeam::channel::Sender<RuntimeMsg>>,
     publication_lock: crate::runtime::MetadataPublicationLock,
+    read_backs: ReadBacks,
+    read_back_limit: ReadBackLimit,
 }
 
 /// Actor handling garbage collection
@@ -68,6 +79,7 @@ pub struct GcActor {
     completed_sst_deletes:
         Arc<parking_lot::Mutex<VecDeque<cntryl_midge_durability::metadata::FileMeta>>>,
     inflight_sst_deletes: Arc<parking_lot::Mutex<HashSet<String>>>,
+    sst_read_backs: ReadBacks,
     durable_reclamation_restored: bool,
     /// Earliest time at which the failed cloud-delete queue may be retried.
     failed_delete_retry: crate::runtime::retry_schedule::RetrySchedule,
@@ -106,6 +118,7 @@ impl GcActor {
             failed_cloud_deletes: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             completed_sst_deletes: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             inflight_sst_deletes: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            sst_read_backs: ReadBacks::default(),
             durable_reclamation_restored: false,
             failed_delete_retry: crate::runtime::retry_schedule::RetrySchedule::new(
                 retry_policy.cloud_delete,
@@ -360,6 +373,7 @@ impl GcActor {
             Ok(worker) => self.cloud_delete_workers.push(SstDeleteWorker {
                 worker,
                 names: Vec::new(),
+                read_back_limit: ReadBackLimit::default(),
             }),
             Err(error) => tracing::warn!(%error, "retaining unpublished compaction outputs"),
         }
@@ -398,6 +412,7 @@ impl GcActor {
             .iter()
             .map(|file| file.name.clone())
             .collect::<Vec<_>>();
+        let read_back_limit = ReadBackLimit::default();
         match Self::spawn_cloud_sst_delete_worker(
             storage,
             fs,
@@ -412,11 +427,16 @@ impl GcActor {
                 inflight: Arc::clone(&self.inflight_sst_deletes),
                 notifier: self.retry_notifier.clone(),
                 publication_lock: self.publication_lock.clone(),
+                read_backs: Arc::clone(&self.sst_read_backs),
+                read_back_limit: Arc::clone(&read_back_limit),
             },
         ) {
             Ok(worker) => {
-                self.cloud_delete_workers
-                    .push(SstDeleteWorker { worker, names });
+                self.cloud_delete_workers.push(SstDeleteWorker {
+                    worker,
+                    names,
+                    read_back_limit,
+                });
                 (scheduled, 0)
             }
             Err(error) => {
@@ -758,6 +778,18 @@ impl GcActor {
         }
     }
 
+    /// Let the running workers read files back for at most `budget` more.
+    ///
+    /// A file that is not verified by then stays and is queued again. What was
+    /// read is kept, so a handoff that does not happen loses no work.
+    pub(crate) fn limit_read_backs(&self, budget: Duration) {
+        for owned in &self.cloud_delete_workers {
+            let _ = owned
+                .read_back_limit
+                .set(OperationDeadline::from_budget(budget));
+        }
+    }
+
     /// Join every cloud delete worker before runtime shutdown can release the
     /// storage lease. This is intentionally blocking: an in-flight delete is
     /// storage mutation and must finish while the old fencing epoch is valid.
@@ -849,12 +881,12 @@ impl GcActor {
             .spawn(move || failpoint_gate.run(|| {
                 let storage = CloudPersistence::new(storage);
                 #[cfg(test)]
-                if let Some(hold) = completion.hold {
+                if let Some(hold) = &completion.hold {
                     let _ = hold.recv();
                 }
                 for file in ssts {
                     let sst_name = file.name.clone();
-                    if let Err(error) = Self::delete_cloud_and_local_sst(&storage, &fs, &file, &completion.publication_lock) {
+                    if let Err(error) = Self::delete_cloud_and_local_sst(&storage, &fs, &file, &completion) {
                         tracing::warn!(
                             sst_name,
                             %error,
@@ -889,26 +921,62 @@ impl GcActor {
         storage: &CloudPersistence,
         fs: &Arc<dyn cntryl_midge_core::io::Fs>,
         file: &cntryl_midge_durability::metadata::FileMeta,
-        publication_lock: &crate::runtime::MetadataPublicationLock,
+        worker: &SstDeleteWorkerState,
     ) -> MidgeResult<()> {
-        let deadline =
-            cntryl_midge_core::common::OperationDeadline::from_budget(storage.storage_io_timeout());
-        let _turn = publication_lock
-            .lock_for(deadline.remaining())
-            .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::Timeout(
-                    "SST reclamation waits for metadata capture".into(),
-                )
-            })?;
-        if publication_lock.pending_captures() != 0 {
-            return Err(cntryl_midge_core::common::MidgeError::Busy(
+        let check_pending_captures = || match worker.publication_lock.pending_captures() {
+            0 => Ok(()),
+            _ => Err(MidgeError::Busy(
                 "SST reclamation retains admitted metadata cuts".into(),
-            ));
+            )),
+        };
+        // This check only saves a read-back. The one that counts comes later.
+        check_pending_captures()?;
+        // The read-back can take minutes, so it does not hold the lock that
+        // each metadata capture needs.
+        let mut read_back = worker
+            .read_backs
+            .lock()
+            .remove(&file.name)
+            .unwrap_or_default();
+        let stop = || {
+            worker
+                .read_back_limit
+                .get()
+                .is_some_and(OperationDeadline::is_expired)
+        };
+        let verified = storage.verify_retired_sst_object(file, &mut read_back, stop);
+        let deleted = verified.and_then(|verified| {
+            let _turn = worker
+                .publication_lock
+                .lock_after_captures(storage.storage_io_timeout())
+                .ok_or_else(|| {
+                    MidgeError::Timeout("SST reclamation waits for metadata capture".into())
+                })?;
+            check_pending_captures()?;
+            // Admission cannot begin between the final pending-cut check and
+            // either physical effect. An already admitted cut retains both
+            // copies. The provider refuses to delete any other version than
+            // the verified one.
+            if let Some(verified) = &verified {
+                storage.delete_verified_retired_sst(verified)?;
+            }
+            Self::remove_local_sst(storage, fs, &file.name)
+        });
+        if deleted.is_err() {
+            worker
+                .read_backs
+                .lock()
+                .insert(file.name.clone(), read_back);
         }
-        // Admission cannot begin between the final pending-cut check and
-        // either physical effect. An already admitted cut retains both copies.
-        storage.delete_retired_sst_object_within(file, &deadline)?;
-        let path = cntryl_midge_table::sst::fs::sst_key(&file.name);
+        deleted
+    }
+
+    fn remove_local_sst(
+        storage: &CloudPersistence,
+        fs: &Arc<dyn cntryl_midge_core::io::Fs>,
+        name: &str,
+    ) -> MidgeResult<()> {
+        let path = cntryl_midge_table::sst::fs::sst_key(name);
         let resident = fs.metadata(&path).ok().map_or(0, |metadata| metadata.len);
         match fs.remove_file(&path) {
             Ok(()) => storage.release_local_sst_bytes(resident),
@@ -947,6 +1015,7 @@ impl Default for GcActor {
 
 impl Drop for GcActor {
     fn drop(&mut self) {
+        self.limit_read_backs(Duration::ZERO);
         self.shutdown_workers();
     }
 }

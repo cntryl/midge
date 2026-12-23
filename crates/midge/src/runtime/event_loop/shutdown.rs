@@ -58,6 +58,11 @@ impl EventLoop {
         if self.actors.wal_actor.is_fenced() || self.pipeline.wal_transition.is_fenced() {
             return Err(MidgeError::Fenced("WAL requires recovery".into()));
         }
+        // The deletes must settle before the handoff, and reading a large file
+        // back could take longer than the handoff has.
+        self.actors
+            .gc_actor
+            .limit_read_backs(std::time::Duration::ZERO);
         if self.handoff_work_pending() {
             return Err(MidgeError::Busy(
                 "writer handoff is waiting for admitted work".into(),
@@ -395,6 +400,10 @@ impl EventLoop {
         // Join them before the event loop exits; Engine releases its lease
         // only after this runtime has quiesced.
         trace_shutdown_phase("sst-gc-worker-join", join_deadline, || {
+            if let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage {
+                let budget = storage.storage_io_timeout();
+                self.actors.gc_actor.limit_read_backs(budget);
+            }
             self.actors.gc_actor.shutdown_workers();
         });
         trace_shutdown_phase("wal-preflight-worker-join", join_deadline, || {

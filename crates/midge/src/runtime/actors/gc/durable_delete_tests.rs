@@ -281,7 +281,10 @@ fn should_recheck_pending_cuts_inside_physical_retired_sst_worker() {
         &storage,
         &fixture.state.fs,
         &fixture.file,
-        &fixture.publication_lock,
+        &SstDeleteWorkerState {
+            publication_lock: fixture.publication_lock.clone(),
+            ..SstDeleteWorkerState::default()
+        },
     );
 
     // Assert: the final worker-owned check prevents both physical effects.
@@ -487,4 +490,188 @@ fn should_defer_retired_identity_tail_when_delete_batch_exceeds_eight() {
     actor.shutdown_workers();
     actor.retry_pending(&mut fixture.state, Some(Arc::clone(&fixture.storage)));
     assert!(fixture.state.manifest.retired_ssts.is_empty());
+}
+
+/// A store that runs `before_read` ahead of each ranged read.
+struct ObservedReads<F> {
+    inner: Arc<CloudStorage>,
+    before_read: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> cntryl_midge_storage::StorageBackend for ObservedReads<F> {
+    cntryl_midge_storage::forward_storage_backend!(inner;
+        submit_range_head_request,
+        submit_metadata_read_request,
+        submit_head_request,
+        submit_write_request,
+        submit_delete_request,
+    );
+
+    fn submit_range_read_request(
+        &self,
+        request: cntryl_midge_storage::StorageRequest,
+        range: std::ops::Range<u64>,
+        callback: cntryl_midge_storage::RangeReadCallback,
+    ) {
+        (self.before_read)();
+        self.inner
+            .submit_range_read_request(request, range, callback);
+    }
+}
+
+impl Fixture {
+    const LARGE_FILE_READS: usize = 16;
+
+    /// Retire a file that takes sixteen ranged reads instead of the small one.
+    /// Each request to the returned store has 400 ms.
+    fn retire_large_file(
+        &mut self,
+        before_read: impl Fn() + Send + Sync + 'static,
+    ) -> (FileMeta, Arc<cntryl_midge_storage::HybridStorage>) {
+        let body = vec![7_u8; Self::LARGE_FILE_READS * 256 * 1024];
+        let mut file = self.file.clone();
+        file.name = cntryl_midge_core::cloud_layout::file_name(0, 1, 30);
+        file.sst_seq = 30;
+        file.size_bytes = body.len() as u64;
+        file.content_crc32c = Some(crc32c::crc32c(&body));
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+        BlockingCloud::new(&self.cloud, &deadline)
+            .put_with_headers(
+                &cntryl_midge_core::cloud_layout::object_key(&file.name),
+                body,
+                Vec::new(),
+            )
+            .unwrap();
+        let retired = &mut self.state.manifest.test_mut().retired_ssts;
+        retired.clear();
+        retired.insert(file.name.clone(), file.clone());
+        let storage = cntryl_midge_storage::HybridStorage::with_policy_event_sender_and_limits(
+            Arc::new(ObservedReads {
+                inner: Arc::clone(&self.cloud),
+                before_read,
+            }),
+            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+            None,
+            cntryl_midge_storage::hybrid::backend::HybridQueueLimits {
+                callback_timeout: Duration::from_millis(400),
+                ..Default::default()
+            },
+        );
+        (file, Arc::new(storage))
+    }
+
+    fn remote_exists(&self, file: &FileMeta) -> bool {
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+        BlockingCloud::new(&self.cloud, &deadline)
+            .get_optional(&cntryl_midge_core::cloud_layout::object_key(&file.name))
+            .unwrap()
+            .is_some()
+    }
+}
+
+#[test]
+fn should_finish_deleting_a_large_retired_file_when_every_store_request_is_in_time() {
+    // Arrange: sixteen ranged reads of 50 ms, and 400 ms for each request.
+    let mut fixture = Fixture::new();
+    let (file, storage) =
+        fixture.retire_large_file(|| std::thread::sleep(Duration::from_millis(50)));
+    let state = &mut fixture.state;
+    let mut actor = GcActor::new();
+
+    // Act: the first attempt and five retries.
+    actor.delete_ssts(
+        state,
+        std::slice::from_ref(&file.name),
+        Some(Arc::clone(&storage)),
+    );
+    actor.shutdown_workers();
+    for _ in 0..5 {
+        actor.failed_delete_retry.mark_due();
+        actor.retry_failed_cloud_deletes_if_due(state, Some(Arc::clone(&storage)));
+        actor.shutdown_workers();
+    }
+
+    // Assert
+    assert!(
+        !fixture.remote_exists(&file),
+        "six attempts never deleted the file: {}",
+        actor.describe_pending_deletes()
+    );
+}
+
+#[test]
+fn should_keep_a_retired_file_when_a_capture_starts_during_its_read_back() {
+    // Arrange: the first ranged read finds the event loop at a capture.
+    let mut fixture = Fixture::new();
+    let lock = fixture.publication_lock.clone();
+    let fs = Arc::clone(&fixture.state.fs);
+    let captured = Arc::new(parking_lot::Mutex::new(None));
+    let slot = Arc::clone(&captured);
+    let (file, storage) = fixture.retire_large_file(move || {
+        slot.lock().get_or_insert_with(|| {
+            lock.capture_control_cut(
+                &fs,
+                1,
+                &OperationDeadline::from_budget(Duration::from_secs(5)),
+            )
+        });
+    });
+    let mut actor = GcActor::new();
+    actor.set_metadata_publication_lock(fixture.publication_lock.clone());
+
+    // Act
+    actor.delete_ssts(
+        &mut fixture.state,
+        std::slice::from_ref(&file.name),
+        Some(Arc::clone(&storage)),
+    );
+    actor.shutdown_workers();
+
+    // Assert: the capture did not have to wait, and the file it may name stays.
+    let cut = captured.lock().take().expect("the read-back ran");
+    assert!(cut.is_ok(), "the read-back holds the lock: {:?}", cut.err());
+    assert!(fixture.remote_exists(&file));
+    assert_eq!(*actor.failed_cloud_deletes.lock(), [file.name]);
+}
+
+#[test]
+fn should_continue_the_deletion_later_when_a_handoff_stops_its_read_back() {
+    // Arrange: a large file whose first ranged read is held.
+    let mut fixture = Fixture::new();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let (entered_tx, entered) = crossbeam::channel::bounded(1);
+    let (release, released) = crossbeam::channel::bounded::<()>(1);
+    let (file, storage) = fixture.retire_large_file(move || {
+        if count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+            entered_tx.send(()).unwrap();
+            released.recv().unwrap();
+        }
+    });
+    let mut actor = GcActor::new();
+    actor.delete_ssts(
+        &mut fixture.state,
+        std::slice::from_ref(&file.name),
+        Some(Arc::clone(&storage)),
+    );
+    entered.recv().unwrap();
+
+    // Act
+    actor.limit_read_backs(Duration::ZERO);
+    release.send(()).unwrap();
+    actor.shutdown_workers();
+    let reads_before_the_stop = reads.load(std::sync::atomic::Ordering::Acquire);
+    let kept = fixture.remote_exists(&file);
+    actor.failed_delete_retry.mark_due();
+    actor.retry_failed_cloud_deletes_if_due(&mut fixture.state, Some(storage));
+    actor.shutdown_workers();
+
+    // Assert: the retry read only what was missing.
+    assert_eq!(reads_before_the_stop, 1);
+    assert!(kept, "an unverified file was deleted");
+    assert!(!fixture.remote_exists(&file));
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::Acquire),
+        Fixture::LARGE_FILE_READS
+    );
 }

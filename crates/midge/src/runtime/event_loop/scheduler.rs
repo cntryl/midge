@@ -43,7 +43,9 @@ impl EventLoop {
         if self.has_ready_reserved_compaction() || self.committed_ddl_mirror_is_ready() {
             return true;
         }
-        if self.flush_mirror_retry_timeout() == Some(Duration::ZERO) {
+        if self.flush_mirror_retry_timeout() == Some(Duration::ZERO)
+            || self.waiting_mirror_timeout() == Some(Duration::ZERO)
+        {
             return true;
         }
         if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO) {
@@ -192,6 +194,7 @@ impl EventLoop {
             self.floor_deadline_timeout(),
             self.retry_deadlines().min(),
             self.flush_mirror_retry_timeout(),
+            self.waiting_mirror_timeout(),
             self.actors
                 .cloud_coordinator
                 .hybrid_storage

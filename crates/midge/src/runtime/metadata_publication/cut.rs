@@ -393,15 +393,16 @@ impl MetadataPublicationLock {
     /// Capture and admission share the same local lock as reclamation. Remote
     /// publication never holds this lock. Intent and checkpoint writers share
     /// the manifest writer lock, making all four files one exact local cut.
+    ///
+    /// This never waits for the publication lock. When another owner has it,
+    /// the error is one that `capture_admission_retryable` accepts.
     pub(crate) fn capture_control_cut(
         &self,
         fs: &Arc<dyn Fs>,
         epoch: u64,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Arc<CapturedMetadataCut>> {
-        let _local = self.lock_for(deadline.remaining()).ok_or_else(|| {
-            MidgeError::Timeout("metadata cut capture waits for local turn".into())
-        })?;
+        let _local = self.lock_for_capture()?;
         self.release_superseded_cuts();
         if cntryl_midge_durability::metadata::format::is_format_10(fs.as_ref())? {
             let captured = crate::runtime::hybrid_persistence::capture_selected_format10_closure(

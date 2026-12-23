@@ -299,3 +299,33 @@ fn should_keep_an_older_cut_when_its_publication_still_owns_it() {
     assert_eq!(abandoned, Some(3));
     assert_eq!(pending, vec![running.cut_ordinal(), 3]);
 }
+
+#[test]
+fn should_refuse_a_capture_at_once_when_reclamation_holds_the_publication_lock() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let fs = cntryl_midge_core::io::real::test_root(directory.path());
+    cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, directory.path())
+        .unwrap();
+    ManifestPersistence::save_with_fs(&fs, &Manifest::default()).unwrap();
+    let lock = MetadataPublicationLock::default();
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(20));
+    let reclamation = lock.lock();
+
+    // Act
+    let refused = lock.capture_control_cut(&fs, 1, &deadline).err();
+    let budget_left = !deadline.is_expired();
+    let waits = lock.capture_waits();
+    drop(reclamation);
+    let admitted = lock.capture_control_cut(&fs, 1, &deadline);
+
+    // Assert: the event loop went on, and its next attempt has priority.
+    assert!(budget_left, "the capture waited for the lock");
+    assert!(
+        refused.is_some_and(|error| lock.capture_admission_retryable(&error)),
+        "the caller cannot tell that it may try again"
+    );
+    assert!(waits);
+    assert!(admitted.is_ok());
+    assert!(!lock.capture_waits());
+}
