@@ -130,11 +130,14 @@ fn complete_compaction_publication(el: &mut EventLoop) {
 }
 
 fn complete_flush(el: &mut EventLoop) {
+    // Each phase reports by its own deadline, so waiting for longer than that
+    // can only mean that a completion was lost.
+    let limit = el.routing.runtime_response_timeout * 2;
     for phase in ["build", "publish", "manifest mirror", "intent clear"] {
         let completion = el
             .pipeline
             .flush_worker_result_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(limit)
             .unwrap_or_else(|error| panic!("flush {phase}: {error}"));
         el.handle_flush_worker_result(completion);
     }

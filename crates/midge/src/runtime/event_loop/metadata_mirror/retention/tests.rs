@@ -263,7 +263,7 @@ impl AbandonedCut {
     }
 
     /// One retry of the first-use file-name reservation, run to its end. Only
-    /// the one-second wait between two retries is skipped.
+    /// the wait between two retries is skipped.
     fn retry_name_reservation(&mut self) -> MidgeResult<()> {
         self.event_loop.state.sst_names.prefetch_retry_at = None;
         self.event_loop.background_progress(None);
@@ -437,6 +437,49 @@ fn should_back_off_when_an_abandoned_cut_cannot_be_published() -> MidgeResult<()
     for ((at_most, at_least), expected) in waits.iter().zip(expected) {
         assert!(
             *at_most <= expected && expected <= *at_least,
+            "expected {expected:?} within {waits:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn should_back_off_when_idle_name_reservations_keep_failing() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
+    // Arrange
+    let mut fixture = AbandonedCut::new()?;
+    let reserve = |fixture: &mut AbandonedCut| -> MidgeResult<Option<(Duration, Duration)>> {
+        // An empty reservation makes the first-use step due again.
+        let names = &mut fixture.event_loop.state.sst_names;
+        names.reserved_through.clear();
+        names.prefetch_retry_at = None;
+        let before = Instant::now();
+        fixture.event_loop.prefetch_flush_sst_names_if_due();
+        fixture
+            .event_loop
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
+        let retry_at = fixture.event_loop.state.sst_names.prefetch_retry_at;
+        Ok(retry_at.map(|at| (at - Instant::now(), at - before)))
+    };
+
+    // Act: a long outage, a recovery, and another outage.
+    fixture.down.store(true, Ordering::Release);
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        waits.push(reserve(&mut fixture)?);
+    }
+    fixture.down.store(false, Ordering::Release);
+    let recovered = reserve(&mut fixture)?;
+    fixture.down.store(true, Ordering::Release);
+    waits.push(reserve(&mut fixture)?);
+
+    // Assert: each exact delay lies between the two measurements around it.
+    assert_eq!(recovered, None);
+    let expected = [1, 2, 4, 8, 16, 30, 30, 1].map(Duration::from_secs);
+    for (wait, expected) in waits.iter().zip(expected) {
+        let (at_most, at_least) = wait.expect("a failed reservation is retried");
+        assert!(
+            at_most <= expected && expected <= at_least,
             "expected {expected:?} within {waits:?}"
         );
     }

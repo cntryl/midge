@@ -199,7 +199,10 @@ impl ColumnFamilyState {
 pub(crate) struct SstNameAllocation {
     pub(crate) cursor: HashMap<cntryl_midge_core::types::ColumnFamilyId, u64>,
     pub(crate) reserved_through: HashMap<cntryl_midge_core::types::ColumnFamilyId, u64>,
+    /// When the idle reservation may run again after a failure.
     pub(crate) prefetch_retry_at: Option<std::time::Instant>,
+    /// Wait after the next failure. Zero until a reservation fails.
+    prefetch_delay: std::time::Duration,
     /// Captured from recovered authority before this session reserves any
     /// output name. Never derive orphan eligibility from the moving counter.
     pub(crate) startup_floor: HashMap<cntryl_midge_core::types::ColumnFamilyId, u64>,
@@ -207,6 +210,25 @@ pub(crate) struct SstNameAllocation {
 }
 
 impl SstNameAllocation {
+    const FIRST_PREFETCH_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+    const LAST_PREFETCH_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A failed attempt can leave an unreferenced metadata object behind, so
+    /// the wait doubles with each one. Flushes and compactions reserve their
+    /// names themselves and do not wait for this.
+    pub(crate) fn reservation_failed(&mut self) {
+        let delay = self
+            .prefetch_delay
+            .clamp(Self::FIRST_PREFETCH_DELAY, Self::LAST_PREFETCH_DELAY);
+        self.prefetch_retry_at = Some(std::time::Instant::now() + delay);
+        self.prefetch_delay = delay.saturating_mul(2);
+    }
+
+    pub(crate) fn reservation_succeeded(&mut self) {
+        self.prefetch_retry_at = None;
+        self.prefetch_delay = std::time::Duration::ZERO;
+    }
+
     fn recovered(manifest: &Manifest) -> Self {
         Self {
             startup_floor: manifest.next_sst_seqs.clone(),

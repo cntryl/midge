@@ -172,8 +172,7 @@ impl EventLoop {
         let result =
             self.begin_sst_name_reservation(cf_id, bound.max(cursor), None, Origin::Administration);
         if let Err(error) = result {
-            self.state.sst_names.prefetch_retry_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            self.state.sst_names.reservation_failed();
             tracing::debug!(%error, cf_id, "SST name prefetch retained for retry");
         } else {
             self.state.sst_names.prefetch_retry_at = None;

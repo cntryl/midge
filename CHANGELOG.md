@@ -28,6 +28,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   now release the slots of publications that can no longer complete, and a
   database that is already blocked recovers. FORMAT 9, the default, was not
   affected (#1306).
+- An idle engine no longer publishes a full copy of its metadata every second
+  while the cloud store refuses it. The wait between two attempts to reserve
+  SST file names now doubles from 1 second up to 30. Flushes and compactions
+  reserve their own names and are not delayed (#1307).
 - A `wait_cloud_durable` timeout that expires while the WAL segment is being
   sealed no longer stops the writer. The seal runs under
   `runtime_response_timeout`, whatever the caller's timeout, so the wait returns
