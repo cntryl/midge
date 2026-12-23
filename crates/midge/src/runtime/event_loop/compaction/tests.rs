@@ -680,9 +680,12 @@ fn should_account_resident_outputs_when_compaction_publication_retains_inputs() 
     Ok(())
 }
 
-struct NewerHolderLeaderStore;
+/// Names a newer holder as soon as `moved` is set.
+struct MovingLeaderStore {
+    moved: Arc<std::sync::atomic::AtomicBool>,
+}
 
-impl cntryl_midge_durability::lease::LeaderStore for NewerHolderLeaderStore {
+impl cntryl_midge_durability::lease::LeaderStore for MovingLeaderStore {
     fn acquire_leadership(
         &self,
         _holder_id: &str,
@@ -701,18 +704,32 @@ impl cntryl_midge_durability::lease::LeaderStore for NewerHolderLeaderStore {
         Option<cntryl_midge_durability::lease::LeaderRecord>,
         cntryl_midge_durability::lease::LeaseError,
     > {
+        let moved = self.moved.load(std::sync::atomic::Ordering::SeqCst);
         Ok(Some(cntryl_midge_durability::lease::LeaderRecord {
-            epoch: 2,
-            holder_id: "new-writer".to_string(),
+            epoch: if moved { 2 } else { 1 },
+            holder_id: if moved { "new-writer" } else { "old-writer" }.to_string(),
             acquired_at: "test".to_string(),
         }))
     }
 }
 
 fn stale_writer_event_loop(directory: &tempfile::TempDir) -> MidgeResult<EventLoop> {
+    writer_event_loop(
+        directory,
+        &Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+}
+
+/// A writer that loses its lease to a newer holder once `moved` is set.
+fn writer_event_loop(
+    directory: &tempfile::TempDir,
+    moved: &Arc<std::sync::atomic::AtomicBool>,
+) -> MidgeResult<EventLoop> {
     let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
     let leader_store: Arc<dyn cntryl_midge_durability::lease::LeaderStore> =
-        Arc::new(NewerHolderLeaderStore);
+        Arc::new(MovingLeaderStore {
+            moved: Arc::clone(moved),
+        });
     let config = crate::runtime::RuntimeConfig {
         writer_epoch: 1,
         lease_healthy: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
@@ -729,12 +746,8 @@ fn stale_writer_event_loop(directory: &tempfile::TempDir) -> MidgeResult<EventLo
     )
 }
 
-#[test]
-fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder() -> MidgeResult<()>
-{
-    // Arrange
-    let directory = tempfile::tempdir()?;
-    let mut event_loop = stale_writer_event_loop(&directory)?;
+/// Prepares a compaction of `input.sst` without outputs for publication.
+fn prepare_input_removal(event_loop: &mut EventLoop) -> MidgeResult<String> {
     let input = "input.sst".to_string();
     event_loop
         .state
@@ -753,8 +766,56 @@ fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder(
         .actors
         .compaction_actor
         .prepare_for_completion_test(&mut event_loop.state, std::slice::from_ref(&input))?;
+    Ok(input)
+}
+
+#[test]
+fn should_write_no_compaction_intent_when_writer_lease_already_moved() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let mut event_loop = stale_writer_event_loop(&directory)?;
+    let input = prepare_input_removal(&mut event_loop)?;
+    let intent_path = directory
+        .path()
+        .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
+    let before = std::fs::read(&intent_path).ok();
 
     // Act
+    let started = CompactionCoordinator::start_publication(
+        &mut event_loop,
+        7_328,
+        std::slice::from_ref(&input),
+        &[],
+        0,
+        1,
+    );
+
+    // Assert
+    assert!(matches!(started, Err(MidgeError::Fenced(_))), "{started:?}");
+    assert_eq!(
+        std::fs::read(&intent_path).ok(),
+        before,
+        "a stale writer must not write to the intent log of the new holder"
+    );
+    assert!(
+        event_loop.authority.compaction_fence.is_degraded(),
+        "a stale writer must not start another compaction"
+    );
+    let files = &event_loop.state.manifest.files;
+    assert!(files.iter().any(|file| file.name == input));
+    Ok(())
+}
+
+#[test]
+fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut event_loop = writer_event_loop(&directory, &moved)?;
+    let input = prepare_input_removal(&mut event_loop)?;
+
+    // Act: the lease moves right after the intent became durable.
     CompactionCoordinator::start_publication(
         &mut event_loop,
         7_329,
@@ -763,6 +824,7 @@ fn should_reject_compaction_publication_when_writer_lease_moved_to_newer_holder(
         0,
         1,
     )?;
+    moved.store(true, std::sync::atomic::Ordering::SeqCst);
     CompactionCoordinator::drain_inline_publish_worker(&mut event_loop);
 
     // Assert

@@ -861,6 +861,10 @@ impl CompactionCoordinator {
             }
             Err(error) => {
                 Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
+                if crate::runtime::actors::wal::WalActor::is_authority_failure(&error) {
+                    // The lease is gone, so no later attempt can publish.
+                    event_loop.authority.compaction_fence.degrade();
+                }
                 event_loop
                     .publication
                     .publication_gate
