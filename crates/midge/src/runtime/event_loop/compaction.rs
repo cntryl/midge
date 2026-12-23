@@ -838,14 +838,15 @@ impl CompactionCoordinator {
         // Outputs rejected before any intent names them are unreferenced and
         // safe to delete. Once intent persistence is attempted, retain them:
         // startup reconciles the residue against whatever reached disk.
-        let (output_generation, outputs, added) = match Self::validate_publication_start(
+        let (mut pending, publication_owner) = match Self::prepare_publication(
             event_loop,
+            request_id,
             input_ssts,
             output_ssts,
             cf_id,
             target_level,
         ) {
-            Ok(validated) => validated,
+            Ok(prepared) => prepared,
             Err(error) => {
                 if !event_loop.actors.compaction_actor.active_trivial_move() {
                     event_loop.actors.gc_actor.delete_ssts(
@@ -857,6 +858,55 @@ impl CompactionCoordinator {
                 return Err(error);
             }
         };
+        match Self::record_start_intent(event_loop, &pending.token, &pending.added) {
+            Ok((move_sources, superseded_outputs)) => {
+                pending.move_sources = move_sources;
+                pending.superseded_outputs = superseded_outputs;
+            }
+            Err(error) => {
+                Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
+                event_loop
+                    .publication
+                    .publication_gate
+                    .release(&publication_owner);
+                return Err(error);
+            }
+        }
+        if let Err(error) = event_loop.publication.compaction_publication.install(
+            &event_loop.publication.publication_gate,
+            publication_owner.clone(),
+            pending,
+        ) {
+            Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
+            event_loop
+                .publication
+                .publication_gate
+                .release(&publication_owner);
+            return Err(error);
+        }
+        Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+    }
+
+    /// Everything a publication needs before its intent is recorded. An error
+    /// means that nothing names the outputs yet.
+    fn prepare_publication(
+        event_loop: &mut EventLoop,
+        request_id: u64,
+        input_ssts: &[String],
+        output_ssts: &[String],
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        target_level: u32,
+    ) -> MidgeResult<(
+        PendingCompactionPublication,
+        crate::runtime::event_loop::coordination::ManifestPublicationOwner,
+    )> {
+        let (output_generation, outputs, added) = Self::validate_publication_start(
+            event_loop,
+            input_ssts,
+            output_ssts,
+            cf_id,
+            target_level,
+        )?;
         let manual_deadline = event_loop
             .actors
             .compaction_actor
@@ -890,44 +940,20 @@ impl CompactionCoordinator {
                 "manifest publication is already in progress".to_string(),
             ));
         }
-        let (move_sources, superseded_outputs) =
-            match Self::record_start_intent(event_loop, &token, &added) {
-                Ok(recorded) => recorded,
-                Err(error) => {
-                    Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
-                    event_loop
-                        .publication
-                        .publication_gate
-                        .release(&publication_owner);
-                    return Err(error);
-                }
-            };
         let pending = PendingCompactionPublication {
             capture_retry: None,
             phase_retry: PhaseRetry::default(),
             #[cfg(feature = "otel")]
             span: event_loop.actors.compaction_actor.active_span().cloned(),
-            move_sources,
+            move_sources: Vec::new(),
             manual_deadline,
             token,
             outputs,
             added,
-            superseded_outputs,
+            superseded_outputs: Vec::new(),
             expected_phase: CompactionPublishPhase::OutputDurable,
         };
-        if let Err(error) = event_loop.publication.compaction_publication.install(
-            &event_loop.publication.publication_gate,
-            publication_owner.clone(),
-            pending,
-        ) {
-            Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
-            event_loop
-                .publication
-                .publication_gate
-                .release(&publication_owner);
-            return Err(error);
-        }
-        Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+        Ok((pending, publication_owner))
     }
 
     /// A failed intent append can still have reached the journal. Keep the

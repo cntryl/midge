@@ -30,6 +30,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   manifest upload whose object is missing now reports the store's failure
   instead of `Corruption`, and the text of a `Fenced` error no longer always
   says that the writer epoch is stale (#1315).
+- A `compact_all` that times out just before its result is published now deletes
+  the files it had written. Before, they stayed on disk and in the store until
+  the database was reopened (#1322).
 - A queued flush that cannot reserve its file name during a cloud outage no
   longer uploads a full copy of the metadata every second. The wait between
   tries now doubles from 1 second to 10 seconds, and is shared by all column
