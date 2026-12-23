@@ -2963,6 +2963,92 @@ fn should_keep_drop_deferred_when_compaction_notification_precedes_owned_ticket(
     verify_deferred_drop_order(true);
 }
 
+#[test]
+fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
+    // Arrange: two families hold overlapping L0 files; a third one is empty.
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    event_loop
+        .actors
+        .compaction_actor
+        .configure_concurrency(1)
+        .expect("one compaction worker");
+    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    event_loop.state.set_compaction_enabled(false);
+    let busy =
+        ["first", "second"].map(|name| create_event_loop_test_column_family(&mut event_loop, name));
+    let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
+    for cf_id in busy {
+        for sequence in 1..=2 {
+            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, sequence);
+            let bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
+            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
+                .expect("write input SST");
+            add_event_loop_test_sst_metadata(
+                &mut event_loop,
+                name,
+                0,
+                cf_id,
+                &bytes,
+                (b"key", b"key"),
+                sequence,
+            );
+        }
+    }
+    let l0_files = |event_loop: &EventLoop| {
+        event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .filter(|file| file.level == 0)
+            .map(|file| file.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let compact = register_event_loop_test_response(&event_loop, 8_301, "CompactAll");
+    let dropped = register_event_loop_test_response(&event_loop, 8_302, "TestRequest");
+    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
+    event_loop.handle_runtime_msg(RuntimeMsg::CompactAll { request_id: 8_301 }, &msg_rx);
+    event_loop.handle_runtime_msg(
+        RuntimeMsg::ManifestDropColumnFamily {
+            request_id: 8_302,
+            cf_id: victim,
+            discard_unflushed: false,
+        },
+        &msg_rx,
+    );
+    assert_one_deferred_publication_message(&event_loop);
+
+    // Act: run the loop's own steps until compact_all is answered.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while compact.is_empty() && Instant::now() < deadline {
+        if let Ok(message) = worker_rx.try_recv() {
+            event_loop.handle_runtime_msg(message, &msg_rx);
+        } else {
+            event_loop.restore_publication_deferred_message();
+            if event_loop.process_pending_message(&msg_rx).is_none() {
+                event_loop.run_request_fairness_slot();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    // Assert
+    let response = compact.try_recv().expect("compact_all response");
+    let remaining = l0_files(&event_loop);
+    assert!(
+        matches!(response, RuntimeResponse::Ok { .. }),
+        "{response:?}"
+    );
+    assert!(
+        remaining.is_empty(),
+        "compact_all reported success with L0 files left: {remaining:?}; drop answered: {}",
+        !dropped.is_empty()
+    );
+    let dropped = dropped.try_recv().expect("the drop went first");
+    assert!(matches!(dropped, RuntimeResponse::Ok { .. }), "{dropped:?}");
+}
+
 /// Retry time that does not pass.
 struct StoppedRetryClock(Instant);
 

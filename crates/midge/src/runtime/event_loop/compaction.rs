@@ -2184,17 +2184,20 @@ impl CompactionCoordinator {
         }
 
         let mut emergent_scheduled = false;
-        // Publication-deferred work (notably CF drops) has already waited for
-        // this authority switch. Let the run loop restore it before taking the
-        // global compaction slot again, otherwise steady compaction debt can
-        // starve destructive DDL indefinitely.
-        if allow_emergent_followup
-            && Self::has_manual_compaction_waiters(event_loop)
-            && event_loop
+        if allow_emergent_followup && Self::has_manual_compaction_waiters(event_loop) {
+            // Publication-deferred work (notably CF drops) has already waited
+            // for this authority switch. Let the run loop restore it before
+            // taking the global compaction slot again, otherwise steady
+            // compaction debt can starve destructive DDL indefinitely. The
+            // callers keep waiting for the rest of their work, which
+            // `resume_manual_compaction_if_ready` picks up after it.
+            if !event_loop
                 .publication
                 .publication_gate
                 .deferred_messages_is_empty()
-        {
+            {
+                return;
+            }
             loop {
                 let plan = match event_loop
                     .actors
@@ -2235,6 +2238,42 @@ impl CompactionCoordinator {
                 pending.len()
             );
         }
+    }
+
+    /// Whether a local `compact_all` that left its turn to a deferred message
+    /// can go on. Nothing runs for its caller, and no completion would resume
+    /// it. A cloud database continues in its fair maintenance turns instead.
+    ///
+    /// A publication releases the compute slot when the manifest is installed,
+    /// and the gate while a phase is out with the publisher. Neither shows that
+    /// it is settled, so ask for the publication itself.
+    pub(super) fn manual_compaction_ready_to_resume(event_loop: &EventLoop) -> bool {
+        !event_loop.state.pending_compaction_waits.is_empty()
+            && !event_loop.shutdown.shutting_down
+            && !event_loop.cloud_maintenance_enabled()
+            && !event_loop.cloud_maintenance_control_blocked()
+            && !event_loop.compaction_compute_owned()
+            && !event_loop.publication.compaction_publication.is_active()
+            && event_loop.publication.deferred_compaction_result.is_none()
+            && event_loop
+                .actors
+                .cloud_coordinator
+                .metadata_mirror
+                .pending_compactions
+                .is_empty()
+    }
+
+    /// Start the rest of that work, or answer the callers if none is left.
+    pub(super) fn resume_manual_compaction_if_ready(event_loop: &mut EventLoop) {
+        if !Self::manual_compaction_ready_to_resume(event_loop) {
+            return;
+        }
+        // The deferred message may have changed what a new request is checked for.
+        if let Err(error) = Self::validate_manual_compaction_request(event_loop) {
+            Self::fail_pending_compaction_waits(event_loop, &error);
+            return;
+        }
+        Self::complete_pending_waits(event_loop, true, None);
     }
 
     pub(super) fn has_manual_compaction_waiters(event_loop: &EventLoop) -> bool {

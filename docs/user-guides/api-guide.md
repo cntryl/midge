@@ -155,7 +155,9 @@ caller timeout remains outcome-ambiguous.
 
 Explicit `compact_all()` work shares one caller deadline across queueing,
 filename reservation, compute, output uploads, and all publication phases and
-column families. Expiry returns `MidgeError::Timeout` and refuses new publication
+column families. A column-family drop that waits for a running compaction goes
+first; the call then continues, and it returns success only when no work is
+left. Expiry returns `MidgeError::Timeout` and refuses new publication
 work for that caller. Compute observes expiry at its safe stop points.
 Accepted workers retain their inputs, payloads, reservations, and
 lease until safe settlement; an uncertain remote publication keeps both data

@@ -612,6 +612,57 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
 }
 
 #[test]
+fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_gate(
+) -> MidgeResult<()> {
+    // Arrange: the new manifest is installed, so the compute slot is free, and
+    // the last publication phase is out with the publisher, so the gate is too.
+    let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
+    fixture.file(0, 1, b"key", b"old", 1)?;
+    fixture.file(0, 2, b"key", b"new", 2)?;
+    fixture.persist()?;
+    let event_loop = &mut fixture.event_loop;
+    event_loop.routing.runtime_response_timeout = HANG_LIMIT;
+    let request_id = 91_714;
+    let response =
+        event_loop
+            .routing
+            .router
+            .register_at_for_test(request_id, "CompactAll", Instant::now());
+    CompactionCoordinator::compact_all(event_loop, request_id);
+    let deadline = Instant::now() + HANG_LIMIT;
+    while event_loop
+        .publication
+        .compaction_publication
+        .get()
+        .is_none_or(|pending| pending.expected_phase != CompactionPublishPhase::IntentCleared)
+    {
+        assert!(Instant::now() < deadline, "the last phase must start");
+        event_loop.reap_compaction_compute_results();
+        let phase = event_loop
+            .publication
+            .compaction_publish_result_rx
+            .try_recv();
+        if let Ok(completion) = phase {
+            CompactionCoordinator::handle_publication_completion(event_loop, completion);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!event_loop.compaction_compute_owned());
+    assert!(!event_loop.publication.publication_gate.is_active());
+
+    // Act
+    CompactionCoordinator::resume_manual_compaction_if_ready(event_loop);
+    let early = response.try_recv();
+    fixture.drain();
+
+    // Assert
+    assert!(early.is_err(), "answered before it was settled: {early:?}");
+    let result = response.recv_timeout(HANG_LIMIT).unwrap();
+    assert!(matches!(result, RuntimeResponse::Ok { request_id: id } if id == request_id));
+    fixture.assert_rows(&[(b"key", b"new")])
+}
+
+#[test]
 fn should_reject_conflicting_reserved_span_while_an_independent_job_publishes() -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();

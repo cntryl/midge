@@ -48,7 +48,9 @@ impl EventLoop {
         {
             return true;
         }
-        if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO) {
+        if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO)
+            || CompactionCoordinator::manual_compaction_ready_to_resume(self)
+        {
             return true;
         }
 
@@ -312,6 +314,7 @@ impl EventLoop {
             .retry_failed_cloud_deletes_if_due(&mut self.state, hybrid_storage);
         self.retry_manifest_reclamation_if_due();
         self.drain_auto_flush_memtables();
+        CompactionCoordinator::resume_manual_compaction_if_ready(self);
         self.run_background_compaction_maintenance_if_due();
         self.schedule_metadata_retention_if_due();
         self.prefetch_flush_sst_names_if_due();
