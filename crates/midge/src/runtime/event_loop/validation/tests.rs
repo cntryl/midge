@@ -5,6 +5,7 @@ use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod restarted_payload;
 mod spilled_tests;
 
 /// Only ends a test that hangs.

@@ -1,6 +1,6 @@
 //! Owned spill-source reads on the existing bounded validation worker.
 
-use super::{ValidationCompletion, ValidationTask, MAX_VALIDATION_JOBS};
+use super::{ValidationCompletion, ValidationTask, FAMILY_CAPTURE_BYTES, MAX_VALIDATION_JOBS};
 use crate::runtime::actors::wal::{SpilledValidationInput, SpilledValidationProof};
 use crate::runtime::event_loop::wal::{SpilledTransactionRequest, WalCoordinator};
 use crate::runtime::event_loop::EventLoop;
@@ -230,16 +230,19 @@ fn spill_retained_bytes(
     families: usize,
 ) -> MidgeResult<usize> {
     // The source is moved, never cloned, and retains its transaction-pool
-    // and scratch-disk ownership. Charge the new capture rather than placing
+    // and scratch-disk ownership, including the pool charge for the
+    // assertions of an engine transaction. Charge the new capture rather than placing
     // a second, smaller admission ceiling on an already supported spill.
     let mut bytes = families
-        .checked_mul(512)
+        .checked_mul(FAMILY_CAPTURE_BYTES)
         .ok_or_else(spill_metadata_overflow)?;
-    for assertion in &request.assertions {
-        bytes = bytes
-            .checked_add(512)
-            .and_then(|bytes| bytes.checked_add(assertion.key.len()))
-            .ok_or_else(spill_metadata_overflow)?;
+    if !request.source.owns_assertion_charge() {
+        for assertion in &request.assertions {
+            bytes = bytes
+                .checked_add(512)
+                .and_then(|bytes| bytes.checked_add(assertion.key.len()))
+                .ok_or_else(spill_metadata_overflow)?;
+        }
     }
     for range in ranges {
         bytes = bytes

@@ -1,0 +1,158 @@
+//! A checked commit must not get a smaller size limit from its family's SSTs
+//! than the transaction pool that admitted it.
+
+use super::*;
+
+const LARGE_VALUE: usize = 9 * 1024 * 1024;
+/// Enough entries that 512 bytes for each exceed the 8 MiB check budget.
+const MANY_ENTRIES: u32 = 20_000;
+
+fn open(directory: &std::path::Path, transaction_pool: Option<usize>) -> MidgeResult<Engine> {
+    let mut options =
+        OpenOptions::local(directory).memory_budget(crate::MemoryBudget::Bytes(512 * 1024 * 1024));
+    if let Some(bytes) = transaction_pool {
+        options = options.transaction_memory_pool_size(bytes);
+    }
+    Engine::open(options.build()?)
+}
+
+fn put(engine: &Engine, family: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
+    let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    write.put(key.to_vec(), b"small".to_vec(), None)?;
+    write.commit(WriteOptions::sync())
+}
+
+fn commit(
+    engine: &Engine,
+    family: &ColumnFamilyHandle,
+    fill: impl FnOnce(&mut Transaction) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    fill(&mut write)?;
+    write.commit(WriteOptions::sync())
+}
+
+/// Commit the same transaction to a family without an SST and, twice under
+/// different keys, to one with an SST. No other work runs.
+fn commit_beside_an_sst(
+    transaction_pool: Option<usize>,
+    fill: impl Fn(&mut Transaction, u8) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let directory = tempfile::tempdir()?;
+    let mut engine = open(directory.path(), transaction_pool)?;
+    let empty = engine.create_column_family("without-sst")?;
+    let flushed = engine.create_column_family("with-sst")?;
+    put(&engine, &flushed, b"seed")?;
+    engine.flush_cf(&flushed)?;
+
+    commit(&engine, &empty, |write| fill(write, 1))
+        .expect("the engine accepts this commit when the family has no SST");
+    let first = commit(&engine, &flushed, |write| fill(write, 1));
+    let second = commit(&engine, &flushed, |write| fill(write, 2));
+
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "first: {first:?}; second: {second:?}"
+    );
+    engine.shutdown(Duration::from_secs(20))
+}
+
+fn numbered_key(round: u8, index: u32) -> Vec<u8> {
+    let mut key = vec![b'n', round];
+    key.extend_from_slice(&index.to_be_bytes());
+    key
+}
+
+#[test]
+fn should_commit_large_insert_when_family_has_an_sst() -> MidgeResult<()> {
+    // Arrange
+    let insert =
+        |write: &mut Transaction, round| write.insert(vec![round], vec![7; LARGE_VALUE], None);
+
+    // Act
+    let result = commit_beside_an_sst(None, insert);
+
+    // Assert
+    result
+}
+
+#[test]
+fn should_commit_large_conflict_checked_write_when_family_has_an_sst() -> MidgeResult<()> {
+    // Arrange
+    let checked_put = |write: &mut Transaction, round| {
+        write.set_conflict_policy(ConflictPolicy::AbortOnWriteConflict);
+        write.put(vec![round], vec![7; LARGE_VALUE], None)
+    };
+
+    // Act
+    let result = commit_beside_an_sst(None, checked_put);
+
+    // Assert
+    result
+}
+
+#[test]
+fn should_commit_large_write_with_value_assertion_when_family_has_an_sst() -> MidgeResult<()> {
+    // Arrange
+    let asserted_put = |write: &mut Transaction, round| {
+        write.assert_value(vec![round], None)?;
+        write.put(vec![round], vec![7; LARGE_VALUE], None)
+    };
+
+    // Act
+    let result = commit_beside_an_sst(None, asserted_put);
+
+    // Assert
+    result
+}
+
+#[test]
+fn should_commit_many_small_inserts_when_family_has_an_sst() -> MidgeResult<()> {
+    // Arrange: the count, not the payload, exceeds the check budget.
+    let inserts = |write: &mut Transaction, round| {
+        (0..MANY_ENTRIES)
+            .try_for_each(|index| write.insert(numbered_key(round, index), vec![round], None))
+    };
+
+    // Act
+    let result = commit_beside_an_sst(None, inserts);
+
+    // Assert
+    result
+}
+
+#[test]
+fn should_commit_many_value_assertions_when_family_has_an_sst() -> MidgeResult<()> {
+    // Arrange
+    let assertions = |write: &mut Transaction, round| {
+        (0..MANY_ENTRIES).try_for_each(|index| write.assert_value(numbered_key(round, index), None))
+    };
+
+    // Act
+    let result = commit_beside_an_sst(None, assertions);
+
+    // Assert
+    result
+}
+
+#[test]
+fn should_commit_spilled_write_with_many_value_assertions_when_family_has_an_sst() -> MidgeResult<()>
+{
+    // Arrange: the pool holds the assertions but not the values beside them.
+    let pool = Some(8 * 1024 * 1024);
+    let spilled = |write: &mut Transaction, round| {
+        for index in 0..MANY_ENTRIES {
+            write.assert_value(numbered_key(round, index), None)?;
+        }
+        for index in 0..8 {
+            write.put(vec![round, index], vec![round; 1024 * 1024], None)?;
+        }
+        Ok(())
+    };
+
+    // Act
+    let result = commit_beside_an_sst(pool, spilled);
+
+    // Assert
+    result
+}

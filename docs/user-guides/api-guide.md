@@ -63,6 +63,8 @@ because any entry can start a block after flush or compaction.
 The header occupies 26 bytes, or 34 bytes for keys longer than 65,535 bytes; TTL
 presence does not change its size. For a three-byte key, the maximum value size
 is therefore 67,108,835 bytes. Memory/admission budgets can impose smaller limits.
+A commit that needs a check (`insert`, `ConflictPolicy::AbortOnWriteConflict` or
+`assert_value`) has no smaller limit than one that does not.
 The admission ceiling applies regardless of the selected compression policy.
 `delete_range` applies point-key limits to both endpoints and limits their
 combined encoded range block to 64 MiB, including its 20-byte header. Rejection

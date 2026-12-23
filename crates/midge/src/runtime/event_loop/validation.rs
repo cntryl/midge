@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 const MAX_VALIDATION_JOBS: usize = 16;
+/// Bounds what the pending checks hold on top of their transactions' charges.
 const VALIDATION_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+/// One captured family: its snapshot, source pins and revision.
+const FAMILY_CAPTURE_BYTES: usize = 512;
 
 mod spilled;
 use spilled::SpilledValidationJob;
@@ -251,6 +254,47 @@ fn validation_families(request: &ApplyTransactionRequest) -> impl Iterator<Item 
         .chain(request.assertions.iter().map(|assertion| assertion.cf_id))
 }
 
+fn distinct_validation_families(request: &ApplyTransactionRequest) -> Vec<u32> {
+    let mut families = validation_families(request).collect::<Vec<_>>();
+    families.sort_unstable();
+    families.dedup();
+    families
+}
+
+/// Memory a detached check adds to what its transaction already holds.
+///
+/// The pool charge of an engine transaction moves with the request, so it
+/// covers the payload until the job ends, also when the caller has timed out.
+/// Its overhead per operation and assertion paid for the intent index, which
+/// the commit released, and pays for the proof's entry instead. Charging
+/// either again would refuse a commit that the pool admitted.
+fn resident_retained_bytes(request: &ApplyTransactionRequest) -> usize {
+    let captured = distinct_validation_families(request)
+        .len()
+        .saturating_mul(FAMILY_CAPTURE_BYTES);
+    if request.charge.is_some() {
+        return captured;
+    }
+    let operations = request.ops.iter().fold(captured, |total, op| {
+        let payload = match op {
+            TransactionOp::Put { key, value, .. } => key.len().saturating_add(value.len()),
+            TransactionOp::Delete { key, .. } => key.len(),
+            TransactionOp::DeleteRange {
+                start_key, end_key, ..
+            } => start_key.len().saturating_add(end_key.len()),
+        };
+        total.saturating_add(512).saturating_add(payload)
+    });
+    request
+        .assertions
+        .iter()
+        .fold(operations, |total, assertion| {
+            total
+                .saturating_add(512)
+                .saturating_add(assertion.key.len())
+        })
+}
+
 impl EventLoop {
     fn needs_detached_validation(&self, request: &ApplyTransactionRequest) -> bool {
         validation_families(request).any(|cf_id| {
@@ -323,31 +367,10 @@ impl EventLoop {
                 "detached transaction validation queue is full".into(),
             ));
         }
-        // A timed-out caller can release its transaction while this job still
-        // owns Bytes handles. Charge their payloads through read completion.
-        let metadata_bytes = request
-            .ops
-            .iter()
-            .fold(0usize, |total, op| {
-                let payload = match op {
-                    TransactionOp::Put { key, value, .. } => key.len().saturating_add(value.len()),
-                    TransactionOp::Delete { key, .. } => key.len(),
-                    TransactionOp::DeleteRange {
-                        start_key, end_key, ..
-                    } => start_key.len().saturating_add(end_key.len()),
-                };
-                total.saturating_add(512).saturating_add(payload)
-            })
-            .saturating_add(request.assertions.iter().fold(0usize, |total, assertion| {
-                total
-                    .saturating_add(512)
-                    .saturating_add(assertion.key.len())
-            }));
-        let reservation = self
-            .pipeline
-            .validation
-            .memory
-            .reserve(metadata_bytes, "detached transaction validation")?;
+        let reservation = self.pipeline.validation.memory.reserve(
+            resident_retained_bytes(&request),
+            "detached transaction validation",
+        )?;
         let job = self.capture_validation_job(request, reservation)?;
         self.pipeline
             .validation
@@ -362,9 +385,7 @@ impl EventLoop {
         let applied_sequence = self.state.applied_sequence;
         let registry = Arc::clone(&self.state.snapshot_pins);
         let acquisition = registry.begin_acquisition(applied_sequence);
-        let mut families = validation_families(&request).collect::<Vec<_>>();
-        families.sort_unstable();
-        families.dedup();
+        let families = distinct_validation_families(&request);
         let mut snapshots = HashMap::with_capacity(families.len());
         let mut pins = Vec::with_capacity(families.len());
         let mut revisions = Vec::with_capacity(families.len());

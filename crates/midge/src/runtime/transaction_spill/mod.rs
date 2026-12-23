@@ -685,6 +685,7 @@ impl TransactionWriteSet {
             runs: std::mem::take(&mut self.runs),
             resident: std::mem::take(&mut self.resident),
             _resident_charge: self.resident_charge.take().map(Box::new),
+            assertion_charge: None,
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
         };
         self.resident_from_spill_allowance = false;
@@ -720,10 +721,22 @@ pub(crate) struct TransactionOpSource {
     runs: Vec<SpillRun>,
     resident: Vec<OrdinalOp>,
     _resident_charge: Option<Box<ResourceReservation>>,
+    /// The pool charge for the assertions submitted with this source.
+    assertion_charge: Option<Box<ResourceReservation>>,
     op_count: usize,
 }
 
 impl TransactionOpSource {
+    /// Keep the charge for the commit's assertions as long as the source, so
+    /// a caller that times out does not release it under a pending check.
+    pub(crate) fn own_assertion_charge(&mut self, charge: Option<ResourceReservation>) {
+        self.assertion_charge = charge.map(Box::new);
+    }
+
+    pub(crate) fn owns_assertion_charge(&self) -> bool {
+        self.assertion_charge.is_some()
+    }
+
     /// Proportional ceiling for one streamed pass. Actual allocations below
     /// are reserved individually and Bytes clones retain their own charge.
     /// The range walk keeps only indices on a fixed stack, never ancestor

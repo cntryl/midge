@@ -704,7 +704,7 @@ impl Transaction {
         }
 
         let had_writes = self.has_writes();
-        let key_assertions = self.deduplicated_key_assertions();
+        let key_assertions = self.take_key_assertions();
 
         if !had_writes && key_assertions.is_empty() {
             let durability_started_at = CommitTiming::phase_start(timing.as_ref());
@@ -786,7 +786,8 @@ impl Transaction {
         collect_submit_timing: bool,
     ) -> MidgeResult<u64> {
         if self.write_set.has_spills() {
-            let source = self.write_set.take_source();
+            let mut source = self.write_set.take_source();
+            source.own_assertion_charge(self.assertion_charge.take());
             self.coordinator.submit_spilled_ops(
                 &self.runtime_handle,
                 crate::runtime::SpilledTransactionSubmission {
@@ -875,14 +876,17 @@ impl Transaction {
     /// `validate_assertions`. What the runtime checks is narrower: has this
     /// key's sequence advanced past `start_sequence` since then. See
     /// `KeyAssertion` for why that's the right (ABA-safe) check.
-    fn deduplicated_key_assertions(&self) -> Vec<KeyAssertion> {
+    ///
+    /// The keys move out, so the assertions' pool charge covers one copy.
+    fn take_key_assertions(&mut self) -> Vec<KeyAssertion> {
         let mut seen = std::collections::HashSet::with_capacity(self.assertions.len());
-        self.assertions
-            .iter()
-            .filter(|(key, _)| seen.insert(key.clone()))
-            .map(|(key, _)| KeyAssertion {
+        std::mem::take(&mut self.assertions)
+            .into_iter()
+            .map(|(key, _)| bytes::Bytes::from(key))
+            .filter(|key| seen.insert(key.clone()))
+            .map(|key| KeyAssertion {
                 cf_id: self.cf_id,
-                key: bytes::Bytes::from(key.clone()),
+                key,
             })
             .collect()
     }
