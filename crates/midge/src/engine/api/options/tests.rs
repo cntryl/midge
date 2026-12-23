@@ -1112,3 +1112,50 @@ fn should_accept_accountless_sas_connection_string_when_building_cloud_options()
     // Assert
     assert!(options.is_ok());
 }
+
+#[test]
+fn should_reject_storage_io_timeout_when_providers_cannot_represent_it() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_secs(u64::MAX);
+
+    // Act
+    let built = OpenOptions::cloud_simulated(directory.path(), "bucket", "timeout")
+        .storage_io_timeout(timeout)
+        .build();
+
+    // Assert
+    let opened = built.map(|options| crate::Engine::open(options).map(|_| "opened"));
+    assert!(
+        matches!(opened, Err(MidgeError::InvalidArgument(_))),
+        "build() accepted a timeout that no provider request can carry; open then said {opened:?}"
+    );
+}
+
+#[test]
+fn should_accept_writes_when_storage_io_timeout_is_the_longest_allowed() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let longest = Duration::from_millis(u64::MAX);
+    let build = |timeout| {
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "timeout")
+            .storage_io_timeout(timeout)
+            .build()
+    };
+
+    // Act
+    let too_long = build(longest + Duration::from_nanos(1));
+    let mut engine = crate::Engine::open(build(longest)?)?;
+    let mut tx = engine.begin_tx(0, crate::TransactionMode::ReadWrite)?;
+    tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
+    tx.commit(crate::WriteOptions::cloud_strict())?;
+    engine.shutdown(Duration::from_secs(30))?;
+
+    // Assert
+    assert!(
+        matches!(&too_long, Err(MidgeError::InvalidArgument(message)) if message.contains("storage_io_timeout")),
+        "{:?}",
+        too_long.err()
+    );
+    Ok(())
+}

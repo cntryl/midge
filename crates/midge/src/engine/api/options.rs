@@ -945,6 +945,9 @@ impl OpenOptionsBuilder {
     }
 
     /// Set the maximum wait for append, flush, and sync acknowledgements.
+    ///
+    /// Allowed are 1 millisecond to `u64::MAX` milliseconds, the longest
+    /// deadline a provider request can carry.
     #[must_use]
     pub fn storage_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeouts.storage = timeout;
@@ -1385,11 +1388,15 @@ impl OpenOptionsBuilder {
     }
 
     fn resolve_io_timeouts(&self) -> MidgeResult<IoTimeouts<Duration>> {
+        // Provider requests carry their timeout as whole milliseconds, rounded
+        // up, in 64 bits.
+        const LONGEST: Duration = Duration::from_millis(u64::MAX);
         let storage = self.io_timeouts.storage;
-        if storage < Duration::from_millis(1) {
-            return Err(MidgeError::InvalidArgument(
-                "storage I/O timeout must be at least 1 millisecond".to_string(),
-            ));
+        if !(Duration::from_millis(1)..=LONGEST).contains(&storage) {
+            return Err(MidgeError::InvalidArgument(format!(
+                "storage I/O timeout (storage_io_timeout) must be at least 1 millisecond and at most {} milliseconds, got {storage:?}",
+                u64::MAX
+            )));
         }
         self.validate_open_timeout()?;
         Ok(IoTimeouts {
