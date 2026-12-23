@@ -2051,6 +2051,16 @@ fn add_valid_point_tombstone_manifest_sst_for_test(
     bytes
 }
 
+/// Runs the next cleanup without the wait that follows a failed one.
+fn retry_cleanup_now_for_test(el: &mut EventLoop) {
+    el.actors
+        .cloud_coordinator
+        .cloud_wal
+        .expedite_catalog_retirement_retry();
+    el.prune_cloud_wal_segments_covered_by_manifest();
+    drain_prune_completion_for_test(el);
+}
+
 fn drain_prune_completion_for_test(el: &mut EventLoop) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -3352,8 +3362,7 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
     // initial 100 ms budget is deliberately adversarial and can also expire
     // under parallel test-runner load after the held reply is gone.
     el.routing.runtime_response_timeout = Duration::from_secs(30);
-    el.prune_cloud_wal_segments_covered_by_manifest();
-    drain_prune_completion_for_test(&mut el);
+    retry_cleanup_now_for_test(&mut el);
     assert!(
         !remote_wal_path_for_test(&el, segment_id).exists(),
         "callerless cleanup should finish after provider recovery"
@@ -3516,8 +3525,7 @@ fn verify_catalog_retirement_after_uncertain_prune() -> cntryl_midge_core::commo
         catalog.entry(segment_id).is_none(),
         "the first catalog CAS must have committed before its readback timed out"
     );
-    el.prune_cloud_wal_segments_covered_by_manifest();
-    drain_prune_completion_for_test(&mut el);
+    retry_cleanup_now_for_test(&mut el);
 
     // Assert
     assert!(
@@ -4685,8 +4693,7 @@ fn should_retry_prune_after_preflight_failure_clears_inflight(
     );
 
     write_test_file(body_path, &body_bytes);
-    el.prune_cloud_wal_segments_covered_by_manifest();
-    drain_prune_completion_for_test(&mut el);
+    retry_cleanup_now_for_test(&mut el);
 
     assert!(
         !remote_wal_path_for_test(&el, segment_id).exists(),
@@ -4755,8 +4762,7 @@ fn should_resume_ordered_wal_prune_when_oldest_segment_becomes_verifiable(
         blocked_segment,
     );
     publish_test_flush_frontier(&mut el, blocked_family, blocked_segment);
-    el.prune_cloud_wal_segments_covered_by_manifest();
-    drain_prune_completion_for_test(&mut el);
+    retry_cleanup_now_for_test(&mut el);
 
     // Assert: once the oldest authority is covered, the prefix can drain.
     assert!(!remote_wal_path_for_test(&el, blocked_segment).exists());
@@ -5162,6 +5168,172 @@ fn should_dispatch_deferred_control_before_starting_next_wal_prune(
         "the next maintenance pass owns starting another prune"
     );
     Ok(())
+}
+
+/// A cleanup worker has finished and still owns the gate, and another segment
+/// is ready to be cleaned up.
+fn event_loop_with_finished_cleanup_and_ready_segment(
+) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let storage = el.actors.cloud_coordinator.hybrid_storage.as_ref();
+    storage
+        .unwrap()
+        .enable_ephemeral_sst_cache(64 * 1024 * 1024);
+    seed_cloud_prune_candidate(&mut el, 81, 81);
+    el.state.wal.frontiers.set_cloud_durable_for_test(81);
+    add_valid_manifest_sst_for_test(&mut el, "covered.sst", 81);
+    el.actors.cloud_coordinator.cloud_maintenance.next =
+        super::super::cloud_maintenance::MaintenanceTask::WalRetirement;
+    assert!(el
+        .publication
+        .publication_gate
+        .try_acquire(crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune));
+    let finished = std::thread::spawn(|| {});
+    while !finished.is_finished() {
+        std::thread::yield_now();
+    }
+    el.actors.cloud_coordinator.cloud_wal_prune_worker = Some(finished);
+    Ok(el)
+}
+
+#[test]
+fn should_handle_a_parked_compaction_result_when_wal_cleanup_is_ready_again(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    use crate::runtime::actors::compaction::publication::{
+        CompactionPublicationToken, CompactionPublishCompletion, CompactionPublishPhase,
+    };
+
+    // Arrange
+    let mut el = event_loop_with_finished_cleanup_and_ready_segment()?;
+    el.publication.deferred_compaction_result = Some(CompactionPublishCompletion {
+        token: CompactionPublicationToken {
+            request_id: 8_110,
+            writer_epoch: el.state.writer_epoch,
+            cf_id: 0,
+            target_level: 1,
+            output_generation: 10,
+            input_ssts: vec!["input.sst".into()],
+            output_ssts: vec!["output.sst".into()],
+            started_at: None,
+        },
+        phase: CompactionPublishPhase::IntentCleared,
+        result: Ok(()),
+    });
+
+    // Act: the first pass frees the gate, the second can use it.
+    el.background_progress(None);
+    el.background_progress(None);
+
+    // Assert
+    assert!(
+        el.publication.deferred_compaction_result.is_none(),
+        "the next cleanup must not take the gate before the parked result"
+    );
+    drain_prune_completion_for_test(&mut el);
+    assert!(!el.actors.cloud_coordinator.cloud_wal.acks().contains(81));
+    Ok(())
+}
+
+#[test]
+fn should_wait_before_the_next_wal_cleanup_when_one_failed(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: the committed manifest cannot be read, so cleanup fails.
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    seed_cloud_prune_candidate(&mut el, 81, 81);
+    seed_cloud_prune_candidate(&mut el, 82, 82);
+    el.state.wal.frontiers.set_cloud_durable_for_test(82);
+    add_valid_manifest_sst_for_test(&mut el, "covered.sst", 82);
+    let (body_path, body) = remove_committed_manifest_body_for_test(&el)?;
+    el.prune_cloud_wal_segments_covered_by_manifest();
+    assert!(el.actors.cloud_coordinator.cloud_wal_prune_worker.is_some());
+    drain_prune_completion_for_test(&mut el);
+
+    // Act
+    el.prune_cloud_wal_segments_covered_by_manifest();
+    let started_at_once = el.actors.cloud_coordinator.cloud_wal_prune_worker.is_some();
+    drain_prune_completion_for_test(&mut el);
+    write_test_file(body_path, &body);
+    retry_cleanup_now_for_test(&mut el);
+
+    // Assert
+    assert!(
+        !started_at_once,
+        "a failed cleanup must wait before it retries"
+    );
+    assert!(!el.actors.cloud_coordinator.cloud_wal.acks().contains(81));
+    assert!(!el.actors.cloud_coordinator.cloud_wal.acks().contains(82));
+    Ok(())
+}
+
+#[test]
+fn should_wake_an_idle_engine_when_a_failed_wal_cleanup_is_due(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: two segments fail together in one cleanup.
+    let mut el = event_loop_with_finished_cleanup_and_ready_segment()?;
+    seed_cloud_prune_candidate(&mut el, 82, 82);
+    el.state.wal.frontiers.set_cloud_durable_for_test(82);
+    add_valid_manifest_sst_for_test(&mut el, "newer.sst", 82);
+    el.pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_secs(600));
+    remove_committed_manifest_body_for_test(&el)?;
+    let delay = |el: &EventLoop| {
+        let cloud_wal = &el.actors.cloud_coordinator.cloud_wal;
+        cloud_wal.catalog_retirement_retry.delay()
+    };
+    let first = delay(&el);
+
+    // Act
+    el.background_progress(None);
+    drain_prune_completion_for_test(&mut el);
+    let after_one_attempt = delay(&el);
+    let wake = el.idle_progress_timeout();
+    el.actors
+        .cloud_coordinator
+        .cloud_wal
+        .expedite_catalog_retirement_retry();
+    let wake_when_due = el.idle_progress_timeout();
+    el.background_progress(None);
+    drain_prune_completion_for_test(&mut el);
+
+    // Assert
+    assert_eq!(after_one_attempt, first, "a batch counts as one failure");
+    assert_eq!(
+        delay(&el),
+        first * 2,
+        "a second failed attempt waits longer"
+    );
+    assert!(wake.is_some_and(|wake| wake > Duration::ZERO && wake <= first));
+    assert!(
+        wake_when_due.is_some_and(|wake| wake > Duration::ZERO && wake < first),
+        "a due retry must wake the loop without spinning it"
+    );
+    Ok(())
+}
+
+/// Takes the committed manifest out of the store and returns it.
+fn remove_committed_manifest_body_for_test(
+    el: &EventLoop,
+) -> cntryl_midge_core::common::MidgeResult<(std::path::PathBuf, Vec<u8>)> {
+    let store = el.authority.fencing.leader_store.as_ref().unwrap();
+    let cntryl_midge_durability::lease::CloudMetadataHead::Committed(generation) =
+        store.read_committed_metadata(Duration::from_secs(5))?
+    else {
+        panic!("committed fixture")
+    };
+    let object = generation.objects.first().unwrap();
+    let path = el
+        .state
+        .db_path
+        .join("cloud_store")
+        .join(&object.object_key);
+    let body = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok((path, body))
 }
 
 #[test]

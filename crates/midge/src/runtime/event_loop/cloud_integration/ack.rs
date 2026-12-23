@@ -133,7 +133,7 @@ impl EventLoop {
                 self.actors
                     .cloud_coordinator
                     .cloud_wal
-                    .release_prune(segment_id);
+                    .fail_prune(segment_id);
                 tracing::debug!(
                     segment_id,
                     error = %error,
@@ -381,6 +381,10 @@ impl EventLoop {
             self.fence_wal_transition(&error, Some(segment_id));
             tracing::error!(%error, segment_id, "cloud WAL obligation retirement fenced");
         }
+        self.actors
+            .cloud_coordinator
+            .cloud_wal
+            .reset_catalog_retirement_retry();
         self.pipeline.background_compaction_schedule.mark_due();
         match result {
             cntryl_midge_storage::StorageOutcome::Ok(()) => {

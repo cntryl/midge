@@ -1,6 +1,7 @@
 //! Retire cloud WAL authority using committed shared family frontiers.
 
-use super::super::EventLoop;
+use super::super::compaction::CompactionCoordinator;
+use super::super::{EventLoop, HYBRID_STORAGE_POLL_INTERVAL};
 use crate::runtime::hybrid_persistence::{CloudPersistence, SharedMetadataSnapshot};
 
 // Bound each catalog retirement turn so maintenance yields to foreground work.
@@ -62,6 +63,38 @@ impl EventLoop {
             || self.actors.flush_actor.is_inflight()
     }
 
+    /// Whether finished publication work only waits for the gate. Cleanup is
+    /// optional and starts at the end of a pass, so without this it would
+    /// take the gate again before that work could run.
+    fn publication_waits_for_gate(&self) -> bool {
+        const DUE: Option<std::time::Duration> = Some(std::time::Duration::ZERO);
+        self.publication.deferred_compaction_result.is_some()
+            || !self.pipeline.deferred_flush_results.is_empty()
+            || self.flush_mirror_retry_timeout() == DUE
+            || CompactionCoordinator::publication_retry_timeout(self) == DUE
+    }
+
+    /// When an idle loop should try a failed cleanup again. A pass can still
+    /// have a reason not to start one, so a due retry polls instead of
+    /// returning zero, which would spin.
+    pub(in crate::runtime::event_loop) fn cloud_catalog_retirement_retry_timeout(
+        &self,
+    ) -> Option<std::time::Duration> {
+        if self.shutdown.shutting_down
+            || !self.cloud_maintenance_enabled()
+            || self.publication.publication_gate.is_active()
+            || self.cloud_wal_prune_layout_publication_active()
+        {
+            return None;
+        }
+        self.actors
+            .cloud_coordinator
+            .cloud_wal
+            .catalog_retirement_retry
+            .remaining()
+            .map(|delay| delay.max(HYBRID_STORAGE_POLL_INTERVAL))
+    }
+
     pub(crate) fn prune_cloud_wal_segments_covered_by_manifest(&mut self) {
         // A cleanup omission retains native WAL authority for recovery fixtures.
         cntryl_midge_core::failpoints::fail_point!(
@@ -96,6 +129,10 @@ impl EventLoop {
         if !self.actors.wal_actor.is_cloud_async() || self.state.is_memory_mode() {
             return;
         }
+        let retry = &self.actors.cloud_coordinator.cloud_wal;
+        if !retry.catalog_retirement_retry.is_ready() || self.publication_waits_for_gate() {
+            return;
+        }
 
         // A flush publication mutates the local control files on its worker.
         // Start only between publication phases, then own the gate until the
@@ -118,6 +155,10 @@ impl EventLoop {
             .configure_maintenance_memory(self.actors.compaction_actor.compaction_memory_limit());
         let candidates = self.next_cloud_wal_prune_candidates();
         if candidates.is_empty() {
+            let cloud_wal = &mut self.actors.cloud_coordinator.cloud_wal;
+            if cloud_wal.prunes().len() == 0 {
+                cloud_wal.reset_catalog_retirement_retry();
+            }
             return;
         }
         let metadata_snapshot = match self.cloud_metadata_snapshot_for_wal_cleanup() {
@@ -202,7 +243,7 @@ impl EventLoop {
                     self.actors
                         .cloud_coordinator
                         .cloud_wal
-                        .release_prune(segment_id);
+                        .fail_prune(segment_id);
                 }
                 self.publication.publication_gate.release(publication_owner);
                 self.state.mark_persistence_anomaly();

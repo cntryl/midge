@@ -227,6 +227,7 @@ impl EventLoop {
                 .backlog()
                 .retry_timeout(),
             self.cloud_local_retirement_retry_timeout(),
+            self.cloud_catalog_retirement_retry_timeout(),
             self.ddl_recovery_timeout(),
             self.flush_retry_timeout(false),
             CompactionCoordinator::publication_retry_timeout(self),
