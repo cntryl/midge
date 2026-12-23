@@ -177,21 +177,30 @@ impl IdleReads {
     /// Drop the least recently used reader nobody holds. Readers are shared
     /// through `Arc`s, so an evicted reader stays usable by in-flight reads and
     /// its file handle closes when the last one finishes.
+    ///
+    /// Another read may take or evict the chosen reader first. That says
+    /// nothing about the others, so the search goes on until no idle reader is
+    /// left.
     fn evict_reader(&self) -> Option<usize> {
-        let oldest = self
-            .readers
-            .iter()
-            .filter(|entry| Arc::strong_count(&entry.value().reader) == 1)
-            .min_by_key(|entry| {
-                entry
-                    .value()
-                    .last_used
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-            .map(|entry| entry.key().clone())?;
-        self.readers
-            .remove_if(&oldest, |_, cached| Arc::strong_count(&cached.reader) == 1)
-            .map(|(_, cached)| cached.reader.metadata_bytes())
+        loop {
+            let oldest = self
+                .readers
+                .iter()
+                .filter(|entry| Arc::strong_count(&entry.value().reader) == 1)
+                .min_by_key(|entry| {
+                    entry
+                        .value()
+                        .last_used
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .map(|entry| entry.key().clone())?;
+            let evicted = self
+                .readers
+                .remove_if(&oldest, |_, cached| Arc::strong_count(&cached.reader) == 1);
+            if let Some((_, cached)) = evicted {
+                return Some(cached.reader.metadata_bytes());
+            }
+        }
     }
 }
 
@@ -303,10 +312,7 @@ impl ReadResources {
                 engine,
                 Arc::downgrade(&lender),
             ),
-            reader_admission: OpenAdmission::with_budget(
-                metadata_bytes,
-                memory.child(metadata_bytes / 8),
-            ),
+            reader_admission: OpenAdmission::new(metadata_bytes),
             access_clock: std::sync::atomic::AtomicU64::new(0),
             next_sst_id: std::sync::atomic::AtomicU64::new(1),
             diagnostics,
@@ -339,19 +345,11 @@ impl ReadResources {
             return Ok(reader);
         }
         let cache_key = ReaderCacheKey::for_file(file_meta);
-        let attempt = loop {
-            match self
-                .reader_admission
-                .begin(&cache_key, self.metadata_budget.share())
-            {
-                Err(error @ MidgeError::ResourceLimit(_)) => {
-                    if !self.evict_idle_reader() {
-                        return Err(error);
-                    }
-                }
-                result => break result?,
-            }
-        };
+        let attempt = self
+            .metadata_budget
+            .admit(OpenAdmission::coordination_bytes(&cache_key), |memory| {
+                self.reader_admission.begin(&cache_key, memory)
+            })?;
         let owner = match attempt {
             OpenAttempt::Owner(owner) => owner,
             OpenAttempt::Shared(pending) => return pending.wait(),
@@ -419,6 +417,7 @@ impl ReadResources {
         Ok(reader)
     }
 
+    #[cfg(test)]
     fn evict_idle_reader(&self) -> bool {
         self.idle.evict_reader().is_some()
     }

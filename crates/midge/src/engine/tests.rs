@@ -18,6 +18,7 @@ mod memory_lease_refresh;
 mod memory_reclaim_cost;
 mod metadata_format_compatibility;
 mod range_tombstone_gc;
+mod shared_memory_reads;
 mod snapshot_publication;
 
 #[cfg(feature = "internal-testing")]
