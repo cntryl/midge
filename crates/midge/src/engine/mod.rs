@@ -692,7 +692,9 @@ impl Engine {
     /// Shutdown the engine gracefully within `timeout`.
     ///
     /// Once shutdown begins, the engine remains in the closing state and
-    /// rejects new work. `Busy` and caller-deadline `Timeout` leave cleanup
+    /// rejects new work with `Busy`. After it has stopped, every other call on
+    /// the engine or its handles returns [`MidgeError::Closed`]. From this
+    /// method, `Busy` and caller-deadline `Timeout` leave cleanup
     /// retryable; callers may release active transactions or wait for blocked
     /// storage I/O and invoke this method again. A cloud-upload drain `Timeout`
     /// is the runtime's terminal durability result and is replayed on later

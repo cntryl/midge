@@ -196,8 +196,10 @@ against the dropped column family.
 and `MidgeError::licenses_unflushed_discard` is the supported way to test for
 it. In particular `MidgeError::Busy` from this API does **not** mean there is
 unflushed data: it also reports in-flight flush publication, a remote DDL
-registry CAS conflict, an active storage-verification barrier, and shutdown.
-Those clear on their own, so retry the safe drop rather than escalating.
+registry CAS conflict, an active storage-verification barrier, and a shutdown
+that is still running. Retry the safe drop rather than escalating. The other
+conditions clear on their own; a shutdown ends in `MidgeError::Closed`, which
+means the engine has stopped and no retry can succeed.
 
 If a submitted create or drop outlives the caller's runtime response deadline,
 or the runtime exits before responding, it returns `MidgeError::OutcomeUnknown`:

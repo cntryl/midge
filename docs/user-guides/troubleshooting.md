@@ -15,6 +15,10 @@ Do not delete the directory, WAL, manifest, or lock as a generic recovery step.
 include `Corruption`, `RecoveryFailed`, `CompatibilityError`, `NoSpace`, and
 `Fenced`. The variant and message determine the next investigation.
 
+`MidgeError::Closed` means that this engine has stopped, normally because
+`shutdown` completed. Stop polling the old engine or its metrics handle, and
+open the database again if you still need it.
+
 ## The WAL is lost
 
 A strict open of a local database, and `midge verify`, fail with `the WAL of

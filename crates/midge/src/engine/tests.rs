@@ -626,7 +626,7 @@ fn should_allow_shutdown_retry_when_live_transaction_is_released() -> MidgeResul
     engine.shutdown(Duration::from_secs(2))?;
     assert!(matches!(
         engine.list_column_families(),
-        Err(MidgeError::Busy(_))
+        Err(MidgeError::Closed(_))
     ));
     Ok(())
 }

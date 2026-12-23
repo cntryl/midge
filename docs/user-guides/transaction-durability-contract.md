@@ -42,6 +42,12 @@ Use `Engine::shutdown(timeout)` for explicit graceful shutdown. It returns
 `Busy` while transactions remain live, and cleanup can be retried after those
 transactions finish. A caller timeout does not cancel admitted storage work.
 
+While the engine shuts down, other calls return `Busy`. Once it has stopped,
+every call on the engine, and on a metrics or verification handle taken from
+it, returns `MidgeError::Closed`. `severity()` does not class that error as
+retryable: open the database again instead. Calling `shutdown` again returns
+the result of the first shutdown.
+
 Dropping an Engine delegates cleanup to an owned reaper. Its transaction wait
 defaults to 30 seconds and is configured with
 `OpenOptionsBuilder::drop_transaction_wait_timeout`. When that window expires,

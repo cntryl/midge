@@ -69,7 +69,13 @@ pub enum MidgeError {
     Aborted(String),
 
     /// The operation cannot proceed while an owned resource is still active.
+    /// An engine also answers this while it shuts down.
     Busy(String),
+
+    /// The engine has stopped, normally by a completed shutdown. Nothing was
+    /// done, and no later call on this engine or its handles can succeed.
+    /// Open the database again instead of retrying.
+    Closed(String),
 
     /// The operation did not complete before its caller-provided deadline.
     Timeout(String),
@@ -121,6 +127,7 @@ impl fmt::Display for MidgeError {
             MidgeError::WriteConflict(msg) => write!(f, "Write conflict: {msg}"),
             MidgeError::Aborted(msg) => write!(f, "Aborted: {msg}"),
             MidgeError::Busy(msg) => write!(f, "Busy: {msg}"),
+            MidgeError::Closed(msg) => write!(f, "Closed: {msg}"),
             MidgeError::Timeout(msg) => write!(f, "Timeout: {msg}"),
             MidgeError::OutcomeUnknown(msg) => write!(f, "Write outcome unknown: {msg}"),
             MidgeError::ResourceLimit(msg) => write!(f, "Resource limit: {msg}"),
@@ -190,6 +197,7 @@ impl MidgeError {
             Self::WriteConflict(_) => "write_conflict",
             Self::Aborted(_) => "aborted",
             Self::Busy(_) => "busy",
+            Self::Closed(_) => "closed",
             Self::Timeout(_) => "timeout",
             Self::OutcomeUnknown(_) => "outcome_unknown",
             Self::ResourceLimit(_) => "resource_limit",
@@ -219,6 +227,7 @@ impl MidgeError {
             | Self::InvalidPath
             | Self::MemoryModeViolation(_)
             | Self::WriteConflict(_)
+            | Self::Closed(_)
             | Self::UnflushedDataPresent { .. } => Severity::Caller,
 
             Self::Io(_) | Self::LeaseHeld(_) | Self::LeaseUnavailable(_) | Self::Aborted(_) => {
@@ -253,9 +262,9 @@ impl MidgeError {
     /// been refused a safe column-family drop must ask this rather than
     /// reading [`MidgeError::Busy`] as permission: `Busy` is also produced by
     /// in-flight publication work, a remote DDL CAS conflict, an active
-    /// storage-verification barrier, and shutdown, none of which mean there
-    /// is data to discard. Those conditions clear on their own, so the
-    /// correct response is to retry the safe drop.
+    /// storage-verification barrier, and a running shutdown, none of which
+    /// mean there is data to discard. The correct response is to retry the
+    /// safe drop, until [`MidgeError::Closed`] says that the engine stopped.
     #[must_use]
     pub fn licenses_unflushed_discard(&self) -> bool {
         matches!(self, Self::UnflushedDataPresent { .. })
@@ -291,6 +300,7 @@ impl MidgeError {
             Self::WriteConflict(message) => Self::WriteConflict(message.clone()),
             Self::Aborted(message) => Self::Aborted(message.clone()),
             Self::Busy(message) => Self::Busy(message.clone()),
+            Self::Closed(message) => Self::Closed(message.clone()),
             Self::Timeout(message) => Self::Timeout(message.clone()),
             Self::OutcomeUnknown(message) => Self::OutcomeUnknown(message.clone()),
             Self::ResourceLimit(message) => Self::ResourceLimit(message.clone()),
@@ -463,6 +473,25 @@ mod tests {
                 "{error} must classify as backpressure"
             );
         }
+    }
+
+    #[test]
+    fn should_not_classify_as_retryable_when_the_engine_has_stopped() {
+        // Arrange
+        let error = MidgeError::Closed("the engine has shut down".into());
+
+        // Act
+        let severity = error.severity();
+        let replayed = error.replay();
+
+        // Assert
+        assert_eq!(severity, Severity::Caller);
+        assert!(!error.licenses_unflushed_discard());
+        assert_eq!(error.error_type(), "closed");
+        assert!(matches!(
+            replayed,
+            MidgeError::Closed(message) if message == "the engine has shut down"
+        ));
     }
 
     #[test]

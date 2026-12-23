@@ -90,6 +90,7 @@ impl Engine {
                 "backup is not supported for provider-backed cloud storage".to_string(),
             ));
         }
+        self.runtime_handle.lifecycle.ensure_not_closed()?;
         if !self.is_primary_lease_healthy() {
             return Err(MidgeError::Fenced(
                 "backup requires a healthy primary lease".to_string(),

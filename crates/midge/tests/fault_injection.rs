@@ -12628,7 +12628,7 @@ mod observability_api {
         // Assert: a closed engine must reject the request rather than hang until
         // the deadline.
         assert!(
-            matches!(result, Err(MidgeError::Busy(_) | MidgeError::Internal(_))),
+            matches!(result, Err(MidgeError::Closed(_))),
             "expected a closed-runtime rejection, got: {result:?}"
         );
     }

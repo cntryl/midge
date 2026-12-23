@@ -1149,6 +1149,7 @@ fn should_reject_new_transactions_given_runtime_is_closing_when_beginning() {
     drop(transaction_guard);
     lifecycle.mark_closed();
     assert_eq!(lifecycle.state(), RuntimeLifecycleState::Closed);
+    assert!(matches!(lifecycle.acquire(), Err(MidgeError::Closed(_))));
 }
 
 #[test]
@@ -1385,7 +1386,8 @@ fn verify_shutdown_during_continuous_write_flood() {
                         ordinal = ordinal.saturating_add(1);
                     }
                     Err(MidgeError::WriteStall(_)) => thread::yield_now(),
-                    Err(MidgeError::Busy(_)) => break,
+                    // Closed when the runtime has already stopped.
+                    Err(MidgeError::Busy(_) | MidgeError::Closed(_)) => break,
                     Err(error) => panic!("unexpected write flood error: {error}"),
                 }
             }
@@ -1418,11 +1420,16 @@ fn verify_shutdown_during_continuous_write_flood() {
         shutdown.is_ok(),
         "shutdown failed under write flood: {shutdown:?}"
     );
+    // The shutdown was answered. Its worker may still be closing.
     assert!(matches!(
         handle.send(RuntimeMsg::RetryGc),
-        Err(MidgeError::Busy(_))
+        Err(MidgeError::Busy(_) | MidgeError::Closed(_))
     ));
     assert!(runtime.wait_for_exit(HANG_LIMIT));
+    assert!(matches!(
+        handle.send(RuntimeMsg::RetryGc),
+        Err(MidgeError::Closed(_))
+    ));
 }
 
 #[cfg(feature = "failpoints")]
