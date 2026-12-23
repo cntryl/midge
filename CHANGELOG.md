@@ -43,6 +43,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   takes effect. New writes are still refused while its result is unknown, but
   uploads of writes accepted earlier now finish, where one that completed in
   that time stopped the WAL for good (#1313).
+- A `create_column_family` or `drop_column_family` that fails just before its
+  registry write is sent no longer makes every later column-family call return
+  `Fenced` until reopen. The next call discards the failed change, which never
+  reached the store (#1313).
 - A lease read that times out during a commit no longer stops every later
   durable write until reopen. The check runs before anything is logged, so the
   commit now returns `Busy`, as it already did when the same read failed with a

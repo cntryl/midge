@@ -2,12 +2,13 @@
 //! outlast itself.
 
 use cntryl_midge::__internal::simulation::{
-    Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
+    Failure, Fate, Operation, RequestId, Schedule, SimulatedClock, SimulatedObjectStore,
 };
 use cntryl_midge::{
     CloudProviderConfig, CloudStorageLocation, Engine, MidgeError, MidgeResult, OpenOptions,
     TransactionMode, WriteOptions,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -103,6 +104,44 @@ fn unanswered<T>(
     let result = change();
     store.set_schedule(Schedule::Eager);
     result
+}
+
+/// Fail one lease read of `change` after another, until it is the read right
+/// before the registry write. That one leaves the change prepared on disk.
+fn refused_before_submission<T>(
+    store: &SimulatedObjectStore,
+    cache: &Path,
+    mut change: impl FnMut() -> MidgeResult<T>,
+) -> MidgeError {
+    let lease_reads = || {
+        let trace = store.trace().into_iter().map(|(request, _)| request);
+        trace
+            .filter(|request| request.operation == Operation::Get && request.key.contains("lease"))
+            .collect::<Vec<_>>()
+    };
+    let key = lease_reads()
+        .first()
+        .expect("the lease was read")
+        .key
+        .clone();
+    for skipped in 0..16 {
+        let read = RequestId {
+            operation: Operation::Get,
+            key: key.clone(),
+            occurrence: lease_reads().len() as u64 + skipped,
+        };
+        store.set_schedule(Schedule::Scripted(BTreeMap::from([(
+            read,
+            Fate::FailBefore(Failure::Server),
+        )])));
+        let result = change();
+        store.set_schedule(Schedule::Eager);
+        let error = result.err().expect("a lease read of the change must fail");
+        if cache.join("ddl.prepare.json").exists() {
+            return error;
+        }
+    }
+    panic!("no lease read failed after the change was prepared");
 }
 
 /// End the process without a clean shutdown and let its lease run out.
@@ -343,4 +382,66 @@ fn should_reopen_the_same_directory_when_a_create_then_its_drop_lost_their_repli
     reopened
         .shutdown(SHUTDOWN)
         .expect("shut down recovered engine");
+}
+
+#[test]
+fn should_keep_a_family_when_its_drop_was_refused_before_submission() {
+    // Arrange
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &store, &clock);
+    let orders = engine
+        .create_column_family("orders")
+        .expect("create family")
+        .id();
+    let refused =
+        refused_before_submission(&store, cache.path(), || engine.drop_column_family(orders));
+
+    // Act: the family stays in use, then an unrelated change follows.
+    let write = put(&engine, "orders", "acknowledged");
+    let other = engine.create_column_family("other").map(|_| ());
+    let listed = engine.get_column_family("orders").is_some();
+    engine.shutdown(SHUTDOWN).expect("shut down");
+    drop(engine);
+    let empty = tempfile::tempdir().expect("create empty cache");
+    let mut reopened = open(empty.path(), &store, &clock);
+
+    // Assert
+    assert!(!matches!(refused, MidgeError::Fenced(_)), "{refused:?}");
+    write.expect("writes go on after a refused drop");
+    other.expect("the next change succeeds");
+    assert!(listed, "the refused drop was applied by the next change");
+    assert_eq!(
+        get(&reopened, "orders").as_deref(),
+        Some(&b"acknowledged"[..])
+    );
+    reopened.shutdown(SHUTDOWN).expect("shut down again");
+}
+
+#[test]
+fn should_not_create_a_family_when_its_create_was_refused_before_submission() {
+    // Arrange
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &store, &clock);
+    let refused = refused_before_submission(&store, cache.path(), || {
+        engine.create_column_family("orders").map(|_| ())
+    });
+
+    // Act
+    let other = engine.create_column_family("other").map(|_| ());
+    let listed = engine.get_column_family("orders").is_some();
+    engine.shutdown(SHUTDOWN).expect("shut down");
+    drop(engine);
+    let mut reopened = open(cache.path(), &store, &clock);
+
+    // Assert
+    assert!(!matches!(refused, MidgeError::Fenced(_)), "{refused:?}");
+    other.expect("the next change succeeds");
+    assert!(!listed, "the refused create was applied by the next change");
+    assert!(reopened.get_column_family("orders").is_none());
+    assert!(reopened.get_column_family("other").is_some());
+    reopened.shutdown(SHUTDOWN).expect("shut down again");
 }

@@ -94,7 +94,7 @@ impl ManifestCoordinator {
     ) -> MidgeResult<()> {
         let settled = Self::ddl_authority(event_loop).and_then(|authority| {
             let storage = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
-            crate::runtime::ddl::reconcile_prepared_within(
+            crate::runtime::ddl::settle_prepared_within(
                 &mut event_loop.state,
                 storage.as_ref(),
                 authority.as_ref(),

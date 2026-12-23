@@ -661,20 +661,30 @@ fn fail_after_local_journal_before_memory() -> MidgeResult<()> {
     Ok(())
 }
 
-/// Settle the change a local prepare describes, and return it if it committed.
-///
-/// When the registry does not show a submitted change, its first write may
-/// still land or may never have been applied. The change is submitted again
-/// under the same operation ID and registry version, so at most one of the
-/// two writes can be applied. An error leaves the prepare in place.
-pub(crate) fn reconcile_prepared_within(
+/// What to do with a prepared change that the registry does not show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingOperation {
+    /// Its first write may still land or may never have been applied. Submit
+    /// it again under the same operation ID and registry version, so at most
+    /// one of the two writes can be applied. Only right while writes have been
+    /// refused since the attempt: a drop would destroy any accepted meanwhile.
+    Resubmit,
+    /// Its write was never submitted, or definitely not applied. Forget it.
+    Discard,
+}
+
+/// Settle a change whose registry write had an unknown result, and return it
+/// if it committed. The caller must have refused writes since that attempt.
+/// An error leaves the prepare in place.
+pub(crate) fn settle_prepared_within(
     state: &mut RuntimeState,
     storage: Option<&Arc<HybridStorage>>,
     authority: Option<&DdlLeaseAuthority>,
     deadline: &cntryl_midge_core::common::OperationDeadline,
 ) -> MidgeResult<Option<ManifestEdit>> {
     let origin = cntryl_midge_durability::metadata::accounting::Origin::Ddl;
-    reconcile_prepared_for(state, storage, authority, deadline, origin)
+    let missing = MissingOperation::Resubmit;
+    reconcile_prepared_for(state, storage, authority, deadline, origin, missing)
 }
 
 fn reconcile_prepared_for(
@@ -683,6 +693,7 @@ fn reconcile_prepared_for(
     authority: Option<&DdlLeaseAuthority>,
     deadline: &cntryl_midge_core::common::OperationDeadline,
     origin: cntryl_midge_durability::metadata::accounting::Origin,
+    missing: MissingOperation,
 ) -> MidgeResult<Option<ManifestEdit>> {
     let Some(prepare) = read_local_prepare(state)? else {
         return Ok(None);
@@ -726,7 +737,7 @@ fn reconcile_prepared_for(
         clear_local_prepare(state, Some(storage))?;
         return Ok(None);
     }
-    if prepare.remote_cas_ambiguous {
+    if prepare.remote_cas_ambiguous && missing == MissingOperation::Resubmit {
         redrive_ambiguous_prepare_within(
             state,
             storage,
@@ -844,6 +855,7 @@ pub(crate) fn reconcile_startup_within(
         authority,
         &deadline,
         cntryl_midge_durability::metadata::accounting::Origin::Recovery,
+        MissingOperation::Resubmit,
     )?;
 
     scope.check("DDL prepare reconciliation")?;
@@ -923,7 +935,17 @@ pub(crate) fn execute_within(
     if let Some(authority) = authority {
         authority.validate(deadline)?;
     }
-    reconcile_prepared_within(state, storage, authority, deadline)?;
+    // An unknown registry result refuses writes and is settled before the next
+    // change gets here. So a change that is still prepared, and that the
+    // registry does not show, was never applied and never will be.
+    reconcile_prepared_for(
+        state,
+        storage,
+        authority,
+        deadline,
+        cntryl_midge_durability::metadata::accounting::Origin::Ddl,
+        MissingOperation::Discard,
+    )?;
     if local_edit_matches(state, edit) {
         return Ok(());
     }
