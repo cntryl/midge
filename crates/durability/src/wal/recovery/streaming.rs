@@ -821,9 +821,11 @@ fn admit_segment(
                     "its header {actual:?} is not the ledger's {:?}",
                     member.open
                 ))
-            } else if (path.kind == ReplayFileKind::Sealed || policy == ReplayPolicy::Strict)
+            } else if policy == ReplayPolicy::Strict
                 && member.durable_bytes.is_some_and(|bytes| file_len < bytes)
             {
+                // Salvage reads on: the records the file still holds verify
+                // one by one, and it stops where they end (#1342).
                 Err("its file is shorter than its persisted fsync boundary".into())
             } else {
                 Ok(())

@@ -127,6 +127,9 @@ Use salvage recovery when the operator would rather keep the valid prefix than f
 Salvage mode:
 
 - keeps the valid WAL prefix when possible
+- replays a sealed segment that is shorter than its persisted sync floor
+  record by record, as it does one of full length, and stops after the last
+  record that verifies; strict recovery refuses such a file before reading it
 - when WAL replay stops at a corrupt frame, moves every WAL file it did not
   reach into `wal/salvaged-<millis>/` (the file holding the corrupt frame is
   copied there in full, then truncated to its replayed prefix) and raises the

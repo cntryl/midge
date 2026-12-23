@@ -1006,6 +1006,69 @@ fn should_salvage_again_when_open_segment_cut_was_interrupted_before_the_ledger(
     assert_eq!(failed, (0, String::new()));
 }
 
+#[test]
+fn should_keep_verified_prefix_when_sealed_segment_cut_was_interrupted_before_the_ledger() {
+    // Arrange: damage below the sync floor of a sealed segment.
+    let prepare = |device: &CrashDevice| {
+        let mut history = open(device);
+        write_synced_segment(device, &mut history);
+        rotate(&mut history);
+        write_records(wal(device).as_ref(), 2, [21, 22]);
+        damage_third_record(device);
+        history
+    };
+
+    // Act: salvage, stop before the ledger records the cut, salvage again.
+    let failed = failed_second_salvages(prepare);
+
+    // Assert
+    assert_eq!(failed, (0, String::new()));
+}
+
+/// A control for the test above: the same damage, salvage not stopped.
+#[test]
+fn should_keep_verified_prefix_when_salvage_of_damage_below_the_sync_floor_completes() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut history = open(&device);
+    write_synced_segment(&device, &mut history);
+    rotate(&mut history);
+    damage_third_record(&device);
+
+    // Act
+    let salvaged = salvage_local(&device, &mut history).expect("salvage");
+
+    // Assert
+    assert_eq!(salvaged, vec![11, 12]);
+    assert_eq!(replayed_sequences(&device, &open(&device)), vec![11, 12]);
+}
+
+#[test]
+fn should_keep_verified_prefix_when_sealed_segment_lost_its_tail_below_the_sync_floor() {
+    // Arrange: a sealed segment's file ends inside its fourth record.
+    let device = CrashDevice::new();
+    let mut history = open(&device);
+    write_synced_segment(&device, &mut history);
+    rotate(&mut history);
+    shorten(&device, 1, HEADER_LEN + 3 * put_frame(1, 11).len() + 5);
+
+    // Act
+    let salvaged = salvage_local(&device, &mut history).expect("salvage");
+
+    // Assert
+    assert_eq!(salvaged, vec![11, 12, 13]);
+}
+
+/// Durably cut segment `id` to its first `len` bytes.
+fn shorten(device: &CrashDevice, id: SegmentId, len: usize) {
+    cntryl_midge_core::io::truncate_durably(
+        wal(device).as_ref(),
+        &FsPath::new(name(id)),
+        len as u64,
+    )
+    .expect("shorten the segment");
+}
+
 /// Damage an interrupted salvage must survive, and what salvage keeps of it.
 struct SalvageCase {
     what: &'static str,
@@ -1035,7 +1098,7 @@ fn four_synced_segments(device: &CrashDevice) -> WalHistory {
     history
 }
 
-const SALVAGE_CASES: [SalvageCase; 4] = [
+const SALVAGE_CASES: &[SalvageCase] = &[
     SalvageCase {
         what: "the last record of the open segment",
         damage: |device| damage(device, 4, inside_record(4, 1)),
@@ -1047,6 +1110,36 @@ const SALVAGE_CASES: [SalvageCase; 4] = [
         damage: |device| damage(device, 4, inside_record(4, 0)),
         kept: &[11, 12, 21, 22, 31, 32],
         aside: &[4],
+    },
+    SalvageCase {
+        what: "the last record of a sealed segment",
+        damage: |device| damage(device, 2, inside_record(2, 1)),
+        kept: &[11, 12, 21],
+        aside: &[2, 3, 4],
+    },
+    SalvageCase {
+        what: "a sealed segment that ends inside its last record",
+        damage: |device| shorten(device, 2, inside_record(2, 1)),
+        kept: &[11, 12, 21],
+        aside: &[2, 3, 4],
+    },
+    SalvageCase {
+        what: "a sealed segment that ends between two records",
+        damage: |device| shorten(device, 2, HEADER_LEN + put_frame(2, 21).len()),
+        kept: &[11, 12, 21],
+        aside: &[2, 3, 4],
+    },
+    SalvageCase {
+        what: "a sealed segment that ends before its footer",
+        damage: |device| shorten(device, 2, HEADER_LEN + 2 * put_frame(2, 21).len()),
+        kept: &[11, 12, 21, 22],
+        aside: &[2, 3, 4],
+    },
+    SalvageCase {
+        what: "a sealed segment that ends inside its header",
+        damage: |device| shorten(device, 2, HEADER_LEN - 1),
+        kept: &[11, 12],
+        aside: &[2, 3, 4],
     },
     SalvageCase {
         what: "the header of a sealed segment",
@@ -1145,7 +1238,7 @@ fn check_stopped_salvage(
 fn should_salvage_to_the_same_prefix_when_a_salvage_stops_at_any_storage_effect() {
     let mut failures = Vec::new();
     let mut stops = 0;
-    for case in &SALVAGE_CASES {
+    for case in SALVAGE_CASES {
         for op in SALVAGE_EFFECTS {
             for effect in [FaultEffect::Before, FaultEffect::After] {
                 // Arrange: damage, and a salvage that stops at one effect.
