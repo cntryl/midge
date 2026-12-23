@@ -8445,10 +8445,10 @@ fn should_bound_pending_cloud_ack_given_shutdown_deadline(
         max_sequence,
     )?;
     assert!(storage.process_uploads().is_empty());
-    // The upload reports by the storage layer's 30-second limit, so waiting for
-    // longer than that can only mean that its completion was lost.
+    // The upload's write and its readback each have a 30-second limit, so
+    // waiting for longer can only mean that the completion was lost.
     let ack_wait_started = Instant::now();
-    while storage_event_rx.is_empty() && ack_wait_started.elapsed() < Duration::from_mins(1) {
+    while storage_event_rx.is_empty() && ack_wait_started.elapsed() < Duration::from_mins(2) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
