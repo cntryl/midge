@@ -408,10 +408,7 @@ impl Fixture {
     }
 
     fn progress(&mut self) {
-        while let Ok(message) = self.workers.try_recv() {
-            self.el.process_one(message, &self.messages);
-        }
-        self.el.background_progress(Some(&self.messages));
+        self.el.run_turn_for_test(&self.workers, &self.messages);
     }
 
     /// Finish a WAL seal that is already under way. The runtime defers a flush

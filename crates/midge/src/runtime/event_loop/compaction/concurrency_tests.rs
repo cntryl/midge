@@ -188,10 +188,8 @@ impl ConcurrentFixture {
     }
 
     fn progress(&mut self) {
-        while let Ok(message) = self.workers.try_recv() {
-            self.event_loop.process_one(message, &self.requests);
-        }
-        self.event_loop.background_progress(Some(&self.requests));
+        self.event_loop
+            .run_turn_for_test(&self.workers, &self.requests);
     }
 
     fn next_compute(&mut self, held: &HeldComputes) -> std::thread::ThreadId {

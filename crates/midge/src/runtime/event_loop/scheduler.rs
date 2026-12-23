@@ -446,6 +446,23 @@ impl EventLoop {
         Some(self.process_restored_one(message, msg_rx))
     }
 
+    /// One turn for a test that owns the loop, in the order of `run`: worker
+    /// messages, a restored message, then background progress. While a restored
+    /// message waits, no flush or other maintenance may start.
+    #[cfg(test)]
+    pub(super) fn run_turn_for_test(
+        &mut self,
+        worker_msg_rx: &Receiver<RuntimeMsg>,
+        msg_rx: &Receiver<RuntimeMsg>,
+    ) {
+        while let Ok(message) = worker_msg_rx.try_recv() {
+            self.process_one(message, msg_rx);
+        }
+        self.restore_publication_deferred_message();
+        self.process_pending_message(msg_rx);
+        self.background_progress(Some(msg_rx));
+    }
+
     pub(super) fn run_request_fairness_slot(&mut self) {
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         if self.publication.verification_barrier.token.is_some() {
