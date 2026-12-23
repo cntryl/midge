@@ -151,11 +151,7 @@ mod tests {
         let delays: Vec<_> = (0..7)
             .map(|_| {
                 el.authority.ddl_recovery.failed();
-                el.authority
-                    .ddl_recovery
-                    .schedule
-                    .configured_delay()
-                    .as_secs()
+                el.authority.ddl_recovery.schedule.delay().as_secs()
             })
             .collect();
 

@@ -152,7 +152,7 @@ impl UploadBacklog {
 
     #[cfg(test)]
     pub(crate) fn retry_delay(&self) -> Duration {
-        self.retry.configured_delay()
+        self.retry.delay()
     }
 }
 
@@ -525,6 +525,16 @@ impl ManifestPublicationGate {
             .iter()
             .map(RuntimeMsg::request_id)
             .collect()
+    }
+
+    /// Whether a caller waits to drop this column family.
+    pub(super) fn has_deferred_drop(
+        &self,
+        family: cntryl_midge_core::types::ColumnFamilyId,
+    ) -> bool {
+        self.deferred_messages.iter().any(|message| {
+            matches!(message, RuntimeMsg::ManifestDropColumnFamily { cf_id, .. } if *cf_id == family)
+        })
     }
 
     /// Index of the next deferred message that may run. A drop waits until

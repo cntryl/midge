@@ -282,6 +282,51 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
 }
 
 #[test]
+fn should_delete_rewritten_files_when_the_caller_expired_before_publication() -> MidgeResult<()> {
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange: the rewrite finished computing, but its caller has timed out.
+        let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
+        fixture.file(0, 1, b"key", b"v1", 1)?;
+        fixture.file(0, 2, b"key", b"v2", 2)?;
+        fixture.persist()?;
+        let before = fixture.sst_files()?;
+        let plan = fixture
+            .event_loop
+            .actors
+            .compaction_actor
+            .check_manual_compaction(&fixture.event_loop.state)?
+            .expect("two overlapping L0 files");
+        fixture.event_loop.launch_compaction(plan)?;
+        let completion = fixture
+            .workers
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            completion,
+            RuntimeMsg::CompactionComplete {
+                succeeded: true,
+                ..
+            }
+        ));
+        let computed = fixture.sst_files()?;
+        fixture
+            .event_loop
+            .actors
+            .compaction_actor
+            .expire_manual_deadline_for_test();
+
+        // Act
+        fixture.drain();
+
+        // Assert
+        assert!(computed.len() > before.len(), "the rewrite wrote a file");
+        assert_eq!(fixture.sst_files()?, before);
+        fixture.assert_rows(&[(b"key", b"v2")])?;
+        fixture.restart(&[(b"key", b"v2")])
+    })
+}
+
+#[test]
 fn should_refuse_later_compactions_when_a_move_intent_may_have_been_recorded() -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();

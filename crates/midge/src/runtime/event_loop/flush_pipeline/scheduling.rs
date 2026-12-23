@@ -190,6 +190,16 @@ impl EventLoop {
             cf_id,
             sequence: flush.sequence,
         };
+        if !allow_during_shutdown {
+            if let Some(wait) = self.name_reservation_wait(&flush, cf_id) {
+                self.state.defer_flush_for(flush.flush_id, wait);
+                return;
+            }
+        }
+        if flush.failures > 0 {
+            let metrics = &mut self.state.flush_metrics;
+            metrics.retries_total = metrics.retries_total.saturating_add(1);
+        }
         let (sst_name, sst_seq) = match self.ensure_flush_sst_identity(identity) {
             Ok(identity) => identity,
             Err(cntryl_midge_core::common::MidgeError::Busy(_))
@@ -229,6 +239,31 @@ impl EventLoop {
             let bytes = flush_staging_bytes(flush.memtable.encoded_size_upper_bound());
             self.handle_flush_staging_error(flush.flush_id, bytes, &error);
         }
+    }
+
+    /// How long this flush must wait before it reserves a name. Each failed
+    /// reservation publishes the metadata again, so in an outage they are
+    /// spaced out. A flush that `flush_cf` or a drop waits for keeps its own
+    /// short retry.
+    fn name_reservation_wait(
+        &self,
+        flush: &ImmutableFlush,
+        cf_id: u32,
+    ) -> Option<std::time::Duration> {
+        let names = &self.state.sst_names;
+        let has_reserved_name = names
+            .cursor
+            .get(&cf_id)
+            .zip(names.reserved_through.get(&cf_id))
+            .is_some_and(|(next, bound)| next < bound);
+        if flush.sst_name.is_some()
+            || has_reserved_name
+            || self.publication.flush_barrier_waiters.contains_key(&cf_id)
+            || self.publication.publication_gate.has_deferred_drop(cf_id)
+        {
+            return None;
+        }
+        Some(names.flush_wait()).filter(|wait| !wait.is_zero())
     }
 
     fn resume_built_flush(&mut self, flush: &ImmutableFlush, mut build: FlushBuildOutput) {

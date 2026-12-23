@@ -145,11 +145,7 @@ impl EventLoop {
         if self.actors.cloud_coordinator.hybrid_storage.is_none()
             || self.cloud_maintenance_control_blocked()
             || self.compaction_compute_owned()
-            || self
-                .state
-                .sst_names
-                .prefetch_retry_at
-                .is_some_and(|at| std::time::Instant::now() < at)
+            || !self.state.sst_names.reservation_retry.is_ready()
         {
             return;
         }
@@ -171,11 +167,14 @@ impl EventLoop {
         self.state.sst_names.cursor.entry(cf_id).or_insert(cursor);
         let result =
             self.begin_sst_name_reservation(cf_id, bound.max(cursor), None, Origin::Administration);
-        if let Err(error) = result {
-            self.state.sst_names.reservation_failed();
-            tracing::debug!(%error, cf_id, "SST name prefetch retained for retry");
-        } else {
-            self.state.sst_names.prefetch_retry_at = None;
+        match result {
+            Err(error) => {
+                self.state.sst_names.reservation_failed();
+                tracing::debug!(%error, cf_id, "SST name prefetch retained for retry");
+            }
+            Ok(false) => self.state.sst_names.reservation_succeeded(),
+            // The running mirror reports its own result.
+            Ok(true) => {}
         }
     }
 

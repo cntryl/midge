@@ -958,7 +958,8 @@ fn read_selected_manifest(
 
 fn progress_after_held_mirror(event_loop: &mut EventLoop, held: &HeldMirror) -> MidgeResult<()> {
     // A reservation would incidentally publish the DDL and mask a lost retry.
-    event_loop.state.sst_names.prefetch_retry_at = Some(Instant::now() + Duration::from_secs(60));
+    let retry = &mut event_loop.state.sst_names.reservation_retry;
+    retry.defer_for(Duration::from_secs(60));
     held.release.try_send(()).unwrap();
     let deadline = event_loop.event_loop_cloud_deadline();
     event_loop.drain_metadata_mirror_within(&deadline)?;

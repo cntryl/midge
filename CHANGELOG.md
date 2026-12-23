@@ -26,6 +26,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   from its local directory with `flush frontier is missing for family`. The same
   happened when the local journal write failed after the store had accepted the
   creation (#1318).
+- Errors during a cloud outage no longer name the wrong problem. A failed
+  manifest upload whose object is missing now reports the store's failure
+  instead of `Corruption`, and the text of a `Fenced` error no longer always
+  says that the writer epoch is stale (#1315).
+- On a local database, a `compact_all` that times out just before its result is
+  published now deletes the files it had written. Before, they stayed on disk
+  until the database was reopened (#1322). A cloud database still keeps them
+  until then (#1324).
+- A queued flush that cannot reserve its file name during a cloud outage no
+  longer uploads a full copy of the metadata every second. The wait between
+  tries now doubles from 1 second to 10 seconds, and is shared by all column
+  families. `flush_cf`, `drop_column_family` and shutdown still try without
+  that wait. After an outage, a background flush can start up to 10 seconds
+  later than before (#1314).
 - A failed cloud write or a `compact_all` timeout during a compaction no longer
   stops all compaction until reopen. Before, L0 files built up after such a
   failure and writes ended in a permanent `WriteStall`. The interrupted

@@ -103,9 +103,6 @@ impl RuntimeState {
         if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
             return None;
         }
-        if flush.failures > 0 {
-            self.flush_metrics.retries_total = self.flush_metrics.retries_total.saturating_add(1);
-        }
         flush.phase = if flush.built.is_some() {
             ImmutableFlushPhase::Publishing
         } else {
@@ -161,6 +158,14 @@ impl RuntimeState {
         flush.retry.defer_for(delay);
         self.flush_metrics.failures_total = self.flush_metrics.failures_total.saturating_add(1);
         Some(delay)
+    }
+
+    /// Leave a flush that cannot start yet queued, without counting a failure.
+    pub(crate) fn defer_flush_for(&mut self, flush_id: u64, wait: Duration) {
+        if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
+            flush.phase = ImmutableFlushPhase::RetryPending;
+            flush.retry.defer_for(wait.min(MAX_FLUSH_RETRY_BACKOFF));
+        }
     }
 
     pub(crate) fn defer_flush_until_staging_available(&mut self, flush_id: u64, bytes: u64) {

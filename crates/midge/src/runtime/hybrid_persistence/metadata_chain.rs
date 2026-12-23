@@ -11,7 +11,9 @@ use cntryl_midge_durability::metadata::cloud_manifest::{
 };
 use cntryl_midge_durability::metadata::{codec, files};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
-use cntryl_midge_storage::{StorageBackend, StoragePrecondition, StorageRequest};
+use cntryl_midge_storage::{
+    StorageBackend, StorageError, StorageErrorKind, StoragePrecondition, StorageRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -422,38 +424,55 @@ fn publish_bytes(
             .ok_or_else(|| MidgeError::Timeout("cloud manifest PUT deadline exhausted".into()))?;
         cloud.submit_write_receipt_request(request, bytes.to_vec(), tx);
         let outcome = rx.recv_timeout(timeout);
-        let terminal_failure = match outcome {
+        let failure = match outcome {
             Ok(Ok(Some(receipt))) if receipt.matches(bytes) => return Ok(()),
             Ok(Ok(Some(_))) => {
                 return Err(MidgeError::Corruption(
                     "cloud manifest receipt differs".into(),
                 ));
             }
-            Ok(Ok(None) | Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+            Ok(Ok(None)) => Some(MidgeError::Corruption(
+                "the store accepted a cloud manifest PUT but does not hold its object".into(),
+            )),
+            Ok(Err(error)) => Some(put_failure(&error)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(MidgeError::Internal(
+                "cloud manifest PUT ended without a result".into(),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
         };
         // A missing receipt or a lost conditional PUT response needs exact
         // bytes under the immutable key before pointer publication. Only a
         // proven absence permits retrying the same IfAbsent write.
         let actual = io.get_optional(key)?;
-        match actual.as_deref() {
-            Some(actual) if actual == bytes => return Ok(()),
-            None if terminal_failure && attempt + 1 < MAX_MANIFEST_PUT_ATTEMPTS => {}
-            None if !terminal_failure => {
+        match (actual.as_deref(), failure) {
+            (Some(actual), _) if actual == bytes => return Ok(()),
+            (Some(_), _) => {
+                return Err(MidgeError::Corruption(
+                    "cloud manifest object holds other bytes".into(),
+                ));
+            }
+            (None, None) => {
                 return Err(MidgeError::Timeout(
                     "cloud manifest PUT outcome remained unresolved after readback".into(),
                 ));
             }
-            Some(_) | None => {
-                return Err(MidgeError::Corruption(
-                    "cloud manifest PUT was not proven by readback".into(),
-                ));
-            }
+            (None, Some(_)) if attempt + 1 < MAX_MANIFEST_PUT_ATTEMPTS => {}
+            (None, Some(failure)) => return Err(failure),
         }
     }
     Err(MidgeError::Corruption(
         "cloud manifest PUT attempts exhausted".into(),
     ))
+}
+
+/// Why the store refused a manifest PUT. A missing object is not corruption.
+fn put_failure(error: &StorageError) -> MidgeError {
+    let message = format!("cloud manifest PUT failed: {}", error.message());
+    match error.kind() {
+        StorageErrorKind::ResourceLimit => MidgeError::ResourceLimit(message),
+        StorageErrorKind::Timeout => MidgeError::Timeout(message),
+        _ => MidgeError::Internal(message),
+    }
 }
 
 #[cfg(test)]
@@ -510,13 +529,15 @@ mod publish_tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct LostConditionalPut {
+    /// Every PUT fails for the caller, whether or not the store applied it.
+    struct FailedConditionalPut {
         inner: MockCloudBackend,
+        applies: bool,
         puts: AtomicUsize,
         gets: AtomicUsize,
     }
 
-    impl CloudReadCapability for LostConditionalPut {
+    impl CloudReadCapability for FailedConditionalPut {
         fn submit_get(&self, key: &str, callback: CloudCallback) {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.submit_get(key, callback);
@@ -529,7 +550,7 @@ mod publish_tests {
         );
     }
 
-    impl CloudWriteCapability for LostConditionalPut {
+    impl CloudWriteCapability for FailedConditionalPut {
         fn submit_put(
             &self,
             key: &str,
@@ -538,12 +559,14 @@ mod publish_tests {
             callback: CloudCallback,
         ) {
             self.puts.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.inner.submit_put(key, bytes, headers, tx);
-            assert!(matches!(
-                rx.recv().expect("conditional catalog PUT completion"),
-                CloudEvent::Put { result: Ok(()), .. }
-            ));
+            if self.applies {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.inner.submit_put(key, bytes, headers, tx);
+                assert!(matches!(
+                    rx.recv().expect("conditional catalog PUT completion"),
+                    CloudEvent::Put { result: Ok(()), .. }
+                ));
+            }
             callback
                 .send(CloudEvent::Put {
                     key: key.into(),
@@ -555,27 +578,28 @@ mod publish_tests {
         }
     }
 
-    impl cntryl_midge_storage::cloud::CloudDeleteCapability for LostConditionalPut {
+    impl cntryl_midge_storage::cloud::CloudDeleteCapability for FailedConditionalPut {
         cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
     }
 
-    impl CloudListCapability for LostConditionalPut {
+    impl CloudListCapability for FailedConditionalPut {
         cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
     }
 
-    impl CloudHeadCapability for LostConditionalPut {
+    impl CloudHeadCapability for FailedConditionalPut {
         cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_head);
     }
 
-    impl CloudBackend for LostConditionalPut {}
+    impl CloudBackend for FailedConditionalPut {}
 
     #[test]
     fn should_reconcile_lost_conditional_catalog_put_without_replaying_mutation() -> MidgeResult<()>
     {
         // Arrange: the mock commits the first conditional PUT, then only its
         // response is lost. Publication must read back the exact immutable key.
-        let backend = std::sync::Arc::new(LostConditionalPut {
+        let backend = std::sync::Arc::new(FailedConditionalPut {
             inner: MockCloudBackend::new(),
+            applies: true,
             puts: AtomicUsize::new(0),
             gets: AtomicUsize::new(0),
         });
@@ -597,5 +621,60 @@ mod publish_tests {
         );
         assert_eq!(backend.inner.get_downloads(), [key.to_string()]);
         Ok(())
+    }
+
+    /// Publish against a store that applies no PUT and holds `stored`.
+    fn publish_refused(stored: Option<&[u8]>) -> MidgeError {
+        let inner = MockCloudBackend::new();
+        let key = "metadata/chains/generation-17";
+        if let Some(stored) = stored {
+            let (tx, rx) = std::sync::mpsc::channel();
+            inner.submit_put(key, stored.to_vec(), Vec::new(), tx);
+            rx.recv().expect("store the earlier object");
+        }
+        let backend = std::sync::Arc::new(FailedConditionalPut {
+            inner,
+            applies: false,
+            puts: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
+        });
+        let cloud = CloudStorage::new(backend, String::new());
+        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(5));
+        publish_bytes(
+            &cloud,
+            key,
+            b"exact immutable catalog body",
+            &deadline,
+            None,
+        )
+        .expect_err("a refused PUT must not publish")
+    }
+
+    #[test]
+    fn should_report_the_store_failure_when_the_object_is_missing() {
+        // Arrange
+        let stored = None;
+
+        // Act
+        let error = publish_refused(stored);
+
+        // Assert
+        assert!(!matches!(error, MidgeError::Corruption(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("injected lost conditional"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn should_report_corruption_when_the_object_holds_other_bytes() {
+        // Arrange
+        let stored = Some(b"someone else's bytes".as_slice());
+
+        // Act
+        let error = publish_refused(stored);
+
+        // Assert
+        assert!(matches!(error, MidgeError::Corruption(_)), "{error:?}");
     }
 }

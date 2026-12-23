@@ -179,6 +179,14 @@ impl ConcurrentFixture {
         Ok(())
     }
 
+    fn sst_files(&self) -> MidgeResult<std::collections::BTreeSet<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(self.directory.path().join("sst"))? {
+            names.insert(entry?.file_name().to_string_lossy().into_owned());
+        }
+        Ok(names)
+    }
+
     fn progress(&mut self) {
         while let Ok(message) = self.workers.try_recv() {
             self.event_loop.process_one(message, &self.requests);

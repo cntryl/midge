@@ -142,7 +142,7 @@ impl DurabilityCoordinator {
 
     #[cfg(test)]
     pub(crate) fn cloud_seal_retry_delay(&self) -> Duration {
-        self.cloud_seal_retry.configured_delay()
+        self.cloud_seal_retry.delay()
     }
 
     #[cfg(test)]
@@ -151,7 +151,7 @@ impl DurabilityCoordinator {
         clock: std::sync::Arc<dyn crate::runtime::retry_schedule::RetryClock>,
     ) {
         self.cloud_seal_retry = crate::runtime::retry_schedule::RetrySchedule::with_clock(
-            self.cloud_seal_retry.configured_delay(),
+            self.cloud_seal_retry.delay(),
             clock,
         );
     }
