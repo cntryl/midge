@@ -77,7 +77,12 @@ pub(crate) enum CacheHistory {
 ///    still names members the catalog no longer chains to: the next open
 ///    finds the same hole, or a catalog behind the ledger whose floor covers
 ///    it, and completes the set-aside either way.
-/// 2. The ledger carries out the plan's history action: a new history after
+/// 2. The open segment is cut back to the prefix that replays, when the plan
+///    cuts it: a durable copy of the whole file first, if the cut drops what
+///    may be records, then the ledger's record of the cut, then the cut. The
+///    ledger's record lets any later open finish the cut, under either
+///    policy, so it never exists before the copy (#1343).
+/// 3. The ledger carries out the plan's history action: a new history after
 ///    the catalog's head, the catalog-retired members retired locally, the
 ///    members from the hole set aside, or every member set aside and the
 ///    history rebased onto the catalog.

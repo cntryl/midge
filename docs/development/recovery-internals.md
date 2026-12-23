@@ -140,6 +140,11 @@ Salvage mode:
   same prefix. The persisted sync floor counts record bytes, so the footer
   that an interrupted salvage wrote after a shortened prefix never makes the
   segment look complete
+- on cloud storage, cuts a damaged open segment in place after copying the
+  whole file to `wal/<segment>.salvage-retained`. The copy is durable before
+  the WAL ledger records the cut, because that record lets any later open,
+  strict or salvage, finish the cut. If the copy cannot be made, the open
+  fails and the segment stays as it is
 - keeps the durable manifest journal prefix up to the last fsync marker
   before a corrupt record, copies the corrupt journal to
   `manifest.journal.corrupt.<millis>`, and checkpoints the salvaged manifest

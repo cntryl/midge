@@ -656,12 +656,33 @@ impl WalHistory {
     }
 
     /// Record a salvage cut only after shared authority committed its floor.
+    ///
+    /// The record lowers the sync floor to the cut, after which any open,
+    /// under either policy, takes the bytes past it for an unsynced tail and
+    /// shortens the file. A cut that drops what may be records therefore
+    /// keeps a durable copy of the whole segment before it is recorded; when
+    /// the copy fails, nothing is recorded and the segment stays as it is
+    /// (#1343).
+    ///
+    /// # Errors
+    ///
+    /// The copy's error, or the ledger's refusal or write error.
     pub(crate) fn prepare_open_cut(
         &mut self,
         cut: cntryl_midge_durability::wal::planner::OpenCut,
         floor: u64,
     ) -> MidgeResult<()> {
         self.under_writer_fence(|history| {
+            if cut.retain {
+                let wal = history.files_for("cut")?;
+                let retained = retain_segment_copy(wal.as_ref(), cut.id)?;
+                tracing::warn!(
+                    segment = cut.id,
+                    valid_bytes = cut.valid_bytes,
+                    retained = %retained.0,
+                    "kept a copy of the open WAL segment before salvage cuts it"
+                );
+            }
             history.commit(&LedgerEdit::SalvageOpen {
                 id: cut.id,
                 valid_bytes: cut.valid_bytes,
@@ -875,6 +896,43 @@ fn keep_aside(wal: &dyn Fs, cut: Option<SegmentId>, dropped: &[SegmentId]) -> Mi
     wal.sync_dir(&FsPath::new(""), Durability::Durable)
         .map_err(FsError::into_midge)?;
     Ok(aside)
+}
+
+/// Durably copy segment `id` beside itself, under a name recovery ignores, so
+/// the bytes salvage is about to cut off stay available for inspection.
+fn retain_segment_copy(wal: &dyn Fs, id: SegmentId) -> MidgeResult<FsPath> {
+    let name = FsPath::new(cntryl_midge_durability::wal::segment_file_name(id));
+    let retained = unused_retained_name(wal, &name)?;
+    cntryl_midge_core::io::copy_durably(wal, &name, &retained)
+        .and_then(|_| wal.sync_dir(&FsPath::new(""), Durability::Durable))
+        .map_err(|error| {
+            if let FsError::Timeout(message) = error {
+                return MidgeError::Timeout(message);
+            }
+            MidgeError::RecoveryFailed(format!(
+                "failed to retain a copy of local WAL '{}' as '{}': {error}",
+                name.0, retained.0
+            ))
+        })?;
+    Ok(retained)
+}
+
+/// A `<segment>.salvage-retained[.n]` name that does not exist yet.
+fn unused_retained_name(wal: &dyn Fs, name: &FsPath) -> MidgeResult<FsPath> {
+    for suffix in 0_u32..=u32::MAX {
+        let retained = if suffix == 0 {
+            FsPath::new(format!("{}.salvage-retained", name.0))
+        } else {
+            FsPath::new(format!("{}.salvage-retained.{suffix}", name.0))
+        };
+        if !wal.exists(&retained).map_err(FsError::into_midge)? {
+            return Ok(retained);
+        }
+    }
+    Err(MidgeError::RecoveryFailed(format!(
+        "could not allocate a retained name for local WAL '{}'",
+        name.0
+    )))
 }
 
 /// Cut segment `cut.segment` back to the `cut.valid_bytes` replay applied

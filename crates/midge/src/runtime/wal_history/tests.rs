@@ -1279,3 +1279,61 @@ fn should_salvage_to_the_same_prefix_when_a_salvage_stops_at_any_storage_effect(
         failures[0]
     );
 }
+
+#[test]
+fn should_record_an_open_cut_only_beside_a_durable_copy_when_it_stops_at_any_storage_effect() {
+    let mut unprotected = Vec::new();
+    let mut stops = 0;
+    for op in SALVAGE_EFFECTS {
+        for nth in 1.. {
+            // Arrange: damage below the sync floor, and a cloud salvage that
+            // stops while it records where it will cut the segment.
+            let device = CrashDevice::new();
+            let mut history = open(&device);
+            write_synced_segment(&device, &mut history);
+            damage_third_record(&device);
+            let original = segment_bytes(&device, [1])[&1].clone();
+            let valid_bytes = (HEADER_LEN + 2 * put_frame(1, 11).len()) as u64;
+            let fault = device.inject(Fault {
+                op,
+                path: String::new(),
+                nth,
+                effect: FaultEffect::Before,
+                error: FaultError::NoSpace,
+            });
+
+            // Act
+            let cut = cntryl_midge_durability::wal::planner::OpenCut {
+                id: 1,
+                valid_bytes,
+                retain: true,
+            };
+            let result = history.prepare_open_cut(cut, 20);
+            let stopped = device.fired(fault);
+            drop(history);
+            device.disarm_faults();
+
+            // Assert: once the ledger records the cut, any open may shorten
+            // the segment, so the copy must be there.
+            for seed in 0..16 {
+                let device = device.fork();
+                device.power_loss(seed);
+                let recorded = open(&device).ledger().open_member().durable_bytes;
+                let files = device.files();
+                let kept = files.iter().any(|(path, bytes)| {
+                    path.ends_with(".wal.salvage-retained") && *bytes == original
+                });
+                if files[&key(1)] != original || (recorded == Some(valid_bytes) && !kept) {
+                    unprotected.push(format!("{op:?} {nth}, seed {seed}: {recorded:?}"));
+                }
+            }
+            if !stopped {
+                result.expect("nothing failed");
+                break;
+            }
+            stops += 1;
+        }
+    }
+    assert_eq!(unprotected, Vec::<String>::new());
+    assert!(stops > 3, "only {stops} stops were reached");
+}

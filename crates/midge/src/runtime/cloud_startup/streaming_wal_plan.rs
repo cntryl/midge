@@ -6,10 +6,10 @@
 //! cache's ledger members the lineage needs: its tail, and under salvage the
 //! local copy of a shared member whose object is unusable. The planner
 //! decides; this module exposes the verified open prefix without changing
-//! its backing file. Startup commits the sequence floor before cutting it.
+//! its backing file. Startup commits the sequence floor, keeps a copy of what
+//! the cut drops and records the cut before cutting the file.
 
 use super::streaming_wal_fs::StreamingWalFs;
-use super::CloudStartupRecovery;
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
 use cntryl_midge_durability::wal::cloud_catalog::{CatalogEntry, WalPublicationCatalog};
@@ -582,16 +582,13 @@ fn open_member<'a>(
     })
 }
 
-/// Cut the open member back to the prefix replay applies, keeping a durable
-/// copy of the original first when the cut drops what salvage or a crash
-/// cannot explain.
+/// Cut the open member back to the prefix replay applies. The ledger
+/// recorded the cut first ([`WalHistory::prepare_open_cut`]), and with it
+/// the original was kept when the cut drops what may be records.
+///
+/// [`WalHistory::prepare_open_cut`]: crate::runtime::wal_history::WalHistory::prepare_open_cut
 pub(super) fn apply_open_cut(wal: &dyn Fs, cut: OpenCut) -> MidgeResult<()> {
     let path = FsPath::new(cntryl_midge_durability::wal::segment_file_name(cut.id));
-    if cut.retain {
-        CloudStartupRecovery::retain_local_wal_copy(wal, &path)?;
-        wal.sync_dir(&FsPath::new(""), cntryl_midge_core::io::Durability::Durable)
-            .map_err(FsError::into_midge)?;
-    }
     cntryl_midge_core::io::truncate_durably(wal, &path, cut.valid_bytes)
         .map(drop)
         .map_err(FsError::into_midge)
