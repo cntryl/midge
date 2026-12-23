@@ -275,7 +275,12 @@ pub(super) fn reclaim_format10_stages(
         }
         validate_current(context, generation)?;
         if record.phase == AdmissionPhase::Pending {
-            block_late_uploads(context, &io, &record)?;
+            if let Err(error) = block_late_uploads(context, &io, &record) {
+                // The slot stays reserved. Another one may be free, so this
+                // must not fail the publication that is about to stage.
+                tracing::warn!(%error, slot = record.slot, "retaining FORMAT 10 slot of a failed upload");
+                continue;
+            }
             validate_current(context, generation)?;
             admission.delete_blocked(&record)?;
             continue;

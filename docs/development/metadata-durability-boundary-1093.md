@@ -103,6 +103,7 @@ the preserved v9 source occupies one closure allowance. The selected, staged,
 and retired v10 closures share three fixed durable reservation slots. Each
 slot reserves up to 64 MiB and 16 exact payload objects before the first PUT.
 The four closure allowances cap payload storage at 256 MiB and 64 objects.
+Empty objects left by failed uploads, described below, come on top of that.
 Lease, selector, and reservation records have separate bounded encodings.
 
 Every reservation identifies its publication UUID and exact keys, lengths,
@@ -124,7 +125,8 @@ leaves unfinished reservations of its own epoch alone.
   arrive. The collector puts an empty object at every planned key and then
   frees the slot. Body PUTs are create-only, so a delayed one fails. The empty
   objects are never removed: that would let the delayed PUT in. A publication
-  that fails during its uploads therefore leaves at most 16 empty objects.
+  that fails during its uploads therefore leaves up to 16 empty objects for
+  good. If a key cannot be blocked, the slot stays reserved until a later try.
 - **Unanswered pointer switch.** The switch is conditional on its predecessor,
   so it can still take effect until the pointer moves. Before staging anything
   new, the writer sends the same switch again. Once the pointer has moved, the

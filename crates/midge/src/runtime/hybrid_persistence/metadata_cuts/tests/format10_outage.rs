@@ -14,6 +14,8 @@ struct LostUploads {
     inner: MockCloudBackend,
     lose: AtomicBool,
     lost: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Writes under this prefix fail for good.
+    refused: Mutex<Option<String>>,
 }
 
 impl CloudReadCapability for LostUploads {
@@ -35,6 +37,14 @@ impl CloudWriteCapability for LostUploads {
             let _ = callback.send(CloudEvent::Put {
                 key: key.into(),
                 result: Err(CloudError::Timeout("no reply from the store".into())),
+            });
+            return;
+        }
+        let refused = self.refused.lock().unwrap().clone();
+        if refused.is_some_and(|prefix| key.starts_with(&prefix)) {
+            let _ = callback.send(CloudEvent::Put {
+                key: key.into(),
+                result: Err(CloudError::Protocol("write refused".into())),
             });
             return;
         }
@@ -122,6 +132,7 @@ impl Outage {
             inner: MockCloudBackend::new(),
             lose: AtomicBool::new(false),
             lost: Mutex::new(Vec::new()),
+            refused: Mutex::new(None),
         });
         let mut fixture = Fixture::new(CloudStorage::new(uploads.clone(), String::new()));
         let switches = Arc::new(LostSwitches {
@@ -443,5 +454,56 @@ fn should_keep_files_when_an_unanswered_switch_could_still_select_them() -> Midg
     // Assert
     let (selected, _) = outage.fixture.selected_bodies();
     assert_eq!(selected, staged);
+    Ok(())
+}
+
+#[test]
+fn should_keep_every_unanswered_stage_when_several_switches_get_no_reply() -> MidgeResult<()> {
+    // Arrange: the first of three unanswered switches is still on its way.
+    let outage = Outage::new()?;
+    outage.switches.lose.store(true, Ordering::Release);
+    assert!(outage.fixture.mirror(&outage.fixture.cut()).is_err());
+    let lost = outage.switches.lost.lock().unwrap()[0].clone();
+    let staged = lost.3.clone();
+    assert!(outage.fixture.mirror(&outage.fixture.cut()).is_err());
+    assert!(outage.fixture.mirror(&outage.fixture.cut()).is_err());
+
+    // Act
+    outage.switches.land(lost).unwrap();
+
+    // Assert
+    outage.fixture.lock.lock().cached = None;
+    let (selected, _) = outage.fixture.selected_bodies();
+    assert_eq!(selected, staged);
+    Ok(())
+}
+
+#[test]
+fn should_publish_through_a_free_slot_when_an_old_one_cannot_be_released() -> MidgeResult<()> {
+    // Arrange: a failed upload holds one slot, and its keys cannot be written.
+    let outage = Outage::new()?;
+    outage.uploads.lose.store(true, Ordering::Release);
+    assert!(outage.fixture.mirror(&outage.fixture.cut()).is_err());
+    outage.uploads.lose.store(false, Ordering::Release);
+    let stuck = |record: &AdmissionRecord| record.phase == AdmissionPhase::Pending;
+    let failed = outage.slots().into_iter().find(stuck).expect("failed slot");
+    *outage.uploads.refused.lock().unwrap() =
+        Some(format!("metadata/generations/{}/", failed.publication_id));
+    let cut = outage.fixture.cut();
+
+    // Act: publish while the old slot is stuck, and again once it is not.
+    let published = outage.fixture.mirror(&cut);
+    let kept = outage.slots().iter().any(stuck);
+    *outage.uploads.refused.lock().unwrap() = None;
+    let later = outage.fixture.mirror(&outage.fixture.cut());
+
+    // Assert
+    assert!(published.is_ok(), "{published:?}");
+    assert!(
+        kept,
+        "a slot was released although its uploads could still land"
+    );
+    assert!(later.is_ok(), "{later:?}");
+    assert!(!outage.slots().iter().any(stuck));
     Ok(())
 }
