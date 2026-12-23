@@ -939,6 +939,47 @@ mod mutation_lock_order_tests {
         drop(test_guard);
         sharer.join().expect("join sharer");
     }
+
+    #[test]
+    fn should_free_a_stripe_when_the_test_that_owned_its_holder_has_ended() {
+        // Arrange: a dropped engine's worker mutates an object while its
+        // failpoint test ends, and has a failpoint still to evaluate.
+        let path = std::path::PathBuf::from("stripe-of-an-ended-test");
+        let stripe = mutation_stripe(&path);
+        let ended = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let inherited = cntryl_midge_core::failpoints::worker_gate();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            inherited.run(|| {
+                let _lock = mutation_lock(&path);
+                locked_tx.send(()).expect("report the stripe");
+                resume_rx.recv().expect("resume");
+                cntryl_midge_core::failpoints::fail_point!("midge::storage::test_ended_owner");
+            });
+        });
+        locked_rx.recv().expect("worker holds the stripe");
+        drop(ended);
+        let resume = std::thread::spawn(move || {
+            // Longer than any other test here keeps the gate from the next one.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            resume_tx.send(()).expect("resume the worker");
+        });
+
+        // Act: the next failpoint test needs the same stripe.
+        let next = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let acquired = MUTATION_LOCKS[stripe].try_lock_for(std::time::Duration::from_secs(2));
+
+        // Assert
+        assert!(
+            acquired.is_some(),
+            "a worker of an ended test must not keep a stripe while it waits on the gate"
+        );
+        drop(acquired);
+        drop(next);
+        resume.join().expect("join resume");
+        worker.join().expect("join worker");
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,8 @@
 //! never installs a `tracing` subscriber, tracer or meter provider, or an
 //! exporter; the embedding host owns all of them.
 
+#[cfg(any(test, feature = "internal-testing"))]
+pub mod capture;
 pub mod config;
 pub mod metrics;
 pub mod names;

@@ -251,6 +251,7 @@ impl LeaseHeartbeat {
         let renewal_validity = validity.as_ref().map(Arc::clone);
         let renewal_loss_notified = Arc::clone(&self.loss_notified);
         let renewal_loss_hook = self.loss_hook.as_ref().map(Arc::clone);
+        let failpoint_gate = cntryl_midge_core::failpoints::worker_gate();
         let handle = if cntryl_midge_core::failpoints::is_active(
             "midge::lease::inject_renewal_thread_spawn_failure",
         ) {
@@ -261,15 +262,17 @@ impl LeaseHeartbeat {
             thread::Builder::new()
                 .name("midge-lease-renewal".to_string())
                 .spawn(move || {
-                    run_renewal_worker(
-                        lease.as_ref(),
-                        renewal_validity.as_deref(),
-                        &running,
-                        &healthy,
-                        ttl,
-                        &renewal_loss_notified,
-                        renewal_loss_hook.as_deref(),
-                    );
+                    failpoint_gate.run(|| {
+                        run_renewal_worker(
+                            lease.as_ref(),
+                            renewal_validity.as_deref(),
+                            &running,
+                            &healthy,
+                            ttl,
+                            &renewal_loss_notified,
+                            renewal_loss_hook.as_deref(),
+                        );
+                    });
                 })
         };
 
@@ -298,13 +301,15 @@ impl LeaseHeartbeat {
         match thread::Builder::new()
             .name("midge-lease-watchdog".to_string())
             .spawn(move || {
-                run_watchdog_worker(
-                    &watchdog_validity,
-                    &running,
-                    &healthy,
-                    &watchdog_loss_notified,
-                    watchdog_loss_hook.as_deref(),
-                );
+                failpoint_gate.run(|| {
+                    run_watchdog_worker(
+                        &watchdog_validity,
+                        &running,
+                        &healthy,
+                        &watchdog_loss_notified,
+                        watchdog_loss_hook.as_deref(),
+                    );
+                });
             }) {
             Ok(handle) => self.watchdog_handle = Some(handle),
             Err(error) => {
@@ -871,6 +876,64 @@ mod tests {
             "late renewal must not restore health"
         );
         heartbeat.stop();
+    }
+
+    /// Renews through a provider that has a failpoint, as a real one does.
+    #[cfg(feature = "failpoints")]
+    struct FailpointLease(MockLease);
+
+    #[cfg(feature = "failpoints")]
+    impl PrimaryLease for FailpointLease {
+        fn try_acquire(self: Arc<Self>) -> Result<LeaseGuard, LeaseError> {
+            Ok(LeaseGuard::token())
+        }
+
+        fn renew(&self) -> Result<(), LeaseError> {
+            cntryl_midge_core::failpoints::fail_point!("midge::lease::test_renewal");
+            self.0.renew()
+        }
+
+        fn release(&self) -> Result<(), LeaseError> {
+            self.0.release()
+        }
+
+        fn ttl(&self) -> Duration {
+            self.0.ttl()
+        }
+
+        fn holder_id(&self) -> String {
+            self.0.holder_id()
+        }
+
+        fn epoch(&self) -> u64 {
+            self.0.epoch()
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_renew_when_a_failpoint_test_owns_the_engine() {
+        // Arrange: a failpoint test holds the gate for its whole body, which
+        // can outlast a lease period.
+        let gate = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let lease = Arc::new(FailpointLease(MockLease::new()));
+        let mut heartbeat = LeaseHeartbeat::new(Arc::clone(&lease) as Arc<dyn PrimaryLease>);
+
+        // Act
+        heartbeat.start();
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while lease.0.get_renewal_count() == 0 && std::time::Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let renewals = lease.0.get_renewal_count();
+        drop(gate);
+        heartbeat.stop();
+
+        // Assert
+        assert!(
+            renewals > 0,
+            "the engine's own test must not block its lease"
+        );
     }
 
     #[test]

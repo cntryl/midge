@@ -6,6 +6,7 @@ use cntryl_midge_storage::cloud::BlockingCloud;
 
 #[test]
 fn should_reclaim_bounded_backlog_on_idle_turns_without_new_metadata_writes() -> MidgeResult<()> {
+    let _gate = cntryl_midge_core::failpoints::GateScope::enter();
     // Arrange: twenty-five standalone snapshots exceed a single GC pass.
     let mut event_loop = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),

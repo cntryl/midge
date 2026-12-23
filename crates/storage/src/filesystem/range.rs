@@ -84,19 +84,19 @@ pub(super) fn mutation_stripe(full_path: &Path) -> usize {
     usize::try_from(hasher.finish()).unwrap_or(0) % CONDITIONAL_LOCK_STRIPES
 }
 
-/// Holds a mutation stripe. With failpoints compiled in it also holds the
-/// failpoint read gate, taken before the stripe: a failpoint evaluated under
-/// the stripe must not wait on the gate while a failpoint test that holds the
-/// gate waits on the same stripe for an unrelated key.
+/// Holds a mutation stripe. With failpoints compiled in it also stays on the
+/// failpoint gate's read side, entered before the stripe: a failpoint evaluated
+/// under the stripe must not wait on the gate while a failpoint test that holds
+/// the gate waits on the same stripe for an unrelated key.
 pub(super) struct MutationGuard {
     _stripe: parking_lot::MutexGuard<'static, ()>,
     #[cfg(feature = "failpoints")]
-    _failpoint_gate: Option<parking_lot::RecursiveRwLockReadGuard<'static, ()>>,
+    _failpoint_gate: cntryl_midge_core::failpoints::GateScope,
 }
 
 pub(super) fn mutation_lock(full_path: &Path) -> MutationGuard {
     #[cfg(feature = "failpoints")]
-    let failpoint_gate = cntryl_midge_core::failpoints::read_gate();
+    let failpoint_gate = cntryl_midge_core::failpoints::GateScope::enter();
     MutationGuard {
         _stripe: MUTATION_LOCKS[mutation_stripe(full_path)].lock(),
         #[cfg(feature = "failpoints")]

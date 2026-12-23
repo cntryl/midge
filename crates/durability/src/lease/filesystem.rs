@@ -553,7 +553,7 @@ mod tests {
             .finish();
 
         // Act
-        tracing::subscriber::with_default(subscriber, || {
+        cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
             let second = Arc::new(FileSystemLease::new(dir.path(), false).unwrap());
             let guard = Arc::clone(&second).try_acquire().unwrap();
             let second_epoch = second.epoch();

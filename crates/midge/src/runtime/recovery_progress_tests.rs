@@ -32,7 +32,7 @@ fn with_listener<T>(operation: impl FnOnce() -> T) -> T {
                 .with_writer(std::io::sink)
                 .with_filter(tracing_subscriber::EnvFilter::new("off")),
         );
-    tracing::subscriber::with_default(subscriber, operation)
+    cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, operation)
 }
 
 fn callback(completed: &Arc<AtomicU64>) -> Arc<dyn Fn() + Send + Sync> {
