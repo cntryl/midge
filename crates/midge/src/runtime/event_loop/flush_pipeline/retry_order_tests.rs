@@ -46,6 +46,12 @@ impl Fixture {
             crate::runtime::RuntimeConfig {
                 background_compaction: false,
                 flush_concurrency,
+                // The batch window also counts as due work when nothing was
+                // written. Keep it out of tests that look for due work.
+                wal_batch_config: cntryl_midge_durability::wal::policy::BatchConfig {
+                    max_delay_ms: 3_600_000,
+                    ..Default::default()
+                },
                 ..crate::runtime::RuntimeConfig::default()
             },
             crate::runtime::event_loop::FlushWorkerMode::Inline,
