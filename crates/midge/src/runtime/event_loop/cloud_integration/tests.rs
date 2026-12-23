@@ -6926,6 +6926,15 @@ fn should_not_enqueue_cloud_wal_segment_given_lease_unhealthy_when_sealing(
     Ok(())
 }
 
+/// A retry clock that only the test moves.
+struct HandClock(Mutex<Instant>);
+
+impl crate::runtime::retry_schedule::RetryClock for HandClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().expect("clock lock")
+    }
+}
+
 fn append_cloud_async_put(el: &mut EventLoop) -> cntryl_midge_core::common::MidgeResult<u64> {
     let ops = vec![crate::runtime::TransactionOp::Put {
         cf_id: 0,
@@ -7074,6 +7083,9 @@ fn should_retry_seal_wal_for_cloud_after_failpoint_before_rotate(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
+    el.pipeline
+        .durability
+        .set_cloud_seal_retry_clock(Arc::new(HandClock(Mutex::new(Instant::now()))));
     let last_sequence = append_cloud_async_put(&mut el)?;
 
     let fail_request_id = 401u64;
@@ -7122,22 +7134,13 @@ fn should_retry_seal_wal_for_cloud_after_failpoint_before_rotate(
         &msg_rx,
     );
     assert_eq!(outcome, super::super::HandleOutcome::Continue);
-    assert_eq!(el.deferred_wal_request_ids(), [retry_request_id]);
-    let dispatch_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(outcome) = el.process_pending_message(&msg_rx) {
-            assert_eq!(outcome, super::super::HandleOutcome::Continue);
-            break;
-        }
-        assert!(
-            Instant::now() < dispatch_deadline,
-            "deferred strict seal retry did not become dispatchable"
-        );
-        el.progress_cloud_seal();
-        el.progress_wal_pipeline();
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    // The background retry still waits for its delay, so the caller's own
+    // request starts the seal instead of queueing behind one.
     assert_eq!(el.deferred_wal_request_ids(), Vec::<u64>::new());
+    assert_eq!(
+        el.pending_cloud_seal_waiter_request_ids(),
+        [retry_request_id]
+    );
     progress_cloud_seal_with_waiters_until_inflight(
         &mut el,
         last_sequence,

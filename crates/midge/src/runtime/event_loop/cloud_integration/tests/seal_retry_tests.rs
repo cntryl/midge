@@ -161,3 +161,122 @@ fn should_seal_at_once_when_the_older_segment_leaves_the_upload_backlog(
     assert!(el.state.wal.open_segment() > open_segment);
     Ok(())
 }
+
+/// A loop with one unsealed record and a retry clock that stands still.
+fn loop_with_unsealed_record() -> cntryl_midge_core::common::MidgeResult<(EventLoop, Arc<HandClock>)>
+{
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let clock = Arc::new(HandClock(Mutex::new(Instant::now())));
+    el.pipeline
+        .durability
+        .set_cloud_seal_retry_clock(clock.clone());
+    append_cloud_async_put(&mut el)?;
+    // Name reservations also ask for authority. Finish them first.
+    el.prefetch_flush_sst_names_if_due();
+    Ok((el, clock))
+}
+
+/// Start a background seal and run it to its end.
+fn run_started_seal(el: &mut EventLoop) -> cntryl_midge_core::common::MidgeResult<()> {
+    let deadline = el.event_loop_cloud_deadline();
+    assert!(el.start_cloud_seal_within(&deadline)?, "the seal starts");
+    let settle = Instant::now() + Duration::from_secs(30);
+    while el.pipeline.pending_cloud_seal.is_some() {
+        assert!(Instant::now() < settle, "the seal ends");
+        el.progress_cloud_seal();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// The segment is still open and the next seal waits for the retry delay.
+fn assert_seal_waits_for_its_retry_delay(el: &mut EventLoop, clock: &HandClock) {
+    assert!(!el.pipeline.wal_transition.is_fenced());
+    assert!(el.state.wal.pending_writes > 0, "the segment is unsealed");
+    assert!(
+        !el.pipeline.durability.cloud_seal_retry_due(),
+        "a seal that failed after its start is due again without a delay"
+    );
+    el.maybe_flush_cloud_async_wal();
+    assert!(
+        el.pipeline.pending_cloud_seal.is_none(),
+        "no second seal starts before the retry delay is over"
+    );
+    *clock.0.lock().expect("clock lock") += el.pipeline.durability.cloud_seal_retry_delay();
+    assert!(
+        el.pipeline.durability.cloud_seal_retry_due(),
+        "the seal is due after its retry delay"
+    );
+}
+
+#[test]
+fn should_wait_for_the_retry_delay_when_a_started_cloud_seal_loses_its_authority_check(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: the check before the prefix sync passes, the one after it fails.
+    let (mut el, clock) = loop_with_unsealed_record()?;
+    let leader_store = Arc::new(FailAfterFirstLeaderStore::new(
+        Duration::ZERO,
+        "writer-1",
+        1,
+    ));
+    el.authority.fencing.leader_store =
+        Some(Arc::clone(&leader_store) as Arc<dyn cntryl_midge_durability::lease::LeaderStore>);
+    el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
+
+    // Act
+    run_started_seal(&mut el)?;
+
+    // Assert
+    assert_eq!(leader_store.reads(), 2, "the second check failed the seal");
+    assert_seal_waits_for_its_retry_delay(&mut el, &clock);
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_wait_for_the_retry_delay_when_a_started_cloud_seal_fails_at_its_flush_boundary(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let (mut el, clock) = loop_with_unsealed_record()?;
+    fail::cfg(
+        "midge::cloud::inject_fail_after_wal_flush_before_rotate",
+        "return",
+    )
+    .expect("fail the flush boundary");
+
+    // Act
+    run_started_seal(&mut el)?;
+    scenario.teardown();
+
+    // Assert
+    assert_seal_waits_for_its_retry_delay(&mut el, &clock);
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_wait_for_the_retry_delay_when_a_started_cloud_seal_cannot_create_its_next_segment(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: the prefix sync works, creating the next segment does not.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let (mut el, clock) = loop_with_unsealed_record()?;
+    let open_segment = el.state.wal.open_segment();
+    fail::cfg("midge::wal::inject_fail_before_segment_create", "return")
+        .expect("fail segment creation");
+
+    // Act
+    run_started_seal(&mut el)?;
+    scenario.teardown();
+
+    // Assert: nothing is lost, and the retry seals the same segment.
+    assert_seal_waits_for_its_retry_delay(&mut el, &clock);
+    run_started_seal(&mut el)?;
+    assert!(el.state.wal.open_segment() > open_segment);
+    assert_eq!(el.state.wal.pending_writes, 0);
+    Ok(())
+}
