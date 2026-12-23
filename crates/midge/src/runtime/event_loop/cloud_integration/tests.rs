@@ -914,10 +914,12 @@ impl ArmedDelayedHeadStorageBackend {
     }
 
     /// Hold the armed HEAD until `release`. A caller that returns before
-    /// `answered` did not wait for the provider, however long it took. An
-    /// unbounded caller gets its answer from the limit and fails that check.
+    /// `answered` did not wait for the provider. An unbounded caller gets its
+    /// answer from the limit and fails that check. The limit must stay well
+    /// below the storage layer's own 30-second callback timeout, which would
+    /// otherwise end the wait first and hide an unbounded caller.
     fn holding(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>) -> Self {
-        Self::new(inner, Duration::from_secs(30))
+        Self::new(inner, Duration::from_secs(10))
     }
 
     fn arm(&self) {
@@ -8443,8 +8445,10 @@ fn should_bound_pending_cloud_ack_given_shutdown_deadline(
         max_sequence,
     )?;
     assert!(storage.process_uploads().is_empty());
+    // The upload reports by the storage layer's 30-second limit, so waiting for
+    // longer than that can only mean that its completion was lost.
     let ack_wait_started = Instant::now();
-    while storage_event_rx.is_empty() && ack_wait_started.elapsed() < Duration::from_secs(2) {
+    while storage_event_rx.is_empty() && ack_wait_started.elapsed() < Duration::from_mins(1) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
