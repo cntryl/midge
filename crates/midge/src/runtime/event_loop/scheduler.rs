@@ -69,12 +69,8 @@ impl EventLoop {
         {
             return true;
         }
-        if self
-            .actors
-            .cloud_coordinator
-            .metadata_mirror
-            .has_ready_result()
-        {
+        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
+        if mirror.has_ready_result() || mirror.has_ready_prefetch() {
             return true;
         }
         if !self
@@ -112,14 +108,6 @@ impl EventLoop {
         }
 
         if self.background_maintenance_timeout() == Duration::ZERO {
-            return true;
-        }
-        if self
-            .actors
-            .cloud_coordinator
-            .metadata_mirror
-            .has_ready_prefetch()
-        {
             return true;
         }
         if self.metadata_retention_timeout() == Some(Duration::ZERO) {
