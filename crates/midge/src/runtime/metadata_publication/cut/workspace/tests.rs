@@ -284,7 +284,7 @@ fn should_warn_once_when_metadata_needs_more_than_half_of_the_pool() {
     };
 
     // Act
-    let observed = tracing::subscriber::with_default(subscriber, || {
+    let observed = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
         [(10, 2000), (10, 4000), (10, 4000), (9, 4000), (9, 8000)].map(|(format, count)| {
             admit(&lock, &ordinary_bodies(format, count, 24)).unwrap();
             warnings()

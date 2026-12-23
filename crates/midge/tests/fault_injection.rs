@@ -37,6 +37,9 @@ mod cloud_wait_timeout;
 #[path = "fault_injection/manifest_torn_page.rs"]
 mod manifest_torn_page;
 
+#[path = "fault_injection/lease_loss_release.rs"]
+mod lease_loss_release;
+
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{

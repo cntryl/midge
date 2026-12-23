@@ -1,5 +1,9 @@
-use super::*;
+use cntryl_midge::{
+    Engine, MidgeError, MidgeResult, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 const TTL: Duration = Duration::from_secs(1);
 
@@ -45,8 +49,8 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
         }
     })
     .unwrap();
-    let gate = cntryl_midge_core::failpoints::worker_gate();
     let flusher = Arc::clone(&first);
+    let gate = cntryl_midge_core::failpoints::worker_gate();
     let flush = std::thread::spawn(move || gate.run(|| flusher.flush_cf(&family)));
     waiting
         .recv_timeout(Duration::from_secs(5))
