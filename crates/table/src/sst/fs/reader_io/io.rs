@@ -1,6 +1,7 @@
 use super::{BlockHandle, SstFileIo, SstSummaryProgress, SstVerificationStats};
 use crate::sst::bloom::BlockBloomFilter;
 use crate::sst::index::tuner::IndexKind;
+use crate::sst::read_memory::ReadMemory;
 use crate::sst::trie::TrieReader;
 use crate::sst::types::{
     decode_range_tombstones, Footer, SstMetadata, SST_FOOTER_MAGIC, SST_FOOTER_SIZE,
@@ -417,11 +418,14 @@ impl SstFileIo {
         read(file.as_ref())
     }
 
+    /// Read one data block, charged for as long as its bytes are held. The
+    /// flag tells whether the cache may keep it: a block in borrowed memory
+    /// belongs to its read alone.
     pub(super) fn read_data_block(
         &self,
         handle: &BlockHandle,
         file: Option<&dyn File>,
-    ) -> MidgeResult<bytes::Bytes> {
+    ) -> MidgeResult<(bytes::Bytes, bool)> {
         self.with_block_file(file, |file| {
             let compressed = self
                 .data_budget
@@ -430,7 +434,18 @@ impl SstFileIo {
             let (bytes, charge) = self.read_framed_block(file, handle, compressed, |size| {
                 self.reserve_decoded_data(size)
             })?;
-            Ok(Self::retain_data_bytes(bytes, charge))
+            // The stored frame is gone, so the block may fit read memory now.
+            let charge = self
+                .data_budget
+                .as_ref()
+                .zip(charge)
+                .map(|(budget, charge)| budget.settle(charge));
+            let cacheable = self
+                .data_budget
+                .as_ref()
+                .zip(charge.as_ref())
+                .is_none_or(|(budget, charge)| !budget.is_borrowed(charge));
+            Ok((Self::retain_data_bytes(bytes, charge), cacheable))
         })
     }
 
@@ -540,10 +555,7 @@ impl SstFileIo {
         &self,
         file: &dyn File,
         handle: &BlockHandle,
-        compressed_budget: Option<(
-            &cntryl_midge_core::common::resource_budget::ResourceBudget,
-            &'static str,
-        )>,
+        compressed_budget: Option<(&ReadMemory, &'static str)>,
         reserve_decoded: impl FnOnce(usize) -> MidgeResult<R>,
     ) -> MidgeResult<(bytes::Bytes, R)> {
         Self::validate_block_handle(*handle, self.block_region_end, "referenced")?;

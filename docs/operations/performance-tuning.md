@@ -153,6 +153,29 @@ Measure against the system allocator on the workload that matters before
 adopting it; on the Tier 1 and YCSB A rows the result is mixed, not a uniform
 win.
 
+## Read memory
+
+SST reads work in a read pool: what the memory budget leaves after two
+memtables, the transaction pool and the compaction pool. A quarter of the pool
+is the share for file metadata, the rest is the share for data blocks, and
+cached blocks may fill half of that second share. Every byte is charged before
+it is allocated.
+
+A read that finds its share full first drops idle memory: cached blocks for a
+data block, unused open readers for file metadata. If that is not enough, it
+uses the rest of the read pool, and then idle foreground memory of the engine.
+This last step is bounded by the memory budget and stops while less than an
+eighth of the foreground memory is free, which leaves room for writers. It lets
+a value of several MiB be read although its stored and its decoded form
+together exceed the read pool. A block read in borrowed memory is not cached,
+so frequent reads of such values need a larger memory budget.
+
+A read never waits for memory. It fails with `ResourceLimit` when the bytes do
+not fit even without idle memory, for example while writers and compaction use
+the whole budget, or when a database is reopened with a budget that is too
+small for its largest value. The first case passes, and the read can be
+repeated. The second needs a larger budget; no data is lost.
+
 ## File handles
 
 Each cached SST reader holds one open file descriptor for its lifetime. The

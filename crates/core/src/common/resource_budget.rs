@@ -413,6 +413,13 @@ impl ResourceReservation {
         self.bytes
     }
 
+    /// Whether this reservation was admitted by `budget` itself, not by a
+    /// child or a parent of it.
+    #[must_use]
+    pub fn is_charged_to(&self, budget: &ResourceBudget) -> bool {
+        Arc::ptr_eq(&self.budget.inner, &budget.inner)
+    }
+
     /// Transfer another owned reservation in this pool into this one.
     pub fn merge(&mut self, mut other: Self) -> MidgeResult<()> {
         if !Arc::ptr_eq(&self.budget.inner, &other.budget.inner)

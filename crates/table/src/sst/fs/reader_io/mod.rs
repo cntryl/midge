@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::sst::bloom::BlockBloomFilter;
 use crate::sst::cache::{BlockCache, CacheFill};
 use crate::sst::index::tuner::IndexKind;
+use crate::sst::read_memory::ReadMemory;
 use crate::sst::trie::TrieReader;
 use crate::sst::types::{BlockHandle, Footer, SST_FORMAT_V5};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
@@ -109,7 +110,7 @@ pub struct SstFileIo {
     block_bloom_filter: Option<BlockBloomFilter>,
     trie_reader: Option<Arc<TrieReader>>,
     block_cache: Option<Arc<BlockCache>>,
-    data_budget: Option<ResourceBudget>,
+    data_budget: Option<ReadMemory>,
     /// Where read-path activity is reported. Standalone readers count into a
     /// detached observer until a runtime attaches its own.
     diagnostics: Arc<dyn crate::sst::read_path_metrics::SstReadObserver>,
@@ -126,7 +127,7 @@ pub struct SstFileIo {
     /// open; `None` when they nest too deeply for its memory bound (#921).
     range_tombstone_index:
         Option<crate::memtable::range_tombstone_index::FragmentedRangeTombstones>,
-    metadata_budget: Option<cntryl_midge_core::common::resource_budget::ResourceBudget>,
+    metadata_budget: Option<ReadMemory>,
     metadata_reservations: Vec<cntryl_midge_core::common::resource_budget::ResourceReservation>,
 }
 
@@ -146,7 +147,7 @@ pub struct DecoderFixtureBlocks {
 /// Walks one decoded block's entries in either direction without copying.
 struct BlockEntryCursor {
     encoded: Bytes,
-    data_budget: Option<ResourceBudget>,
+    data_budget: Option<ReadMemory>,
     format_version: u32,
     block: Option<state::DecodedScanBlock>,
     /// Entries handed out so far, counted from the walk's starting end.
@@ -162,7 +163,7 @@ impl BlockEntryCursor {
         encoded: Bytes,
         format_version: u32,
         reverse: bool,
-        data_budget: Option<ResourceBudget>,
+        data_budget: Option<ReadMemory>,
         mut scratch: state::ScanIntervalScratch,
     ) -> MidgeResult<Self> {
         let count = scratch.attach(&encoded)?;
@@ -325,7 +326,7 @@ impl BlockEntryDecoder {
         &mut self,
         block: &'a Bytes,
         format_version: u32,
-        budget: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        budget: Option<&ReadMemory>,
         resource: &'static str,
     ) -> MidgeResult<Option<crate::sst::encoding::EntryView<'a>>> {
         if self.data_end.is_none() {
@@ -453,7 +454,7 @@ struct SstRawVersionScan {
     next_block: usize,
     block: Option<Bytes>,
     decoder: BlockEntryDecoder,
-    budget: Option<cntryl_midge_core::common::resource_budget::ResourceBudget>,
+    budget: Option<ReadMemory>,
     _bounds_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     block_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     yield_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
@@ -464,8 +465,9 @@ impl SstRawVersionScan {
         reader: Arc<SstFileIo>,
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
-        budget: Option<cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        budget: Option<ResourceBudget>,
     ) -> MidgeResult<Self> {
+        let budget = budget.map(ReadMemory::from);
         let bounds_bytes = start
             .as_ref()
             .map_or(0, Vec::capacity)
@@ -1066,8 +1068,9 @@ impl SstFileIo {
     pub fn open_for_compaction(
         path_str: &str,
         fs: Arc<dyn Fs>,
-        budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
+        budget: impl Into<ReadMemory>,
     ) -> MidgeResult<Self> {
+        let budget = budget.into();
         let fs = fs
             .immutable_read_view(&FsPath::new(path_str))
             .map_err(FsError::into_midge)?
@@ -1080,6 +1083,15 @@ impl SstFileIo {
         reader.metadata_budget = Some(budget);
         reader.load_metadata()?;
         Ok(reader)
+    }
+
+    /// Bytes this open reader keeps charged for its file's metadata.
+    #[must_use]
+    pub fn metadata_bytes(&self) -> usize {
+        self.metadata_reservations
+            .iter()
+            .map(ResourceReservation::bytes)
+            .sum()
     }
 
     pub fn file_size(&self) -> u64 {
@@ -1134,8 +1146,8 @@ impl SstFileIo {
 
     /// Use the engine's working memory budget for decoded data reads.
     #[must_use]
-    pub fn with_data_budget(mut self, budget: ResourceBudget) -> Self {
-        self.data_budget = Some(budget);
+    pub fn with_data_budget(mut self, budget: impl Into<ReadMemory>) -> Self {
+        self.data_budget = Some(budget.into());
         self
     }
 
@@ -1217,7 +1229,10 @@ impl SstFileIo {
             .metadata(&self.path)
             .map_err(FsError::into_midge)?
             .len;
-        let budget = self.metadata_budget.clone();
+        let budget = self
+            .metadata_budget
+            .as_ref()
+            .map(|memory| memory.share().clone());
         let mut accumulator = SstSummaryProgress::default();
         for range in &self.range_tombstones {
             accumulator.observe(size_bytes, &range.start, range.seq, budget.as_ref())?;

@@ -1,6 +1,7 @@
 use super::{BlockEntryDecoder, KeyState, SstFileIo};
 use crate::sst::bloom::writer::BloomTestResult;
 use crate::sst::encoding;
+use crate::sst::read_memory::ReadMemory;
 use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::EntryType;
@@ -105,7 +106,7 @@ impl SstFileIo {
         block_data: &Bytes,
         format_version: u32,
         restart: usize,
-        budget: Option<&super::ResourceBudget>,
+        budget: Option<&ReadMemory>,
         scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
         let stop = scratch.decoder.seek_restart(block_data, restart)?;
@@ -123,7 +124,7 @@ impl SstFileIo {
         block_data: &Bytes,
         format_version: u32,
         stop: Option<usize>,
-        budget: Option<&super::ResourceBudget>,
+        budget: Option<&ReadMemory>,
         scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
         // Values are sliced from the block as they are handed out; cloning it
@@ -173,7 +174,7 @@ impl SstFileIo {
                     .max(keys.capacity().saturating_mul(2))
                     .max(interval_estimate);
                 let charge = budget
-                    .reserve(target.saturating_add(64), "SST scan keys")
+                    .reserve_spare(target.saturating_add(64), "SST scan keys")
                     .or_else(|_| budget.reserve(required.saturating_add(64), "SST scan keys"))?;
                 let mut grown = Vec::with_capacity(charge.bytes() - 64);
                 grown.extend_from_slice(&keys);

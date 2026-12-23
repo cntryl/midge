@@ -28,6 +28,7 @@
 //! - **encoding**: TLV-based entry encoding for SST files
 //! - **types**: SST file format types (blocks, footers, handles)
 //! - **traits**: Reader/Writer/Factory contracts for SST implementations
+//! - **`read_memory`**: Where a read finds memory when its own share is full
 //! - **fs**: Filesystem-backed SST implementation (uses `io::Fs` abstraction)
 
 pub mod bloom;
@@ -38,6 +39,7 @@ pub mod fs;
 pub mod identity;
 pub mod index;
 pub mod read_amp_metrics;
+pub mod read_memory;
 pub mod read_path_metrics;
 pub mod traits;
 pub mod trie;

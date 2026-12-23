@@ -51,6 +51,10 @@ pub(super) fn assemble_sst_resources(
                 .unwrap_or_else(|| Arc::clone(&state.fs)),
             sst_path_prefix,
             &memory,
+            state
+                .memory
+                .as_ref()
+                .map(|memory| memory.read_overflow.clone()),
             config.block_cache_policy,
             Arc::clone(&state.diagnostics),
         )))

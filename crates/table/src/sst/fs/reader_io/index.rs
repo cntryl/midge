@@ -204,18 +204,18 @@ impl SstFileIo {
             } else {
                 read_metrics.record_block_cache_miss();
                 self.diagnostics.record_block_cache_lookup(false);
-                let bytes = self.read_data_block(handle, file)?;
+                let (bytes, cacheable) = self.read_data_block(handle, file)?;
                 // Immutable cached blocks carry a checked restart directory.
                 // Cache hits need only constant framing and binary key probes.
                 crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
                 read_metrics.record_data_block_read();
-                if cache_fill == CacheFill::Normal {
+                if cacheable && cache_fill == CacheFill::Normal {
                     cache.put(cache_key, &bytes);
                 }
                 Ok(bytes)
             }
         } else {
-            let bytes = self.read_data_block(handle, file)?;
+            let (bytes, _) = self.read_data_block(handle, file)?;
             crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
             read_metrics.record_data_block_read();
             Ok(bytes)
@@ -262,11 +262,13 @@ impl SstFileIo {
             *window = None;
             let desired = readahead.next_bytes;
             let Some(fetched) = self.try_read_window(file, handle, reverse, span, desired)? else {
-                return self.read_data_block(handle, Some(file)).and_then(|block| {
-                    crate::sst::data_block::DataBlockLayout::parse(&block)?;
-                    read_metrics.record_data_block_read();
-                    Ok(block)
-                });
+                return self
+                    .read_data_block(handle, Some(file))
+                    .and_then(|(block, _)| {
+                        crate::sst::data_block::DataBlockLayout::parse(&block)?;
+                        read_metrics.record_data_block_read();
+                        Ok(block)
+                    });
             };
             let frame = fetched
                 .frame(handle)
@@ -281,7 +283,7 @@ impl SstFileIo {
             Ok((block, charge)) => Self::retain_data_bytes(block, charge),
             Err(MidgeError::ResourceLimit(_)) => {
                 *window = None;
-                self.read_data_block(handle, Some(file))?
+                self.read_data_block(handle, Some(file))?.0
             }
             Err(error) => return Err(error),
         };
@@ -337,10 +339,11 @@ impl SstFileIo {
             })?;
             // Leave room to decode the current block. A tight budget can
             // shrink the window further or fall back to reading one frame.
-            if len > budget.limit().saturating_sub(budget.used()) / 2 {
+            let share = budget.share();
+            if len > share.limit().saturating_sub(share.used()) / 2 {
                 return Ok(None);
             }
-            match budget.reserve(len, "SST scan readahead") {
+            match budget.reserve_spare(len, "SST scan readahead") {
                 Ok(charge) => Some(charge),
                 Err(MidgeError::ResourceLimit(_)) => return Ok(None),
                 Err(error) => return Err(error),

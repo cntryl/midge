@@ -212,7 +212,7 @@ fn walk_carried(
         block.clone(),
         SST_FORMAT_V5,
         false,
-        Some(budget.clone()),
+        Some(budget.clone().into()),
         scratch,
     ) {
         Ok(cursor) => cursor,
