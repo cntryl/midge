@@ -246,9 +246,18 @@ fn encode_journal_record<T: ?Sized + serde::Serialize>(
     Ok(record)
 }
 
+/// The edit id that the durable snapshot covers, or zero without a snapshot.
 pub(crate) fn checkpoint_edit_id_with_fs(
     fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
 ) -> MidgeResult<u64> {
+    Ok(snapshot_edit_id_with_fs(fs)?.unwrap_or(0))
+}
+
+/// The edit id that a valid snapshot beside the journal covers, or `None` if
+/// there is no snapshot.
+fn snapshot_edit_id_with_fs(
+    fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
+) -> MidgeResult<Option<u64>> {
     use cntryl_midge_core::io::traits::{FsPath, OpenMode, OpenOptions};
 
     let path = FsPath::new(super::files::MANIFEST_SNAPSHOT);
@@ -258,7 +267,7 @@ pub(crate) fn checkpoint_edit_id_with_fs(
         Err(error) => return Err(FsError::into_midge(error)),
     };
     if !snapshot_exists {
-        return Ok(0);
+        return Ok(None);
     }
 
     let file = fs
@@ -275,7 +284,7 @@ pub(crate) fn checkpoint_edit_id_with_fs(
     let len = file.len().map_err(FsError::into_midge)?;
     let bytes = file.read_at(0, len).map_err(FsError::into_midge)?;
     let manifest: crate::metadata::Manifest = super::codec::decode(super::codec::MANIFEST, &bytes)?;
-    Ok(manifest.edit_checkpoint_id)
+    Ok(Some(manifest.edit_checkpoint_id))
 }
 
 #[cfg(any(test, feature = "internal-testing"))]

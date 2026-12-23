@@ -102,6 +102,14 @@ end, and no verified fsync marker follows except the append's own, ending
 the file (#1251). A CRC mismatch without such a zero page, or with more
 markers after it, is corruption: a later completed sync made it durable.
 
+This rule needs proof that the journal belongs to durable history. Normally
+that is a verified marker before the record. A checkpoint empties the journal,
+so the first append after it has none. Replay then accepts a lost page in the
+first record only if a valid snapshot is beside the journal and the edit id of
+the append, from its marker or its first bytes, is at most one above the edit
+id that the snapshot covers (#1355). Without a snapshot, with a higher id, or
+with an id that cannot be read, the damaged first record is corruption.
+
 The record CRC covers only the payload, so a corrupt length field looks the
 same as a torn payload. If the bytes that length would swallow contain a
 verified fsync marker, the length is corrupt: durable edits follow it. Replay

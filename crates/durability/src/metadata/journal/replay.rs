@@ -1,8 +1,8 @@
 use super::{
-    journal_deserialize, FsError, FsyncMarker, JournalEdit, JournalEditEnvelope, ManifestEdit,
-    MidgeResult, ADVANCE_FLUSH_FRONTIER_RECORD_TYPE, BATCH_RECORD_TYPE,
-    COMPLETE_SST_DELETE_RECORD_TYPE, DROP_COLUMN_FAMILY_AT_RECORD_TYPE, FSYNC_MARKER_TYPE,
-    JOURNAL_FILE, RECLAIM_COLUMN_FAMILY_RECORD_TYPE,
+    journal_deserialize, snapshot_edit_id_with_fs, FsError, FsyncMarker, JournalEdit,
+    JournalEditEnvelope, ManifestEdit, MidgeResult, ADVANCE_FLUSH_FRONTIER_RECORD_TYPE,
+    BATCH_RECORD_TYPE, COMPLETE_SST_DELETE_RECORD_TYPE, DROP_COLUMN_FAMILY_AT_RECORD_TYPE,
+    FSYNC_MARKER_TYPE, JOURNAL_FILE, RECLAIM_COLUMN_FAMILY_RECORD_TYPE,
 };
 
 pub(super) fn replay_journal_with_state(
@@ -29,11 +29,14 @@ pub(super) fn replay_journal_with_mode(
         return Ok(JournalReplay::empty());
     };
 
-    replay_journal_file(&*file, mode, scope)
+    replay_journal_file(&*file, &|| snapshot_edit_id_with_fs(fs), mode, scope)
 }
 
+/// `covered_edit_id` reads the edit id that a valid snapshot beside the journal
+/// covers. Only a refused first record asks for it.
 fn replay_journal_file(
     file: &dyn cntryl_midge_core::io::ReadFile,
+    covered_edit_id: &dyn Fn() -> MidgeResult<Option<u64>>,
     mode: JournalReplayMode,
     scope: Option<&cntryl_midge_core::common::DeadlineScope>,
 ) -> MidgeResult<JournalReplay> {
@@ -48,19 +51,21 @@ fn replay_journal_file(
 
     while offset < file_len {
         check_replay_scope(scope)?;
-        let status =
-            match read_journal_record(file, offset, file_len, state.last_marker_offset.is_some()) {
-                Ok(status) => status,
-                // A read error is not evidence of corruption: salvaging past it
-                // would drop durable edits whose bytes are fine.
-                Err(error)
-                    if mode == JournalReplayMode::SalvagePrefix && error.is_salvageable() =>
-                {
-                    corruption = Some(format!("at byte {offset}: {error}"));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
+        let read = if offset == 0 {
+            read_first_journal_record(file, file_len, covered_edit_id)
+        } else {
+            read_journal_record(file, offset, file_len, state.last_marker_offset.is_some())
+        };
+        let status = match read {
+            Ok(status) => status,
+            // A read error is not evidence of corruption: salvaging past it
+            // would drop durable edits whose bytes are fine.
+            Err(error) if mode == JournalReplayMode::SalvagePrefix && error.is_salvageable() => {
+                corruption = Some(format!("at byte {offset}: {error}"));
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         check_replay_scope(scope)?;
         match status {
             JournalRecordStatus::Record(record) => {
@@ -185,7 +190,12 @@ fn replay_immutable_journal(
             Ok(self.0.len() as u64)
         }
     }
-    replay_journal_file(&SliceFile(bytes), JournalReplayMode::Strict, Some(scope))
+    replay_journal_file(
+        &SliceFile(bytes),
+        &|| Ok(None),
+        JournalReplayMode::Strict,
+        Some(scope),
+    )
 }
 
 fn identified_edits_after(replay: JournalReplay, checkpoint: u64) -> Vec<(u64, ManifestEdit)> {
@@ -273,6 +283,70 @@ pub(super) fn open_journal_for_replay(
         Err(cntryl_midge_core::io::traits::FsError::NotFound(_)) => Ok(None),
         Err(e) => Err(FsError::into_midge(e)),
     }
+}
+
+/// Read the record at byte 0, which no marker precedes.
+///
+/// A checkpoint empties the journal, so the first append after it starts here.
+/// If that append lost a page before its sync, the record is a torn tail, but
+/// only when the snapshot beside the journal proves that nothing acknowledged
+/// is missing (#1355). Every other damaged first record stays corruption.
+fn read_first_journal_record(
+    file: &dyn cntryl_midge_core::io::ReadFile,
+    file_len: u64,
+    covered_edit_id: &dyn Fn() -> MidgeResult<Option<u64>>,
+) -> MidgeResult<JournalRecordStatus> {
+    let read = read_journal_record(file, 0, file_len, false);
+    let refused = match &read {
+        Ok(JournalRecordStatus::Record(record)) => validate_journal_record_crc(record).is_err(),
+        Ok(_) => false,
+        Err(error) => error.is_salvageable(),
+    };
+    if refused {
+        if let Some(edit_id) = torn_first_append_edit_id(file, file_len)? {
+            // An id further on would mean that edits between the snapshot and
+            // this append are gone.
+            let covered = covered_edit_id()?;
+            if covered.is_some_and(|covered| edit_id <= covered.saturating_add(1)) {
+                return Ok(JournalRecordStatus::PartialPayload { record_start: 0 });
+            }
+        }
+    }
+    read
+}
+
+/// The edit id of the single append that makes up the whole journal, if that
+/// append lost a page before its sync. `None` for any other shape, and when
+/// neither the marker nor the start of the edit shows the id.
+fn torn_first_append_edit_id(
+    file: &dyn cntryl_midge_core::io::ReadFile,
+    file_len: u64,
+) -> MidgeResult<Option<u64>> {
+    /// Start of an edit envelope: a map of two fields, then the first name.
+    const ENVELOPE_START: &[u8] = b"\x82\xa7edit_id";
+    const RECORD_HEADER_LEN: usize = 5;
+
+    let bytes = file.read_at(0, file_len).map_err(FsError::into_midge)?;
+    let torn = if bytes[0] == 0 {
+        is_torn_page_hole(&bytes, 0)
+    } else if validate_journal_record_type(bytes[0], 0).is_ok()
+        && record_frames_complete_extent(file, 0, file_len)?
+    {
+        let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        is_torn_final_record(file, 0, 5 + u64::from(len) + 4, file_len)?
+    } else {
+        false
+    };
+    if !torn {
+        return Ok(None);
+    }
+    if let Some((_, marker)) = verified_fsync_markers(&bytes).pop() {
+        return Ok(Some(marker.last_persisted_sequence));
+    }
+    Ok(bytes
+        .get(RECORD_HEADER_LEN + crate::metadata::codec::HEADER_BYTES..)
+        .and_then(|envelope| envelope.strip_prefix(ENVELOPE_START))
+        .and_then(|edit_id| rmp_serde::from_slice(edit_id).ok()))
 }
 
 pub(super) fn read_journal_record(
@@ -514,9 +588,18 @@ fn contains_verified_fsync_marker(bytes: &[u8]) -> bool {
 
 /// The end offset of every complete, CRC-valid fsync marker record in `bytes`.
 fn verified_fsync_marker_ends(bytes: &[u8]) -> Vec<usize> {
+    verified_fsync_markers(bytes)
+        .into_iter()
+        .map(|(end, _)| end)
+        .collect()
+}
+
+/// Every complete, CRC-valid fsync marker record in `bytes`, with its end
+/// offset.
+fn verified_fsync_markers(bytes: &[u8]) -> Vec<(usize, FsyncMarker)> {
     const HEADER_LEN: usize = 5;
     const CRC_LEN: usize = 4;
-    let mut ends = Vec::new();
+    let mut markers = Vec::new();
     let mut start = 0;
     while let Some(found) = bytes[start..]
         .iter()
@@ -541,13 +624,14 @@ fn verified_fsync_marker_ends(bytes: &[u8]) -> Vec<usize> {
         };
         let payload = &bytes[payload_start..crc_start];
         let expected = u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
-        if crc32c::crc32c(payload) == expected
-            && journal_deserialize::<FsyncMarker>(payload).is_ok()
-        {
-            ends.push(crc_start + CRC_LEN);
+        if crc32c::crc32c(payload) != expected {
+            continue;
+        }
+        if let Ok(marker) = journal_deserialize::<FsyncMarker>(payload) {
+            markers.push((crc_start + CRC_LEN, marker));
         }
     }
-    ends
+    markers
 }
 
 fn validate_journal_record_type(record_type: u8, record_start: u64) -> MidgeResult<()> {
