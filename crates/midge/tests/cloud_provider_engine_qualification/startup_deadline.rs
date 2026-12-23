@@ -12,13 +12,14 @@ use std::time::Instant;
 
 #[path = "native_startup_proxy.rs"]
 pub(crate) mod proxy;
-use proxy::{Control, DelayMode, LeaseCondition, NativeStartupProxy};
+use proxy::{Control, DelayMode, LeaseCondition, NativeStartupProxy, GIVE_UP_LIMIT};
 
 // Healthy opens and requests need a small part of these limits, so a slow
 // runner does not reach them. Held requests outlast them by construction.
 const OPEN_BUDGET: Duration = Duration::from_secs(4);
-/// Limit of one request. An open that returns sooner was ended by its budget.
-const IO_BUDGET: Duration = Duration::from_secs(12);
+/// Limit of one request, well above `GIVE_UP_LIMIT`: whatever ends before that
+/// was ended by the open budget.
+const IO_BUDGET: Duration = Duration::from_secs(20);
 const CLEANUP_WAIT: Duration = Duration::from_secs(30);
 static CASE_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -369,7 +370,7 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
     );
     assert!(delayed
         .iter()
-        .all(|request| request.completed.duration_since(request.started) < IO_BUDGET));
+        .all(|request| request.completed.duration_since(request.started) < GIVE_UP_LIMIT));
     assert!(requests.iter().all(|request| request.method != "PUT"));
     assert_eq!(
         fixture
@@ -386,7 +387,7 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
     );
     assert_eq!(trace.aborted.load(Ordering::Acquire), 0);
     // Cooperative native fixture envelope, not a preemption promise for arbitrary local syscalls.
-    assert!(elapsed < IO_BUDGET, "{elapsed:?}");
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert_fast_same_path_reopens(&fixture);
 }
 
@@ -437,7 +438,7 @@ fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acqui
     assert_eq!(held[0].method, "HEAD");
     assert!(held[0].client_cancelled);
     trace.assert_no_runtime_admission();
-    assert!(elapsed < IO_BUDGET, "{elapsed:?}");
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert!(
         clean,
         "actual owned startup cleanup must finish successfully before reopen"
@@ -627,7 +628,7 @@ fn should_retain_native_cleanup_when_committed_lease_cas_response_exceeds_open_b
             .load(Ordering::Acquire),
         0
     );
-    assert!(elapsed < IO_BUDGET, "{elapsed:?}");
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert!(
         cleanup,
         "retained uncertain owner must perform an exact If-Match expiration, native={requests:?}"

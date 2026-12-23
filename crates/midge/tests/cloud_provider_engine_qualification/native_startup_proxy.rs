@@ -14,6 +14,10 @@ const CATALOG: &str = "/wal/publication-catalog.v1.json";
 const MIRROR: &str = "/wal/publication-catalog.v1.mirror.json";
 const LEASE: &str = "/midge_primary_lease.json";
 const SOCKET_WAIT: Duration = Duration::from_secs(30);
+/// How long a held request waits for the engine to give up on it. The open
+/// budget ends it well before this; a request bounded only by the request limit
+/// is still open here, gets its response, and fails the test.
+pub const GIVE_UP_LIMIT: Duration = Duration::from_secs(12);
 /// Two of these outlast the open budget; one alone does not.
 const DISCOVERY_DELAY: Duration = Duration::from_millis(2_500);
 /// Outlasts the open budget, and is well below the request limit.
@@ -206,9 +210,15 @@ impl Control {
         *self.committed_response_hold.lock().unwrap() = false;
     }
 
-    /// Keeps the response until the client gives up or the test releases it.
+    /// Keeps the response until the client gives up or the test releases it. A
+    /// hold that runs out counts as released, so it cannot pass for one that
+    /// lasted until the caller returned.
     fn hold_committed_response(&self, stream: &TcpStream) -> io::Result<()> {
-        wait_for_client_to_close(stream, || *self.committed_response_hold.lock().unwrap())
+        let held = || *self.committed_response_hold.lock().unwrap();
+        if !wait_for_client_to_close(stream, held)? {
+            self.release_committed_response();
+        }
+        Ok(())
     }
 
     fn should_hold_committed_response(&self, observation: &RequestObservation) -> bool {
@@ -417,12 +427,15 @@ fn client_closed(stream: &TcpStream) -> io::Result<bool> {
 
 /// Waits while `held` until the client closes its connection. Bounded, so that
 /// an engine that never gives up fails the test instead of hanging it.
-fn wait_for_client_to_close(stream: &TcpStream, held: impl Fn() -> bool) -> io::Result<()> {
-    let until = Instant::now() + SOCKET_WAIT;
-    while held() && Instant::now() < until && !client_closed(stream)? {
+fn wait_for_client_to_close(stream: &TcpStream, held: impl Fn() -> bool) -> io::Result<bool> {
+    let until = Instant::now() + GIVE_UP_LIMIT;
+    while held() && Instant::now() < until {
+        if client_closed(stream)? {
+            return Ok(true);
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn forward(request: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
