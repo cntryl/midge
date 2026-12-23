@@ -227,6 +227,7 @@ impl EventLoop {
                 .backlog()
                 .retry_timeout(),
             self.cloud_local_retirement_retry_timeout(),
+            self.ddl_recovery_timeout(),
             self.flush_retry_timeout(false),
             CompactionCoordinator::publication_retry_timeout(self),
             Some(self.background_maintenance_timeout()),
@@ -292,6 +293,7 @@ impl EventLoop {
         self.drain_cloud_wal_upload_backlog();
         self.tick_hybrid_storage();
         self.drain_hybrid_storage_events();
+        self.settle_ambiguous_ddl_if_due();
         self.progress_committed_ddl_mirror();
         self.resume_reserved_compaction_if_ready();
         self.drain_cloud_wal_upload_backlog();

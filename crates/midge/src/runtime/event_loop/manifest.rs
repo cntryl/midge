@@ -25,7 +25,7 @@ impl ManifestCoordinator {
         }
     }
 
-    fn ddl_authority(
+    pub(super) fn ddl_authority(
         event_loop: &EventLoop,
     ) -> cntryl_midge_core::common::MidgeResult<Option<crate::runtime::ddl::DdlLeaseAuthority>>
     {
@@ -156,58 +156,33 @@ impl ManifestCoordinator {
                 return HandleOutcome::Continue;
             }
         }
-        if event_loop.authority.fencing.ddl_authority_ambiguous {
-            match crate::runtime::ddl::reconcile_prepared_within(
-                &mut event_loop.state,
-                event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                authority.as_ref(),
-                &deadline,
-            ) {
-                Ok(()) => {
-                    event_loop.authority.fencing.ddl_authority_ambiguous = false;
-                    event_loop.publish_snapshot();
-                    event_loop.publish_family_catalog();
-                }
-                Err(error) => {
-                    event_loop.publish_snapshot();
-                    event_loop.publish_family_catalog();
-                    event_loop.respond(
-                        request_id,
-                        RuntimeResponse::Error {
-                            request_id,
-                            error: cntryl_midge_core::common::MidgeError::Fenced(format!(
-                                "DDL authority remains ambiguous: {error}"
-                            )),
-                        },
-                    );
-                    return HandleOutcome::Continue;
-                }
-            }
+        if Self::reject_unsettled_ddl(event_loop, request_id, &deadline) {
+            return HandleOutcome::Continue;
         }
 
         let result = event_loop.force_wal_sync(msg_rx).and_then(|()| {
-            let cf_id = if let Some(existing) = event_loop
-                .state
-                .manifest
-                .get_column_family_by_name(name)
-            {
-                existing.id
-            } else {
-                let edit = crate::runtime::ddl::create_edit(&event_loop.state, name)?;
-                let cf_id = match &edit {
-                    cntryl_midge_durability::metadata::ManifestEdit::CreateColumnFamily { id, .. } => *id,
-                    _ => unreachable!("create_edit returned a non-create edit"),
+            let cf_id =
+                if let Some(existing) = event_loop.state.manifest.get_column_family_by_name(name) {
+                    existing.id
+                } else {
+                    let edit = crate::runtime::ddl::create_edit(&event_loop.state, name)?;
+                    let cf_id = match &edit {
+                        cntryl_midge_durability::metadata::ManifestEdit::CreateColumnFamily {
+                            id,
+                            ..
+                        } => *id,
+                        _ => unreachable!("create_edit returned a non-create edit"),
+                    };
+                    crate::runtime::ddl::execute_within(
+                        &mut event_loop.state,
+                        event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
+                        &edit,
+                        authority.as_ref(),
+                        &deadline,
+                    )?;
+                    event_loop.authority.fencing.ddl_authority_ambiguous = false;
+                    cf_id
                 };
-                crate::runtime::ddl::execute_within(
-                    &mut event_loop.state,
-                    event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                    &edit,
-                    authority.as_ref(),
-                    &deadline,
-                )?;
-                event_loop.authority.fencing.ddl_authority_ambiguous = false;
-                cf_id
-            };
 
             // Local journal application (and remote DDL CAS in cloud mode) is
             // the authority switch. A later auxiliary metadata mirror error
@@ -215,10 +190,7 @@ impl ManifestCoordinator {
             // public handle registry behind the runtime state.
             event_loop.publish_snapshot();
             event_loop.publish_family_catalog();
-            if let Err(error) = Self::mirror_committed_create(event_loop, &deadline) {
-                event_loop.state.mark_persistence_anomaly();
-                tracing::warn!(%error, cf_id, "column-family create committed but metadata mirror remains degraded");
-            }
+            Self::finish_committed_create(event_loop, cf_id, &deadline);
             Ok(cf_id)
         });
         if result.is_err() {
@@ -232,6 +204,37 @@ impl ManifestCoordinator {
         event_loop.publish_family_catalog();
         event_loop.respond(request_id, resp);
         HandleOutcome::Continue
+    }
+
+    /// Settle an earlier change with an unknown result, or answer the request
+    /// with the reason it cannot run yet.
+    fn reject_unsettled_ddl(
+        event_loop: &mut EventLoop,
+        request_id: u64,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> bool {
+        if !event_loop.authority.fencing.ddl_authority_ambiguous {
+            return false;
+        }
+        let Err(error) = Self::settle_ambiguous_ddl(event_loop, deadline) else {
+            return false;
+        };
+        let error = cntryl_midge_core::common::MidgeError::Fenced(format!(
+            "DDL authority remains ambiguous: {error}"
+        ));
+        event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
+        true
+    }
+
+    pub(super) fn finish_committed_create(
+        event_loop: &mut EventLoop,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) {
+        if let Err(error) = Self::mirror_committed_create(event_loop, deadline) {
+            event_loop.state.mark_persistence_anomaly();
+            tracing::warn!(%error, cf_id, "column-family create committed but metadata mirror remains degraded");
+        }
     }
 
     fn mirror_committed_create(
@@ -272,41 +275,18 @@ impl ManifestCoordinator {
             }
         }
         if event_loop.authority.fencing.ddl_authority_ambiguous {
-            match crate::runtime::ddl::reconcile_prepared_within(
-                &mut event_loop.state,
-                event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                authority.as_ref(),
-                &deadline,
-            ) {
-                Ok(()) => {
-                    event_loop.authority.fencing.ddl_authority_ambiguous = false;
-                    event_loop.publish_snapshot();
-                    event_loop.publish_family_catalog();
-                    let drop_committed = event_loop
-                        .state
-                        .manifest
-                        .column_families
-                        .iter()
-                        .any(|cf| cf.id == cf_id && cf.deleted_at.is_some());
-                    if drop_committed {
-                        Self::finish_committed_drop(event_loop, request_id, cf_id, &deadline);
-                        return HandleOutcome::Continue;
-                    }
-                }
-                Err(error) => {
-                    event_loop.publish_snapshot();
-                    event_loop.publish_family_catalog();
-                    event_loop.respond(
-                        request_id,
-                        RuntimeResponse::Error {
-                            request_id,
-                            error: cntryl_midge_core::common::MidgeError::Fenced(format!(
-                                "DDL authority remains ambiguous: {error}"
-                            )),
-                        },
-                    );
-                    return HandleOutcome::Continue;
-                }
+            if Self::reject_unsettled_ddl(event_loop, request_id, &deadline) {
+                return HandleOutcome::Continue;
+            }
+            let drop_committed = event_loop
+                .state
+                .manifest
+                .column_families
+                .iter()
+                .any(|cf| cf.id == cf_id && cf.deleted_at.is_some());
+            if drop_committed {
+                Self::respond_result(event_loop, request_id, Ok(()));
+                return HandleOutcome::Continue;
             }
         }
 
@@ -332,14 +312,14 @@ impl ManifestCoordinator {
             event_loop.publish_family_catalog();
             Self::respond_result(event_loop, request_id, Err(error));
         } else {
-            Self::finish_committed_drop(event_loop, request_id, cf_id, &deadline);
+            Self::finish_committed_drop(event_loop, cf_id, &deadline);
+            Self::respond_result(event_loop, request_id, Ok(()));
         }
         HandleOutcome::Continue
     }
 
-    fn finish_committed_drop(
+    pub(super) fn finish_committed_drop(
         event_loop: &mut EventLoop,
-        request_id: u64,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) {
@@ -377,7 +357,6 @@ impl ManifestCoordinator {
             event_loop.publish_snapshot();
             tracing::warn!(%error, cf_id, "column-family drop committed but metadata mirror remains degraded");
         }
-        Self::respond_result(event_loop, request_id, Ok(()));
     }
 
     /// Promote a DDL ambiguity recorded by the DDL path into runtime fencing.
@@ -388,6 +367,7 @@ impl ManifestCoordinator {
     fn record_ddl_authority_ambiguity(event_loop: &mut EventLoop) {
         if event_loop.state.take_ddl_authority_ambiguous() {
             event_loop.authority.fencing.ddl_authority_ambiguous = true;
+            event_loop.authority.ddl_recovery.failed();
             event_loop.state.mark_persistence_anomaly();
             event_loop.publish_snapshot();
         }

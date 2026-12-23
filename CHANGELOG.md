@@ -28,6 +28,13 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   `compact_all` that times out still returns `Timeout`, and a compaction that
   had started publishing finishes in the background. One that had written
   nothing yet no longer blocks later compactions either (#1310).
+- A failed or timed-out registry write during `create_column_family` or
+  `drop_column_family` no longer stops all writes until reopen. If the store
+  had not applied the write, nothing submitted it again, so writes stayed
+  `Fenced` and shutdown timed out even after the store recovered. The engine now
+  submits the same operation again after 1 second, then up to every 30 seconds,
+  on the next column-family call, and at shutdown. The interrupted change then
+  takes effect. Writes are still refused while its result is unknown (#1313).
 - Failed cloud metadata publications no longer block a FORMAT 10 database. Two
   failed uploads, at any time apart, used up the fixed upload slots for good:
   every later flush, compaction and column-family change failed with

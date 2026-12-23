@@ -19,6 +19,11 @@ impl RuntimeFence {
                     .into(),
             ));
         }
+        self.check_lease()
+    }
+
+    /// Whether this writer still holds its lease, whatever else is fenced.
+    pub(super) fn check_lease(&self) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(healthy) = &self.lease_healthy {
             if !healthy.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(cntryl_midge_core::common::MidgeError::Fenced(

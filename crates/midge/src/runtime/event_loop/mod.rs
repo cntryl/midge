@@ -25,6 +25,7 @@ mod compaction;
 mod compaction_retry;
 mod control;
 mod coordination;
+mod ddl_recovery;
 mod dispatch;
 mod durability_sync;
 mod fencing;
@@ -225,6 +226,7 @@ struct AuthorityReadResources {
     read_resources: Option<Arc<ReadResources>>,
     fencing: fencing::RuntimeFence,
     compaction_fence: compaction::CompactionPublicationFence,
+    ddl_recovery: ddl_recovery::DdlRecovery,
 }
 
 struct ShutdownState {
