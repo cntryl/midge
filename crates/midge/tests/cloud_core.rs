@@ -13,6 +13,9 @@ mod compaction_outage;
 #[path = "cloud_core/ddl_outage.rs"]
 mod ddl_outage;
 
+#[path = "cloud_core/lease_outage.rs"]
+mod lease_outage;
+
 #[path = "cloud_core/format10_outage.rs"]
 mod format10_outage;
 

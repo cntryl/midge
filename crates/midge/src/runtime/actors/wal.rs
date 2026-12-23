@@ -1319,7 +1319,17 @@ impl WalActor {
         ) {
             Ok(()) => Ok(true),
             Err(error) => {
-                let error = error.into_validation_error("WAL writer admission validation");
+                let context = "WAL writer admission validation";
+                let error = match error {
+                    // Nothing is logged yet. `Timeout` says that the write may
+                    // be in the WAL, which stops the writer for good.
+                    error @ cntryl_midge_durability::lease::LeaseError::Timeout(_) => {
+                        MidgeError::Busy(format!(
+                            "{context}: writer lease authority is unavailable: {error}"
+                        ))
+                    }
+                    error => error.into_validation_error(context),
+                };
                 if Self::is_authority_failure(&error) {
                     self.fence_with_cause(
                         state,
