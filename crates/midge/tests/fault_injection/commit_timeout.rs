@@ -73,7 +73,7 @@ fn should_keep_a_queued_commit_charged_after_its_caller_times_out() {
 }
 
 #[test]
-fn should_refuse_a_commit_and_go_on_when_it_times_out_before_the_wal_queue() {
+fn should_keep_the_writer_open_when_a_commit_times_out_before_the_wal_queue() {
     for pool_size in [1024, 16 * 1024] {
         // Arrange: the small pool exercises the spilled route; both requests
         // traverse Transaction, RuntimeHandle, the actor and the real writer.

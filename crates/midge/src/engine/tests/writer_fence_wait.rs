@@ -39,11 +39,40 @@ fn present_after_reopen(directory: &std::path::Path, keys: &[&[u8]]) -> MidgeRes
     Ok(present)
 }
 
-fn assert_writes_go_on_after_a_busy_fence(
+/// What one commit that waited for a busy fence got, and what followed it.
+struct BusyFence {
+    refused: MidgeResult<()>,
+    flushed: MidgeResult<()>,
+    later: MidgeResult<()>,
+    shutdown: MidgeResult<()>,
+    present: Vec<bool>,
+}
+
+impl BusyFence {
+    /// The refusal is definite, and nothing else was affected by it.
+    fn assert_only_refused(&self) {
+        let Self {
+            refused,
+            flushed,
+            later,
+            shutdown,
+            present,
+        } = self;
+        assert!(
+            flushed.is_ok() && later.is_ok() && shutdown.is_ok(),
+            "refused: {refused:?}; flush: {flushed:?}; later: {later:?}; shutdown: {shutdown:?}"
+        );
+        assert!(matches!(refused, Err(MidgeError::Busy(_))), "{refused:?}");
+        assert_eq!(*present, [true, false, true]);
+    }
+}
+
+/// Let one commit wait for the fence until its storage budget ends. A lease
+/// renewal holds the same lock across its own disk writes.
+fn commit_past_a_busy_fence(
     transaction_pool: usize,
     options: WriteOptions,
-) -> MidgeResult<()> {
-    // Arrange: a lease renewal holds this lock across its own disk writes.
+) -> MidgeResult<BusyFence> {
     let directory = tempfile::tempdir()?;
     let mut engine = open(directory.path(), transaction_pool)?;
     put(&engine, b"before", WriteOptions::sync())?;
@@ -61,7 +90,6 @@ fn assert_writes_go_on_after_a_busy_fence(
         std::thread::sleep(Duration::from_millis(1));
     };
 
-    // Act: one commit waits for the fence until its storage budget ends.
     let refused = put(&engine, b"refused", options);
     drop(held);
     let family = engine
@@ -72,15 +100,13 @@ fn assert_writes_go_on_after_a_busy_fence(
     let shutdown = engine.shutdown(Duration::from_secs(20));
     drop(engine);
     let present = present_after_reopen(directory.path(), &[b"before", b"refused", b"later"])?;
-
-    // Assert: the refusal is definite, and the caller can retry.
-    assert!(
-        flushed.is_ok() && later.is_ok() && shutdown.is_ok(),
-        "refused: {refused:?}; flush: {flushed:?}; later: {later:?}; shutdown: {shutdown:?}"
-    );
-    assert!(matches!(refused, Err(MidgeError::Busy(_))), "{refused:?}");
-    assert_eq!(present, [true, false, true]);
-    Ok(())
+    Ok(BusyFence {
+        refused,
+        flushed,
+        later,
+        shutdown,
+        present,
+    })
 }
 
 /// Large enough for the test's values, and too small for them.
@@ -89,25 +115,31 @@ const POOLS: [usize; 2] = [1024 * 1024, 1024];
 #[test]
 fn should_accept_later_writes_when_the_writer_fence_was_busy_past_the_storage_timeout(
 ) -> MidgeResult<()> {
-    // Arrange
-    let commits = POOLS.map(|pool| (pool, WriteOptions::sync()));
+    // Arrange: a commit that stays in memory, and one that spills.
+    let [resident, spilled] = POOLS;
 
-    // Act and assert: the shared schedule checks a resident and a spilled commit.
-    for (pool, options) in commits {
-        assert_writes_go_on_after_a_busy_fence(pool, options)?;
-    }
+    // Act
+    let resident = commit_past_a_busy_fence(resident, WriteOptions::sync())?;
+    let spilled = commit_past_a_busy_fence(spilled, WriteOptions::sync())?;
+
+    // Assert
+    resident.assert_only_refused();
+    spilled.assert_only_refused();
     Ok(())
 }
 
 #[test]
 fn should_accept_later_writes_when_the_fence_was_busy_for_a_buffered_commit() -> MidgeResult<()> {
-    // Arrange
-    let commits = POOLS.map(|pool| (pool, WriteOptions::buffered()));
+    // Arrange: a commit that stays in memory, and one that spills.
+    let [resident, spilled] = POOLS;
 
-    // Act and assert: the shared schedule checks a resident and a spilled commit.
-    for (pool, options) in commits {
-        assert_writes_go_on_after_a_busy_fence(pool, options)?;
-    }
+    // Act
+    let resident = commit_past_a_busy_fence(resident, WriteOptions::buffered())?;
+    let spilled = commit_past_a_busy_fence(spilled, WriteOptions::buffered())?;
+
+    // Assert
+    resident.assert_only_refused();
+    spilled.assert_only_refused();
     Ok(())
 }
 
