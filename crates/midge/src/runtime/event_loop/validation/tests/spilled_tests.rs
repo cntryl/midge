@@ -1,6 +1,8 @@
 use super::*;
 use crate::runtime::event_loop::wal::SpilledTransactionRequest;
 
+#[path = "spilled_progress.rs"]
+mod progress;
 #[path = "spilled_source_memory.rs"]
 mod source_memory;
 

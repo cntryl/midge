@@ -412,6 +412,9 @@ pub(crate) struct TransactionWriteSet {
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
+    /// Whether an insert-only operation was staged. One that was then refused
+    /// may set it too, which only costs a check at commit.
+    insert_only: bool,
     #[cfg(feature = "otel")]
     operation_bytes: usize,
     disk_budget: Option<SpillDiskBudget>,
@@ -439,6 +442,7 @@ impl TransactionWriteSet {
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
+            insert_only: false,
             #[cfg(feature = "otel")]
             operation_bytes: 0,
             disk_budget: None,
@@ -497,6 +501,13 @@ impl TransactionWriteSet {
                 )?;
             }
         }
+        self.insert_only |= matches!(
+            &op,
+            TransactionOp::Put {
+                insert_only: true,
+                ..
+            }
+        );
         let ordinal_op = OrdinalOp {
             ordinal: self.next_ordinal,
             op,
@@ -672,6 +683,7 @@ impl TransactionWriteSet {
         };
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
+        self.insert_only = false;
         #[cfg(feature = "otel")]
         {
             self.operation_bytes = 0;
@@ -687,6 +699,7 @@ impl TransactionWriteSet {
             _resident_charge: self.resident_charge.take().map(Box::new),
             assertion_charge: None,
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
+            insert_only: std::mem::take(&mut self.insert_only),
         };
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
@@ -724,6 +737,7 @@ pub(crate) struct TransactionOpSource {
     /// The pool charge for the assertions submitted with this source.
     assertion_charge: Option<Box<ResourceReservation>>,
     op_count: usize,
+    insert_only: bool,
 }
 
 impl TransactionOpSource {
@@ -735,6 +749,10 @@ impl TransactionOpSource {
 
     pub(crate) fn owns_assertion_charge(&self) -> bool {
         self.assertion_charge.is_some()
+    }
+
+    pub(crate) fn has_insert_only(&self) -> bool {
+        self.insert_only
     }
 
     /// Proportional ceiling for one streamed pass. Actual allocations below

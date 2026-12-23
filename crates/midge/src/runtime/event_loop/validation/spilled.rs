@@ -1,12 +1,14 @@
 //! Owned spill-source reads on the existing bounded validation worker.
 
 use super::{ValidationCompletion, ValidationTask, FAMILY_CAPTURE_BYTES, MAX_VALIDATION_JOBS};
-use crate::runtime::actors::wal::{SpilledValidationInput, SpilledValidationProof};
+use crate::runtime::actors::wal::{
+    SpilledValidationInput, SpilledValidationProof, SpilledValidationSources, ValidationCut,
+};
 use crate::runtime::event_loop::wal::{SpilledTransactionRequest, WalCoordinator};
 use crate::runtime::event_loop::EventLoop;
 use crate::runtime::snapshot_pins::OwnedSnapshotPin;
 use crate::runtime::state::RecentDeleteRange;
-use crate::runtime::{ReadSnapshot, RuntimeMsg, RuntimeResponse};
+use crate::runtime::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use crossbeam::channel::Receiver;
@@ -15,9 +17,8 @@ use std::sync::Arc;
 
 pub(in crate::runtime::event_loop) struct SpilledValidationJob {
     pub(super) request: SpilledTransactionRequest,
-    snapshots: HashMap<u32, Arc<ReadSnapshot>>,
+    sources: SpilledValidationSources,
     recent_ranges: Vec<RecentDeleteRange>,
-    applied_sequence: u64,
     writer_epoch: u64,
     deadline: OperationDeadline,
     memory: ResourceBudget,
@@ -38,9 +39,8 @@ impl SpilledValidationJob {
             }
             let proof = SpilledValidationProof::read(SpilledValidationInput {
                 source: &self.request.source,
-                snapshots: &self.snapshots,
+                sources: &self.sources,
                 recent_ranges: &self.recent_ranges,
-                applied_sequence: self.applied_sequence,
                 assertions: &self.request.assertions,
                 start_sequence: self.request.start_sequence,
                 conflict_policy: self.request.conflict_policy,
@@ -60,19 +60,6 @@ impl SpilledValidationJob {
         });
         ValidationCompletion::Spilled { job: self, proof }
     }
-
-    fn sources_match(&self, event_loop: &EventLoop) -> bool {
-        self.applied_sequence == event_loop.state.applied_sequence
-            && self.snapshots.iter().all(|(cf_id, snapshot)| {
-                event_loop.state.get_cf(*cf_id).is_some_and(|family| {
-                    snapshot.has_sources(
-                        &family.memtable,
-                        &family.immutable_memtables,
-                        &event_loop.state.manifest.read_view_for(*cf_id),
-                    )
-                })
-            })
-    }
 }
 
 impl EventLoop {
@@ -86,19 +73,20 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return None;
         }
+        if !request.needs_check()
+            || request
+                .validation
+                .as_ref()
+                .is_some_and(|proof| proof.is_current(&self.state))
+        {
+            return Some(request);
+        }
+        request.validation = None;
         let families = touched_cfs
             .iter()
             .copied()
             .chain(request.assertions.iter().map(|assertion| assertion.cf_id))
             .collect::<HashSet<_>>();
-        if request
-            .validation
-            .as_ref()
-            .is_some_and(|proof| proof.matches_sources(&self.state))
-        {
-            return Some(request);
-        }
-        request.validation = None;
         if !families.iter().any(|cf_id| {
             self.state
                 .manifest
@@ -125,23 +113,24 @@ impl EventLoop {
             ));
         }
         let request_id = request.request_id;
-        let bytes =
-            spill_retained_bytes(&request, &self.state.recent_delete_ranges, families.len())?;
+        let bytes = spill_retained_bytes(&request, &self.state.recent_delete_ranges, &families)?;
         let reservation = self
             .pipeline
             .validation
             .memory
             .reserve(bytes, "detached spill validation metadata")?;
-        let job = self.capture_spilled_validation_job(request, families, reservation)?;
+        let job = self.capture_spilled_validation_job(request, &families, reservation)?;
         self.pipeline
             .validation
-            .submit(request_id, ValidationTask::Spilled(job))
+            .submit(request_id, ValidationTask::Spilled(job))?;
+        self.note_validation_pass(request_id, families.iter().copied());
+        Ok(())
     }
 
     fn capture_spilled_validation_job(
         &self,
         request: SpilledTransactionRequest,
-        families: HashSet<u32>,
+        families: &HashSet<u32>,
         reservation: ResourceReservation,
     ) -> MidgeResult<SpilledValidationJob> {
         let applied_sequence = self.state.applied_sequence;
@@ -149,7 +138,8 @@ impl EventLoop {
         let acquisition = registry.begin_acquisition(applied_sequence);
         let mut snapshots = HashMap::new();
         let mut pins = Vec::new();
-        for cf_id in families {
+        let mut revisions = Vec::with_capacity(families.len());
+        for &cf_id in families {
             let snapshot = self.create_read_snapshot(cf_id).ok_or_else(|| {
                 MidgeError::InvalidArgument(format!("column family {cf_id} does not exist"))
             })?;
@@ -159,6 +149,11 @@ impl EventLoop {
                 &acquisition,
             )?);
             snapshots.insert(cf_id, Arc::new(snapshot));
+            let family = self
+                .state
+                .get_cf(cf_id)
+                .expect("captured snapshot family exists");
+            revisions.push((cf_id, family.applied_revision));
         }
         let bound = request.source.streaming_memory_bound()?;
         let memory = self.state.memory.as_ref().map_or_else(
@@ -168,9 +163,16 @@ impl EventLoop {
         let deadline = self.registered_request_deadline(request.request_id);
         Ok(SpilledValidationJob {
             request,
-            snapshots,
-            recent_ranges: self.state.recent_delete_ranges.clone(),
-            applied_sequence,
+            sources: SpilledValidationSources {
+                cut: ValidationCut {
+                    applied_sequence,
+                    revisions: revisions.into(),
+                },
+                snapshots,
+            },
+            recent_ranges: ranges_of(&self.state.recent_delete_ranges, families)
+                .cloned()
+                .collect(),
             writer_epoch: self.state.writer_epoch,
             deadline,
             memory,
@@ -207,7 +209,7 @@ impl EventLoop {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
             return;
         }
-        if self.wal_group_in_flight() || !job.sources_match(self) {
+        if self.wal_group_in_flight() || !job.sources.is_current(&self.state) {
             // The coordinator's existing drained spill barrier discards the
             // old proof while a group is pending; otherwise capture fresh
             // sources before performing another bounded streaming read.
@@ -224,16 +226,28 @@ impl EventLoop {
     }
 }
 
+/// The recent range deletes a check of `families` can meet. A later one in
+/// these families changes the revision, so the check starts again.
+fn ranges_of<'a>(
+    ranges: &'a [RecentDeleteRange],
+    families: &'a HashSet<u32>,
+) -> impl Iterator<Item = &'a RecentDeleteRange> {
+    ranges
+        .iter()
+        .filter(|range| families.contains(&range.cf_id))
+}
+
 fn spill_retained_bytes(
     request: &SpilledTransactionRequest,
     ranges: &[RecentDeleteRange],
-    families: usize,
+    families: &HashSet<u32>,
 ) -> MidgeResult<usize> {
     // The source is moved, never cloned, and retains its transaction-pool
     // and scratch-disk ownership, including the pool charge for the
-    // assertions of an engine transaction. Charge the new capture rather than placing
-    // a second, smaller admission ceiling on an already supported spill.
+    // assertions of an engine transaction. Charge the new capture rather than
+    // placing a second, smaller admission ceiling on an already supported spill.
     let mut bytes = families
+        .len()
         .checked_mul(FAMILY_CAPTURE_BYTES)
         .ok_or_else(spill_metadata_overflow)?;
     if !request.source.owns_assertion_charge() {
@@ -244,7 +258,7 @@ fn spill_retained_bytes(
                 .ok_or_else(spill_metadata_overflow)?;
         }
     }
-    for range in ranges {
+    for range in ranges_of(ranges, families) {
         bytes = bytes
             .checked_add(size_of::<RecentDeleteRange>())
             .and_then(|bytes| bytes.checked_add(range.start_key.len()))

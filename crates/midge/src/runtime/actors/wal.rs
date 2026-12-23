@@ -432,7 +432,9 @@ mod test_append;
 mod transaction;
 mod transaction_state;
 mod validation_proof;
-pub(crate) use spill_validation::{SpilledValidationInput, SpilledValidationProof};
+pub(crate) use spill_validation::{
+    SpilledValidationInput, SpilledValidationProof, SpilledValidationSources,
+};
 pub(crate) use staged_writes::StagedWriteOverlay;
 pub(crate) use validation_proof::{CommitValidationProof, ValidationCut};
 

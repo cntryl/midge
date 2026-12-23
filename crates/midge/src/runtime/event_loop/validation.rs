@@ -1,7 +1,8 @@
 //! Bounded detached commit reads and their exact generation handoff.
 //!
 //! A receipt is current while every family it read retains its applied revision.
-//! Writes to those families invalidate both positive and negative results.
+//! Writes to those families invalidate both positive and negative results; a
+//! commit that keeps losing its receipt holds them back for a while (`hold`).
 //! Original transaction pins retain post-start conflict history across flush;
 //! these job pins additionally protect the exact sources used during I/O.
 
@@ -23,6 +24,8 @@ const VALIDATION_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 /// One captured family: its snapshot, source pins and revision.
 const FAMILY_CAPTURE_BYTES: usize = 512;
 
+mod hold;
+use hold::FamilyHolds;
 mod spilled;
 use spilled::SpilledValidationJob;
 
@@ -177,6 +180,7 @@ pub(super) struct ValidationCoordinator {
     completions: Receiver<ValidationCompletion>,
     pending: usize,
     callers: HashSet<u64>,
+    holds: FamilyHolds,
     memory: ResourceBudget,
 }
 
@@ -200,6 +204,7 @@ impl ValidationCoordinator {
             completions,
             pending: 0,
             callers: HashSet::new(),
+            holds: FamilyHolds::default(),
             memory,
         }
     }
@@ -310,7 +315,7 @@ impl EventLoop {
     /// sequence is allocated and no WAL bytes are submitted before readiness.
     pub(super) fn prepare_detached_validation(
         &mut self,
-        mut request: ApplyTransactionRequest,
+        request: ApplyTransactionRequest,
     ) -> Option<ApplyTransactionRequest> {
         if self.shutdown.shutting_down {
             self.respond(
@@ -334,6 +339,7 @@ impl EventLoop {
             );
             return None;
         }
+        let mut request = self.wait_for_family_hold(request)?;
         if request
             .validation
             .as_ref()
@@ -353,11 +359,12 @@ impl EventLoop {
     }
 
     pub(super) fn validation_would_defer(&self, request: &ApplyTransactionRequest) -> bool {
-        self.needs_detached_validation(request)
-            && request
-                .validation
-                .as_ref()
-                .is_none_or(|proof| !proof.is_current(&self.state))
+        self.write_waits_for_hold(request)
+            || (self.needs_detached_validation(request)
+                && request
+                    .validation
+                    .as_ref()
+                    .is_none_or(|proof| !proof.is_current(&self.state)))
     }
 
     fn enqueue_validation(&mut self, request: ApplyTransactionRequest) -> MidgeResult<()> {
@@ -372,9 +379,12 @@ impl EventLoop {
             "detached transaction validation",
         )?;
         let job = self.capture_validation_job(request, reservation)?;
+        let families = Arc::clone(&job.cut.revisions);
         self.pipeline
             .validation
-            .submit(request_id, ValidationTask::Resident(job))
+            .submit(request_id, ValidationTask::Resident(job))?;
+        self.note_validation_pass(request_id, families.iter().map(|(family, _)| *family));
+        Ok(())
     }
 
     fn capture_validation_job(
@@ -458,12 +468,8 @@ impl EventLoop {
     ) {
         let requires_worker_acknowledgement = completion.requires_worker_acknowledgement();
         self.pipeline.validation.pending = self.pipeline.validation.pending.saturating_sub(1);
-        if !self
-            .pipeline
-            .validation
-            .callers
-            .remove(&completion.request_id())
-        {
+        let request_id = completion.request_id();
+        if !self.pipeline.validation.callers.remove(&request_id) {
             drop(completion);
             if requires_worker_acknowledgement {
                 self.release_validation_worker();
@@ -478,6 +484,7 @@ impl EventLoop {
                 self.complete_spilled_validation(job, proof, msg_rx);
             }
         }
+        self.release_family_holds(request_id);
         if requires_worker_acknowledgement {
             self.release_validation_worker();
         }
@@ -551,7 +558,8 @@ impl EventLoop {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         let callers = std::mem::take(&mut self.pipeline.validation.callers);
-        for request_id in callers {
+        let waiting = self.pipeline.validation.holds.abandon();
+        for request_id in callers.into_iter().chain(waiting) {
             self.respond(
                 request_id,
                 RuntimeResponse::Error {

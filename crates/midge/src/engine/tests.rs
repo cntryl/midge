@@ -2,6 +2,8 @@ use super::*;
 use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::lease::PrimaryLease;
 
+#[cfg(feature = "failpoints")]
+mod checked_commit_progress;
 mod cloud_read_fencing;
 mod cloud_write_capacity;
 mod drop_reaper;

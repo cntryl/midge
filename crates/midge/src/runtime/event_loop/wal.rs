@@ -32,6 +32,16 @@ pub(super) struct SpilledTransactionRequest {
     pub caller: cntryl_midge_core::telemetry::CallerSpan,
 }
 
+impl SpilledTransactionRequest {
+    /// Whether the outcome depends on what the family already holds. Plain
+    /// writes under `LastWriteWins` without assertions have nothing to check.
+    pub(super) fn needs_check(&self) -> bool {
+        self.conflict_policy == ConflictPolicy::AbortOnWriteConflict
+            || !self.assertions.is_empty()
+            || self.source.has_insert_only()
+    }
+}
+
 impl EventLoop {
     /// Note a commit request's caller for the next flush, and return what its
     /// WAL segment's upload will link to: nothing outside cloud mode.
@@ -211,6 +221,9 @@ impl WalCoordinator {
         )>,
     > {
         let touched_cfs = request.source.touched_cf_ids()?;
+        let Some(request) = event_loop.wait_for_spilled_family_hold(request, &touched_cfs) else {
+            return Ok(None);
+        };
         event_loop.ensure_l0_write_admission(&touched_cfs)?;
         event_loop.prepare_cloud_spilled_transaction_memtables(&request.source)?;
         Ok(event_loop

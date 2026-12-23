@@ -319,6 +319,19 @@ impl EventLoop {
             });
     }
 
+    /// Queue writes that waited outside the pipeline, in order, for their own
+    /// dispatch turn. Their number is bounded where they waited, and each
+    /// still carries the transaction charge for its payload.
+    pub(super) fn queue_released_writes(&mut self, writes: impl Iterator<Item = RuntimeMsg>) {
+        self.pipeline
+            .wal_commits
+            .deferred
+            .extend(writes.map(|message| DeferredMutation {
+                message,
+                reservation: None,
+            }));
+    }
+
     /// Whether the deferred queue has no room for another caller.
     ///
     /// Nobody needs a queued durability wait whose caller has gone, so a full
