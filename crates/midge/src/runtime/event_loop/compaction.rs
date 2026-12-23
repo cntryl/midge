@@ -894,6 +894,7 @@ impl CompactionCoordinator {
             match Self::record_start_intent(event_loop, &token, &added) {
                 Ok(recorded) => recorded,
                 Err(error) => {
+                    Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
                     event_loop
                         .publication
                         .publication_gate
@@ -919,6 +920,7 @@ impl CompactionCoordinator {
             publication_owner.clone(),
             pending,
         ) {
+            Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
             event_loop
                 .publication
                 .publication_gate
@@ -926,6 +928,23 @@ impl CompactionCoordinator {
             return Err(error);
         }
         Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+    }
+
+    /// A failed intent append can still have reached the journal. Keep the
+    /// outputs and refuse further compaction until restart reconciles them.
+    /// A start that failed before this step wrote nothing and needs no fence.
+    fn fence_unknown_intent(
+        event_loop: &mut EventLoop,
+        input_ssts: &[String],
+        output_ssts: &[String],
+    ) {
+        if event_loop.actors.compaction_actor.active_trivial_move()
+            || event_loop
+                .state
+                .has_compaction_publication_intent(input_ssts, output_ssts)
+        {
+            event_loop.authority.compaction_fence.degrade();
+        }
     }
 
     fn publication_owner(
@@ -1828,15 +1847,6 @@ impl CompactionCoordinator {
             .actors
             .compaction_actor
             .active_same_level_repair();
-        // A failed intent append can still have reached the journal. Keep the
-        // outputs and refuse further compaction until restart reconciles them.
-        if event_loop.actors.compaction_actor.active_trivial_move()
-            || event_loop
-                .state
-                .has_compaction_publication_intent(input_ssts, output_ssts)
-        {
-            event_loop.authority.compaction_fence.degrade();
-        }
         let reservation = event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             input_ssts,
