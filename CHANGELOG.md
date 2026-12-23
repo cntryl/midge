@@ -26,6 +26,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   from its local directory with `flush frontier is missing for family`. The same
   happened when the local journal write failed after the store had accepted the
   creation (#1318).
+- Errors during a cloud outage no longer name the wrong problem. A failed
+  manifest upload whose object is missing now reports the store's failure
+  instead of `Corruption`, and the text of a `Fenced` error no longer always
+  says that the writer epoch is stale (#1315).
 - A failed cloud write or a `compact_all` timeout during a compaction no longer
   stops all compaction until reopen. Before, L0 files built up after such a
   failure and writes ended in a permanent `WriteStall`. The interrupted

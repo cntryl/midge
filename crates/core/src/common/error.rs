@@ -46,7 +46,8 @@ pub enum MidgeError {
     /// Memory mode violation - attempted disk I/O in memory-only mode
     MemoryModeViolation(String),
 
-    /// Writer fenced — epoch is stale, another leader has taken over
+    /// This writer may not proceed. Another writer may have taken over, or an
+    /// earlier result is unknown; the message says which.
     Fenced(String),
 
     /// A different writer currently owns the requested storage lease.
@@ -108,7 +109,7 @@ impl fmt::Display for MidgeError {
             MidgeError::CompatibilityError(msg) => write!(f, "Compatibility error: {msg}"),
             MidgeError::WriteStall(msg) => write!(f, "Write stall: {msg}"),
             MidgeError::MemoryModeViolation(msg) => write!(f, "Memory mode violation: {msg}"),
-            MidgeError::Fenced(msg) => write!(f, "Fenced: writer epoch is stale: {msg}"),
+            MidgeError::Fenced(msg) => write!(f, "Fenced: {msg}"),
             MidgeError::LeaseHeld(msg) => write!(f, "Writer lease held: {msg}"),
             MidgeError::LeaseUnavailable(msg) => write!(f, "Writer lease unavailable: {msg}"),
             MidgeError::LeaseIndeterminate(msg) => {
@@ -374,6 +375,18 @@ mod tests {
 
         // Assert
         assert!(matches!(converted, MidgeError::Io(_)), "{converted:?}");
+    }
+
+    #[test]
+    fn should_name_only_the_given_reason_when_a_fenced_error_is_printed() {
+        // Arrange: this writer is current; an unfinished change refuses it.
+        let error = MidgeError::Fenced("DDL authority is ambiguous".into());
+
+        // Act
+        let printed = error.to_string();
+
+        // Assert
+        assert_eq!(printed, "Fenced: DDL authority is ambiguous");
     }
 
     #[test]
