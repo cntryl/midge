@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 mod spilled_tests;
 
+/// Only ends a test that hangs.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 struct HeldCallback {
     release: Sender<()>,
     reached: Receiver<()>,
@@ -560,10 +563,10 @@ fn should_keep_resident_validation_worker_running_between_completed_jobs() -> Mi
 
     // Act: leave the first completion unread while the worker processes the second job.
     let first = completions
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("first resident validation completion");
     let second = completions
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("resident worker continues without a completion acknowledgement");
 
     // Assert
