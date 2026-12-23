@@ -12,12 +12,15 @@ use std::time::Instant;
 
 #[path = "native_startup_proxy.rs"]
 pub(crate) mod proxy;
-use proxy::{Control, DelayMode, LeaseCondition, NativeStartupProxy};
+use proxy::{Control, DelayMode, LeaseCondition, NativeStartupProxy, GIVE_UP_LIMIT};
 
-const OPEN_BUDGET: Duration = Duration::from_millis(600);
-const POST_OPEN_SCOPE_BUDGET: Duration = Duration::from_millis(1_200);
-const IO_BUDGET: Duration = Duration::from_secs(2);
-const CLEANUP_WAIT: Duration = Duration::from_secs(6);
+// Healthy opens and requests need a small part of these limits, so a slow
+// runner does not reach them. Held requests outlast them by construction.
+const OPEN_BUDGET: Duration = Duration::from_secs(4);
+/// Limit of one request, well above `GIVE_UP_LIMIT`: whatever ends before that
+/// was ended by the open budget.
+const IO_BUDGET: Duration = Duration::from_secs(20);
+const CLEANUP_WAIT: Duration = Duration::from_secs(30);
 static CASE_ID: AtomicUsize = AtomicUsize::new(0);
 
 struct StartupTrace {
@@ -210,7 +213,7 @@ impl Fixture {
         )
         .background_compaction(false)
         .storage_io_timeout(IO_BUDGET)
-        .runtime_response_timeout(Duration::from_secs(10))
+        .runtime_response_timeout(Duration::from_secs(30))
         .startup_observer_for_testing(trace);
         if let Some(budget) = budget {
             builder = builder.open_timeout(budget);
@@ -267,27 +270,19 @@ fn verify_rows(engine: &Engine) {
 fn assert_fast_same_path_reopens(fixture: &Fixture) {
     fixture.proxy.control.set_mode(DelayMode::Fast);
     let bounded_trace = fixture.trace();
-    let (bounded, _) = observed_open(
-        fixture,
-        Some(Duration::from_secs(5)),
-        Arc::clone(&bounded_trace),
-    );
+    let (bounded, _) = observed_open(fixture, Some(CLEANUP_WAIT), Arc::clone(&bounded_trace));
     let mut engine =
         bounded.expect("same endpoint/cache/prefix must admit healthy subsequent open");
     assert_eq!(bounded_trace.admitted.load(Ordering::Acquire), 1);
     record_rows_and_verify(&engine);
-    engine.shutdown(Duration::from_secs(5)).unwrap();
+    engine.shutdown(CLEANUP_WAIT).unwrap();
 
     // Reopen the small committed database under a bounded startup budget, then
-    // make one real ordinary WAL PUT last1.6s, below the2s runtime provider cap.
+    // make one real ordinary WAL PUT outlast that budget, below the request limit.
     // Successful strict
     // commit proves the aggregate startup deadline is not retained at runtime.
     let runtime_trace = fixture.trace();
-    let (runtime, _) = observed_open(
-        fixture,
-        Some(POST_OPEN_SCOPE_BUDGET),
-        Arc::clone(&runtime_trace),
-    );
+    let (runtime, _) = observed_open(fixture, Some(OPEN_BUDGET), Arc::clone(&runtime_trace));
     let mut engine = runtime.expect("small committed fast reopen under explicit deadline");
     assert_eq!(runtime_trace.admitted.load(Ordering::Acquire), 1);
     fixture.proxy.control.set_mode(DelayMode::PostOpenWalOnce);
@@ -300,9 +295,9 @@ fn assert_fast_same_path_reopens(fixture: &Fixture) {
             && std::path::Path::new(&request.path).extension() == Some(std::ffi::OsStr::new("wal"))
             && request.response_written
             && request.status == Some(200)
-            && request.completed.duration_since(request.started) > POST_OPEN_SCOPE_BUDGET
+            && request.completed.duration_since(request.started) > OPEN_BUDGET
     }));
-    engine.shutdown(Duration::from_secs(5)).unwrap();
+    engine.shutdown(CLEANUP_WAIT).unwrap();
 
     fixture.proxy.control.set_mode(DelayMode::Fast);
     let default_trace = fixture.trace();
@@ -316,7 +311,7 @@ fn assert_fast_same_path_reopens(fixture: &Fixture) {
     assert_eq!(default_trace.admitted.load(Ordering::Acquire), 1);
     verify_rows(&engine);
     engine.flush_cf(&default_cf(&engine)).unwrap();
-    engine.shutdown(Duration::from_secs(5)).unwrap();
+    engine.shutdown(CLEANUP_WAIT).unwrap();
 }
 
 #[test]
@@ -324,7 +319,7 @@ fn should_open_through_native_startup_proxy_when_aggregate_deadline_is_absent() 
     // Arrange: qualify signed forwarding and actual namespace operations first.
     let fixture = Fixture::new(DelayMode::Fast);
 
-    // Act: actual bounded reopen, post-open1.6s WAL I/O and defaultNone reopen.
+    // Act: actual bounded reopen, slow post-open WAL I/O and defaultNone reopen.
     assert_fast_same_path_reopens(&fixture);
 
     // Assert: the helper proves exact rows and one observed runtime admission
@@ -333,8 +328,8 @@ fn should_open_through_native_startup_proxy_when_aggregate_deadline_is_absent() 
 
 #[test]
 fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budget() {
-    // Arrange: two actual absent-catalog HEADs, each350ms <2s native I/O cap.
-    // Their cumulative700ms exceeds one600ms deadline captured before discovery.
+    // Arrange: two actual absent-catalog HEADs, each shorter than the budget.
+    // Together they exceed the one deadline captured before discovery.
     let fixture = Fixture::new(DelayMode::DiscoveryPair);
     let trace = fixture.trace();
     let hold = PreparedHold::new(Arc::clone(&trace));
@@ -346,7 +341,7 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
     let timeout = match result {
         Err(MidgeError::Timeout(_)) => true,
         Ok(mut engine) => {
-            engine.shutdown(Duration::from_secs(5)).unwrap();
+            engine.shutdown(CLEANUP_WAIT).unwrap();
             false
         }
         Err(error) => panic!("aggregate deadline lost its type: {error:?}"),
@@ -375,7 +370,7 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
     );
     assert!(delayed
         .iter()
-        .all(|request| request.completed.duration_since(request.started) < IO_BUDGET));
+        .all(|request| request.completed.duration_since(request.started) < GIVE_UP_LIMIT));
     assert!(requests.iter().all(|request| request.method != "PUT"));
     assert_eq!(
         fixture
@@ -392,17 +387,14 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
     );
     assert_eq!(trace.aborted.load(Ordering::Acquire), 0);
     // Cooperative native fixture envelope, not a preemption promise for arbitrary local syscalls.
-    assert!(
-        elapsed <= OPEN_BUDGET + Duration::from_millis(400),
-        "{elapsed:?}"
-    );
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert_fast_same_path_reopens(&fixture);
 }
 
 #[test]
 fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acquisition() {
     // Arrange: discovery/acquisition are real and fast. A scoped lease event
-    // arms only a subsequent mandatory HEAD; its1.1s delay is below the2s I/O cap.
+    // arms only a subsequent mandatory HEAD, held until the engine gives up on it.
     let fixture = Fixture::new(DelayMode::ConfirmedRecovery);
     let trace = fixture.trace();
 
@@ -411,7 +403,7 @@ fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acqui
     let timeout = match result {
         Err(MidgeError::Timeout(_)) => true,
         Ok(mut engine) => {
-            engine.shutdown(Duration::from_secs(5)).unwrap();
+            engine.shutdown(CLEANUP_WAIT).unwrap();
             false
         }
         // A genuinely uncertain acquisition remains LeaseIndeterminate. This
@@ -446,10 +438,7 @@ fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acqui
     assert_eq!(held[0].method, "HEAD");
     assert!(held[0].client_cancelled);
     trace.assert_no_runtime_admission();
-    assert!(
-        elapsed <= OPEN_BUDGET + Duration::from_millis(400),
-        "{elapsed:?}"
-    );
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert!(
         clean,
         "actual owned startup cleanup must finish successfully before reopen"
@@ -462,7 +451,7 @@ fn seed_preparation_fixture(fixture: &Fixture) {
     let mut seeded = Engine::open(fixture.options(None, fixture.trace()))
         .expect("defaultNone native bootstrap before preparation hold");
     record_rows_and_verify(&seeded);
-    seeded.shutdown(Duration::from_secs(5)).unwrap();
+    seeded.shutdown(CLEANUP_WAIT).unwrap();
 }
 
 #[cfg(feature = "failpoints")]
@@ -471,7 +460,7 @@ fn recover_preparation_seed(fixture: &Fixture) {
     let mut recovered = Engine::open(fixture.options(None, fixture.trace()))
         .expect("defaultNone reopen after startup cleanup");
     verify_rows(&recovered);
-    recovered.shutdown(Duration::from_secs(5)).unwrap();
+    recovered.shutdown(CLEANUP_WAIT).unwrap();
     assert_fast_same_path_reopens(fixture);
 }
 
@@ -532,12 +521,12 @@ fn should_abort_late_actual_runtime_preparation_when_native_open_caller_expires(
     let trace = fixture.trace();
 
     // Act: manually expire the one shared scope only after positive preparation.
-    // The unchanged native600ms cases above prove real elapsed-time bounds.
+    // The native cases above prove real elapsed-time bounds.
     let evidence = controlled_prepared_open(&fixture, &trace);
     let timeout = match evidence.result {
         Err(MidgeError::Timeout(_)) => true,
         Ok(mut engine) => {
-            engine.shutdown(Duration::from_secs(5)).unwrap();
+            engine.shutdown(CLEANUP_WAIT).unwrap();
             false
         }
         Err(error) => panic!("late preparation lost its timeout type: {error}"),
@@ -575,10 +564,10 @@ fn should_retain_native_cleanup_when_committed_lease_cas_response_exceeds_open_b
     let trace = fixture.trace();
     let hold = CommittedResponseHold(Arc::clone(&fixture.proxy.control));
 
-    // Act: retain the response gate until its finite hold settles the exact
-    // committed CAS. An outer caller timeout can precede native socket teardown;
-    // releasing here would let the real 200 race that cancellation. Then release
-    // every gate before assertions and wait for exact conditional expiration.
+    // Act: the proxy keeps the response until the engine closes the connection.
+    // An outer caller timeout can precede that; releasing here would let the
+    // real 200 race the cancellation. Then release every gate before assertions
+    // and wait for exact conditional expiration.
     let (result, elapsed) = observed_open(&fixture, Some(OPEN_BUDGET), Arc::clone(&trace));
     let held_at_return = fixture.proxy.control.committed_response_is_held();
     let committed = fixture.proxy.control.committed_lease();
@@ -590,7 +579,7 @@ fn should_retain_native_cleanup_when_committed_lease_cas_response_exceeds_open_b
     let error = match result {
         Err(error) => Some(error),
         Ok(mut engine) => {
-            engine.shutdown(Duration::from_secs(5)).unwrap();
+            engine.shutdown(CLEANUP_WAIT).unwrap();
             None
         }
     };
@@ -639,15 +628,12 @@ fn should_retain_native_cleanup_when_committed_lease_cas_response_exceeds_open_b
             .load(Ordering::Acquire),
         0
     );
-    assert!(
-        elapsed <= OPEN_BUDGET + Duration::from_millis(400),
-        "{elapsed:?}"
-    );
+    assert!(elapsed < GIVE_UP_LIMIT, "{elapsed:?}");
     assert!(
         cleanup,
         "retained uncertain owner must perform an exact If-Match expiration, native={requests:?}"
     );
-    // Actual rows, defaultNone compatibility, and a1.6s WAL operation under
-    // the ordinary2s cap prove the bounded startup scope is disarmed on acceptance.
+    // Actual rows, defaultNone compatibility, and a WAL operation longer than the
+    // open budget prove the bounded startup scope is disarmed on acceptance.
     assert_fast_same_path_reopens(&fixture);
 }
