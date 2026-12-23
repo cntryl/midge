@@ -75,6 +75,7 @@ impl FacadeAssembly {
             opts.otel_meter(),
             &handle.diagnostics,
             &handle.write_admission,
+            &handle.snapshot_cache,
             &handle.pending_cloud_uploads,
         );
     }

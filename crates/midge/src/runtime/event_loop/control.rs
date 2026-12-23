@@ -124,6 +124,8 @@ impl EventLoop {
         );
         let mut snapshot = self.state.runtime_metrics_snapshot();
         let read_path = self.state.diagnostics.snapshot();
+        // Admission keeps this estimate only while a limit needs it.
+        snapshot.estimated_pending_compaction_bytes = self.estimated_pending_compaction_bytes();
         snapshot.durability_waiters_fanned_out_total =
             self.pipeline.durability.waiters_fanned_out();
         snapshot.abandoned_runtime_requests_total = self.routing.router.abandoned_requests_total();

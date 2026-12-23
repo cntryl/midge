@@ -449,6 +449,11 @@ impl EventLoop {
             state.diagnostics.grandparent_overlap_roll_counter(),
             state.memory.as_ref(),
         )?;
+        #[cfg(feature = "otel")]
+        state
+            .write_pressure
+            .admission
+            .set_level_config(compaction_actor.level_config());
         Ok((
             EventLoopActors {
                 flush_actor,
@@ -862,6 +867,22 @@ impl EventLoop {
         self.publish_family_catalog();
     }
 
+    /// Bytes that wait for a compaction, from the current manifest.
+    pub(super) fn estimated_pending_compaction_bytes(&self) -> u64 {
+        // A dropped family's SSTs may remain pinned for old snapshots,
+        // but they can no longer be compacted and must not stall writers.
+        self.actors
+            .compaction_actor
+            .level_config()
+            .estimated_pending_bytes(
+                self.state
+                    .manifest
+                    .files
+                    .iter()
+                    .filter(|file| self.state.column_families.contains_key(&file.cf_id)),
+            )
+    }
+
     /// Publish current state to the lock-free snapshot cache.
     ///
     /// Called after writes, flushes, and CF lifecycle events so that
@@ -869,17 +890,10 @@ impl EventLoop {
     #[inline]
     pub(super) fn publish_snapshot(&self) {
         if self.state.write_pressure.admission.tracks_pending_bytes() {
-            // A dropped family's SSTs may remain pinned for old snapshots,
-            // but they can no longer be compacted and must not stall writers.
-            self.state.write_pressure.admission.update_manifest(
-                self.actors.compaction_actor.estimated_pending_bytes(
-                    self.state
-                        .manifest
-                        .files
-                        .iter()
-                        .filter(|file| self.state.column_families.contains_key(&file.cf_id)),
-                ),
-            );
+            self.state
+                .write_pressure
+                .admission
+                .update_manifest(self.estimated_pending_compaction_bytes());
         }
         if self.state.write_pressure.admission.enabled()
             || self.state.write_pressure.admission.tracks_background_io()

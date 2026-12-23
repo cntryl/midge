@@ -124,5 +124,7 @@ manifest uploads do not have spans.
 - `midge.durability` uses `sync`, `buffered`, `best_effort`, `cloud_async`, or `cloud_strict`.
 - `midge.read.kind` uses `point` or `scan`, and `midge.cache.result` uses `hit` or `miss`.
 - `midge.stall.reason` uses `memory`, `compaction`, `cloud`, or `no_space`.
+- `midge.compaction.pending_bytes` is computed when the host collects, with or
+  without a write backpressure limit.
 - `midge.memory.pool` uses `memtable`, `block_cache`, or `write_buffer` when the pool exists.
 - `midge.cloud.direction` uses `upload` or `download`, and `midge.conflict.kind` uses `point` or `range`.

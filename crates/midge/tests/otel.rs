@@ -1070,3 +1070,45 @@ mod upload_links {
         Ok(())
     }
 }
+
+#[test]
+fn should_export_compaction_debt_when_no_backpressure_limit_is_configured() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let host = MetricsHost::new();
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .goal(cntryl_midge::Goal::Economy)
+            .background_compaction(false)
+            .otel_meter(host.meter())
+            .build()?,
+    )?;
+
+    // Act: enough L0 files that a compaction is due.
+    seed_compaction(&engine)?;
+    seed_compaction(&engine)?;
+
+    // Assert
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    let exported: f64 = host
+        .points("midge.compaction.pending_bytes")
+        .iter()
+        .map(|point| point.value)
+        .sum();
+    assert!(
+        exported > 0.0 && metrics.estimated_pending_compaction_bytes > 0,
+        "{} SSTs wait for compaction, but the gauge is {exported} and the snapshot {}",
+        metrics.sst_count,
+        metrics.estimated_pending_compaction_bytes
+    );
+    engine.compact_all()?;
+    let cleared: Vec<f64> = host
+        .points("midge.compaction.pending_bytes")
+        .iter()
+        .map(|point| point.value)
+        .collect();
+    assert_eq!(cleared, [0.0], "the gauge follows the debt down again");
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.estimated_pending_compaction_bytes, 0);
+    Ok(())
+}

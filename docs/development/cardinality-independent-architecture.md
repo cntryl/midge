@@ -258,7 +258,9 @@ It charges scratch and final writes in bounded chunks on their workers. Hard
 pressure bypasses throttling so maintenance can release occupied slots; shutdown
 keeps that bypass set while admitted work drains. Provider upload bandwidth is
 outside this local output limit. Runtime metrics expose admission time/count,
-rate-limited bytes and the enabled pending-byte estimate separately from stalls.
+rate-limited bytes and the pending-byte estimate separately from stalls. The
+estimate is computed when metrics are read, so it does not need a configured
+limit; only the limits keep a value for admission.
 Sustainable-load latency, hard-stall reduction and rate tuning still require
 the #908/#935 benchmark qualification; the optional controls imply no gain.
 

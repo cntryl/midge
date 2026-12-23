@@ -37,6 +37,7 @@ pub(crate) fn attach_runtime_gauges(
     meter: Option<&Meter>,
     diagnostics: &Arc<RuntimeDiagnostics>,
     write_admission: &Arc<crate::runtime::write_admission::WriteAdmission>,
+    snapshot_cache: &Arc<crate::runtime::snapshot_cache::SnapshotCache>,
     pending_uploads: &Arc<crate::runtime::frontiers::ObservedPendingCloudUploads>,
 ) {
     let meter = meter
@@ -44,6 +45,7 @@ pub(crate) fn attach_runtime_gauges(
         .unwrap_or_else(cntryl_midge_core::telemetry::global_meter);
     let alive = Arc::downgrade(diagnostics);
     let admission = Arc::downgrade(write_admission);
+    let published = Arc::downgrade(snapshot_cache);
     let alive_for_uploads = alive.clone();
     let uploads = Arc::downgrade(pending_uploads);
     meter
@@ -51,8 +53,13 @@ pub(crate) fn attach_runtime_gauges(
         .with_unit("By")
         .with_description("Estimated bytes of compaction debt")
         .with_callback(move |observer| {
-            if let (Some(_), Some(admission)) = (alive.upgrade(), admission.upgrade()) {
-                observer.observe(admission.pending_bytes(), &[]);
+            let (Some(_), Some(admission), Some(published)) =
+                (alive.upgrade(), admission.upgrade(), published.upgrade())
+            else {
+                return;
+            };
+            if let Some(bytes) = admission.published_pending_bytes(&published) {
+                observer.observe(bytes, &[]);
             }
         })
         .build();
