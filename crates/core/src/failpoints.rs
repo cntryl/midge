@@ -46,7 +46,7 @@ pub fn is_active(name: &str) -> bool {
 #[cfg(feature = "failpoints")]
 use parking_lot::RecursiveRwLockWriteGuard;
 #[cfg(feature = "failpoints")]
-use parking_lot::{RecursiveRwLock, RecursiveRwLockReadGuard};
+use parking_lot::{Condvar, Mutex, RecursiveRwLock, RecursiveRwLockReadGuard};
 #[cfg(feature = "failpoints")]
 use std::cell::Cell;
 #[cfg(feature = "failpoints")]
@@ -61,6 +61,13 @@ static FAILPOINT_GATE: OnceLock<RecursiveRwLock<()>> = OnceLock::new();
 /// changes it on acquire and again before release.
 #[cfg(feature = "failpoints")]
 static GATE_OWNER_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Scopes that the gate's owner or its workers are inside of. They hold no
+/// read lock, so the next owner waits for them here instead.
+#[cfg(feature = "failpoints")]
+static OWNED_SCOPES: Mutex<usize> = Mutex::new(0);
+#[cfg(feature = "failpoints")]
+static OWNED_SCOPE_ENDED: Condvar = Condvar::new();
 
 #[cfg(feature = "failpoints")]
 thread_local! {
@@ -150,21 +157,50 @@ pub fn read_gate() -> Option<RecursiveRwLockReadGuard<'static, ()>> {
     }
 }
 
+/// A stay on the read side of the gate; failpoints inside it do not wait again.
+///
+/// Enter one before taking a lock that other tests share. A worker of a
+/// failpoint test can outlive that test, because dropping an engine does not
+/// wait for its shutdown. Without its own stay it would stop at its next
+/// failpoint, behind the next test, and keep the lock that test needs.
 #[cfg(feature = "failpoints")]
-struct FailpointReadScope;
+#[must_use]
+pub struct GateScope {
+    _read: Option<RecursiveRwLockReadGuard<'static, ()>>,
+    owned: bool,
+}
 
 #[cfg(feature = "failpoints")]
-impl FailpointReadScope {
-    fn enter() -> Self {
+impl GateScope {
+    pub fn enter() -> Self {
+        let (read, owned) = if FAILPOINT_READ_SCOPE_DEPTH.with(Cell::get) > 0 {
+            (None, false)
+        } else if Self::enter_as_owner() {
+            (None, true)
+        } else {
+            (Some(gate().read()), false)
+        };
         FAILPOINT_READ_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
+        Self { _read: read, owned }
+    }
+
+    fn enter_as_owner() -> bool {
+        // Ownership ends under this lock, so no scope is counted too late.
+        let mut scopes = OWNED_SCOPES.lock();
+        let owned = owns_test_scope();
+        *scopes += usize::from(owned);
+        owned
     }
 }
 
 #[cfg(feature = "failpoints")]
-impl Drop for FailpointReadScope {
+impl Drop for GateScope {
     fn drop(&mut self) {
         FAILPOINT_READ_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if self.owned {
+            *OWNED_SCOPES.lock() -= 1;
+            OWNED_SCOPE_ENDED.notify_all();
+        }
     }
 }
 
@@ -176,11 +212,7 @@ impl Drop for FailpointReadScope {
 pub fn with_read_gate<T>(operation: impl FnOnce() -> T) -> T {
     #[cfg(feature = "failpoints")]
     {
-        if skips_gate() {
-            return operation();
-        }
-        let _guard = gate().read();
-        let _scope = FailpointReadScope::enter();
+        let _scope = GateScope::enter();
         operation()
     }
 
@@ -200,7 +232,10 @@ pub struct TestFailpointGuard {
 impl Drop for TestFailpointGuard {
     fn drop(&mut self) {
         // Revoke inherited worker ownership before another test can acquire.
-        GATE_OWNER_GENERATION.fetch_add(1, Ordering::AcqRel);
+        {
+            let _scopes = OWNED_SCOPES.lock();
+            GATE_OWNER_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
         self.guard.take();
         OWNS_FAILPOINT_GATE.with(|owner| owner.set(false));
     }
@@ -212,9 +247,21 @@ impl Drop for TestFailpointGuard {
 /// the `fail` crate's global mutex, so a test that sets up the scenario first
 /// and then waits here deadlocks against a test holding this gate while it
 /// waits for that mutex.
+///
+/// This also waits for scopes that workers of the previous test are inside of.
+/// It lets go of the gate meanwhile: such a scope can depend on another worker
+/// of that test, which has to pass the gate like any other thread.
 #[cfg(feature = "failpoints")]
 pub fn test_failpoint_guard() -> TestFailpointGuard {
-    let guard = gate().write();
+    let guard = loop {
+        let guard = gate().write();
+        let mut scopes = OWNED_SCOPES.lock();
+        if *scopes == 0 {
+            break guard;
+        }
+        drop(guard);
+        OWNED_SCOPE_ENDED.wait_while(&mut scopes, |scopes| *scopes > 0);
+    };
     GATE_OWNER_GENERATION.fetch_add(1, Ordering::AcqRel);
     OWNS_FAILPOINT_GATE.with(|owner| owner.set(true));
     TestFailpointGuard { guard: Some(guard) }
@@ -324,6 +371,58 @@ mod tests {
         );
         reader.join().expect("join reader");
         writer.join().expect("join writer");
+    }
+
+    #[test]
+    fn should_let_a_scope_finish_when_its_test_ends_and_another_waits() {
+        // Arrange: dropping an engine does not wait for its workers, so one can
+        // still be inside a scope, holding a shared lock, after its test ends.
+        // Here it also waits for a second worker that evaluates a failpoint.
+        let wait = std::time::Duration::from_secs(5);
+        let ended = super::test_failpoint_guard();
+        let inherited = super::worker_gate();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            inherited.run(|| {
+                super::with_read_gate(|| {
+                    entered_tx.send(()).expect("report scope");
+                    resume_rx.recv().expect("resume");
+                    drop(super::read_gate());
+                    std::thread::spawn(move || inherited.run(|| drop(super::read_gate())))
+                        .join()
+                        .expect("second worker");
+                    let _ = finished_tx.send(());
+                });
+            });
+        });
+        entered_rx.recv_timeout(wait).expect("worker in scope");
+        drop(ended);
+        let (next_tx, next_rx) = std::sync::mpsc::channel();
+        let next = std::thread::spawn(move || {
+            let _guard = super::test_failpoint_guard();
+            let scope_had_ended = finished_rx.try_recv().is_ok();
+            next_tx.send(()).expect("report the next test");
+            scope_had_ended || {
+                // Keep the gate, as a running test would, and then let go.
+                let _ = finished_rx.recv_timeout(wait);
+                false
+            }
+        });
+        // Longer than any other test here keeps the gate from the next one.
+        let started_early = next_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+
+        // Act
+        resume_tx.send(()).expect("resume the worker");
+        let scope_had_ended = next.join().expect("next test");
+
+        // Assert
+        worker.join().expect("worker");
+        assert!(!started_early, "the next test must wait for the scope");
+        assert!(scope_had_ended);
     }
 
     #[test]
