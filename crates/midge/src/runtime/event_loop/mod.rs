@@ -789,15 +789,23 @@ impl EventLoop {
         self.actors.cloud_coordinator.attach_hybrid_storage(storage);
     }
 
-    /// Returns an error if the lease has been lost (heartbeat detected failure).
+    /// Returns an error if the lease has been lost (heartbeat detected failure)
+    /// or a column-family change is unsettled.
     fn check_lease_health(&self) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.check_accepted_work_authority()?;
+        self.authority.fencing.check_health()
+    }
+
+    /// Whether work accepted earlier may still finish. An unsettled
+    /// column-family change refuses new work only.
+    fn check_accepted_work_authority(&self) -> cntryl_midge_core::common::MidgeResult<()> {
         if self.state.partial_apply_prefix || self.pipeline.memtable_apply.terminal_prefix() {
             return Err(cntryl_midge_core::common::MidgeError::Fenced(
                 "a memtable group has an unknown applied prefix; restart before admitting writes"
                     .into(),
             ));
         }
-        self.authority.fencing.check_health()
+        self.authority.fencing.check_lease()
     }
 
     fn local_ddl_requires_restart(&self) -> bool {
@@ -810,6 +818,14 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         self.authority.fencing.validate_within(deadline)
+    }
+
+    /// Validate the writer for sealing and uploading writes it has accepted.
+    fn validate_accepted_wal_authority_within(
+        &self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.authority.fencing.validate_lease_within(deadline)
     }
 
     /// Deadline for a routed request that began waiting in `RuntimeHandle`.

@@ -1,10 +1,11 @@
 //! Settle a column-family change whose registry write had an unknown result.
 //!
-//! The write may still land, so every write, flush and compaction stays
-//! refused until the result is known. Waiting to see it is not enough: a write
-//! the provider never applied never appears. The same operation is submitted
-//! again on the condition the first attempt had, so the provider applies at
-//! most one of them.
+//! The write may still land, so every new write, flush and compaction stays
+//! refused until the result is known. Uploads of writes accepted earlier go on.
+//!
+//! Waiting to see it is not enough: a write the provider never applied never
+//! appears. The same operation is submitted again on the condition the first
+//! attempt had, so the provider applies at most one of them.
 use super::manifest::ManifestCoordinator;
 use super::{Duration, EventLoop};
 use crate::runtime::retry_schedule::RetrySchedule;
@@ -67,8 +68,8 @@ impl EventLoop {
         }
     }
 
-    /// One last attempt before the shutdown drains, which cannot publish
-    /// anything while the change is unsettled.
+    /// One last attempt before the shutdown drains, which cannot publish a
+    /// flush or metadata while the change is unsettled.
     pub(super) fn settle_ambiguous_ddl_for_shutdown(&mut self) {
         if !self.authority.fencing.ddl_authority_ambiguous || self.local_ddl_requires_restart() {
             return;

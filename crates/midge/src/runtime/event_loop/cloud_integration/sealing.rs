@@ -237,7 +237,7 @@ impl EventLoop {
             self.fail_cloud_seal_waiters(pending.waiters, &error);
             return;
         }
-        if let Err(error) = self.validate_runtime_writer_lease_within(&pending.deadline) {
+        if let Err(error) = self.validate_accepted_wal_authority_within(&pending.deadline) {
             if let Err(cancel_error) = self
                 .actors
                 .wal_actor
@@ -550,7 +550,7 @@ impl EventLoop {
         // Revalidate after the potentially slow flush but before the active
         // file is irreversibly rotated. A failure here leaves the same active
         // segment intact for a later retry.
-        if let Err(error) = self.validate_runtime_writer_lease_within(deadline) {
+        if let Err(error) = self.validate_accepted_wal_authority_within(deadline) {
             return self.cancel_reversible_cloud_seal(ticket, error);
         }
         let receipt = match self.actors.wal_actor.rotate(&mut self.state, &ticket) {
@@ -613,7 +613,7 @@ impl EventLoop {
             ));
         }
         self.pipeline.durability.mark_cloud_seal_retry_needed();
-        self.validate_runtime_writer_lease_within(deadline)?;
+        self.validate_accepted_wal_authority_within(deadline)?;
 
         let segment_id = self.state.wal.open_segment();
         let next_segment_id = self.state.wal.history.ledger().next_segment_id();
@@ -802,7 +802,7 @@ impl EventLoop {
         // monotonic lease window; `WalPublicationCatalog::require_epoch` and
         // the catalog CAS enforce cross-process fencing at publication. A
         // deep backlog does not require a lease-object GET per segment.
-        self.validate_runtime_writer_lease_within(deadline)?;
+        self.validate_accepted_wal_authority_within(deadline)?;
 
         loop {
             let Some((segment_id, max_sequence)) =

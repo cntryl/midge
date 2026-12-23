@@ -173,7 +173,9 @@ timeout is not proof that the provider will not commit later, so Midge submits
 the same operation again, on the condition that the registry has not changed.
 At most one of the two attempts can apply. It tries after one second, then up
 to every 30 seconds, and on the next DDL request. When an attempt succeeds, the
-create or drop takes effect and writes resume without a reopen.
+create or drop takes effect and writes resume without a reopen. Writes accepted
+before the change keep uploading meanwhile. Reopening first, instead of waiting,
+drops a change that the registry does not show.
 
 ## Column-family lifecycle
 

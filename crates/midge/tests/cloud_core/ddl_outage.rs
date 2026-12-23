@@ -44,6 +44,19 @@ fn put(engine: &Engine, family: &str, value: &str) -> MidgeResult<()> {
     write.commit(WriteOptions::cloud_strict())
 }
 
+fn put_async(engine: &Engine, value: &str) -> u64 {
+    let family = engine.get_column_family("default").expect("default family");
+    let mut write = engine
+        .begin_tx(family.id(), TransactionMode::ReadWrite)
+        .expect("begin write");
+    write
+        .put(b"key".to_vec(), value.as_bytes().to_vec(), None)
+        .expect("buffer write");
+    write
+        .commit_with_sequence(WriteOptions::cloud_async())
+        .expect("accept write")
+}
+
 fn get(engine: &Engine, family: &str) -> Option<Vec<u8>> {
     let family = engine.get_column_family(family)?;
     let read = engine
@@ -163,6 +176,51 @@ fn should_resume_writes_when_an_outage_interrupted_a_column_family_drop() {
             .shutdown(SHUTDOWN)
             .expect("shut down recovered engine");
     }
+}
+
+#[test]
+fn should_resume_writes_when_an_outage_also_interrupted_accepted_uploads() {
+    // Arrange: every upload fails while accepted writes still need theirs.
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &store, &clock);
+    put(&engine, "default", "before").expect("write before the outage");
+    store.set_schedule(Schedule::Seeded {
+        seed: 7,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec!["outage/".into()],
+        operations: vec![Operation::Put],
+    });
+    let accepted = put_async(&engine, "accepted");
+    let uploading = engine.wait_cloud_durable(accepted, Duration::from_millis(500));
+    let refused = engine.create_column_family("orders").err();
+    store.set_schedule(Schedule::Eager);
+
+    // Act
+    let durable = engine.wait_cloud_durable(accepted, RESUME_LIMIT);
+    let resumed = write_until_accepted(&engine);
+    let shutdown = engine.shutdown(SHUTDOWN);
+
+    // Assert
+    assert!(!matches!(uploading, Ok(true)), "{uploading:?}");
+    assert!(
+        matches!(refused, Some(MidgeError::Fenced(_))),
+        "{refused:?}"
+    );
+    assert!(matches!(durable, Ok(true)), "{durable:?}");
+    resumed.expect("writes resume after the outage");
+    shutdown.expect("shut down after the outage");
+    let empty = tempfile::tempdir().expect("create empty cache");
+    let mut reopened = open(empty.path(), &store, &clock);
+    assert_eq!(
+        get(&reopened, "default").as_deref(),
+        Some(b"after".as_slice())
+    );
+    assert!(reopened.get_column_family("orders").is_some());
+    reopened
+        .shutdown(SHUTDOWN)
+        .expect("shut down recovered engine");
 }
 
 #[test]

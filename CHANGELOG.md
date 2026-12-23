@@ -34,7 +34,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   `Fenced` and shutdown timed out even after the store recovered. The engine now
   submits the same operation again after 1 second, then up to every 30 seconds,
   on the next column-family call, and at shutdown. The interrupted change then
-  takes effect. Writes are still refused while its result is unknown (#1313).
+  takes effect. New writes are still refused while its result is unknown, but
+  uploads of writes accepted earlier now finish, where one that completed in
+  that time stopped the WAL for good (#1313).
 - Failed cloud metadata publications no longer block a FORMAT 10 database. Two
   failed uploads, at any time apart, used up the fixed upload slots for good:
   every later flush, compaction and column-family change failed with
