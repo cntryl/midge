@@ -273,6 +273,16 @@ impl LeaderStore for StartupLeaderStore {
         self.inner.release_leadership(holder_id, epoch)
     }
 
+    fn release_leadership_within(
+        &self,
+        holder_id: &str,
+        epoch: u64,
+        timeout: Duration,
+    ) -> Result<(), LeaseError> {
+        self.inner
+            .release_leadership_within(holder_id, epoch, timeout)
+    }
+
     fn set_clock_skew_tolerance(&self, tolerance: Duration) -> Result<(), LeaseError> {
         self.inner.set_clock_skew_tolerance(tolerance)
     }

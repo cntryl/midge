@@ -3937,3 +3937,65 @@ fn should_preserve_successor_ownership_when_transfer_responses_and_predecessor_c
         )
         .is_err());
 }
+
+#[test]
+fn should_release_the_new_lease_when_an_untimed_open_fails_after_the_lease_write() {
+    for timed in [true, false] {
+        // Arrange: the lease write succeeds, the next step is refused once.
+        let (cloud, first) = lease_with_scripted_marker_activation(false);
+        let scope = cntryl_midge_core::common::DeadlineScope::new(
+            cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+        );
+
+        // Act: the caller cleans up exactly as the engine's open does.
+        let failed = if timed {
+            let result = Arc::clone(&first).try_acquire_with_minimum_epoch_within(0, &scope);
+            let _ = first.release();
+            result
+        } else {
+            Arc::clone(&first).try_acquire()
+        };
+        let failed = failed.map(|_| ());
+        drop(first);
+        let retry = Arc::new(CloudStorageLease::new_provider_backed(
+            test_config(),
+            temp_cache_path(),
+            cloud,
+        ));
+        let retried = Arc::clone(&retry).try_acquire().map(|_| ());
+
+        // Assert
+        assert!(failed.is_err(), "the first open must fail");
+        assert!(
+            timed
+                || matches!(&failed, Err(LeaseError::IoError(message)) if message.contains("activation failed")),
+            "the cleanup must not hide the original error: {failed:?}"
+        );
+        assert!(
+            retried.is_ok(),
+            "timed={timed}: first open: {failed:?}; retry: {retried:?}"
+        );
+    }
+}
+
+#[test]
+fn should_leave_a_successors_lease_alone_when_an_untimed_open_fails_after_the_lease_write() {
+    // Arrange: a slow open loses its lease before it can finish.
+    let (cloud, first) = lease_with_scripted_marker_activation(false);
+    assert!(Arc::clone(&first).try_acquire().is_err());
+    let successor = Arc::new(CloudStorageLease::new_provider_backed(
+        test_config(),
+        temp_cache_path(),
+        Arc::clone(&cloud),
+    ));
+    let _guard = Arc::clone(&successor).try_acquire().unwrap();
+
+    // Act: the cleanup of the first open runs only now.
+    let mut pending = Some(1);
+    first.release_failed_acquisition(&mut pending);
+
+    // Assert
+    assert_eq!(pending, None);
+    assert_eq!(successor.epoch(), 2);
+    successor.renew().expect("the successor keeps its lease");
+}

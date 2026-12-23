@@ -267,3 +267,46 @@ fn should_reject_queued_lease_get_result_when_submission_spends_read_budget() {
     }
     assert_eq!(backend.reads.load(Ordering::Acquire), 4);
 }
+
+#[test]
+fn should_give_up_the_release_of_a_failed_open_when_the_store_does_not_answer() {
+    // Arrange: the lease was written, then the store stopped answering.
+    let backend = Arc::new(HeldRenewalReadBackend {
+        inner: MockCloudBackend::new(),
+        armed: AtomicBool::new(false),
+        held_callback: Mutex::new(None),
+        first_read_seen: Mutex::new(None),
+        renewal_outcome: Mutex::new(None),
+        renewal_gets: AtomicUsize::new(0),
+        renewal_puts: AtomicUsize::new(0),
+    });
+    let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
+        backend.clone(),
+        "midge".to_string(),
+    ));
+    let lease = Arc::new(CloudStorageLease::new_provider_backed(
+        test_config(),
+        temp_cache_path(),
+        Arc::clone(&cloud),
+    ));
+    let guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
+    backend.armed.store(true, Ordering::Release);
+    let started = Instant::now();
+
+    // Act
+    let released = lease.leader_store.release_leadership_within(
+        &lease.holder_id,
+        lease.epoch(),
+        Duration::from_millis(20),
+    );
+    let elapsed = started.elapsed();
+    drop(backend.held_callback.lock().unwrap().take());
+    drop(guard);
+
+    // Assert
+    assert!(released.is_err(), "{released:?}");
+    assert!(
+        elapsed < cloud.callback_timeout(),
+        "the release waited for the provider's own time limit: {elapsed:?}"
+    );
+}

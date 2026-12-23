@@ -27,6 +27,10 @@ const DEFAULT_CLOUD_LEASE_TTL_SECS: u64 = 30;
 // describe the configurable provider default timeout.
 pub(crate) const RENEWAL_WRITE_DEADLINE_MARGIN: Duration = Duration::from_secs(11);
 
+/// How long an open that has already failed may spend on taking its new lease
+/// back. A store that is down must not hold up the original error.
+const FAILED_ACQUISITION_RELEASE_BUDGET: Duration = Duration::from_secs(5);
+
 /// Key used for the lease object in cloud storage.
 const LEASE_OBJECT_KEY: &str = cntryl_midge_core::cloud_layout::CloudObjectLayout::LEASE_OBJECT_KEY;
 const AUTHORITY_SENTINEL_KEY: &str = "metadata/authority-initialized.v1";
@@ -516,6 +520,76 @@ impl CloudStorageLease {
 }
 
 impl CloudStorageLease {
+    /// Acquire leadership, noting in `pending_release` the epoch of a lease
+    /// this instance may have written before it submits the write.
+    fn acquire_record(
+        &self,
+        minimum_epoch: u64,
+        scope: Option<&cntryl_midge_core::common::DeadlineScope>,
+        pending_release: &mut Option<u64>,
+    ) -> Result<LeaderRecord, LeaseError> {
+        if let Some(epoch) = self.assigned_epoch {
+            if epoch <= minimum_epoch {
+                return Err(LeaseError::Indeterminate(
+                    "assigned epoch fails durable WAL epoch floor".into(),
+                ));
+            }
+            *pending_release = Some(epoch);
+            if let Some(scope) = scope {
+                scope
+                    .begin_ambiguous_mutation("claim assigned cloud writer lease")
+                    .map_err(super::traits::scope_lease_error)?;
+            }
+            return self
+                .leader_store
+                .handoff()
+                .ok_or_else(|| LeaseError::Internal("missing handoff store".into()))?
+                .accept(
+                    &self.holder_id,
+                    epoch,
+                    scope.map_or(self.ttl, |s| s.deadline().remaining()),
+                );
+        }
+        let mut track = |epoch| *pending_release = Some(epoch);
+        if let Some(scope) = scope {
+            return super::traits::acquire_leadership_with_minimum_epoch_within(
+                self.leader_store.as_ref(),
+                &self.holder_id,
+                minimum_epoch,
+                scope,
+                &mut track,
+            );
+        }
+        let unbounded = cntryl_midge_core::common::DeadlineScope::new(
+            cntryl_midge_core::common::OperationDeadline::unbounded(),
+        );
+        self.leader_store.acquire_leadership_with_context(
+            &self.holder_id,
+            minimum_epoch,
+            &mut LeaderAcquisition::within(&unbounded, &mut track),
+        )
+    }
+
+    /// Expire the lease that an untimed open wrote before a later step failed,
+    /// so that a retry does not have to wait for it. The release changes the
+    /// document only while it still names this holder, owner token and epoch.
+    /// If the store does not answer, the lease expires at its TTL.
+    fn release_failed_acquisition(&self, pending_release: &mut Option<u64>) {
+        let Some(epoch) = *pending_release else {
+            return;
+        };
+        match self.leader_store.release_leadership_within(
+            &self.holder_id,
+            epoch,
+            FAILED_ACQUISITION_RELEASE_BUDGET,
+        ) {
+            Ok(()) => *pending_release = None,
+            Err(error) => {
+                tracing::warn!(%error, epoch, "could not release the lease of a failed open; it expires at its TTL");
+            }
+        }
+    }
+
     fn acquire_in_scope(
         self: Arc<Self>,
         minimum_epoch: u64,
@@ -540,39 +614,15 @@ impl CloudStorageLease {
                 "lease already acquired by this instance".into(),
             ));
         }
-        let record = if let Some(epoch) = self.assigned_epoch {
-            if epoch <= minimum_epoch {
-                return Err(LeaseError::Indeterminate(
-                    "assigned epoch fails durable WAL epoch floor".into(),
-                ));
+        let record = match self.acquire_record(minimum_epoch, scope, &mut pending_release) {
+            Ok(record) => record,
+            Err(error) => {
+                // The caller of a timed open releases it, after its deadline.
+                if scope.is_none() {
+                    self.release_failed_acquisition(&mut pending_release);
+                }
+                return Err(error);
             }
-            *pending_release = Some(epoch);
-            if let Some(scope) = scope {
-                scope
-                    .begin_ambiguous_mutation("claim assigned cloud writer lease")
-                    .map_err(super::traits::scope_lease_error)?;
-            }
-            self.leader_store
-                .handoff()
-                .ok_or_else(|| LeaseError::Internal("missing handoff store".into()))?
-                .accept(
-                    &self.holder_id,
-                    epoch,
-                    scope.map_or(self.ttl, |s| s.deadline().remaining()),
-                )?
-        } else if let Some(scope) = scope {
-            super::traits::acquire_leadership_with_minimum_epoch_within(
-                self.leader_store.as_ref(),
-                &self.holder_id,
-                minimum_epoch,
-                scope,
-                &mut |epoch| {
-                    *pending_release = Some(epoch);
-                },
-            )?
-        } else {
-            self.leader_store
-                .acquire_leadership_with_minimum_epoch(&self.holder_id, minimum_epoch)?
         };
         self.acquired_epoch.store(record.epoch, Ordering::Release);
         self.acquired.store(true, Ordering::Release);

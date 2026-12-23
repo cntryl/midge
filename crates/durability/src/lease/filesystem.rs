@@ -346,7 +346,8 @@ impl FileSystemLease {
                     |existing| self.validate_takeover_record(existing, true),
                     |_| Ok(()),
                     minimum_epoch,
-                );
+                )
+                .inspect_err(|_| self.release_failed_acquisition());
         };
         let mut cleanup_epoch = None;
         let result = {
@@ -366,6 +367,24 @@ impl FileSystemLease {
             Some(epoch) => self.cleanup_failed_acquisition(epoch, Some(scope), error),
             None => error,
         })
+    }
+
+    /// An untimed acquisition can fail after its record was published, for
+    /// example while it reads the record back. Release that record, so that a
+    /// retry does not have to wait for it. Holder ids are unique, so a record
+    /// with this id is the one this instance wrote.
+    fn release_failed_acquisition(&self) {
+        let released = self.leader_store.read_current().and_then(|current| {
+            current
+                .filter(|record| record.holder_id == self.holder_id)
+                .map_or(Ok(false), |record| {
+                    self.leader_store
+                        .release_if_owner(&self.holder_id, record.epoch)
+                })
+        });
+        if let Err(error) = released {
+            tracing::warn!(%error, "could not release the lease of a failed open; it expires at its TTL");
+        }
     }
 
     fn cleanup_failed_acquisition(
@@ -625,6 +644,8 @@ mod tests {
         fail_next_rename: AtomicBool,
         effect_attempted: Option<std::sync::mpsc::SyncSender<()>>,
         cancel_after_leader_rename: Option<cntryl_midge_core::common::DeadlineScope>,
+        /// The next leader record is published, but its publisher gets an error.
+        lose_leader_rename_response: AtomicBool,
     }
 
     impl cntryl_midge_core::io::ReadFs for FlakyRenameFs {
@@ -728,6 +749,14 @@ mod tests {
                 if let Some(scope) = &self.cancel_after_leader_rename {
                     scope.cancel();
                 }
+                if self
+                    .lose_leader_rename_response
+                    .swap(false, Ordering::AcqRel)
+                {
+                    return Err(cntryl_midge_core::io::FsError::Unavailable(
+                        "injected lost rename response".to_string(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -743,6 +772,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: Some(attempted_tx),
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             fs.clone() as Arc<dyn Fs>,
@@ -834,6 +864,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: Some(scope.clone()),
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             fs as Arc<dyn Fs>,
@@ -862,6 +893,36 @@ mod tests {
     }
 
     #[test]
+    fn should_release_the_new_record_when_an_untimed_open_fails_after_publishing_it() {
+        // Arrange
+        let fs = Arc::new(FlakyRenameFs {
+            inner: MockFs::new(),
+            fail_next_rename: AtomicBool::new(false),
+            effect_attempted: None,
+            cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(true),
+        });
+        let open = || {
+            Arc::new(FileSystemLease::new_with_fs_for_test(
+                Arc::clone(&fs) as Arc<dyn Fs>,
+                Duration::from_secs(30),
+            ))
+            .try_acquire()
+        };
+
+        // Act
+        let failed = open().map(|_| ());
+        let retried = open().map(|_| ());
+
+        // Assert
+        assert!(
+            matches!(&failed, Err(LeaseError::IoError(message)) if message.contains("lost rename response")),
+            "{failed:?}"
+        );
+        assert!(retried.is_ok(), "{retried:?}");
+    }
+
+    #[test]
     fn should_keep_filesystem_lease_active_when_one_timestamp_write_fails() {
         // Arrange
         let fs = Arc::new(FlakyRenameFs {
@@ -869,6 +930,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             Arc::clone(&fs) as Arc<dyn cntryl_midge_core::io::Fs>,
@@ -897,6 +959,7 @@ mod tests {
             fail_next_rename: AtomicBool::new(false),
             effect_attempted: None,
             cancel_after_leader_rename: None,
+            lose_leader_rename_response: AtomicBool::new(false),
         });
         let lease = Arc::new(FileSystemLease::new_with_fs_for_test(
             Arc::clone(&fs) as Arc<dyn cntryl_midge_core::io::Fs>,

@@ -610,6 +610,7 @@ impl StartupLease {
             Err(error) => {
                 // The fresh timed attempt retains its original owner even if
                 // CAS succeeded before sentinel/readback could return a guard.
+                // An untimed attempt has already released its own lease.
                 if scope.is_some() {
                     let _ = lease.release();
                 }
