@@ -581,9 +581,10 @@ impl SstFileIo {
         reserve_decoded: impl FnOnce(usize) -> MidgeResult<R>,
     ) -> MidgeResult<(bytes::Bytes, R)> {
         let raw = Self::split_block_frame(buffer)?;
-        let declared = cntryl_midge_core::codec::decompressed_size_with_trailer(raw)?;
+        let block = cntryl_midge_core::codec::VerifiedBlock::verify(raw)?;
+        let declared = block.decompressed_size()?;
         let reservation = reserve_decoded(declared)?;
-        let decoded = cntryl_midge_core::codec::decompress_block_with_trailer(raw)?;
+        let decoded = block.decompress()?;
         if decoded.len() > declared {
             return Err(MidgeError::Corruption(
                 "decoded SST block exceeded its declared size".into(),

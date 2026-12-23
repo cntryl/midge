@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 mod block_bloom_fpr;
 // decoder_corpus remains root-only: it exercises Engine and metadata replay.
+mod damaged_block_size;
 mod duplicate_successor;
 mod metadata_charge;
 mod restart_v5;
