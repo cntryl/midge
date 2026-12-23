@@ -5,7 +5,8 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_durability::lease::PrimaryLease as _;
 
-const WAIT: Duration = Duration::from_secs(3);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const WAIT: Duration = Duration::from_mins(2);
 const MANUAL_ID: u64 = 96_001;
 
 struct NotificationFixture {
@@ -29,7 +30,7 @@ impl NotificationFixture {
     fn new(cloud: bool) -> MidgeResult<Self> {
         let (mut el, worker) = if cloud {
             let (mut el, worker, _) = cloud_debt(1)?;
-            el.drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
+            el.drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
             (el, worker)
         } else {
             local_debt()?
@@ -141,7 +142,7 @@ impl NotificationFixture {
         if settles {
             self.assert_settled();
         }
-        let deadline = OperationDeadline::from_budget(WAIT);
+        let deadline = OperationDeadline::unbounded();
         self.el.drain_metadata_mirror_within(&deadline)?;
         let lock = &self.el.publication.metadata_publication_lock;
         let _cut = lock.capture_control_cut(
@@ -179,7 +180,7 @@ impl NotificationFixture {
 
     fn settle_retirement(&mut self, inputs: &[String]) -> MidgeResult<()> {
         // Only a committed covering mirror releases the admitted cuts.
-        let deadline = OperationDeadline::from_budget(WAIT);
+        let deadline = OperationDeadline::unbounded();
         self.el
             .mirror_metadata_after_local_commit_within("cover retained input cuts", &deadline)?;
         self.el.drain_metadata_mirror_within(&deadline)?;

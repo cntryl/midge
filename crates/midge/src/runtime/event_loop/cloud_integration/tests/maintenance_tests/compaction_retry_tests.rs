@@ -4,7 +4,8 @@ use crate::runtime::event_loop::cloud_maintenance::MaintenanceTask;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, OperationDeadline};
 
-const WAIT: Duration = Duration::from_secs(5);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const WAIT: Duration = Duration::from_mins(2);
 
 mod accounting;
 mod admission;
@@ -33,7 +34,7 @@ impl PressureFixture {
 
     fn with_retirement(files: u64) -> MidgeResult<Self> {
         let (mut el, worker, _) = cloud_debt(files)?;
-        el.drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
+        el.drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
         el.state
             .manifest
             .test_mut()

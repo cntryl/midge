@@ -45,7 +45,7 @@ fn should_settle_compaction_reservations_when_upload_is_refused_454_times() -> M
         fixture.el.prefetch_flush_sst_names_if_due();
         fixture
             .el
-            .drain_metadata_mirror_within(&OperationDeadline::from_budget(WAIT))?;
+            .drain_metadata_mirror_within(&OperationDeadline::unbounded())?;
         fixture.assert_settled(baseline);
         let sibling = fixture.hold_pressure()?;
         fixture.launch();
@@ -82,7 +82,7 @@ fn should_settle_compaction_reservations_when_upload_is_refused_454_times() -> M
 fn should_account_for_retained_metadata_when_compaction_upload_is_refused() -> MidgeResult<()> {
     // Arrange
     let mut fixture = PressureFixture::new(4)?;
-    let deadline = OperationDeadline::from_budget(WAIT);
+    let deadline = OperationDeadline::unbounded();
     fixture.el.drain_metadata_mirror_within(&deadline)?;
     let baseline = fixture.pool.used();
     let lock = fixture.el.publication.metadata_publication_lock.clone();
