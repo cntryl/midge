@@ -1132,6 +1132,12 @@ impl OpenOptionsBuilder {
     }
 
     /// Set the primary lease TTL used by local and cloud coordination.
+    ///
+    /// After a crash, the next open has to wait for this time plus the
+    /// clock-skew tolerance. A writer that cannot renew within this time is
+    /// fenced, so allow for slow storage. [`Self::build`] rejects a TTL that
+    /// leaves no time to renew: less than 250 milliseconds for local and
+    /// in-memory storage, and 16.5 seconds or less for cloud storage.
     #[must_use]
     pub fn lease_ttl(mut self, ttl: Duration) -> Self {
         self.lease.ttl = ttl;

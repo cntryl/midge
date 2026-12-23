@@ -79,6 +79,11 @@ pub enum LeaseStorageKind {
     Local,
 }
 
+/// Shortest TTL a filesystem lease accepts. A renewal starts with two thirds
+/// of the TTL left and has to finish several synchronous writes in that time.
+/// This is the least that can work on a healthy disk, not a recommendation.
+pub const MIN_LOCAL_LEASE_TTL: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone)]
 pub struct LeaseConfig {
     pub ttl: Duration,
@@ -140,6 +145,12 @@ impl LeaseConfig {
             return Err(MidgeError::InvalidArgument(format!(
                 "cloud lease TTL {:?} is too short to renew; two thirds of it must exceed the {:?} provider write margin",
                 self.ttl, cloud::RENEWAL_WRITE_DEADLINE_MARGIN
+            )));
+        }
+        if matches!(storage_kind, LeaseStorageKind::Local) && self.ttl < MIN_LOCAL_LEASE_TTL {
+            return Err(MidgeError::InvalidArgument(format!(
+                "lease_ttl {:?} is too short to renew; the lease TTL of a local or in-memory database must be at least {MIN_LOCAL_LEASE_TTL:?}",
+                self.ttl
             )));
         }
         Ok(())
@@ -222,6 +233,34 @@ mod config_tests {
             result,
             Err(cntryl_midge_core::common::MidgeError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn should_reject_local_lease_ttl_when_it_leaves_no_time_to_renew() {
+        // Arrange
+        let validate = |ttl| LeaseConfig::new(ttl, None, None).validate(LeaseStorageKind::Local);
+
+        // Act
+        let shortest = validate(MIN_LOCAL_LEASE_TTL);
+        let too_short = [
+            Duration::from_nanos(1),
+            Duration::from_millis(1),
+            Duration::from_micros(249_999),
+        ]
+        .map(validate);
+
+        // Assert
+        assert!(shortest.is_ok(), "{shortest:?}");
+        for result in too_short {
+            assert!(
+                matches!(
+                    &result,
+                    Err(cntryl_midge_core::common::MidgeError::InvalidArgument(message))
+                        if message.contains("lease_ttl") && message.contains("at least 250ms")
+                ),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
