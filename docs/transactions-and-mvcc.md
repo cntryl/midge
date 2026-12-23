@@ -147,6 +147,10 @@ its result. Assertion storage and resident write intents share the bounded
 engine-wide transaction memory pool, and either consumer can receive
 `ResourceLimit` when concurrent transactions exhaust that pool.
 
+Write intents leave that pool for spill files on the local disk when it is full,
+or when the transaction outgrows one WAL record. In-memory databases have no WAL
+and keep every intent in the pool.
+
 A transaction with only assertions and no writes commits without allocating a sequence, appending to the WAL, or touching a memtable. It validates at the runtime's serialization point, then applies the selected durability barrier: local `sync()` performs a covering WAL fsync, while `cloud_strict()` requests cloud coverage at the current runtime sequence. An already-covered cloud sequence returns immediately; a pending sequence seals when necessary or joins its covering in-flight upload and waits.
 
 ### Snapshot isolation and isolation levels

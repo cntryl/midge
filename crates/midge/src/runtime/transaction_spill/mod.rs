@@ -8,6 +8,7 @@ use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
+use cntryl_midge_durability::wal::encoding::TxnBatchSize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -65,6 +66,8 @@ pub(crate) struct TransactionMemoryPool {
     spill_memory: ResourceBudget,
     spill_staging: ResourceBudget,
     local_disk: SpillDiskBudget,
+    /// Replay memory for one batch record, when recovery bounds it.
+    batch_replay_limit: Option<usize>,
 }
 
 impl TransactionMemoryPool {
@@ -92,7 +95,23 @@ impl TransactionMemoryPool {
                 limit: disk_limit,
                 reserved: AtomicU64::new(0),
             })),
+            batch_replay_limit: None,
         }
+    }
+
+    /// Bound the replay memory of a transaction that is logged as one record.
+    /// Separate records need about half as much for the same payload.
+    pub(crate) fn with_batch_replay_limit(mut self, limit: Option<usize>) -> Self {
+        self.batch_replay_limit = limit;
+        self
+    }
+
+    /// Whether a transaction of this size can be logged as one WAL record.
+    fn accepts_one_record(&self, batch: TxnBatchSize) -> bool {
+        batch.fits_one_record()
+            && self
+                .batch_replay_limit
+                .is_none_or(|limit| batch.replay_bound() <= limit)
     }
 
     #[cfg(feature = "otel")]
@@ -397,6 +416,22 @@ pub(crate) enum IntentLookup {
     Deleted,
 }
 
+/// The size of `batch` with `op` as its next operation.
+fn batch_with(batch: TxnBatchSize, op: &TransactionOp) -> TxnBatchSize {
+    match op {
+        TransactionOp::Put {
+            key,
+            value,
+            ttl_seconds,
+            ..
+        } => batch.with_operation(key.len(), Some(value.len()), None, ttl_seconds.is_some()),
+        TransactionOp::Delete { key, .. } => batch.with_operation(key.len(), None, None, false),
+        TransactionOp::DeleteRange {
+            start_key, end_key, ..
+        } => batch.with_operation(start_key.len(), None, Some(end_key.len()), false),
+    }
+}
+
 /// Mutable transaction-local write set.
 #[derive(Debug)]
 pub(crate) struct TransactionWriteSet {
@@ -409,6 +444,8 @@ pub(crate) struct TransactionWriteSet {
     resident: Vec<OrdinalOp>,
     resident_index: ResidentIndex,
     resident_charge: Option<ResourceReservation>,
+    /// Size of the WAL record that would hold the resident operations.
+    resident_batch: TxnBatchSize,
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
@@ -423,8 +460,9 @@ pub(crate) struct TransactionWriteSet {
 
 impl TransactionWriteSet {
     #[must_use]
-    /// A write set that spills to `root` when the pool is full, or holds
-    /// every intent in memory for an in-memory database.
+    /// A write set that spills to `root` when the pool is full or the
+    /// transaction outgrows one WAL record, or holds every intent in memory
+    /// for an in-memory database.
     pub(crate) fn new(
         pool: Arc<TransactionMemoryPool>,
         root: &Arc<dyn Fs>,
@@ -439,6 +477,7 @@ impl TransactionWriteSet {
             resident: Vec::new(),
             resident_index: ResidentIndex::default(),
             resident_charge: None,
+            resident_batch: TxnBatchSize::default(),
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
@@ -513,6 +552,14 @@ impl TransactionWriteSet {
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
+        if self.outgrows_one_record(&ordinal_op.op) {
+            if let Some(spill_root) = self.spill_root.clone() {
+                if self.resident.is_empty() {
+                    return self.spill_operation(&spill_root, ordinal_op, bytes);
+                }
+                self.spill_resident(&spill_root)?;
+            }
+        }
         let resident_budget = if self.resident_from_spill_allowance {
             &self.pool.spill_staging
         } else {
@@ -571,6 +618,15 @@ impl TransactionWriteSet {
         self.spill_operation(&spill_root, ordinal_op, bytes)
     }
 
+    /// Whether the transaction with `op` needs more than one WAL record. Only
+    /// a transaction that has spilled is logged as several.
+    fn outgrows_one_record(&self, op: &TransactionOp) -> bool {
+        self.runs.is_empty()
+            && !self
+                .pool
+                .accepts_one_record(batch_with(self.resident_batch, op))
+    }
+
     fn spill_operation(
         &mut self,
         spill_root: &SpillRoot,
@@ -600,6 +656,7 @@ impl TransactionWriteSet {
 
     fn admit_resident(&mut self, ordinal_op: OrdinalOp, bytes: usize) {
         self.resident_index.record(&ordinal_op);
+        self.resident_batch = batch_with(self.resident_batch, &ordinal_op.op);
         self.resident.push(ordinal_op);
         self.record_staged_operation(bytes);
     }
@@ -681,6 +738,7 @@ impl TransactionWriteSet {
             _resident: self.resident_charge.take(),
             _assertions: assertions,
         };
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
         self.insert_only = false;
@@ -701,6 +759,7 @@ impl TransactionWriteSet {
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
             insert_only: std::mem::take(&mut self.insert_only),
         };
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
         self.next_ordinal = 0;
         source
@@ -718,6 +777,7 @@ impl TransactionWriteSet {
         self.resident = Vec::new();
         self.resident_index = ResidentIndex::default();
         self.resident_charge = None;
+        self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
     }
 }

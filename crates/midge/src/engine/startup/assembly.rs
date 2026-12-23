@@ -132,12 +132,19 @@ impl FacadeAssembly {
         };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
+        // Only cloud recovery bounds the replay memory of one transaction.
+        let batch_replay_limit = matches!(
+            opts.storage(),
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
+        )
+        .then(|| super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts));
         let transaction_memory_pool = Arc::new(
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
                 started.memory.transactions.clone(),
                 started.memory.transaction_spill.clone(),
                 opts.local_storage_budget_bytes(),
-            ),
+            )
+            .with_batch_replay_limit(batch_replay_limit),
         );
         #[cfg(feature = "otel")]
         Self::attach_otel(opts, &started.runtime_handle, &transaction_memory_pool);

@@ -102,18 +102,16 @@ impl WalActor {
         let _memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, None)?;
         let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
-        source.for_each(|ordinal, op| {
-            let sequence = sequence_plan
-                .first_op_seq
-                .checked_add(ordinal)
-                .ok_or_else(|| {
-                    MidgeError::ResourceLimit(
-                        "transaction spill sequence allocation overflow".into(),
-                    )
-                })?;
-            let apply_op = TransactionApplyOp::from_source(op, sequence, commit_time_millis);
-            Self::preflight_point(state, &apply_op).map(|_| ())
-        })?;
+        Self::preflight_spilled_ops(
+            state,
+            &SpilledTransactionContext {
+                source,
+                sequence_plan: &sequence_plan,
+                effective_durability,
+                commit_time_millis,
+                memory: None,
+            },
+        )?;
         cntryl_midge_core::failpoints::fail_point!("midge::wal::after_spilled_preparation");
         self.ensure_lease_validity()?;
         let admitted = self.admit_spilled_wal(
@@ -223,18 +221,16 @@ impl WalActor {
         let (_append_reservation, append_memory) = source.reserve_append_workspace(memory)?;
         let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
-        source.for_each_bounded(Some(&append_memory), |ordinal, op| {
-            let sequence = sequence_plan
-                .first_op_seq
-                .checked_add(ordinal)
-                .ok_or_else(|| {
-                    MidgeError::ResourceLimit(
-                        "transaction spill sequence allocation overflow".into(),
-                    )
-                })?;
-            let apply_op = TransactionApplyOp::from_source(op, sequence, commit_time_millis);
-            Self::preflight_point(state, &apply_op).map(|_| ())
-        })?;
+        Self::preflight_spilled_ops(
+            state,
+            &SpilledTransactionContext {
+                source,
+                sequence_plan: &sequence_plan,
+                effective_durability,
+                commit_time_millis,
+                memory: Some(&append_memory),
+            },
+        )?;
         cntryl_midge_core::failpoints::fail_point!("midge::wal::after_spilled_preparation");
         self.ensure_lease_validity()?;
         let admitted = self.admit_spilled_wal(
@@ -551,6 +547,45 @@ impl WalActor {
                     )));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Refuse an operation that cannot be applied or logged before the first
+    /// frame is written. A refusal after that stops the writer.
+    fn preflight_spilled_ops(
+        state: &RuntimeState,
+        context: &SpilledTransactionContext<'_>,
+    ) -> MidgeResult<()> {
+        let plan = context.sequence_plan;
+        context
+            .source
+            .for_each_bounded(context.memory, |ordinal, op| {
+                let sequence = plan.first_op_seq.checked_add(ordinal).ok_or_else(|| {
+                    MidgeError::ResourceLimit(
+                        "transaction spill sequence allocation overflow".into(),
+                    )
+                })?;
+                let op = TransactionApplyOp::from_source(op, sequence, context.commit_time_millis);
+                if context.effective_durability != DurabilityPolicy::BestEffort {
+                    Self::ensure_fits_wal_record(&op.wal_record(plan.txn_id))?;
+                }
+                Self::preflight_point(state, &op).map(|_| ())
+            })
+    }
+
+    /// The size bound ignores compression, so an entry above it is encoded to
+    /// find out. Only the last few sizes that entry admission accepts get there.
+    fn ensure_fits_wal_record(record: &WalRecord) -> MidgeResult<()> {
+        use cntryl_midge_durability::wal::{encoding, frame::WAL_MAX_RECORD_LEN};
+        if encoding::record_frame_size_bound(record).is_ok() {
+            return Ok(());
+        }
+        let encoded = encoding::encode(record)?.len();
+        if encoded > WAL_MAX_RECORD_LEN {
+            return Err(MidgeError::ResourceLimit(format!(
+                "an entry encodes to a WAL record of {encoded} bytes; the largest is {WAL_MAX_RECORD_LEN} bytes"
+            )));
         }
         Ok(())
     }
