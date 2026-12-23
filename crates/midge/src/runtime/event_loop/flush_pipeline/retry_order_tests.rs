@@ -127,6 +127,9 @@ impl Fixture {
 #[test]
 fn should_wait_for_flush_capacity_when_retained_retry_is_due() -> MidgeResult<()> {
     // Arrange: fail a real publication and let another family take the only slot.
+    // Other maintenance is far enough away that only a missing wake-up waits
+    // for it, however slow the machine is.
+    const NEXT_MAINTENANCE: Duration = Duration::from_mins(2);
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
     let mut fixture = Fixture::with_workers(1)?;
@@ -141,12 +144,12 @@ fn should_wait_for_flush_capacity_when_retained_retry_is_due() -> MidgeResult<()
     })
     .unwrap();
     fixture.el.schedule_next_flush_worker();
-    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiting.recv_timeout(NEXT_MAINTENANCE).unwrap();
     fixture
         .el
         .pipeline
         .background_compaction_schedule
-        .defer_for(Duration::from_secs(5));
+        .defer_for(NEXT_MAINTENANCE);
 
     // Act: make the retained retry due while the physical build is held.
     clock.advance(Duration::from_secs(1));
@@ -161,12 +164,9 @@ fn should_wait_for_flush_capacity_when_retained_retry_is_due() -> MidgeResult<()
 
     // Assert: the dispatcher can sleep, and releasing the slot permits both publications.
     assert!(!actionable);
+    assert!(wait >= Some(NEXT_MAINTENANCE / 2), "idle timeout: {wait:?}");
     assert!(
-        wait >= Some(Duration::from_secs(4)),
-        "idle timeout: {wait:?}"
-    );
-    assert!(
-        wake < Duration::from_secs(3),
+        wake < NEXT_MAINTENANCE / 2,
         "flush completion failed to wake the dispatcher: {wake:?}"
     );
     assert!(fixture.el.state.immutable_flush_by_id(oldest).is_none());

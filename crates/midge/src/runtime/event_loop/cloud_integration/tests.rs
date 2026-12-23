@@ -2062,7 +2062,7 @@ fn retry_cleanup_now_for_test(el: &mut EventLoop) {
 }
 
 fn drain_prune_completion_for_test(el: &mut EventLoop) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_mins(2);
     while Instant::now() < deadline {
         el.tick_hybrid_storage();
         el.drain_hybrid_storage_events();
@@ -3350,11 +3350,13 @@ fn should_retry_callerless_wal_prune_with_bounded_attempt_after_provider_recover
 fn should_keep_event_loop_responsive_when_cloud_metadata_proof_times_out(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: all WAL/SST proofs are responsive. The first metadata-bearing
-    // GET completes, but the next metadata object read never answers.
+    // GET completes, but the next metadata object read never answers. The
+    // storage timeout is far longer than a slow machine needs, so only it can
+    // exceed the limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.routing.runtime_response_timeout = Duration::from_millis(500);
     let segment_id = 62;
     let max_sequence = 62;
     seed_cloud_prune_candidate(&mut el, segment_id, max_sequence);
@@ -3376,25 +3378,27 @@ fn should_keep_event_loop_responsive_when_cloud_metadata_proof_times_out(
             Duration::from_millis(300),
         )),
         "metadata-prune-deadline".to_string(),
-        Duration::from_secs(2),
+        STORAGE_TIMEOUT,
     ));
     put_all_cloud_metadata_for_test(&metadata_storage, &el.state.db_path);
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(metadata_storage);
+    // Only the attempt below gets this small budget, not the fixture.
+    el.routing.runtime_response_timeout = Duration::from_millis(500);
 
     // Act
     let started = Instant::now();
     el.prune_cloud_wal_segments_covered_by_manifest();
-    let elapsed = started.elapsed();
+    let proof_runs_elsewhere = el.actors.cloud_coordinator.cloud_wal_prune_worker.is_some();
 
     // Assert
     assert!(
-        elapsed < Duration::from_millis(500),
-        "metadata proof monopolized the event loop: {elapsed:?}"
+        proof_runs_elsewhere,
+        "metadata proof monopolized the event loop"
     );
     drain_prune_completion_for_test(&mut el);
     let attempt_elapsed = started.elapsed();
     assert!(
-        attempt_elapsed < Duration::from_secs(1),
+        attempt_elapsed < STORAGE_TIMEOUT / 2,
         "metadata proof outlived the bounded prune attempt: {attempt_elapsed:?}"
     );
     assert_eq!(

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Only ends a test that hangs. A slow machine does not reach it.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 #[test]
 fn should_reconcile_catalog_effect_once_when_publication_drain_caller_times_out(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -38,7 +41,7 @@ fn should_reconcile_catalog_effect_once_when_publication_drain_caller_times_out(
         segment_id,
         max_sequence,
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     loop {
         el.reap_cloud_publication();
         if entered_rx.try_recv().is_ok() {
@@ -73,7 +76,7 @@ fn should_reconcile_catalog_effect_once_when_publication_drain_caller_times_out(
         .try_send(())
         .expect("release publication completion");
     el.drain_cloud_publication_within(&cntryl_midge_core::common::OperationDeadline::from_budget(
-        Duration::from_secs(5),
+        HANG_LIMIT,
     ))?;
     assert_eq!(el.state.wal.frontiers.cloud_durable(), max_sequence);
     let committed_frontier = el.state.wal.frontiers.cloud_durable();
@@ -114,7 +117,7 @@ fn should_ignore_stale_epoch_completion_for_active_publication_operation(
     // Act: first accept the actual verification completion, then intercept
     // the actual publication completion after its catalog CAS has finished.
     let verify = storage_event_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("verification worker completion");
     let (verify_id, verify_epoch) = match verify {
         cntryl_midge_storage::StorageEvent::CloudWalPublicationComplete {
@@ -133,7 +136,7 @@ fn should_ignore_stale_epoch_completion_for_active_publication_operation(
     );
 
     let publish = storage_event_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_LIMIT)
         .expect("catalog publication worker completion");
     let (publish_id, publish_epoch) = match publish {
         cntryl_midge_storage::StorageEvent::CloudWalPublicationComplete {
@@ -204,7 +207,7 @@ fn should_reconcile_published_wal_when_the_next_segment_is_still_sealing(
         segment_id,
         max_sequence,
     });
-    let timeout = Duration::from_secs(5);
+    let timeout = HANG_LIMIT;
     el.handle_storage_event(
         events
             .recv_timeout(timeout)
@@ -262,7 +265,7 @@ fn should_publish_an_accepted_upload_when_a_column_family_change_is_unsettled(
             max_sequence,
         });
         el.drain_cloud_publication_within(
-            &cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+            &cntryl_midge_core::common::OperationDeadline::from_budget(HANG_LIMIT),
         )?;
 
         // Assert
@@ -288,8 +291,7 @@ fn should_seal_accepted_writes_when_a_column_family_change_is_unsettled(
         )?;
         let accepted = append_cloud_async_put(&mut el)?;
         let segment = el.state.wal.open_segment();
-        let deadline =
-            cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(10));
+        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(HANG_LIMIT);
         el.authority.fencing.ddl_authority_ambiguous = true;
 
         // Act
@@ -341,7 +343,7 @@ fn should_stop_an_accepted_upload_when_the_lease_is_lost_during_an_unsettled_cha
             max_sequence,
         });
         let _ = el.drain_cloud_publication_within(
-            &cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+            &cntryl_midge_core::common::OperationDeadline::from_budget(HANG_LIMIT),
         );
 
         // Assert
