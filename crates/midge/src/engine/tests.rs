@@ -1150,9 +1150,11 @@ fn should_not_overwrite_newer_remote_manifest_metadata_during_engine_mirror() {
     // Act
     // Assert
     assert!(
-        error.to_string().contains("newer")
-            || error.to_string().contains("ahead")
-            || error.to_string().contains("stale"),
+        matches!(
+            &error,
+            cntryl_midge_core::common::MidgeError::Fenced(reason)
+                if reason.contains("regresses the committed journal horizon")
+        ),
         "unexpected stale engine metadata mirror error: {error}"
     );
     let retained: cntryl_midge_durability::metadata::Manifest =
