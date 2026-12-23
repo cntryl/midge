@@ -18,7 +18,7 @@ impl FsWalWriterIo {
     ) -> Result<WalPendingAppend, WalAppendError> {
         self.validate_sequenced_submission(prefix, &units)?;
         cntryl_midge_core::failpoints::fail_point!("midge::wal::timeout_before_enqueue", |_| Err(
-            WalAppendError::unchanged(MidgeError::Timeout(
+            WalAppendError::not_queued(MidgeError::Timeout(
                 "injected timeout before WAL enqueue".into()
             ))
         ));
@@ -39,7 +39,7 @@ impl FsWalWriterIo {
         let started = std::time::Instant::now();
         let (effect, root) =
             PendingWriterEffect::admit(self.write_authority.read().clone(), group, timeout)
-                .map_err(WalAppendError::unchanged)?;
+                .map_err(WalAppendError::not_queued)?;
         let facts = units
             .iter()
             .map(|unit| (unit.last_sequence(), unit.cf_id()))
@@ -61,7 +61,7 @@ impl FsWalWriterIo {
                 )));
             }
             if started.elapsed() >= timeout {
-                return Err(WalAppendError::unchanged(MidgeError::Timeout(
+                return Err(WalAppendError::not_queued(MidgeError::Timeout(
                     "WAL encode admission expired before submission".into(),
                 )));
             }

@@ -852,6 +852,7 @@ impl WriterRunner {
             entry.fail(WalAppendError {
                 error: failure.error.replay(),
                 unchanged: failure.unchanged,
+                refused: false,
             });
         }
         self.config.sync_cond.notify_all();

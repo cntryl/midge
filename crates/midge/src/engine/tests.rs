@@ -21,6 +21,7 @@ mod metadata_format_compatibility;
 mod range_tombstone_gc;
 mod shared_memory_reads;
 mod snapshot_publication;
+mod writer_fence_wait;
 
 #[cfg(feature = "internal-testing")]
 mod checkpoint_origins;

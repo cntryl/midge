@@ -73,7 +73,7 @@ fn should_keep_a_queued_commit_charged_after_its_caller_times_out() {
 }
 
 #[test]
-fn should_keep_timeout_given_provably_unchanged_failure_when_commit_is_submitted() {
+fn should_refuse_a_commit_and_go_on_when_it_times_out_before_the_wal_queue() {
     for pool_size in [1024, 16 * 1024] {
         // Arrange: the small pool exercises the spilled route; both requests
         // traverse Transaction, RuntimeHandle, the actor and the real writer.
@@ -100,19 +100,29 @@ fn should_keep_timeout_given_provably_unchanged_failure_when_commit_is_submitted
         // Act
         let result = transaction.commit(WriteOptions::sync());
         fail::remove(point);
+        let mut retried = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .unwrap();
+        retried
+            .put(b"after-timeout".to_vec(), vec![8; 4096], None)
+            .unwrap();
+        retried.commit(WriteOptions::sync()).unwrap();
 
-        // Assert: this is a loop-reported timeout with proof, not an expired
-        // caller wait. Restart must find no record to replay.
-        assert!(matches!(result, Err(MidgeError::Timeout(_))), "{result:?}");
-        if let Err(error) = engine.shutdown(Duration::from_secs(5)) {
-            assert!(matches!(error, MidgeError::RecoveryFailed(_)), "{error}");
-        }
+        // Assert: the loop itself proved that nothing was queued, so this is a
+        // refusal and not an expired caller wait. Restart must find no record
+        // of it to replay.
+        assert!(matches!(result, Err(MidgeError::Busy(_))), "{result:?}");
+        engine.shutdown(Duration::from_secs(5)).unwrap();
         drop(engine);
         let mut reopened = Engine::open(options()).unwrap();
         let read = reopened
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .unwrap();
         assert_eq!(read.get(b"unchanged-timeout").unwrap(), None);
+        assert_eq!(
+            read.get(b"after-timeout").unwrap().as_deref(),
+            Some(&[8; 4096][..])
+        );
         drop(read);
         reopened.shutdown(Duration::from_secs(5)).unwrap();
         drop(scenario);

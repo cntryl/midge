@@ -133,7 +133,11 @@ impl SpilledValidationProof {
             Some(ValidationFailure::Duplicate) => {
                 Err(MidgeError::InvalidArgument("key already exists".into()))
             }
-            Some(ValidationFailure::Read(error)) => Err(error.replay()),
+            // The check comes before the first append, so a read that timed out
+            // says nothing about the WAL.
+            Some(ValidationFailure::Read(error)) => Err(
+                cntryl_midge_core::common::error::refuse_unqueued_commit(error.replay()),
+            ),
             Some(failure) => Err(self.conflict_error(state, failure)),
         }
     }
@@ -210,6 +214,10 @@ impl StreamValidation<'_, '_> {
         cf_id: u32,
         key: &[u8],
     ) -> MidgeResult<crate::runtime::read_snapshot::point_read::ValidationPointState> {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::validation::inject_spill_read_timeout",
+            |_| Err(MidgeError::Timeout("injected storage read timeout".into()))
+        );
         self.snapshot(cf_id)?
             .validation_point_state(key, self.input.sources.cut.applied_sequence)
     }

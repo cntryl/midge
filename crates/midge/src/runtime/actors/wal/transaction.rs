@@ -446,7 +446,10 @@ impl WalActor {
                         true,
                     );
                 }
-                Err(error)
+                // The group comes before the first append of its commits.
+                Err(cntryl_midge_core::common::error::refuse_unqueued_commit(
+                    error,
+                ))
             }
         }
     }
@@ -786,7 +789,11 @@ impl WalActor {
                 None => writer.append_batch_accounted(&records),
             };
             if let Err(failure) = append_result {
+                let refused = failure.refused;
                 let error = self.settle_failed_wal_append(admitted, failure);
+                if refused {
+                    return Err(error);
+                }
                 self.fence_transition(state, format!("WAL batch append failed: {error}"));
                 // One write carries every unit's frames. When it may have
                 // left some of them in the file, replay may apply them.

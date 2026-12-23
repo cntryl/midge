@@ -456,14 +456,14 @@ impl FsWalWriterIo {
             return Err(WalAppendError::unchanged(error));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::wal::timeout_before_enqueue", |_| Err(
-            WalAppendError::unchanged(MidgeError::Timeout(
+            WalAppendError::not_queued(MidgeError::Timeout(
                 "injected timeout before WAL enqueue".into()
             ))
         ));
         let admission_start = std::time::Instant::now();
         let authority = self.write_authority.read().clone();
         let (effect, root) = PendingWriterEffect::admit(authority, group, acknowledgement_timeout)
-            .map_err(WalAppendError::unchanged)?;
+            .map_err(WalAppendError::not_queued)?;
         let native = group.is_some() || root.is_some();
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
 
@@ -571,7 +571,7 @@ impl FsWalWriterIo {
         timeout: Duration,
     ) -> Result<(), WalAppendError> {
         if native && started.elapsed() >= timeout {
-            return Err(WalAppendError::unchanged(MidgeError::Timeout(format!(
+            return Err(WalAppendError::not_queued(MidgeError::Timeout(format!(
                 "WAL append deadline expired before queue submission after {timeout:?}"
             ))));
         }
@@ -1803,7 +1803,8 @@ mod tests {
             result,
             Err(WalAppendError {
                 error: cntryl_midge_core::common::MidgeError::Fenced(_),
-                unchanged: true
+                unchanged: true,
+                refused: false
             })
         ));
         assert_eq!(

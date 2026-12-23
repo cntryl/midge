@@ -326,6 +326,20 @@ pub fn classify_commit_error(error: MidgeError, unchanged: bool) -> MidgeError {
     }
 }
 
+/// The error of a commit that was refused before anything was queued for the
+/// WAL. `Timeout` says that the write may be in the WAL, which stops the writer
+/// for good. Here it only means that the commit had to wait too long, so the
+/// caller can try again.
+#[must_use]
+pub fn refuse_unqueued_commit(error: MidgeError) -> MidgeError {
+    match error {
+        MidgeError::Timeout(message) => {
+            MidgeError::Busy(format!("nothing was written; try again: {message}"))
+        }
+        other => other,
+    }
+}
+
 /// Whether an OS error means the device or quota is full. std maps ENOSPC,
 /// EDQUOT and the Windows disk-full codes to these kinds, so no raw code (whose
 /// meaning differs by platform) or message text is needed.
