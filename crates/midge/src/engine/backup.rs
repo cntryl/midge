@@ -975,6 +975,7 @@ mod tests {
             .expect("initialize FORMAT 10 metadata");
         fs::write(source.join("FORMAT"), b"midge-format-version=10\n")
             .expect("write FORMAT marker");
+        crate::engine::startup::lost_wal::create_empty_wal_for_test(&fs_root);
         let first = cntryl_midge_durability::metadata::ManifestEdit::CreateColumnFamily {
             id: 2,
             name: "captured".into(),

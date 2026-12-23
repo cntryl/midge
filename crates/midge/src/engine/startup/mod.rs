@@ -15,6 +15,7 @@ mod epoch_floor;
 pub(super) mod format_upgrade;
 mod format_upgrade_cloud;
 pub(super) mod lease_selection;
+pub(super) mod lost_wal;
 mod recovery;
 mod storage;
 mod storage_root;

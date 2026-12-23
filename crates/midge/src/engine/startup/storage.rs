@@ -161,7 +161,19 @@ fn initialize_startup_state(
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<RuntimeState> {
     check_startup_scope(scope, "local recovery initialization")?;
-    RuntimeState::recover(
+    // A cloud cache may be empty, its catalog names the WAL; memory has none.
+    let local = !matches!(wal, crate::runtime::state::RecoveryWal::Deferred(_));
+    let lost_wal = local
+        && !path.memory_mode
+        && super::lost_wal::admit(
+            &scope.map_or_else(
+                || Arc::clone(&path.root),
+                |scope| cntryl_midge_core::io::scope_fs(Arc::clone(&path.root), scope.clone()),
+            ),
+            &path.db_path,
+            opts.recovery_policy(),
+        )?;
+    let mut state = RuntimeState::recover(
         &path.db_path,
         path.memory_mode,
         Arc::clone(&path.root),
@@ -169,7 +181,12 @@ fn initialize_startup_state(
         wal,
         wal_fence,
         scope,
-    )
+    )?;
+    if lost_wal {
+        state.mark_opened_in_salvage_mode();
+        state.mark_persistence_anomaly();
+    }
+    Ok(state)
 }
 
 /// The WAL history of a cloud cache: its ledger, opened after sweeping the

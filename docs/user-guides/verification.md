@@ -51,6 +51,10 @@ verification pass; it is not a general health indicator. The CLI assumes its
 path is local-mode and does not infer the backend from the path. Cloud-backed
 checks require the open-engine verifier and its storage configuration.
 
+A local database that was used before but has lost its WAL is an error of kind
+`corruption` with exit code 4, not a healthy database with nothing to replay.
+See [The WAL is lost](troubleshooting.md#the-wal-is-lost) for the way out.
+
 Errors use this version 1 shape:
 
 ```json

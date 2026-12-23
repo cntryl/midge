@@ -284,8 +284,8 @@ Compatibility tests verify the checked-in populated FORMAT 9/SST V5 fixture
 at `tests/fixtures/compatibility/v9_populated_v5_sst_db`. They
 also open a copy with strict recovery and read its persisted value across a
 shutdown and reopen. This fixture records new writer-produced SST bytes with
-their finalized size/CRC, binary key bounds and per-family frontiers, and omits the
-pre-ledger WAL.
+their finalized size/CRC, binary key bounds and per-family frontiers, and has an
+empty WAL with its ledger, as every closed FORMAT 9 database does.
 
 Repository tests retain and reject the FORMAT 9/SST V4 fixture under strict
 and salvage recovery. They also reject the populated FORMAT 8 and FORMAT 3/SST V4 fixtures, a prior FORMAT 2

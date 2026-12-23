@@ -351,7 +351,10 @@ pub(super) fn verify_storage_path(
     runtime_health: Option<EngineHealth>,
 ) -> MidgeResult<StorageVerificationReport> {
     let root = super::startup::existing_host_root(db_path)?;
-    verify_storage_root(&root, db_path, runtime_health, None, None)
+    let report = verify_storage_root(&root, db_path, runtime_health, None, None)?;
+    // A missing WAL replays nothing, as an empty one does (#1340).
+    super::startup::lost_wal::verify(&root, db_path)?;
+    Ok(report)
 }
 
 /// Verify the database served by `fs`; `db_path` names it in errors.
@@ -861,6 +864,9 @@ mod tests {
             ..FileMeta::default()
         }];
         ManifestPersistence::save(&db_path, &manifest).expect("save manifest fixture");
+        crate::engine::startup::lost_wal::create_empty_wal_for_test(
+            &cntryl_midge_core::io::real::test_root(&db_path),
+        );
 
         VerificationFixture {
             _temp_dir: temp_dir,

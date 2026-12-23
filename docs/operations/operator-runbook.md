@@ -31,6 +31,10 @@ On open, Midge validates metadata and replays recoverable WAL state according to
 the configured `RecoveryPolicy`. Preserve the complete database directory and
 its WAL when recovery reports an error. Copy it for diagnosis, record the exact
 error, and use `StorageVerifier::verify_path` on a copy when verification is appropriate.
+A local database whose WAL is gone does not open under `RecoveryPolicy::Strict`.
+Put the original `wal/` directory back or restore a backup before you consider
+salvage; see [The WAL is lost](../user-guides/troubleshooting.md#the-wal-is-lost).
+
 Do not delete a database directory, WAL, manifest, or lock as a generic recovery
 step.
 

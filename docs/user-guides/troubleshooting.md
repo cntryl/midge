@@ -15,6 +15,27 @@ Do not delete the directory, WAL, manifest, or lock as a generic recovery step.
 include `Corruption`, `RecoveryFailed`, `CompatibilityError`, `NoSpace`, and
 `Fenced`. The variant and message determine the next investigation.
 
+## The WAL is lost
+
+A strict open of a local database, and `midge verify`, fail with `the WAL of
+the database at '...' is lost` when the database was used before but its `wal/`
+directory, or the ledger in it, is gone. Typical causes are an incomplete copy
+and a volume that is not mounted. Rows that were acknowledged but not yet
+flushed to an SST are only in the WAL, and nothing left in the database can
+tell whether there were any.
+
+1. Close the database everywhere and keep a copy of its directory.
+2. Put the original `wal/` directory back, mount its volume, or restore a
+   backup. Then open the database as usual.
+3. If the WAL cannot be found, or if you removed it on purpose, open the
+   database once with `RecoveryPolicy::Salvage`. It keeps every flushed row,
+   starts a new WAL and reports `SalvageMode`. Rows that were only in the lost
+   WAL are gone. Shut it down and go back to `RecoveryPolicy::Strict`.
+
+Do not create an empty `wal/` directory to get past the error. If nothing was
+ever flushed, the database then looks like a new one and opens empty without a
+warning. A cloud cache is not affected, because the store names the WAL.
+
 ## Commit errors or stalls
 
 Check whether the transaction is read-only, whether keys/ranges are valid, and

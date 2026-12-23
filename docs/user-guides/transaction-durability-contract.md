@@ -399,6 +399,8 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 `Strict` is the supported production recovery policy for the local-first target.
 
 - open fails on untrustworthy manifest, intent-log, or WAL state
+- open fails when a local database that was used before has lost its WAL; see
+  [The WAL is lost](troubleshooting.md#the-wal-is-lost)
 - corruption and compatibility failures are treated as hard-stop conditions
 - operators are expected to inspect and repair or restore rather than continue on an uncertain prefix
 

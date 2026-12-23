@@ -18,7 +18,7 @@ fn parse_stdout(output: &Output) -> Value {
 }
 
 fn write_empty_database(path: &Path) {
-    std::fs::create_dir_all(path).expect("create database directory");
+    std::fs::create_dir_all(path.join("wal")).expect("create database directory");
     std::fs::write(path.join("FORMAT"), "midge-format-version=9\n").expect("write format marker");
     std::fs::write(
         path.join("manifest.json"),

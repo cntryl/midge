@@ -4372,6 +4372,22 @@ mod chaos_real {
         committed
     }
 
+    /// Give a closed database the WAL of a new one. Without any WAL, strict
+    /// recovery refuses it.
+    fn empty_wal(db_path: &Path) {
+        let new = TempDir::new().expect("new database directory");
+        open_local_engine(new.path())
+            .shutdown(std::time::Duration::from_secs(5))
+            .expect("shutdown new database");
+        let wal = db_path.join("wal");
+        fs::remove_dir_all(&wal).expect("remove fixture WAL");
+        fs::create_dir(&wal).expect("create empty WAL directory");
+        for entry in fs::read_dir(new.path().join("wal")).expect("list new WAL") {
+            let entry = entry.expect("new WAL entry");
+            fs::copy(entry.path(), wal.join(entry.file_name())).expect("copy new WAL");
+        }
+    }
+
     #[test]
     fn should_recover_acknowledged_sst_data_when_crashing_with_deferred_local_checkpoint() {
         // Arrange
@@ -4387,9 +4403,9 @@ mod chaos_real {
             fs::read(db_path.join("manifest.journal")).unwrap(),
             Vec::<u8>::new()
         );
-        // Every tracked write was already flushed. Removing WAL in this
+        // Every tracked write was already flushed. Emptying the WAL in this
         // private fixture prevents WAL replay from masking missing SST authority.
-        fs::remove_dir_all(db_path.join("wal")).expect("remove flushed fixture WAL");
+        empty_wal(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert
@@ -4444,7 +4460,7 @@ mod chaos_real {
         expire_crashed_process_lease(db_path);
         let committed = read_committed_records(db_path);
         let journal = fs::read(db_path.join("manifest.journal")).unwrap();
-        fs::remove_dir_all(db_path.join("wal")).expect("remove acknowledged fixture WAL");
+        empty_wal(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert: WAL replay cannot mask missing SST or frontier authority.
@@ -13326,7 +13342,8 @@ mod storage_verification_hardening {
         write_empty_storage_fixture(temp_dir.path());
         let wal_dir = temp_dir.path().join("wal");
         let sst_dir = temp_dir.path().join("sst");
-        assert!(!wal_dir.exists());
+        // Without `wal/` the database has lost its WAL and does not verify.
+        std::fs::create_dir(&wal_dir).expect("create empty WAL directory");
         assert!(!sst_dir.exists());
 
         // Act
@@ -13334,9 +13351,12 @@ mod storage_verification_hardening {
             .expect("verify empty storage fixture");
 
         // Assert
-        assert!(
-            !wal_dir.exists(),
-            "offline verification must not create wal/"
+        assert_eq!(
+            std::fs::read_dir(&wal_dir)
+                .expect("list WAL directory")
+                .count(),
+            0,
+            "offline verification must not create WAL files"
         );
         assert!(
             !sst_dir.exists(),
@@ -13412,6 +13432,15 @@ mod storage_verification_hardening {
     fn should_report_local_storage_as_authoritative_when_recovery_intents_remain() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("create temp directory");
+        // Metadata without a WAL does not verify; a first open creates one.
+        Engine::open(
+            OpenOptions::local(temp_dir.path())
+                .build()
+                .expect("build local options"),
+        )
+        .expect("open new database")
+        .shutdown(Duration::from_secs(5))
+        .expect("close new database");
         write_empty_storage_fixture(temp_dir.path());
         std::fs::write(
             temp_dir.path().join("intent_log.json"),

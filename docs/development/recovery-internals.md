@@ -118,6 +118,15 @@ Strict mode:
 
 - rejects non-salvageable WAL corruption
 - rejects unrecoverable manifest or intent-log publication ambiguity
+- refuses a local database that has lost its WAL (#1340). A first open creates
+  `wal/` before the `FORMAT` marker and `wal/LEDGER` before any metadata
+  changes, so a marker without the directory, or recorded metadata without the
+  ledger, means that something outside the engine removed the WAL. The refusal
+  creates nothing, so the next open does not take the database for a new one.
+  An interrupted first open, a database whose writes all skipped the WAL and a
+  cloud cache without a WAL still open. A database that never flushed, whose
+  `wal/` was emptied rather than removed, cannot be told from an interrupted
+  first open and opens as new
 - surfaces a recovery failure instead of silently continuing
 
 ### Salvage
@@ -127,6 +136,8 @@ Use salvage recovery when the operator would rather keep the valid prefix than f
 Salvage mode:
 
 - keeps the valid WAL prefix when possible
+- starts a new WAL for a local database that has lost its own, above every
+  sequence the manifest names, and reports degraded health
 - replays a sealed segment that is shorter than its persisted sync floor
   record by record, as it does one of full length, and stops after the last
   record that verifies; strict recovery refuses such a file before reading it
