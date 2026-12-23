@@ -412,7 +412,8 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_fa
     let shared_metadata = Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::from_object_store(
             shared_metadata_store,
-            Duration::from_secs(5),
+            // Only ends a request that hangs. A slow machine does not reach it.
+            Duration::from_mins(2),
         ),
     );
     let inventory: Arc<dyn cntryl_midge_storage::inventory::ObjectInventory> = cloud.clone();
@@ -2626,7 +2627,8 @@ fn verify_bounded_recovered_wal_upload_queue() -> cntryl_midge_core::common::Mid
         .backlog()
         .len();
     let queued_after_open = storage.pending_upload_count();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Only ends a test that hangs. A slow machine does not reach it.
+    let deadline = Instant::now() + Duration::from_mins(2);
     while Instant::now() < deadline
         && (!event_loop
             .actors

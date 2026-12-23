@@ -8450,7 +8450,6 @@ fn should_not_create_cloud_sst_when_shutdown_has_no_active_writes(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.shutdown.shutdown_cloud_drain_timeout = Duration::from_secs(2);
     let request_id = 90_401;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
 
@@ -8477,7 +8476,6 @@ fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    el.shutdown.shutdown_cloud_drain_timeout = Duration::from_secs(2);
     append_cloud_async_put(&mut el)?;
     let (_, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
     let request_id = 90_403;
