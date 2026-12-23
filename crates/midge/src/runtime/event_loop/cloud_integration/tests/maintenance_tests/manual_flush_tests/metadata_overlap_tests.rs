@@ -48,7 +48,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             hold.entered.send(Instant::now()).unwrap();
             // The backend retains this actual immutable PUT and its callback;
             // unrelated writes use the same inner provider concurrently.
-            let _ = hold.release.recv_timeout(Duration::from_secs(5));
+            let _ = hold.release.recv_timeout(HOLD_LIMIT);
             self.held.store(false, Ordering::Release);
         }
         let pointer = key
@@ -67,7 +67,7 @@ impl cntryl_midge_storage::cloud::CloudWriteCapability for MetadataProvider {
             pointer.gate.entered.send(Instant::now()).unwrap();
             // The real conditional mutation has succeeded. Only its genuine
             // callback is delayed/duplicated/lost, never its selected effect.
-            let _ = pointer.gate.release.recv_timeout(Duration::from_secs(5));
+            let _ = pointer.gate.release.recv_timeout(HOLD_LIMIT);
             self.held.store(false, Ordering::Release);
             if matches!(pointer.delivery, HoldKind::PointerDuplicate) {
                 let _ = callback.send(actual.clone());
@@ -102,6 +102,16 @@ impl Drop for PutRelease {
         self.release();
     }
 }
+
+/// Longest wait for work that nothing holds back; reaching it is a hang.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Longest hold of a PUT. It outlasts every wait during a hold, so only the
+/// test ends one, unless the engine sends the PUT from the thread that would.
+const HOLD_LIMIT: Duration = Duration::from_mins(2);
+
+/// How long the engine waits for the provider: past the longest hold.
+const PROVIDER_WAIT: Duration = Duration::from_mins(5);
 
 struct Fixture {
     el: EventLoop,
@@ -193,16 +203,19 @@ impl Fixture {
         let metadata = Arc::new(CloudStorage::new_with_timeout(
             provider.clone(),
             String::new(),
-            Duration::from_secs(5),
+            PROVIDER_WAIT,
         ));
         let lease = Arc::new(
-            cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed(
+            // Nothing renews this lease, and its expiry is not under test.
+            cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
                 cntryl_midge_durability::lease::CloudLeaseConfig {
                     bucket: "test".into(),
                     prefix: "overlap".into(),
                 },
-                original.state.db_path.clone(),
                 Arc::clone(&metadata),
+                Duration::from_secs(1),
+                Duration::from_hours(1),
+                cntryl_midge_durability::lease::LeaseClock::default(),
             ),
         );
         let guard = Arc::clone(&lease)
@@ -293,7 +306,7 @@ impl Fixture {
         let reads = Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
             Arc::clone(&state.fs),
             hybrid.remote_sst_backend(),
-            Duration::from_secs(5),
+            PROVIDER_WAIT,
         ));
         let (completed, workers) = crossbeam::channel::unbounded();
         let config = crate::runtime::RuntimeConfig {
@@ -308,7 +321,7 @@ impl Fixture {
             cloud_metadata_storage: Some(Arc::clone(&metadata)),
             sst_read_fs: Some(reads),
             wal_durability_policy: DurabilityPolicy::CloudAsync,
-            runtime_response_timeout: Duration::from_secs(5),
+            runtime_response_timeout: PROVIDER_WAIT,
             ..crate::runtime::RuntimeConfig::default()
         };
         let mut el = EventLoop::new(
@@ -401,6 +414,17 @@ impl Fixture {
         self.el.background_progress(Some(&self.messages));
     }
 
+    /// Finish a WAL seal that is already under way. The runtime defers a flush
+    /// until it does, so nothing would be frozen when the request returns.
+    fn settle_wal(&mut self) {
+        let until = Instant::now() + SETTLE;
+        while self.el.wal_group_in_flight() {
+            self.progress();
+            assert!(Instant::now() < until, "the WAL seal did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn acknowledge_row(&mut self) -> MidgeResult<()> {
         let response = self.el.routing.router.register(91_950, "ApplyTransaction");
         self.el.handle_runtime_msg(
@@ -423,7 +447,7 @@ impl Fixture {
             },
             &self.messages,
         );
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + SETTLE;
         loop {
             self.progress();
             if let Ok(result) = response.try_recv() {
@@ -468,7 +492,7 @@ impl Fixture {
             }
         }
         self.el.launch_compaction(plan)?;
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + SETTLE;
         let held_at = loop {
             self.progress();
             if let Ok(held_at) = arrived.try_recv() {
@@ -889,6 +913,7 @@ fn exercise_held_publication(
     fixture.acknowledge_row()?;
     let deferred_before = fixture.el.state.flush_metrics.publication_deferred_by_gate;
     let (release, held_at) = fixture.hold_compaction_publication(kind)?;
+    fixture.settle_wal();
     std::thread::scope(|scope| {
         // This owner drops before the scope joins a failed/timed-out receiver.
         let mut release = release;
@@ -897,7 +922,7 @@ fn exercise_held_publication(
         let (completed, observed) = crossbeam::channel::bounded(1);
         let watcher = scope.spawn(move || {
             let _ = ready.send(());
-            let result = response.recv_timeout(Duration::from_secs(5));
+            let result = response.recv_timeout(SETTLE);
             let received_at = Instant::now();
             let _ = completed.send(FlushReceipt {
                 received_at,
@@ -963,11 +988,22 @@ fn drive_held_publication(
     let mut recovered_before_release = false;
 
     // Act: drive the same production owner dispatch while the earlier provider
-    // effect remains outstanding for a full two seconds.
-    while held_at.elapsed() < Duration::from_secs(2) {
+    // effect remains outstanding, for at least two seconds and until the flush
+    // has answered. Only the test releases that effect, so a flush that waits
+    // for it cannot pass.
+    while flush_result.is_none() || held_at.elapsed() < Duration::from_secs(2) {
+        assert!(
+            held_at.elapsed() < 2 * SETTLE,
+            "the later flush never answered while the earlier PUT was held"
+        );
         fixture.progress();
         if flush_result.is_none() {
             if let Ok(receipt) = observed.try_recv() {
+                assert!(
+                    matches!(&receipt.result, Ok(RuntimeResponse::Ok { .. })),
+                    "the later flush failed: {:?}",
+                    receipt.result
+                );
                 flush_result = Some(ObservedFlush {
                     receipt,
                     observed_at: Instant::now(),
@@ -991,7 +1027,7 @@ fn drive_held_publication(
 }
 
 fn finish_released_publication(fixture: &mut Fixture) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + SETTLE;
     loop {
         fixture.progress();
         if fixture.el.state.active_compactions.load(Ordering::Acquire) == 0

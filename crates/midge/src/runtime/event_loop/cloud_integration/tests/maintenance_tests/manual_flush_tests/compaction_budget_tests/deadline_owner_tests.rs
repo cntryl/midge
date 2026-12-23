@@ -203,6 +203,21 @@ fn retired_inputs(fixture: &BudgetFixture, receipt: &GenerationReceipt) -> Vec<b
         .collect()
 }
 
+fn describe_deletes(fixture: &BudgetFixture) -> String {
+    format!(
+        "{}, metadata={:?}, mirror_running={}, {}",
+        fixture.el.actors.gc_actor.describe_pending_deletes(),
+        fixture.el.state.ensure_metadata_current(),
+        fixture
+            .el
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .is_running(),
+        describe_settle_state(&fixture.el),
+    )
+}
+
 fn drain_retired_inputs(fixture: &mut BudgetFixture, receipts: &[&GenerationReceipt]) {
     // A selected metadata cut protects its inputs until its actual terminal
     // completion. Retirement can therefore enter the existing GC retry queue
@@ -676,6 +691,7 @@ fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
         let committed = fixture.committed_manifest();
         drain_retired_inputs(&mut fixture, &[&first]);
         let first_retired = retired_inputs(&fixture, &first);
+        let first_deletes = describe_deletes(&fixture);
         let second_retained = retained_inputs(&fixture, &second);
         let second_intent = fixture
             .el
@@ -725,7 +741,10 @@ fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
             .cloned()
             .collect();
         assert_eq!(manifest_names(&committed?), expected);
-        assert!(first_retired.iter().all(|retired| *retired));
+        assert!(
+            first_retired.iter().all(|retired| *retired),
+            "{first_retired:?}: {first_deletes}"
+        );
         assert!(second_retained.iter().all(|retained| *retained));
         healthy.expect("expiry of one caller does not invalidate actual lease ownership");
         Ok(())

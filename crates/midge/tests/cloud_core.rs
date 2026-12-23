@@ -1524,6 +1524,31 @@ mod cloud_wal_salvage_prefix {
         out
     }
 
+    /// Copy a live engine's files as a crash would leave them.
+    ///
+    /// The engine writes a manifest object and then moves the pointer to it.
+    /// A copy that overlaps this can hold the new pointer without its object,
+    /// which no crash leaves behind, so such a copy is taken again.
+    fn crash_image(source: &Path, destination: &Path) {
+        let committed = || {
+            std::fs::read(source.join("cloud_store/metadata/committed-pointer.v1"))
+                .expect("committed pointer")
+        };
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "manifest publications never paused for a copy"
+            );
+            let before = committed();
+            copy_dir(source, destination);
+            if committed() == before {
+                return;
+            }
+            std::fs::remove_dir_all(destination).expect("drop the torn image");
+        }
+    }
+
     fn copy_dir(source: &Path, destination: &Path) {
         for path in files(source) {
             // A lease renewal in flight leaves this lock behind, which a real
@@ -1558,7 +1583,7 @@ mod cloud_wal_salvage_prefix {
         for key in [b"x", b"y", b"z"] {
             put(&engine, cf.id(), key);
         }
-        copy_dir(live.path(), image.path());
+        crash_image(live.path(), image.path());
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
         let segments: Vec<_> = files(&image.path().join("cloud_store/wal/epochs"))
             .into_iter()
@@ -1619,7 +1644,7 @@ mod cloud_wal_salvage_prefix {
             .get_runtime_metrics()
             .expect("runtime metrics")
             .current_sequence;
-        copy_dir(live.path(), image.path());
+        crash_image(live.path(), image.path());
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
         let segments: Vec<_> = files(&image.path().join("cloud_store/wal/epochs"))
             .into_iter()
@@ -1636,7 +1661,7 @@ mod cloud_wal_salvage_prefix {
         // The salvage open sets segments 2 and 3 aside, then crashes before
         // anything it accepts is flushed.
         let mut salvaged = open_after_lease_expiry(image.path(), RecoveryPolicy::Salvage);
-        copy_dir(image.path(), second_image.path());
+        crash_image(image.path(), second_image.path());
         salvaged
             .shutdown(Duration::from_secs(30))
             .expect("shutdown");

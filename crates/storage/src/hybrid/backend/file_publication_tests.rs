@@ -28,6 +28,17 @@ fn publish_source(
     )
 }
 
+/// Wait for `budget` to hold `bytes`, then require it. A completion thread
+/// returns the charge for its stack just after it delivers its event.
+#[track_caller]
+fn assert_settles_at(budget: &ResourceBudget, bytes: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while budget.used() != bytes && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(budget.used(), bytes);
+}
+
 #[test]
 fn should_reject_same_length_source_corruption_before_immutable_upload() -> MidgeResult<()> {
     // Arrange
@@ -400,12 +411,12 @@ fn should_release_upload_workspace_when_provider_finishes_pinned_readback() -> M
         };
         let charge = held.reservation.as_ref().unwrap().bytes();
         assert!(charge >= FIXED_WORKSPACE);
-        assert_eq!(worker.used(), charge);
+        assert_settles_at(&worker, charge);
         assert_eq!(pool.used(), charge + live.bytes());
         held.callback.send(held.event).unwrap();
         let proof = upload.join().unwrap()?;
         // Delivering a callback alone cannot discharge the provider's clone.
-        assert_eq!(worker.used(), charge);
+        assert_settles_at(&worker, charge);
         let owners = pool.reservation_owners();
         assert_eq!(owners.len(), 2);
         assert_eq!(owners[0].name, "sibling compute");
@@ -712,7 +723,8 @@ fn should_reconcile_lost_streaming_completion_at_the_same_immutable_key() -> Mid
         Arc::new(CloudStorage::new(backend.clone(), String::new())),
         crate::hybrid::policy::StorageBudgetPolicy::default(),
     );
-    let budget = ResourceBudget::new(32 * 1024 * 1024);
+    // Room for a completion thread per range read, should none exit in time.
+    let budget = ResourceBudget::new(128 * 1024 * 1024);
 
     // Act: the first publication has an unknown completion; a second call
     // exercises the same key again and must find the already committed object.
@@ -751,7 +763,7 @@ fn should_reconcile_lost_streaming_completion_at_the_same_immutable_key() -> Mid
         .inner
         .get_range_downloads()
         .contains(&"sst/lost-stream-completion".into()));
-    assert_eq!(budget.used(), 0);
+    assert_settles_at(&budget, 0);
     Ok(())
 }
 
@@ -815,7 +827,7 @@ fn should_reconcile_immutable_publication_when_receipts_cover_the_exact_source_i
         assert_eq!(!backend.inner.get_range_downloads().is_empty(), readback);
         let attempts = 1 + usize::from(matches!(fault, ReceiptFault::TransientBeforeWrite));
         assert_eq!(backend.attempts.load(Ordering::Acquire), attempts);
-        assert_eq!(budget.used(), 0);
+        assert_settles_at(&budget, 0);
     }
     Ok(())
 }
