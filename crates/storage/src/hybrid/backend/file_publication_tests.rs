@@ -547,6 +547,7 @@ enum ReceiptFault {
     Missing,
     TransientBeforeWrite,
     LostResponseAfterWrite,
+    LostResponseThenFailedReadback { replaced: bool },
 }
 
 struct ReceiptPublication {
@@ -557,14 +558,45 @@ struct ReceiptPublication {
 
 impl CloudReadCapability for ReceiptPublication {
     crate::cloud::forward_cloud_backend!(inner;
-        submit_get, submit_get_with_metadata, submit_get_range, submit_get_range_with_identity);
+        submit_get, submit_get_with_metadata, submit_get_range);
+
+    fn submit_get_range_with_identity(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        expected: StorageObjectMetadata,
+        timeout: Duration,
+        callback: CloudCallback,
+    ) {
+        if let ReceiptFault::LostResponseThenFailedReadback { replaced } = self.fault {
+            let reason = "injected readback failure".into();
+            let _ = callback.send(CloudEvent::GetRange {
+                key: key.into(),
+                start,
+                end: Some(end),
+                result: Err(if replaced {
+                    crate::cloud::CloudError::PreconditionFailed(reason)
+                } else {
+                    crate::cloud::CloudError::Transport(reason)
+                }),
+            });
+            return;
+        }
+        self.inner
+            .submit_get_range_with_identity(key, start, end, expected, timeout, callback);
+    }
 }
 
 impl CloudWriteCapability for ReceiptPublication {
     crate::cloud::forward_cloud_backend!(inner; submit_put);
 
     fn supports_file_upload(&self) -> bool {
-        matches!(self.fault, ReceiptFault::LostResponseAfterWrite)
+        matches!(
+            self.fault,
+            ReceiptFault::LostResponseAfterWrite
+                | ReceiptFault::LostResponseThenFailedReadback { .. }
+        )
     }
 
     fn write_file_with_receipt(
@@ -764,6 +796,45 @@ fn should_reconcile_lost_streaming_completion_at_the_same_immutable_key() -> Mid
         .get_range_downloads()
         .contains(&"sst/lost-stream-completion".into()));
     assert_settles_at(&budget, 0);
+    Ok(())
+}
+
+#[test]
+fn should_report_corruption_only_when_a_streamed_object_changed() -> MidgeResult<()> {
+    for replaced in [false, true] {
+        // Arrange: the object is stored and its response is lost. Reading it
+        // back hits a network error, or finds another object at its key.
+        let directory = tempfile::tempdir()?;
+        let bytes = vec![7; 11 * 1024 * 1024];
+        std::fs::write(directory.path().join("source"), &bytes)?;
+        let backend = Arc::new(ReceiptPublication {
+            inner: MockCloudBackend::new(),
+            fault: ReceiptFault::LostResponseThenFailedReadback { replaced },
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let storage = HybridStorage::with_policy(
+            Arc::new(CloudStorage::new(backend.clone(), String::new())),
+            crate::hybrid::policy::StorageBudgetPolicy::default(),
+        );
+        let budget = ResourceBudget::new(128 * 1024 * 1024);
+
+        // Act
+        let result = publish_source(&storage, "sst/unread", directory.path(), &bytes, &budget);
+
+        // Assert
+        let error = result.err().expect("an unverified upload must fail");
+        assert!(
+            error.to_string().contains("injected readback failure"),
+            "{error:?}"
+        );
+        assert_eq!(
+            matches!(error, MidgeError::Corruption(_)),
+            replaced,
+            "{error:?}"
+        );
+        assert_eq!(backend.inner.get_uploads().len(), 1);
+        assert_settles_at(&budget, 0);
+    }
     Ok(())
 }
 
