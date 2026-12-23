@@ -170,3 +170,51 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
     assert_eq!(last.len(), LARGE_VALUE_BYTES);
     Ok(())
 }
+
+/// `earlier` cloud-async segments are uploading to a healthy store that takes
+/// two seconds for each; then a cloud-strict commit fills one more segment.
+#[cfg(feature = "failpoints")]
+fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    fail::cfg("midge::cloud::before_wal_upload", "sleep(2000)").expect("slow uploads");
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(upload_memory_options(&directory, "busy-uploads").build()?)?;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut result = Ok(());
+    for index in 0..=earlier {
+        let options = if index < earlier {
+            WriteOptions::cloud_async()
+        } else {
+            WriteOptions::cloud_strict()
+        };
+        let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        transaction.put(
+            format!("segment-{index}").into_bytes(),
+            incompressible(&mut state, 17 * 1024 * 1024),
+            None,
+        )?;
+        result = transaction.commit(options).map(|_| ());
+    }
+    result
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
+    // Arrange, Act
+    let result = commit_strict_behind_slow_uploads(1);
+
+    // Assert
+    assert!(result.is_ok(), "strict commit: {result:?}");
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_confirm_cloud_strict_commit_when_slow_uploads_hold_the_upload_memory() {
+    // Arrange, Act: the third upload only has to wait for the first two.
+    let result = commit_strict_behind_slow_uploads(2);
+
+    // Assert
+    assert!(result.is_ok(), "strict commit: {result:?}");
+}
