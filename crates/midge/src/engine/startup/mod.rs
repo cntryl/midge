@@ -103,7 +103,8 @@ fn redact_endpoint_metadata(endpoint: &str) -> String {
         .split('/')
         .next()
         .unwrap_or(authority_and_path);
-    format!("{scheme}://{authority}")
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 #[cfg(test)]

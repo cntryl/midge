@@ -374,6 +374,22 @@ pub(crate) mod test_support {
         RecordingHttpServer { endpoint, handle }
     }
 
+    /// Read one request, send `partial_response` and close the connection.
+    pub(crate) fn spawn_disconnecting_http_server(
+        partial_response: &'static [u8],
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind disconnecting HTTP server");
+        let endpoint = format!("http://{}", listener.local_addr().expect("server address"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept HTTP request");
+            let _request = read_complete_http_request(&mut stream);
+            stream
+                .write_all(partial_response)
+                .expect("write partial HTTP response");
+        });
+        (endpoint, handle)
+    }
+
     pub(crate) fn receive_list_result(backend: &dyn CloudBackend) -> CloudOutcome<Vec<String>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         backend.submit_list("sst/", sender);

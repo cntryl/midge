@@ -31,6 +31,8 @@ Construct `CloudProviderConfig` with the provider-specific public credential
 source types. Prefer environment, shared-profile, workload-identity, or the
 provider's documented default chain over putting secrets in source. Midge does
 not manage secret rotation, a secret store, IAM policy, or network access.
+Errors and logs name a failed request by its method, host and object path. They
+leave out the URL query, which carries an Azure SAS token.
 Never commit credentials or place them in a checked-in example.
 
 ### Azure protocol version

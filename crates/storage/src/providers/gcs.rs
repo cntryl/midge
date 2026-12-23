@@ -15,6 +15,7 @@ use super::rest::{
     split_request_timeout, ListPageParser, PagedList, ProviderDialect,
 };
 use super::xml::extract_xml_tag_values;
+use crate::cloud::redact::{credential_request_error, url_without_secrets};
 #[cfg(test)]
 use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
@@ -487,7 +488,7 @@ fn external_account_subject_token(json: &serde_json::Value) -> MidgeResult<Strin
         } else if let Some(url) = source.get("url").and_then(|value| value.as_str()) {
             (
                 fetch_external_account_subject_token_url(source, url)?,
-                format!("URL '{url}'"),
+                format!("URL '{}'", url_without_secrets(url)),
             )
         } else {
             return Err(MidgeError::InvalidArgument(
@@ -528,9 +529,10 @@ fn fetch_external_account_subject_token_url(
         }
     }
     let response = request.send().map_err(|error| {
-        MidgeError::Internal(format!(
-            "GCS external_account subject token URL request failed: {error}"
-        ))
+        credential_request_error(
+            "GCS external_account subject token URL request failed",
+            error,
+        )
     })?;
     if !response.status().is_success() {
         let status = response.status();
@@ -540,9 +542,10 @@ fn fetch_external_account_subject_token_url(
         )));
     }
     response.text().map_err(|error| {
-        MidgeError::Internal(format!(
-            "GCS external_account subject token URL response body: {error}"
-        ))
+        credential_request_error(
+            "GCS external_account subject token URL response body",
+            error,
+        )
     })
 }
 
@@ -627,9 +630,7 @@ fn impersonate_gcs_service_account(
         }))
         .send()
         .map_err(|error| {
-            MidgeError::Internal(format!(
-                "GCS service account impersonation request: {error}"
-            ))
+            credential_request_error("GCS service account impersonation request", error)
         })?;
     if !response.status().is_success() {
         let status = response.status();
@@ -639,7 +640,7 @@ fn impersonate_gcs_service_account(
         )));
     }
     let body = response.text().map_err(|error| {
-        MidgeError::Internal(format!("GCS service account impersonation body: {error}"))
+        credential_request_error("GCS service account impersonation body", error)
     })?;
     parse_impersonated_access_token_json(&body)
 }
@@ -818,7 +819,7 @@ fn fetch_metadata_token() -> MidgeResult<CachedGcsToken> {
         .get(url)
         .header("Metadata-Flavor", "Google")
         .send()
-        .map_err(|error| MidgeError::Internal(format!("GCS metadata token request: {error}")))?;
+        .map_err(|error| credential_request_error("GCS metadata token request", error))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().unwrap_or_default();
@@ -828,7 +829,7 @@ fn fetch_metadata_token() -> MidgeResult<CachedGcsToken> {
     }
     let body = response
         .text()
-        .map_err(|error| MidgeError::Internal(format!("GCS metadata response body: {error}")))?;
+        .map_err(|error| credential_request_error("GCS metadata response body", error))?;
     parse_access_token_json(&body)
 }
 
@@ -847,7 +848,7 @@ fn post_form_for_access_token(url: &str, values: &[(&str, String)]) -> MidgeResu
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
-        .map_err(|error| MidgeError::Internal(format!("GCS token request: {error}")))?;
+        .map_err(|error| credential_request_error("GCS token request", error))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().unwrap_or_default();
@@ -857,7 +858,7 @@ fn post_form_for_access_token(url: &str, values: &[(&str, String)]) -> MidgeResu
     }
     let body = response
         .text()
-        .map_err(|error| MidgeError::Internal(format!("GCS token response body: {error}")))?;
+        .map_err(|error| credential_request_error("GCS token response body", error))?;
     parse_access_token_json(&body)
 }
 
@@ -3726,6 +3727,34 @@ mod tests {
         // Assert
         assert_eq!(token, "azure-subject-token");
         assert!(request.to_ascii_lowercase().contains("metadata: true"));
+    }
+
+    #[test]
+    fn should_keep_credential_url_query_out_of_errors_when_subject_token_is_unavailable() {
+        // Arrange: one endpoint drops the connection, one answers no token.
+        let (dropped, dropping_server) =
+            crate::providers::test_support::spawn_disconnecting_http_server(b"");
+        let (empty, server) = spawn_recording_json_response_server(" ");
+        let source = |url: &str| {
+            json!({ "credential_source": {
+                "url": format!("{}/token?code=MADEUPCODE", url.trim_end_matches('/'))
+            }})
+        };
+
+        // Act
+        let errors = [&dropped, &empty].map(|url| {
+            external_account_subject_token(&source(url))
+                .expect_err("no subject token")
+                .to_string()
+        });
+        dropping_server.join().expect("disconnecting server");
+        server.join().expect("URL credential server");
+
+        // Assert
+        for (error, url) in errors.iter().zip([dropped, empty]) {
+            assert!(!error.contains("MADEUPCODE"), "{error}");
+            assert!(error.contains(url.trim_end_matches('/')), "{error}");
+        }
     }
 
     #[test]

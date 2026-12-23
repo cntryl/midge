@@ -17,6 +17,7 @@ use super::rest::{
     ProviderDialect,
 };
 use super::xml::extract_xml_tag_values;
+use crate::cloud::redact::credential_request_error;
 #[cfg(test)]
 use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
@@ -425,7 +426,7 @@ impl DefaultAwsCredentialProvider {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(body)
             .send()
-            .map_err(|e| MidgeError::Internal(format!("sts assume role call failed: {e}")))?;
+            .map_err(|e| credential_request_error("sts assume role call failed", e))?;
 
         if !resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
@@ -436,7 +437,7 @@ impl DefaultAwsCredentialProvider {
 
         let xml = resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read sts response: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read sts response", e))?;
 
         let access_key = required_temporary_credential_field(
             extract_xml_tag(&xml, "AccessKeyId")?,
@@ -490,7 +491,7 @@ impl DefaultAwsCredentialProvider {
 
         let resp = request
             .send()
-            .map_err(|e| MidgeError::Internal(format!("ecs credential fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("ecs credential fetch failed", e))?;
         if !resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "ecs credential endpoint returned {}",
@@ -499,7 +500,7 @@ impl DefaultAwsCredentialProvider {
         }
         let text = resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read ecs response: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read ecs response", e))?;
         self.parse_json_credentials(&text)
     }
 
@@ -521,16 +522,16 @@ impl DefaultAwsCredentialProvider {
             .put(token_url)
             .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
             .send()
-            .map_err(|error| MidgeError::Internal(format!("IMDSv2 token fetch failed: {error}")))?;
+            .map_err(|error| credential_request_error("IMDSv2 token fetch failed", error))?;
         if !token_response.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "IMDSv2 token endpoint returned {}; IMDSv1 fallback is not supported",
                 token_response.status()
             )));
         }
-        let token = token_response.text().map_err(|error| {
-            MidgeError::Internal(format!("failed to read IMDSv2 token: {error}"))
-        })?;
+        let token = token_response
+            .text()
+            .map_err(|error| credential_request_error("failed to read IMDSv2 token", error))?;
         let token = token.trim();
         if token.is_empty() {
             return Err(MidgeError::Internal(
@@ -544,7 +545,7 @@ impl DefaultAwsCredentialProvider {
             .header("X-aws-ec2-metadata-token", token);
         let role_resp = role_req
             .send()
-            .map_err(|e| MidgeError::Internal(format!("imds role name fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("imds role name fetch failed", e))?;
         if !role_resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "imds role name endpoint returned {}",
@@ -553,7 +554,7 @@ impl DefaultAwsCredentialProvider {
         }
         let role_name = role_resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read imds role name: {e}")))?
+            .map_err(|e| credential_request_error("failed to read imds role name", e))?
             .lines()
             .next()
             .unwrap_or_default()
@@ -571,7 +572,7 @@ impl DefaultAwsCredentialProvider {
             .header("X-aws-ec2-metadata-token", token);
         let creds_resp = creds_req
             .send()
-            .map_err(|e| MidgeError::Internal(format!("imds credential fetch failed: {e}")))?;
+            .map_err(|e| credential_request_error("imds credential fetch failed", e))?;
         if !creds_resp.status().is_success() {
             return Err(MidgeError::Internal(format!(
                 "imds credentials endpoint returned {}",
@@ -580,7 +581,7 @@ impl DefaultAwsCredentialProvider {
         }
         let text = creds_resp
             .text()
-            .map_err(|e| MidgeError::Internal(format!("failed to read imds credentials: {e}")))?;
+            .map_err(|e| credential_request_error("failed to read imds credentials", e))?;
         self.parse_json_credentials(&text)
     }
 
@@ -2220,6 +2221,38 @@ mod tests {
         // Assert
         assert!(credentials.is_ok());
         assert_eq!(request.header("authorization"), Some("file-token"));
+    }
+
+    #[test]
+    fn should_keep_container_credential_path_out_of_errors_when_connection_fails() {
+        // Arrange: the path of a container credential URI identifies the task role.
+        let _env_guard = s3_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (origin, server) = crate::providers::test_support::spawn_disconnecting_http_server(b"");
+        let _environment = ScopedEnvironment::apply(&[
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", None),
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                Some(format!("{origin}/v2/credentials/MADEUPID?id=MADEUPID")),
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", None),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", None),
+        ]);
+        let provider = DefaultAwsCredentialProvider::new("us-east-1".into());
+
+        // Act
+        let error = provider
+            .resolve_ecs_task_role()
+            .err()
+            .expect("the credential endpoint drops the connection")
+            .to_string();
+        server.join().expect("disconnecting server");
+
+        // Assert
+        assert!(!error.contains("MADEUPID"), "{error}");
+        assert!(error.contains("ecs credential fetch failed"), "{error}");
+        assert!(error.contains(&origin), "{error}");
     }
 
     #[test]

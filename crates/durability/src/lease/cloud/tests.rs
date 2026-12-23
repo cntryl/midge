@@ -7,6 +7,10 @@ use std::sync::Arc;
 #[path = "tests/concurrent_renewal.rs"]
 mod concurrent_renewal;
 
+#[cfg(feature = "cloud-all")]
+#[path = "tests/renewal_error_text.rs"]
+mod renewal_error_text;
+
 #[path = "tests/renewal_read_budget.rs"]
 mod renewal_read_budget;
 

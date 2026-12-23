@@ -16,6 +16,7 @@ use super::rest::{
     split_request_timeout, ListPageParser, PagedList, ProviderDialect,
 };
 use super::xml::extract_xml_tag_values;
+use crate::cloud::redact::credential_request_error;
 #[cfg(test)]
 use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
@@ -2028,7 +2029,7 @@ fn post_azure_token_form(
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
-        .map_err(|error| MidgeError::Internal(format!("Azure OAuth token request: {error}")))?;
+        .map_err(|error| credential_request_error("Azure OAuth token request", error))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().unwrap_or_default();
@@ -2038,7 +2039,7 @@ fn post_azure_token_form(
     }
     let body = response
         .text()
-        .map_err(|error| MidgeError::Internal(format!("Azure OAuth token body: {error}")))?;
+        .map_err(|error| credential_request_error("Azure OAuth token body", error))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2187,10 +2188,11 @@ impl ManagedIdentitySigner {
             ManagedIdentityEndpointKind::VmImds => client.get(&url).header("Metadata", "true"),
         };
         let response = request.send().map_err(|e| {
-            MidgeError::Internal(format!(
-                "Failed to fetch managed identity token from IMDS: {e}. \
-                     Ensure managed identity is enabled on this Azure resource."
-            ))
+            credential_request_error(
+                "Failed to fetch managed identity token from IMDS \
+                 (ensure managed identity is enabled on this Azure resource)",
+                e,
+            )
         })?;
 
         if !response.status().is_success() {
@@ -2205,7 +2207,7 @@ impl ManagedIdentitySigner {
         // Parse JSON response
         let body = response
             .text()
-            .map_err(|e| MidgeError::Internal(format!("Failed to read IMDS response: {e}")))?;
+            .map_err(|e| credential_request_error("Failed to read IMDS response", e))?;
 
         let json: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| MidgeError::Internal(format!("Failed to parse IMDS JSON: {e}")))?;
@@ -4118,6 +4120,90 @@ mod tests {
             if operation == "DELETE" {
                 assert_eq!(request.header("if-match"), Some("\"current-etag\""));
             }
+        }
+    }
+
+    #[test]
+    fn should_keep_sas_signature_out_of_errors_when_azure_connection_fails() {
+        for operation in [
+            "GET",
+            "PUT",
+            "DELETE",
+            "HEAD",
+            "LIST",
+            "GET body",
+            "LIST body",
+        ] {
+            // Arrange: the connection ends before or within the answer.
+            let (endpoint, server) =
+                crate::providers::test_support::spawn_disconnecting_http_server(
+                    if operation.ends_with("body") {
+                        b"HTTP/1.1 200 Test\r\nContent-Length: 100\r\n\r\ncut"
+                    } else {
+                        b""
+                    },
+                );
+            let provider = AzureProvider::with_sas_token_and_endpoint(
+                "account".into(),
+                "container".into(),
+                "sv=2024-11-04&sp=rcwdl&sig=MADEUPSIGNATURE",
+                Some(endpoint),
+            )
+            .unwrap();
+            let backend = provider.backend();
+            backend.set_retry_policy(crate::cloud::CloudRetryPolicy {
+                max_retries: 0,
+                base_delay: std::time::Duration::ZERO,
+            });
+            let (sender, receiver) = std::sync::mpsc::channel();
+
+            // Act
+            match operation {
+                "GET" | "GET body" => backend.submit_get("dir/blob", sender),
+                "PUT" => backend.submit_put("dir/blob", b"value".to_vec(), Vec::new(), sender),
+                "DELETE" => backend.submit_delete("dir/blob", Vec::new(), sender),
+                "HEAD" => backend.submit_head("dir/blob", sender),
+                "LIST" | "LIST body" => backend.submit_list("dir/", sender),
+                _ => unreachable!(),
+            }
+            let event = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            server.join().expect("disconnecting server");
+
+            // Assert: the operation and the object path stay, the query goes.
+            let (path, method) = if operation.starts_with("LIST") {
+                ("/account/container", "GET ")
+            } else {
+                (
+                    "/account/container/dir/blob",
+                    operation.split(' ').next().unwrap(),
+                )
+            };
+            let text = match event {
+                CloudEvent::Get {
+                    result: Err(error), ..
+                }
+                | CloudEvent::Put {
+                    result: Err(error), ..
+                }
+                | CloudEvent::Delete {
+                    result: Err(error), ..
+                }
+                | CloudEvent::Head {
+                    result: Err(error), ..
+                }
+                | CloudEvent::List {
+                    result: Err(error), ..
+                } => format!("{error} {error:?}"),
+                other => panic!("{operation}: {other:?}"),
+            };
+            assert!(
+                !text.contains("MADEUPSIGNATURE") && !text.contains("sig="),
+                "{operation}: {text}"
+            );
+            assert!(text.contains(path), "{operation}: {text}");
+            assert!(text.contains(method), "{operation}: {text}");
         }
     }
 
