@@ -131,19 +131,23 @@ impl EventLoop {
             &continuation,
             MirrorContinuation::Retention | MirrorContinuation::OrphanSweep(_)
         );
-        let source = (!maintenance)
-            .then(|| {
-                self.publication
-                    .metadata_publication_lock
-                    .capture_control_cut(&self.state.fs, self.state.writer_epoch, &deadline)
-            })
-            .transpose()?;
-        // Maintenance never reads these control bodies; publication uses the
+        let publication_lock = self.publication.metadata_publication_lock.clone();
+        // Maintenance captures nothing new. It finishes a cut whose publication
+        // was abandoned, or else only observes selected history.
+        let source = if maintenance {
+            publication_lock.abandoned_cut()
+        } else {
+            Some(publication_lock.capture_control_cut(
+                &self.state.fs,
+                self.state.writer_epoch,
+                &deadline,
+            )?)
+        };
+        // Observation never reads these control bodies; publication uses the
         // immutable captured Fs rather than this live root.
         let fs = source
             .as_ref()
             .map_or_else(|| Arc::clone(&self.state.fs), |cut| Arc::clone(cut.fs()));
-        let publication_lock = self.publication.metadata_publication_lock.clone();
         let storage = self.actors.cloud_coordinator.hybrid_storage.clone();
         let epoch = self.state.writer_epoch;
         let sweep = match &continuation {

@@ -637,6 +637,28 @@ fn queue_second_compute_across_mirror_and_expiry(
     Ok(())
 }
 
+/// Keep the first family's deletions from starting until the returned sender
+/// drops, after the second family expired. If that family's publication had
+/// begun, they then meet the metadata cut it left without an outcome.
+fn hold_first_deletions(fixture: &mut BudgetFixture) -> crossbeam::channel::Sender<()> {
+    let (release, held) = crossbeam::channel::bounded(1);
+    fixture.el.actors.gc_actor.hold_before_sst_delete = Some(held);
+    release
+}
+
+/// Let the held deletions run and report which inputs are gone. Settling the
+/// other family's cut is idle maintenance, so its timer has to elapse.
+fn retire_held_inputs(
+    fixture: &mut BudgetFixture,
+    release: crossbeam::channel::Sender<()>,
+    receipt: &GenerationReceipt,
+) -> (Vec<bool>, String) {
+    drop(release);
+    fixture.el.make_metadata_retention_due_for_test();
+    drain_retired_inputs(fixture, &[receipt]);
+    (retired_inputs(fixture, receipt), describe_deletes(fixture))
+}
+
 // Keep both real completion dispositions beside their shared authority ledger.
 fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
@@ -647,6 +669,7 @@ fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
         let mut first = receive_generation(&mut fixture)?;
         // Leave compute and CF1 publication live; only CF2's genuine reply
         // crosses expiry. An unrelated first-phase hold can expire CF2 compute.
+        let release_deletes = hold_first_deletions(&mut fixture);
 
         // Act: complete the first CF, then forward a late actual response for CF2.
         dispatch_generation(&mut fixture, &mut first);
@@ -689,9 +712,8 @@ fn verify_second_family_expiry(queue_past_deadline: bool) -> MidgeResult<()> {
         let outcome = fixture.drive_manual_response(&response);
         let first_rows = rows_for_generation(&fixture, &first);
         let committed = fixture.committed_manifest();
-        drain_retired_inputs(&mut fixture, &[&first]);
-        let first_retired = retired_inputs(&fixture, &first);
-        let first_deletes = describe_deletes(&fixture);
+        let (first_retired, first_deletes) =
+            retire_held_inputs(&mut fixture, release_deletes, &first);
         let second_retained = retained_inputs(&fixture, &second);
         let second_intent = fixture
             .el

@@ -552,6 +552,18 @@ impl MetadataPublicationLock {
         self.cuts.lock().pending.len()
     }
 
+    /// The newest pending cut, once no publication owns it any more.
+    ///
+    /// Its publication ended without a known outcome, so the cut stays pending
+    /// until a selected cut covers it. Publishing this same cut again settles
+    /// it together with every older one, which it covers. That needs no free
+    /// capture slot, and cannot select anything the first attempt could not.
+    pub(crate) fn abandoned_cut(&self) -> Option<Arc<CapturedMetadataCut>> {
+        let registry = self.cuts.lock();
+        let (_, newest) = registry.pending.last_key_value()?;
+        (Arc::strong_count(newest) == 1).then(|| Arc::clone(newest))
+    }
+
     /// A validated immutable PUT plus the exact fresh selected pointer is a
     /// complete readback proof. Reuse its owned workspace rather than require
     /// another full allocation to resolve a lost pointer-CAS callback.

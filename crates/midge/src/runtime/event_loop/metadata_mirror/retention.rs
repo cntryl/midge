@@ -1,6 +1,6 @@
 //! Idle scheduling keeps bounded cleanup independent of future metadata writes.
 
-use super::EventLoop;
+use super::{EventLoop, MirrorContinuation};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -36,12 +36,26 @@ impl EventLoop {
         if self.metadata_retention_timeout() != Some(Duration::ZERO) {
             return;
         }
-        let deadline = self.event_loop_cloud_deadline();
-        let continuation = self.periodic_retention_continuation();
-        let result = self.start_metadata_mirror(continuation, deadline);
+        // A pending cut stops all collection and deletion, and holds a capture
+        // slot. While one is unsettled, look again soon.
+        let lock = &self.publication.metadata_publication_lock;
+        let unsettled = lock.pending_captures() != 0;
+        let owned = unsettled && lock.abandoned_cut().is_none();
+        let mut retry_soon = unsettled;
+        if !owned {
+            let deadline = self.event_loop_cloud_deadline();
+            let continuation = if unsettled {
+                MirrorContinuation::Retention
+            } else {
+                self.periodic_retention_continuation()
+            };
+            if let Err(error) = self.start_metadata_mirror(continuation, deadline) {
+                tracing::debug!(%error, "cloud metadata retention remains scheduled");
+                retry_soon = true;
+            }
+        }
         let pipeline = &mut self.actors.cloud_coordinator.metadata_mirror;
-        let delay = if let Err(error) = result {
-            tracing::debug!(%error, "cloud metadata retention remains scheduled");
+        let delay = if retry_soon {
             pipeline.retention_interval.min(Duration::from_secs(1))
         } else {
             pipeline.retention_interval
