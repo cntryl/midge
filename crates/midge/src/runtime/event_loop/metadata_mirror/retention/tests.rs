@@ -920,7 +920,8 @@ fn should_wait_for_the_running_mirror_when_two_families_need_a_file_name() -> Mi
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
 
-    // Arrange / Act: `flush_cf` waits for both families.
+    // Arrange: `flush_cf` waits for both families.
+    // Act
     let (busy, appended) = AbandonedCut::passes_while_two_callers_wait()?;
     scenario.teardown();
 
@@ -994,7 +995,8 @@ fn should_start_only_flushes_that_have_a_name_when_a_mirror_is_running() -> Midg
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
 
-    // Arrange / Act
+    // Arrange: a queued flush meets a held mirror each time.
+    // Act
     let without_name = AbandonedCut::phase_behind_a_running_mirror(|_| {})?;
     let family_has_names = AbandonedCut::phase_behind_a_running_mirror(|fixture| {
         let names = &mut fixture.event_loop.state.sst_names;

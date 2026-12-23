@@ -437,7 +437,7 @@ fn should_flush_both_generations_when_no_drop_waits_for_them(
 }
 
 #[test]
-fn should_finish_drop_and_other_flushes_when_drop_waits_for_a_queued_generation(
+fn should_finish_every_flush_when_a_drop_waits_for_a_queued_generation(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: one generation of the family is in flight, a second is queued.
     let (mut el, worker, family) = cloud_debt(1)?;
@@ -481,7 +481,7 @@ fn should_finish_drop_and_other_flushes_when_drop_waits_for_a_queued_generation(
 }
 
 #[test]
-fn should_retry_flush_and_finish_drop_when_the_only_flush_failed_once(
+fn should_finish_the_drop_when_its_only_flush_failed_once(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: one generation, whose single failed attempt is due again.
     let (mut el, worker, family) = cloud_debt(1)?;

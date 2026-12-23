@@ -759,8 +759,8 @@ fn queue_second_generation(fixture: &RetryFixture, cf: &ColumnFamilyHandle) -> M
 }
 
 #[test]
-fn should_drop_family_and_flush_others_when_queued_generation_finished_before_the_drop(
-) -> MidgeResult<()> {
+fn should_keep_flushing_others_when_queued_generation_finished_before_the_drop() -> MidgeResult<()>
+{
     // Arrange: the control for the drop test below.
     let fixture = RetryFixture::new()?;
     let victim = fixture.engine.create_column_family("victim")?;
@@ -783,8 +783,7 @@ fn should_drop_family_and_flush_others_when_queued_generation_finished_before_th
 }
 
 #[test]
-fn should_drop_family_and_flush_others_when_the_drop_waits_for_a_queued_generation(
-) -> MidgeResult<()> {
+fn should_keep_flushing_others_when_the_drop_waits_for_a_queued_generation() -> MidgeResult<()> {
     // Arrange
     let fixture = RetryFixture::new()?;
     let victim = fixture.engine.create_column_family("victim")?;
