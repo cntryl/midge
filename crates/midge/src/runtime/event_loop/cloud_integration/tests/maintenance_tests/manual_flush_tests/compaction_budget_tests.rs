@@ -533,7 +533,17 @@ impl BudgetFixture {
             self.backend.arm(hold.phase, hold.until);
         }
         CompactionCoordinator::handle_publication_completion(&mut self.el, completion);
+        // A failed publication is kept and finishes in the background, which
+        // clears its intent. Hold it until `finish_publication`.
+        self.retry_phase_in(Duration::from_hours(1));
         observed
+    }
+
+    fn retry_phase_in(&mut self, delay: Duration) {
+        let publication = &mut self.el.publication.compaction_publication;
+        if let Some(pending) = publication.get_mut() {
+            pending.retry_phase_in_for_test(delay);
+        }
     }
 
     fn committed_manifest(&mut self) -> MidgeResult<cntryl_midge_durability::metadata::Manifest> {
@@ -593,6 +603,7 @@ impl BudgetFixture {
 
     /// Drive the loop until the kept publication has settled.
     fn finish_publication(&mut self) {
+        self.retry_phase_in(Duration::ZERO);
         let until = Instant::now() + FIXTURE_WAIT;
         let (_, messages) = crossbeam::channel::unbounded();
         while self.el.publication.compaction_publication.is_active() {

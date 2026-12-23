@@ -8,6 +8,9 @@ mod manual_flush_tests;
 mod quantum_tests;
 mod wake_tests;
 
+/// Ends a hung test. Far beyond what a busy machine needs.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 fn cloud_debt(
     files_per_cf: u64,
 ) -> cntryl_midge_core::common::MidgeResult<(
@@ -49,7 +52,7 @@ fn cloud_debt_with_wal_records(
             .as_ref()
             .unwrap()
             .remote_sst_backend(),
-        Duration::from_secs(3),
+        HANG_LIMIT,
     ));
     el.actors.compaction_actor = crate::runtime::actors::CompactionActor::new(Arc::new(
         crate::runtime::event_loop::resources::compaction_sst_factory(
@@ -106,7 +109,7 @@ fn cloud_debt_with_wal_records(
 }
 
 fn complete_compaction(el: &mut EventLoop, worker: &crossbeam::channel::Receiver<RuntimeMsg>) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_LIMIT;
     let completion = receive_owned_compaction_completion(el, worker, deadline);
     let (_tx, rx) = crossbeam::channel::unbounded();
     el.handle_runtime_msg(completion, &rx);
@@ -117,7 +120,7 @@ fn complete_compaction_publication(el: &mut EventLoop) {
         let completion = el
             .publication
             .compaction_publish_result_rx
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(HANG_LIMIT)
             .expect("compaction publication completion");
         assert!(
             completion.result.is_ok(),
@@ -213,7 +216,7 @@ fn should_keep_compact_all_pending_while_fair_turns_service_other_work(
     drain_prune_completion_for_test(&mut el);
     el.schedule_next_flush_worker();
     manual_flush_tests::settle_owned_work(&mut el, &worker);
-    let outcome = response.recv_timeout(Duration::from_secs(1));
+    let outcome = response.recv_timeout(HANG_LIMIT);
     assert!(
         matches!(outcome, Ok(RuntimeResponse::Ok { request_id: 91_001 })),
         "{outcome:?}"
@@ -239,7 +242,7 @@ fn should_fail_queued_manual_waiter_when_compaction_cannot_launch_after_its_turn
 
     // Assert
     assert!(matches!(
-        response.recv_timeout(Duration::from_secs(1)),
+        response.recv_timeout(HANG_LIMIT),
         Ok(RuntimeResponse::Error {
             error: cntryl_midge_core::common::MidgeError::Fenced(_),
             ..

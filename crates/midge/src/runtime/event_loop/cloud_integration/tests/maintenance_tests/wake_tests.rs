@@ -13,8 +13,6 @@ fn idle_cloud_loop() -> cntryl_midge_core::common::MidgeResult<EventLoop> {
     Ok(el)
 }
 
-/// Only ends a test that hangs. A slow machine does not reach it.
-const HANG_LIMIT: Duration = Duration::from_mins(2);
 /// The next tick, after 30 seconds, would hide a missing wake-up.
 const BEFORE_MAINTENANCE_TICK: Duration = Duration::from_secs(20);
 

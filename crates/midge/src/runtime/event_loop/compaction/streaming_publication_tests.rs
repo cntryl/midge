@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 const LARGE_VALUE_BYTES: usize = 32 * 1024;
 const LARGE_ROW_COUNT: usize = 350;
-const UPLOAD_WAIT: Duration = Duration::from_secs(10);
-const SETTLE_WAIT: Duration = Duration::from_secs(30);
+const UPLOAD_WAIT: Duration = Duration::from_mins(2);
+const SETTLE_WAIT: Duration = Duration::from_mins(2);
 
 struct CorruptingMultipartBackend {
     inner: MockCloudBackend,

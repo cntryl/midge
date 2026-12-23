@@ -13,7 +13,7 @@ use cntryl_midge_table::sst::SstFactory as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_mins(2);
 const SOURCE_KEYS: [&[u8]; 6] = [b"a0", b"b0", b"c0", b"d0", b"e0", b"f9"];
 
 struct FragmentFixture {

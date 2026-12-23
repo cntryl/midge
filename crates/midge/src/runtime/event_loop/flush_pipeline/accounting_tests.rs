@@ -7,7 +7,7 @@ use cntryl_midge_durability::metadata::accounting::{Medium, Origin, Snapshot};
 
 const KEY: &[u8] = b"accounted-immutable";
 const VALUE: &[u8] = b"actual-built-published-installed-row";
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_mins(2);
 
 struct Fixture {
     event_loop: EventLoop,

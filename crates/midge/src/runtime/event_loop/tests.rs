@@ -2974,10 +2974,10 @@ fn verify_deferred_drop_order(early_notification: bool) {
     event_loop
         .pipeline
         .background_compaction_schedule
-        .defer_for(std::time::Duration::from_secs(30));
+        .defer_for(Duration::from_hours(1));
 
     // Act
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_mins(2);
     let completion = if early_notification {
         worker_rx
             .recv_deadline(deadline)

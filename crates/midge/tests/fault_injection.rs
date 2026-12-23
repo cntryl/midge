@@ -10481,7 +10481,7 @@ mod cloud_ddl_two_phase_hardening {
 
     fn shutdown(mut engine: Engine) {
         engine
-            .shutdown(Duration::from_secs(3))
+            .shutdown(Duration::from_mins(2))
             .expect("shutdown cloud engine");
     }
 

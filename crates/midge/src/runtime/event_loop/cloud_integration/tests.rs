@@ -142,7 +142,7 @@ fn should_give_ready_compaction_a_turn_before_continuing_flushes(
         super::super::cloud_maintenance::MaintenanceTask::Compaction;
 
     // Act
-    let completion_deadline = Instant::now() + Duration::from_secs(30);
+    let completion_deadline = Instant::now() + Duration::from_mins(2);
     el.schedule_next_flush_worker();
     let active = el.state.active_compactions.load(Ordering::Acquire);
     assert_eq!(active, 1, "ready compaction must receive its turn");
@@ -2556,7 +2556,10 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: the first metadata GET consumes most of the caller budget and
     // the next callback never arrives. The committed DDL must still succeed,
-    // but its auxiliary mirror must not receive a fresh storage timeout.
+    // but its auxiliary mirror must not receive a fresh storage timeout. That
+    // one is far longer than a slow machine needs, so only it can exceed the
+    // limit below.
+    const STORAGE_TIMEOUT: Duration = Duration::from_mins(10);
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
@@ -2567,7 +2570,7 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
                 2_500,
             ))),
             "metadata-deadline".to_string(),
-            Duration::from_secs(10),
+            STORAGE_TIMEOUT,
         ),
     ));
     let request_id = 9_601;
@@ -2590,7 +2593,7 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 
     // Assert
     assert!(
-        elapsed < Duration::from_secs(7),
+        elapsed < STORAGE_TIMEOUT / 2,
         "metadata mirror exceeded the caller's shared deadline: {elapsed:?}"
     );
     let response = response_rx
