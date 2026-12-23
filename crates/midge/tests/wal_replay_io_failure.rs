@@ -5,7 +5,9 @@
 
 use cntryl_midge::__internal::io::Fs;
 use cntryl_midge::__internal::simulation::{CrashDevice, Fault, FaultEffect, FaultError, FaultOp};
-use cntryl_midge::{Engine, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions};
+use cntryl_midge::{
+    Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -121,5 +123,79 @@ fn should_keep_acknowledged_writes_when_salvage_replay_hits_a_transient_io_error
     assert!(
         lost.is_empty(),
         "acknowledged writes vanished after salvage open: (failed read, lost keys) {lost:?}"
+    );
+}
+
+/// Open with salvage and return the acknowledged writes it kept.
+fn salvage(named: &Path, device: &CrashDevice) -> cntryl_midge::MidgeResult<Vec<usize>> {
+    let mut engine = Engine::open(options(named, device))?;
+    let missing = missing_acknowledged_writes(&engine);
+    engine.shutdown(Duration::from_secs(10))?;
+    Ok((0..KEYS).filter(|key| !missing.contains(key)).collect())
+}
+
+#[test]
+fn should_salvage_again_when_an_earlier_salvage_failed_before_its_ledger_edit() {
+    // Arrange: a frame in the middle of the acknowledged WAL is damaged.
+    let named = tempfile::tempdir().expect("named directory");
+    let device = CrashDevice::new();
+    let mut engine = Engine::open(options(named.path(), &device)).expect("open");
+    let cf = engine.get_column_family("default").expect("default");
+    for index in 0..KEYS {
+        let mut tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .expect("begin");
+        tx.put(format!("acked-{index:03}").into(), b"v".to_vec(), None)
+            .expect("put");
+        tx.commit(WriteOptions::sync()).expect("commit");
+    }
+    engine
+        .shutdown(Duration::from_secs(10))
+        .expect("clean shutdown");
+    drop(engine);
+    let mut files = device.files();
+    let (_, segment) = files
+        .iter_mut()
+        .filter(|(path, _)| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|kind| kind == "wal")
+        })
+        .max_by_key(|(_, bytes)| bytes.len())
+        .expect("WAL segment");
+    let middle = segment.len() / 2;
+    segment[middle] ^= 0x40;
+    let damaged = CrashDevice::with_files(&files);
+    let expected = salvage(named.path(), &damaged.fork()).expect("uninterrupted salvage");
+    assert!(!expected.is_empty() && expected.len() < KEYS);
+
+    // Act: the append that records the set-aside fails once.
+    let fault = damaged.inject(Fault {
+        op: FaultOp::Write,
+        path: "wal/LEDGER".into(),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::NoSpace,
+    });
+    let interrupted = salvage(named.path(), &damaged);
+    assert!(
+        damaged.fired(fault) && interrupted.is_err(),
+        "{interrupted:?}"
+    );
+    let strict = Engine::open(
+        OpenOptions::local(named.path())
+            .filesystem_for_testing(Arc::new(damaged.fork().fs()))
+            .build()
+            .expect("strict options"),
+    );
+    let second = salvage(named.path(), &damaged);
+    let third = salvage(named.path(), &damaged);
+
+    // Assert: until a salvage completes, a strict open refuses.
+    assert!(matches!(strict.err(), Some(MidgeError::Corruption(_))));
+    assert_eq!(
+        second.as_ref().ok(),
+        Some(&expected),
+        "second={second:?} third={third:?}"
     );
 }

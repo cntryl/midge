@@ -905,8 +905,12 @@ impl ReplayState<'_> {
         policy: ReplayPolicy,
     ) -> Option<MidgeResult<()>> {
         let path = &paths[index];
-        if let Err(error) = path.validate_open_end(pos) {
-            return Some(self.stop_at(storage, paths, (index, pos), policy, error.into()));
+        // The sync floor counts record bytes. A salvage that stopped before
+        // the ledger recorded its cut leaves the kept prefix under a footer,
+        // which makes up for no record the cut dropped (#1341).
+        let records_end = scan.footer().map_or(pos, |footer| footer.data_len);
+        if let Err(error) = path.validate_open_end(records_end) {
+            return Some(self.stop_at(storage, paths, (index, records_end), policy, error.into()));
         }
         match scan.footer() {
             Some(footer) => {

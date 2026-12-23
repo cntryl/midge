@@ -774,11 +774,18 @@ impl WalHistory {
     /// dropped members themselves, moved there in ascending order. Then the
     /// cut segment is cut back to the prefix replay applied and sealed with
     /// a footer for it, the next segment is created linked to the last kept
-    /// segment, and the ledger records the set-aside. A crash before the
-    /// ledger records it leaves the ledger naming members whose files moved,
-    /// or a cut whose footer disagrees with the facts the ledger holds; the
-    /// next salvage sets aside from the same point. After it, only the
-    /// orphan sweep remains, and any open repeats it.
+    /// segment, and the ledger records the set-aside.
+    ///
+    /// Salvage may stop between any two of these steps and be repeated. A
+    /// crash before the ledger records the set-aside leaves the ledger
+    /// naming members whose files moved, or a cut segment whose records end
+    /// below the facts or the sync floor the ledger holds for it, with or
+    /// without the footer sealing them. Strict recovery refuses each of
+    /// these, and the next salvage sets aside from the same point: the cut
+    /// segment replays to its last record, and a footer after it counts for
+    /// no record (#1341). It keeps one more copy of the cut segment, which
+    /// is harmless. After the ledger edit only the orphan sweep remains, and
+    /// any open repeats it.
     pub(crate) fn set_aside(
         &mut self,
         set_aside: SetAside,

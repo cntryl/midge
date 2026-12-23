@@ -132,6 +132,11 @@ Salvage mode:
   copied there in full, then truncated to its replayed prefix) and raises the
   recovered sequence above what those files hold, so new writes never land
   behind the corruption or reuse its sequences
+- can stop at any point and be repeated. Until the WAL ledger records the
+  set-aside, strict recovery keeps refusing and the next salvage keeps the
+  same prefix. The persisted sync floor counts record bytes, so the footer
+  that an interrupted salvage wrote after a shortened prefix never makes the
+  segment look complete
 - keeps the durable manifest journal prefix up to the last fsync marker
   before a corrupt record, copies the corrupt journal to
   `manifest.journal.corrupt.<millis>`, and checkpoints the salvaged manifest

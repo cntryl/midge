@@ -183,6 +183,11 @@ fn header_of(device: &CrashDevice, id: SegmentId) -> SegmentHeader {
 
 /// Replay every member strictly and return the sequences applied.
 fn replayed_sequences(device: &CrashDevice, history: &WalHistory) -> Vec<u64> {
+    replay_strictly(device, history).expect("strict replay")
+}
+
+/// Replay every member strictly, as a strict open does.
+fn replay_strictly(device: &CrashDevice, history: &WalHistory) -> Result<Vec<u64>, MidgeError> {
     let storage = wal(device);
     let segments = cntryl_midge_durability::wal::recovery::ReplaySegments::from_ledger(
         history.ledger(),
@@ -199,15 +204,14 @@ fn replayed_sequences(device: &CrashDevice, history: &WalHistory) -> Vec<u64> {
             cntryl_midge_durability::wal::replay::ReplaySelection::All,
         ),
         &mut |_, _| Ok(()),
-    )
-    .expect("strict replay");
+    )?;
     let mut sequences: Vec<u64> = memtables
         .values()
         .flat_map(|table| table.iter_all())
         .map(|(_, _, sequence)| sequence)
         .collect();
     sequences.sort_unstable();
-    sequences
+    Ok(sequences)
 }
 
 #[test]
@@ -868,4 +872,317 @@ fn should_link_catalog_head_when_rebasing() {
         assert!(has_salvage_copy(&files, id, &bytes), "segment {id} lost");
         assert!(!files.contains_key(&key(id)));
     }
+}
+
+/// Salvage the local WAL as recovery does: replay what verifies, then settle
+/// the ledger and files on it. Returns the sequences replay applied.
+fn salvage_local(device: &CrashDevice, history: &mut WalHistory) -> Result<Vec<u64>, MidgeError> {
+    let storage = wal(device);
+    let segments = cntryl_midge_durability::wal::recovery::ReplaySegments::from_ledger(
+        history.ledger(),
+        |id| FsPath::new(name(id)),
+    );
+    let mut memtables = std::collections::HashMap::new();
+    let stats = cntryl_midge_durability::wal::recovery::replay_wal_with_frontiers_within(
+        storage.as_ref(),
+        &segments,
+        &mut memtables,
+        cntryl_midge_durability::wal::recovery::ReplayPolicy::SalvageValidPrefix,
+        &cntryl_midge_durability::metadata::frontiers::FlushFrontiers::default(),
+        None,
+    )?;
+    crate::runtime::state::RuntimeState::settle_local_wal_outcome(
+        storage.as_ref(),
+        history,
+        None,
+        &stats,
+    )?;
+    let mut sequences: Vec<u64> = memtables
+        .values()
+        .flat_map(|table| table.iter_all())
+        .map(|(_, _, sequence)| sequence)
+        .collect();
+    sequences.sort_unstable();
+    Ok(sequences)
+}
+
+/// Append `11..=20` to segment 1 as strict commits do, raising the persisted
+/// sync floor to the file's end.
+fn write_synced_segment(device: &CrashDevice, history: &mut WalHistory) {
+    write_records(wal(device).as_ref(), 1, 11..=20);
+    let len = segment_bytes(device, [1])[&1].len() as u64;
+    history.record_sync(len).expect("record the sync floor");
+}
+
+/// Durably flip a byte in the third record of segment 1.
+fn damage_third_record(device: &CrashDevice) {
+    damage(device, 1, HEADER_LEN + 2 * put_frame(1, 11).len() + 12);
+}
+
+/// Durably flip the byte at `offset` of segment `id`.
+fn damage(device: &CrashDevice, id: SegmentId, offset: usize) {
+    let byte = segment_bytes(device, [id])[&id][offset] ^ 0xff;
+    let wal = wal(device);
+    let mut file = wal
+        .open(
+            &FsPath::new(name(id)),
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: false,
+                create_new: false,
+                truncate: false,
+            },
+        )
+        .expect("open the segment");
+    file.write_at(offset as u64, bytes::Bytes::from(vec![byte]))
+        .expect("damage the segment");
+    file.sync(Durability::Durable).expect("sync the damage");
+}
+
+/// Salvage up to the ledger write that would record the set-aside, then stop
+/// there. That write applies nothing and salvage undoes nothing after it, so
+/// the files are those a crash at that instant leaves: `power_loss` picks what
+/// the device kept, `None` kills only the process.
+fn interrupt_salvage(device: &CrashDevice, mut history: WalHistory, power_loss: Option<u64>) {
+    let fault = device.inject(Fault {
+        op: FaultOp::Write,
+        path: format!(
+            "{}/{}",
+            cntryl_midge_durability::wal::WAL_DIR,
+            cntryl_midge_durability::wal::ledger_store::LEDGER_FILE
+        ),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::NoSpace,
+    });
+    let interrupted = salvage_local(device, &mut history);
+    assert!(interrupted.is_err(), "{interrupted:?}");
+    assert!(device.fired(fault));
+    drop(history);
+    device.disarm_faults();
+    match power_loss {
+        Some(seed) => device.power_loss(seed),
+        None => device.process_crash(),
+    }
+}
+
+/// A process kill, then seeded power losses.
+fn stops() -> impl Iterator<Item = Option<u64>> {
+    std::iter::once(None).chain((0..POWER_LOSS_SEEDS).map(Some))
+}
+
+/// The error of the first stop whose second salvage does not keep records
+/// 11 and 12, the prefix the first salvage kept, and how many stops fail.
+fn failed_second_salvages(prepare: impl Fn(&CrashDevice) -> WalHistory) -> (usize, String) {
+    let mut failures = Vec::new();
+    for stop in stops() {
+        let device = CrashDevice::new();
+        let history = prepare(&device);
+        interrupt_salvage(&device, history, stop);
+        let mut reopened = open(&device);
+        let salvaged = salvage_local(&device, &mut reopened);
+        if !matches!(&salvaged, Ok(kept) if *kept == [11, 12]) {
+            failures.push(format!("{stop:?}: {salvaged:?}"));
+        }
+    }
+    let first = failures.first().cloned().unwrap_or_default();
+    (failures.len(), first)
+}
+
+#[test]
+fn should_salvage_again_when_open_segment_cut_was_interrupted_before_the_ledger() {
+    // Arrange: damage below the sync floor of the open segment.
+    let prepare = |device: &CrashDevice| {
+        let mut history = open(device);
+        write_synced_segment(device, &mut history);
+        damage_third_record(device);
+        history
+    };
+
+    // Act: salvage, stop before the ledger records the cut, salvage again.
+    let failed = failed_second_salvages(prepare);
+
+    // Assert
+    assert_eq!(failed, (0, String::new()));
+}
+
+/// Damage an interrupted salvage must survive, and what salvage keeps of it.
+struct SalvageCase {
+    what: &'static str,
+    damage: fn(&CrashDevice),
+    kept: &'static [u64],
+    /// The segments whose bytes salvage must keep aside.
+    aside: &'static [SegmentId],
+}
+
+/// Where record `index` of a segment [`four_synced_segments`] wrote starts,
+/// past its frame header.
+fn inside_record(id: SegmentId, index: usize) -> usize {
+    HEADER_LEN + index * put_frame(id, 10 * id + 1).len() + 12
+}
+
+/// [`four_segments`], with every sync recorded as strict commits do.
+fn four_synced_segments(device: &CrashDevice) -> WalHistory {
+    let mut history = open(device);
+    for id in 1..=4 {
+        if id > 1 {
+            assert_eq!(rotate(&mut history), id);
+        }
+        write_records(wal(device).as_ref(), id, [10 * id + 1, 10 * id + 2]);
+        let len = segment_bytes(device, [id])[&id].len() as u64;
+        history.record_sync(len).expect("record the sync floor");
+    }
+    history
+}
+
+const SALVAGE_CASES: [SalvageCase; 4] = [
+    SalvageCase {
+        what: "the last record of the open segment",
+        damage: |device| damage(device, 4, inside_record(4, 1)),
+        kept: &[11, 12, 21, 22, 31, 32, 41],
+        aside: &[4],
+    },
+    SalvageCase {
+        what: "the first record of the open segment",
+        damage: |device| damage(device, 4, inside_record(4, 0)),
+        kept: &[11, 12, 21, 22, 31, 32],
+        aside: &[4],
+    },
+    SalvageCase {
+        what: "the header of a sealed segment",
+        damage: |device| damage(device, 2, 9),
+        kept: &[11, 12],
+        aside: &[2, 3, 4],
+    },
+    SalvageCase {
+        what: "the first record of the first segment",
+        damage: |device| damage(device, 1, inside_record(1, 0)),
+        kept: &[],
+        aside: &[1, 2, 3, 4],
+    },
+];
+
+/// Every storage operation with which a salvage changes the WAL.
+const SALVAGE_EFFECTS: [FaultOp; 7] = [
+    FaultOp::Write,
+    FaultOp::Sync,
+    FaultOp::SyncDir,
+    FaultOp::CreateDirAll,
+    FaultOp::Rename,
+    FaultOp::Publish,
+    FaultOp::RemoveFile,
+];
+
+/// Stop a salvage of `case` at the `nth` call of `op` and return the device,
+/// or `None` once the salvage makes fewer calls.
+fn stop_salvage(
+    case: &SalvageCase,
+    op: FaultOp,
+    nth: u64,
+    effect: FaultEffect,
+) -> Option<(CrashDevice, BTreeMap<SegmentId, Vec<u8>>, SegmentId)> {
+    let device = CrashDevice::new();
+    let mut history = four_synced_segments(&device);
+    (case.damage)(&device);
+    let originals = segment_bytes(&device, case.aside.iter().copied());
+    let next = history.ledger().next_segment_id();
+    let fault = device.inject(Fault {
+        op,
+        path: String::new(),
+        nth,
+        effect,
+        error: FaultError::Io,
+    });
+    let _stopped = salvage_local(&device, &mut history);
+    let fired = device.fired(fault);
+    drop(history);
+    device.disarm_faults();
+    fired.then_some((device, originals, next))
+}
+
+/// Check both ways out of a stopped salvage: a strict open that opens has
+/// the completed salvage before it, and a second salvage ends where the
+/// first would have.
+fn check_stopped_salvage(
+    case: &SalvageCase,
+    device: &CrashDevice,
+    originals: &BTreeMap<SegmentId, Vec<u8>>,
+    next: SegmentId,
+) -> Result<(), String> {
+    let strict = device.fork();
+    let history = open(&strict);
+    let recorded = history.ledger().next_segment_id() > next;
+    match replay_strictly(&strict, &history) {
+        Ok(rows) if recorded && rows == case.kept => {}
+        Err(_) if !recorded => {}
+        other => return Err(format!("strict, recorded={recorded}: {other:?}")),
+    }
+    let mut history = open(device);
+    let salvaged = salvage_local(device, &mut history);
+    if !matches!(&salvaged, Ok(rows) if rows == case.kept) {
+        return Err(format!("second salvage: {salvaged:?}"));
+    }
+    let files = device.files();
+    for (id, bytes) in originals {
+        if !has_salvage_copy(&files, *id, bytes) {
+            return Err(format!("the original bytes of segment {id} are gone"));
+        }
+    }
+    // The next writer takes over, and the history it leaves opens strictly.
+    history
+        .start_epoch(1, 100)
+        .map_err(|error| format!("next writer: {error}"))?;
+    drop(history);
+    device.process_crash();
+    match WalHistory::open(wal(device), 1, 2).and_then(|history| replay_strictly(device, &history))
+    {
+        Ok(rows) if rows == case.kept => Ok(()),
+        other => Err(format!("after the next writer: {other:?}")),
+    }
+}
+
+#[test]
+fn should_salvage_to_the_same_prefix_when_a_salvage_stops_at_any_storage_effect() {
+    let mut failures = Vec::new();
+    let mut stops = 0;
+    for case in &SALVAGE_CASES {
+        for op in SALVAGE_EFFECTS {
+            for effect in [FaultEffect::Before, FaultEffect::After] {
+                // Arrange: damage, and a salvage that stops at one effect.
+                for nth in 1.. {
+                    let Some((device, originals, next)) = stop_salvage(case, op, nth, effect)
+                    else {
+                        break;
+                    };
+                    stops += 1;
+                    let seeds = std::iter::once(None).chain((0..8).map(Some));
+                    for power_loss in seeds {
+                        let device = device.fork();
+                        match power_loss {
+                            Some(seed) => device.power_loss(seed),
+                            None => device.process_crash(),
+                        }
+
+                        // Act: reopen under each policy.
+                        let checked = check_stopped_salvage(case, &device, &originals, next);
+                        if let Err(reason) = checked {
+                            failures.push(format!(
+                                "{}, {op:?} {nth} {effect:?}, power loss {power_loss:?}: {reason}",
+                                case.what
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Assert
+    assert!(stops > 60, "only {stops} stops were reached");
+    assert!(
+        failures.is_empty(),
+        "{} of the reopens failed, first: {}",
+        failures.len(),
+        failures[0]
+    );
 }

@@ -285,13 +285,14 @@ fn should_salvage_verified_records_when_torn_open_frame_is_below_its_recorded_fl
 #[test]
 fn should_salvage_complete_open_segment_when_its_footer_is_below_the_sync_floor() {
     // Arrange: the open ledger member has a verified footer but its persisted
-    // floor promises still more bytes. Salvage retains all verified records.
+    // floor promises still more bytes. Salvage retains all verified records
+    // and stops after the last one: the footer holds none (#1341).
     let (wal, mut history) = ledgered_wal();
     let id = history.ledger().open_segment();
     let header = SegmentHeader::decode(&read_segment(wal.as_ref(), id)).unwrap();
-    let (bytes, _) = SegmentBuilder::from_header(header)
-        .record(&put_record(b"verified", 3))
-        .seal();
+    let segment = SegmentBuilder::from_header(header).record(&put_record(b"verified", 3));
+    let records_end = segment.open().len() as u64;
+    let (bytes, _) = segment.seal();
     replace_segment(wal.as_ref(), id, &bytes);
     history.record_sync(bytes.len() as u64 + 1).unwrap();
     let segments = ReplaySegments::from_ledger(history.ledger(), segment_path);
@@ -311,7 +312,7 @@ fn should_salvage_complete_open_segment_when_its_footer_is_below_the_sync_floor(
     // Assert
     assert!(stats.had_corruption);
     assert_eq!(stats.max_sequence, Some(3));
-    assert_eq!(stats.salvage_stop.unwrap().valid_bytes, bytes.len() as u64);
+    assert_eq!(stats.salvage_stop.unwrap().valid_bytes, records_end);
     assert_eq!(
         memtables[&0].get(b"verified").unwrap(),
         Some(b"value".to_vec())
