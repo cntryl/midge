@@ -87,6 +87,7 @@ mod cloud_eventual_flush {
     #[test]
     fn should_eventually_publish_sst_given_many_cloud_strict_writes_when_memtable_never_reaches_size_threshold(
     ) {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let engine = open_large_cloud_engine(&opts_for_mode("cloud"));
         let cf = default_cf(&engine);
@@ -147,6 +148,7 @@ mod cloud_eventual_flush {
     #[test]
     fn should_eventually_publish_sst_given_many_cloud_buffered_writes_when_memtable_never_reaches_size_threshold(
     ) {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let opts = opts_for_mode("cloud").with_cloud_write_policy(buffered_cloud_policy());
         let engine = open_large_cloud_engine(&opts);
@@ -208,6 +210,7 @@ mod cloud_eventual_flush {
     #[test]
     fn should_publish_lightly_written_column_family_given_busy_neighbor_when_cloud_segment_gap_flush_runs(
     ) {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let opts = opts_for_mode("cloud").with_cloud_write_policy(buffered_cloud_policy());
         let engine = open_large_cloud_engine(&opts);
@@ -281,6 +284,7 @@ mod cloud_eventual_flush {
 
     #[test]
     fn should_reset_memtable_wal_gap_given_graceful_checkpoint_reopen() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let opts = opts_for_mode("cloud").with_cloud_write_policy(CloudWritePolicy {
             eventual_flush_segment_gap: CloudWritePolicy::default().eventual_flush_segment_gap,
@@ -373,6 +377,7 @@ mod cloud_local_disk_admission {
     #[test]
     fn should_keep_ordinary_cloud_commits_flushable_when_local_budget_is_smaller_than_memtable_limit(
     ) {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         for (lengths, spill_pool) in [
             ([96, 96, 96, 96], None),
             ([40, 96, 96, 96], None),
@@ -440,6 +445,7 @@ mod cloud_local_disk_admission {
 
     #[test]
     fn should_reject_atomic_cloud_work_before_wal_append_when_its_flush_cannot_fit() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         for (value_lengths, spill_pool) in [
             (vec![160 * 1024], None),
             (vec![96 * 1024, 96 * 1024], None),
@@ -495,6 +501,7 @@ mod cloud_local_disk_admission {
 
     #[test]
     fn should_reject_oversized_cloud_tombstones_before_wal_append() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         for range in [false, true] {
             // Arrange
             let directory = tempfile::tempdir().expect("database directory");
@@ -924,6 +931,7 @@ mod cloud_many_families {
 
     #[test]
     fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let directory = tempfile::tempdir().unwrap();
         let options =
@@ -960,6 +968,7 @@ mod cloud_many_families {
 
     #[test]
     fn should_flush_many_small_cloud_families_without_exhausting_shared_wal_staging() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         capture_lease_diagnostics();
         let directory = tempfile::tempdir().expect("database directory");
@@ -1033,6 +1042,7 @@ mod cloud_small_memory {
 
     #[test]
     fn should_read_cold_cloud_sst_when_default_memory_budget_is_eight_mebibytes() {
+        let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let directory = tempfile::tempdir().expect("database directory");
         let database = directory.path().join("nested-cache-".repeat(12));

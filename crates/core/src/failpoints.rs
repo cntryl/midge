@@ -163,11 +163,22 @@ pub fn read_gate() -> Option<RecursiveRwLockReadGuard<'static, ()>> {
 /// failpoint test can outlive that test, because dropping an engine does not
 /// wait for its shutdown. Without its own stay it would stop at its next
 /// failpoint, behind the next test, and keep the lock that test needs.
-#[cfg(feature = "failpoints")]
+///
+/// A test that is not about failpoints can hold one for its whole body, so
+/// that no failpoint test stops its engine for longer than a lease or a wait.
 #[must_use]
 pub struct GateScope {
+    #[cfg(feature = "failpoints")]
     _read: Option<RecursiveRwLockReadGuard<'static, ()>>,
+    #[cfg(feature = "failpoints")]
     owned: bool,
+}
+
+#[cfg(not(feature = "failpoints"))]
+impl GateScope {
+    pub fn enter() -> Self {
+        Self {}
+    }
 }
 
 #[cfg(feature = "failpoints")]
