@@ -23,6 +23,16 @@ fn provider_options(
     store: &SimulatedObjectStore,
     clock: &SimulatedClock,
 ) -> OpenOptions {
+    provider_builder(cache, store, clock)
+        .build()
+        .expect("provider options")
+}
+
+fn provider_builder(
+    cache: &Path,
+    store: &SimulatedObjectStore,
+    clock: &SimulatedClock,
+) -> cntryl_midge::OpenOptionsBuilder {
     OpenOptions::cloud(
         cache,
         CloudStorageLocation::new(
@@ -34,8 +44,6 @@ fn provider_options(
     .lease_clock_for_testing(Arc::new(clock.clone()))
     .lease_ttl(LEASE_TTL)
     .background_compaction(false)
-    .build()
-    .expect("provider options")
 }
 
 /// Every WAL object write lands only when the test lands it; everything else
@@ -384,6 +392,75 @@ fn load_one(engine: &Engine, cf_id: u32, key: &[u8]) -> u64 {
     tx.put(key.to_vec(), b"v".to_vec(), None).expect("put");
     tx.commit_with_sequence(WriteOptions::best_effort())
         .expect("best_effort commit")
+}
+
+#[test]
+fn should_keep_a_logged_commit_durable_when_other_families_alternate_unlogged_writes() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let a = engine.create_column_family("a").expect("family A");
+    let b = engine.create_column_family("b").expect("family B");
+    load_one(&engine, a.id(), b"first");
+    let durable = commit_one(&engine, 0, b"logged", b"v");
+    assert!(engine
+        .wait_cloud_durable(durable, Duration::from_secs(10))
+        .expect("first wait"));
+
+    // Act
+    for i in 0_u32..4096 {
+        load_one(&engine, a.id(), &i.to_be_bytes());
+        load_one(&engine, b.id(), &i.to_be_bytes());
+    }
+    let frontier = engine.cloud_durable_sequence().expect("frontier");
+    let second = engine
+        .wait_cloud_durable(durable, Duration::from_secs(1))
+        .expect("second wait");
+    engine.shutdown(Duration::from_secs(10)).expect("shutdown");
+
+    // Assert
+    assert!(frontier >= durable);
+    assert!(second, "commit {durable} already covered at {frontier}");
+}
+
+#[test]
+fn should_recover_a_compressible_entry_at_the_size_limit_when_the_cache_is_lost() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let fresh = tempfile::tempdir().expect("fresh cache");
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let options = |dir: &Path, store: &SimulatedObjectStore| {
+        provider_builder(dir, store, &clock)
+            .memory_budget(cntryl_midge::MemoryBudget::Bytes(2 * 1024 * 1024 * 1024))
+            .build()
+            .expect("options")
+    };
+    let engine = Engine::open(options(cache.path(), &store)).expect("open");
+    let mut tx = engine
+        .begin_tx(0, TransactionMode::ReadWrite)
+        .expect("begin");
+    // The largest entry admitted for a three-byte key fits the WAL only after compression.
+    let len = 64 * 1024 * 1024 - 31 - 3;
+    tx.put(b"one".to_vec(), vec![7; len], None).expect("put");
+
+    // Act
+    tx.commit(WriteOptions::cloud_strict())
+        .expect("commit compressed value");
+    let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
+    drop(engine);
+    clock.advance(LEASE_TTL * 2);
+    let mut successor = Engine::open(options(fresh.path(), &published)).expect("recover");
+
+    // Assert
+    let recovered = read_one(&successor, 0, b"one").expect("committed key");
+    assert_eq!(recovered.len(), len);
+    assert!(recovered.iter().all(|&byte| byte == 7));
+    successor
+        .shutdown(Duration::from_secs(10))
+        .expect("shutdown");
 }
 
 /// `cloud_strict()` commit that only asserts that `key` still has its value.
