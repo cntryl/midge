@@ -26,6 +26,8 @@ struct SstDeleteWorker {
 struct SstDeleteWorkerState {
     #[cfg(test)]
     hold: Option<crossbeam::channel::Receiver<()>>,
+    #[cfg(test)]
+    hold_after_failure: Option<crossbeam::channel::Receiver<()>>,
     failed: Arc<parking_lot::Mutex<VecDeque<String>>>,
     completed: Arc<parking_lot::Mutex<VecDeque<cntryl_midge_durability::metadata::FileMeta>>>,
     inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
@@ -37,6 +39,9 @@ struct SstDeleteWorkerState {
 pub struct GcActor {
     #[cfg(test)]
     pub(in crate::runtime) hold_before_sst_delete: Option<crossbeam::channel::Receiver<()>>,
+    /// Holds the next worker right after it reports a failed delete.
+    #[cfg(test)]
+    hold_after_failed_delete: Option<crossbeam::channel::Receiver<()>>,
     publication_lock: crate::runtime::MetadataPublicationLock,
     /// Last GC run timestamp
     last_gc_run: Option<std::time::Instant>,
@@ -84,6 +89,8 @@ impl GcActor {
             publication_lock: crate::runtime::MetadataPublicationLock::default(),
             #[cfg(test)]
             hold_before_sst_delete: None,
+            #[cfg(test)]
+            hold_after_failed_delete: None,
             last_gc_run: None,
             pending_obsolete: VecDeque::new(),
             pending_retired_wal: VecDeque::new(),
@@ -357,6 +364,8 @@ impl GcActor {
             SstDeleteWorkerState {
                 #[cfg(test)]
                 hold: self.hold_before_sst_delete.take(),
+                #[cfg(test)]
+                hold_after_failure: self.hold_after_failed_delete.take(),
                 failed: Arc::clone(&self.failed_cloud_deletes),
                 completed: Arc::clone(&self.completed_sst_deletes),
                 inflight: Arc::clone(&self.inflight_sst_deletes),
@@ -810,12 +819,18 @@ impl GcActor {
                             %error,
                             "Failed to delete obsolete SST from cloud storage; keeping local orphan for retry"
                         );
+                        // Before the name is queued: a retry skips a name that
+                        // is in flight, and nothing would queue it again.
+                        completion.inflight.lock().remove(&sst_name);
                         Self::queue_worker_failed_delete(
                             &completion.failed,
                             completion.notifier.as_ref(),
-                            sst_name.clone(),
+                            sst_name,
                         );
-                        completion.inflight.lock().remove(&sst_name);
+                        #[cfg(test)]
+                        if let Some(hold) = &completion.hold_after_failure {
+                            let _ = hold.recv();
+                        }
                         continue;
                     }
 
