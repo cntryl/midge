@@ -26,9 +26,16 @@ pub(crate) fn is_root_staging_file(name: &str) -> bool {
     };
     let decimal = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     if let Some(owner) = target.strip_prefix(".midge_leader.") {
-        return owner
-            .split_once('.')
-            .is_some_and(|(process, counter)| decimal(process) && decimal(counter));
+        // Older versions count their records, newer ones use a random id.
+        let random = |part: &str| {
+            part.len() == 32
+                && part
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        return owner.split_once('.').is_some_and(|(process, unique)| {
+            decimal(process) && (decimal(unique) || random(unique))
+        });
     }
     if let Some((damaged, millis)) = target.rsplit_once(".corrupt.") {
         return matches!(damaged, files::JOURNAL | files::INTENT_LOG) && decimal(millis);
@@ -147,6 +154,7 @@ mod tests {
             "intent_log.json.corrupt.1766500000000.tmp",
             "ddl.prepare.json.tmp",
             ".midge_leader.4711.0.tmp",
+            ".midge_leader.4711.0f8fad5bd9cb469fa16570867728950e.tmp",
         ];
         let foreign = [
             "thesis.tmp",
@@ -162,6 +170,7 @@ mod tests {
             ".midge_leader.tmp",
             ".midge_leader.4711.tmp",
             ".midge_leader.4711.notes.tmp",
+            ".midge_leader.4711.0f8fad5bd9cb469f.tmp",
         ];
 
         // Act

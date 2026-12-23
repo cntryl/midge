@@ -60,6 +60,7 @@ fn should_delete_only_its_own_temporary_files_when_reopening_a_database() {
         "intent_log.json.tmp",
         "ddl.prepare.json.tmp",
         ".midge_leader.4711.0.tmp",
+        ".midge_leader.4711.0f8fad5bd9cb469fa16570867728950e.tmp",
         "cloud_recovery/wal/000001.wal",
         "txn/0000000000000001-00000000.run",
         "txn/0000000000000001-00000000.ranges.tmp",
