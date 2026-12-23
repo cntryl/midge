@@ -969,6 +969,7 @@ fn should_confirm_filesystem_wal_upload_when_range_identity_is_unchanged() -> Mi
             &super::uploads::UploadAttemptAdmission {
                 timeout: Duration::from_secs(2),
                 memory: None,
+                body: super::upload_body::BodyKind::Whole,
             },
             &storage.verified_uploads,
         );
@@ -1152,6 +1153,7 @@ fn should_emit_one_upload_terminal_event_when_wal_ack_logging_panics() {
         &super::uploads::UploadAttemptAdmission {
             timeout: storage.callback_timeout,
             memory: None,
+            body: super::upload_body::BodyKind::Whole,
         },
         &storage.verified_uploads,
     );

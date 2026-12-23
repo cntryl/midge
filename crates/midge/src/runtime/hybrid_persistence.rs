@@ -53,6 +53,13 @@ pub(crate) use orphan_sweep::{
     SstOrphanProtection,
 };
 
+/// Largest uploaded segment that is read back in one piece. A single
+/// transaction can make a segment larger than one provider read returns.
+const WHOLE_READBACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// One read of a larger segment's readback.
+const READBACK_RANGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Why a WAL upload could not be verified or published (#841).
 #[derive(Debug)]
 pub(crate) enum PublicationError {
@@ -367,6 +374,10 @@ impl CloudPersistence {
         if self.take_verified_upload(segment_id, &entry.object_key(), &local_bytes) {
             return Ok(entry);
         }
+        if local_bytes.len() > WHOLE_READBACK_BYTES {
+            compare_remote_wal_ranges(self, &entry, &local_bytes, READBACK_RANGE_BYTES, deadline)?;
+            return Ok(entry);
+        }
         let remote = validate_remote_wal(self, &entry, deadline)?;
         if remote.proof.bytes() != local_bytes {
             return Err(PublicationError::Mismatch {
@@ -591,6 +602,46 @@ fn validate_remote_wal(
             detail,
         })?;
     Ok(ValidatedWalObject { proof })
+}
+
+/// Compare the remote object of `entry` with `local_bytes`, the segment it
+/// describes, one range of a pinned version at a time.
+fn compare_remote_wal_ranges(
+    storage: &HybridStorage,
+    entry: &CatalogEntry,
+    local_bytes: &[u8],
+    range_bytes: usize,
+    deadline: &cntryl_midge_core::common::OperationDeadline,
+) -> Result<(), PublicationError> {
+    let key = entry.object_key();
+    let head = || {
+        storage
+            .remote_range_metadata_optional_within(&key, deadline)?
+            .ok_or_else(|| MidgeError::Internal(format!("cloud WAL segment '{key}' is missing")))
+    };
+    let mismatch = || PublicationError::Mismatch {
+        segment_id: entry.id(),
+        detail: format!("cloud WAL segment '{key}' does not match the locally sealed bytes"),
+    };
+    let pinned = head()?;
+    if pinned.size != local_bytes.len() as u64 {
+        return Err(mismatch());
+    }
+    let mut start = 0;
+    for expected in local_bytes.chunks(range_bytes) {
+        let end = start + expected.len() as u64;
+        if storage.read_remote_range_within(&key, &pinned, start..end, deadline)? != expected {
+            return Err(mismatch());
+        }
+        start = end;
+    }
+    if !pinned.same_version(&head()?) {
+        return Err(MidgeError::Internal(format!(
+            "cloud WAL segment '{key}' changed during its readback"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn contextualize_cloud_error(error: MidgeError, context: &str) -> MidgeError {

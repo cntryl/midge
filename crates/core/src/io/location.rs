@@ -48,6 +48,12 @@ impl FsLocation {
         Ok(bytes)
     }
 
+    /// A handle that owns its access to this file, for reads in several steps.
+    pub fn open_persistent(&self) -> FsResult<Arc<dyn super::File>> {
+        super::open_persistent_handle(self.fs.as_ref(), &self.path, super::OpenOptions::READ_ONLY)
+            .map(Arc::from)
+    }
+
     pub fn len(&self) -> FsResult<u64> {
         self.fs.metadata(&self.path).map(|metadata| metadata.len)
     }

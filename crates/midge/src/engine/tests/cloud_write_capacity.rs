@@ -49,3 +49,124 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
     assert_eq!(read.get(b"fit")?.as_deref(), Some(b"writable".as_slice()));
     Ok(())
 }
+
+const LARGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Options whose replay limit admits the large transactions below.
+fn upload_memory_options(directory: &tempfile::TempDir, prefix: &str) -> OpenOptionsBuilder {
+    OpenOptions::cloud_simulated(directory.path(), "write-capacity", prefix)
+        .memory_budget(MemoryBudget::Bytes(2 * 1024 * 1024 * 1024))
+        .background_compaction(false)
+}
+
+/// `len` bytes that no codec makes smaller.
+fn incompressible(state: &mut u64, len: usize) -> Vec<u8> {
+    std::iter::repeat_with(|| {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        state.to_le_bytes()
+    })
+    .take(len / 8)
+    .flatten()
+    .collect()
+}
+
+/// One transaction of `mib` MiB of incompressible values.
+fn commit_large(engine: &Engine, mib: usize, options: WriteOptions) -> MidgeResult<()> {
+    let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for index in 0..mib * 1024 * 1024 / LARGE_VALUE_BYTES {
+        transaction.put(
+            format!("large-{index}").into_bytes(),
+            incompressible(&mut state, LARGE_VALUE_BYTES),
+            None,
+        )?;
+    }
+    transaction.commit(options).map(|_| ())
+}
+
+fn commit_small(engine: &Engine) -> MidgeResult<()> {
+    let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    transaction.put(b"small".to_vec(), b"value".to_vec(), None)?;
+    transaction.commit(WriteOptions::cloud_strict()).map(|_| ())
+}
+
+fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
+    let _scope = cntryl_midge_core::failpoints::GateScope::enter();
+    let directory = tempfile::tempdir().expect("directory");
+    let engine = Engine::open(
+        upload_memory_options(&directory, "large-segment")
+            .build()
+            .expect("options"),
+    )
+    .expect("engine");
+    let large = commit_large(&engine, mib, WriteOptions::cloud_strict());
+    let small = commit_small(&engine);
+    (large, small)
+}
+
+#[test]
+fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory() {
+    // Arrange, Act
+    let (large, small) = commit_cloud_strict_of(32);
+
+    // Assert
+    assert!(large.is_ok(), "large commit: {large:?}");
+    assert!(small.is_ok(), "small commit: {small:?}");
+}
+
+#[test]
+fn should_confirm_cloud_strict_commits_when_accepted_segment_exceeds_upload_memory() {
+    // Arrange, Act: the store is healthy and the commit is below the replay limit.
+    let (large, small) = commit_cloud_strict_of(40);
+
+    // Assert
+    assert!(
+        large.is_ok() && small.is_ok(),
+        "large commit: {large:?}; later small commit: {small:?}"
+    );
+}
+
+/// A database that an earlier version left with an oversized sealed segment
+/// must catch up after an update, without the caller changing its options.
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() -> MidgeResult<()> {
+    // Arrange: no upload succeeds, so the sealed segment stays local.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    fail::cfg("midge::cloud::inject_fail_wal_upload", "return").expect("failing uploads");
+    let directory = tempfile::tempdir()?;
+    let options = || upload_memory_options(&directory, "owed-segment");
+    let mut engine = Engine::open(
+        options()
+            .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
+            .build()?,
+    )?;
+    commit_large(&engine, 40, WriteOptions::cloud_async())?;
+    let stopped = engine.shutdown(Duration::from_secs(60));
+    drop(engine);
+    fail::remove("midge::cloud::inject_fail_wal_upload");
+
+    // Act: a new write is refused with a stall until the owed segment is queued.
+    let reopened = Engine::open(options().build()?)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let strict = loop {
+        match commit_small(&reopened) {
+            Err(MidgeError::WriteStall(_)) if std::time::Instant::now() < deadline => {
+                reopened.wait_for_write_stall_clear(0, Duration::from_secs(1))?;
+            }
+            result => break result,
+        }
+    };
+
+    // Assert: a confirmed later commit proves that the segment before it is
+    // published too.
+    assert!(stopped.is_err(), "the segment was not owed: {stopped:?}");
+    assert!(strict.is_ok(), "strict commit: {strict:?}");
+    let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+    let last = read.get(b"large-9")?.expect("last large value");
+    assert_eq!(last.len(), LARGE_VALUE_BYTES);
+    Ok(())
+}

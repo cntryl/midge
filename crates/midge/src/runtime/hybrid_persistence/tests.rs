@@ -2317,6 +2317,47 @@ fn should_acknowledge_wal_upload_when_remote_object_holds_the_same_bytes() {
     assert_eq!(read_cloud_object(&storage, &key), bytes);
 }
 
+#[test]
+fn should_compare_every_remote_range_when_uploaded_wal_is_read_back_in_parts() {
+    // Arrange: the readback takes many ranges, the last one incomplete.
+    let (_mock_cloud, storage) = hybrid_with_mock_cloud();
+    let deadline = cntryl_midge_core::common::OperationDeadline::unbounded();
+    let local = valid_wal_bytes(15, 25);
+    let readback = cntryl_midge_durability::wal::cloud_segment::validate_bytes("local", &local, 25)
+        .expect("valid segment");
+    let entry = CatalogEntry::describing(&readback, &local);
+    let key = entry.object_key();
+    let mut last_differs = local.clone();
+    *last_differs.last_mut().expect("nonempty segment") ^= 1;
+    let mut shorter = local.clone();
+    shorter.pop();
+    let stored = [Some(local.clone()), Some(last_differs), Some(shorter), None];
+
+    // Act
+    let results = stored.map(|bytes| {
+        match bytes {
+            Some(bytes) => write_cloud_object(&storage, &key, bytes),
+            None => delete_cloud_object(&storage, &key),
+        }
+        compare_remote_wal_ranges(&storage, &entry, &local, 7, &deadline)
+    });
+
+    // Assert: other bytes are final, and a missing object is not.
+    assert!(!local.len().is_multiple_of(7));
+    assert!(
+        matches!(
+            results,
+            [
+                Ok(()),
+                Err(PublicationError::Mismatch { segment_id: 15, .. }),
+                Err(PublicationError::Mismatch { segment_id: 15, .. }),
+                Err(PublicationError::Retriable(_)),
+            ]
+        ),
+        "{results:?}"
+    );
+}
+
 /// Drive the upload queue until `done` holds for the events seen so far, or
 /// `budget` passes; return those events.
 fn drive_wal_upload_until(
