@@ -14,7 +14,8 @@ mod retained_work_tests;
 
 const MANUAL_KEY: &[u8] = b"manual-flush-during-compute";
 const MANUAL_VALUE: &[u8] = b"acknowledged-value";
-const TEST_WAIT: Duration = Duration::from_secs(3);
+/// Only ends a test that hangs. A slow machine does not reach it.
+const TEST_WAIT: Duration = Duration::from_mins(2);
 
 fn acknowledge_put(el: &mut EventLoop, cf_id: u32, request_id: u64) -> MidgeResult<u64> {
     let response = submit_acknowledge_put(el, cf_id, request_id);

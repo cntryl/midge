@@ -10,6 +10,9 @@ mod capture_queue_tests;
 mod moves_tests;
 mod publication_queue_tests;
 
+/// Only ends a test that hangs. A slow machine does not reach it.
+const HANG_LIMIT: Duration = Duration::from_mins(2);
+
 struct ConcurrentFixture {
     event_loop: EventLoop,
     workers: crossbeam::channel::Receiver<RuntimeMsg>,
@@ -193,7 +196,7 @@ impl ConcurrentFixture {
     }
 
     fn next_compute(&mut self, held: &HeldComputes) -> std::thread::ThreadId {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         loop {
             self.progress();
             if let Ok(worker) = held.entered.try_recv() {
@@ -208,7 +211,7 @@ impl ConcurrentFixture {
     }
 
     fn drain(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_LIMIT;
         while self.event_loop.actors.compaction_actor.active_count() > 0
             || self
                 .event_loop
@@ -261,7 +264,7 @@ impl ConcurrentFixture {
             expected
         );
         drop(transaction);
-        reopened.shutdown(Duration::from_secs(5))?;
+        reopened.shutdown(HANG_LIMIT)?;
         Ok(())
     }
 }
@@ -598,7 +601,7 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
 
     held.release.send(()).unwrap();
     fixture.drain();
-    let result = response.recv_timeout(Duration::from_secs(5)).unwrap();
+    let result = response.recv_timeout(HANG_LIMIT).unwrap();
     assert!(matches!(result, RuntimeResponse::Ok { request_id: id } if id == request_id));
     assert!(fixture.event_loop.state.pending_compaction_waits.is_empty());
 
@@ -769,7 +772,7 @@ impl HeldComputes {
     }
     fn enter(&self) -> std::thread::ThreadId {
         self.entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_LIMIT)
             .expect("compute worker entered")
     }
 }

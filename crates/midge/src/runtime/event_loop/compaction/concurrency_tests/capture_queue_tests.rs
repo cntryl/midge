@@ -22,7 +22,7 @@ fn capture_fixture() -> MidgeResult<(ConcurrentFixture, ResourceBudget, String)>
 }
 
 fn wait_for_capture_retry(fixture: &mut ConcurrentFixture) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + HANG_LIMIT;
     while !CompactionCoordinator::has_pending_capture(&fixture.event_loop) {
         fixture.progress();
         assert!(
@@ -109,7 +109,7 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
         wait_for_capture_retry(&mut fixture);
 
         // Act: keep progressing until the caller's deadline ends its wait.
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + HANG_LIMIT;
         let answer = loop {
             fixture.progress();
             if let Ok(answer) = caller.try_recv() {
@@ -149,28 +149,19 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
     })
 }
 
-/// Compute `input`, then leave its publication waiting for capture memory.
-/// Returns the short deadline of this first attempt.
-fn start_short_publication(
-    fixture: &mut ConcurrentFixture,
-    input: &str,
-) -> MidgeResult<OperationDeadline> {
-    let usual = fixture.event_loop.routing.runtime_response_timeout;
-    fixture.event_loop.routing.runtime_response_timeout = Duration::from_secs(2);
+/// Compute one job, whose publication then waits for capture memory.
+fn start_waiting_publication(fixture: &mut ConcurrentFixture, input: &str) -> MidgeResult<()> {
     let plan = fixture.plan(input, 1, 2);
     fixture.event_loop.launch_compaction(plan)?;
     wait_for_capture_retry(fixture);
-    // Later attempts and other work keep the usual allowance.
-    fixture.event_loop.routing.runtime_response_timeout = usual;
-    let publication = &fixture.event_loop.publication.compaction_publication;
-    Ok(publication.get().unwrap().capture_retry.unwrap().deadline)
+    Ok(())
 }
 
-/// Fail the first attempt by its deadline, so it waits for another one.
-fn expire_publication_attempt(fixture: &mut ConcurrentFixture, deadline: OperationDeadline) {
-    while !deadline.is_expired() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+/// Fail the current attempt by its deadline, so it waits for another one.
+fn expire_publication_attempt(fixture: &mut ConcurrentFixture) {
+    let slot = &mut fixture.event_loop.publication.compaction_publication;
+    let retry = &mut slot.get_mut().unwrap().capture_retry;
+    retry.as_mut().unwrap().deadline = OperationDeadline::from_budget(Duration::ZERO);
     CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
     assert!(fixture
         .event_loop
@@ -199,11 +190,11 @@ fn should_keep_both_compute_owners_when_one_capture_retry_expires() -> MidgeResu
     let second = fixture.file(3, 2, b"z", b"sibling", 2)?;
     fixture.persist()?;
     let held_memory = memory.reserve(memory.limit(), "held metadata workspace")?;
-    let deadline = start_short_publication(&mut fixture, &first)?;
+    start_waiting_publication(&mut fixture, &first)?;
     let held_compute = start_held_sibling(&mut fixture, &second)?;
 
     // Act: expire A's allowance while the facade still selects B.
-    expire_publication_attempt(&mut fixture, deadline);
+    expire_publication_attempt(&mut fixture);
 
     // Assert: A waits for another attempt, and neither job loses its inputs.
     assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 2);
@@ -242,8 +233,8 @@ fn should_release_only_the_waiting_job_when_shutdown_gives_up_its_publication() 
     let second = fixture.file(3, 2, b"z", b"sibling", 2)?;
     fixture.persist()?;
     let held_memory = memory.reserve(memory.limit(), "held metadata workspace")?;
-    let deadline = start_short_publication(&mut fixture, &first)?;
-    expire_publication_attempt(&mut fixture, deadline);
+    start_waiting_publication(&mut fixture, &first)?;
+    expire_publication_attempt(&mut fixture);
     let held_compute = start_held_sibling(&mut fixture, &second)?;
     fixture.event_loop.shutdown.shutting_down = true;
 

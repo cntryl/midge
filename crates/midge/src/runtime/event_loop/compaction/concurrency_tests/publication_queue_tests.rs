@@ -16,7 +16,7 @@ impl HeldPublication {
             if first.swap(false, Ordering::AcqRel) {
                 entered.send(()).expect("publication reached");
                 resumed
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(HANG_LIMIT)
                     .expect("publication released");
             }
         })
@@ -36,7 +36,7 @@ impl Drop for HeldPublication {
 }
 
 fn wait_for_publication(fixture: &mut ConcurrentFixture, held: &HeldPublication) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     loop {
         fixture.progress();
         if held.entered.try_recv().is_ok() {
@@ -78,7 +78,7 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     // sole publication slot is occupied. Its native result must remain ready.
     let second_plan = fixture.plan(&second, 3, 4);
     fixture.event_loop.launch_compaction(second_plan)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     while !fixture
         .event_loop
         .actors

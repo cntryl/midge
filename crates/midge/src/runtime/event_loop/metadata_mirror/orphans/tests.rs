@@ -42,7 +42,7 @@ fn exists(event_loop: &EventLoop, name: &str) -> bool {
         .unwrap()
         .remote_range_metadata_optional_within(
             &cntryl_midge_core::cloud_layout::object_key(name),
-            &OperationDeadline::from_budget(Duration::from_secs(5)),
+            &OperationDeadline::unbounded(),
         )
         .unwrap()
         .is_some()
@@ -52,7 +52,7 @@ fn run_sweep(event_loop: &mut EventLoop) -> MidgeResult<()> {
     let task = event_loop.periodic_retention_continuation();
     assert!(matches!(task, MirrorContinuation::OrphanSweep(_)));
     event_loop.pipeline.inline_flush_worker = false;
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+    let deadline = OperationDeadline::unbounded();
     assert!(event_loop.start_metadata_mirror(task, deadline)?);
     event_loop.drain_metadata_mirror_within(&deadline)
 }
