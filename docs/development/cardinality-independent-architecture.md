@@ -131,7 +131,8 @@ before publication retain the old authority and defer retry until the next
 30-second maintenance check. An ambiguous durable intent fences compaction until
 recovery resolves the publication boundary. `compact_all()` returns success only
 after the production debt predicate is clear; debt with no valid plan is an
-invariant error.
+invariant error. Files whose flush has not settled do not count: they belong to
+their flush, and compaction takes them once the flush has settled.
 
 Stalled writers are reconsidered only after L0, memory, disk, and cloud
 pressure all clear. The architecture deliberately retains one global worker;

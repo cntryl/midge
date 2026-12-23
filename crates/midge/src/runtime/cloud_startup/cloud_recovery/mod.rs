@@ -897,6 +897,13 @@ impl CloudStartupRecovery {
         let mut proofs = std::collections::BTreeMap::<String, CloudSstRecoveryProof>::new();
         for intent in &state.intent_log {
             match intent {
+                // Its object may be gone, and replay does not need it.
+                cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
+                    cf_id,
+                    sequence,
+                    file_meta,
+                    ..
+                } if state.flushed_file_was_replaced(*cf_id, *sequence, &file_meta.name) => {}
                 cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
                     file_meta,
                     ..

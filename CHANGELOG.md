@@ -20,6 +20,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Compaction no longer takes a flushed file whose flush has not finished, for
+  example because the store did not answer. Before, `flush_cf`, `compact_all`
+  and shutdown could then fail until the database was reopened, and after a
+  crash recovery could add the old file back, which could make deleted keys
+  visible again. `compact_all` leaves out such a file; older files are
+  compacted as usual (#1326).
 - A column family can be used normally when the store's reply to its creation
   was lost. Before, the local journal did not record the family: flushing it
   and shutting down failed, and after a crash the database could refuse to open

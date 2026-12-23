@@ -637,9 +637,10 @@ impl CompactionJobActor {
             return Ok(None);
         }
 
+        let files = state.compactable_files();
         // Count files per level for logging
         let mut level_counts = [0usize; 7];
-        for file in &state.manifest.files {
+        for file in files.iter() {
             let level = file.level as usize;
             if level < level_counts.len() {
                 level_counts[level] += 1;
@@ -659,11 +660,8 @@ impl CompactionJobActor {
         // Any promotion into or out of a defective level depends on its key
         // order. Heal complete-bound overlap first, even when underfull.
         for cf_id in &cf_ids {
-            if let Some(plan) = self
-                .compactor
-                .pick_repair_compaction(&state.manifest.files, *cf_id)?
-            {
-                if self.jobs.available(&plan, &state.manifest.files) {
+            if let Some(plan) = self.compactor.pick_repair_compaction(&files, *cf_id)? {
+                if self.jobs.available(&plan, &files) {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
@@ -679,11 +677,8 @@ impl CompactionJobActor {
         // affected families so one hot tenant cannot monopolize recovery.
         for cf_id in &cf_ids {
             if state.has_critical_l0_debt(*cf_id) {
-                if let Some(plan) =
-                    self.compactor
-                        .pick_l0_compaction(&state.manifest.files, *cf_id, true)?
-                {
-                    if self.jobs.available(&plan, &state.manifest.files) {
+                if let Some(plan) = self.compactor.pick_l0_compaction(&files, *cf_id, true)? {
+                    if self.jobs.available(&plan, &files) {
                         return Ok(Some(self.record_scheduled_plan(plan)));
                     }
                 }
@@ -698,11 +693,11 @@ impl CompactionJobActor {
         )> = None;
         for cf_id in &cf_ids {
             let candidate = self.compactor.pick_available_inner_compaction(
-                &state.manifest.files,
+                &files,
                 *cf_id,
                 cursors,
                 |file, target| self.jobs.source_available(file, target),
-                |plan| self.jobs.available(plan, &state.manifest.files),
+                |plan| self.jobs.available(plan, &files),
             )?;
             if candidate.as_ref().is_some_and(|(_, score)| {
                 best_plan
@@ -721,11 +716,11 @@ impl CompactionJobActor {
         // debt above.
         let force_l0 = mode != CompactionMode::Background;
         for cf_id in &cf_ids {
-            if let Some(plan) =
-                self.compactor
-                    .pick_l0_compaction(&state.manifest.files, *cf_id, force_l0)?
+            if let Some(plan) = self
+                .compactor
+                .pick_l0_compaction(&files, *cf_id, force_l0)?
             {
-                if self.jobs.available(&plan, &state.manifest.files) {
+                if self.jobs.available(&plan, &files) {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
@@ -736,10 +731,7 @@ impl CompactionJobActor {
                 return Ok(None);
             }
             for cf_id in cf_ids {
-                if self
-                    .compactor
-                    .compaction_debt_is_clear(&state.manifest.files, cf_id)?
-                {
+                if self.compactor.compaction_debt_is_clear(&files, cf_id)? {
                     continue;
                 }
                 return Err(MidgeError::Internal(format!(
