@@ -16,6 +16,11 @@ production endorsement.
   the commit must survive a local process or machine crash after acknowledgement.
 - Keep the database path private to one active engine writer. Midge is not a
   multi-process lock coordinator.
+- Do not keep other files in the database directory. An open deletes nothing in
+  a directory that held no database. In a directory that holds one, startup
+  removes only what an interrupted run left under a name that Midge writes, for
+  example `manifest.snapshot.json.tmp` or `txn/*.run`, and unreferenced files in
+  its own `sst/` directory. Other files stay where they are.
 
 ## Normal operation
 

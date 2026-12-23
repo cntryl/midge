@@ -1292,7 +1292,13 @@ impl RuntimeState {
         self.check_startup_scope("startup residue completion")
     }
 
+    /// Delete the temporary files an interrupted run left in the database
+    /// root, by the names midge gives them and no others (#1357).
     fn cleanup_root_staging_residue(&mut self) -> MidgeResult<()> {
+        use crate::runtime::storage_residue::{
+            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
+        };
+
         self.check_startup_scope("root staging residue")?;
         let root = FsPath::new("");
         let mut temp_files = Vec::new();
@@ -1303,13 +1309,10 @@ impl RuntimeState {
                 for entry in entries {
                     self.check_startup_scope("startup residue entry")?;
                     if entry.is_dir {
-                        if entry.name == "cloud_recovery" {
-                            staging_dirs.push(entry.name);
+                        if entry.name == RETIRED_STAGING_PARENT {
+                            staging_dirs.push(RETIRED_WAL_STAGING_DIR);
                         }
-                    } else if std::path::Path::new(&entry.name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-                    {
+                    } else if is_root_staging_file(&entry.name) {
                         temp_files.push(entry.name);
                     }
                 }
@@ -1378,6 +1381,10 @@ impl RuntimeState {
     /// Physical scratch left after startup cleanup. Nested SST/WAL staging
     /// remains in their own resident-byte totals and must not be counted twice.
     pub(crate) fn retained_startup_scratch_bytes(&self) -> MidgeResult<u64> {
+        use crate::runtime::storage_residue::{
+            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
+        };
+
         if self.mode.persistence.is_memory() {
             return Ok(0);
         }
@@ -1388,23 +1395,23 @@ impl RuntimeState {
             self.check_startup_scope("startup scratch directory")?;
             for entry in self.fs.list_dir(&directory).map_err(FsError::into_midge)? {
                 self.check_startup_scope("startup scratch entry")?;
-                if directory == root {
-                    let is_scratch = if entry.is_dir {
-                        matches!(entry.name.as_str(), "cloud_recovery" | "txn")
-                    } else {
-                        std::path::Path::new(&entry.name)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-                    };
-                    if !is_scratch {
-                        continue;
-                    }
-                }
                 let path = if directory == root {
                     FsPath::new(entry.name)
                 } else {
                     FsPath::new(format!("{}/{}", directory.0, entry.name))
                 };
+                let is_scratch = if directory == root {
+                    if entry.is_dir {
+                        matches!(path.0.as_str(), RETIRED_STAGING_PARENT | "txn")
+                    } else {
+                        is_root_staging_file(&path.0)
+                    }
+                } else {
+                    directory.0 != RETIRED_STAGING_PARENT || path.0 == RETIRED_WAL_STAGING_DIR
+                };
+                if !is_scratch {
+                    continue;
+                }
                 if entry.is_dir {
                     directories.push(path);
                 } else {

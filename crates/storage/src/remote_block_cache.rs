@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Directory under the local root that holds cache entries.
-const CACHE_DIR: &str = "sst-cache";
+pub const CACHE_DIR: &str = "sst-cache";
 /// Fixed header bytes ahead of the identity: the payload CRC32C and the
 /// identity length, both little-endian `u32`.
 const FIXED_HEADER_BYTES: usize = 8;

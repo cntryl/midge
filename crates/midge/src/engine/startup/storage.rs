@@ -47,6 +47,17 @@ fn remote_block_cache(
     if share == 0 {
         return None;
     }
+    // Opening the cache empties its directory. One that was here before the
+    // database is not midge's to empty (#1357).
+    let cache_dir =
+        cntryl_midge_core::io::FsPath::new(cntryl_midge_storage::remote_block_cache::CACHE_DIR);
+    if !path.held_database && !matches!(path.root.exists(&cache_dir), Ok(false)) {
+        tracing::warn!(
+            path = %cache_dir.0.as_str(),
+            "remote SST block cache disabled: the new cache directory already holds its name"
+        );
+        return None;
+    }
     match cntryl_midge_storage::remote_block_cache::RemoteBlockCache::open(
         Arc::clone(&path.root),
         share,
@@ -869,6 +880,7 @@ impl RuntimeStorageMaterialization {
                 db_path: db_path.to_path_buf(),
                 memory_mode: false,
                 root: cntryl_midge_core::io::real::test_root(db_path),
+                held_database: false,
             },
             timeout,
             None,
@@ -1202,6 +1214,7 @@ impl RuntimeStorageMaterialization {
 
         Ok(Self {
             state,
+            held_database: storage_path.held_database,
             runtime_config: recovered_cloud_wal_config(
                 runtime_config,
                 &wal_catalog,
@@ -1383,6 +1396,7 @@ impl RuntimeStorageMaterialization {
 
         Ok(Self {
             state,
+            held_database: storage_path.held_database,
             runtime_config: recovered_cloud_wal_config(
                 runtime_config,
                 &wal_catalog,
@@ -1483,6 +1497,7 @@ impl RuntimeStorageMaterialization {
             .map(|fence| super::streaming_recovery::StartupWalReplay::local(opts, &state, fence));
         Ok(Self {
             state,
+            held_database: storage_path.held_database,
             runtime_config,
             sst_inventory: None,
             cloud_storage_for_restore: None,
@@ -1575,6 +1590,7 @@ mod bootstrap_cache_tests {
             db_path: std::path::PathBuf::from("named-cache"),
             memory_mode: false,
             root,
+            held_database: false,
         }
     }
 

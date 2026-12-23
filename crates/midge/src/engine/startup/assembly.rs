@@ -218,7 +218,7 @@ impl EngineStartup {
         check_scope(scope, "startup entry")?;
         let memory = crate::runtime::memory::EngineMemory::new(opts);
         Self::trace_open(opts);
-        let storage_path = StartupStoragePath::resolve(opts)?;
+        let mut storage_path = StartupStoragePath::resolve(opts)?;
         check_scope(scope, "storage path preparation")?;
         let cache = crate::engine::handoff::PrivateCache::reserve(opts, &storage_path.root)?;
         check_scope(scope, "private cache reservation")?;
@@ -250,7 +250,8 @@ impl EngineStartup {
             startup_lease.leader_store.as_deref(),
             scope,
         )?;
-        if !storage_path.memory_mode {
+        storage_path.detect_database()?;
+        if storage_path.held_database {
             crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
         }
         check_scope(scope, "orphaned spill cleanup")?;

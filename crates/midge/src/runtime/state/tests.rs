@@ -264,10 +264,12 @@ fn should_count_startup_scratch_residue_without_counting_sst_or_wal_staging_twic
         ("txn/one.run", 17),
         ("txn/one.ranges", 23),
         ("cloud_recovery/wal/recovered.wal", 19),
-        ("manifest.tmp", 11),
+        ("manifest.json.tmp", 11),
         ("sst/.flush-staging/output.sst", 200),
         ("wal/current.wal", 100),
         ("cloud_store/sst/remote.sst", 400),
+        ("thesis.tmp", 800),
+        ("cloud_recovery/keys.txt", 1600),
     ] {
         let path = dir.path().join(path);
         std::fs::create_dir_all(path.parent().expect("file directory"))?;

@@ -48,6 +48,7 @@ fn upgrade_local(opts: &crate::engine::OpenOptions, timeout: Duration) -> MidgeR
         db_path: path.clone(),
         memory_mode: false,
         root,
+        held_database: true,
     };
     let floor = StartupEpochFloor::discover_within(opts, &storage_path, &scope)?;
     let lease = StartupLease::acquire_within(opts, &storage_path, floor, &scope)?;

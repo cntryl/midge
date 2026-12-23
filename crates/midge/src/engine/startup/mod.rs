@@ -33,6 +33,10 @@ struct StartupStoragePath {
     memory_mode: bool,
     /// Every database file is reached through this root (#808).
     root: Arc<dyn cntryl_midge_core::io::Fs>,
+    /// The directory had a FORMAT marker before this open wrote anything.
+    /// Without one it cannot hold residue of an earlier run, so startup
+    /// deletes nothing in it: the path may be a mistake (#1357).
+    held_database: bool,
 }
 
 struct StartupLease {
@@ -48,6 +52,8 @@ struct StartupLease {
 
 struct RuntimeStorageMaterialization {
     state: RuntimeState,
+    /// See [`StartupStoragePath::held_database`].
+    held_database: bool,
     runtime_config: crate::runtime::RuntimeConfig,
     /// The object store whose SSTs back the manifest, checked at startup.
     sst_inventory: Option<Arc<dyn cntryl_midge_storage::inventory::ObjectInventory>>,

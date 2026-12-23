@@ -35,6 +35,8 @@ use scan::RunKeyCursor;
 pub(crate) use scan::{IntentEntry, IntentKeyScan};
 /// Spill runs live in this directory below the database root.
 const SPILL_DIR: &str = "txn";
+/// Private runs of ordered scratch queries, below [`SPILL_DIR`].
+const ORDERED_SCRATCH_DIR: &str = "ordered-scratch";
 const RUN_MAGIC: &[u8; 8] = b"MDGTXN01";
 const RUN_VERSION: u32 = 3;
 const RUN_HEADER_LEN: usize = 56;
@@ -857,11 +859,36 @@ impl Drop for TransactionOpSource {
 
 /// Remove every spill run a previous process left behind. Runs are private
 /// pre-commit scratch, so none of them can be authoritative after a restart.
+/// Any other file in the directory is somebody else's and stays (#1357).
 pub(crate) fn cleanup_orphaned_runs(root: &dyn Fs) -> MidgeResult<()> {
-    match root.remove_dir_all(&FsPath::new(SPILL_DIR)) {
+    let ignore_missing = |result| match result {
         Ok(()) | Err(FsError::NotFound(_)) => Ok(()),
-        Err(error) => Err(error.into_midge()),
+        Err(error) => Err(FsError::into_midge(error)),
+    };
+    let entries = match root.list_dir(&FsPath::new(SPILL_DIR)) {
+        Ok(entries) => entries,
+        Err(FsError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error.into_midge()),
+    };
+    let (scratch, foreign): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        if entry.is_dir {
+            return entry.name == ORDERED_SCRATCH_DIR;
+        }
+        let name = entry.name.strip_suffix(".tmp").unwrap_or(&entry.name);
+        name.ends_with(".run") || name.ends_with(".ranges")
+    });
+    if foreign.is_empty() {
+        return ignore_missing(root.remove_dir_all(&FsPath::new(SPILL_DIR)));
     }
+    for entry in scratch {
+        let path = spill_path(&entry.name);
+        ignore_missing(if entry.is_dir {
+            root.remove_dir_all(&path)
+        } else {
+            root.remove_file(&path)
+        })?;
+    }
+    Ok(())
 }
 
 fn consider_lookup(ordinal_op: &OrdinalOp, key: &[u8], latest: &mut Option<(u64, IntentLookup)>) {

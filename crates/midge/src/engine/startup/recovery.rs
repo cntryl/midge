@@ -82,7 +82,9 @@ impl RuntimeRecoveryMaterialization {
         materialized
             .state
             .check_startup_scope("storage residue cleanup")?;
-        materialized.state.cleanup_storage_residue_within()?;
+        if materialized.held_database {
+            materialized.state.cleanup_storage_residue_within()?;
+        }
         materialized
             .state
             .check_startup_scope("storage residue cleanup")?;
