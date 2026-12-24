@@ -372,6 +372,73 @@ fn seed_memtable_value(
 }
 
 #[test]
+fn should_skip_timed_collection_for_buffered_commit_when_queue_is_empty() -> MidgeResult<()> {
+    // Arrange
+    let fixture = EventLoopFixture::batched()?;
+    let (_sender, receiver) = crossbeam::channel::unbounded::<RuntimeMsg>();
+    let request = ordered_txn_request(
+        9,
+        vec![put_op(0, b"solo", b"value")],
+        DurabilityPolicy::Batched,
+        0,
+        ConflictPolicy::LastWriteWins,
+    );
+    let key = fixture
+        .event_loop
+        .transaction_coalescing_key(&request)
+        .expect("buffered transaction can coalesce");
+
+    // Act
+    let window = key.collect_window(receiver.is_empty());
+
+    // Assert
+    assert_eq!(window, None);
+    Ok(())
+}
+
+#[test]
+fn should_share_wal_append_when_buffered_transactions_with_snapshots_are_queued() -> MidgeResult<()>
+{
+    // Arrange
+    let mut fixture = EventLoopFixture::batched()?;
+    let (sender, receiver) = crossbeam::channel::unbounded();
+    let first = fixture.register(10);
+    let second = fixture.register(11);
+    sender
+        .send(RuntimeMsg::ApplyTransaction {
+            charge: None,
+            request_id: 11,
+            ops: vec![put_op(0, b"second", b"value")],
+            assertions: Vec::new(),
+            durability_policy: Some(DurabilityPolicy::Batched),
+            start_sequence: Some(0),
+            conflict_policy: ConflictPolicy::LastWriteWins,
+            response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+        })
+        .expect("queue second buffered transaction");
+    let request = ordered_txn_request(
+        10,
+        vec![put_op(0, b"first", b"value")],
+        DurabilityPolicy::Batched,
+        0,
+        ConflictPolicy::LastWriteWins,
+    );
+
+    // Act
+    let handled = fixture
+        .event_loop
+        .apply_transaction_with_coalescing(&receiver, request, 1024);
+
+    // Assert
+    assert_eq!(handled, 2);
+    assert_eq!(fixture.event_loop.actors.wal_actor.append_calls(), 1);
+    assert_eq!(expect_transaction_applied(&first, 10), (3, 1));
+    assert_eq!(expect_transaction_applied(&second, 11), (6, 1));
+    Ok(())
+}
+
+#[test]
 fn should_coalesce_independent_buffered_transactions_into_one_wal_append() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
@@ -2031,19 +2098,21 @@ fn should_fail_overlapping_group_when_coalesced_append_fails() -> MidgeResult<()
 }
 
 #[test]
-fn should_select_strict_group_commit_window_given_batch_capacity() {
+fn should_wait_for_more_strict_commits_only_when_queue_is_busy() {
     // Arrange
-    let at_capacity = true;
-    let below_capacity = false;
+    let key = TransactionCoalescingKey {
+        durability_policy: DurabilityPolicy::Strict,
+        has_start_sequence: true,
+        conflict_policy: ConflictPolicy::LastWriteWins,
+    };
 
     // Act
-    let capped_window = local_strict_group_commit_collect_window(at_capacity);
-    let available_window = local_strict_group_commit_collect_window(below_capacity);
+    let idle_window = key.collect_window(true);
+    let busy_window = key.collect_window(false);
 
-    // Assert - the real production function, not a re-statement of the
-    // internal candidate-window constants it was tuned from.
-    assert_eq!(capped_window, None);
-    assert_eq!(available_window, Some(LOCAL_STRICT_GROUP_COMMIT_WINDOW));
+    // Assert
+    assert_eq!(idle_window, None);
+    assert_eq!(busy_window, Some(LOCAL_STRICT_GROUP_COMMIT_WINDOW));
 }
 
 #[test]
