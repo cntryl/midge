@@ -137,235 +137,6 @@ pub fn verify_frame_crc(payload: &[u8], expected_crc: u32) -> MidgeResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn should_reject_frame_header_given_declared_length_one_byte_over_wal_max_record_len() {
-        // Arrange
-        let declared_len = u32::try_from(WAL_MAX_RECORD_LEN + 1)
-            .expect("WAL maximum plus one fits the encoded length field");
-        let mut header = [0_u8; WAL_FRAME_HEADER_LEN];
-        header[..4].copy_from_slice(&declared_len.to_le_bytes());
-
-        // Act
-        let result = decode_frame_header(&header);
-
-        // Assert
-        assert!(matches!(result, Err(MidgeError::Corruption(_))));
-    }
-
-    proptest! {
-        #[test]
-        fn should_roundtrip_arbitrary_payloads(payload in proptest::collection::vec(any::<u8>(), 0..8192)) {
-            // Arrange
-            let mut buf = Vec::new();
-
-            // Act
-            append_frame(&mut buf, &payload)?;
-
-            // Assert
-            prop_assert_eq!(buf.len(), WAL_FRAME_HEADER_LEN + payload.len());
-
-            let (payload_len, expected_crc) = decode_frame_header(&buf[..WAL_FRAME_HEADER_LEN])?;
-            prop_assert_eq!(payload_len, payload.len());
-            prop_assert_eq!(&buf[WAL_FRAME_HEADER_LEN..], payload.as_slice());
-            verify_frame_crc(&buf[WAL_FRAME_HEADER_LEN..], expected_crc)?;
-        }
-
-        #[test]
-        fn should_match_append_frame_when_payload_is_encoded_in_place(
-            prefix in proptest::collection::vec(any::<u8>(), 0..64),
-            payload in proptest::collection::vec(any::<u8>(), 0..8192)
-        ) {
-            // Arrange
-            let mut expected = prefix.clone();
-            append_frame(&mut expected, &payload)?;
-            let mut actual = prefix;
-
-            // Act
-            append_frame_encoded(&mut actual, |dst| {
-                dst.extend_from_slice(&payload);
-                Ok(())
-            })?;
-
-            // Assert
-            prop_assert_eq!(actual, expected);
-        }
-
-        #[test]
-        fn should_detect_crc_mismatch_after_payload_corruption(
-            payload in proptest::collection::vec(any::<u8>(), 1..4096),
-            flip_index in 0usize..4096
-        ) {
-            // Arrange
-            let mut buf = Vec::new();
-            append_frame(&mut buf, &payload)?;
-            let (payload_len, expected_crc) = decode_frame_header(&buf[..WAL_FRAME_HEADER_LEN])?;
-            prop_assert_eq!(payload_len, payload.len());
-
-            let payload_start = WAL_FRAME_HEADER_LEN;
-            let idx = payload_start + (flip_index % payload.len());
-            buf[idx] ^= 0x5a;
-
-            // Act
-            let err = verify_frame_crc(&buf[payload_start..], expected_crc).unwrap_err();
-
-            // Assert
-            prop_assert!(matches!(err, MidgeError::Corruption(_)));
-        }
-    }
-
-    fn framed_put(key: &[u8], sequence: u64) -> Vec<u8> {
-        let record = crate::wal::WalRecord::new(
-            crate::wal::WalOpKind::Put,
-            bytes::Bytes::copy_from_slice(key),
-            Some(bytes::Bytes::from_static(b"value")),
-            sequence,
-        );
-        let payload = crate::wal::encoding::encode(&record).expect("encode record");
-        let mut framed = Vec::new();
-        append_frame(&mut framed, &payload).expect("frame record");
-        framed
-    }
-
-    fn step_at(data: &[u8], pos: u64, limits: FrameLimits) -> Result<FrameStep, FrameError> {
-        next_frame(&data, &"test", pos, limits)
-    }
-
-    #[test]
-    fn should_classify_short_final_frame_as_incomplete_tail() {
-        // Arrange: a crash truncated the last append mid-frame.
-        let mut data = framed_put(b"a", 1);
-        let torn_start = data.len() as u64;
-        data.extend_from_slice(&framed_put(b"b", 2)[..5]);
-
-        // Act
-        let step = step_at(&data, torn_start, FrameLimits::default());
-
-        // Assert
-        assert!(
-            step.err().is_some_and(|error| error.is_incomplete_tail()),
-            "a torn final append is a tolerable tail"
-        );
-    }
-
-    #[test]
-    fn should_classify_zero_filled_tail_as_incomplete_tail() {
-        // Arrange: preallocated space follows the last record.
-        let mut data = framed_put(b"a", 1);
-        let zero_start = data.len() as u64;
-        data.extend_from_slice(&[0u8; 64]);
-
-        // Act
-        let step = step_at(&data, zero_start, FrameLimits::default());
-
-        // Assert
-        assert!(step.err().is_some_and(|error| error.is_incomplete_tail()));
-    }
-
-    #[test]
-    fn should_classify_zeros_to_page_end_before_later_data_as_incomplete_tail() {
-        // Arrange: unsynced appends crossed a page boundary; the next page and
-        // the file size persisted but the old page's new tail did not.
-        let mut data = framed_put(b"a", 1);
-        let hole_start = data.len();
-        data.resize(4096, 0);
-        data.extend_from_slice(&framed_put(b"b", 2));
-
-        // Act
-        let step = step_at(&data, hole_start as u64, FrameLimits::default());
-
-        // Assert
-        assert!(step.err().is_some_and(|error| error.is_incomplete_tail()));
-    }
-
-    #[test]
-    fn should_classify_zeros_ending_inside_page_before_data_as_corrupt() {
-        // Arrange: the zero run stops short of the page boundary, so no
-        // page-granular writeback explains it.
-        let mut data = framed_put(b"a", 1);
-        let hole_start = data.len();
-        data.resize(4095, 0);
-        data.extend_from_slice(&framed_put(b"b", 2));
-
-        // Act
-        let step = step_at(&data, hole_start as u64, FrameLimits::default());
-
-        // Assert
-        // (The zero header frames an empty payload, which the record decoder
-        // rejects as corruption.)
-        assert!(!matches!(step, Err(error) if error.is_incomplete_tail()));
-    }
-
-    #[test]
-    fn should_classify_overrun_that_hides_a_later_frame_as_corrupt() {
-        // Arrange: a length that runs past EOF while a verified frame still
-        // follows it would discard durable data if treated as a torn tail.
-        let mut data = framed_put(b"a", 1);
-        let overrun_start = data.len();
-        data.extend_from_slice(&framed_put(b"b", 2));
-        data.extend_from_slice(&framed_put(b"c", 3));
-        let hidden_len = u32::try_from(data.len().saturating_mul(4)).expect("test length fits u32");
-        data[overrun_start..overrun_start + 4].copy_from_slice(&hidden_len.to_le_bytes());
-
-        // Act
-        let step = step_at(&data, overrun_start as u64, FrameLimits::default());
-
-        // Assert
-        let error = step.err().expect("overrun must fail");
-        assert!(
-            !error.is_incomplete_tail(),
-            "an overrun hiding a verified frame is corruption, not a torn tail"
-        );
-    }
-
-    #[test]
-    fn should_reject_frame_larger_than_the_configured_bound() {
-        // Arrange
-        let data = framed_put(b"a", 1);
-
-        // Act
-        let step = step_at(
-            &data,
-            0,
-            FrameLimits {
-                max_frame_bytes: Some(1),
-                zero_tail_scan_bytes: Some(1),
-            },
-        );
-
-        // Assert
-        assert!(matches!(step, Err(FrameError::ResourceLimit(_))));
-    }
-
-    #[test]
-    fn should_walk_every_frame_when_file_ends_on_a_boundary() {
-        // Arrange
-        let mut data = framed_put(b"a", 1);
-        data.extend_from_slice(&framed_put(b"b", 2));
-
-        // Act
-        let mut pos = 0;
-        let mut frames = 0;
-        while let Ok(FrameStep::Frame { next_pos, .. }) =
-            step_at(&data, pos, FrameLimits::default())
-        {
-            frames += 1;
-            pos = next_pos;
-        }
-
-        // Assert
-        assert_eq!(frames, 2);
-        assert!(matches!(
-            step_at(&data, pos, FrameLimits::default()),
-            Ok(FrameStep::Eof)
-        ));
-    }
-}
-
 /// The on-disk bytes of a frame whose payload CRC has been verified.
 pub(crate) struct VerifiedFrame {
     header: bytes::Bytes,
@@ -877,4 +648,233 @@ pub(crate) fn contains_verified_frame(bytes: &[u8]) -> bool {
     }
     progress.finish();
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn should_reject_frame_header_given_declared_length_one_byte_over_wal_max_record_len() {
+        // Arrange
+        let declared_len = u32::try_from(WAL_MAX_RECORD_LEN + 1)
+            .expect("WAL maximum plus one fits the encoded length field");
+        let mut header = [0_u8; WAL_FRAME_HEADER_LEN];
+        header[..4].copy_from_slice(&declared_len.to_le_bytes());
+
+        // Act
+        let result = decode_frame_header(&header);
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    }
+
+    proptest! {
+        #[test]
+        fn should_roundtrip_arbitrary_payloads(payload in proptest::collection::vec(any::<u8>(), 0..8192)) {
+            // Arrange
+            let mut buf = Vec::new();
+
+            // Act
+            append_frame(&mut buf, &payload)?;
+
+            // Assert
+            prop_assert_eq!(buf.len(), WAL_FRAME_HEADER_LEN + payload.len());
+
+            let (payload_len, expected_crc) = decode_frame_header(&buf[..WAL_FRAME_HEADER_LEN])?;
+            prop_assert_eq!(payload_len, payload.len());
+            prop_assert_eq!(&buf[WAL_FRAME_HEADER_LEN..], payload.as_slice());
+            verify_frame_crc(&buf[WAL_FRAME_HEADER_LEN..], expected_crc)?;
+        }
+
+        #[test]
+        fn should_match_append_frame_when_payload_is_encoded_in_place(
+            prefix in proptest::collection::vec(any::<u8>(), 0..64),
+            payload in proptest::collection::vec(any::<u8>(), 0..8192)
+        ) {
+            // Arrange
+            let mut expected = prefix.clone();
+            append_frame(&mut expected, &payload)?;
+            let mut actual = prefix;
+
+            // Act
+            append_frame_encoded(&mut actual, |dst| {
+                dst.extend_from_slice(&payload);
+                Ok(())
+            })?;
+
+            // Assert
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn should_detect_crc_mismatch_after_payload_corruption(
+            payload in proptest::collection::vec(any::<u8>(), 1..4096),
+            flip_index in 0usize..4096
+        ) {
+            // Arrange
+            let mut buf = Vec::new();
+            append_frame(&mut buf, &payload)?;
+            let (payload_len, expected_crc) = decode_frame_header(&buf[..WAL_FRAME_HEADER_LEN])?;
+            prop_assert_eq!(payload_len, payload.len());
+
+            let payload_start = WAL_FRAME_HEADER_LEN;
+            let idx = payload_start + (flip_index % payload.len());
+            buf[idx] ^= 0x5a;
+
+            // Act
+            let err = verify_frame_crc(&buf[payload_start..], expected_crc).unwrap_err();
+
+            // Assert
+            prop_assert!(matches!(err, MidgeError::Corruption(_)));
+        }
+    }
+
+    fn framed_put(key: &[u8], sequence: u64) -> Vec<u8> {
+        let record = crate::wal::WalRecord::new(
+            crate::wal::WalOpKind::Put,
+            bytes::Bytes::copy_from_slice(key),
+            Some(bytes::Bytes::from_static(b"value")),
+            sequence,
+        );
+        let payload = crate::wal::encoding::encode(&record).expect("encode record");
+        let mut framed = Vec::new();
+        append_frame(&mut framed, &payload).expect("frame record");
+        framed
+    }
+
+    fn step_at(data: &[u8], pos: u64, limits: FrameLimits) -> Result<FrameStep, FrameError> {
+        next_frame(&data, &"test", pos, limits)
+    }
+
+    #[test]
+    fn should_classify_short_final_frame_as_incomplete_tail() {
+        // Arrange: a crash truncated the last append mid-frame.
+        let mut data = framed_put(b"a", 1);
+        let torn_start = data.len() as u64;
+        data.extend_from_slice(&framed_put(b"b", 2)[..5]);
+
+        // Act
+        let step = step_at(&data, torn_start, FrameLimits::default());
+
+        // Assert
+        assert!(
+            step.err().is_some_and(|error| error.is_incomplete_tail()),
+            "a torn final append is a tolerable tail"
+        );
+    }
+
+    #[test]
+    fn should_classify_zero_filled_tail_as_incomplete_tail() {
+        // Arrange: preallocated space follows the last record.
+        let mut data = framed_put(b"a", 1);
+        let zero_start = data.len() as u64;
+        data.extend_from_slice(&[0u8; 64]);
+
+        // Act
+        let step = step_at(&data, zero_start, FrameLimits::default());
+
+        // Assert
+        assert!(step.err().is_some_and(|error| error.is_incomplete_tail()));
+    }
+
+    #[test]
+    fn should_classify_zeros_to_page_end_before_later_data_as_incomplete_tail() {
+        // Arrange: unsynced appends crossed a page boundary; the next page and
+        // the file size persisted but the old page's new tail did not.
+        let mut data = framed_put(b"a", 1);
+        let hole_start = data.len();
+        data.resize(4096, 0);
+        data.extend_from_slice(&framed_put(b"b", 2));
+
+        // Act
+        let step = step_at(&data, hole_start as u64, FrameLimits::default());
+
+        // Assert
+        assert!(step.err().is_some_and(|error| error.is_incomplete_tail()));
+    }
+
+    #[test]
+    fn should_classify_zeros_ending_inside_page_before_data_as_corrupt() {
+        // Arrange: the zero run stops short of the page boundary, so no
+        // page-granular writeback explains it.
+        let mut data = framed_put(b"a", 1);
+        let hole_start = data.len();
+        data.resize(4095, 0);
+        data.extend_from_slice(&framed_put(b"b", 2));
+
+        // Act
+        let step = step_at(&data, hole_start as u64, FrameLimits::default());
+
+        // Assert
+        // (The zero header frames an empty payload, which the record decoder
+        // rejects as corruption.)
+        assert!(!matches!(step, Err(error) if error.is_incomplete_tail()));
+    }
+
+    #[test]
+    fn should_classify_overrun_that_hides_a_later_frame_as_corrupt() {
+        // Arrange: a length that runs past EOF while a verified frame still
+        // follows it would discard durable data if treated as a torn tail.
+        let mut data = framed_put(b"a", 1);
+        let overrun_start = data.len();
+        data.extend_from_slice(&framed_put(b"b", 2));
+        data.extend_from_slice(&framed_put(b"c", 3));
+        let hidden_len = u32::try_from(data.len().saturating_mul(4)).expect("test length fits u32");
+        data[overrun_start..overrun_start + 4].copy_from_slice(&hidden_len.to_le_bytes());
+
+        // Act
+        let step = step_at(&data, overrun_start as u64, FrameLimits::default());
+
+        // Assert
+        let error = step.err().expect("overrun must fail");
+        assert!(
+            !error.is_incomplete_tail(),
+            "an overrun hiding a verified frame is corruption, not a torn tail"
+        );
+    }
+
+    #[test]
+    fn should_reject_frame_larger_than_the_configured_bound() {
+        // Arrange
+        let data = framed_put(b"a", 1);
+
+        // Act
+        let step = step_at(
+            &data,
+            0,
+            FrameLimits {
+                max_frame_bytes: Some(1),
+                zero_tail_scan_bytes: Some(1),
+            },
+        );
+
+        // Assert
+        assert!(matches!(step, Err(FrameError::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn should_walk_every_frame_when_file_ends_on_a_boundary() {
+        // Arrange
+        let mut data = framed_put(b"a", 1);
+        data.extend_from_slice(&framed_put(b"b", 2));
+
+        // Act
+        let mut pos = 0;
+        let mut frames = 0;
+        while let Ok(FrameStep::Frame { next_pos, .. }) =
+            step_at(&data, pos, FrameLimits::default())
+        {
+            frames += 1;
+            pos = next_pos;
+        }
+
+        // Assert
+        assert_eq!(frames, 2);
+        assert!(matches!(
+            step_at(&data, pos, FrameLimits::default()),
+            Ok(FrameStep::Eof)
+        ));
+    }
 }

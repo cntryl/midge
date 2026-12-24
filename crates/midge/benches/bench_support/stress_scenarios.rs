@@ -2285,10 +2285,8 @@ fn verify_accounts(
         let (key, value) = row.expect("read acknowledged account");
         let label = std::str::from_utf8(&key).expect("account key is UTF-8");
         let fields = label.split(':').collect::<Vec<_>>();
-        let valid = if fields.len() == 4 && fields[0] == "midge" && fields[1] == "account" {
-            if let (Ok(stage), Ok(client)) =
-                (fields[2].parse::<usize>(), fields[3].parse::<usize>())
-            {
+        let valid = if let ["midge", "account", stage, client] = fields.as_slice() {
+            if let (Ok(stage), Ok(client)) = (stage.parse::<usize>(), client.parse::<usize>()) {
                 let canonical_key = format!("midge:account:{stage:02}:{client:02}");
                 let balance = std::str::from_utf8(&value)
                     .ok()
