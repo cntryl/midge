@@ -26,30 +26,30 @@ failpoints = [
     "cntryl-midge-storage/failpoints",
     "cntryl-midge-durability/failpoints",
 ]
-# Installs mimalloc as the global allocator of the `midge` binary. The library
-# never installs an allocator; embedding applications choose their own.
+# The allocator applies only to the CLI.
 alloc-mimalloc = ["dep:mimalloc"]
-# Library-level OpenTelemetry spans (through `tracing`) and metrics (through
-# the `opentelemetry` API). midge never installs a subscriber, provider or
-# exporter; see docs/operations/opentelemetry.md.
+# Applications configure their own OpenTelemetry pipeline.
 otel = ["cntryl-midge-core/otel", "dep:opentelemetry"]
 # Compatibility aliases for the pre-`otel` feature names.
 telemetry = ["cloud-common", "otel", "cntryl-midge-core/telemetry"]
 telemetry-otlp = ["telemetry", "cntryl-midge-core/telemetry-otlp"]
 
-# Cloud storage backends, enabled by default for current deployment profiles.
-cloud-common = ["cntryl-midge-storage/cloud-common", "cntryl-midge-durability/cloud-common"]
-# Request signing shared by every provider. Not a backend by itself.
+# Durability forwards cloud-common to storage.
+cloud-common = ["cntryl-midge-durability/cloud-common"]
 cloud-signing = ["cloud-common", "cntryl-midge-storage/cloud-signing"]
 cloud-aws = ["cloud-signing", "cntryl-midge-storage/cloud-aws"]
 cloud-azure = ["cloud-signing", "cntryl-midge-storage/cloud-azure"]
 cloud-gcp = ["cloud-signing", "cntryl-midge-storage/cloud-gcp"]
 cloud-oci = ["cloud-signing", "cntryl-midge-storage/cloud-oci"]
-cloud-all = ["cloud-aws", "cloud-azure", "cloud-gcp", "cloud-oci", "cntryl-midge-durability/cloud-all"]
+cloud-all = [
+    "cloud-aws",
+    "cloud-azure",
+    "cloud-gcp",
+    "cloud-oci",
+    "cntryl-midge-durability/cloud-all",
+]
 
-# Test and benchmark only. Never enable these from a downstream crate.
-# Exposes `cntryl_midge::__internal` for this crate's own tests, benches and
-# fuzz targets; nothing behind it is stable API.
+# Unstable internals for repository tests, benchmarks and fuzz targets.
 internal-testing = [
     "cntryl-midge-core/internal-testing",
     "cntryl-midge-table/internal-testing",
@@ -59,8 +59,7 @@ internal-testing = [
 sqrzl-tests = ["cntryl-midge-storage/sqrzl-tests"]
 stress-soak = ["cloud-all"]
 checkpoint-bench = ["internal-testing"]
-# Enables the #908 admission configuration in the Tier 4 compaction
-# backpressure benchmark; without it the row runs with hard stalls only.
+# Enable admission control in the compaction backpressure benchmark.
 candidate-write-backpressure-bench = []
 
 [dependencies]
@@ -77,7 +76,6 @@ crossbeam.workspace = true
 dashmap.workspace = true
 fail = { workspace = true, optional = true }
 hex.workspace = true
-# Optional global allocator; see `docs/operations/performance-tuning.md`
 mimalloc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 parking_lot.workspace = true
@@ -92,26 +90,23 @@ uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+# Expose __internal to tests and benchmarks without changing the public API.
+cntryl-midge = { path = ".", default-features = false, features = ["internal-testing"] }
 cntryl-stress.workspace = true
 crc32fast.workspace = true
 hdrhistogram.workspace = true
 hmac.workspace = true
 md5.workspace = true
 num_cpus.workspace = true
-# In-memory exporters for the `otel` instrumentation tests; never normal dependencies.
-opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
-tracing-opentelemetry.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
 sha1.workspace = true
-tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 xxhash-rust.workspace = true
-# Self dev-dependency: turns on `internal-testing` for tests/ and benches/ so
-# they can reach implementation internals through `cntryl_midge::__internal`
-# without those modules being public API for downstream consumers.
-cntryl-midge = { path = ".", default-features = false, features = ["internal-testing"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -15,12 +15,9 @@ bench = false
 default = []
 failpoints = ["dep:fail"]
 internal-testing = []
-# Library-level OpenTelemetry instrumentation: metrics through the
-# `opentelemetry` API crate and span-context propagation. The library never
-# installs a subscriber, provider or exporter; the host owns those.
+# The host owns the OpenTelemetry subscriber, provider and exporter.
 otel = ["dep:opentelemetry"]
-# Compatibility aliases. The library no longer owns a subscriber or an OTLP
-# exporter, so these only turn on `otel`.
+# Compatibility aliases.
 telemetry = ["otel"]
 telemetry-otlp = ["telemetry"]
 
@@ -29,7 +26,7 @@ bytes.workspace = true
 crc32c.workspace = true
 fail = { workspace = true, optional = true }
 lz4_flex.workspace = true
-opentelemetry = { workspace = true, optional = true, features = ["trace"] }
+opentelemetry = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true

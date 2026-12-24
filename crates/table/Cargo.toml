@@ -31,11 +31,11 @@ uuid.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]
+# Enable internal helpers for tests and benchmarks.
+cntryl-midge-table = { path = ".", features = ["internal-testing"] }
 cntryl-stress.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-# Enable the internal helpers for this crate's tests and benchmarks.
-cntryl-midge-table = { path = ".", features = ["internal-testing"] }
 
 [target.'cfg(midge_loom)'.dependencies]
 loom.workspace = true
