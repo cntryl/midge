@@ -9,6 +9,19 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-24
+
+### Fixed
+
+- A buffered local commit skips the 25 µs wait for more writes when the
+  runtime queue is empty. The engine still collects queued transactions
+  into a shared WAL append (#1396).
+
+### Rollback
+
+- Rollback to 0.11.4 is supported. Both versions use the same database format
+  and durability rules.
+
 ## [0.11.4] - 2026-12-23
 
 This release fixes the bugs that a review of the whole engine found. Check the
@@ -1332,7 +1345,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/cntryl/midge/compare/v0.11.4...v0.11.5
 [0.10.0]: https://github.com/cntryl/midge/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/cntryl/midge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/cntryl/midge/compare/v0.7.0...v0.8.0
