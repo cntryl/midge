@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const EXPLICIT_TRANSACTION_COALESCE_TARGET: usize = 8;
-const EXPLICIT_TRANSACTION_COALESCE_COLD_WINDOW: Duration = Duration::from_micros(25);
 const EXPLICIT_TRANSACTION_COALESCE_BUSY_WINDOW: Duration = Duration::from_micros(100);
 const EXPLICIT_TRANSACTION_COALESCE_IDLE_WAIT: Duration = Duration::from_micros(5);
 const LOCAL_STRICT_GROUP_COMMIT_CANDIDATE_WINDOWS_US: [u64; 5] = [0, 10, 25, 50, 100];
@@ -23,10 +22,6 @@ const LOCAL_STRICT_GROUP_COMMIT_SELECTED_WINDOW_INDEX: usize = 4;
 const LOCAL_STRICT_GROUP_COMMIT_WINDOW: Duration = Duration::from_micros(
     LOCAL_STRICT_GROUP_COMMIT_CANDIDATE_WINDOWS_US[LOCAL_STRICT_GROUP_COMMIT_SELECTED_WINDOW_INDEX],
 );
-
-fn local_strict_group_commit_collect_window(queue_is_empty: bool) -> Option<Duration> {
-    (!queue_is_empty).then_some(LOCAL_STRICT_GROUP_COMMIT_WINDOW)
-}
 
 /// Outcome of one applied transaction, owned by the drain path until it is
 /// acknowledged.
@@ -370,21 +365,7 @@ impl EventLoop {
             }
         }
 
-        let collect_window = match coalescing_key.durability_policy {
-            cntryl_midge_durability::wal::DurabilityPolicy::Strict => {
-                local_strict_group_commit_collect_window(msg_rx.is_empty())
-            }
-            cntryl_midge_durability::wal::DurabilityPolicy::Batched
-                if coalescing_key.has_start_sequence =>
-            {
-                Some(if msg_rx.is_empty() {
-                    EXPLICIT_TRANSACTION_COALESCE_COLD_WINDOW
-                } else {
-                    EXPLICIT_TRANSACTION_COALESCE_BUSY_WINDOW
-                })
-            }
-            _ => None,
-        };
+        let collect_window = coalescing_key.collect_window(msg_rx.is_empty());
         if matches!(
             coalescing_key.durability_policy,
             cntryl_midge_durability::wal::DurabilityPolicy::Strict
@@ -1123,6 +1104,24 @@ struct TransactionCoalescingKey {
     durability_policy: cntryl_midge_durability::wal::DurabilityPolicy,
     has_start_sequence: bool,
     conflict_policy: ConflictPolicy,
+}
+
+impl TransactionCoalescingKey {
+    fn collect_window(self, queue_is_empty: bool) -> Option<Duration> {
+        // Always drain available writes, but only wait for more after seeing a backlog.
+        if queue_is_empty {
+            return None;
+        }
+        match self.durability_policy {
+            cntryl_midge_durability::wal::DurabilityPolicy::Strict => {
+                Some(LOCAL_STRICT_GROUP_COMMIT_WINDOW)
+            }
+            cntryl_midge_durability::wal::DurabilityPolicy::Batched if self.has_start_sequence => {
+                Some(EXPLICIT_TRANSACTION_COALESCE_BUSY_WINDOW)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
