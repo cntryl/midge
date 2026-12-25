@@ -52,7 +52,7 @@ fn should_use_the_configured_maintenance_pool_on_format_10_reopen() -> MidgeResu
     assert_eq!(count_closure_uploads(), selected_uploads);
     let family = writer.create_column_family("after_large_closure")?;
     writer.shutdown(timeout)?;
-    let error = crate::Engine::open(options("small", 256)?)
+    let error = crate::Engine::open(options("small", 64)?)
         .err()
         .expect("the small maintenance pool cannot capture this closure");
     assert!(

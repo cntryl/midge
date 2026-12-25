@@ -100,27 +100,28 @@ local spill allowance and are removed at exhaustion, on drop, or on cancellation
 ### Metadata size in cloud storage
 
 A cloud-backed engine uploads its metadata with every flush and compaction, and
-reserves memory for that first: 16 times the encoded metadata under FORMAT 9
-(more for some shapes) and 32 times under FORMAT 10. The reservation comes from
-the pool that compaction uses, which is 20 percent of the memory budget and at
-most 256 MiB. This limits the metadata size:
+reserves memory for the raw capture first: four times the encoded bytes plus a
+small fixed allowance. A borrowed shape preflight then measures the real typed
+manifest and intent workspace before decoding, and a cloud-chain publication
+charges the exact changed payload separately. FORMAT 9 and FORMAT 10 use
+their native shapes, so the limit is not a fixed wire-byte multiple.
 
-| Memory budget | FORMAT 9 | FORMAT 10 |
-|---|---:|---:|
-| 256 MiB | 3.2 MiB | 1.6 MiB |
-| 512 MiB | 6.4 MiB | 3.2 MiB |
-| 1.25 GiB or more | 16 MiB | 8 MiB |
+Flush metadata uses the independently reserved flush allowance so retained
+memtable bytes cannot deadlock the metadata mirror that releases them. Other
+maintenance, including compaction at startup, uses the compaction pool, which is
+20 percent of the memory budget and at most 256 MiB. The selected closure is
+still limited to 64 MiB, but the exact typed workspace can be the tighter bound.
 
 One SST takes about 300 bytes with 24-byte keys and 4.3 KiB with 1 KiB keys,
-because its first and last key are part of the metadata. A budget of 256 MiB is
-enough for about 5,000 SSTs with short keys under FORMAT 10, and for about 390
-with 1 KiB keys.
+because its first and last key are part of the metadata. Long-key SST counts,
+intent history and FORMAT 10 segment shapes can therefore have different limits
+at the same encoded byte count.
 
 The engine logs a warning when a publication needs more than half of the pool.
 Act on it: above the limit every flush and compaction fails with
 `ResourceLimit`, so nothing makes the metadata smaller. Set a larger target SST
 size and compact, or reopen the database with a larger memory budget. A budget
-above 1.25 GiB does not raise the limit further.
+above 1.25 GiB does not raise the compaction pool further.
 
 ## Build profile
 

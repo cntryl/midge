@@ -178,6 +178,39 @@ fn should_cover_nested_journal_shapes_when_every_owned_edit_variant_is_decoded()
 }
 
 #[test]
+fn should_cover_format10_selected_edit_workspace() {
+    // Arrange
+    let snapshot = super::super::encode(super::super::MANIFEST, &populated_manifest()).unwrap();
+    let edit = ManifestEdit::AddSst(file(100, 0));
+    let segment = serde_json::to_vec(&edit).unwrap();
+    let decoded: ManifestEdit = serde_json::from_slice(&segment).unwrap();
+    let actual = match decoded {
+        ManifestEdit::AddSst(file) => file_payload(&file),
+        other => panic!("unexpected edit: {other:?}"),
+    };
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+
+    // Act
+    let baseline = decoded_format_10_workspace_bound(
+        &snapshot,
+        std::iter::empty::<(u64, u64, &[u8])>(),
+        &deadline,
+    )
+    .unwrap();
+    let bound = decoded_format_10_workspace_bound(
+        &snapshot,
+        std::iter::once((1, 1, segment.as_slice())),
+        &deadline,
+    )
+    .unwrap();
+
+    // Assert
+    assert!(bound.bytes >= actual);
+    assert!(bound.bytes >= baseline.bytes);
+    assert_eq!(bound.authority, baseline.authority);
+}
+
+#[test]
 fn should_preserve_partial_eof_semantics_when_journal_tail_is_zero_padding() {
     // Arrange: this is an accepted partial EOF in the production replay path.
     let snapshot = super::super::encode(super::super::MANIFEST, &Manifest::default()).unwrap();

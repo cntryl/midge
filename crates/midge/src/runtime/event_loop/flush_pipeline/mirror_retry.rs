@@ -50,18 +50,14 @@ impl EventLoop {
                 .cloud_metadata_storage
                 .is_some()
         {
-            match self
-                .publication
-                .metadata_publication_lock
-                .capture_control_cut(
-                    &self.state.fs,
-                    task.delta.identity.writer_epoch,
-                    &task.deadline,
-                ) {
+            match task.metadata_publication_lock.capture_control_cut(
+                &self.state.fs,
+                task.delta.identity.writer_epoch,
+                &task.deadline,
+            ) {
                 Ok(cut) => task.metadata_cut = Some(cut),
                 Err(error)
-                    if self
-                        .publication
+                    if task
                         .metadata_publication_lock
                         .capture_admission_retryable(&error) =>
                 {

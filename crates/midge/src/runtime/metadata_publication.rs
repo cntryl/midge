@@ -9,6 +9,8 @@ use parking_lot::{Mutex, MutexGuard};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(crate) const RAW_CAPTURE_BYTES_PER_ENCODED_BYTE: usize = 4;
+
 mod cut;
 pub(crate) use cut::{CapturedMetadataCut, MetadataCutProof, SelectedTerminalWitnesses};
 

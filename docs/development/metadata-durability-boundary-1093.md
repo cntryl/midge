@@ -92,13 +92,15 @@ and permits up to 13 immutable bases and segments. HEAD and the cut proof are
 each limited to 64 KiB. A writer must checkpoint
 before an append would exceed either closure limit. It must reserve the
 required encoded and decode workspace before constructing a replacement
-closure. These are limits of the format. The workspace sets a lower one: a
-publication reserves 32 times the encoded metadata under FORMAT 10, and 16
-times or more under FORMAT 9, from a maintenance pool of at most 256 MiB. A
-writer therefore refuses to publish more than about 8 MiB (FORMAT 10) or 16 MiB
-(FORMAT 9), and less with a memory budget below 1.25 GiB. [Performance
-tuning](../operations/performance-tuning.md#metadata-size-in-cloud-storage) lists
-the sizes and the warning that comes before the refusal.
+closure. These are limits of the format. The workspace first reserves a
+bounded raw-copy allowance, then preflights the exact typed manifest and intent
+shape for FORMAT 9 or the selected FORMAT 10 streams. A cloud-chain publication
+admits its exact changed payload before allocating the delta, frame and request
+copy. The result is shape-dependent rather than a fixed wire-byte multiple.
+Flush capture uses the independent flush allowance; other maintenance uses the
+compaction pool, capped at 256 MiB. [Performance
+tuning](../operations/performance-tuning.md#metadata-size-in-cloud-storage)
+describes the ownership and warning before refusal.
 
 If admission or durable publication fails, keep the current head and
 all referenced objects. Report the failure without acknowledging the append.

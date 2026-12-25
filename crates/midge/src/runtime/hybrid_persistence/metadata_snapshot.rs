@@ -219,7 +219,7 @@ impl SharedMetadataSnapshot {
                     })
             })?;
         let admitted = encoded
-            .checked_mul(16)
+            .checked_mul(crate::runtime::metadata_publication::RAW_CAPTURE_BYTES_PER_ENCODED_BYTE)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(|| {
                 MidgeError::ResourceLimit("shared metadata decoding admission overflow".into())

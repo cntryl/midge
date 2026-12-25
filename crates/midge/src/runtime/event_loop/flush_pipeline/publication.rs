@@ -7,6 +7,13 @@ use crate::runtime::actors::flush::FlushMirrorPhase;
 use cntryl_midge_core::telemetry::spans::number;
 
 impl EventLoop {
+    fn flush_metadata_publication_lock(&self) -> crate::runtime::MetadataPublicationLock {
+        let lock = self.publication.metadata_publication_lock.clone();
+        self.state.memory.as_ref().map_or(lock.clone(), |memory| {
+            lock.with_phase_memory(memory.flush.clone())
+        })
+    }
+
     pub(super) fn runtime_fs_path(
         &self,
         path: &std::path::Path,
@@ -338,6 +345,7 @@ impl EventLoop {
             }
             flush.mirror_phase = Some(phase);
         }
+        let metadata_publication_lock = self.flush_metadata_publication_lock();
         let task = FlushMirrorTask {
             phase,
             delta,
@@ -348,7 +356,7 @@ impl EventLoop {
                 self.actors.cloud_coordinator.hybrid_storage.clone(),
                 self.actors.cloud_coordinator.cloud_metadata_storage.clone(),
             )),
-            metadata_publication_lock: self.publication.metadata_publication_lock.clone(),
+            metadata_publication_lock,
             lease_validity: self.authority.fencing.lease_validity.clone(),
             lease_healthy: self.authority.fencing.lease_healthy.clone(),
             leader_store: self.authority.fencing.leader_store.clone(),

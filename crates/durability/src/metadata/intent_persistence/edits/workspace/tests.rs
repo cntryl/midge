@@ -1,4 +1,7 @@
-use super::{decoded_workspace_bound, IntentLogEntry, MidgeError, OperationDeadline};
+use super::{
+    decoded_format_10_workspace_bound, decoded_workspace_bound, IntentLogEntry, MidgeError,
+    OperationDeadline,
+};
 use crate::metadata::codec;
 use crate::metadata::intent_persistence::edits::{frame_checksum, IntentEdit};
 use cntryl_midge_core::common::MidgeResult;
@@ -212,6 +215,37 @@ fn should_cover_owned_nested_fields_when_replaying_every_intent_variant() -> Mid
         "bound={} actual={actual}",
         bound.bytes
     );
+    Ok(())
+}
+
+#[test]
+fn should_cover_format10_full_state_replacement_overlap() -> MidgeResult<()> {
+    // Arrange
+    let base_entries = nested_entries();
+    let mut next_entries = nested_entries();
+    next_entries.push(IntentLogEntry::SeqnoAllocated { seqno: 3, cf_id: 0 });
+    let base = serde_json::to_vec(&base_entries).unwrap();
+    let segment = serde_json::to_vec(&next_entries).unwrap();
+    let decoded_base: Vec<IntentLogEntry> = serde_json::from_slice(&base).unwrap();
+    let decoded_next: Vec<IntentLogEntry> = serde_json::from_slice(&segment).unwrap();
+    let state_bytes = |entries: &Vec<IntentLogEntry>| {
+        entries.capacity() * size_of::<IntentLogEntry>()
+            + entries.iter().map(entry_bytes).sum::<usize>()
+    };
+
+    // Act
+    let bound = decoded_format_10_workspace_bound(
+        &base,
+        std::iter::once(segment.as_slice()),
+        &OperationDeadline::unbounded(),
+    )?;
+
+    // Assert: the decoder owns the old full state until the replacement state
+    // has finished decoding, followed by only the replacement state's receipt.
+    assert!(bound.bytes >= state_bytes(&decoded_base) + state_bytes(&decoded_next));
+    assert!(bound.retained_state_bytes >= state_bytes(&decoded_next));
+    assert_eq!(bound.entries, decoded_next.len());
+    assert_eq!(bound.publication_entries, 3);
     Ok(())
 }
 

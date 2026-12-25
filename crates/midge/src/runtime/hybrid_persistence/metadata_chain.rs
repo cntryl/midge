@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 const CHAIN_KIND: u8 = 5;
 const MAX_MANIFEST_PUT_ATTEMPTS: u8 = 3;
 const CHECKPOINT_EDIT_BYTES: u64 = 16 * 1024;
+const CHANGE_FRAME_OVERHEAD_BYTES: usize = 4096;
 type DecodedChain = (
     BTreeMap<String, Vec<u8>>,
     Option<crate::runtime::metadata_publication::MetadataCutProof>,
@@ -30,6 +31,33 @@ enum FileEdit {
     Replace(Bytes),
     Suffix { keep: usize, bytes: Bytes },
     Remove,
+}
+
+struct BorrowedBytes<'a>(&'a [u8]);
+
+impl serde::Serialize for BorrowedBytes<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+#[derive(Serialize)]
+enum BorrowedFileEdit<'a> {
+    Replace(BorrowedBytes<'a>),
+}
+
+#[derive(Serialize)]
+struct BorrowedManifestVersion<'a> {
+    id: SharedGenerationId,
+    writer_epoch: u64,
+    operation_id: &'a str,
+    parent: Option<CloudMetadataObject>,
+    changes: BTreeMap<&'a str, BorrowedFileEdit<'a>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut: Option<&'a crate::runtime::MetadataCutProof>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -330,15 +358,19 @@ pub(super) fn publish(
     publish_with_cut(context, local, previous, old_bodies, fingerprints, id, None)
 }
 
-pub(super) fn publish_with_cut(
-    context: &CloudMetadataMirrorContext<'_>,
+struct PublicationPlan {
+    history: Vec<CloudMetadataObject>,
+    checkpoint: bool,
+    payload_bytes: usize,
+}
+
+fn plan_publication(
     local: &BTreeMap<String, Vec<u8>>,
     previous: Option<&CloudMetadataGeneration>,
     old_bodies: Option<&BTreeMap<String, Vec<u8>>>,
     fingerprints: Option<&BTreeMap<String, super::metadata_snapshot::FileFingerprint>>,
-    id: SharedGenerationId,
     cut: Option<&crate::runtime::CapturedMetadataCut>,
-) -> MidgeResult<Vec<CloudMetadataObject>> {
+) -> MidgeResult<PublicationPlan> {
     let mut history = previous
         .filter(|generation| is_chain(generation))
         .map_or_else(Vec::new, |generation| generation.objects.clone());
@@ -349,38 +381,122 @@ pub(super) fn publish_with_cut(
     if history.len() >= MAX_CHAIN_OBJECTS || edit_bytes >= CHECKPOINT_EDIT_BYTES {
         history.clear();
     }
-    let mut version = ManifestVersion {
-        id,
-        writer_epoch: context.authority.writer_epoch,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        cut: cut.map(|cut| cut.proof.clone()),
-        parent: history.first().cloned(),
-        changes: if history.is_empty() {
-            changes(local, None)
-        } else if let Some(fingerprints) = fingerprints {
-            cached_changes(local, fingerprints)
-        } else {
-            changes(local, old_bodies)
-        },
-    };
-    let mut encoded = codec::encode(CHAIN_KIND, &version)?;
-    if version.parent.is_some()
-        && (encoded.len() as u64 > CHECKPOINT_EDIT_BYTES
-            || history.iter().fold(encoded.len() as u64, |sum, object| {
-                sum.saturating_add(object.len)
-            }) > MAX_CHAIN_BYTES)
+    let changed_bytes = changed_payload_bytes(local, old_bodies, fingerprints)?;
+    let full_bytes = local.values().try_fold(0_usize, |total, bytes| {
+        total
+            .checked_add(bytes.len())
+            .ok_or_else(|| MidgeError::ResourceLimit("metadata snapshot payload overflow".into()))
+    })?;
+    let proof_bytes = cut.map_or(0, |cut| cut.proof.cloud_body_bound());
+    let change_bound = changed_bytes
+        .checked_add(CHANGE_FRAME_OVERHEAD_BYTES)
+        .and_then(|bytes| bytes.checked_add(proof_bytes))
+        .ok_or_else(|| MidgeError::ResourceLimit("metadata chain delta bound overflow".into()))?;
+    let chain_bound = history
+        .iter()
+        .try_fold(change_bound as u64, |total, object| {
+            total.checked_add(object.len).ok_or_else(|| {
+                MidgeError::ResourceLimit("metadata chain size bound overflow".into())
+            })
+        })?;
+    if (history.is_empty() || change_bound as u64 > CHECKPOINT_EDIT_BYTES)
+        || chain_bound > MAX_CHAIN_BYTES
     {
         history.clear();
-        version.parent = None;
-        version.changes = changes(local, None);
-        encoded = codec::encode(CHAIN_KIND, &version)?;
+    }
+    let checkpoint = history.is_empty();
+    let full_bound = full_bytes
+        .checked_add(CHANGE_FRAME_OVERHEAD_BYTES)
+        .and_then(|bytes| bytes.checked_add(proof_bytes));
+    if checkpoint && full_bound.is_none_or(|bytes| bytes as u64 > MAX_CHAIN_BYTES) {
+        return Err(MidgeError::ResourceLimit(
+            "cloud manifest snapshot exceeds read bound".into(),
+        ));
+    }
+    let body_bytes = if checkpoint { 0 } else { changed_bytes };
+    let payload_bytes = body_bytes
+        .checked_add(CHANGE_FRAME_OVERHEAD_BYTES)
+        .and_then(|bytes| bytes.checked_add(proof_bytes))
+        .ok_or_else(|| MidgeError::ResourceLimit("metadata publication payload overflow".into()))?;
+    Ok(PublicationPlan {
+        history,
+        checkpoint,
+        payload_bytes,
+    })
+}
+
+pub(super) fn publish_with_cut(
+    context: &CloudMetadataMirrorContext<'_>,
+    local: &BTreeMap<String, Vec<u8>>,
+    previous: Option<&CloudMetadataGeneration>,
+    old_bodies: Option<&BTreeMap<String, Vec<u8>>>,
+    fingerprints: Option<&BTreeMap<String, super::metadata_snapshot::FileFingerprint>>,
+    id: SharedGenerationId,
+    cut: Option<&crate::runtime::CapturedMetadataCut>,
+) -> MidgeResult<Vec<CloudMetadataObject>> {
+    let mut plan = plan_publication(local, previous, old_bodies, fingerprints, cut)?;
+    let payload_memory = cut.map(|cut| {
+        cut.memory_reservation()
+            .reserve_related(plan.payload_bytes, "metadata chain publication payload")
+    });
+    let _payload_memory = payload_memory.transpose()?;
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let encoded = if plan.checkpoint {
+        let changes = local
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.as_str(),
+                    BorrowedFileEdit::Replace(BorrowedBytes(bytes.as_slice())),
+                )
+            })
+            .collect();
+        codec::encode(
+            CHAIN_KIND,
+            &BorrowedManifestVersion {
+                id,
+                writer_epoch: context.authority.writer_epoch,
+                operation_id: &operation_id,
+                parent: None,
+                changes,
+                cut: cut.map(|cut| &cut.proof),
+            },
+        )?
+    } else {
+        let version = ManifestVersion {
+            id,
+            writer_epoch: context.authority.writer_epoch,
+            operation_id: operation_id.clone(),
+            cut: cut.map(|cut| cut.proof.clone()),
+            parent: plan.history.first().cloned(),
+            changes: if let Some(fingerprints) = fingerprints {
+                cached_changes(local, fingerprints)
+            } else {
+                changes(local, old_bodies)
+            },
+        };
+        codec::encode(CHAIN_KIND, &version)?
+    };
+    if !plan.checkpoint
+        && (encoded.len() as u64 > CHECKPOINT_EDIT_BYTES
+            || plan
+                .history
+                .iter()
+                .fold(encoded.len() as u64, |sum, object| {
+                    sum.saturating_add(object.len)
+                })
+                > MAX_CHAIN_BYTES)
+    {
+        return Err(MidgeError::Internal(
+            "metadata chain delta exceeded its preflight bound".into(),
+        ));
     }
     if encoded.len() as u64 > MAX_CHAIN_BYTES {
         return Err(MidgeError::ResourceLimit(
             "cloud manifest snapshot exceeds read bound".into(),
         ));
     }
-    let key = format!("manifest/{:020}/{}", id.get(), version.operation_id);
+    let key = format!("manifest/{:020}/{}", id.get(), operation_id);
     let reservation = cut.map(crate::runtime::CapturedMetadataCut::memory_reservation);
     publish_bytes(
         context.cloud,
@@ -395,8 +511,36 @@ pub(super) fn publish_with_cut(
         len: encoded.len() as u64,
         crc32c: crc32c::crc32c(&encoded),
     };
-    history.insert(0, object);
-    Ok(history)
+    plan.history.insert(0, object);
+    Ok(plan.history)
+}
+
+fn changed_payload_bytes(
+    local: &BTreeMap<String, Vec<u8>>,
+    old_bodies: Option<&BTreeMap<String, Vec<u8>>>,
+    fingerprints: Option<&BTreeMap<String, super::metadata_snapshot::FileFingerprint>>,
+) -> MidgeResult<usize> {
+    local.iter().try_fold(0_usize, |total, (name, bytes)| {
+        let keep = if let Some(fingerprints) = fingerprints {
+            fingerprints
+                .get(name)
+                .and_then(|fingerprint| fingerprint.unchanged_prefix(bytes))
+                .unwrap_or(0)
+        } else if let Some(previous) = old_bodies.and_then(|old| old.get(name)) {
+            bytes
+                .iter()
+                .zip(previous)
+                .take_while(|(left, right)| left == right)
+                .count()
+        } else {
+            0
+        };
+        total
+            .checked_add(bytes.len().saturating_sub(keep))
+            .ok_or_else(|| {
+                MidgeError::ResourceLimit("metadata chain change payload overflow".into())
+            })
+    })
 }
 
 fn publish_bytes(
@@ -479,6 +623,17 @@ fn put_failure(error: &StorageError) -> MidgeError {
 #[cfg(test)]
 mod decoder_tests {
     use super::*;
+    use crate::runtime::hybrid_persistence::metadata_snapshot::capture_local_metadata;
+    use crate::runtime::hybrid_persistence::CloudMetadataMirrorAuthority;
+    use crate::runtime::{MetadataPublicationLock, PublicationPhase};
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::io::{Fs, FsPath};
+    use cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore;
+    use cntryl_midge_durability::lease::LeaderStore;
+    use cntryl_midge_durability::metadata::{Manifest, ManifestPersistence};
+    use cntryl_midge_storage::cloud::MockCloudBackend;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn should_bound_control_change_storage_before_decoding_announced_members() {
@@ -518,6 +673,133 @@ mod decoder_tests {
         assert!(matches!(rejected, Err(MidgeError::Corruption(message))
             if message.contains("control change count exceeds limit")));
         assert_eq!(accepted.changes.len(), files::CLOUD_MIRRORED.len());
+    }
+
+    fn checkpoint_source(directory: &tempfile::TempDir) -> MidgeResult<(Arc<dyn Fs>, usize)> {
+        let fs = cntryl_midge_core::io::real::test_root(directory.path());
+        cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, directory.path())?;
+        let mut manifest = Manifest::default();
+        manifest
+            .files
+            .push(cntryl_midge_durability::metadata::FileMeta {
+                name: cntryl_midge_core::cloud_layout::file_name(0, 0, 1),
+                level: 0,
+                size_bytes: 1,
+                content_crc32c: Some(1),
+                cf_id: 0,
+                sst_seq: 1,
+                smallest_key: Some(vec![b'a'; 64 * 1024]),
+                largest_key: Some(vec![b'z'; 64 * 1024]),
+                smallest_seq: Some(1),
+                largest_seq: Some(1),
+                key_bounds_complete: true,
+                ..cntryl_midge_durability::metadata::FileMeta::default()
+            });
+        ManifestPersistence::save_with_fs(&fs, &manifest).map_err(MidgeError::Internal)?;
+        cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_with_fs(
+            &fs,
+            &[
+                cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
+                    phase: PublicationPhase::ManifestPublished,
+                    cf_id: 0,
+                    sequence: 1,
+                    file_meta: (&manifest.files[0]).into(),
+                },
+            ],
+        )
+        .map_err(MidgeError::Internal)?;
+        let encoded = files::CLOUD_MIRRORED
+            .iter()
+            .filter_map(|name| fs.metadata(&FsPath::new(*name)).ok())
+            .try_fold(0_usize, |sum, metadata| {
+                sum.checked_add(usize::try_from(metadata.len).unwrap())
+            })
+            .unwrap();
+        Ok((fs, encoded))
+    }
+
+    #[test]
+    fn should_publish_checkpoint_without_owning_another_full_snapshot() -> MidgeResult<()> {
+        // Arrange: the metadata delta is tiny, but enough prior chain objects
+        // force this exact publication to checkpoint every control body.
+        let directory = tempfile::tempdir()?;
+        let (fs, encoded) = checkpoint_source(&directory)?;
+        let probe = MetadataPublicationLock::default();
+        probe.configure_capture_memory(ResourceBudget::new(16 * 1024 * 1024));
+        let probe_cut = probe.capture_control_cut(
+            &fs,
+            1,
+            &OperationDeadline::from_budget(Duration::from_secs(5)),
+        )?;
+        let capture_bytes = probe_cut.memory_reservation().bytes();
+        probe_cut.mark_committed();
+        drop(probe_cut);
+        let limit = capture_bytes + encoded - 1;
+        let lock = MetadataPublicationLock::default();
+        lock.configure_capture_memory(ResourceBudget::new(limit));
+        let cut = lock.capture_control_cut(
+            &fs,
+            1,
+            &OperationDeadline::from_budget(Duration::from_secs(5)),
+        )?;
+        let store = Arc::new(FsLeaderStore::new(
+            Arc::clone(&fs),
+            cntryl_midge_durability::lease::LeaseClock::default(),
+        ));
+        store.acquire_leadership("writer").unwrap();
+        let backend = Arc::new(MockCloudBackend::new());
+        let cloud = Arc::new(CloudStorage::new(
+            backend.clone(),
+            "checkpoint-admission".into(),
+        ));
+        let context = CloudMetadataMirrorContext {
+            cloud: &cloud,
+            fs: fs.as_ref(),
+            publication_lock: &lock,
+            lock_wait_budget: Duration::from_secs(5),
+            deadline: &OperationDeadline::from_budget(Duration::from_secs(5)),
+            authority: CloudMetadataMirrorAuthority {
+                store: store.as_ref(),
+                holder_id: "writer",
+                writer_epoch: 1,
+            },
+        };
+        let local = capture_local_metadata(&context)?;
+        let previous = CloudMetadataGeneration {
+            id: SharedGenerationId::FIRST,
+            manifest_horizon: 0,
+            objects: (0..MAX_CHAIN_OBJECTS)
+                .map(|index| CloudMetadataObject {
+                    file_name: CHAIN_FILE_NAME.into(),
+                    object_key: format!("manifest/prior/{index}"),
+                    len: 1,
+                    crc32c: 0,
+                })
+                .collect(),
+        };
+
+        // Act
+        let objects = publish_with_cut(
+            &context,
+            &local,
+            Some(&previous),
+            None,
+            None,
+            SharedGenerationId::FIRST.checked_next().unwrap(),
+            Some(&cut),
+        )?;
+
+        // Assert: the checkpoint borrows the immutable source bodies through
+        // encoding instead of allocating another full FileEdit snapshot.
+        let generation = CloudMetadataGeneration {
+            id: SharedGenerationId::FIRST.checked_next().unwrap(),
+            manifest_horizon: 0,
+            objects,
+        };
+        let selected = read(&cloud, &generation, context.deadline)?;
+        assert_eq!(selected, local);
+        assert_eq!(backend.get_uploads().len(), 1);
+        Ok(())
     }
 }
 

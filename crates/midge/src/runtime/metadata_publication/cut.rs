@@ -1,6 +1,6 @@
 //! Immutable local control cuts and bounded, exact coalescence witnesses.
 
-use super::MetadataPublicationLock;
+use super::{MetadataPublicationLock, RAW_CAPTURE_BYTES_PER_ENCODED_BYTE};
 use crate::runtime::{IntentLogEntry, IntentPersistence, PublicationPhase};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
@@ -103,6 +103,10 @@ impl MetadataCutProof {
         Ok(bytes)
     }
 
+    pub(crate) fn cloud_body_bound(&self) -> usize {
+        512_usize.saturating_add(self.covers.len().saturating_mul(256))
+    }
+
     pub(crate) fn covers(&self, earlier: &Self) -> bool {
         self.writer_epoch == earlier.writer_epoch
             && self.session == earlier.session
@@ -146,6 +150,7 @@ impl MetadataCutProof {
 
 pub(crate) struct CapturedMetadataCut {
     fs: Arc<dyn Fs>,
+    bodies: BTreeMap<String, Vec<u8>>,
     pub(crate) proof: MetadataCutProof,
     manifest: Manifest,
     publication_intents: PublicationIntentBoundary,
@@ -162,6 +167,9 @@ impl CapturedMetadataCut {
     }
     pub(crate) fn fs(&self) -> &Arc<dyn Fs> {
         &self.fs
+    }
+    pub(crate) fn bodies(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.bodies
     }
     pub(crate) fn writer_epoch(&self) -> u64 {
         self.proof.writer_epoch
@@ -534,6 +542,7 @@ impl MetadataPublicationLock {
         )?;
         let cut = Arc::new(CapturedMetadataCut {
             fs,
+            bodies: bodies.clone(),
             proof,
             manifest,
             publication_intents,
@@ -651,7 +660,7 @@ impl MetadataPublicationLock {
             MidgeError::ResourceLimit("metadata body length exceeds address space".into())
         })?;
         let admitted = encoded
-            .checked_mul(16)
+            .checked_mul(RAW_CAPTURE_BYTES_PER_ENCODED_BYTE)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(|| {
                 MidgeError::ResourceLimit(
