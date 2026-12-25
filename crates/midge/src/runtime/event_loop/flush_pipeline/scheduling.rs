@@ -281,6 +281,45 @@ impl EventLoop {
     }
 
     fn resume_built_flush(&mut self, flush: &ImmutableFlush, mut build: FlushBuildOutput) {
+        if let Some(phase) = flush.mirror_phase {
+            let Some(sst_name) = flush.sst_name.clone() else {
+                self.fail_flush_pipeline(
+                    flush.flush_id,
+                    build.reservation,
+                    &MidgeError::Internal("committed flush mirror has no SST name".into()),
+                );
+                return;
+            };
+            let Some(next_sst_seq) = flush.sst_seq.and_then(|sequence| sequence.checked_add(1))
+            else {
+                self.fail_flush_pipeline(
+                    flush.flush_id,
+                    build.reservation,
+                    &MidgeError::ResourceLimit("SST sequence space exhausted".into()),
+                );
+                return;
+            };
+            build.file_meta.name = sst_name;
+            let delta = super::FlushPublicationDelta {
+                identity: build.identity,
+                file_meta: build.file_meta.clone(),
+                next_sst_seq,
+            };
+            let deadline = self.flush_mirror_deadline(build.identity);
+            if let Err(error) = self.validate_flush_completion(build.identity) {
+                self.fail_flush_pipeline(flush.flush_id, build.reservation, &error);
+                return;
+            }
+            match self.submit_flush_mirror_phase(delta, build.reservation, phase, deadline) {
+                Ok(()) => self
+                    .state
+                    .accept_flush_publication_attempt(flush.flush_id, std::time::Instant::now()),
+                Err(error) => {
+                    self.fail_flush_pipeline(flush.flush_id, build.reservation, &error);
+                }
+            }
+            return;
+        }
         if build.reservation.is_none() {
             let bytes = build.file_meta.size_bytes.saturating_mul(2).max(1);
             build.reservation = match FlushActor::reserve_flush(

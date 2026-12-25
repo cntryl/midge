@@ -72,6 +72,7 @@ pub(crate) struct ImmutableFlush {
     unlogged: Arc<unlogged::UnloggedCommits>,
     pub phase: ImmutableFlushPhase,
     pub built: Option<crate::runtime::actors::flush::FlushBuildOutput>,
+    pub mirror_phase: Option<crate::runtime::actors::flush::FlushMirrorPhase>,
     pub waiting_for_staging: Option<u64>,
     pub failures: u32,
     pub retry: crate::runtime::retry_schedule::RetrySchedule,

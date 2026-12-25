@@ -65,6 +65,7 @@ impl RuntimeState {
             unlogged: Arc::new(std::mem::take(&mut cf_state.unlogged)),
             phase: ImmutableFlushPhase::Queued,
             built: None,
+            mirror_phase: None,
             waiting_for_staging: None,
             failures: 0,
             retry: crate::runtime::retry_schedule::RetrySchedule::new(INITIAL_FLUSH_RETRY_BACKOFF),
