@@ -129,6 +129,67 @@ fn should_clear_cloud_flush_pressure_when_retired_generations_are_unpinned() {
 }
 
 #[test]
+fn should_reopen_and_compact_long_bound_cloud_metadata_at_32_mib() {
+    // Arrange: twelve legal files with long bounds produce the same encoded
+    // metadata scale as 51 of the Schedule workload's 4 KiB-key files.
+    const FILES: usize = 12;
+    const KEY_BYTES: usize = 16 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let options = || {
+        OpenOptions::cloud_simulated(
+            directory.path().join("cache"),
+            "memory-envelope",
+            "long-metadata",
+        )
+        .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
+        .background_compaction(false)
+        .build()
+        .unwrap()
+    };
+    let mut engine = Engine::open(options()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    for sequence in 0..FILES {
+        let mut key = format!("schedule-{sequence:04}-").into_bytes();
+        key.resize(KEY_BYTES, b'x');
+        let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        transaction
+            .put(key, vec![u8::try_from(sequence).unwrap(); 15_000], None)
+            .unwrap();
+        transaction.commit(WriteOptions::cloud_strict()).unwrap();
+        engine.flush_cf(&family).unwrap();
+    }
+    engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
+    drop(engine);
+
+    // Act: the same memory profile must capture, publish and compact the
+    // recovered metadata without appending duplicate publication authority.
+    let mut reopened = Engine::open(options()).unwrap();
+    assert!(reopened
+        .wait_for_write_stall_clear(0, std::time::Duration::from_secs(10))
+        .unwrap());
+    reopened.compact_all().unwrap();
+    reopened
+        .wait_for_write_stall_clear(0, std::time::Duration::from_secs(10))
+        .unwrap();
+    reopened
+        .shutdown(std::time::Duration::from_secs(30))
+        .unwrap();
+    drop(reopened);
+    let recovered = Engine::open(options()).unwrap();
+
+    // Assert: the exact acknowledged rows survive both compaction and reopen.
+    for sequence in [0, FILES / 2, FILES - 1] {
+        let mut key = format!("schedule-{sequence:04}-").into_bytes();
+        key.resize(KEY_BYTES, b'x');
+        let reader = recovered.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        assert_eq!(
+            reader.get(&key).unwrap().unwrap().as_ref(),
+            vec![u8::try_from(sequence).unwrap(); 15_000]
+        );
+    }
+}
+
+#[test]
 fn should_enforce_transaction_caps_when_engines_share_memory() {
     // Arrange
     let shared = SharedMemoryBudget::new(150 * 1024);

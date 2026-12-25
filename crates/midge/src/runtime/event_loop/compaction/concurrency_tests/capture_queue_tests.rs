@@ -33,6 +33,24 @@ fn wait_for_capture_retry(fixture: &mut ConcurrentFixture) {
     }
 }
 
+fn wait_for_phase_retry(fixture: &mut ConcurrentFixture) {
+    let until = Instant::now() + HANG_LIMIT;
+    while fixture
+        .event_loop
+        .publication
+        .compaction_publication
+        .get()
+        .is_none_or(|pending| pending.waiting_phase().is_none())
+    {
+        fixture.progress();
+        assert!(
+            Instant::now() < until,
+            "publication did not retain its refused phase"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned() -> MidgeResult<()>
 {
@@ -83,6 +101,64 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
         fixture.drain();
         assert!(!fixture.event_loop.state.manifest_has_file(&input));
         assert_eq!(memory.used(), 0);
+        fixture.restart(&[(b"a", b"accepted")])
+    })
+}
+
+#[test]
+fn should_not_rewrite_compaction_intent_when_capture_cannot_fit() -> MidgeResult<()> {
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange: the durable OutputDurable intent exists, but no metadata
+        // capture can ever fit in the configured one-byte pool.
+        let (mut fixture, _, input) = capture_fixture()?;
+        fixture.event_loop.publication.metadata_publication_lock = fixture
+            .event_loop
+            .publication
+            .metadata_publication_lock
+            .with_phase_memory(ResourceBudget::new(1));
+        let plan = fixture.plan(&input, 1, 2);
+        fixture.event_loop.launch_compaction(plan)?;
+        wait_for_phase_retry(&mut fixture);
+        let intent_path = fixture
+            .event_loop
+            .state
+            .db_path
+            .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
+        let before = std::fs::read(&intent_path)?;
+        let phases = fixture.event_loop.state.intent_log.len();
+
+        // Act: repeated intrinsic refusals retry the same accepted publication.
+        for _ in 0..3 {
+            fixture
+                .event_loop
+                .publication
+                .compaction_publication
+                .get_mut()
+                .unwrap()
+                .retry_phase_in_for_test(Duration::ZERO);
+            CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
+            assert_eq!(std::fs::read(&intent_path)?, before);
+            assert_eq!(fixture.event_loop.state.intent_log.len(), phases);
+        }
+
+        // Act: the same phase becomes admissible.
+        fixture.event_loop.publication.metadata_publication_lock = fixture
+            .event_loop
+            .publication
+            .metadata_publication_lock
+            .with_phase_memory(ResourceBudget::new(16 * 1024 * 1024));
+        fixture
+            .event_loop
+            .publication
+            .compaction_publication
+            .get_mut()
+            .unwrap()
+            .retry_phase_in_for_test(Duration::ZERO);
+        CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
+        fixture.drain();
+
+        // Assert
+        assert!(!fixture.event_loop.state.manifest_has_file(&input));
         fixture.restart(&[(b"a", b"accepted")])
     })
 }

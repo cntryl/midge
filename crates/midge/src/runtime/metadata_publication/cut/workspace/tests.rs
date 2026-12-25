@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::{CapturedMetadataCut, IntentLogEntry};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_core::io::{Fs, FsPath};
+use cntryl_midge_core::io::{Fs, FsPath, MockFs, OpenMode, OpenOptions};
 use cntryl_midge_durability::metadata::Manifest;
 
 struct AdmissionFixture {
@@ -193,9 +193,8 @@ fn ordinary_snapshot(count: u64, key: usize) -> Vec<u8> {
     .unwrap()
 }
 
-/// The part of the pool one encoded metadata byte needs, as documented in
-/// `docs/operations/performance-tuning.md`.
-fn documented_workspace(format: u32, encoded: usize) -> usize {
+/// Selects the sizes that were already supported by the former fixed bound.
+fn established_workspace(format: u32, encoded: usize) -> usize {
     encoded * if format == 10 { 32 } else { 16 } + 4096
 }
 
@@ -212,10 +211,86 @@ fn ordinary_bodies(format: u32, count: u64, key: usize) -> BTreeMap<String, Vec<
     ])
 }
 
+fn ordinary_format10_bodies(count: u64, key: usize) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
+    let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
+    let snapshot = ordinary_snapshot(count, key);
+    cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::initialize(
+        Arc::clone(&fs),
+        "ordinary-format-10",
+        &snapshot,
+        b"[]",
+    )?;
+    fs.open(
+        &FsPath::new(files::FORMAT),
+        OpenOptions {
+            mode: OpenMode::ReadWrite,
+            create: true,
+            create_new: true,
+            truncate: false,
+        },
+    )
+    .map_err(cntryl_midge_core::io::FsError::into_midge)?
+    .append(bytes::Bytes::from_static(b"midge-format-version=10\n"))
+    .map_err(cntryl_midge_core::io::FsError::into_midge)?;
+    let mut paths =
+        cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::selected_relative_paths_from(
+            fs.as_ref(),
+        )?;
+    paths.push(files::FORMAT.to_string());
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let bytes = cntryl_midge_core::io::read_all(fs.as_ref(), &FsPath::new(&path))
+                .map_err(cntryl_midge_core::io::FsError::into_midge)?;
+            Ok((path, bytes.to_vec()))
+        })
+        .collect()
+}
+
+fn ordinary_admission_bodies(format: u32, count: u64, key: usize) -> BTreeMap<String, Vec<u8>> {
+    if format == 10 {
+        ordinary_format10_bodies(count, key).unwrap()
+    } else {
+        ordinary_bodies(format, count, key)
+    }
+}
+
 fn admit(lock: &MetadataPublicationLock, bodies: &BTreeMap<String, Vec<u8>>) -> MidgeResult<()> {
     let encoded = bodies.values().map(Vec::len).sum::<usize>();
     let mut memory = lock.reserve_metadata_body_memory(u64::try_from(encoded).unwrap())?;
     lock.ensure_capture_workspace(&mut memory, bodies, &OperationDeadline::unbounded())
+}
+
+const THIRTY_TWO_MIB_METADATA_POOL: usize = 6_710_886;
+
+#[test]
+fn should_admit_format9_long_bounds_when_exact_workspace_fits_32_mib() {
+    // Arrange
+    let bodies = ordinary_bodies(9, 51, 4092);
+    let lock = MetadataPublicationLock::default();
+    lock.configure_capture_memory(ResourceBudget::new(THIRTY_TWO_MIB_METADATA_POOL));
+
+    // Act
+    let admitted = admit(&lock, &bodies);
+
+    // Assert
+    assert!(admitted.is_ok(), "{admitted:?}");
+}
+
+#[test]
+fn should_admit_format10_long_bounds_when_exact_workspace_fits_32_mib() -> MidgeResult<()> {
+    // Arrange
+    let bodies = ordinary_format10_bodies(51, 4092)?;
+    let lock = MetadataPublicationLock::default();
+    lock.configure_capture_memory(ResourceBudget::new(THIRTY_TWO_MIB_METADATA_POOL));
+
+    // Act
+    let admitted = admit(&lock, &bodies);
+
+    // Assert
+    assert!(admitted.is_ok(), "{admitted:?}");
+    Ok(())
 }
 
 #[test]
@@ -237,10 +312,10 @@ fn should_admit_ordinary_metadata_when_the_pool_has_a_supported_size() {
             .into_iter()
             .flat_map(|format| counts.iter().map(move |count| (format, *count)))
         {
-            let bodies = ordinary_bodies(format, count, key);
+            let bodies = ordinary_admission_bodies(format, count, key);
             let encoded = bodies.values().map(Vec::len).sum::<usize>();
             for pool in [51_usize << 20, 64 << 20, 256 << 20] {
-                if documented_workspace(format, encoded) > pool {
+                if established_workspace(format, encoded) > pool {
                     continue;
                 }
                 let lock = MetadataPublicationLock::default();
@@ -285,8 +360,8 @@ fn should_warn_once_when_metadata_needs_more_than_half_of_the_pool() {
 
     // Act
     let observed = cntryl_midge_core::telemetry::capture::with_subscriber(subscriber, || {
-        [(10, 2000), (10, 4000), (10, 4000), (9, 4000), (9, 8000)].map(|(format, count)| {
-            admit(&lock, &ordinary_bodies(format, count, 24)).unwrap();
+        [(10, 100), (10, 500), (10, 500), (9, 100), (10, 500)].map(|(format, count)| {
+            admit(&lock, &ordinary_admission_bodies(format, count, 4092)).unwrap();
             warnings()
         })
     });

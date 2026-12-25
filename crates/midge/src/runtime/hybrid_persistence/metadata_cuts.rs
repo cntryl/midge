@@ -1,7 +1,7 @@
 //! Optimistic metadata publication of locally ordered, immutable control cuts.
 
 use super::format10_writer::Format10Writer;
-use super::metadata_snapshot::{capture_local_metadata, ManifestSuccessor, MetadataMirrorCache};
+use super::metadata_snapshot::{ManifestSuccessor, MetadataMirrorCache};
 use super::{decode_generation_manifest, CloudMetadataMirrorContext};
 use crate::runtime::CapturedMetadataCut;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
@@ -35,12 +35,8 @@ pub(crate) fn mirror_captured_control_metadata_within(
             "metadata capture belongs to another writer epoch".into(),
         ));
     }
-    let context = CloudMetadataMirrorContext {
-        fs: cut.fs().as_ref(),
-        ..context
-    };
-    let local = capture_local_metadata(&context)?;
-    cut.proof.validate(&local)?;
+    let local = cut.bodies();
+    cut.proof.validate(local)?;
     let format_10 = local
         .get(cntryl_midge_durability::metadata::files::FORMAT)
         .is_some_and(|format| format == b"midge-format-version=10\n");
@@ -52,9 +48,9 @@ pub(crate) fn mirror_captured_control_metadata_within(
         })
         .transpose()?;
     let candidate = if format_10 {
-        decode_format10_cut_manifest(&local, context.deadline)?
+        decode_format10_cut_manifest(local, context.deadline)?
     } else {
-        super::metadata_snapshot::decode_manifest_bodies(&local, context.deadline)?
+        super::metadata_snapshot::decode_manifest_bodies(local, context.deadline)?
     };
     let successor = ManifestSuccessor::new(&candidate, context.publication_lock, context.deadline)?;
     let mut fresh = false;
@@ -77,7 +73,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
         }
         let (generation, publication_id) = stage_cut(
             &context,
-            &local,
+            local,
             &candidate,
             &selected,
             cut,
@@ -87,7 +83,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
             generation.clone(),
             context.authority.writer_epoch,
             candidate.clone(),
-            &local,
+            local,
         );
         staged.cut = Some(cut.proof.clone());
         staged.terminal_witnesses = cut.terminal_witnesses();

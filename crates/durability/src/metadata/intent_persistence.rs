@@ -36,6 +36,15 @@ impl IntentPersistence {
         edits::decoded_workspace_bound(bytes, deadline)
     }
 
+    /// Bound the retained full-state snapshots selected by FORMAT 10.
+    pub fn decoded_format_10_workspace_bound<'a>(
+        base: &[u8],
+        segments: impl IntoIterator<Item = &'a [u8]>,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> MidgeResult<IntentDecodeWorkspace> {
+        edits::decoded_format_10_workspace_bound(base, segments, deadline)
+    }
+
     #[cfg(test)]
     pub(crate) fn intent_path(db_path: &Path) -> PathBuf {
         db_path.join(Self::INTENT_FILE)

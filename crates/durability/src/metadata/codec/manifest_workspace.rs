@@ -408,6 +408,52 @@ pub fn decoded_workspace_bound(
     Ok(ManifestDecodeWorkspace { bytes, authority })
 }
 
+pub fn decoded_format_10_workspace_bound<'a>(
+    base: &[u8],
+    segments: impl IntoIterator<Item = (u64, u64, &'a [u8])>,
+    deadline: &OperationDeadline,
+) -> MidgeResult<ManifestDecodeWorkspace> {
+    check(deadline)?;
+    let snapshot: Snapshot = super::decode(super::MANIFEST, base)?;
+    let mut vector = VectorLayout::default();
+    let mut count = 0_usize;
+    let mut dynamic = 0_usize;
+    let mut added_authority = 0_usize;
+    for (first, last, payload) in segments {
+        check(deadline)?;
+        if first != last {
+            return Err(MidgeError::Corruption(
+                "FORMAT 10 manifest segment must contain one edit identity".into(),
+            ));
+        }
+        let edit: Edit = serde_json::from_slice(payload).map_err(|error| {
+            MidgeError::Corruption(format!("invalid FORMAT 10 manifest edit: {error}"))
+        })?;
+        dynamic = dynamic
+            .checked_add(edit.heap_bytes().ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
+        added_authority = added_authority
+            .checked_add(edit.authority_bytes().ok_or_else(overflow)?)
+            .ok_or_else(overflow)?;
+        count = count.checked_add(1).ok_or_else(overflow)?;
+        vector
+            .grow(count, size_of::<(u64, crate::metadata::ManifestEdit)>())
+            .ok_or_else(overflow)?;
+    }
+    check(deadline)?;
+    let base = snapshot.bytes().ok_or_else(overflow)?;
+    let bytes = base
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(dynamic.checked_mul(8)?))
+        .and_then(|bytes| bytes.checked_add(vector.peak_bytes.checked_mul(2)?))
+        .ok_or_else(overflow)?;
+    let authority = snapshot
+        .authority_bytes()
+        .and_then(|bytes| bytes.checked_add(added_authority))
+        .ok_or_else(overflow)?;
+    Ok(ManifestDecodeWorkspace { bytes, authority })
+}
+
 fn check(deadline: &OperationDeadline) -> MidgeResult<()> {
     if deadline.is_expired() {
         return Err(MidgeError::Timeout(

@@ -207,6 +207,51 @@ pub(super) fn decoded_workspace_bound(
     })
 }
 
+pub(super) fn decoded_format_10_workspace_bound<'a>(
+    base: &[u8],
+    segments: impl IntoIterator<Item = &'a [u8]>,
+    deadline: &OperationDeadline,
+) -> MidgeResult<IntentDecodeWorkspace> {
+    check_deadline(deadline)?;
+    let decode = |bytes: &[u8]| {
+        serde_json::from_slice::<Append>(bytes).map_err(|error| {
+            MidgeError::Corruption(format!("invalid FORMAT 10 intent state: {error}"))
+        })
+    };
+    let mut latest = decode(base)?;
+    let retained = latest
+        .capacity_bytes
+        .checked_add(latest.dynamic_bytes)
+        .ok_or_else(overflow)?;
+    let mut peak = latest
+        .peak_bytes
+        .checked_add(latest.dynamic_bytes)
+        .ok_or_else(overflow)?;
+    let mut retained = retained;
+    for bytes in segments {
+        check_deadline(deadline)?;
+        let next = decode(bytes)?;
+        let next_peak = next
+            .peak_bytes
+            .checked_add(next.dynamic_bytes)
+            .ok_or_else(overflow)?;
+        peak = peak.max(retained.checked_add(next_peak).ok_or_else(overflow)?);
+        retained = next
+            .capacity_bytes
+            .checked_add(next.dynamic_bytes)
+            .ok_or_else(overflow)?;
+        latest = next;
+    }
+    check_deadline(deadline)?;
+    Ok(IntentDecodeWorkspace {
+        bytes: peak,
+        entries: latest.len,
+        retained_state_bytes: retained,
+        max_single_normalization_scratch: latest.max_single_normalization_scratch,
+        publication_entries: latest.publication_entries,
+    })
+}
+
 #[derive(Default)]
 struct ReplayFootprint {
     sequence: u64,

@@ -3,6 +3,7 @@ use super::*;
 use crate::runtime::{
     IntentLogEntry, IntentPersistence, MetadataPublicationLock, PublicationPhase,
 };
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{Fs, FsPath};
 use cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore;
 use cntryl_midge_durability::lease::{
@@ -560,6 +561,66 @@ fn should_select_format10_cut_proof_with_its_exact_closure() -> MidgeResult<()> 
     Ok(())
 }
 
+#[test]
+fn should_publish_long_bound_format10_cut_with_its_owned_workspace() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(CloudStorage::with_mock());
+    let mut manifest = Manifest::default();
+    for sequence in 1..=51 {
+        manifest
+            .files
+            .push(cntryl_midge_durability::metadata::FileMeta {
+                name: cntryl_midge_core::cloud_layout::file_name(0, 0, sequence),
+                level: 0,
+                size_bytes: 15_000,
+                content_crc32c: Some(1),
+                cf_id: 0,
+                sst_seq: sequence,
+                smallest_key: Some(vec![b'a'; 4092]),
+                largest_key: Some(vec![b'z'; 4092]),
+                smallest_seq: Some(sequence),
+                largest_seq: Some(sequence),
+                key_bounds_complete: true,
+                ..cntryl_midge_durability::metadata::FileMeta::default()
+            });
+    }
+    let encoded = cntryl_midge_durability::metadata::codec::encode(
+        cntryl_midge_durability::metadata::codec::MANIFEST,
+        &manifest,
+    )?;
+    cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::initialize(
+        Arc::clone(&fixture.fs),
+        "long-bound-format10",
+        &encoded,
+        b"[]",
+    )?;
+    cntryl_midge_core::io::staging::stage_bytes_typed(
+        &fixture.fs,
+        &FsPath::new("FORMAT.tmp"),
+        &FsPath::new(files::FORMAT),
+        b"midge-format-version=10\n",
+        || Ok(()),
+    )?;
+    let memory = ResourceBudget::new(6_710_886);
+    fixture.lock.configure_capture_memory(memory.clone());
+    let cut = fixture.cut();
+    let owned = memory.used();
+    let capture_peak = memory.peak();
+
+    // Act
+    let result = fixture.mirror(&cut);
+
+    // Assert: publication reuses this exact closure, rather than charging
+    // another raw capture beside the owned source.
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        memory.peak() <= capture_peak + 64 * 1024,
+        "publication recaptured closure beyond owned charge (owned={owned})"
+    );
+    assert_eq!(fixture.lock.pending_captures(), 0);
+    Ok(())
+}
+
 impl Fixture {
     fn new(cloud: CloudStorage) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -703,6 +764,57 @@ fn should_account_owned_capture_bytes_until_the_source_owner_finishes() {
     );
     drop(cut);
     adapter_admission::wait_for_charge(&memory, 0, &completion);
+}
+
+#[test]
+fn should_bound_selected_read_contention_while_an_owned_cut_is_charged() {
+    // Arrange: select one generation, then discard only the runtime cache.
+    // Reconstructing the selected body while a same-state cut remains owned
+    // cannot fit the small pool alongside that cut.
+    let fixture = Fixture::new(CloudStorage::with_mock());
+    let memory = ResourceBudget::new(256 * 1024).with_contention_errors();
+    fixture.lock.configure_capture_memory(memory.clone());
+    let selected = fixture.cut();
+    fixture.mirror(&selected).unwrap();
+    assert!(fixture.lock.lock().cached.is_some());
+    fixture.lock.lock().cached = None;
+    let cut = fixture.cut();
+    let charged = memory.used();
+    let encoded = files::CLOUD_MIRRORED
+        .iter()
+        .filter_map(|name| fixture.fs.metadata(&FsPath::new(*name)).ok())
+        .try_fold(0_usize, |sum, metadata| {
+            sum.checked_add(usize::try_from(metadata.len).unwrap())
+        })
+        .unwrap();
+    let selected_need = encoded * 4 + 4096;
+    let occupied = memory
+        .reserve(
+            memory.limit() - charged - selected_need + 1,
+            "other selected-body pressure",
+        )
+        .unwrap();
+
+    // Act
+    let result = fixture.mirror_for(&cut, Duration::from_millis(50));
+
+    // Assert: the joint admission is charged, retryable and bounded by the
+    // original deadline; the caller does not observe a success-shaped fallback.
+    assert!(
+        matches!(
+            result,
+            Err(MidgeError::Timeout(_) | MidgeError::ResourceLimit(_))
+        ),
+        "{result:?}"
+    );
+    assert!(memory.used() >= charged);
+    assert!(fixture.lock.pending_captures() > 0);
+    drop(occupied);
+    cut.mark_committed();
+    drop(cut);
+    drop(selected);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+    adapter_admission::wait_for_charge(&memory, 0, &deadline);
 }
 
 #[test]
@@ -920,7 +1032,7 @@ fn should_retain_remaining_terminal_witnesses_when_a_selected_cut_clears_only_so
 
     // Assert: shared witness credit never spends the private body/decoder
     // floor or escapes its parent pool, even with several source callbacks.
-    assert!(retained.memory_reservation().bytes() >= encoded * 8 + 4096);
+    assert!(retained.memory_reservation().bytes() >= encoded * 4 + 4096);
     assert!(root.used() >= memory.used());
     assert!(root.peak() <= limit);
     assert_eq!(fixture.lock.pending_captures(), 0);

@@ -146,6 +146,48 @@ fn cloud_publish_result_pending() -> MidgeResult<(
 }
 
 #[test]
+fn should_publish_flush_metadata_while_foreground_memory_holds_the_root_ancestor() -> MidgeResult<()>
+{
+    // Arrange: accepted immutable bytes leave the foreground ancestor full,
+    // but the engine reserves a separate root-level flush allowance.
+    let (mut event_loop, flush_id, publish, response) = cloud_publish_result_pending()?;
+    let config = tempfile::tempdir()?;
+    let options = crate::OpenOptions::cloud_simulated(config.path().join("cache"), "shared", "")
+        .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
+        .build()?;
+    let memory = crate::runtime::memory::EngineMemory::new(&options);
+    let held = memory
+        .foreground
+        .reserve(memory.foreground.limit(), "retained immutable memtables")?;
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(memory.compaction.clone());
+    event_loop.state.memory = Some(memory);
+
+    // Act
+    event_loop.handle_flush_worker_result(publish);
+
+    // Assert: flush metadata admission does not wait on the foreground pool
+    // that its own immutable data keeps occupied.
+    assert!(
+        event_loop.pipeline.pending_flush_mirrors.is_empty(),
+        "flush metadata capture was parked behind foreground memory"
+    );
+    while event_loop.actors.flush_actor.is_inflight() {
+        let result = recv_flush_result(&event_loop);
+        event_loop.handle_flush_worker_result(result);
+    }
+    assert!(event_loop.state.immutable_flush_by_id(flush_id).is_none());
+    assert!(matches!(
+        response.try_recv(),
+        Ok(crate::runtime::RuntimeResponse::Ok { .. })
+    ));
+    drop(held);
+    Ok(())
+}
+
+#[test]
 fn should_not_rewrite_committed_flush_metadata_when_capture_cannot_fit() -> MidgeResult<()> {
     // Arrange: the physical output and local manifest commit succeed, but the
     // first metadata copy cannot admit its capture workspace.

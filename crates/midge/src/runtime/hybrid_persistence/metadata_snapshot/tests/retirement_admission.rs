@@ -70,7 +70,7 @@ fn initial_charge(generation: &CloudMetadataGeneration) -> usize {
         .iter()
         .map(|object| usize::try_from(object.len).unwrap())
         .sum::<usize>()
-        * 16
+        * 4
         + 4096
 }
 
@@ -81,6 +81,57 @@ fn assert_released(root: &ResourceBudget, child: &ResourceBudget) {
     }
     assert_eq!(child.used(), 0);
     assert_eq!(root.used(), 0);
+}
+
+#[test]
+fn should_admit_long_bound_retirement_authority_at_32_mib() {
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange
+        let fixture = Fixture::new();
+        let mut manifest = Manifest::default();
+        for sequence in 1..=51 {
+            manifest
+                .files
+                .push(cntryl_midge_durability::metadata::FileMeta {
+                    name: cntryl_midge_core::cloud_layout::file_name(0, 0, sequence),
+                    level: 0,
+                    size_bytes: 15_000,
+                    content_crc32c: Some(1),
+                    cf_id: 0,
+                    sst_seq: sequence,
+                    smallest_key: Some(vec![b'a'; 4092]),
+                    largest_key: Some(vec![b'z'; 4092]),
+                    smallest_seq: Some(sequence),
+                    largest_seq: Some(sequence),
+                    key_bounds_complete: true,
+                    ..cntryl_midge_durability::metadata::FileMeta::default()
+                });
+        }
+        let bytes = cntryl_midge_durability::metadata::codec::encode(
+            cntryl_midge_durability::metadata::codec::MANIFEST,
+            &manifest,
+        )
+        .unwrap();
+        let generation = publish_raw_snapshot(&fixture, &bytes);
+        let limit = 6_710_886;
+        let root = ResourceBudget::new(limit);
+        let child = root.child(limit);
+        let reader = snapshot(&fixture, child.clone());
+
+        // Act
+        let authority = reader
+            .committed_retirement_authority_within(&OperationDeadline::from_budget(
+                Duration::from_secs(5),
+            ))
+            .unwrap();
+
+        // Assert
+        assert_eq!(authority.manifest.files.len(), 51);
+        assert!(child.used() <= child.limit());
+        drop(authority);
+        assert_released(&root, &child);
+        assert!(generation.objects.iter().all(|object| object.len > 0));
+    });
 }
 
 #[test]

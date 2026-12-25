@@ -19,6 +19,14 @@ pub(super) fn decoded_workspace_bound(
     workspace::decoded_workspace_bound(bytes, deadline)
 }
 
+pub(super) fn decoded_format_10_workspace_bound<'a>(
+    base: &[u8],
+    segments: impl IntoIterator<Item = &'a [u8]>,
+    deadline: &cntryl_midge_core::common::OperationDeadline,
+) -> MidgeResult<IntentDecodeWorkspace> {
+    workspace::decoded_format_10_workspace_bound(base, segments, deadline)
+}
+
 #[derive(Serialize, Deserialize)]
 struct IntentEdit {
     sequence: u64,
