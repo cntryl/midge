@@ -23,8 +23,9 @@ impl FlushPublicationAccounting {
         }
     }
 
-    /// Call only when `submit_publish` accepted this exact immutable.
-    /// False reports incomplete telemetry; it does not reject engine work.
+    /// Call when `submit_publish` or a post-commit mirror retry accepted this
+    /// exact immutable. False reports incomplete telemetry; it does not reject
+    /// engine work.
     pub(crate) fn accept_attempt(&mut self, started: Instant) -> bool {
         self.started.get_or_insert(started);
         self.attempt_started.replace(started).is_none()

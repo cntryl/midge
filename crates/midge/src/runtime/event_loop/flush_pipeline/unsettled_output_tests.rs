@@ -37,6 +37,10 @@ fn retry_flush(event_loop: &mut EventLoop) {
     event_loop.state.make_immutable_flush_retry_due(0);
     event_loop.schedule_next_flush_worker();
     event_loop.drain_inline_flush_worker();
+    while event_loop.actors.flush_actor.is_inflight() {
+        let result = recv_flush_result(event_loop);
+        event_loop.handle_flush_worker_result(result);
+    }
 }
 
 /// Runs `compact_all` to its answer.
@@ -84,6 +88,162 @@ fn levels(event_loop: &EventLoop) -> Vec<u32> {
 fn is_settled(event_loop: &EventLoop) -> bool {
     let family = event_loop.state.get_cf(0).unwrap();
     family.immutable_flushes.is_empty()
+}
+
+fn cloud_publish_result_pending() -> MidgeResult<(
+    EventLoop,
+    u64,
+    FlushWorkerResult,
+    crossbeam::channel::Receiver<RuntimeResponse>,
+)> {
+    let mut event_loop = crate::runtime::event_loop::tests::create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let remote_reads = std::sync::Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
+        std::sync::Arc::clone(&event_loop.state.fs),
+        event_loop
+            .actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .unwrap()
+            .remote_sst_backend(),
+        Duration::from_secs(5),
+    ));
+    event_loop.authority.read_resources = Some(std::sync::Arc::new(
+        crate::runtime::read_resources::ReadResources::new(
+            remote_reads,
+            std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
+            1024 * 1024,
+            cntryl_midge_table::sst::cache::CachePolicyType::Lru,
+        ),
+    ));
+    event_loop.prefetch_flush_sst_names_if_due();
+    event_loop.pipeline.inline_flush_worker = false;
+    event_loop.state.sequence = 1;
+    event_loop
+        .state
+        .get_cf(0)
+        .expect("family")
+        .memtable
+        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
+    let flush_id = event_loop.freeze_active_memtable(0)?.expect("frozen");
+    let response = event_loop.routing.router.register(77_1399, "FlushMemtable");
+    event_loop.publication.flush_barrier_waiters.insert(
+        0,
+        vec![crate::runtime::event_loop::flush::FlushBarrierWaiter {
+            request_id: 77_1399,
+            frontier: 1,
+        }],
+    );
+    event_loop.schedule_next_flush_worker();
+    let build = recv_flush_result(&event_loop);
+    assert!(matches!(build, FlushWorkerResult::Build(_)));
+    event_loop.handle_flush_worker_result(build);
+    let publish = recv_flush_result(&event_loop);
+    assert!(matches!(publish, FlushWorkerResult::Publish(_)));
+    Ok((event_loop, flush_id, publish, response))
+}
+
+#[test]
+fn should_not_rewrite_committed_flush_metadata_when_capture_cannot_fit() -> MidgeResult<()> {
+    // Arrange: the physical output and local manifest commit succeed, but the
+    // first metadata copy cannot admit its capture workspace.
+    let (mut event_loop, flush_id, publish, response) = cloud_publish_result_pending()?;
+    let small =
+        cntryl_midge_core::common::resource_budget::ResourceBudget::new(1).with_contention_errors();
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(small);
+
+    event_loop.handle_flush_worker_result(publish);
+    let first = response.try_recv();
+    let remaining = event_loop
+        .state
+        .immutable_flush_by_id(flush_id)
+        .map(|(_, flush)| (flush.phase, flush.failures));
+    assert!(
+        matches!(
+            first,
+            Ok(crate::runtime::RuntimeResponse::Error {
+                error: crate::MidgeError::ResourceLimit(_),
+                ..
+            })
+        ),
+        "unexpected first response: {first:?}, pending={}, phase={:?}, failures={:?}",
+        event_loop.pipeline.pending_flush_mirrors.len(),
+        remaining.map(|(phase, _)| phase),
+        remaining.map(|(_, failures)| failures)
+    );
+    let intent_path = event_loop
+        .state
+        .db_path
+        .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
+    let intent_bytes = std::fs::read(&intent_path)?;
+    let manifest = event_loop.state.manifest.clone();
+    let publishes = event_loop.state.flush_metrics.publish_count;
+    let (_, flush) = event_loop.state.immutable_flush_by_id(flush_id).unwrap();
+    assert!(flush.built.is_some());
+    assert!(event_loop
+        .state
+        .manifest_has_file(flush.sst_name.as_ref().unwrap()));
+
+    // Act: repeated post-commit admission failures must retry the metadata
+    // copy, not rebuild or recommit the same flush.
+    for _ in 0..3 {
+        retry_flush(&mut event_loop);
+    }
+
+    // Assert: the durable bodies and publication count are retry-stable.
+    assert_eq!(std::fs::read(&intent_path)?, intent_bytes);
+    assert_eq!(event_loop.state.manifest.files.len(), manifest.files.len());
+    assert!(event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .zip(&manifest.files)
+        .all(|(actual, expected)| actual.same_identity(expected)));
+    assert_eq!(
+        event_loop.state.manifest.next_sst_seqs,
+        manifest.next_sst_seqs
+    );
+    assert_eq!(
+        event_loop.state.manifest.flush_frontiers(),
+        manifest.flush_frontiers()
+    );
+    assert_eq!(event_loop.state.flush_metrics.publish_count, publishes);
+
+    // Act: give the same captured operation enough memory.
+    let admitted =
+        cntryl_midge_core::common::resource_budget::ResourceBudget::new(64 * 1024 * 1024);
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(admitted);
+    event_loop.state.fence_metadata_until_reloaded();
+    retry_flush(&mut event_loop);
+
+    // Assert: the exact output settles without another physical publication.
+    assert!(is_settled(&event_loop));
+    assert_eq!(event_loop.state.flush_metrics.publish_count, publishes);
+    let snapshot = event_loop.create_read_snapshot(0).expect("read snapshot");
+    assert_eq!(
+        snapshot.get(b"key", 1)?.as_deref(),
+        Some(b"value".as_slice())
+    );
+    let name = event_loop.state.manifest.files[0].name.clone();
+    let db_path = event_loop.state.db_path.clone();
+    drop(event_loop);
+    let reopened = crate::runtime::RuntimeState::try_new(
+        &db_path,
+        false,
+        cntryl_midge_durability::RecoveryPolicy::Strict,
+    )?;
+    assert!(reopened.manifest_has_file(&name));
+    assert!(reopened.intent_log.is_empty());
+    Ok(())
 }
 
 #[test]

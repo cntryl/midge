@@ -311,13 +311,33 @@ impl EventLoop {
         )
     }
 
-    fn submit_flush_mirror_phase(
+    pub(super) fn submit_flush_mirror_phase(
         &mut self,
         delta: FlushPublicationDelta,
         reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
         phase: FlushMirrorPhase,
         deadline: cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        {
+            let Some((cf_id, flush)) = self
+                .state
+                .immutable_flush_by_id_mut(delta.identity.flush_id)
+            else {
+                return Err(cntryl_midge_core::common::MidgeError::Fenced(format!(
+                    "flush {} lost immutable ownership before metadata mirror",
+                    delta.identity.flush_id
+                )));
+            };
+            if cf_id != delta.identity.cf_id
+                || flush.writer_epoch != delta.identity.writer_epoch
+                || flush.sequence != delta.identity.sequence
+            {
+                return Err(cntryl_midge_core::common::MidgeError::Fenced(
+                    "flush metadata mirror identity changed".into(),
+                ));
+            }
+            flush.mirror_phase = Some(phase);
+        }
         let task = FlushMirrorTask {
             phase,
             delta,

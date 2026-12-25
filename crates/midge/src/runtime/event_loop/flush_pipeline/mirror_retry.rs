@@ -41,6 +41,7 @@ impl EventLoop {
         &mut self,
         mut task: FlushMirrorTask,
     ) -> MidgeResult<()> {
+        self.state.sync_metadata_with_journal()?;
         DeadlineScope::new(task.deadline).check("flush metadata capture admission")?;
         if !self.pipeline.inline_flush_worker
             && self
@@ -67,10 +68,22 @@ impl EventLoop {
                     let id = task.delta.identity.flush_id;
                     // A physical Publish completion is consumed once, so an
                     // owner can retain at most one unadmitted mirror task.
-                    if !self
+                    // A post-commit retry can have no actor owner because the
+                    // immutable records its exact remaining mirror phase.
+                    let registered =
+                        self.state
+                            .immutable_flush_by_id(id)
+                            .is_some_and(|(cf_id, flush)| {
+                                cf_id == task.delta.identity.cf_id
+                                    && flush.writer_epoch == task.delta.identity.writer_epoch
+                                    && flush.sequence == task.delta.identity.sequence
+                                    && flush.mirror_phase == Some(task.phase)
+                            });
+                    if (!self
                         .actors
                         .flush_actor
                         .owns_pipeline(task.delta.identity.cf_id, id)
+                        && !registered)
                         || self
                             .pipeline
                             .pending_flush_mirrors
