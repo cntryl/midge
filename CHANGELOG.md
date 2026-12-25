@@ -9,6 +9,22 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-25
+
+### Fixed
+
+- Cloud flush and compaction metadata publication now use bounded raw capture,
+  exact FORMAT 9/10 typed preflight, retained captured bodies and exact delta
+  admission. Flushes can release their memtables at 32 MiB, startup compaction
+  and cloud WAL retirement no longer apply obsolete 16x body admission, and
+  full metadata checkpoints no longer allocate an uncharged second snapshot
+  (#1402).
+
+### Rollback
+
+- Rollback to 0.11.6 is supported. Both versions use the same database format
+  and durability rules.
+
 ## [0.11.6] - 2026-12-25
 
 ### Fixed
@@ -1359,7 +1375,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.6...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.7...HEAD
+[0.11.7]: https://github.com/cntryl/midge/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/cntryl/midge/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/cntryl/midge/compare/v0.11.4...v0.11.5
 [0.10.0]: https://github.com/cntryl/midge/compare/v0.9.0...v0.10.0
