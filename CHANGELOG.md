@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-12-25
+
+### Fixed
+
+- A cloud flush that already committed locally now retries only its metadata
+  mirror. Repeated capture refusals no longer rewrite the publication intent or
+  grow the metadata body, and the retained flush recovers after metadata memory
+  becomes available (#1399).
+
+### Rollback
+
+- Rollback to 0.11.5 is supported. Both versions use the same database format
+  and durability rules.
+
 ## [0.11.5] - 2026-12-24
 
 ### Fixed
@@ -1345,7 +1359,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.5...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.6...HEAD
+[0.11.6]: https://github.com/cntryl/midge/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/cntryl/midge/compare/v0.11.4...v0.11.5
 [0.10.0]: https://github.com/cntryl/midge/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/cntryl/midge/compare/v0.8.0...v0.9.0
