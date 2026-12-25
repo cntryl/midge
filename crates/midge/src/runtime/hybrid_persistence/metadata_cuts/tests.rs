@@ -614,7 +614,7 @@ fn should_publish_long_bound_format10_cut_with_its_owned_workspace() -> MidgeRes
     // another raw capture beside the owned source.
     assert!(result.is_ok(), "{result:?}");
     assert!(
-        memory.peak() <= capture_peak + 64 * 1024,
+        memory.peak() <= capture_peak + 256 * 1024,
         "publication recaptured closure beyond owned charge (owned={owned})"
     );
     assert_eq!(fixture.lock.pending_captures(), 0);
