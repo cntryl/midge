@@ -129,7 +129,7 @@ fn should_clear_cloud_flush_pressure_when_retired_generations_are_unpinned() {
 }
 
 #[test]
-fn should_reopen_and_compact_long_bound_cloud_metadata_at_32_mib() {
+fn should_recover_long_bound_cloud_metadata_at_32_mib() {
     // Arrange: twelve legal files with long bounds produce the same encoded
     // metadata scale as 51 of the Schedule workload's 4 KiB-key files.
     const FILES: usize = 12;

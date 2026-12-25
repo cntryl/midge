@@ -178,7 +178,7 @@ fn should_cover_nested_journal_shapes_when_every_owned_edit_variant_is_decoded()
 }
 
 #[test]
-fn should_cover_format10_base_and_selected_edit_workspace() {
+fn should_cover_format10_selected_edit_workspace() {
     // Arrange
     let snapshot = super::super::encode(super::super::MANIFEST, &populated_manifest()).unwrap();
     let edit = ManifestEdit::AddSst(file(100, 0));
