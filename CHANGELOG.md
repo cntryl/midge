@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-25
+
+### Fixed
+
+- SST scans and compaction now retain only a compact block-handle plan instead
+  of every overlapping file's full sparse index. Cold scans can read at 32 MiB
+  after restart, point readers keep their accelerators, borrowed indexes are
+  not cached, and corruption is still rejected during budgeted open (#1405).
+
+### Rollback
+
+- Rollback to 0.11.7 is supported. Both versions use the same database format
+  and durability rules.
+
 ## [0.11.7] - 2026-12-25
 
 ### Fixed
@@ -1375,7 +1389,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.7...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.8...HEAD
+[0.11.8]: https://github.com/cntryl/midge/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/cntryl/midge/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/cntryl/midge/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/cntryl/midge/compare/v0.11.4...v0.11.5
