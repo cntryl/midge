@@ -61,13 +61,16 @@ fn should_not_cache_an_index_when_its_lease_borrows_engine_memory() -> MidgeResu
         Some(overflow),
         Arc::downgrade(&idle),
     );
-    let reader = SstFileIo::open_for_compaction(
+    let reader = SstFileIo::open_for_read(
         "metadata.sst",
         cntryl_midge_core::io::real::test_root(directory.path()),
         memory,
     )?;
     let base = root.used();
     assert!(reader.index_entries.load_full().is_none());
+    assert!(reader.trie_reader.is_none());
+    assert!(reader.block_bloom_filter.is_none());
+    assert!(reader.range_tombstone_index.is_none());
 
     // Act
     let index = reader.index_entries()?;

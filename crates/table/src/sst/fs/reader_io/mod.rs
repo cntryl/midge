@@ -1038,8 +1038,9 @@ impl SstFileIo {
             .map_err(FsError::into_midge)?
             .unwrap_or(fs);
         let mut reader = Self::new(path_str, fs);
-        reader.load_metadata(true)?;
+        reader.load_metadata()?;
         let _ = reader.index_entries()?;
+        reader.load_accelerators()?;
         Ok(reader)
     }
 
@@ -1128,7 +1129,13 @@ impl SstFileIo {
             "SST reader",
         )?);
         reader.metadata_budget = Some(budget);
-        reader.load_metadata(load_accelerators)?;
+        reader.load_metadata()?;
+        if load_accelerators {
+            let _index = reader.index_entries()?;
+            if reader.index_entries.load_full().is_some() {
+                reader.load_accelerators()?;
+            }
+        }
         Ok(reader)
     }
 

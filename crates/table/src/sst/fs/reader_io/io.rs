@@ -134,7 +134,7 @@ impl SstFileIo {
         Ok(())
     }
 
-    pub(super) fn load_metadata(&mut self, load_accelerators: bool) -> MidgeResult<()> {
+    pub(super) fn load_metadata(&mut self) -> MidgeResult<()> {
         // Open file in read-only mode
         // Get file size
         let metadata = self.fs.metadata(&self.path).map_err(FsError::into_midge)?;
@@ -185,15 +185,16 @@ impl SstFileIo {
         // Correct reads need the bounds, the range tombstones and the index.
         self.load_sst_metadata()?;
         drop(self.ephemeral_index_entries_from(None)?);
-        // The rest only makes them faster, and is left out when the memory
-        // for file metadata has no room for it.
-        if load_accelerators {
-            self.load_trie()?;
-            self.load_block_bloom()?;
-            self.index_range_tombstones()?;
-        }
         self.settle_metadata();
 
+        Ok(())
+    }
+
+    pub(super) fn load_accelerators(&mut self) -> MidgeResult<()> {
+        self.load_trie()?;
+        self.load_block_bloom()?;
+        self.index_range_tombstones()?;
+        self.settle_metadata();
         Ok(())
     }
 
