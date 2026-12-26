@@ -12,8 +12,9 @@ The initial clean `main` baseline for this walk was
 `e65874fb3eec6d92a7ce4fb4b91df1a185f4665c`. The buffered-read slice merged as
 `dee40d43312f02cddbbfeb72936fe282c2ee1b37`. The TTL-helper slice merged as
 `65bee91dfddb61bb35ddfb5b80ac644c3157d86f`. The rate-reader slice merged as
-`d84e7891d1d7f9852558e4866da7720ffb5cf1f8`, the current base for this rolling
-crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
+`d84e7891d1d7f9852558e4866da7720ffb5cf1f8`. The filesystem-location slice
+merged as `e28f4aef77f9800a7d054b26720d57ea3b2ce477`, the current base for this
+rolling crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
 source trees contain 672 Rust files in total, including
 test-only modules and support files; this raw count is not a production-module
 count.
@@ -27,7 +28,7 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, and `common/write_rate.rs` complete for their named scenarios; other core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: direct slices for `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, and `common/write_rate.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`; other core modules pending |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
@@ -136,6 +137,32 @@ result scope, and any unqualified consumer boundary.
 - Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 267 passed.
 - `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,474 compliant, 0 violations.
+
+## Mapped existing coverage: core telemetry
+
+| Production owner | Contract and consumers | Existing behavioral tests | Disposition and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/telemetry/recovery_progress.rs` (`WorkProgress`, `RecoveryReadObserver`, `observe_reads`) | PROG-1/PROG-2: only successful bounded work for the active caller earns progress; pending or failed I/O earns none. | `crates/midge/src/runtime/recovery_progress_tests.rs`: actual remote WAL replay, authoritative SST inventory, held/failed first I/O, journal replay, and caller-scope isolation; `crates/midge/src/runtime/cloud_startup/cloud_recovery/tests.rs::should_not_report_recovery_progress_when_salvage_retains_local_sst_after_failed_probe`. | Existing production-path evidence passed: 5 + 1. The WorkProgress quantum values and 500 ms partial-report timing are not separately asserted; those batching details are outside the catalog completion contract. |
+| `crates/core/src/telemetry/propagation.rs` (`CallerSpan`, `CommitLinks`), `names.rs` (`StallReason`, metric strings), and `otel.rs` (instrument declarations) | OTel spans and metrics preserve caller relationships, bounded link retention, stable reason values, and host-owned meter behavior. | `crates/midge/tests/otel.rs`: 22 feature-gated tests, including links, deferred upload, retry/requeue, segment and retained-link bounds, concurrent seals, failure/no-op commits, filtered subscribers, metric names, and stall reason values. | Existing OTel production-path evidence passed: 22. The zero-sized no-otel CallerSpan behavior and every metric constant are not independently asserted. |
+| `crates/core/src/telemetry/{capture.rs,config.rs,metrics.rs,mod.rs,spans.rs}` | Subscriber capture, configuration, metrics recording, global initialization, and error-span handling. | Core all-features unit tests under `telemetry::`, plus Midge OTel integration above. | Existing core unit evidence passed: 16. No new test was needed for this mapped slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** chose recovery progress and OTel propagation because those
+  core modules had no local test module but carried PROG and caller-link rules.
+- **Test design:** selected existing production-path suites that cover successful
+  and failed work, caller ownership, bounded links, retries, and concurrency.
+- **Result interpretation:** mapped the active regression suites to these owners;
+  recorded batching and disabled-feature limits explicitly.
+- **Closure:** accepted existing evidence for the named contracts without adding
+  redundant core-local tests.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge --lib recovery_progress_tests` — 5 passed.
+- `cargo test --locked -p cntryl-midge --lib should_not_report_recovery_progress_when_salvage_retains_local_sst_after_failed_probe` — 1 passed.
+- `cargo test --locked -p cntryl-midge --features otel --test otel` — 22 passed.
+- `cargo test --locked -p cntryl-midge-core --all-features --lib telemetry::` — 16 passed.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
