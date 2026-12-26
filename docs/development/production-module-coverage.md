@@ -18,8 +18,10 @@ rolling crosswalk before the telemetry map; that map merged as
 `4d01161feb71408b59fbfee6d3f84a377558abe2`. The concurrent resource-budget
 slice merged as `0ca34bff52b039ae68c12d57ad765bec4dfa2879`, the current base for
 this crosswalk. The durable whole-file helper slice merged as
-`25a1dc0001f081568d840dfdc10673dc95bba9c3`, the base for the current WAL
-receipt slice. `cargo test --locked --workspace` passed on `e65874fb`. The five
+`25a1dc0001f081568d840dfdc10673dc95bba9c3`. The WAL append/footer receipt
+slice merged as `7fa119871b3c48bbe1ecb7ee7cb0ba7ef5250454`, the base for the
+current writer-effect slice. `cargo test --locked --workspace` passed on
+`e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
 
@@ -33,7 +35,7 @@ result scope, and any unqualified consumer boundary.
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
-| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Partial: WAL append/footer receipt completion is covered below; remaining durability leaves are pending. |
+| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion and the writer-effect helper; remaining scenario classes continue to be qualified. |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
@@ -272,6 +274,41 @@ modules are listed with their owning production modules above.
 - `cargo test --locked -p cntryl-midge --features otel --test otel` — 22 passed.
 - `cargo test --locked -p cntryl-midge-core --all-features --lib telemetry::` — 16 passed.
 
+### Durability leaf-module crosswalk
+
+The all-features durability unit suite passed 831 tests at this crosswalk
+point. Rows list production source modules; test-only helpers and feature-gated
+probes are called out afterward so they are not counted as production leaves.
+
+| Production modules | Contract surface | Existing behavioral evidence and disposition |
+| --- | --- | --- |
+| `crates/durability/src/lib.rs`, `lease/mod.rs`, `metadata/mod.rs`, `wal/mod.rs`, `wal/fs/mod.rs`, `wal/format/mod.rs` | Crate recovery policy, subsystem wiring, re-exports, WAL name/key format, and ownership boundaries. | WAL module tests cover canonical local/cloud segment paths and ordering; subsystem behavior is exercised by the owning suites below. Re-export-only declarations need no separate state test. |
+| `lease/clock.rs`, `lease/traits.rs`, `lease/handoff.rs` | Lease time, typed acquisition and authority errors, epoch validation, minimum-epoch acquisition, and handoff contracts. | `lease::traits` tests cover acquisition, validity, checksums, and stop notification; filesystem/cloud handoff suites exercise production stores. |
+| `lease/cloud.rs`, `lease/cloud/provider.rs`, `lease/cloud/metadata_pointer.rs`, `lease/cloud/handoff.rs` | Provider lease CAS, ambiguous write readback, epoch fencing, authority marker and metadata-pointer transitions, renewal, startup deadlines, and cloud handoff. | `lease::cloud::tests` plus nested `metadata_pointer`, `concurrent_renewal`, renewal-budget, deadline, and handoff tests cover retry, ownership races, exact readback, and stale-epoch refusal. Native provider behavior remains qualified by separate storage/Midge suites. |
+| `lease/filesystem.rs`, `lease/fs_leader_store.rs`, `lease/fs_leader_store/handoff.rs` | Durable local lease records, held native lock ownership, takeover and handoff, and cleanup across interrupted local state transitions. | `lease::filesystem::tests`, `lease::fs_leader_store::tests`, nested `group_tests`, `handoff`, and lock-init tests exercise the real filesystem-backed paths, stale records, lock contention, interrupted writes, and recovery. |
+| `lease/heartbeat.rs`, `lease/scoped_leader_store.rs`, `lease/writer_effect_groups.rs` | Monotonic expiry, renewal races, scoped deadlines around leader-store I/O, and counted writer-effect roots/jobs under a continuously held native fence. | Heartbeat snapshot/expiry tests and `writer_effect_groups::tests` cover renewal, fencing, release, admission, transition ordering, and job lifetime. `scoped_leader_store.rs` has no direct local test module; startup and writer-group consumers exercise selected deadline and fencing behavior. |
+| `metadata/accounted_fs.rs`, `metadata/accounting.rs` | Filesystem I/O ownership, issued/retained byte accounting, transfer conservation, bounded owner diagnostics, and late failed-payload cleanup. | `metadata::accounting::tests` and its `bounded`, `fs_oracle`, `fs_tests`, `integrity`, and `late_failed_payload` modules exercise real MockFs and accounting paths. `accounted_fs.rs` is covered through these wrappers and production metadata consumers. |
+| `metadata/codec.rs`, `metadata/codec/framing.rs`, `metadata/codec/manifest_workspace.rs`, `metadata/codec/workspace.rs` | Stable metadata wire tags, bounded framing and decode, workspace reconstruction, and manifest compatibility. | `metadata::codec::tests` and `metadata::codec::manifest_workspace::tests` cover valid round trips, malformed lengths/tags, bounds, and complete manifest workspace reconstruction. |
+| `metadata/files.rs`, `metadata/format.rs`, `metadata/key_bounds.rs` | Canonical persisted filenames, format-marker creation/validation, and safe encoded key bounds. | Direct `files`, `format`, and `key_bounds` tests cover canonical and malformed names, marker compatibility, and key-bound parsing; manifest and recovery tests exercise these contracts at persisted-file boundaries. |
+| `metadata/cloud_manifest.rs`, `metadata/frontiers.rs` | Cloud manifest projection and per-family durable/visible frontier invariants. | Frontier module tests cover monotone and family-scoped movement; cloud manifest behavior is exercised by lease publication, Midge cloud recovery, and manifest-store consumers. The cloud projection has no separate direct test module. |
+| `metadata/intent.rs`, `metadata/intent_persistence.rs`, `metadata/intent_persistence/edits.rs`, `metadata/intent_persistence/edits/workspace.rs`, `metadata/intent_persistence/edits/workspace/append.rs` | Intent identities and state transitions, durable intent-log append, workspace staging, validation, rollback, and replay of interrupted edits. | Intent and intent-persistence unit suites, nested workspace tests, and `local_authority` tests cover successful and rejected transitions, crash boundaries, file identity, and recovery after interrupted append/publication. |
+| `metadata/journal.rs`, `metadata/journal/publication.rs`, `metadata/journal/recovery.rs`, `metadata/journal/replay.rs` | Manifest-edit envelopes, journal sequence and checksums, durable append markers, replay, salvage, and torn-tail handling. | `metadata::journal::tests` and nested torn-page cases cover clean replay, truncation, corrupt versus torn records, sync failure, and page-loss schedules. Publication/recovery/replay helpers run through the actual journal entry point. |
+| `metadata/local_authority.rs`, `metadata/manifest.rs`, `metadata/manifest/moves.rs`, `metadata/manifest/transitions.rs` | Selected local metadata head, manifest edits, SST identity and move/retirement rules, and candidate validation before publication. | `metadata::local_authority::tests`, `metadata::manifest::tests`, `moves::tests`, and delete tests cover stale authority, replay, edit ordering, identity conservation, move coverage, and refusal without retirement. `transitions.rs` is exercised through manifest apply/recovery suites. |
+| `metadata/persistence.rs`, `metadata/store.rs` | Snapshot/journal checkpoint selection, strict versus salvage open, serialized append/checkpoint ordering, and preservation of deferred edits across concurrent save. | Persistence and store tests cover load/reopen, stale checkpoints, failures before/after rename, concurrent append/checkpoint schedules, authority loss, and recoverable journal prefixes. Midge recovery suites exercise these public production paths. |
+| `wal/config.rs`, `wal/policy.rs`, `wal/types.rs`, `wal/traits.rs`, `wal/sequence.rs`, `wal/sequenced.rs`, `wal/replay.rs` | Batching limits and durability policy, WAL record shape and TTL, writer contracts, sequence monotonicity, sequenced submissions, and replay boundaries. | WAL types, sequence, sequenced, and replay tests cover wire operation kinds, invalid values, TTL records, monotone sequence assignment, submission ordering, and replay outcomes; writer and Midge consumer suites cover policy integration. |
+| `wal/encoding.rs`, `wal/frame.rs`, `wal/format/segment.rs`, `wal/format/link.rs` | Record and transaction encoding, frame length/CRC, segment header/footer and digest, chain links, and bounded decoding. | Encoding, frame, segment, and link suites cover round trips, malformed/oversized frames, checksums, transaction batches, footer facts, and broken chain identities; `wal_encoding_allocations.rs` supplies test-only allocation evidence. |
+| `wal/fs/factory_io.rs`, `wal/fs/writer_io.rs`, `wal/fs/writer_io/sequenced.rs`, `wal/fs/writer_runner.rs` | Filesystem writer lifecycle, queued append/sync ordering, writer-ticket admission, error/unknown-outcome classification, rollback, shutdown, and worker failure. | Factory, writer-I/O, sequenced-submission, writer-group, and writer-runner tests exercise queue order, held workers, retries, typed failure paths, durable rollback, panic/exit cleanup, and reopen behavior. |
+| `wal/cloud_segment.rs`, `wal/cloud_catalog.rs`, `wal/cloud_catalog/allocation.rs`, `wal/publish.rs` | Sealed-byte validation and persisted facts, catalog identity/chain and next-ID allocation, upload acknowledgement state, and contiguous publication prefix. | Cloud-segment, catalog, allocation, and publish suites cover malformed/empty segments, transaction sequence summaries, allocation exhaustion, stale/conflicting entries, out-of-order uploads, withdrawal, and contiguous-prefix decisions. Midge cloud recovery and publication suites cover storage consumers. |
+| `wal/ledger.rs`, `wal/ledger_store.rs` | Durable local WAL anchor, reservation/open/seal transitions, retirement and salvage floors, serialized ledger persistence, and checksum/integrity. | Ledger and ledger-store suites cover valid state transitions, unreachable snapshots, malformed edits, sequence/family frontier preservation, partial persistence, and reopen. |
+| `wal/planner.rs`, `wal/recovery.rs`, `wal/recovery/streaming.rs`, `wal/recovery/streaming/frame_reader.rs` | Local/cloud catalog reconciliation, replay and salvage planning, streaming reads, corruption classification, writer-epoch fencing, and bounded frame handling. | Planner, recovery, streaming, and frame-reader suites cover gaps, stale epochs, malformed data, truncated tails, salvage decisions, streamed boundaries, and consistent classification across walkers; Midge startup/recovery suites qualify selected filesystem and cloud consumers. |
+| `wal/append_completion.rs`, `wal/footer_completion.rs`, `wal/writer_authority.rs`, `wal/writer_effect.rs` | Pending append/footer receipt settlement, exact footer identity, request authority admission/activation, one-shot physical effects, and whether an error occurred before or after effect start. | Append/footer completion and writer-effect direct backfill slices are documented below. `writer_authority.rs` has no direct module test; writer-group and Midge strict-write/cloud-footer suites cover selected admission and activation consumers. |
+
+`metadata/checkpoint_policy_probe.rs` is only compiled with `internal-testing`
+and is explicitly experimental; no engine publication path calls it.
+`metadata/recovery_progress_fixture.rs`, `wal/recovery/fixture.rs`, nested
+`tests.rs`/`*_tests.rs`, and `crates/durability/tests/wal_encoding_allocations.rs`
+are test fixtures or test-only evidence, not production module leaves.
+
 ## Completed slice: WAL append and footer receipts
 
 | Production owner | Contract and consumers | Behavioral tests | Result and scope |
@@ -303,6 +340,39 @@ modules are listed with their owning production modules above.
 - Failpoints-enabled Midge consumers — 1 passed each: `should_settle_strict_write_when_writer_exits_without_receipt`; `should_service_independent_requests_when_cloud_append_receipt_is_held`; `should_fence_after_cloud_append_completion_reports_unknown_outcome`; `should_cancel_cloud_footer_when_lease_is_lost_after_prefix_sync`; `should_fence_cloud_seal_when_footer_transition_fails_after_async_sync`.
 - `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,488 compliant, 0 violations.
+
+## Completed slice: writer-effect helper
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/durability/src/wal/writer_effect.rs` (`with_writer_effect`) | The authority callback may run a physical effect at most once. A refusal before the effect is distinguishable from authority failure after the effect; a successful authority that skips the callback is rejected. WAL writer, WAL history, metadata store, and Midge recovery use this helper to preserve effect-start classification. | `should_preserve_authority_refusal_without_running_effect`; `should_mark_effect_started_when_authority_fails_after_effect`; `should_run_effect_once_when_authority_invokes_callback_repeatedly`; `should_reject_successful_authority_without_effect_callback`; `should_mark_started_for_none_result_before_authority_failure`. | 5 direct tests passed. No defect found in the named callback, error-classification, and one-shot scenarios. Panic behavior and broader coordinator/runtime interleavings remain outside this slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev selected the direct `with_writer_effect` helper matrix over
+  broader writer-authority admission (0.99 confidence; 0.99 probability).
+- **Test design:** Jev first weakly recommended adding a scenario (0.32
+  confidence); a focused follow-up selected the reachable `T = Option<U>` case
+  (0.81): an effect returning `None` still counts as started before authority
+  fails. The five tests also cover pre-effect refusal, post-effect failure,
+  repeated callback, and skipped callback.
+- **Unchanged baseline:** existing WAL writer-group consumers passed before the
+  patch: 12 durability tests and 3 Midge writer-group tests. There was no direct
+  `writer_effect.rs` test module.
+- **Result interpretation:** all five helper tests passed with production code
+  unchanged. Jev accepted a bounded no-defect interpretation at 0.94; no
+  additional contract scenario was selected (0.03 probability).
+- **Closure:** Jev accepted closure for the five named behaviors (0.91), with
+  panic handling and broader runtime/coordinator schedules explicitly excluded.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-durability --lib wal::writer_effect::tests` — 5 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 831 passed.
+- `cargo test --locked -p cntryl-midge-durability --lib wal::fs::writer_io::tests::writer_groups` — 12 passed before the backfill.
+- `cargo test --locked -p cntryl-midge --lib runtime::actors::wal::tests::writer_groups` — 3 passed before the backfill.
+- `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,493 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
