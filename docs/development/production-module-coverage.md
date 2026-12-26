@@ -25,7 +25,8 @@ current writer-effect slice. The writer-effect slice merged as
 merged as `e5ced35e3f894be5ea18eada10dcf6a330aeb28e`, the base for the current
 cloud-manifest slice. The scoped leader-store release test merged as
 `f4099c67cb657b267e121b780dab9877d3f45c5e`, the current base for the SST trie
-overflow fix. `cargo test --locked --workspace` passed on
+overflow fix. The overflow fix merged as `8ac3b3d5e4e7f1827d8656715909087e02366f80`,
+the current base for the lower-bound seek slice. `cargo test --locked --workspace` passed on
 `e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
@@ -41,7 +42,7 @@ result scope, and any unqualified consumer boundary.
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion, writer-effect helper, writer-authority admission/dispatch, and cloud-manifest version-key validation; remaining scenario classes continue to be qualified. |
-| Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Partial: the SST trie varint-overflow defect in issue #1428 is fixed and locally verified; the full table module crosswalk and remaining scenario classes are still open. |
+| Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Partial: the SST trie varint-overflow defect in issue #1428 is fixed, and a bounded `TrieReader::seek_next` oracle slice found no defect in its named scenarios; the full table module crosswalk and remaining scenario classes are still open. |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
 
@@ -534,6 +535,39 @@ are test fixtures or test-only evidence, not production module leaves.
 - `cargo test --locked -p cntryl-midge-table --all-features --lib` — 627 passed.
 - `cargo clippy --locked -p cntryl-midge-table --all-targets --all-features -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --check` and `git diff --check` — passed; `cntryl-tools validate-tests` — 5,509 compliant, 0 violations.
+
+## Completed slice: SST trie lower-bound seek
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/table/src/sst/trie/reader.rs` (`TrieReader::seek_next`) | Return the block ID for the smallest stored key greater than or equal to a query. The SST block-index consumer checks nearby sparse-index keys and falls back to the full index when the trie result cannot safely bound the search. | `should_seek_next_as_first_stored_key_at_or_after_query` builds and opens a real trie, then compares `seek_next` against a sorted linear oracle. The stored set includes all 125 three-byte keys over `[00, 01, 7f, 80, ff]` plus three selected prefix keys. It checks the empty query and all 2,800 nonempty byte strings of lengths 1–4 over `[00, 01, 02, 7f, 80, fe, ff]`. | No defect found in the enumerated lower-bound scenarios: exact keys, stored-key prefixes, compressed-key divergence, gaps between edge bytes, ancestor sibling backtracking, and exhaustion after the greatest key. Arbitrary key/query bytes and the separate sparse-index consumer integration remain outside this slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev selected a deterministic reference-oracle test over
+  additional hand-picked cases or relying only on consumer fallback coverage
+  (confidence 1.0).
+- **Test design:** Jev selected the bounded oracle design at confidence 1.0.
+  The stored keys were then narrowed to fixed three-byte keys plus selected
+  prefixes so the built trie includes compressed key deltas; the query set
+  includes boundary and gap bytes, empty input, and one byte beyond stored-key
+  length.
+- **Unchanged baseline:** the focused test passed against unchanged production
+  code (1 passed). Source inspection confirms the production consumer validates
+  sparse-index brackets and falls back to a full-index search, but that
+  integration is not newly exercised here.
+- **Result interpretation:** Jev selected bounded no-defect for the enumerated
+  matrix (0.98 confidence; 0.99 probability), with arbitrary byte strings and
+  full SST consumer integration left unqualified.
+- **Closure:** Jev accepted closing the named reader scenarios only (confidence
+  1.0); longer queries and consumer integration remain outside this slice.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-table --all-features --lib sst::trie::reader::tests::should_seek_next_as_first_stored_key_at_or_after_query -- --nocapture` — 1 passed against unchanged production code.
+- `cargo test --locked -p cntryl-midge-table --all-features --lib` — 628 passed.
+- `cargo clippy --locked -p cntryl-midge-table --all-targets --all-features -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check`, `git diff --check`, and `cntryl-tools validate-tests` — passed; 5,510 compliant tests, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class

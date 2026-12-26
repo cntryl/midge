@@ -695,6 +695,65 @@ mod tests {
         assert_eq!(reader.seek_next(b"missing"), None);
     }
 
+    fn all_byte_strings(alphabet: &[u8], max_len: usize) -> Vec<Vec<u8>> {
+        fn append_byte_strings(
+            alphabet: &[u8],
+            max_len: usize,
+            current: &mut Vec<u8>,
+            strings: &mut Vec<Vec<u8>>,
+        ) {
+            if current.len() == max_len {
+                return;
+            }
+            for &byte in alphabet {
+                current.push(byte);
+                strings.push(current.clone());
+                append_byte_strings(alphabet, max_len, current, strings);
+                current.pop();
+            }
+        }
+
+        let mut strings = vec![Vec::new()];
+        append_byte_strings(alphabet, max_len, &mut Vec::new(), &mut strings);
+        strings
+    }
+
+    #[test]
+    fn should_seek_next_as_first_stored_key_at_or_after_query() {
+        // Arrange
+        let key_alphabet = [0x00, 0x01, 0x7f, 0x80, 0xff];
+        let query_alphabet = [0x00, 0x01, 0x02, 0x7f, 0x80, 0xfe, 0xff];
+        let mut keys: Vec<_> = all_byte_strings(&key_alphabet, 3)
+            .into_iter()
+            .filter(|key| key.len() == 3)
+            .collect();
+        keys.extend([vec![0x00], vec![0x00, 0x01], vec![0x80, 0x7f]]);
+        keys.sort();
+        keys.dedup();
+
+        let mut builder = TrieBuilder::new();
+        for (block_id, key) in keys.iter().enumerate() {
+            builder
+                .add_key(key, u32::try_from(block_id).unwrap())
+                .unwrap();
+        }
+        let reader = TrieReader::new(&builder.finish()).unwrap();
+
+        // Act
+        for query in all_byte_strings(&query_alphabet, 4) {
+            let expected = keys
+                .iter()
+                .position(|stored| stored.as_slice() >= query.as_slice())
+                .map(|block_id| u32::try_from(block_id).unwrap());
+            // Assert
+            assert_eq!(
+                reader.seek_next(&query),
+                expected,
+                "seek_next returned the wrong lower bound for {query:?}"
+            );
+        }
+    }
+
     #[test]
     fn should_get_node_count() {
         // Arrange
