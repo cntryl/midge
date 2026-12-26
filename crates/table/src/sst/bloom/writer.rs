@@ -73,6 +73,10 @@ impl BloomWriter {
     /// # Arguments
     /// * `estimated_keys` - Expected number of keys in the SST
     /// * `false_positive_rate` - Target false positive rate (default 0.01 for 1%)
+    ///
+    /// # Panics
+    ///
+    /// Panics if `false_positive_rate` is not finite or is outside `(0, 1]`.
     #[must_use]
     pub fn new(estimated_keys: usize, false_positive_rate: f64) -> Self {
         let num_bits = Self::calculate_bit_size(estimated_keys, false_positive_rate);
@@ -152,13 +156,25 @@ impl BloomWriter {
     }
 
     fn calculate_bit_size(n: usize, p: f64) -> usize {
+        assert!(
+            p.is_finite() && p > 0.0 && p <= 1.0,
+            "Bloom false-positive rate must be finite and in (0, 1]"
+        );
+
         if n == 0 {
             // Keep the empty filter structurally valid. A zero-bit filter
             // makes insert/contains perform modulo zero and can panic.
             return 64;
         }
 
-        Self::rounded_bit_size(n, p)
+        let rounded_bits = Self::rounded_bit_size(n, p);
+        if rounded_bits <= 0.0 {
+            // The valid p=1 boundary rounds to negative zero; keep the filter
+            // structurally valid instead of parsing "-0" as an unsigned size.
+            return 64;
+        }
+
+        rounded_bits
             .to_string()
             .parse::<usize>()
             .unwrap_or(usize::MAX)
@@ -614,6 +630,76 @@ mod tests {
         assert!(size_0 > 0);
         assert!(size_1 > 0);
         assert!(size_0 > size_1); // Lower FPR needs more bits
+    }
+
+    #[test]
+    fn should_use_minimum_size_when_false_positive_target_is_one() {
+        // Arrange
+
+        // Act
+        let size = BloomWriter::calculate_bit_size(100, 1.0);
+
+        // Assert
+        assert_eq!(size, 64);
+    }
+
+    #[test]
+    fn should_reject_invalid_false_positive_targets_before_size_allocation() {
+        // Arrange
+        let invalid_targets = [0.0, -0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // Act
+        let rejected = invalid_targets.map(|target| {
+            std::panic::catch_unwind(|| BloomWriter::calculate_bit_size(1, target)).is_err()
+        });
+
+        // Assert
+        assert_eq!(rejected, [true; 6]);
+    }
+
+    #[test]
+    fn should_reject_invalid_false_positive_target_for_empty_filter() {
+        // Arrange
+        let invalid_targets = [0.0, -0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // Act
+        let rejected = invalid_targets
+            .map(|target| std::panic::catch_unwind(|| BloomWriter::new(0, target)).is_err());
+
+        // Assert
+        assert_eq!(rejected, [true; 6]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Bloom false-positive rate must be finite and in (0, 1]")]
+    fn should_reject_zero_false_positive_target_before_nonempty_allocation() {
+        // Arrange, Act, and Assert
+        let _writer = BloomWriter::new(1, 0.0);
+    }
+
+    #[test]
+    fn should_accept_one_false_positive_target_with_minimum_filter_size() {
+        // Arrange
+        let writer = BloomWriter::new(100, 1.0);
+
+        // Act
+        let size = writer.size_bytes();
+
+        // Assert
+        assert_eq!(size, 8);
+    }
+
+    #[test]
+    fn should_size_smallest_positive_false_positive_target_without_overflow() {
+        // Arrange
+        let smallest_positive_target = f64::from_bits(1);
+
+        // Act
+        let writer = BloomWriter::new(1, smallest_positive_target);
+        let size = writer.size_bytes();
+
+        // Assert
+        assert!((180..210).contains(&size));
     }
 
     #[test]
