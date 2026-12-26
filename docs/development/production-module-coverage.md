@@ -289,7 +289,7 @@ probes are called out afterward so they are not counted as production leaves.
 | `lease/clock.rs`, `lease/traits.rs`, `lease/handoff.rs` | Lease time, typed acquisition and authority errors, epoch validation, minimum-epoch acquisition, and handoff contracts. | `lease::traits` tests cover acquisition, validity, checksums, and stop notification; filesystem/cloud handoff suites exercise production stores. |
 | `lease/cloud.rs`, `lease/cloud/provider.rs`, `lease/cloud/metadata_pointer.rs`, `lease/cloud/handoff.rs` | Provider lease CAS, ambiguous write readback, epoch fencing, authority marker and metadata-pointer transitions, renewal, startup deadlines, and cloud handoff. | `lease::cloud::tests` plus nested `metadata_pointer`, `concurrent_renewal`, renewal-budget, deadline, and handoff tests cover retry, ownership races, exact readback, and stale-epoch refusal. Native provider behavior remains qualified by separate storage/Midge suites. |
 | `lease/filesystem.rs`, `lease/fs_leader_store.rs`, `lease/fs_leader_store/handoff.rs` | Durable local lease records, held native lock ownership, takeover and handoff, and cleanup across interrupted local state transitions. | `lease::filesystem::tests`, `lease::fs_leader_store::tests`, nested `group_tests`, `handoff`, and lock-init tests exercise the real filesystem-backed paths, stale records, lock contention, interrupted writes, and recovery. |
-| `lease/heartbeat.rs`, `lease/scoped_leader_store.rs`, `lease/writer_effect_groups.rs` | Monotonic expiry, renewal races, scoped deadlines around leader-store I/O, and counted writer-effect roots/jobs under a continuously held native fence. | Heartbeat snapshot/expiry tests and `writer_effect_groups::tests` cover renewal, fencing, release, admission, transition ordering, and job lifetime. `scoped_leader_store.rs` has no direct local test module; startup and writer-group consumers exercise selected deadline and fencing behavior. |
+| `lease/heartbeat.rs`, `lease/scoped_leader_store.rs`, `lease/writer_effect_groups.rs` | Monotonic expiry, renewal races, scoped deadlines around leader-store I/O, and counted writer-effect roots/jobs under a continuously held native fence. | Heartbeat snapshot/expiry tests and `writer_effect_groups::tests` cover renewal, fencing, release, admission, transition ordering, and job lifetime. A direct `scoped_leader_store::tests` local-invariant test now covers release forwarding after startup-scope cancellation; startup and writer-group consumers exercise selected deadline and fencing behavior. |
 | `metadata/accounted_fs.rs`, `metadata/accounting.rs` | Filesystem I/O ownership, issued/retained byte accounting, transfer conservation, bounded owner diagnostics, and late failed-payload cleanup. | `metadata::accounting::tests` and its `bounded`, `fs_oracle`, `fs_tests`, `integrity`, and `late_failed_payload` modules exercise real MockFs and accounting paths. `accounted_fs.rs` is covered through these wrappers and production metadata consumers. |
 | `metadata/codec.rs`, `metadata/codec/framing.rs`, `metadata/codec/manifest_workspace.rs`, `metadata/codec/workspace.rs` | Stable metadata wire tags, bounded framing and decode, workspace reconstruction, and manifest compatibility. | `metadata::codec::tests` and `metadata::codec::manifest_workspace::tests` cover valid round trips, malformed lengths/tags, bounds, and complete manifest workspace reconstruction. |
 | `metadata/files.rs`, `metadata/format.rs`, `metadata/key_bounds.rs` | Canonical persisted filenames, format-marker creation/validation, and safe encoded key bounds. | Direct `files`, `format`, and `key_bounds` tests cover canonical and malformed names, marker compatibility, and key-bound parsing; manifest and recovery tests exercise these contracts at persisted-file boundaries. |
@@ -454,6 +454,42 @@ are test fixtures or test-only evidence, not production module leaves.
 - `cargo test --locked -p cntryl-midge --lib runtime::hybrid_persistence::metadata_chain` — 6 passed before the backfill.
 - `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,505 compliant, 0 violations.
+
+## Completed slice: scoped leader-store release cleanup
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/durability/src/lease/scoped_leader_store.rs` (`StartupLeaderStore::release_leadership`) | Startup-scoped authority checks must not gate release cleanup after the startup `DeadlineScope` is canceled. Release must reach the original store with the caller's exact holder and epoch. | `should_forward_release_after_startup_scope_is_cancelled` uses an inner test store that records the release arguments and returns success. | 1 direct local-invariant test passed. No defect found in release forwarding after scope cancellation for the captured holder/epoch. It does not assert a backend lease-state transition; backend release behavior remains covered by its own store suites. `renew_leadership` and `release_leadership_within` are separate entry points outside this test's conclusion. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev initially preferred documenting consumer coverage over a
+  new scoped-store test (0.67 confidence; 0.78 probability). A focused
+  follow-up selected release after startup-scope cancellation as an uncovered
+  cleanup scenario (0.79 confidence; 0.86 probability).
+- **Test design:** the first proposed fixture used `FsLeaderStore`; Jev rated
+  that proposal sound (0.83 confidence; 0.89 probability), but the unchanged
+  focused run showed that filesystem storage inherits the trait's default
+  unsupported release implementation. That was a fixture mismatch, not a
+  product failure. The test was changed to a minimal inner store with an
+  observable release implementation. Jev initially called the corrected test
+  weak; after clarifying that a startup-scope gate would reject before the
+  recorded call, it accepted the test as local-invariant coverage (1.0) and
+  bounded the conclusion to exact-argument release forwarding (0.97).
+- **Result interpretation:** the corrected focused test and full durability
+  suite passed without production changes. Jev selected bounded no-defect at
+  1.0 confidence and probability. The first failed run is excluded from product
+  defect evidence because its backend did not implement release.
+- **Closure:** Jev recommended closing release-after-cancellation only (0.91
+  confidence; 0.94 probability). Renewal, timed release, backend state
+  transitions, and other startup-scope operations remain outside this slice.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib lease::scoped_leader_store::tests` — 1 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 844 passed.
+- `cargo clippy --locked -p cntryl-midge-durability --all-targets --all-features -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --check` and `git diff --check` — passed; `cntryl-tools validate-tests` — 5,506 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class

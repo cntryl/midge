@@ -329,3 +329,60 @@ impl WriterEffectGroups for StartupLeaderStore {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::scoped_leader_store;
+    use crate::lease::{LeaderRecord, LeaderStore, LeaseError};
+    use cntryl_midge_core::common::{DeadlineScope, OperationDeadline};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct ReleasingLeaderStore {
+        released: std::sync::Mutex<Option<(String, u64)>>,
+    }
+
+    impl LeaderStore for ReleasingLeaderStore {
+        fn acquire_leadership(&self, holder_id: &str) -> Result<LeaderRecord, LeaseError> {
+            Ok(LeaderRecord {
+                epoch: 7,
+                holder_id: holder_id.to_owned(),
+                acquired_at: "test-time".to_owned(),
+            })
+        }
+
+        fn read_current(&self) -> Result<Option<LeaderRecord>, LeaseError> {
+            Ok(None)
+        }
+
+        fn release_leadership(&self, holder_id: &str, epoch: u64) -> Result<(), LeaseError> {
+            *self.released.lock().expect("release lock is not poisoned") =
+                Some((holder_id.to_owned(), epoch));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn should_forward_release_after_startup_scope_is_cancelled() {
+        // Arrange
+        let concrete = Arc::new(ReleasingLeaderStore::default());
+        let inner: Arc<dyn LeaderStore> = concrete.clone();
+        let scope = DeadlineScope::new(OperationDeadline::unbounded());
+        let scoped = scoped_leader_store(Arc::clone(&inner), scope.clone(), Duration::from_secs(1));
+        scope.cancel();
+
+        // Act
+        let release = scoped.release_leadership("writer", 7);
+
+        // Assert
+        assert!(release.is_ok(), "release result: {release:?}");
+        assert_eq!(
+            *concrete
+                .released
+                .lock()
+                .expect("release lock is not poisoned"),
+            Some(("writer".to_owned(), 7))
+        );
+    }
+}
