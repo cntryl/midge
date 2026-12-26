@@ -17,7 +17,9 @@ merged as `e28f4aef77f9800a7d054b26720d57ea3b2ce477`, the current base for this
 rolling crosswalk before the telemetry map; that map merged as
 `4d01161feb71408b59fbfee6d3f84a377558abe2`. The concurrent resource-budget
 slice merged as `0ca34bff52b039ae68c12d57ad765bec4dfa2879`, the current base for
-this crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
+this crosswalk. The durable whole-file helper slice merged as
+`25a1dc0001f081568d840dfdc10673dc95bba9c3`, the base for the current WAL
+receipt slice. `cargo test --locked --workspace` passed on `e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
 
@@ -31,7 +33,7 @@ result scope, and any unqualified consumer boundary.
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
-| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
+| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Partial: WAL append/footer receipt completion is covered below; remaining durability leaves are pending. |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
@@ -269,6 +271,38 @@ modules are listed with their owning production modules above.
 - `cargo test --locked -p cntryl-midge --lib should_not_report_recovery_progress_when_salvage_retains_local_sst_after_failed_probe` — 1 passed.
 - `cargo test --locked -p cntryl-midge --features otel --test otel` — 22 passed.
 - `cargo test --locked -p cntryl-midge-core --all-features --lib telemetry::` — 16 passed.
+
+## Completed slice: WAL append and footer receipts
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/durability/src/wal/append_completion.rs` (`WalPendingAppend`) | A pending append remains pending until its receipt arrives; completion is one-shot; a disconnected writer returns its configured failure; acknowledgement failure is reported as an unknown write outcome. Midge uses this path for strict writes and cloud WAL append receipts. | `should_acknowledge_matching_append_once_after_receipt_arrives`; `should_return_writer_failure_once_when_append_receipt_channel_disconnects`; `should_classify_append_acknowledgement_failure_as_unknown`. | 3 direct tests passed. No defect found in the named receipt, disconnect, settlement, or acknowledgement-error scenarios. |
+| `crates/durability/src/wal/footer_completion.rs` (`WalPendingFooter`) | A pending footer stays pending until the exact expected receipt arrives; mismatched identity is rejected; disconnect returns the configured writer failure; terminal outcomes settle once. Midge uses this path while syncing cloud WAL footers and fencing failed seals. | `should_keep_footer_pending_until_matching_receipt_arrives`; `should_reject_mismatched_footer_receipt`; `should_return_writer_failure_once_when_footer_receipt_channel_disconnects`. | 3 direct tests passed. No defect found in the named receipt identity, disconnect, or settlement scenarios. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev selected append receipt completion as the next useful WAL
+  state boundary (0.93 confidence; 0.95 probability). The broader possible gap
+  was weak (0.52), so the slice remained bounded to the append/footer adapters.
+- **Test design:** Jev selected four direct scenario areas (0.92 probability;
+  0.83 distinctness): pending-to-matching receipt, disconnect, acknowledgement
+  failure, and footer identity mismatch. The six tests exercise each applicable
+  case and one-shot settlement.
+- **Result interpretation:** all tests passed without production changes. Jev
+  rated the bounded no-defect interpretation at 0.91; it did not support adding
+  another local state scenario in this slice (0.23 probability).
+- **Closure:** Jev accepted closure for these named transitions and selected
+  Midge consumers (0.93). This does not close the rest of WAL, lease, metadata,
+  or all runtime/provider interleavings.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-durability --lib wal::append_completion::tests` — 3 passed.
+- `cargo test --locked -p cntryl-midge-durability --lib wal::footer_completion::tests` — 3 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 826 passed.
+- Failpoints-enabled Midge consumers — 1 passed each: `should_settle_strict_write_when_writer_exits_without_receipt`; `should_service_independent_requests_when_cloud_append_receipt_is_held`; `should_fence_after_cloud_append_completion_reports_unknown_outcome`; `should_cancel_cloud_footer_when_lease_is_lost_after_prefix_sync`; `should_fence_cloud_seal_when_footer_transition_fails_after_async_sync`.
+- `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,488 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class

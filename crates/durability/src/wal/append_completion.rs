@@ -82,3 +82,129 @@ impl WalPendingAppend {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::traits::WalAppendError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn prefix() -> WalAppendPrefix {
+        WalAppendPrefix {
+            barrier_id: 3,
+            writer_epoch: 5,
+            segment_id: 7,
+            first_sequence: 11,
+            last_sequence: 13,
+        }
+    }
+
+    fn completion(prefix: WalAppendPrefix) -> WalAppendCompletion {
+        WalAppendCompletion {
+            prefix,
+            start_offset: 64,
+            last_record_offset: 71,
+            end_offset: 82,
+            elapsed: Duration::from_millis(2),
+        }
+    }
+
+    #[test]
+    fn should_acknowledge_matching_append_once_after_receipt_arrives() {
+        // Arrange
+        let (sender, response) = crossbeam::channel::bounded(1);
+        let acknowledgements = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&acknowledgements);
+        let pending = WalPendingAppend::new(
+            response,
+            Arc::new(|| None),
+            None,
+            Box::new(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        // Act
+        let empty = pending.try_complete();
+        sender
+            .send(Ok(completion(prefix())))
+            .expect("pending receipt receiver remains alive");
+        let completed = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        assert!(empty.is_none());
+        assert_eq!(
+            completed.expect("receipt is ready").unwrap().prefix,
+            prefix()
+        );
+        assert!(repeated.is_none());
+        assert_eq!(acknowledgements.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn should_return_writer_failure_once_when_append_receipt_channel_disconnects() {
+        // Arrange
+        let (sender, response) = crossbeam::channel::bounded(1);
+        let pending = WalPendingAppend::new(
+            response,
+            Arc::new(|| Some(MidgeError::Fenced("writer lost authority".into()))),
+            None,
+            Box::new(|_| Ok(())),
+        );
+        drop(sender);
+
+        // Act
+        let failure = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        let failure = failure.expect("disconnected receipt is terminal");
+        assert!(matches!(
+            failure,
+            Err(WalAppendError {
+                error: MidgeError::Fenced(_),
+                unchanged: false,
+                ..
+            })
+        ));
+        assert!(repeated.is_none());
+    }
+
+    #[test]
+    fn should_classify_append_acknowledgement_failure_as_unknown() {
+        // Arrange
+        let (sender, response) = crossbeam::channel::bounded(1);
+        let acknowledgements = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&acknowledgements);
+        let pending = WalPendingAppend::new(
+            response,
+            Arc::new(|| None),
+            None,
+            Box::new(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(MidgeError::Internal("tail update failed".into()))
+            }),
+        );
+        sender
+            .send(Ok(completion(prefix())))
+            .expect("pending receipt receiver remains alive");
+
+        // Act
+        let result = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        assert!(matches!(
+            result,
+            Some(Err(WalAppendError {
+                error: MidgeError::Internal(_),
+                unchanged: false,
+                ..
+            }))
+        ));
+        assert!(repeated.is_none());
+        assert_eq!(acknowledgements.load(Ordering::SeqCst), 1);
+    }
+}
