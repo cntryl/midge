@@ -11,7 +11,8 @@ The initial clean `main` baseline for this walk was
 `ccb99358664423b97f4e0966eeefbbdd06e6d9c7`. The first SST-name slice merged as
 `e65874fb3eec6d92a7ce4fb4b91df1a185f4665c`. The buffered-read slice merged as
 `dee40d43312f02cddbbfeb72936fe282c2ee1b37`. The TTL-helper slice merged as
-`65bee91dfddb61bb35ddfb5b80ac644c3157d86f`, the current base for this rolling
+`65bee91dfddb61bb35ddfb5b80ac644c3157d86f`. The rate-reader slice merged as
+`d84e7891d1d7f9852558e4866da7720ffb5cf1f8`, the current base for this rolling
 crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
 source trees contain 672 Rust files in total, including
 test-only modules and support files; this raw count is not a production-module
@@ -26,7 +27,7 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs`, `common/time.rs`, and `common/write_rate.rs` complete for their named scenarios; other core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, and `common/write_rate.rs` complete for their named scenarios; other core modules pending |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
@@ -110,6 +111,31 @@ result scope, and any unqualified consumer boundary.
 - Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 262 passed.
 - `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,469 compliant, 0 violations.
+
+## Completed slice: exact-size filesystem locations
+
+| Production owner | Contract and production consumer | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/io/location.rs` (`FsLocation`) | A size-pinned read rejects an initial mismatch, short data, or a size change across the read. A persistent handle owns read access after the name is unlinked. Storage WAL upload uses the exact-size path. | `io::location::tests::should_read_exact_bytes_when_source_size_matches`; `should_refuse_source_size_mismatch_before_reading`; `should_reject_short_read_when_initial_size_matches`; `should_reject_source_size_change_after_reading`; `should_keep_persistent_handle_readable_after_source_unlink`. | Focused result: 5 passed. Selected filesystem WAL upload test passed before and after. No defect found in these local filesystem and handle scenarios; remote provider transport and the full upload scheduler were not qualified by this slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** chose `FsLocation` because the size-pinned helper had no direct
+  test despite being used by storage upload code.
+- **Test design:** accepted MockFs tests for exact reads and persistent handles,
+  plus a scripted test filesystem to exercise size mismatch, short data, and
+  post-read size drift through the real helper.
+- **Result interpretation:** accepted bounded no-defect evidence with the remote
+  provider and scheduler boundary retained.
+- **Closure:** accepted the slice for recording with that scope.
+
+### Verification
+
+- Unchanged baseline and post-change consumer: `cargo test --locked -p cntryl-midge-storage should_confirm_filesystem_wal_upload_when_range_identity_is_unchanged --lib` — 1 passed each time.
+- Focused backfill: `cargo test --locked -p cntryl-midge-core io::location::tests --lib` — 5 passed.
+- Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 267 passed.
+- `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,474 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
