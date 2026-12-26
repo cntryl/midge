@@ -23,7 +23,9 @@ slice merged as `7fa119871b3c48bbe1ecb7ee7cb0ba7ef5250454`, the base for the
 current writer-effect slice. The writer-effect slice merged as
 `410967d3963d1e114f41caa5496d7b89e74dcb55`, and writer-authority coverage
 merged as `e5ced35e3f894be5ea18eada10dcf6a330aeb28e`, the base for the current
-cloud-manifest slice. `cargo test --locked --workspace` passed on
+cloud-manifest slice. The scoped leader-store release test merged as
+`f4099c67cb657b267e121b780dab9877d3f45c5e`, the current base for the SST trie
+overflow fix. `cargo test --locked --workspace` passed on
 `e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
@@ -39,7 +41,7 @@ result scope, and any unqualified consumer boundary.
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion, writer-effect helper, writer-authority admission/dispatch, and cloud-manifest version-key validation; remaining scenario classes continue to be qualified. |
-| Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
+| Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Partial: the SST trie varint-overflow defect in issue #1428 is fixed and locally verified; the full table module crosswalk and remaining scenario classes are still open. |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
 
@@ -490,6 +492,48 @@ are test fixtures or test-only evidence, not production module leaves.
 - `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 844 passed.
 - `cargo clippy --locked -p cntryl-midge-durability --all-targets --all-features -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --check` and `git diff --check` — passed; `cntryl-tools validate-tests` — 5,506 compliant, 0 violations.
+
+## Completed slice: SST trie varint overflow
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/table/src/sst/trie/encoding.rs` (`decode_varint`, `TrieReader::new`) | A persisted trie varint that exceeds `u64` must be rejected as corruption. The trie is a lookup hint and an absent block hint falls back to the full sparse index; accepting malformed accelerator bytes still violates decoder and SST verification integrity. | `should_reject_overflowing_tenth_varint_byte_when_opening_trie` constructs one root with `block_id` bytes `[0x80; 9] + [0x02]` and requires `TrieReader::new` to return `MidgeError::Corruption`. `should_reject_tenth_varint_bytes_above_u64_limit` covers all terminating tenth bytes `0x02..=0x7f`; `should_accept_maximum_u64_varint` preserves the valid upper boundary. | Confirmed P2 defect filed as [#1428](https://github.com/cntryl/midge/issues/1428), fixed locally. The unchanged-baseline production reader returned `Ok` for the malformed trie; the corrected decoder rejects it. No data-loss behavior was observed because readers fall back to the complete sparse index. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev rated tenth-byte varint overflow a credible parser defect
+  (0.91 confidence; 0.94 probability). Before the consumer trace, it suggested
+  P1; the full-index fallback narrowed impact. Jev then selected an integrity
+  validation defect (0.92 confidence; 0.95 probability) at P2 (0.97; 0.98).
+- **Test design:** the unchanged-baseline test reaches block-ID decoding through
+  `TrieReader::new`. Jev first had a weak, low-confidence preference between a
+  generic corruption assertion and a stronger claim; a focused follow-up
+  selected the typed `MidgeError::Corruption` contract (0.86; 0.91). It
+  recommended one malformed tenth-byte case alongside existing truncation and
+  maximum-value coverage (1.0 probability).
+- **Unchanged baseline:** the existing trie suite passed 105 tests. The new
+  regression then failed against unchanged production code with
+  `expected overflowing varint to be corruption, got Ok`.
+- **Fix challenge:** Jev judged the bit-63 payload mask sound (0.97 confidence;
+  0.98 probability). It initially gave a weak signal about additional
+  scenarios (0.19 confidence); a focused follow-up kept noncanonical in-range
+  varints out of scope because the format does not document a canonicality
+  requirement and their decoded values are unchanged (0.89; 0.93).
+- **Result interpretation and closure:** Jev confirmed the integrity defect and
+  P2 priority after the observed baseline failure (1.0; P2 0.98 confidence,
+  0.99 probability). It accepted closure for tenth-byte overflow only (1.0)
+  and release readiness for an issue-linked PR (0.94 confidence; 0.96
+  probability). This does not establish general varint canonicality or all SST
+  integrity behavior.
+
+### Verification
+
+- Unchanged baseline: `cargo test --locked -p cntryl-midge-table --all-features --lib sst::trie` — 105 passed before adding the regression.
+- `cargo test --locked -p cntryl-midge-table --all-features --lib sst::trie::encoding::tests` — 24 passed.
+- `cargo test --locked -p cntryl-midge-table --all-features --lib sst::trie` — 108 passed.
+- `cargo test --locked -p cntryl-midge-table --all-features --lib` — 627 passed.
+- `cargo clippy --locked -p cntryl-midge-table --all-targets --all-features -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --check` and `git diff --check` — passed; `cntryl-tools validate-tests` — 5,509 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
