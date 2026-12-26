@@ -489,6 +489,7 @@ impl Drop for ResourceReservation {
 #[cfg(test)]
 mod hierarchy_tests {
     use super::*;
+    use std::sync::Barrier;
 
     #[test]
     fn should_keep_wal_headroom_when_a_flush_uses_idle_foreground_capacity() {
@@ -566,6 +567,55 @@ mod hierarchy_tests {
             0,
             "the rejecting child must unwind its own charge"
         );
+    }
+
+    #[test]
+    fn should_unwind_concurrent_sibling_admission_before_retrying() {
+        // Arrange
+        let root = ResourceBudget::new(100);
+        let first = root.child(100);
+        let second = root.child(100);
+        let barrier = Arc::new(Barrier::new(3));
+        let first_worker = {
+            let budget = first.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                budget.reserve(70, "first sibling")
+            })
+        };
+        let second_worker = {
+            let budget = second.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                budget.reserve(70, "second sibling")
+            })
+        };
+
+        // Act
+        barrier.wait();
+        let first_result = first_worker.join().expect("first worker must finish");
+        let second_result = second_worker.join().expect("second worker must finish");
+
+        // Assert
+        let (winner, losing_child) = match (first_result, second_result) {
+            (Ok(winner), Err(_)) => (winner, &second),
+            (Err(_), Ok(winner)) => (winner, &first),
+            _ => panic!("exactly one concurrent child reservation must succeed"),
+        };
+        assert_eq!(root.used(), 70);
+        assert!(root.peak() <= root.limit());
+        assert!(matches!((first.used(), second.used()), (70, 0) | (0, 70)));
+        drop(winner);
+        assert_eq!((first.used(), second.used(), root.used()), (0, 0, 0));
+
+        let retry = losing_child
+            .reserve(70, "retry after sibling release")
+            .expect("the losing child must be reusable after capacity is released");
+        assert_eq!((losing_child.used(), root.used()), (70, 70));
+        drop(retry);
+        assert_eq!((first.used(), second.used(), root.used()), (0, 0, 0));
     }
 
     #[test]
