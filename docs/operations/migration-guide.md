@@ -11,6 +11,18 @@ compatibility and recovery tests, and keep a verified application-level
 backup before changing binaries. Use the applicable release transition below
 before upgrading an existing database.
 
+## 0.11.8 to 0.11.9
+
+Stop writers and complete `engine.shutdown(timeout)` before replacing the
+binary or dependency. FORMAT 9 and FORMAT 10 databases open without a format
+migration. A cloud writer that loses its lease after publishing a WAL catalog
+entry now stops and fails outstanding durability waits. Let the current lease
+holder recover the published entry before resuming writes.
+
+Rollback to 0.11.8 is supported. If a 0.11.9 writer crashed, complete recovery
+with 0.11.9 and shut it down cleanly before restarting with 0.11.8. If recovery
+fails, restore a verified backup.
+
 ## 0.8.0 to 0.9.0
 
 Stop writers, complete `engine.shutdown(timeout)`, and preserve the database
