@@ -10,7 +10,8 @@ source references remain frozen to its recorded historical revision.
 The initial clean `main` baseline for this walk was
 `ccb99358664423b97f4e0966eeefbbdd06e6d9c7`. The first SST-name slice merged as
 `e65874fb3eec6d92a7ce4fb4b91df1a185f4665c`. The buffered-read slice merged as
-`dee40d43312f02cddbbfeb72936fe282c2ee1b37`, the current base for this rolling
+`dee40d43312f02cddbbfeb72936fe282c2ee1b37`. The TTL-helper slice merged as
+`65bee91dfddb61bb35ddfb5b80ac644c3157d86f`, the current base for this rolling
 crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
 source trees contain 672 Rust files in total, including
 test-only modules and support files; this raw count is not a production-module
@@ -25,7 +26,7 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs` and `common/time.rs` complete for their named scenarios; other core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs`, `common/time.rs`, and `common/write_rate.rs` complete for their named scenarios; other core modules pending |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
@@ -82,6 +83,33 @@ result scope, and any unqualified consumer boundary.
 - Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 259 passed.
 - `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,466 compliant, 0 violations.
+
+## Completed slice: rate-limited SST reader
+
+| Production owner | Contract and production consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/common/write_rate.rs` (`RateLimitedReader`) | Each source read is capped at 64 KiB. The shared limiter charges only bytes returned by the source; source errors preserve their I/O kind. Used by table SST output paths. | `common::write_rate::tests::should_bound_each_source_read_when_caller_buffer_is_larger`; `should_charge_only_bytes_returned_when_reader_reaches_eof`; `should_preserve_source_error_when_limiter_is_configured`; existing `should_release_slow_worker_promptly_when_hard_pressure_requires_progress`; table integration `sst::fs::factory_io::tests::write_rate::should_share_one_rate_schedule_across_background_sst_writers`. | Direct core tests: 4 passed. Table shared-writer schedule passed. No defect found in the named scenarios. A limiter-acquire error after a bounded read is not deterministically reachable with a positive validated rate on this runtime; its `io::Error` mapping remains untested. |
+
+### Jev checkpoints
+
+- **Hypothesis:** selected direct reader behavior because only limiter urgency had
+  core coverage; the table writer test covered shared scheduling but not the
+  generic `Read` adapter.
+- **Test design:** accepted the 64 KiB cap, short-read/EOF accounting, and source
+  error propagation matrix. Deterministic limiter-acquire failure was recorded
+  as not applicable under the read cap and positive-rate configuration contract.
+- **Result interpretation:** accepted bounded no-defect evidence and retained the
+  untested acquire-error mapping as an explicit limit.
+- **Closure:** accepted the slice with that boundary recorded.
+
+### Verification
+
+- Unchanged baselines: core urgency-release test — 1 passed; table shared-writer
+  schedule — 1 passed.
+- Focused backfill: `cargo test --locked -p cntryl-midge-core common::write_rate::tests --lib` — 4 passed.
+- Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 262 passed.
+- `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,469 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
