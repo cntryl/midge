@@ -169,6 +169,10 @@ fn decode_varint(cursor: &mut Cursor<&[u8]>) -> MidgeResult<u64> {
         let byte = cursor.get_ref()[cursor_position(cursor)?];
         cursor.set_position(cursor.position() + 1);
 
+        if shift == 63 && byte & 0x7e != 0 {
+            return Err(MidgeError::Corruption("Varint overflow".into()));
+        }
+
         result |= u64::from(byte & 0x7f) << shift;
 
         if byte & 0x80 == 0 {
@@ -483,6 +487,38 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_maximum_u64_varint() {
+        // Arrange
+        let mut encoded = vec![0xff; 9];
+        encoded.push(0x01);
+
+        // Act
+        let result = decode_varint(&mut Cursor::new(encoded.as_slice()));
+
+        // Assert
+        assert_eq!(result.expect("maximum u64 varint must decode"), u64::MAX);
+    }
+
+    #[test]
+    fn should_reject_tenth_varint_bytes_above_u64_limit() {
+        // Arrange
+        let mut encoded = vec![0x80; 9];
+
+        // Act
+        for tenth_byte in 0x02..=0x7f {
+            encoded.truncate(9);
+            encoded.push(tenth_byte);
+            let result = decode_varint(&mut Cursor::new(encoded.as_slice()));
+
+            // Assert
+            assert!(
+                matches!(result, Err(MidgeError::Corruption(_))),
+                "tenth byte {tenth_byte:#x} must exceed the u64 varint range"
+            );
+        }
+    }
+
+    #[test]
     fn should_reject_declared_node_count_larger_than_remaining_bytes() {
         // Arrange
         let mut encoded = BytesMut::new();
@@ -571,5 +607,27 @@ mod tests {
         assert_eq!(decoded[0].prefix_len, u16::MAX);
         assert_eq!(decoded[0].key_delta.len(), 1000);
         assert_eq!(decoded[0].block_id, Some(u32::MAX - 1));
+    }
+
+    #[test]
+    fn should_reject_overflowing_tenth_varint_byte_when_opening_trie() {
+        // Arrange
+        let mut encoded = vec![1, 0, 0];
+        encoded.extend([0x80; 9]);
+        encoded.extend([0x02, 0]);
+
+        // Act
+        let result = crate::sst::trie::TrieReader::new(&encoded);
+
+        // Assert
+        assert!(
+            matches!(&result, Err(MidgeError::Corruption(_))),
+            "expected overflowing varint to be corruption, got {}",
+            if result.is_ok() {
+                "Ok"
+            } else {
+                "a different error"
+            }
+        );
     }
 }
