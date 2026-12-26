@@ -78,3 +78,91 @@ impl WalPendingFooter {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix() -> WalFooterPrefix {
+        WalFooterPrefix {
+            operation_id: 3,
+            writer_epoch: 5,
+            segment_id: 7,
+            start_offset: 64,
+            end_offset: 82,
+        }
+    }
+
+    fn completion(prefix: WalFooterPrefix) -> WalFooterCompletion {
+        WalFooterCompletion {
+            prefix,
+            elapsed: Duration::from_millis(2),
+        }
+    }
+
+    #[test]
+    fn should_keep_footer_pending_until_matching_receipt_arrives() {
+        // Arrange
+        let (sender, response) = mpsc::channel();
+        let expected = prefix();
+        let pending = WalPendingFooter::new(response, expected, Arc::new(|| None), None);
+
+        // Act
+        let empty = pending.try_complete();
+        sender
+            .send(Ok(completion(expected)))
+            .expect("pending footer receiver remains alive");
+        let completed = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        assert!(empty.is_none());
+        assert_eq!(
+            completed.expect("receipt is ready").unwrap().prefix,
+            expected
+        );
+        assert!(repeated.is_none());
+    }
+
+    #[test]
+    fn should_reject_mismatched_footer_receipt() {
+        // Arrange
+        let (sender, response) = mpsc::channel();
+        let expected = prefix();
+        let pending = WalPendingFooter::new(response, expected, Arc::new(|| None), None);
+        let mut mismatched = expected;
+        mismatched.operation_id += 1;
+        sender
+            .send(Ok(completion(mismatched)))
+            .expect("pending footer receiver remains alive");
+
+        // Act
+        let result = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        assert!(matches!(result, Some(Err(MidgeError::Internal(_)))));
+        assert!(repeated.is_none());
+    }
+
+    #[test]
+    fn should_return_writer_failure_once_when_footer_receipt_channel_disconnects() {
+        // Arrange
+        let (sender, response) = mpsc::channel();
+        let pending = WalPendingFooter::new(
+            response,
+            prefix(),
+            Arc::new(|| Some(MidgeError::Fenced("writer lost authority".into()))),
+            None,
+        );
+        drop(sender);
+
+        // Act
+        let failure = pending.try_complete();
+        let repeated = pending.try_complete();
+
+        // Assert
+        assert!(matches!(failure, Some(Err(MidgeError::Fenced(_)))));
+        assert!(repeated.is_none());
+    }
+}
