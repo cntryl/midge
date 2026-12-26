@@ -8207,6 +8207,61 @@ fn should_requeue_publication_with_timeout_given_ack_deadline_expires_before_lea
 }
 
 #[test]
+fn should_fence_wal_transition_when_lease_is_lost_after_catalog_publication(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: the uploaded segment is valid and publishable. The first lease
+    // check succeeds, then the check after the catalog CAS proves takeover.
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    append_cloud_async_put(&mut el)?;
+    let (segment_id, max_sequence) = seal_segment_without_remote_proof_for_test(&mut el)?;
+    let leader_store = Arc::new(FailAfterFirstLeaderStore::new(
+        Duration::ZERO,
+        "writer-1",
+        1,
+    ));
+    el.authority.fencing.leader_store =
+        Some(Arc::clone(&leader_store) as Arc<dyn cntryl_midge_durability::lease::LeaderStore>);
+    el.authority.fencing.leader_holder_id = Some("writer-1".to_string());
+    let lease_healthy = Arc::new(AtomicBool::new(true));
+    el.authority.fencing.lease_healthy = Some(Arc::clone(&lease_healthy));
+    let request_id = 91_203;
+    let response_rx = el.routing.router.register(request_id, "SealWalForCloud");
+    el.pipeline
+        .durability
+        .queue_waiter_for_key(segment_id, DurabilityWaiter::CloudDurability { request_id });
+
+    // Act
+    el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
+        segment_id,
+        max_sequence,
+    });
+
+    // Assert: the remote CAS succeeded, but authority loss terminates the
+    // paired WAL state machine and every waiter instead of requeuing the ack.
+    assert_eq!(published_wal_segments_for_test(&el)?, vec![segment_id]);
+    assert!(!lease_healthy.load(Ordering::Acquire));
+    assert!(el.actors.wal_actor.is_fenced());
+    assert!(el.pipeline.wal_transition.is_fenced());
+    assert!(el
+        .actors
+        .cloud_coordinator
+        .cloud_wal
+        .backlog()
+        .get(segment_id)
+        .is_none());
+    assert!(matches!(
+        response_rx.try_recv(),
+        Ok(RuntimeResponse::Error {
+            request_id: response_id,
+            error: cntryl_midge_core::common::MidgeError::Fenced(_),
+        }) if response_id == request_id
+    ));
+    Ok(())
+}
+
+#[test]
 fn should_requeue_known_wal_publication_when_sequence_range_is_inconsistent(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: recovery drift has already advanced the visible cloud frontier
