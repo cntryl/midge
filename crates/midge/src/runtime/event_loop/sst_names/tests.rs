@@ -198,10 +198,8 @@ fn should_not_reappend_a_durable_name_block_when_capture_keeps_failing() -> Midg
 }
 
 #[test]
-fn should_not_reappend_a_durable_name_block_when_compaction_retry_uses_next_name() -> MidgeResult<()>
-{
-    // Arrange: assigning a genuine compaction plan consumes its name before
-    // capture admission fails.
+fn should_keep_an_unadmitted_compaction_name_stable_across_retries() -> MidgeResult<()> {
+    // Arrange: a genuine compaction plan cannot admit metadata capture.
     let mut event_loop = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
@@ -218,18 +216,20 @@ fn should_not_reappend_a_durable_name_block_when_compaction_retry_uses_next_name
     )
     .map_err(cntryl_midge_core::io::FsError::into_midge)?;
 
-    // Act: the retry advances the cursor, but remains inside the durable block.
-    let retried = event_loop.assign_compaction_output_sequence(plan);
+    // Act: repeated retries cannot stage output, so they must retain one name.
+    let retries = (0..16)
+        .map(|_| event_loop.assign_compaction_output_sequence(plan.clone()))
+        .collect::<Vec<_>>();
 
     // Assert
     assert!(matches!(
         first,
         Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
     ));
-    assert!(matches!(
-        retried,
+    assert!(retries.iter().all(|result| matches!(
+        result,
         Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
-    ));
+    )));
     assert_eq!(
         cntryl_midge_core::io::read_all(
             event_loop.state.fs.as_ref(),
@@ -238,11 +238,56 @@ fn should_not_reappend_a_durable_name_block_when_compaction_retry_uses_next_name
         .map_err(cntryl_midge_core::io::FsError::into_midge)?,
         journal
     );
-    assert_eq!(event_loop.state.sst_names.cursor[&0], 3);
+    assert_eq!(event_loop.state.sst_names.cursor[&0], 2);
+    assert_eq!(event_loop.next_sst_name(0)?, 1);
     let durable =
         cntryl_midge_durability::metadata::ManifestPersistence::load(&event_loop.state.db_path)
             .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
     assert_eq!(durable.next_sst_seqs[&0], 17);
+    Ok(())
+}
+
+#[test]
+fn should_reuse_compaction_name_when_accepted_reservation_never_reaches_actor() -> MidgeResult<()> {
+    // Arrange
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    event_loop.prefetch_flush_sst_names_if_due();
+    event_loop.pipeline.inline_flush_worker = false;
+    let name = event_loop.allocate_compaction_sst_name(0)?;
+    let plan = crate::compaction::CompactionPlan::new(0, 1, 2).with_output_seq(name);
+    let journal = cntryl_midge_core::io::read_all(
+        event_loop.state.fs.as_ref(),
+        &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+    )
+    .map_err(cntryl_midge_core::io::FsError::into_midge)?;
+
+    // Act: accepted reservation work ends before any compute actor owns output.
+    event_loop.resume_compaction_after_metadata_mirror(
+        plan.clone(),
+        None,
+        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+            "metadata publication unavailable".into(),
+        )),
+    );
+    assert_eq!(event_loop.allocate_compaction_sst_name(0)?, name);
+    event_loop.resume_compaction_after_metadata_mirror(
+        plan,
+        Some(OperationDeadline::from_budget(Duration::ZERO)),
+        Ok(()),
+    );
+
+    // Assert
+    assert_eq!(event_loop.next_sst_name(0)?, name);
+    assert_eq!(
+        cntryl_midge_core::io::read_all(
+            event_loop.state.fs.as_ref(),
+            &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+        )
+        .map_err(cntryl_midge_core::io::FsError::into_midge)?,
+        journal
+    );
     Ok(())
 }
 

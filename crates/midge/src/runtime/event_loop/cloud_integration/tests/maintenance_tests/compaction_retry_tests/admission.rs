@@ -82,7 +82,7 @@ fn should_defer_automatic_compaction_when_cursor_admission_fails() -> MidgeResul
     }
 
     // Assert: the actor may refuse before submitting a worker.
-    fixture.assert_idle(first + 1);
+    fixture.assert_idle(first);
     assert_eq!(fixture.pool.used(), fixture.pool.limit());
     let response = fixture.el.routing.router.register(91_605, "CompactAll");
     CompactionCoordinator::compact_all(&mut fixture.el, 91_605);
@@ -91,13 +91,13 @@ fn should_defer_automatic_compaction_when_cursor_admission_fails() -> MidgeResul
             if message.contains("compaction selection cursor")));
     drop(held);
     assert_eq!(fixture.pool.used(), baseline);
-    fixture.assert_idle(first + 2);
+    fixture.assert_idle(first);
     fixture.clock.advance(Duration::from_millis(500));
     fixture.el.run_background_compaction_maintenance_if_due();
     complete_compaction(&mut fixture.el, &fixture.worker);
     complete_compaction_publication(&mut fixture.el);
     assert_eq!(fixture.el.state.manifest.files[0].level, 2);
-    fixture.assert_idle(first + 3);
+    fixture.assert_idle(first + 1);
     let cursor = fixture.el.actors.compaction_actor.cursor_memory_usage();
     assert!(cursor > 0);
     let owners = fixture.pool.reservation_owners();

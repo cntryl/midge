@@ -67,8 +67,8 @@ impl EventLoop {
         &mut self,
         cf_id: u32,
     ) -> cntryl_midge_core::common::MidgeResult<u64> {
-        if let Some(next) = self.state.sst_names.cursor.get(&cf_id) {
-            return Ok(*next);
+        if let Some(next) = self.state.sst_names.next_name(cf_id) {
+            return Ok(next);
         }
         let mut next = self
             .state
@@ -117,6 +117,26 @@ impl EventLoop {
                 "SST name cursor changed before admission".into(),
             ));
         }
+        if self
+            .state
+            .sst_names
+            .reusable
+            .get_mut(&cf_id)
+            .is_some_and(|names| names.remove(&name))
+        {
+            if self
+                .state
+                .sst_names
+                .reusable
+                .get(&cf_id)
+                .is_some_and(std::collections::BTreeSet::is_empty)
+            {
+                self.state.sst_names.reusable.remove(&cf_id);
+            }
+            self.state.compaction_output_generation =
+                self.state.compaction_output_generation.max(name);
+            return Ok(());
+        }
         let next = name.checked_add(1).ok_or_else(|| {
             cntryl_midge_core::common::MidgeError::ResourceLimit(
                 "SST filename allocation exhausted".into(),
@@ -127,6 +147,32 @@ impl EventLoop {
             self.state.manifest.advance_next_sst_seq(cf_id, next);
         }
         self.state.compaction_output_generation = self.state.compaction_output_generation.max(name);
+        Ok(())
+    }
+
+    pub(super) fn release_unadmitted_compaction_sst_name(
+        &mut self,
+        cf_id: u32,
+        name: u64,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        let Some(cursor) = self.state.sst_names.cursor.get(&cf_id).copied() else {
+            return Err(cntryl_midge_core::common::MidgeError::Fenced(
+                "compaction SST cursor disappeared before reservation retry".into(),
+            ));
+        };
+        if name < cursor
+            && !self
+                .state
+                .sst_names
+                .reusable
+                .entry(cf_id)
+                .or_default()
+                .insert(name)
+        {
+            return Err(cntryl_midge_core::common::MidgeError::Fenced(
+                "compaction SST name was released without an owner".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -191,20 +237,14 @@ impl EventLoop {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> Option<(cntryl_midge_core::types::ColumnFamilyId, u64, u64)> {
-        let cursor = self
-            .state
-            .sst_names
-            .cursor
-            .get(&cf_id)
-            .copied()
-            .unwrap_or_else(|| {
-                self.state
-                    .manifest
-                    .next_sst_seqs
-                    .get(&cf_id)
-                    .copied()
-                    .unwrap_or(1)
-            });
+        let cursor = self.state.sst_names.next_name(cf_id).unwrap_or_else(|| {
+            self.state
+                .manifest
+                .next_sst_seqs
+                .get(&cf_id)
+                .copied()
+                .unwrap_or(1)
+        });
         let bound = self
             .state
             .sst_names
@@ -228,6 +268,7 @@ impl EventLoop {
     /// block of names with one journal append and one mirror, so the next
     /// flushes reserve nothing. The journal replays on open, so no snapshot is
     /// needed (#491).
+    #[cfg(test)]
     pub(super) fn reserve_sst_name_durably(
         &mut self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
@@ -236,6 +277,7 @@ impl EventLoop {
         self.reserve_sst_name_with_origin(cf_id, sst_seq, None, Origin::CompactionBeforeGc)
     }
 
+    #[cfg(test)]
     pub(super) fn reserve_sst_name_durably_within(
         &mut self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
