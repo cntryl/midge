@@ -21,8 +21,9 @@ this crosswalk. The durable whole-file helper slice merged as
 `25a1dc0001f081568d840dfdc10673dc95bba9c3`. The WAL append/footer receipt
 slice merged as `7fa119871b3c48bbe1ecb7ee7cb0ba7ef5250454`, the base for the
 current writer-effect slice. The writer-effect slice merged as
-`410967d3963d1e114f41caa5496d7b89e74dcb55`, the base for the current
-writer-authority slice. `cargo test --locked --workspace` passed on
+`410967d3963d1e114f41caa5496d7b89e74dcb55`, and writer-authority coverage
+merged as `e5ced35e3f894be5ea18eada10dcf6a330aeb28e`, the base for the current
+cloud-manifest slice. `cargo test --locked --workspace` passed on
 `e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
@@ -37,7 +38,7 @@ result scope, and any unqualified consumer boundary.
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
-| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion, writer-effect helper, and writer-authority admission/dispatch; remaining scenario classes continue to be qualified. |
+| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion, writer-effect helper, writer-authority admission/dispatch, and cloud-manifest version-key validation; remaining scenario classes continue to be qualified. |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
@@ -278,7 +279,7 @@ modules are listed with their owning production modules above.
 
 ### Durability leaf-module crosswalk
 
-The all-features durability unit suite passed 837 tests at this crosswalk
+The all-features durability unit suite passed 843 tests at this crosswalk
 point. Rows list production source modules; test-only helpers and feature-gated
 probes are called out afterward so they are not counted as production leaves.
 
@@ -292,7 +293,7 @@ probes are called out afterward so they are not counted as production leaves.
 | `metadata/accounted_fs.rs`, `metadata/accounting.rs` | Filesystem I/O ownership, issued/retained byte accounting, transfer conservation, bounded owner diagnostics, and late failed-payload cleanup. | `metadata::accounting::tests` and its `bounded`, `fs_oracle`, `fs_tests`, `integrity`, and `late_failed_payload` modules exercise real MockFs and accounting paths. `accounted_fs.rs` is covered through these wrappers and production metadata consumers. |
 | `metadata/codec.rs`, `metadata/codec/framing.rs`, `metadata/codec/manifest_workspace.rs`, `metadata/codec/workspace.rs` | Stable metadata wire tags, bounded framing and decode, workspace reconstruction, and manifest compatibility. | `metadata::codec::tests` and `metadata::codec::manifest_workspace::tests` cover valid round trips, malformed lengths/tags, bounds, and complete manifest workspace reconstruction. |
 | `metadata/files.rs`, `metadata/format.rs`, `metadata/key_bounds.rs` | Canonical persisted filenames, format-marker creation/validation, and safe encoded key bounds. | Direct `files`, `format`, and `key_bounds` tests cover canonical and malformed names, marker compatibility, and key-bound parsing; manifest and recovery tests exercise these contracts at persisted-file boundaries. |
-| `metadata/cloud_manifest.rs`, `metadata/frontiers.rs` | Cloud manifest projection and per-family durable/visible frontier invariants. | Frontier module tests cover monotone and family-scoped movement; cloud manifest behavior is exercised by lease publication, Midge cloud recovery, and manifest-store consumers. The cloud projection has no separate direct test module. |
+| `metadata/cloud_manifest.rs`, `metadata/frontiers.rs` | Cloud manifest projection, canonical version-key/ordinal identity, object-count and byte limits, and per-family durable/visible frontier invariants. | Direct `cloud_manifest::tests` cover canonical version-key acceptance and rejection, ordinal endpoints, and malformed UUID/path cases. Lease publication and Midge chain/retention consumers enforce object-count and byte limits; frontier module tests cover monotone and family-scoped movement. |
 | `metadata/intent.rs`, `metadata/intent_persistence.rs`, `metadata/intent_persistence/edits.rs`, `metadata/intent_persistence/edits/workspace.rs`, `metadata/intent_persistence/edits/workspace/append.rs` | Intent identities and state transitions, durable intent-log append, workspace staging, validation, rollback, and replay of interrupted edits. | Intent and intent-persistence unit suites, nested workspace tests, and `local_authority` tests cover successful and rejected transitions, crash boundaries, file identity, and recovery after interrupted append/publication. |
 | `metadata/journal.rs`, `metadata/journal/publication.rs`, `metadata/journal/recovery.rs`, `metadata/journal/replay.rs` | Manifest-edit envelopes, journal sequence and checksums, durable append markers, replay, salvage, and torn-tail handling. | `metadata::journal::tests` and nested torn-page cases cover clean replay, truncation, corrupt versus torn records, sync failure, and page-loss schedules. Publication/recovery/replay helpers run through the actual journal entry point. |
 | `metadata/local_authority.rs`, `metadata/manifest.rs`, `metadata/manifest/moves.rs`, `metadata/manifest/transitions.rs` | Selected local metadata head, manifest edits, SST identity and move/retirement rules, and candidate validation before publication. | `metadata::local_authority::tests`, `metadata::manifest::tests`, `moves::tests`, and delete tests cover stale authority, replay, edit ordering, identity conservation, move coverage, and refusal without retirement. `transitions.rs` is exercised through manifest apply/recovery suites. |
@@ -416,6 +417,43 @@ are test fixtures or test-only evidence, not production module leaves.
 - `cargo test --locked -p cntryl-midge --lib runtime::actors::wal::tests::writer_groups` — 3 passed before the backfill.
 - `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,499 compliant, 0 violations.
+
+## Completed slice: cloud-manifest version keys
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/durability/src/metadata/cloud_manifest.rs` (`validate_key`) | A manifest version key must use the exact zero-padded ordinal prefix and one canonical UUID operation identity. Lease publication, Midge metadata-chain reads, and metadata retention use this validator. | `should_accept_canonical_key_for_matching_ordinal`; `should_accept_canonical_keys_at_ordinal_range_endpoints`; `should_reject_canonical_key_when_requested_ordinal_differs`; `should_reject_malformed_ordinal_prefixes`; `should_reject_parseable_noncanonical_uuid_spelling`; `should_reject_empty_or_nested_operation_identity`. | 6 direct local-invariant tests passed. No defect found in the named key, ordinal, UUID, and malformed-path scenarios. Object-count/byte-limit behavior remains covered by consumer suites and outside this helper's direct slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev selected `metadata/cloud_manifest.rs` over startup-scoped
+  leader-store behavior (0.92 confidence; 0.95 probability).
+- **Test design:** Jev accepted a direct matrix for canonical success, wrong or
+  malformed ordinal prefixes, parseable noncanonical UUID spelling, and empty
+  or nested operation identity (0.79 confidence; 0.86 probability). A focused
+  follow-up recommended adding ordinal `0` and `u64::MAX` success boundaries
+  (0.98 confidence; 0.99 probability). The final six tests assert the
+  `MidgeError::Corruption` failure contract for each invalid case. A final
+  branch review found no additional local `validate_key` behavior scenario
+  (0.99 confidence; 0.99 probability).
+- **Unchanged baseline:** the durability cloud-lease suite passed 95 tests, and
+  the existing Midge metadata-chain suite passed 6 tests before the direct
+  backfill.
+- **Result interpretation:** Jev selected bounded no-defect (0.97 confidence;
+  0.98 probability) over demonstrated defect or module-wide proof. No
+  production defect was reproduced.
+- **Closure:** Jev accepted closure for the exact key-validation branches above
+  and left caller-level object-count/byte limits and broader cloud publication
+  or retention integration outside this slice.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-durability --lib metadata::cloud_manifest::tests` — 6 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 843 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib lease::cloud::tests` — 95 passed before the backfill.
+- `cargo test --locked -p cntryl-midge --lib runtime::hybrid_persistence::metadata_chain` — 6 passed before the backfill.
+- `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,505 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
