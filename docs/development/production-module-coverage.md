@@ -20,7 +20,9 @@ slice merged as `0ca34bff52b039ae68c12d57ad765bec4dfa2879`, the current base for
 this crosswalk. The durable whole-file helper slice merged as
 `25a1dc0001f081568d840dfdc10673dc95bba9c3`. The WAL append/footer receipt
 slice merged as `7fa119871b3c48bbe1ecb7ee7cb0ba7ef5250454`, the base for the
-current writer-effect slice. `cargo test --locked --workspace` passed on
+current writer-effect slice. The writer-effect slice merged as
+`410967d3963d1e114f41caa5496d7b89e74dcb55`, the base for the current
+writer-authority slice. `cargo test --locked --workspace` passed on
 `e65874fb`. The five
 source trees contain 672 Rust files in total, including test-only modules and
 support files; this raw count is not a production-module count.
@@ -35,7 +37,7 @@ result scope, and any unqualified consumer boundary.
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
 | Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
-| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion and the writer-effect helper; remaining scenario classes continue to be qualified. |
+| Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Production leaves crosswalked below. Direct backfill slices: WAL append/footer receipt completion, writer-effect helper, and writer-authority admission/dispatch; remaining scenario classes continue to be qualified. |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
@@ -276,7 +278,7 @@ modules are listed with their owning production modules above.
 
 ### Durability leaf-module crosswalk
 
-The all-features durability unit suite passed 831 tests at this crosswalk
+The all-features durability unit suite passed 837 tests at this crosswalk
 point. Rows list production source modules; test-only helpers and feature-gated
 probes are called out afterward so they are not counted as production leaves.
 
@@ -301,7 +303,7 @@ probes are called out afterward so they are not counted as production leaves.
 | `wal/cloud_segment.rs`, `wal/cloud_catalog.rs`, `wal/cloud_catalog/allocation.rs`, `wal/publish.rs` | Sealed-byte validation and persisted facts, catalog identity/chain and next-ID allocation, upload acknowledgement state, and contiguous publication prefix. | Cloud-segment, catalog, allocation, and publish suites cover malformed/empty segments, transaction sequence summaries, allocation exhaustion, stale/conflicting entries, out-of-order uploads, withdrawal, and contiguous-prefix decisions. Midge cloud recovery and publication suites cover storage consumers. |
 | `wal/ledger.rs`, `wal/ledger_store.rs` | Durable local WAL anchor, reservation/open/seal transitions, retirement and salvage floors, serialized ledger persistence, and checksum/integrity. | Ledger and ledger-store suites cover valid state transitions, unreachable snapshots, malformed edits, sequence/family frontier preservation, partial persistence, and reopen. |
 | `wal/planner.rs`, `wal/recovery.rs`, `wal/recovery/streaming.rs`, `wal/recovery/streaming/frame_reader.rs` | Local/cloud catalog reconciliation, replay and salvage planning, streaming reads, corruption classification, writer-epoch fencing, and bounded frame handling. | Planner, recovery, streaming, and frame-reader suites cover gaps, stale epochs, malformed data, truncated tails, salvage decisions, streamed boundaries, and consistent classification across walkers; Midge startup/recovery suites qualify selected filesystem and cloud consumers. |
-| `wal/append_completion.rs`, `wal/footer_completion.rs`, `wal/writer_authority.rs`, `wal/writer_effect.rs` | Pending append/footer receipt settlement, exact footer identity, request authority admission/activation, one-shot physical effects, and whether an error occurred before or after effect start. | Append/footer completion and writer-effect direct backfill slices are documented below. `writer_authority.rs` has no direct module test; writer-group and Midge strict-write/cloud-footer suites cover selected admission and activation consumers. |
+| `wal/append_completion.rs`, `wal/footer_completion.rs`, `wal/writer_authority.rs`, `wal/writer_effect.rs` | Pending append/footer receipt settlement, exact footer identity, request authority admission/activation, one-shot physical effects, and whether an error occurred before or after effect start. | Append/footer completion, writer-effect, and writer-authority direct backfill slices are documented below. Existing writer-group and Midge strict-write/cloud-footer suites qualify selected consumers. |
 
 `metadata/checkpoint_policy_probe.rs` is only compiled with `internal-testing`
 and is explicitly experimental; no engine publication path calls it.
@@ -373,6 +375,47 @@ are test fixtures or test-only evidence, not production module leaves.
 - `cargo test --locked -p cntryl-midge --lib runtime::actors::wal::tests::writer_groups` — 3 passed before the backfill.
 - `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,493 compliant, 0 violations.
+
+## Completed slice: WAL writer authority
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/durability/src/wal/writer_authority.rs` (`PendingWriterEffect`, `ActiveRequestEffect`) | Admission either starts a native group, reserves in the caller's explicit group, or uses no group; explicit groups require native group capability. Activation consumes any ticket, and execution dispatches to native, legacy, or direct authority paths. Authority batching identity follows shared `Arc` identity. Writer I/O and strict Midge WAL writes consume these paths. | `should_run_effect_directly_when_authority_and_group_are_absent`; `should_dispatch_effect_through_legacy_authority_without_a_native_group`; `should_run_native_effect_with_an_automatically_created_group`; `should_reserve_in_explicit_group_without_creating_another_native_root`; `should_reject_explicit_group_when_authority_has_no_native_group_capability`; `should_compare_pending_authorities_by_shared_identity`. | 6 direct local-invariant tests passed with production code unchanged. No defect found for these admission, dispatch, activation, and identity scenarios. Broader coordinator/runtime interleavings and failure timings remain open. |
+
+### Jev checkpoints
+
+- **Hypothesis:** Jev selected `writer_authority.rs` for the next direct slice
+  (0.96 confidence; 0.97 probability), over broader scoped-store and cloud
+  manifest targets.
+- **Test design:** Jev's first design signal for an additional scenario was
+  weak (`add`, 0.43 confidence; 0.57 probability). A focused follow-up asked
+  whether a native authority with a caller-supplied group must reserve in that
+  group without creating a separate root; Jev judged that scenario meaningful
+  (0.91). Source inspection then bounded the six tests to the no-authority,
+  legacy, native-created-group, explicit-group, unsupported-group, and identity
+  branches. The tests call the production admission and active-effect methods;
+  native cases use `FsLeaderStore` over `MockFs`.
+- **Unchanged baseline:** before this backfill,
+  `cargo test --locked -p cntryl-midge-durability --lib wal::fs::writer_io::tests::writer_groups`
+  passed 12 tests, and
+  `cargo test --locked -p cntryl-midge --lib runtime::actors::wal::tests::writer_groups`
+  passed 3 tests.
+- **Result interpretation:** Jev was asked which conclusion passing tests with
+  unchanged production code support. It chose `bounded_no_defect` (1.0
+  confidence and probability) over a demonstrated defect or a module-wide
+  correctness claim. No production defect was reproduced.
+- **Closure:** Jev chose `close_bounded` (0.94 confidence; 0.96 probability):
+  close the six named scenarios only, leaving broader interleavings and failure
+  timing open.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-durability --lib wal::writer_authority::tests` — 6 passed.
+- `cargo test --locked -p cntryl-midge-durability --all-features --lib` — 837 passed.
+- `cargo test --locked -p cntryl-midge-durability --lib wal::fs::writer_io::tests::writer_groups` — 12 passed before the backfill.
+- `cargo test --locked -p cntryl-midge --lib runtime::actors::wal::tests::writer_groups` — 3 passed before the backfill.
+- `cargo clippy --locked -p cntryl-midge-durability --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,499 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class
