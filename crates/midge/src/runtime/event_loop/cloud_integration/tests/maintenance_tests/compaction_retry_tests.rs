@@ -579,7 +579,8 @@ fn should_recheck_automatic_admission_when_reserved_name_becomes_ready() -> Midg
         .check_compaction(&el.state)?
         .unwrap();
     let reserved = el.assign_compaction_output_sequence(plan)?;
-    let next = fixture.refuse_before_next_turn()?;
+    let reusable = reserved.output_seq;
+    fixture.refuse_before_next_turn()?;
 
     // Act
     fixture
@@ -587,7 +588,7 @@ fn should_recheck_automatic_admission_when_reserved_name_becomes_ready() -> Midg
         .resume_compaction_after_metadata_mirror(reserved, None, Ok(()));
 
     // Assert
-    fixture.assert_idle(next);
+    fixture.assert_idle(reusable);
     Ok(())
 }
 

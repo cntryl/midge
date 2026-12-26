@@ -10,7 +10,7 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::metadata::Manifest;
 use cntryl_midge_table::memtable::SkipListMemtable;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -204,6 +204,9 @@ impl ColumnFamilyState {
 /// past every name an earlier session handed out.
 pub(crate) struct SstNameAllocation {
     pub(crate) cursor: HashMap<cntryl_midge_core::types::ColumnFamilyId, u64>,
+    /// Names consumed for outputs that never admitted remote work. They remain
+    /// inside a durable block and may be claimed again by flush or compaction.
+    pub(crate) reusable: HashMap<cntryl_midge_core::types::ColumnFamilyId, BTreeSet<u64>>,
     pub(crate) reserved_through: HashMap<cntryl_midge_core::types::ColumnFamilyId, u64>,
     /// Spaces out reservations while they fail; a success resets it.
     pub(crate) reservation_retry: crate::runtime::retry_schedule::RetrySchedule,
@@ -235,10 +238,17 @@ impl SstNameAllocation {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> bool {
-        self.cursor
-            .get(&cf_id)
+        self.next_name(cf_id)
             .zip(self.reserved_through.get(&cf_id))
-            .is_some_and(|(next, bound)| next < bound)
+            .is_some_and(|(next, bound)| next < *bound)
+    }
+
+    pub(crate) fn next_name(&self, cf_id: cntryl_midge_core::types::ColumnFamilyId) -> Option<u64> {
+        self.reusable
+            .get(&cf_id)
+            .and_then(BTreeSet::first)
+            .copied()
+            .or_else(|| self.cursor.get(&cf_id).copied())
     }
 
     /// How long a flush without a caller still waits before it reserves again.
@@ -251,6 +261,7 @@ impl SstNameAllocation {
     fn recovered(manifest: &Manifest) -> Self {
         Self {
             cursor: HashMap::new(),
+            reusable: HashMap::new(),
             reserved_through: HashMap::new(),
             reservation_retry: crate::runtime::retry_schedule::RetrySchedule::new(
                 Self::FIRST_RETRY_DELAY,

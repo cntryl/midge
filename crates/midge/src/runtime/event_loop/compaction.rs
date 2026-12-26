@@ -40,24 +40,55 @@ impl EventLoop {
 
     fn assign_compaction_output_sequence_within(
         &mut self,
-        mut plan: crate::compaction::CompactionPlan,
+        plan: crate::compaction::CompactionPlan,
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        CompactionCoordinator::check_manual_deadline(manual_deadline)?;
+        let (plan, waiting) =
+            self.begin_compaction_output_reservation(plan, manual_deadline.as_ref())?;
+        if waiting {
+            return Err(cntryl_midge_core::common::MidgeError::Busy(
+                "compaction filename reservation publication pending".into(),
+            ));
+        }
+        Ok(plan)
+    }
+
+    fn begin_compaction_output_reservation(
+        &mut self,
+        mut plan: crate::compaction::CompactionPlan,
+        manual_deadline: Option<&OperationDeadline>,
+    ) -> cntryl_midge_core::common::MidgeResult<(crate::compaction::CompactionPlan, bool)> {
+        CompactionCoordinator::check_manual_deadline(manual_deadline.copied())?;
         if plan.output_seq == 0 {
             plan.output_seq = self.allocate_compaction_sst_name(plan.cf_id)?;
         }
-        if self.actors.cloud_coordinator.hybrid_storage.is_some() {
-            // Early remote output staging can leave harmless orphans after a
-            // crash. Persist the filename allocation before any such object
-            // is uploaded so a cold replacement never reuses its identity.
-            if let Some(deadline) = manual_deadline {
-                self.reserve_sst_name_durably_within(plan.cf_id, plan.output_seq, &deadline)?;
-            } else {
-                self.reserve_sst_name_durably(plan.cf_id, plan.output_seq)?;
+        if self.actors.cloud_coordinator.hybrid_storage.is_none() {
+            return Ok((plan, false));
+        }
+        // Early remote output staging can leave harmless orphans after a
+        // crash. Persist the filename allocation before any such object
+        // is uploaded so a cold replacement never reuses its identity.
+        if self.sst_name_waits_for_metadata_mirror(plan.cf_id, plan.output_seq) {
+            return Ok((plan, true));
+        }
+        let result = self.begin_sst_name_reservation(
+            plan.cf_id,
+            plan.output_seq,
+            manual_deadline,
+            cntryl_midge_durability::metadata::accounting::Origin::CompactionBeforeGc,
+        );
+        match result {
+            Ok(waiting) => Ok((plan, waiting)),
+            Err(error) => {
+                // Background admission has no provider effect on error: an
+                // accepted worker/waiting capture returns Ok(true). Inline
+                // fixtures may have already performed provider work.
+                if !self.pipeline.inline_flush_worker {
+                    self.release_unadmitted_compaction_sst_name(plan.cf_id, plan.output_seq)?;
+                }
+                Err(error)
             }
         }
-        Ok(plan)
     }
 
     #[cfg(test)]
@@ -182,24 +213,15 @@ impl EventLoop {
 
     fn try_launch_compaction(
         &mut self,
-        mut plan: crate::compaction::CompactionPlan,
+        plan: crate::compaction::CompactionPlan,
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
         self.state.sync_metadata_with_journal()?;
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
-        if plan.output_seq == 0 {
-            plan.output_seq = self.allocate_compaction_sst_name(plan.cf_id)?;
-        }
-        if self.actors.cloud_coordinator.hybrid_storage.is_some()
-            && (self.sst_name_waits_for_metadata_mirror(plan.cf_id, plan.output_seq)
-                || self.begin_sst_name_reservation(
-                    plan.cf_id,
-                    plan.output_seq,
-                    manual_deadline.as_ref(),
-                    cntryl_midge_durability::metadata::accounting::Origin::CompactionBeforeGc,
-                )?)
-        {
+        let (plan, waiting) =
+            self.begin_compaction_output_reservation(plan, manual_deadline.as_ref())?;
+        if waiting {
             // This accepted plan and its initial caller allowance survive the
             // provider round trip. It has no worker/output ownership yet.
             self.actors
@@ -209,6 +231,18 @@ impl EventLoop {
                 .push_back((plan, manual_deadline));
             return Ok(CompactionLaunch::WaitingForMetadata);
         }
+        let launch = self.launch_reserved_compaction(plan.clone(), manual_deadline);
+        if matches!(&launch, Ok(CompactionLaunch::Deferred(_)) | Err(_)) {
+            self.release_unstarted_compaction_name(&plan);
+        }
+        launch
+    }
+
+    fn launch_reserved_compaction(
+        &mut self,
+        plan: crate::compaction::CompactionPlan,
+        manual_deadline: Option<OperationDeadline>,
+    ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
         let plan = self.prepare_compaction_plan_for_launch_within(plan, manual_deadline)?;
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
 
@@ -221,8 +255,6 @@ impl EventLoop {
                     Arc::clone(storage)
                         as Arc<dyn crate::runtime::actors::compaction::CompactionStorage>
                 });
-        // Cursor or staging admission can fail before a worker exists. Keep
-        // metadata reservation and publication errors on their own paths.
         match self.actors.compaction_actor.run_compaction(
             &mut self.state,
             &plan,
@@ -249,12 +281,14 @@ impl EventLoop {
             // start only ends the caller's work; it leaves no storage effect
             // to reconcile. Publication failures still take the error path.
             if let Err(error) = CompactionCoordinator::check_manual_deadline(deadline) {
+                self.release_unstarted_compaction_name(&plan);
                 CompactionCoordinator::fail_pending_compaction_waits(self, &error);
                 return;
             }
             if deadline.is_none() && !self.pipeline.compaction_retries.eligible(plan.cf_id) {
                 // A sibling failed while this automatic plan waited for its
                 // name. No worker owns it yet. Repick from the next live cut.
+                self.release_unstarted_compaction_name(&plan);
                 return;
             }
             if !plan.input_files.iter().all(|name| {
@@ -266,6 +300,7 @@ impl EventLoop {
             }) {
                 // A sibling can publish while this job waits for its name.
                 // Leave the reserved name unused and select from the new cut.
+                self.release_unstarted_compaction_name(&plan);
                 return;
             }
             if !self.can_resume_reserved_compaction(&plan) {
@@ -278,11 +313,13 @@ impl EventLoop {
             }
         }
         let result = match result {
-            Ok(()) => self
-                .authority
-                .compaction_fence
-                .admit_compaction()
-                .and_then(|()| self.launch_compaction_with_original_deadline(plan, deadline)),
+            Ok(()) => match self.authority.compaction_fence.admit_compaction() {
+                Ok(()) => self.launch_compaction_with_original_deadline(plan.clone(), deadline),
+                Err(error) => {
+                    self.release_unstarted_compaction_name(&plan);
+                    Err(error)
+                }
+            },
             Err(error) => {
                 if deadline.is_none() {
                     self.defer_automatic_compaction(
@@ -293,6 +330,7 @@ impl EventLoop {
                     );
                     self.check_families_beside_deferred(plan.cf_id);
                 }
+                self.release_unstarted_compaction_name(&plan);
                 Err(error)
             }
         };
@@ -306,6 +344,17 @@ impl EventLoop {
                 tracing::warn!(%error, "compaction reservation completion retained its inputs");
             }
             Ok(_) => {}
+        }
+    }
+
+    fn release_unstarted_compaction_name(&mut self, plan: &crate::compaction::CompactionPlan) {
+        if self.pipeline.inline_flush_worker {
+            return;
+        }
+        if let Err(error) = self.release_unadmitted_compaction_sst_name(plan.cf_id, plan.output_seq)
+        {
+            self.state.mark_persistence_anomaly();
+            tracing::warn!(%error, output_seq = plan.output_seq, "could not release unstarted compaction name");
         }
     }
 
