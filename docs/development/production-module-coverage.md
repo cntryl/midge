@@ -15,10 +15,11 @@ The initial clean `main` baseline for this walk was
 `d84e7891d1d7f9852558e4866da7720ffb5cf1f8`. The filesystem-location slice
 merged as `e28f4aef77f9800a7d054b26720d57ea3b2ce477`, the current base for this
 rolling crosswalk before the telemetry map; that map merged as
-`4d01161feb71408b59fbfee6d3f84a377558abe2`. `cargo test --locked --workspace`
-passed on `e65874fb`. The five source trees contain 672 Rust files in total, including
-test-only modules and support files; this raw count is not a production-module
-count.
+`4d01161feb71408b59fbfee6d3f84a377558abe2`. The concurrent resource-budget
+slice merged as `0ca34bff52b039ae68c12d57ad765bec4dfa2879`, the current base for
+this crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
+source trees contain 672 Rust files in total, including test-only modules and
+support files; this raw count is not a production-module count.
 
 The 65-item catalog remains the starting index for cross-cutting contracts.
 The source areas below are the current crate ownership roots. A `Pending` row
@@ -29,11 +30,87 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: direct slices for `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`; remaining core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | Leaf modules crosswalked below. Direct backfill slices: `io/buffered_read.rs`, `io/location.rs`, `io/whole_file.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`. |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
 | Midge: `crates/midge/src/{bin/,compaction/,config/,diagnostics.rs,engine/,interfaces/,runtime/,otel.rs}` | `AUTH-*`, `TX-*`, `WAL-*`, `SST-*`, `CLOUD-*`, `LIFE-*`, `BACKUP-*`, `RES-*`, `PROG-*`, `ACCT-*`, `FORMAT-*` | `crates/midge/src/**/tests.rs` and `crates/midge/tests/` | Pending |
+
+### Core leaf-module crosswalk
+
+These rows map every core source module to its behavior surface and executable
+evidence. The all-features core unit suite passed 284 tests at the current
+crosswalk point. “No separate test” means the file only declares or re-exports
+modules and types; its behavior is exercised by the owning module or public
+consumer suites.
+
+| Production module | Contract surface | Existing behavioral evidence and disposition |
+| --- | --- | --- |
+| `crates/core/src/lib.rs`, `common/mod.rs`, `io/mod.rs` | Public re-exports and default storage I/O timeout; no independent state transition. | Core public types and I/O are consumed by durability, table, storage, and Midge tests; no separate test needed for re-export-only files. |
+| `crates/core/src/cloud_layout.rs` | Canonical SST and compaction-partition names, safe persisted relative paths, distinct lifecycle object classes. | `cloud_layout::tests` covers round trips at numeric boundaries, ordering, canonical rejection, unsafe path forms, and object-key layout; 11 tests passed in the core suite. |
+| `crates/core/src/codec.rs` | Stable compression tags, deterministic policy selection, threshold boundaries, bounded decode output, malformed compressed blocks, and borrowed WAL payload behavior. | `codec::tests` covers all valid/invalid codes, all policies, threshold boundaries, oversized declarations and round trips; `crates/core/tests/compression_compatibility.rs` covers the public compatibility path. |
+| `crates/core/src/common/deadline.rs` | Caller start time is charged to the budget; operation timeout is capped by remaining deadline and rejects expired work. | `common::deadline::tests` covers fresh/expired deadlines, earlier caller start, short/ample remaining budget, and provider refusal after expiry. |
+| `crates/core/src/common/deadline_scope.rs` | Cancellation, deadline, admitted mutation ownership, uncertain completion, and completion/cancellation races share one scope transition. | `common::deadline_scope::tests` covers bounded views, owner cancellation, late completion, unresolved mutation, uncertainty snapshots, and racing transitions. |
+| `crates/core/src/common/error.rs` | Storage errors retain no-space, timeout, retryable pressure, fatal, fenced, resource-limit, and unknown-write-outcome distinctions. | `common::error::tests` covers quota classification, backpressure, fatal loss, fencing, permanent resource refusal, and uncertain writes. |
+| `crates/core/src/common/latency_histogram.rs` | Monotonic bounded bins and summaries preserve counts and upper bounds without storing samples. | `common::latency_histogram::tests` covers bin boundaries, summary upper bounds, and the empty histogram. |
+| `crates/core/src/common/resource_budget.rs` | Child and parent admission, reservation split/merge/resize, contention provenance, shared credit, rollback, and retry. | Hierarchy, shared-credit, contention, resize, and `should_unwind_concurrent_sibling_admission_before_retrying` tests cover those scenarios. The concurrent sibling slice passed 1/1; details are recorded above. |
+| `crates/core/src/common/resource_budget/owners.rs` | Owner diagnostics remain bounded, observational, and conserved through reservation transfers. | `resource_budget::owners::tests` covers transfers/lending, overflow labels, and parent-headroom capacity classification; 3 tests passed. |
+| `crates/core/src/common/time.rs` | TTL conversion saturates; expiration is inclusive; observed wall time does not move backward. | Six direct `common::time::tests` plus selected WAL, SST, and engine TTL consumer suites passed; details are recorded above. |
+| `crates/core/src/common/write_rate.rs` | Per-read byte cap, charging only returned bytes, and source I/O error preservation. | Four direct `common::write_rate::tests` and the table shared-writer scheduling test passed; the limiter-acquire error mapping remains explicitly unqualified. |
+| `crates/core/src/failpoints.rs` | Failpoint settings are isolated to the owning test/workers; unrelated work passes instead of waiting behind the test gate. | `failpoints::tests` covers unowned workers, joining workers, queued-writer deadlocks, owner teardown, hidden/pass-through settings, engine scopes, and configured adapter paths. |
+| `crates/core/src/io/buffered_read.rs` | Aligned bounded read windows reuse work, clip EOF, reject short immutable ranges, and preserve provider errors. | Eight direct `io::buffered_read::tests`, including concurrent reuse and a later-window provider failure; details are recorded above. |
+| `crates/core/src/io/durable_dir.rs` | New directory entries sync their parents, caches invalidate on removal/recreation, and rooted creation rejects escapes and symlinked storage. | `io::durable_dir::tests` covers nested creation, re-syncing unknown/recreated directories, outside-root requests, and symlink rejection. |
+| `crates/core/src/io/location.rs` | Exact-size reads reject initial mismatch, short data, and post-read size drift; persistent handles survive unlink. | Five direct `io::location::tests` plus the storage WAL upload consumer test passed; details are recorded above. |
+| `crates/core/src/io/mock.rs` | In-memory test filesystem preserves read/write, unlink, persistent-handle, and truncate semantics. | `io::mock::tests` covers write/read, removal, open handle after unlink, and zero extension through regular and persistent handles. |
+| `crates/core/src/io/real.rs` | Host filesystem calls preserve exact positional reads, sanitized rooted paths, locks, atomic replacement, and required directory barriers. | `io::real::tests` covers EOF, path traversal/symlinks, lock contention and child-process lifetime, durable root creation, rename replacement, and error classes. |
+| `crates/core/src/io/scoped_fs.rs` | Scoped filesystem views reject work after cancellation and transfer retained-handle ownership only at completion. | `io::scoped_fs::tests` covers cancelled mutations/reads, staged publication, retained handles, late result cancellation, and successful ownership transfer. |
+| `crates/core/src/io/staging.rs` | Staged writes sync the temporary file, atomically rename, sync the parent, and clean temporary files when earlier publication steps fail. | `io::staging::tests` covers parent sync, sync failure, pre-rename failpoint cleanup, streamed writes, and symlinked-parent rejection. |
+| `crates/core/src/io/stream.rs` | Streaming readers/writers preserve seek semantics and bound positional I/O across chunks while retaining filesystem error class. | `io::stream::tests` covers header patching, chunk bounds, sought offsets, unaddressable seeks, and error mapping. |
+| `crates/core/src/io/subdirectory.rs` | Scoped paths remain inside the view and resolve valid host-root paths without escaping. | `io::subdirectory::tests` covers parent key addressing, traversal/absolute-path rejection, host-root resolution, and in-view rename. |
+| `crates/core/src/io/traits.rs` | Shared filesystem errors and timeout classification remain stable across trait implementations. | `io::traits::tests` covers every internal filesystem error variant and expired-operation timeout classification; cross-backend behavior also runs through `io::conformance_tests` in test builds. |
+| `crates/core/src/io/whole_file.rs` | Whole-file reads, durable copy data, and durable truncation preserve byte counts and propagate file-sync failures. | Existing read tests plus seven new CrashFs tests cover multi-chunk copy, create-new refusal, copy sync failure, truncation persistence/no-op boundaries, and sync errors before and after effect; details are recorded below. New directory-entry durability remains the caller's separate parent-sync responsibility. |
+| `crates/core/src/telemetry/capture.rs` | Captured events work when a thread first reaches the capture without an active subscriber. | `telemetry::capture::tests::should_record_an_event_when_a_thread_without_a_subscriber_reaches_it_first`. |
+| `crates/core/src/telemetry/config.rs` | Defaults, OTLP settings, independent feature flags, and invalid sample rates are validated. | `telemetry::config::tests` covers defaults, OTLP, flags, and zero/non-finite rate rejection. |
+| `crates/core/src/telemetry/metrics.rs` | Counters saturate, snapshots remain coherent, disabled recording is inert, and recovery/strict-write rates are exposed. | `telemetry::metrics::tests` covers atomic recording, hit ratios, saturation, disabled metrics, recovery, strict conflict breakdown, and test-visible rates. |
+| `crates/core/src/telemetry/mod.rs` | Global telemetry initialization is single-shot and only active when configured. | `telemetry::tests` covers disabled initialization and already-initialized errors. |
+| `crates/core/src/telemetry/names.rs`, `otel.rs`, `propagation.rs` | Stable metric/reason names, caller links, bounded retention, retry identity, and host-owned instrumentation. | `crates/midge/tests/otel.rs` passed 22 feature-gated production-path tests for links, retries/requeue, bounded retention, concurrency, filtered subscribers, metric names, and stall values. Zero-sized no-OTel `CallerSpan` and every metric constant remain unqualified. |
+| `crates/core/src/telemetry/recovery_progress.rs` | Only completed bounded work from the active recovery caller and phase earns progress. | `crates/midge/src/runtime/recovery_progress_tests.rs` passed 5 production-path cases plus one salvage failed-probe regression. Quantum/timer details remain outside the catalog completion contract. |
+| `crates/core/src/telemetry/spans.rs` | Span numeric attributes saturate rather than wrap when the source value does not fit the exported type. | `telemetry::spans::tests::should_saturate_when_a_number_does_not_fit_the_exported_type`. |
+| `crates/core/src/types.rs` | Wire tags and half-open range rendering remain stable for shared engine values. | `types::tests` covers unsupported entry-type tag preservation and half-open ranges; table and engine behavior is covered by their SST, transaction, and range-tombstone consumer suites. |
+
+`crates/core/src/io/conformance_tests.rs`, `io/transient_read.rs`,
+`simulation/{clock.rs,crash_fs.rs}`, and `simulation/crash_fs/tests.rs` are
+test-only or `internal-testing` support. They are exercised by core unit tests
+and durability/recovery tests but are not production module leaves. The
+separate `common/write_rate/tests.rs` and `resource_budget/owners.rs` test
+modules are listed with their owning production modules above.
+
+### Completed slice: durable whole-file helpers
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/io/whole_file.rs` (`copy_durably`, `truncate_durably`) | Copy data is synced before return; the caller separately syncs a new directory entry. Truncation reports removed bytes, is a no-op at or above current length, and returns sync failures even when an after-effect failure means the truncation is already durable. Used by WAL salvage and recovery paths. | New CrashFs tests: `should_keep_durably_copied_bytes_after_power_loss_when_copy_spans_chunks`; `should_preserve_existing_destination_when_durable_copy_is_refused`; `should_return_sync_failure_when_durable_copy_cannot_sync_destination`; `should_keep_durable_truncation_after_power_loss`; `should_keep_file_unchanged_when_durable_truncation_does_not_shorten_it`; `should_return_sync_failure_when_durable_truncation_cannot_sync_file`; `should_report_error_when_durable_truncation_sync_fails_after_effect`. | Focused suite: 9 passed, including 7 new tests. No defect found within multi-chunk copy, create-new refusal, file-sync error propagation before/after effect, truncation persistence, and equal/longer no-op bounds. Generic read/write errors and empty-file copy remain outside this slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** selected whole-file I/O after the core crosswalk found that
+  `copy_durably` and `truncate_durably` had no direct tests despite being used
+  by WAL salvage and recovery.
+- **Test design:** asked whether both helper paths warranted direct tests and
+  whether CrashFs could establish durability at the real Fs boundary. Added
+  before-effect sync failures for both helpers and a truncate after-effect
+  sync failure; new copy-name durability remains a separate parent-sync step.
+- **Result interpretation:** all seven new tests passed against unchanged
+  production code. Jev accepted bounded no-defect evidence for the named
+  scenarios and left generic read/write errors and empty copy unqualified.
+- **Closure:** closed only the named copy, sync, truncate, and no-op scenarios.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-core --lib io::whole_file::tests` — 9 passed.
+- `cargo test --locked -p cntryl-midge-core --all-features --lib` — 284 passed.
+- `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,482 compliant, 0 violations.
 
 ## Completed slice: bounded immutable read windows
 
