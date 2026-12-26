@@ -9,9 +9,10 @@ source references remain frozen to its recorded historical revision.
 
 The initial clean `main` baseline for this walk was
 `ccb99358664423b97f4e0966eeefbbdd06e6d9c7`. The first SST-name slice merged as
-`e65874fb3eec6d92a7ce4fb4b91df1a185f4665c`; that revision is the current base
-for this rolling crosswalk. `cargo test --locked --workspace` passed on that
-base. The five source trees contain 672 Rust files in total, including
+`e65874fb3eec6d92a7ce4fb4b91df1a185f4665c`. The buffered-read slice merged as
+`dee40d43312f02cddbbfeb72936fe282c2ee1b37`, the current base for this rolling
+crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
+source trees contain 672 Rust files in total, including
 test-only modules and support files; this raw count is not a production-module
 count.
 
@@ -24,7 +25,7 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs` complete for the named scenarios below; other core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: `io/buffered_read.rs` and `common/time.rs` complete for their named scenarios; other core modules pending |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
@@ -55,6 +56,32 @@ result scope, and any unqualified consumer boundary.
   — 8 passed.
 - `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed.
+
+## Completed slice: TTL time helpers
+
+| Production owner | Contract and production consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/common/time.rs` (`expiration_from_ttl`, `is_expired_at`, `ObservedClock`) | Persisted TTLs use absolute Unix milliseconds; expiration is inclusive at its timestamp; relative TTL conversion saturates; the observed process clock does not move backward. Consumers include WAL record construction, memtable/SST visibility, snapshots, and compaction. | `common::time::tests::should_leave_unset_or_zero_ttl_without_expiration`; `should_convert_positive_ttl_to_absolute_milliseconds`; `should_expire_value_at_the_exact_millisecond`; `should_saturate_ttl_conversion_when_seconds_overflow`; `should_saturate_expiration_when_commit_time_addition_overflows`; `should_keep_observed_wall_clock_from_moving_backwards`. | Direct helper result: 6 passed. Selected WAL, table SST, and Midge TTL consumers also passed; no defect found in the named scenarios. The full workspace and every TTL callsite were not rerun in this slice. |
+
+### Jev checkpoints
+
+- **Hypothesis:** selected `common/time.rs` because it had no local tests while
+  serving WAL, table, snapshot, and compaction paths.
+- **Test design:** accepted deterministic checks for exact expiry, unset and
+  zero TTL, both saturation operations, and a source clock stepping backward
+  before advancing again.
+- **Result interpretation:** accepted bounded no-defect evidence for the helper
+  and the selected consumers; every TTL callsite remains outside this slice.
+- **Closure:** accepted the slice for recording with that scope.
+
+### Verification
+
+- Unchanged baseline: `cargo test --locked -p cntryl-midge-durability wal::types::tests --lib` — 10 passed.
+- Focused backfill: `cargo test --locked -p cntryl-midge-core common::time::tests --lib` — 6 passed.
+- Existing consumers: `cargo test --locked -p cntryl-midge-durability wal::types::tests --lib` — 10 passed; `cargo test --locked -p cntryl-midge-table should_preserve_tombstone_ttl_semantics_when_get_state_at_reads --lib` — 1 passed; `cargo test --locked -p cntryl-midge --test engine_api ttl` — 27 passed.
+- Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 259 passed.
+- `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,466 compliant, 0 violations.
 
 The whole-workspace walk remains open until every production source module has
 a leaf-level contract/owner/test disposition and every applicable scenario class

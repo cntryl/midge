@@ -95,3 +95,99 @@ pub fn expiration_from_ttl(ttl_seconds: Option<u64>, commit_time_millis: u64) ->
         .filter(|ttl| *ttl > 0)
         .map(|ttl| commit_time_millis.saturating_add(ttl.saturating_mul(1_000)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug)]
+    struct MutableClock(AtomicU64);
+
+    impl Clock for MutableClock {
+        fn now_millis(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn should_leave_unset_or_zero_ttl_without_expiration() {
+        // Arrange
+
+        // Act
+        let unset = expiration_from_ttl(None, 10_000);
+        let zero = expiration_from_ttl(Some(0), 10_000);
+
+        // Assert
+        assert_eq!(unset, None);
+        assert_eq!(zero, None);
+    }
+
+    #[test]
+    fn should_convert_positive_ttl_to_absolute_milliseconds() {
+        // Arrange
+
+        // Act
+        let expiration = expiration_from_ttl(Some(3), 10_000);
+
+        // Assert
+        assert_eq!(expiration, Some(13_000));
+    }
+
+    #[test]
+    fn should_expire_value_at_the_exact_millisecond() {
+        // Arrange
+        let expiration = Some(1_234);
+
+        // Act
+        let before = is_expired_at(expiration, 1_233);
+        let at = is_expired_at(expiration, 1_234);
+        let without_ttl = is_expired_at(None, u64::MAX);
+
+        // Assert
+        assert!(!before);
+        assert!(at);
+        assert!(!without_ttl);
+    }
+
+    #[test]
+    fn should_saturate_ttl_conversion_when_seconds_overflow() {
+        // Arrange
+
+        // Act
+        let expiration = expiration_from_ttl(Some(u64::MAX), 0);
+
+        // Assert
+        assert_eq!(expiration, Some(u64::MAX));
+    }
+
+    #[test]
+    fn should_saturate_expiration_when_commit_time_addition_overflows() {
+        // Arrange
+
+        // Act
+        let expiration = expiration_from_ttl(Some(1), u64::MAX - 500);
+
+        // Assert
+        assert_eq!(expiration, Some(u64::MAX));
+    }
+
+    #[test]
+    fn should_keep_observed_wall_clock_from_moving_backwards() {
+        // Arrange
+        let source = Arc::new(MutableClock(AtomicU64::new(100)));
+        let clock = ObservedClock::new(source.clone());
+
+        // Act
+        let initial = clock.now_millis();
+        source.0.store(80, Ordering::Relaxed);
+        let after_backward_step = clock.now_millis();
+        source.0.store(120, Ordering::Relaxed);
+        let after_forward_step = clock.now_millis();
+
+        // Assert
+        assert_eq!(initial, 100);
+        assert_eq!(after_backward_step, 100);
+        assert_eq!(after_forward_step, 120);
+    }
+}
