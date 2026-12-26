@@ -14,8 +14,9 @@ The initial clean `main` baseline for this walk was
 `65bee91dfddb61bb35ddfb5b80ac644c3157d86f`. The rate-reader slice merged as
 `d84e7891d1d7f9852558e4866da7720ffb5cf1f8`. The filesystem-location slice
 merged as `e28f4aef77f9800a7d054b26720d57ea3b2ce477`, the current base for this
-rolling crosswalk. `cargo test --locked --workspace` passed on `e65874fb`. The five
-source trees contain 672 Rust files in total, including
+rolling crosswalk before the telemetry map; that map merged as
+`4d01161feb71408b59fbfee6d3f84a377558abe2`. `cargo test --locked --workspace`
+passed on `e65874fb`. The five source trees contain 672 Rust files in total, including
 test-only modules and support files; this raw count is not a production-module
 count.
 
@@ -28,7 +29,7 @@ result scope, and any unqualified consumer boundary.
 
 | Crate and source ownership roots | Catalog contract index | Existing behavioral test entry points | Status |
 | --- | --- | --- | --- |
-| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: direct slices for `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, and `common/write_rate.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`; other core modules pending |
+| Core: `crates/core/src/{cloud_layout.rs,codec.rs,common/,failpoints.rs,io/,telemetry/,types.rs}` | `FORMAT-*`, `RES-*`, `PROG-*`, plus filesystem and codec contracts not yet represented by a dedicated catalog ID | `crates/core/src/**/tests.rs`, `crates/core/src/io/conformance_tests.rs`, `crates/core/tests/compression_compatibility.rs`, and production consumers in the other crates | In progress: direct slices for `io/buffered_read.rs`, `io/location.rs`, `common/time.rs`, `common/write_rate.rs`, and concurrent admission in `common/resource_budget.rs`; existing production-path evidence mapped for `telemetry/{names,otel,propagation,recovery_progress}`; remaining core modules pending |
 | Durability: `crates/durability/src/{lease/,metadata/,wal/}` | `AUTH-*`, `WAL-*`, `CLOUD-*`, `SST-8`, `SST-9`, `ACCT-*`, `PROG-*`, `FORMAT-*` | `crates/durability/src/**/tests.rs`, `crates/durability/tests/`, and Midge recovery/authority suites | Pending |
 | Table: `crates/table/src/{memtable/,sst/}` | `SST-1`–`SST-7`, `SST-10`, `TX-*`, `FORMAT-*`, `RES-*` | `crates/table/src/**/tests.rs`, `crates/table/tests/block_cache_lifecycle.rs`, and Midge SST/transaction suites | Pending |
 | Storage: `crates/storage/src/{cloud/,config/,filesystem/,hybrid/,inventory.rs,object_store.rs,providers/,remote_block_cache.rs,remote_sst.rs,simulated.rs,retained_callback.rs,write_receipt.rs}` | `CLOUD-*`, `AUTH-*`, `RES-*`, `PROG-*`, `ACCT-*` | `crates/storage/src/**/tests.rs`, `crates/storage/src/backend_contract_tests.rs`, and Midge cloud/provider qualification suites | Pending |
@@ -112,6 +113,34 @@ result scope, and any unqualified consumer boundary.
 - Full core unit suite: `cargo test --locked -p cntryl-midge-core --lib` — 262 passed.
 - `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
 - `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,469 compliant, 0 violations.
+
+## Completed slice: concurrent resource-budget admission
+
+| Production owner | Contract and consumers | Behavioral tests | Result and scope |
+| --- | --- | --- | --- |
+| `crates/core/src/common/resource_budget.rs` (`ResourceBudget::charge`, hierarchical reservation accounting) | A child admission also charges every parent. Concurrent sibling admissions must not exceed shared parent capacity; a parent refusal must unwind the child's provisional charge so the caller can retry after capacity is released. Resource budgets bound retained buffers and streaming work across engine subsystems. | New `common::resource_budget::hierarchy_tests::should_unwind_concurrent_sibling_admission_before_retrying`; existing hierarchy, shared-credit, resize/split, contention-provenance, and owner-accounting tests in `resource_budget.rs` and `resource_budget/owners.rs`. | Focused result: 1 passed. No defect found for two sibling children racing to admit 70 bytes against a 100-byte parent, rollback of the losing child's provisional charge, and retry after the winner releases capacity. Other hierarchy shapes and concurrent schedules remain bounded by their existing named tests. |
+
+### Jev checkpoints
+
+- **Hypothesis:** selected resource-budget ownership/release because its atomic
+  child-to-parent accounting has high impact and existing sibling-refusal
+  coverage was sequential.
+- **Test design:** asked Jev to challenge a barrier-synchronized pair of 70-byte
+  reservations under a 100-byte root. The test also checks losing-child
+  rollback and a successful retry after releasing the winner.
+- **Result interpretation:** the focused test passed against unchanged
+  production code. Source inspection confirmed parent refusal rolls back the
+  child's provisional charge. Jev accepted a bounded no-defect interpretation.
+- **Closure:** closed only the concurrent sibling admission, rollback, and
+  post-release retry scenario; broader ResourceBudget behavior remains scoped
+  to its existing tests.
+
+### Verification
+
+- `cargo test --locked -p cntryl-midge-core --lib common::resource_budget::hierarchy_tests::should_unwind_concurrent_sibling_admission_before_retrying` — 1 passed.
+- `cargo test --locked -p cntryl-midge-core --all-features --lib` — 277 passed.
+- `cargo clippy --locked -p cntryl-midge-core --all-features --lib --tests -- -D warnings -D clippy::pedantic` — passed.
+- `cargo fmt --all --check` — passed; `cntryl-tools validate-tests` — 5,475 compliant, 0 violations.
 
 ## Completed slice: exact-size filesystem locations
 
