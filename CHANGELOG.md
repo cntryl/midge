@@ -9,6 +9,28 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.9] - 2026-12-26
+
+### Fixed
+
+- Cloud flush and compaction retries now preserve the memory budget for SST
+  name reservations. Shutdown drains recovered and requeued cloud WAL uploads
+  before the final seal, including when reopening with an 8 MiB budget (#1409).
+- Cloud compaction can reuse an SST name when admission fails before a worker
+  or remote output takes ownership (#1412).
+- A writer that loses its lease after publishing the cloud WAL catalog stops
+  accepting writes and fails outstanding durability waits. Recovery can still
+  use the published entry (#1414).
+- SST trie readers reject overflowing 64-bit varints as corruption (#1429).
+- `BloomWriter::new` now rejects invalid false-positive rates before allocation
+  and builds a 64-bit filter for a rate of 1.0 (#1433).
+
+### Rollback
+
+- Rollback to 0.11.8 is supported. Both releases use the same database format.
+  Follow the [migration guide](docs/operations/migration-guide.md) for cloud
+  writer recovery and rollback.
+
 ## [0.11.8] - 2026-12-25
 
 ### Fixed
@@ -1389,7 +1411,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.8...HEAD
+[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.9...HEAD
+[0.11.9]: https://github.com/cntryl/midge/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/cntryl/midge/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/cntryl/midge/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/cntryl/midge/compare/v0.11.5...v0.11.6
