@@ -1045,6 +1045,67 @@ mod tests {
         assert_eq!(incomplete.edit_checkpoint_id, 0);
     }
 
+    #[test]
+    fn should_reject_unsafe_sst_name_in_every_manifest_collection_when_decoding_bodies() {
+        // Arrange
+        let unsafe_name = "../escape.sst";
+        let file = crate::metadata::FileMeta {
+            name: unsafe_name.into(),
+            cf_id: 0,
+            ..Default::default()
+        };
+        let mut active = Manifest::default();
+        active.files.push(file.clone());
+
+        let mut retired = Manifest::default();
+        retired
+            .retired_ssts
+            .insert(unsafe_name.into(), file.clone());
+
+        let mut dropped = Manifest::default();
+        dropped
+            .apply_edit(&crate::metadata::ManifestEdit::CreateColumnFamily {
+                id: 1,
+                name: "dropped-family".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        dropped
+            .apply_edit(&crate::metadata::ManifestEdit::DropColumnFamilyAt {
+                id: 1,
+                drop_sequence: 1,
+                dropped_sst_names: Vec::new(),
+            })
+            .unwrap();
+        dropped.column_families[0]
+            .dropped_sst_names
+            .push(unsafe_name.into());
+
+        let scope = DeadlineScope::new(cntryl_midge_core::common::OperationDeadline::unbounded());
+
+        // Act
+        for (collection, manifest) in [
+            ("active", active),
+            ("retired", retired),
+            ("dropped", dropped),
+        ] {
+            let snapshot =
+                super::super::codec::encode(super::super::codec::MANIFEST, &manifest).unwrap();
+            let error = ManifestPersistence::decode_bodies(&snapshot, None, &scope)
+                .expect_err("manifest with an unsafe SST name must be rejected");
+
+            // Assert
+            assert!(
+                matches!(&error, MidgeError::Corruption(_)),
+                "{collection} SST name should produce corruption, got: {error}"
+            );
+            assert!(
+                error.to_string().contains("SST name"),
+                "{collection} SST name should be identified, got: {error}"
+            );
+        }
+    }
+
     /// Create a unique temp directory for tests
     fn create_test_dir() -> PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};

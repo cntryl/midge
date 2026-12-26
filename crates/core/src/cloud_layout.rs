@@ -150,8 +150,8 @@ pub fn temp_object_key(file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        compaction_file_name, file_name, object_key, parse_compaction_file_name, temp_object_key,
-        CloudObjectLayout, PersistedSstName,
+        compaction_file_name, file_name, object_key, parse_compaction_file_name, parse_file_name,
+        temp_object_key, CloudObjectLayout, PersistedSstName,
     };
 
     #[test]
@@ -223,6 +223,7 @@ mod tests {
             "/absolute.sst",
             "C:\\absolute.sst",
             "alternate:stream.sst",
+            "\0.sst",
             "not-an-sst.tmp",
         ];
 
@@ -253,6 +254,39 @@ mod tests {
         assert_eq!(names, sorted);
         assert_eq!(names[0], "000007_02_00000000000000000001.sst");
         assert_eq!(names[3], "000007_02_18446744073709551615.sst");
+    }
+
+    #[test]
+    fn should_round_trip_canonical_sst_names_at_numeric_boundaries() {
+        // Arrange
+        let identities = [(0, 0, 0), (7, 2, 1), (u32::MAX, u32::MAX, u64::MAX)];
+
+        // Act
+        let parsed = identities.map(|(cf_id, level, sequence)| {
+            let name = file_name(cf_id, level, sequence);
+            parse_file_name(&name)
+        });
+
+        // Assert
+        assert_eq!(parsed, identities.map(Some));
+    }
+
+    #[test]
+    fn should_reject_noncanonical_sst_names_during_parsing() {
+        // Arrange
+        let invalid = [
+            "7_2_41.sst",
+            "000007_02_00000000000000000041_extra.sst",
+            "000007_02_18446744073709551616.sst",
+            "4294967296_02_00000000000000000041.sst",
+            "000007_02_00000000000000000041.tmp",
+        ];
+
+        // Act
+        let parsed = invalid.map(parse_file_name);
+
+        // Assert
+        assert_eq!(parsed, [None; 5]);
     }
 
     #[test]
