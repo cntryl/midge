@@ -40,6 +40,10 @@ pub(in crate::runtime::event_loop) struct CloudPublicationPipeline {
 }
 
 impl CloudPublicationPipeline {
+    pub(in crate::runtime::event_loop) fn is_idle(&self) -> bool {
+        self.running.is_none() && self.pending.is_empty()
+    }
+
     pub(in crate::runtime::event_loop) fn held_uploads(
         &self,
     ) -> cntryl_midge_storage::hybrid::backend::HeldUploads {

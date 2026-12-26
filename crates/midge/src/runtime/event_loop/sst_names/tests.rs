@@ -1,6 +1,8 @@
 use super::*;
 use crate::runtime::event_loop::tests::create_test_cloud_event_loop;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::{MidgeResult, OperationDeadline};
+use cntryl_midge_core::io::FsPath;
 use cntryl_midge_durability::lease::{CloudMetadataGeneration, CloudMetadataHead};
 use std::time::Duration;
 
@@ -17,6 +19,231 @@ fn generation(event_loop: &EventLoop) -> CloudMetadataGeneration {
         panic!("reservation must be mirrored")
     };
     generation
+}
+
+#[test]
+fn should_use_flush_memory_when_reserving_a_flush_name_at_8_mib() -> MidgeResult<()> {
+    // Arrange: the compaction metadata pool cannot hold even a trivial cut,
+    // while the independent root-level flush allowance can.
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let directory = tempfile::tempdir()?;
+    let options = crate::OpenOptions::cloud_simulated(
+        directory.path().join("cache"),
+        "name-reservation-memory",
+        "",
+    )
+    .memory_budget(crate::MemoryBudget::Bytes(8 * 1024 * 1024))
+    .build()?;
+    let memory = crate::runtime::memory::EngineMemory::new(&options);
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(ResourceBudget::new(1));
+    event_loop.state.memory = Some(memory);
+    event_loop.pipeline.inline_flush_worker = false;
+
+    // Act
+    let started = event_loop.begin_sst_name_reservation(
+        0,
+        1,
+        None,
+        cntryl_midge_durability::metadata::accounting::Origin::CloudFlush,
+    )?;
+    event_loop
+        .drain_metadata_mirror_within(&OperationDeadline::from_budget(Duration::from_secs(5)))?;
+
+    // Assert
+    assert!(started);
+    assert_eq!(event_loop.state.sst_names.reserved_through[&0], 17);
+    Ok(())
+}
+
+#[test]
+fn should_keep_flush_memory_when_name_capture_waits_for_the_publication_turn() -> MidgeResult<()> {
+    // Arrange
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let directory = tempfile::tempdir()?;
+    let options = crate::OpenOptions::cloud_simulated(
+        directory.path().join("cache"),
+        "waiting-name-memory",
+        "",
+    )
+    .memory_budget(crate::MemoryBudget::Bytes(8 * 1024 * 1024))
+    .build()?;
+    event_loop.state.memory = Some(crate::runtime::memory::EngineMemory::new(&options));
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(ResourceBudget::new(1));
+    event_loop.pipeline.inline_flush_worker = false;
+    let held_lock = event_loop.publication.metadata_publication_lock.clone();
+    let guard = held_lock
+        .lock_for(Duration::from_secs(5))
+        .expect("held publication turn");
+
+    // Act
+    assert!(event_loop.begin_sst_name_reservation(
+        0,
+        1,
+        None,
+        cntryl_midge_durability::metadata::accounting::Origin::CloudFlush,
+    )?);
+    drop(guard);
+    event_loop
+        .drain_metadata_mirror_within(&OperationDeadline::from_budget(Duration::from_secs(5)))?;
+
+    // Assert
+    assert_eq!(event_loop.state.sst_names.reserved_through[&0], 17);
+    Ok(())
+}
+
+#[test]
+fn should_use_compaction_memory_when_reserving_a_compaction_name() -> MidgeResult<()> {
+    // Arrange: unrelated flush capture pressure must not reject compaction.
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let directory = tempfile::tempdir()?;
+    let options = crate::OpenOptions::cloud_simulated(
+        directory.path().join("cache"),
+        "compaction-name-memory",
+        "",
+    )
+    .memory_budget(crate::MemoryBudget::Bytes(8 * 1024 * 1024))
+    .build()?;
+    let mut memory = crate::runtime::memory::EngineMemory::new(&options);
+    memory.flush = ResourceBudget::new(1);
+    memory.compaction = ResourceBudget::new(16 * 1024 * 1024);
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(ResourceBudget::new(1));
+    event_loop.state.memory = Some(memory);
+    event_loop.pipeline.inline_flush_worker = false;
+
+    // Act
+    let started = event_loop.begin_sst_name_reservation(
+        0,
+        1,
+        None,
+        cntryl_midge_durability::metadata::accounting::Origin::CompactionBeforeGc,
+    )?;
+    event_loop
+        .drain_metadata_mirror_within(&OperationDeadline::from_budget(Duration::from_secs(5)))?;
+
+    // Assert
+    assert!(started);
+    assert_eq!(event_loop.state.sst_names.reserved_through[&0], 17);
+    Ok(())
+}
+
+#[test]
+fn should_not_reappend_a_durable_name_block_when_capture_keeps_failing() -> MidgeResult<()> {
+    // Arrange: the first reservation journals its boundary, then capture
+    // admission refuses the metadata mirror permanently.
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(ResourceBudget::new(1));
+    event_loop.pipeline.inline_flush_worker = false;
+    let first = event_loop.begin_sst_name_reservation(
+        0,
+        1,
+        None,
+        cntryl_midge_durability::metadata::accounting::Origin::CloudFlush,
+    );
+    let journal = cntryl_midge_core::io::read_all(
+        event_loop.state.fs.as_ref(),
+        &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+    )
+    .map_err(cntryl_midge_core::io::FsError::into_midge)?;
+
+    // Act
+    let retried = event_loop.begin_sst_name_reservation(
+        0,
+        1,
+        None,
+        cntryl_midge_durability::metadata::accounting::Origin::CloudFlush,
+    );
+
+    // Assert
+    assert!(matches!(
+        first,
+        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        retried,
+        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
+    ));
+    assert_eq!(
+        cntryl_midge_core::io::read_all(
+            event_loop.state.fs.as_ref(),
+            &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+        )
+        .map_err(cntryl_midge_core::io::FsError::into_midge)?,
+        journal
+    );
+    let durable =
+        cntryl_midge_durability::metadata::ManifestPersistence::load(&event_loop.state.db_path)
+            .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
+    assert_eq!(durable.next_sst_seqs[&0], 17);
+    Ok(())
+}
+
+#[test]
+fn should_not_reappend_a_durable_name_block_when_compaction_retry_uses_next_name() -> MidgeResult<()>
+{
+    // Arrange: assigning a genuine compaction plan consumes its name before
+    // capture admission fails.
+    let mut event_loop = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    event_loop.publication.metadata_publication_lock = event_loop
+        .publication
+        .metadata_publication_lock
+        .with_phase_memory(ResourceBudget::new(1));
+    event_loop.pipeline.inline_flush_worker = false;
+    let plan = crate::compaction::CompactionPlan::new(0, 1, 2);
+    let first = event_loop.assign_compaction_output_sequence(plan.clone());
+    let journal = cntryl_midge_core::io::read_all(
+        event_loop.state.fs.as_ref(),
+        &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+    )
+    .map_err(cntryl_midge_core::io::FsError::into_midge)?;
+
+    // Act: the retry advances the cursor, but remains inside the durable block.
+    let retried = event_loop.assign_compaction_output_sequence(plan);
+
+    // Assert
+    assert!(matches!(
+        first,
+        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        retried,
+        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
+    ));
+    assert_eq!(
+        cntryl_midge_core::io::read_all(
+            event_loop.state.fs.as_ref(),
+            &FsPath::new(cntryl_midge_durability::metadata::files::JOURNAL),
+        )
+        .map_err(cntryl_midge_core::io::FsError::into_midge)?,
+        journal
+    );
+    assert_eq!(event_loop.state.sst_names.cursor[&0], 3);
+    let durable =
+        cntryl_midge_durability::metadata::ManifestPersistence::load(&event_loop.state.db_path)
+            .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
+    assert_eq!(durable.next_sst_seqs[&0], 17);
+    Ok(())
 }
 
 #[test]

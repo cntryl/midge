@@ -314,25 +314,38 @@ impl EventLoop {
             .unwrap_or(1);
         // Never lower the counter: the edit replays as a max, and memory must
         // match what the journal replays.
-        let next_seq = sst_seq
-            .checked_add(SST_NAME_RESERVATION_BLOCK)
-            .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
-                    "SST filename allocation exhausted".into(),
-                )
-            })?
-            .max(durable_next);
-        let edit_id = self.state.manifest_store.append_for(
-            origin,
-            &cntryl_midge_durability::metadata::ManifestEdit::BumpNextSstSeq { cf_id, next_seq },
-        )?;
-        self.state.manifest.set_next_sst_seq(cf_id, next_seq);
-        self.state.manifest.note_applied_journal_edit(edit_id);
+        let next_seq = if sst_seq < durable_next {
+            durable_next
+        } else {
+            sst_seq
+                .checked_add(SST_NAME_RESERVATION_BLOCK)
+                .ok_or_else(|| {
+                    cntryl_midge_core::common::MidgeError::ResourceLimit(
+                        "SST filename allocation exhausted".into(),
+                    )
+                })?
+                .max(durable_next)
+        };
+        if next_seq > durable_next {
+            let edit_id = self.state.manifest_store.append_for(
+                origin,
+                &cntryl_midge_durability::metadata::ManifestEdit::BumpNextSstSeq {
+                    cf_id,
+                    next_seq,
+                },
+            )?;
+            self.state.manifest.set_next_sst_seq(cf_id, next_seq);
+            self.state.manifest.note_applied_journal_edit(edit_id);
+        }
         let mirror_deadline = deadline
             .copied()
             .unwrap_or_else(|| self.event_loop_cloud_deadline());
         if self.start_metadata_mirror(
-            super::metadata_mirror::MirrorContinuation::SstReservation { cf_id, next_seq },
+            super::metadata_mirror::MirrorContinuation::SstReservation {
+                cf_id,
+                next_seq,
+                origin,
+            },
             mirror_deadline,
         )? {
             return Ok(true);
