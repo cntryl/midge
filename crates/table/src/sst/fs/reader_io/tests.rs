@@ -831,6 +831,16 @@ fn should_reject_corrupt_sparse_index_given_nonmonotonic_offsets_when_opening() 
     // Assert
     assert!(matches!(error, MidgeError::Corruption(_)));
     assert!(error.to_string().contains("non-overlapping"));
+    let budgeted = SstFileIo::open_for_compaction(
+        "nonmonotonic-index.sst",
+        Arc::new(cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?),
+        cntryl_midge_core::common::resource_budget::ResourceBudget::new(2 * 1024 * 1024),
+    );
+    let Err(scan_error) = budgeted else {
+        panic!("corrupt index must fail budgeted SST open");
+    };
+    assert!(matches!(scan_error, MidgeError::Corruption(_)));
+    assert!(scan_error.to_string().contains("non-overlapping"));
     Ok(())
 }
 
@@ -1285,11 +1295,7 @@ fn should_report_corruption_given_shipping_codec_payload_when_reading_through_fu
         let path = temp_dir.path().join("codec.sst");
         crate::sst::fs::finish_writer_to_path(writer, &path)?;
         let reader = SstFileIo::open("codec.sst", Arc::clone(&fs))?;
-        let handle = reader
-            .index_entries()?
-            .get(0)
-            .map(|(_, handle)| handle)
-            .expect("persisted SST has one data handle");
+        let handle = reader.index_entries()?.handle(0);
         let mut bytes = std::fs::read(&path)?;
         let data_start = usize::try_from(handle.offset).expect("data offset fits usize");
         let data_size = usize::try_from(handle.size).expect("data size fits usize");
@@ -1521,7 +1527,8 @@ fn should_reject_corrupt_block_trailer_identically_on_every_block_read_path() ->
     let (first_key, handle) = {
         let reader = SstFileIo::open("corrupt-trailer.sst", Arc::clone(&fs))?;
         let index = reader.index_entries()?;
-        let (key, handle) = index.get(0).expect("one data block");
+        let key = index.key(0);
+        let handle = index.handle(0);
         (key.to_vec(), handle)
     };
     let path = temp_dir.path().join("corrupt-trailer.sst");

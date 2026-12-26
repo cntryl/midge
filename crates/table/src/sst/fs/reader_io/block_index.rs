@@ -143,10 +143,6 @@ impl BlockIndex {
         decode_handle(&self.bytes[start..start + HANDLE_BYTES])
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<(&[u8], BlockHandle)> {
-        (index < self.len()).then(|| (self.key(index), self.handle(index)))
-    }
-
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], BlockHandle)> + '_ {
         (0..self.len()).map(|index| (self.key(index), self.handle(index)))
     }

@@ -134,7 +134,7 @@ impl SstFileIo {
         Ok(())
     }
 
-    pub(super) fn load_metadata(&mut self) -> MidgeResult<()> {
+    pub(super) fn load_metadata(&mut self, load_accelerators: bool) -> MidgeResult<()> {
         // Open file in read-only mode
         // Get file size
         let metadata = self.fs.metadata(&self.path).map_err(FsError::into_midge)?;
@@ -184,34 +184,16 @@ impl SstFileIo {
         self.footer = Some(footer);
         // Correct reads need the bounds, the range tombstones and the index.
         self.load_sst_metadata()?;
-        self.load_index()?;
+        drop(self.ephemeral_index_entries_from(None)?);
         // The rest only makes them faster, and is left out when the memory
         // for file metadata has no room for it.
-        self.load_trie()?;
-        self.load_block_bloom()?;
-        self.index_range_tombstones()?;
+        if load_accelerators {
+            self.load_trie()?;
+            self.load_block_bloom()?;
+            self.index_range_tombstones()?;
+        }
         self.settle_metadata();
 
-        Ok(())
-    }
-
-    fn load_index(&mut self) -> MidgeResult<()> {
-        let handle = self
-            .footer
-            .as_ref()
-            .ok_or_else(|| MidgeError::Corruption("SST footer is missing".into()))?
-            .index_handle;
-        let block = self.read_metadata_block(&handle, "SST index")?;
-        let parsed = self.reserve_metadata(
-            super::block_index::BlockIndex::memory_bound(&block.bytes),
-            "SST index",
-            Need::Required,
-        )?;
-        let index = self.decode_index_entries(&block.bytes)?;
-        drop(block);
-        self.validate_nonoverlapping_references(&index)?;
-        self.retain_metadata(parsed, index.retained_bytes(), "SST index", Need::Required)?;
-        self.index_entries.store(Some(Arc::new(index)));
         Ok(())
     }
 
@@ -580,7 +562,7 @@ impl SstFileIo {
     /// Read one metadata block that correct reads need. Its stored form is
     /// charged while it is decoded, its decoded form until the returned block
     /// is dropped.
-    fn read_metadata_block(
+    pub(super) fn read_metadata_block(
         &self,
         handle: &BlockHandle,
         resource: &'static str,
@@ -610,6 +592,33 @@ impl SstFileIo {
                 Need::Optional => memory.reserve_optional(bytes, resource),
             })
             .transpose()
+    }
+
+    pub(super) fn reserve_required_metadata(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+    ) -> MidgeResult<Option<super::ResourceReservation>> {
+        self.reserve_metadata(bytes, resource, Need::Required)
+    }
+
+    pub(super) fn reserve_scan_plan(
+        &self,
+        bytes: usize,
+    ) -> MidgeResult<Option<super::ResourceReservation>> {
+        Ok(self.settle_required_metadata(
+            self.reserve_required_metadata(bytes, "SST scan block plan")?,
+        ))
+    }
+
+    pub(super) fn settle_required_metadata(
+        &self,
+        reservation: Option<super::ResourceReservation>,
+    ) -> Option<super::ResourceReservation> {
+        match (reservation, self.metadata_budget.as_ref()) {
+            (Some(reservation), Some(memory)) => Some(memory.settle(reservation)),
+            (reservation, _) => reservation,
+        }
     }
 
     /// Keep `retained` bytes of a parse charge with the reader for the
@@ -791,9 +800,9 @@ impl AsRef<[u8]> for ChargedBytes {
 }
 
 /// A decoded metadata block and the charge for its bytes.
-struct MetadataBlock {
-    bytes: bytes::Bytes,
-    _charge: Option<super::ResourceReservation>,
+pub(super) struct MetadataBlock {
+    pub(super) bytes: bytes::Bytes,
+    pub(super) _charge: Option<super::ResourceReservation>,
 }
 
 /// Whether reads would be wrong without a part of the file's metadata, or

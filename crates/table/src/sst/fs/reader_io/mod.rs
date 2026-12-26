@@ -18,7 +18,20 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{File, Fs, FsError, FsPath, OpenMode, OpenOptions};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 
-type IndexEntries = Arc<block_index::BlockIndex>;
+struct IndexLease {
+    index: block_index::BlockIndex,
+    reservation: Option<ResourceReservation>,
+}
+
+impl std::ops::Deref for IndexLease {
+    type Target = block_index::BlockIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
+}
+
+type IndexEntries = Arc<IndexLease>;
 
 /// Exercise the same restart/entry decoder used by point and streaming reads.
 ///
@@ -116,7 +129,7 @@ pub struct SstFileIo {
     diagnostics: Arc<dyn crate::sst::read_path_metrics::SstReadObserver>,
     /// Immutable index publication. The common lookup path loads this
     /// atomically without taking a reader-wide mutex.
-    index_entries: ArcSwapOption<block_index::BlockIndex>,
+    index_entries: ArcSwapOption<IndexLease>,
     format_version: u32,
     index_kind: IndexKind,
     smallest_key: Option<Vec<u8>>,
@@ -433,7 +446,8 @@ pub struct SstStateScan {
     cache_fill: CacheFill,
     initialized: bool,
     lifecycle: SstScanLifecycle,
-    index: Option<IndexEntries>,
+    blocks: Vec<BlockHandle>,
+    plan_reservation: Option<ResourceReservation>,
     first_block: usize,
     last_block: usize,
     next_block: usize,
@@ -454,7 +468,8 @@ struct SstRawVersionScan {
     end: Option<Vec<u8>>,
     initialized: bool,
     lifecycle: SstScanLifecycle,
-    index: Option<IndexEntries>,
+    blocks: Vec<BlockHandle>,
+    plan_reservation: Option<ResourceReservation>,
     first_block: usize,
     last_block: usize,
     next_block: usize,
@@ -488,7 +503,8 @@ impl SstRawVersionScan {
             end,
             initialized: false,
             lifecycle: SstScanLifecycle::Active,
-            index: None,
+            blocks: Vec::new(),
+            plan_reservation: None,
             first_block: 0,
             last_block: 0,
             next_block: 0,
@@ -516,7 +532,7 @@ impl SstRawVersionScan {
 
         let index = self
             .reader
-            .index_entries_from(self.reader.handle.as_deref())?;
+            .ephemeral_index_entries_from(self.reader.handle.as_deref())?;
         if index.is_empty() {
             self.lifecycle = SstScanLifecycle::Exhausted;
             return Ok(());
@@ -528,10 +544,15 @@ impl SstRawVersionScan {
             self.lifecycle = SstScanLifecycle::Exhausted;
             return Ok(());
         };
-        self.first_block = *span.start();
-        self.last_block = *span.end();
-        self.next_block = self.first_block;
-        self.index = Some(index);
+        let plan_bytes = span
+            .clone()
+            .count()
+            .saturating_mul(std::mem::size_of::<BlockHandle>());
+        self.plan_reservation = self.reader.reserve_scan_plan(plan_bytes)?;
+        self.blocks = span.map(|block| index.handle(block)).collect::<Vec<_>>();
+        self.first_block = 0;
+        self.last_block = self.blocks.len().saturating_sub(1);
+        self.next_block = 0;
         Ok(())
     }
 
@@ -541,14 +562,9 @@ impl SstRawVersionScan {
             return Ok(false);
         }
         let block_index = self.next_block;
-        let handle = self
-            .index
-            .as_ref()
-            .and_then(|index| index.get(block_index))
-            .map(|(_, handle)| handle)
-            .ok_or_else(|| {
-                MidgeError::Corruption("SST raw cursor block index is invalid".into())
-            })?;
+        let handle = self.blocks.get(block_index).copied().ok_or_else(|| {
+            MidgeError::Corruption("SST raw cursor block index is invalid".into())
+        })?;
         if block_index == self.last_block {
             self.lifecycle = SstScanLifecycle::Exhausted;
         } else {
@@ -724,7 +740,8 @@ impl SstStateScan {
             cache_fill: CacheFill::Normal,
             initialized: false,
             lifecycle: SstScanLifecycle::Active,
-            index: None,
+            blocks: Vec::new(),
+            plan_reservation: None,
             first_block: 0,
             last_block: 0,
             next_block: 0,
@@ -750,7 +767,7 @@ impl SstStateScan {
 
         let index = self
             .reader
-            .index_entries_from(self.reader.handle.as_deref())?;
+            .ephemeral_index_entries_from(self.reader.handle.as_deref())?;
         if index.is_empty() {
             self.lifecycle = SstScanLifecycle::Exhausted;
             return Ok(());
@@ -763,14 +780,19 @@ impl SstStateScan {
             self.lifecycle = SstScanLifecycle::Exhausted;
             return Ok(());
         };
-        self.first_block = *span.start();
-        self.last_block = *span.end();
+        let plan_bytes = span
+            .clone()
+            .count()
+            .saturating_mul(std::mem::size_of::<BlockHandle>());
+        self.plan_reservation = self.reader.reserve_scan_plan(plan_bytes)?;
+        self.blocks = span.map(|block| index.handle(block)).collect();
+        self.first_block = 0;
+        self.last_block = self.blocks.len().saturating_sub(1);
         self.next_block = if self.reverse {
             self.last_block
         } else {
             self.first_block
         };
-        self.index = Some(index);
         Ok(())
     }
 
@@ -782,10 +804,9 @@ impl SstStateScan {
 
         let block_index = self.next_block;
         let handle = self
-            .index
-            .as_ref()
-            .and_then(|index| index.get(block_index))
-            .map(|(_, handle)| handle)
+            .blocks
+            .get(block_index)
+            .copied()
             .ok_or_else(|| MidgeError::Corruption("SST scan block index is invalid".into()))?;
 
         if self.reverse {
@@ -806,13 +827,10 @@ impl SstStateScan {
             .record_candidate_blocks_checked(1);
         // The bytes this scan can still visit: readahead never leaves them.
         let span = self
-            .index
-            .as_ref()
-            .and_then(|index| {
-                let (_, first) = index.get(self.first_block)?;
-                let (_, last) = index.get(self.last_block)?;
-                Some(first.offset..last.offset.saturating_add(last.size))
-            })
+            .blocks
+            .first()
+            .zip(self.blocks.last())
+            .map(|(first, last)| first.offset..last.offset.saturating_add(last.size))
             .unwrap_or(handle.offset..handle.offset.saturating_add(handle.size));
         // A bypassing scan still caches the block it seeks to, read alone: a
         // reopened scan then starts from the cache, and a pass over many blocks
@@ -1020,7 +1038,8 @@ impl SstFileIo {
             .map_err(FsError::into_midge)?
             .unwrap_or(fs);
         let mut reader = Self::new(path_str, fs);
-        reader.load_metadata()?;
+        reader.load_metadata(true)?;
+        let _ = reader.index_entries()?;
         Ok(reader)
     }
 
@@ -1081,6 +1100,23 @@ impl SstFileIo {
         fs: Arc<dyn Fs>,
         budget: impl Into<ReadMemory>,
     ) -> MidgeResult<Self> {
+        Self::open_for_budget(path_str, fs, budget, false)
+    }
+
+    pub fn open_for_read(
+        path_str: &str,
+        fs: Arc<dyn Fs>,
+        budget: impl Into<ReadMemory>,
+    ) -> MidgeResult<Self> {
+        Self::open_for_budget(path_str, fs, budget, true)
+    }
+
+    fn open_for_budget(
+        path_str: &str,
+        fs: Arc<dyn Fs>,
+        budget: impl Into<ReadMemory>,
+        load_accelerators: bool,
+    ) -> MidgeResult<Self> {
         let budget = budget.into();
         let fs = fs
             .immutable_read_view(&FsPath::new(path_str))
@@ -1092,7 +1128,7 @@ impl SstFileIo {
             "SST reader",
         )?);
         reader.metadata_budget = Some(budget);
-        reader.load_metadata()?;
+        reader.load_metadata(load_accelerators)?;
         Ok(reader)
     }
 
@@ -1103,7 +1139,13 @@ impl SstFileIo {
             .iter()
             .chain(&self.accelerator_reservations)
             .map(ResourceReservation::bytes)
-            .sum()
+            .sum::<usize>()
+            .saturating_add(self.index_entries.load_full().map_or(0, |index| {
+                index
+                    .reservation
+                    .as_ref()
+                    .map_or(0, ResourceReservation::bytes)
+            }))
     }
 
     /// Release what only speeds up lookups. A reader that merges whole files
@@ -1122,13 +1164,26 @@ impl SstFileIo {
     /// memory for its filter or an index should be opened again.
     #[must_use]
     pub fn is_reusable(&self) -> bool {
-        !self.accelerator_postponed
-            && self.metadata_budget.as_ref().is_none_or(|memory| {
-                !self
-                    .metadata_reservations
-                    .iter()
-                    .any(|charge| memory.is_borrowed(charge))
-            })
+        if self.accelerator_postponed {
+            return false;
+        }
+        let Some(memory) = &self.metadata_budget else {
+            return true;
+        };
+        if self
+            .metadata_reservations
+            .iter()
+            .any(|charge| memory.is_borrowed(charge))
+        {
+            return false;
+        }
+        let index = self.index_entries.load_full();
+        index.is_none_or(|index| {
+            index
+                .reservation
+                .as_ref()
+                .is_none_or(|charge| !memory.is_borrowed(charge))
+        })
     }
 
     pub fn file_size(&self) -> u64 {

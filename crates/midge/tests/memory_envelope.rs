@@ -1,7 +1,8 @@
 use cntryl_midge::{
-    ColumnFamilyHandle, Engine, MemoryBudget, MidgeError, MidgeResult, OpenOptions,
-    SharedMemoryBudget, TransactionMode, WriteOptions,
+    ColumnFamilyHandle, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, Query,
+    SharedMemoryBudget, TransactionMode, WorkloadProfile, WriteOptions,
 };
+use std::ops::ControlFlow;
 
 fn overwrite(engine: &Engine, family: &ColumnFamilyHandle, byte: u8) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
@@ -187,6 +188,89 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
             vec![u8::try_from(sequence).unwrap(); 15_000]
         );
     }
+}
+
+#[test]
+fn should_scan_overlapping_long_indexes_at_32_mib() {
+    // Arrange: every overlapping L0 contains the requested key and owns a
+    // roughly 0.9 MiB sparse index, matching the #1405 Schedule layout.
+    let directory = tempfile::tempdir().unwrap();
+    let options = || {
+        OpenOptions::cloud_simulated(
+            directory.path().join("cache"),
+            "memory-envelope",
+            "overlapping-indexes",
+        )
+        .goal(Goal::Throughput)
+        .workload(WorkloadProfile::WriteHeavy)
+        .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
+        .background_compaction(false)
+        .build()
+        .unwrap()
+    };
+    let mut engine = Engine::open(options()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    let keys: Vec<_> = (0..222)
+        .map(|index| format!("{index:04}{}", "x".repeat(4092)).into_bytes())
+        .collect();
+    for generation in 0..17_u8 {
+        for batch in keys.chunks(32) {
+            let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+            for key in batch {
+                transaction
+                    .put(key.clone(), vec![generation; 32_768], None)
+                    .unwrap();
+            }
+            transaction.commit(WriteOptions::cloud_async()).unwrap();
+        }
+        engine.flush_cf(&family).unwrap();
+    }
+    engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let mut reopened = Engine::open(options()).unwrap();
+    let transaction = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+
+    // Act
+    let one = transaction.try_fold_scan::<usize, MidgeError>(
+        &Query::new().prefix(keys[100].clone().into()),
+        0,
+        |rows, _, value| {
+            assert_eq!(value[0], 16);
+            Ok(ControlFlow::Continue(rows + 1))
+        },
+    );
+    let first = transaction.try_fold_scan::<usize, MidgeError>(
+        &Query::new().limit(1),
+        0,
+        |rows, _, value| {
+            assert_eq!(value[0], 16);
+            Ok(ControlFlow::Continue(rows + 1))
+        },
+    );
+    let repeated = transaction.try_fold_scan::<usize, MidgeError>(
+        &Query::new().prefix(keys[100].clone().into()),
+        0,
+        |rows, _, value| {
+            assert_eq!(value[0], 16);
+            Ok(ControlFlow::Continue(rows + 1))
+        },
+    );
+    let all = transaction.try_fold_scan::<usize, MidgeError>(&Query::new(), 0, |rows, _, value| {
+        assert_eq!(value[0], 16);
+        Ok(ControlFlow::Continue(rows + 1))
+    });
+    drop(transaction);
+
+    // Assert
+    assert_eq!(one.unwrap(), 1);
+    assert_eq!(first.unwrap(), 1);
+    assert_eq!(repeated.unwrap(), 1);
+    assert_eq!(all.unwrap(), 222);
+    let compaction = reopened.compact_all();
+    compaction.unwrap();
+    reopened
+        .shutdown(std::time::Duration::from_secs(30))
+        .unwrap();
 }
 
 #[test]
