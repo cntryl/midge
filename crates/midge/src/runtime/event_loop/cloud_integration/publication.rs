@@ -156,13 +156,15 @@ impl EventLoop {
             }
         }
         if let Err(error) = self.validate_accepted_wal_authority_within(deadline) {
-            self.requeue_failed_cloud_upload(
-                first_upload.segment_id,
-                &Self::cloud_ack_error(
-                    "writer lease validation failed after cloud WAL publication",
-                    error,
-                ),
+            let error = Self::cloud_ack_error(
+                "writer lease validation failed after cloud WAL publication",
+                error,
             );
+            if error.severity() == cntryl_midge_core::common::Severity::Fenced {
+                self.fence_cloud_upload(first_upload.segment_id, &error);
+            } else {
+                self.requeue_failed_cloud_upload(first_upload.segment_id, &error);
+            }
             return false;
         }
         self.actors
