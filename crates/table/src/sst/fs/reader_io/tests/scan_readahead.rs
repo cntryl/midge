@@ -57,7 +57,7 @@ fn block_region_reads(
     reads: &[(u64, u64)],
     index: &super::block_index::BlockIndex,
 ) -> Vec<(u64, u64)> {
-    let (_, last) = index.get(index.len() - 1).expect("SST has data blocks");
+    let last = index.handle(index.len() - 1);
     let region_end = last.offset + last.size;
     reads
         .iter()
@@ -71,6 +71,30 @@ fn bypass_scan(reader: &Arc<SstFileIo>, reverse: bool) -> SstStateScan {
 }
 
 #[test]
+fn should_release_full_index_after_planning_a_bounded_scan() -> MidgeResult<()> {
+    // Arrange
+    let temp_dir = tempfile::tempdir()?;
+    write_streaming_sst(&temp_dir, "ephemeral-index.sst")?;
+    let fs =
+        Arc::new(cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?);
+    let reader = Arc::new(SstFileIo::open_for_compaction(
+        "ephemeral-index.sst",
+        fs,
+        ResourceBudget::new(2 * 1024 * 1024),
+    )?);
+    assert!(reader.index_entries.load_full().is_none());
+    let mut scan = bypass_scan(&reader, false);
+
+    // Act
+    assert!(scan.next().transpose()?.is_some());
+
+    // Assert: the cursor keeps only handles, so the full BlockIndex does not
+    // become a long-lived reader-cache charge.
+    assert!(reader.index_entries.load_full().is_none());
+    Ok(())
+}
+
+#[test]
 fn should_read_only_the_seek_block_given_bypass_scan_when_taking_first_row() -> MidgeResult<()> {
     for reverse in [false, true] {
         // Arrange
@@ -78,12 +102,11 @@ fn should_read_only_the_seek_block_given_bypass_scan_when_taking_first_row() -> 
         write_streaming_sst(&temp_dir, "first-row.sst")?;
         let (counting_fs, reader) = open_cached_counting_reader(&temp_dir, "first-row.sst")?;
         let index = reader.index_entries()?;
-        let (_, seek_block) = if reverse {
-            index.get(index.len() - 1)
+        let seek_block = if reverse {
+            index.handle(index.len() - 1)
         } else {
-            index.get(0)
-        }
-        .expect("SST has data blocks");
+            index.handle(0)
+        };
         counting_fs.clear_reads();
 
         // Act

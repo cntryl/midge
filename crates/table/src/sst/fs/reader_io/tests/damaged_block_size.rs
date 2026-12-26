@@ -22,11 +22,9 @@ fn should_report_corruption_when_a_damaged_block_claims_more_memory_than_the_poo
         )?;
     }
     crate::sst::fs::finish_writer_to_path(writer, &directory.path().join("damaged.sst"))?;
-    let (_, handle) = SstFileIo::open("damaged.sst", fs.clone())?
+    let handle = SstFileIo::open("damaged.sst", fs.clone())?
         .index_entries()?
-        .get(0)
-        .map(|(key, handle)| (key.to_vec(), handle))
-        .expect("SST has a data block");
+        .handle(0);
     let path = directory.path().join("damaged.sst");
     let mut bytes = std::fs::read(&path)?;
     // The payload starts after the 4-byte frame length with its decoded size.

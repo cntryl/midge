@@ -38,14 +38,12 @@ fn compact(
     names
         .iter()
         .map(|name| {
-            let reader = SstFileIo::open_for_compaction(
-                name,
-                factory.output_fs(),
-                ResourceBudget::new(memory),
-            )?;
+            let reader =
+                SstFileIo::open_for_read(name, factory.output_fs(), ResourceBudget::new(memory))?;
+            let points = reader.scan_range_state(None, None)?.len();
             Ok(Output {
                 metadata_bytes: reader.metadata_bytes(),
-                points: reader.scan_range_state(None, None)?.len(),
+                points,
                 range_sequences: reader
                     .range_tombstones_ref()
                     .iter()

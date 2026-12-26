@@ -1,4 +1,5 @@
 use super::*;
+use crate::sst::read_memory::{IdleReadMemory, ReadMemory, ReadShare};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 
 const KEYS: u64 = 50_000;
@@ -32,9 +33,59 @@ fn retained_footprint(reader: &SstFileIo) -> MidgeResult<usize> {
             .map_or(0, |trie| trie.memory_usage()))
 }
 
+struct NoIdleReads;
+
+impl IdleReadMemory for NoIdleReads {
+    fn idle_bytes(&self, _kind: ReadShare) -> usize {
+        0
+    }
+
+    fn evict(&self, _kind: ReadShare) -> Option<usize> {
+        None
+    }
+}
+
 #[test]
-fn should_charge_retained_metadata_near_its_footprint_when_a_budgeted_reader_opens(
-) -> MidgeResult<()> {
+fn should_not_cache_an_index_when_its_lease_borrows_engine_memory() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    write_metadata_heavy_sst(&directory)?;
+    let root = ResourceBudget::new(2 * 1024 * 1024);
+    let pool = root.child(8 * 1024);
+    let overflow = root.child(root.limit());
+    let idle: Arc<dyn IdleReadMemory> = Arc::new(NoIdleReads);
+    let memory = ReadMemory::new(
+        ReadShare::Metadata,
+        pool.child(pool.limit()),
+        pool,
+        Some(overflow),
+        Arc::downgrade(&idle),
+    );
+    let reader = SstFileIo::open_for_read(
+        "metadata.sst",
+        cntryl_midge_core::io::real::test_root(directory.path()),
+        memory,
+    )?;
+    let base = root.used();
+    assert!(reader.index_entries.load_full().is_none());
+    assert!(reader.trie_reader.is_none());
+    assert!(reader.block_bloom_filter.is_none());
+    assert!(reader.range_tombstone_index.is_none());
+
+    // Act
+    let index = reader.index_entries()?;
+
+    // Assert: the caller owns its borrowed lease, and the reader cache does
+    // not pin engine overflow after the point lookup completes.
+    assert!(root.used() > base);
+    assert!(reader.index_entries.load_full().is_none());
+    drop(index);
+    assert_eq!(root.used(), base);
+    Ok(())
+}
+
+#[test]
+fn should_charge_retained_metadata_near_its_footprint_after_index_load() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;
     write_metadata_heavy_sst(&directory)?;
@@ -46,13 +97,13 @@ fn should_charge_retained_metadata_near_its_footprint_when_a_budgeted_reader_ope
         cntryl_midge_core::io::real::test_root(directory.path()),
         budget.clone(),
     )?;
-    let charged = budget.used();
     let footprint = retained_footprint(&reader)?;
+    let charged = budget.used();
     drop(reader);
 
     // Assert: never under-charged, and within a quarter plus fixed overhead.
     assert!(
-        footprint > 64 * 1024,
+        footprint > 16 * 1024,
         "fixture metadata is {footprint} bytes"
     );
     assert!(

@@ -1,5 +1,5 @@
 use super::block_index::BlockIndex;
-use super::{BlockHandle, IndexEntries, SstFileIo};
+use super::{BlockHandle, IndexEntries, IndexLease, SstFileIo};
 use crate::sst::cache::{CacheFill, CacheKey};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::File;
@@ -23,7 +23,9 @@ impl SstFileIo {
             || self.read_block(&footer.index_handle),
             |file| self.read_block_from(file, &footer.index_handle),
         )?;
-        self.decode_index_entries(&index_data)
+        let index = self.decode_index_entries(&index_data)?;
+        self.validate_nonoverlapping_references(&index)?;
+        Ok(index)
     }
 
     pub(super) fn decode_index_entries(&self, index_data: &[u8]) -> MidgeResult<BlockIndex> {
@@ -39,12 +41,53 @@ impl SstFileIo {
             return Ok(cached);
         }
 
-        let parsed = Arc::new(self.parse_index_entries_from(file)?);
+        let parsed = Arc::new(self.load_index_lease_from(file)?);
+        let borrowed = parsed.reservation.as_ref().is_some_and(|reservation| {
+            self.metadata_budget
+                .as_ref()
+                .is_some_and(|memory| memory.is_borrowed(reservation))
+        });
+        if borrowed {
+            return Ok(parsed);
+        }
         // Concurrent cold readers may parse the same immutable index more
         // than once. Publishing either equivalent result is safe, and avoids
         // placing a mutex in every subsequent point-read hot path.
         self.index_entries.store(Some(Arc::clone(&parsed)));
         Ok(parsed)
+    }
+
+    pub(super) fn ephemeral_index_entries_from(
+        &self,
+        file: Option<&dyn File>,
+    ) -> MidgeResult<IndexEntries> {
+        if let Some(cached) = self.index_entries.load_full() {
+            return Ok(cached);
+        }
+        self.load_index_lease_from(file).map(Arc::new)
+    }
+
+    fn load_index_lease_from(&self, _file: Option<&dyn File>) -> MidgeResult<IndexLease> {
+        let index_handle = self
+            .footer
+            .as_ref()
+            .ok_or_else(|| MidgeError::Corruption("No footer".into()))?
+            .index_handle;
+        let block = self.read_metadata_block(&index_handle, "SST index")?;
+        let mut reservation = self.reserve_required_metadata(
+            super::block_index::BlockIndex::memory_bound(&block.bytes),
+            "SST index",
+        )?;
+        let index = self.decode_index_entries(&block.bytes)?;
+        drop(block);
+        self.validate_nonoverlapping_references(&index)?;
+        if let Some(charge) = &mut reservation {
+            charge.resize(index.retained_bytes(), "SST index")?;
+        }
+        Ok(IndexLease {
+            index,
+            reservation: self.settle_required_metadata(reservation),
+        })
     }
 
     pub(super) fn key_outside_persisted_range(&self, key: &[u8]) -> bool {

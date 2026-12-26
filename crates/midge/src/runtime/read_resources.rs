@@ -333,6 +333,17 @@ impl ReadResources {
         self.reader_for_with_metrics(file_meta, true)
     }
 
+    pub(crate) fn reader_for_scan(&self, file_meta: &FileMeta) -> MidgeResult<Arc<SstFileIo>> {
+        self.diagnostics.sst_metrics().record_reader_cache_miss();
+        let path_str = sst_read_path(&self.sst_path_prefix, &file_meta.name);
+        let opened = SstFileIo::open_for_compaction(
+            &path_str,
+            Arc::clone(&self.sst_fs),
+            self.metadata_budget.clone(),
+        )?;
+        self.decorate_reader(file_meta, &ReaderCacheKey::for_file(file_meta), opened)
+    }
+
     fn reader_for_with_metrics(
         &self,
         file_meta: &FileMeta,
@@ -374,11 +385,33 @@ impl ReadResources {
         cache_key: ReaderCacheKey,
     ) -> MidgeResult<Arc<SstFileIo>> {
         let path_str = sst_read_path(&self.sst_path_prefix, &file_meta.name);
-        let opened = SstFileIo::open_for_compaction(
+        let opened = SstFileIo::open_for_read(
             &path_str,
             Arc::clone(&self.sst_fs),
             self.metadata_budget.clone(),
         )?;
+        let reader = self.decorate_reader(file_meta, &cache_key, opened)?;
+        if reader.is_reusable() {
+            self.idle.readers.insert(
+                cache_key,
+                CachedReader {
+                    reader: Arc::clone(&reader),
+                    last_used: std::sync::atomic::AtomicU64::new(
+                        self.access_clock
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    ),
+                },
+            );
+        }
+        Ok(reader)
+    }
+
+    fn decorate_reader(
+        &self,
+        file_meta: &FileMeta,
+        cache_key: &ReaderCacheKey,
+        opened: SstFileIo,
+    ) -> MidgeResult<Arc<SstFileIo>> {
         if file_meta.size_bytes != 0 && opened.file_size() != file_meta.size_bytes {
             return Err(MidgeError::Corruption(format!(
                 "SST '{}' size differs from its manifest",
@@ -400,19 +433,6 @@ impl ReadResources {
                 .with_block_cache(Arc::clone(&self.idle.block_cache), sst_id)
                 .with_data_budget(self.data_budget.clone())
                 .with_read_path_diagnostics(self.diagnostics.clone()),
-        );
-        if !reader.is_reusable() {
-            return Ok(reader);
-        }
-        self.idle.readers.insert(
-            cache_key,
-            CachedReader {
-                reader: Arc::clone(&reader),
-                last_used: std::sync::atomic::AtomicU64::new(
-                    self.access_clock
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                ),
-            },
         );
         Ok(reader)
     }
@@ -539,6 +559,30 @@ mod tests {
             cntryl_midge_core::types::KeyState::Value(value, 7, None, EntryType::Put)
                 if value.as_ref() == b"value"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn should_keep_scan_reader_transient_without_reusing_point_cache() -> MidgeResult<()> {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let file = write_test_sst(&directory, "scan-only.sst")?;
+        let fs = Arc::new(
+            cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
+        );
+        let resources = ReadResources::new(fs, PathBuf::new(), 64 * 1024, CachePolicyType::Lru);
+
+        // Act
+        let first = resources.reader_for_scan(&file)?;
+        let second = resources.reader_for_scan(&file)?;
+
+        // Assert
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(resources.cached_reader_count(), 0);
+        drop((first, second));
+        let point = resources.reader_for(&file)?;
+        assert_eq!(resources.cached_reader_count(), 1);
+        drop(point);
         Ok(())
     }
 

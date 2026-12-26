@@ -101,7 +101,7 @@ impl SstLevelStateIterator {
                 .diagnostics
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
-            let reader = match self.snapshot.sst_reader(&file_meta) {
+            let reader = match self.snapshot.scan_sst_reader(&file_meta) {
                 Ok(reader) => reader,
                 Err(error) => return Some(Err(error)),
             };
@@ -321,7 +321,7 @@ impl SnapshotScan {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> MidgeResult<Arc<SstFileIo>> {
-        let reader = self.snapshot.sst_reader(file_meta)?;
+        let reader = self.snapshot.scan_sst_reader(file_meta)?;
         for tombstone in reader.range_tombstones_ref() {
             self.snapshot
                 .diagnostics

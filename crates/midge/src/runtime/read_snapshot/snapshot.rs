@@ -175,6 +175,22 @@ impl ReadSnapshot {
         ))
     }
 
+    pub(super) fn scan_sst_reader(
+        &self,
+        file_meta: &FileMeta,
+    ) -> cntryl_midge_core::common::MidgeResult<Arc<SstFileIo>> {
+        if let Some(resources) = &self.read_resources {
+            return resources.reader_for_scan(file_meta);
+        }
+        let path_str =
+            super::super::read_resources::sst_read_path(&self.sst_path_prefix, &file_meta.name);
+        self.diagnostics.sst_metrics().record_reader_cache_miss();
+        Ok(Arc::new(
+            cntryl_midge_table::sst::fs::SstFileIo::open(&path_str, Arc::clone(&self.sst_fs))?
+                .with_read_path_diagnostics(self.diagnostics.clone()),
+        ))
+    }
+
     pub(crate) fn pinned_sst_names(&self) -> Arc<std::collections::HashSet<String>> {
         self.sst_view.pinned_sst_names()
     }
