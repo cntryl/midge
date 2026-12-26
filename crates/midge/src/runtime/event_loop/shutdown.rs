@@ -200,13 +200,21 @@ impl EventLoop {
             });
         }
 
+        let cloud_uploads_ready_for_final_seal = self.drain_cloud_uploads_before_final_seal(
+            cloud_async,
+            &cloud_shutdown_deadline,
+            &mut shutdown_error,
+        );
+
         // Establish authoritative remote WAL durability before replacing that
         // recovery authority with an SST/manifest checkpoint.
         // Shutdown has stopped admitting requests and no longer services the
         // event loop for ordinary reads or controls. Keep this final seal as a
-        // bounded synchronous drain under `cloud_shutdown_deadline`; active
-        // CloudAsync seals use the pending writer-runner path instead.
-        if cloud_async && self.state.wal.pending_writes > 0 {
+        // bounded synchronous drain under `cloud_shutdown_deadline`. Older
+        // segments must leave the runtime backlog first because a seal cannot
+        // rotate behind them. Active CloudAsync seals use the pending
+        // writer-runner path instead.
+        if cloud_uploads_ready_for_final_seal && self.state.wal.pending_writes > 0 {
             match trace_shutdown_phase(
                 "final-cloud-wal-seal",
                 Some(&cloud_shutdown_deadline),
@@ -228,17 +236,7 @@ impl EventLoop {
             }
         }
 
-        if cloud_async {
-            if let Some(error) =
-                trace_shutdown_phase("cloud-upload-drain", Some(&cloud_shutdown_deadline), || {
-                    self.drain_shutdown_cloud_uploads_within(&cloud_shutdown_deadline)
-                })
-            {
-                if shutdown_error.is_none() {
-                    shutdown_error = Some(error);
-                }
-            }
-        }
+        self.drain_final_cloud_uploads(cloud_async, &cloud_shutdown_deadline, &mut shutdown_error);
 
         // Short-lived cloud writers can remain below the normal memtable
         // threshold forever. Checkpoint their active memtables during a clean
@@ -280,6 +278,47 @@ impl EventLoop {
         }
 
         HandleOutcome::Break
+    }
+
+    fn drain_cloud_uploads_before_final_seal(
+        &mut self,
+        cloud_async: bool,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+        shutdown_error: &mut Option<MidgeError>,
+    ) -> bool {
+        if !cloud_async {
+            return false;
+        }
+        if let Some(error) =
+            trace_shutdown_phase("pre-final-cloud-upload-drain", Some(deadline), || {
+                self.drain_shutdown_cloud_uploads_within(deadline)
+            })
+        {
+            if shutdown_error.is_none() {
+                *shutdown_error = Some(error);
+            }
+            return false;
+        }
+        true
+    }
+
+    fn drain_final_cloud_uploads(
+        &mut self,
+        cloud_async: bool,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+        shutdown_error: &mut Option<MidgeError>,
+    ) {
+        if !cloud_async {
+            return;
+        }
+        let result = trace_shutdown_phase("cloud-upload-drain", Some(deadline), || {
+            self.drain_shutdown_cloud_uploads_within(deadline)
+        });
+        if let Some(error) = result {
+            if shutdown_error.is_none() {
+                *shutdown_error = Some(error);
+            }
+        }
     }
 
     fn drain_shutdown_wal_pipeline(&mut self) {
@@ -439,17 +478,21 @@ impl EventLoop {
             .as_ref()?
             .clone();
         while (storage.pending_upload_count() > 0
-            || !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty())
+            || !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
+            || !self.actors.cloud_coordinator.cloud_publication.is_idle())
             && !deadline.is_expired()
         {
-            // UploadQueue and the runtime backlog are two ownership domains
-            // for the same accepted WAL obligation. A failed readback or
-            // publication transfers work back to the latter, so shutdown must
-            // keep admitting it until durability closes or the configured
-            // drain deadline expires.
+            // UploadQueue, publication workers, and the runtime backlog are
+            // ownership domains for the same accepted WAL obligation. A
+            // failed readback or publication transfers work between them, so
+            // shutdown must drive each until durability closes or the
+            // configured drain deadline expires.
             self.drain_cloud_wal_upload_backlog_within(deadline);
             self.tick_hybrid_storage_within(deadline);
             self.drain_hybrid_storage_events_within(deadline);
+            if let Err(error) = self.drain_cloud_publication_within(deadline) {
+                return Some(error);
+            }
             if !deadline.is_expired() {
                 self.drain_cloud_wal_upload_backlog_within(deadline);
             }
@@ -464,17 +507,19 @@ impl EventLoop {
 
         let storage_pending = storage.pending_upload_count();
         let runtime_pending = self.actors.cloud_coordinator.cloud_wal.backlog().len();
-        if storage_pending > 0 || runtime_pending > 0 {
+        let publication_pending = !self.actors.cloud_coordinator.cloud_publication.is_idle();
+        if storage_pending > 0 || runtime_pending > 0 || publication_pending {
             cntryl_midge_core::failpoints::fail_point!(
                 "midge::shutdown::after_cloud_upload_drain_timeout"
             );
             tracing::warn!(
                 storage_pending,
                 runtime_pending,
+                publication_pending,
                 "Shutdown timeout: CloudAsync uploads remain owned"
             );
             Some(MidgeError::Timeout(format!(
-                "shutdown timed out with {storage_pending} storage-owned and {runtime_pending} runtime-owned cloud uploads"
+                "shutdown timed out with {storage_pending} storage-owned, {runtime_pending} runtime-owned, and publication_pending={publication_pending} cloud uploads"
             )))
         } else {
             tracing::info!("All CloudAsync uploads completed on shutdown");

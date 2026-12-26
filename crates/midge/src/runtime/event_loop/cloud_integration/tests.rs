@@ -1488,6 +1488,7 @@ fn seal_segment_owned_by_runtime_backlog_for_test(
         segment_id,
         max_sequence,
     });
+    el.routing.runtime_response_timeout = Duration::from_secs(5);
     assert_eq!(
         el.actors
             .cloud_coordinator
@@ -8461,12 +8462,13 @@ fn should_not_create_cloud_sst_when_shutdown_has_no_active_writes(
 fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: a failed readback has handed an accepted segment back to the
-    // runtime backlog immediately before shutdown begins.
+    // runtime backlog while a newer active WAL still needs sealing.
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
     append_cloud_async_put(&mut el)?;
-    let (_, max_sequence) = seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
+    seal_segment_owned_by_runtime_backlog_for_test(&mut el)?;
+    let max_sequence = append_cloud_async_put(&mut el)?;
     let request_id = 90_403;
     let response_rx = el.routing.router.register(request_id, "Shutdown");
 
@@ -8491,6 +8493,62 @@ fn should_drain_runtime_owned_wal_retry_before_shutdown_succeeds(
             .pending_upload_count(),
         0
     );
+    assert_eq!(el.state.wal.frontiers.cloud_durable(), max_sequence);
+    Ok(())
+}
+
+#[test]
+fn should_drain_wal_backlog_recreated_by_publication_during_shutdown(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange: the upload is acknowledged, but its publication observes an
+    // already-expired attempt deadline and returns the segment to the runtime
+    // backlog. Shutdown must retry that newly recreated ownership domain.
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let max_sequence = append_cloud_async_put(&mut el)?;
+    let (segment_id, sealed_sequence) = seal_segment_without_remote_proof_for_test(&mut el)?;
+    assert_eq!(max_sequence, sealed_sequence);
+    copy_local_segment_to_remote_wal_for_test(&el, segment_id);
+    el.freeze_active_memtable(0)?;
+    el.drain_shutdown_flush_pipeline_within(
+        &cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5)),
+    )?;
+    el.pipeline.inline_flush_worker = false;
+    el.routing.runtime_response_timeout = Duration::ZERO;
+    el.shutdown.shutdown_cloud_drain_timeout = Duration::from_secs(5);
+    el.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
+        segment_id,
+        max_sequence,
+    });
+    let request_id = 90_407;
+    let response_rx = el.routing.router.register(request_id, "Shutdown");
+
+    // Act
+    let outcome = el.handle_shutdown(Some(request_id));
+
+    // Assert
+    assert_eq!(outcome, super::super::HandleOutcome::Break);
+    let response = response_rx.try_recv();
+    assert!(
+        matches!(
+        response,
+        Ok(RuntimeResponse::Ok {
+            request_id: response_id
+        }) if response_id == request_id
+        ),
+        "{response:?}, durable={}, backlog={}, publication_idle={}, storage_pending={}",
+        el.state.wal.frontiers.cloud_durable(),
+        el.actors.cloud_coordinator.cloud_wal.backlog().len(),
+        el.actors.cloud_coordinator.cloud_publication.is_idle(),
+        el.actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .map_or(0, |storage| storage.pending_upload_count())
+    );
+    assert!(el.actors.cloud_coordinator.cloud_wal.backlog().is_empty());
+    assert!(el.actors.cloud_coordinator.cloud_publication.is_idle());
     assert_eq!(el.state.wal.frontiers.cloud_durable(), max_sequence);
     Ok(())
 }

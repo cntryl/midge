@@ -132,7 +132,7 @@ impl EventLoop {
             &continuation,
             MirrorContinuation::Retention | MirrorContinuation::OrphanSweep(_)
         );
-        let publication_lock = self.publication.metadata_publication_lock.clone();
+        let publication_lock = self.metadata_mirror_publication_lock(&continuation);
         // Maintenance captures nothing new. It finishes a cut whose publication
         // was abandoned, or else only observes selected history.
         let source = if maintenance {
@@ -212,5 +212,26 @@ impl EventLoop {
             started: std::time::Instant::now(),
         });
         Ok(())
+    }
+
+    fn metadata_mirror_publication_lock(
+        &self,
+        continuation: &MirrorContinuation,
+    ) -> crate::runtime::MetadataPublicationLock {
+        let publication_lock = self.publication.metadata_publication_lock.clone();
+        match continuation {
+            MirrorContinuation::SstReservation {
+                origin: cntryl_midge_durability::metadata::accounting::Origin::CompactionBeforeGc,
+                ..
+            } => self.state.memory.as_ref().map_or_else(
+                || publication_lock.clone(),
+                |memory| publication_lock.with_phase_memory(memory.compaction.clone()),
+            ),
+            MirrorContinuation::SstReservation { .. } => self.state.memory.as_ref().map_or_else(
+                || publication_lock.clone(),
+                |memory| publication_lock.with_phase_memory(memory.flush.clone()),
+            ),
+            _ => publication_lock,
+        }
     }
 }

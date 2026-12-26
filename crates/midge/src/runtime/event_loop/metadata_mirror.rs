@@ -9,10 +9,20 @@ mod worker;
 
 #[derive(Clone)]
 pub(super) enum MirrorContinuation {
-    Request { request_id: u64 },
-    Auxiliary { context: String },
-    SstReservation { cf_id: u32, next_seq: u64 },
-    Reclamation { covered: Vec<String> },
+    Request {
+        request_id: u64,
+    },
+    Auxiliary {
+        context: String,
+    },
+    SstReservation {
+        cf_id: u32,
+        next_seq: u64,
+        origin: cntryl_midge_durability::metadata::accounting::Origin,
+    },
+    Reclamation {
+        covered: Vec<String>,
+    },
     Retention,
     OrphanSweep(orphans::OrphanSweepTask),
 }
@@ -337,7 +347,9 @@ impl EventLoop {
                     self.publish_snapshot();
                 }
             }
-            MirrorContinuation::SstReservation { cf_id, next_seq } => {
+            MirrorContinuation::SstReservation {
+                cf_id, next_seq, ..
+            } => {
                 if result.is_ok() {
                     self.state.sst_names.reservation_succeeded();
                     self.state

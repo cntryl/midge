@@ -3,11 +3,35 @@ use cntryl_midge::{
     SharedMemoryBudget, TransactionMode, WorkloadProfile, WriteOptions,
 };
 use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 fn overwrite(engine: &Engine, family: &ColumnFamilyHandle, byte: u8) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(b"key".to_vec(), vec![byte; 64 * 1024], None)?;
     transaction.commit(WriteOptions::buffered())
+}
+
+fn commit_cloud_async_when_admitted(
+    engine: &Engine,
+    family: &ColumnFamilyHandle,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> MidgeResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        for (key, value) in entries {
+            transaction.put(key.clone(), value.clone(), None)?;
+        }
+        match transaction.commit(WriteOptions::cloud_async()) {
+            Ok(()) => return Ok(()),
+            Err(MidgeError::WriteStall(_)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "cloud write admission never cleared");
+                assert!(engine.wait_for_write_stall_clear(family.id(), remaining)?);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[test]
@@ -188,6 +212,69 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
             vec![u8::try_from(sequence).unwrap(); 15_000]
         );
     }
+}
+
+#[test]
+fn should_finish_shutdown_flush_after_reopening_at_8_mib() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let options = || {
+        OpenOptions::cloud_simulated(
+            directory.path().join("8mib"),
+            "memory-envelope",
+            "8mib-reopen-flush",
+        )
+        .goal(Goal::Throughput)
+        .workload(WorkloadProfile::WriteHeavy)
+        .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
+        .build()
+        .unwrap()
+    };
+    let keys: Vec<_> = (0..48)
+        .map(|index| format!("jobs\0{index:04}{}\0run", "x".repeat(4096)).into_bytes())
+        .collect();
+    let mut engine = Engine::open(options()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    for generation in 1..=17_u8 {
+        for batch in keys.chunks(8) {
+            let mut entries = Vec::new();
+            for suffix in batch {
+                for (prefix, len) in [(&b"acme\0sc\0\x01"[..], 25), (&b"acme\0sc\0\x02"[..], 30)] {
+                    entries.push(([prefix, suffix].concat(), vec![generation; len]));
+                }
+            }
+            commit_cloud_async_when_admitted(&engine, &family, &entries).unwrap();
+        }
+        engine.flush_cf(&family).unwrap();
+    }
+    engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let mut reopened = Engine::open(options()).unwrap();
+    assert!(reopened
+        .wait_for_write_stall_clear(0, std::time::Duration::from_secs(30))
+        .unwrap());
+    let update = keys
+        .iter()
+        .map(|suffix| ([&b"acme\0sc\0\x01"[..], suffix].concat(), vec![18; 25]))
+        .collect::<Vec<_>>();
+    commit_cloud_async_when_admitted(
+        &reopened,
+        &reopened.get_column_family("default").unwrap(),
+        &update,
+    )
+    .unwrap();
+
+    // Act
+    reopened
+        .shutdown(std::time::Duration::from_secs(30))
+        .unwrap();
+    drop(reopened);
+
+    // Assert
+    let recovered = Engine::open(options()).unwrap();
+    let transaction = recovered.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+    let key = [&b"acme\0sc\0\x01"[..], &keys[24]].concat();
+    assert_eq!(transaction.get(&key).unwrap().unwrap().as_ref(), &[18; 25]);
 }
 
 #[test]
