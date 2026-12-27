@@ -3,12 +3,14 @@
 //! reaches the request gate. Original signed headers and actual response bytes
 //! are preserved. Do not log the buffered Authorization header.
 
+use cntryl_midge_core::common::time::calendar::parse_rfc3339;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use time::UtcDateTime;
 
 const CATALOG: &str = "/wal/publication-catalog.v1.json";
 const MIRROR: &str = "/wal/publication-catalog.v1.mirror.json";
@@ -73,8 +75,7 @@ impl LeasePutProof {
     }
 
     fn expired(&self) -> bool {
-        chrono::DateTime::parse_from_rfc3339(&self.expires)
-            .is_ok_and(|expires| chrono::Utc::now() > expires)
+        parse_rfc3339(&self.expires).is_some_and(|expires| UtcDateTime::now() > expires)
     }
 
     fn same_authority_owner(&self, other: &Self) -> bool {

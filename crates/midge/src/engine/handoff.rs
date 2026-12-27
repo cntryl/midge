@@ -117,12 +117,11 @@ impl Record {
     /// Expiry is judged by the lease clock, like the lease it protects, so a
     /// test can step a process past an abandoned attempt without waiting.
     fn expired(&self, clock: &LeaseClock) -> bool {
-        self.expires_ms <= clock.now().timestamp_millis()
+        self.expires_ms <= clock.now_millis()
     }
     fn expires_in(&mut self, duration: Duration, clock: &LeaseClock) {
         self.expires_ms = clock
-            .now()
-            .timestamp_millis()
+            .now_millis()
             .saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
     }
     fn is_cancellable(&self) -> bool {

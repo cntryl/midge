@@ -1,8 +1,10 @@
 //! Shared Sqrzl signing and namespace setup for provider qualification tests.
 
+use cntryl_midge_core::common::time::calendar::{aws_dates, http_date};
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
+use time::UtcDateTime;
 
 const SQRZL_ENDPOINT: &str = "http://127.0.0.1:9000";
 const SQRZL_SOCKET: &str = "127.0.0.1:9000";
@@ -97,9 +99,7 @@ fn signed_s3_request_at(
 
     let host = sqrzl_host(endpoint)?;
     let region = "us-east-1";
-    let now = chrono::Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.format("%Y%m%d").to_string();
+    let (date, amz_date) = aws_dates(UtcDateTime::now());
     let payload_hash = hex::encode(Sha256::digest(body));
     let mut headers = [
         ("host".to_string(), host.to_string()),
@@ -206,9 +206,7 @@ pub fn signed_gcs_request(
     use hmac::{Hmac, KeyInit, Mac};
     use sha1::Sha1;
 
-    let date = chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let date = http_date(UtcDateTime::now());
     let string_to_sign = format!("{method}\n\n{content_type}\n{date}\n{path}");
     let secret_key = sqrzl_secret_key();
     let mut mac =
@@ -379,9 +377,7 @@ pub fn signed_azure_request(
     body: &[u8],
     extra_headers: Vec<(&str, &str)>,
 ) -> Result<Vec<u8>, String> {
-    let date = chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let date = http_date(UtcDateTime::now());
     let mut headers = vec![
         ("x-ms-date".to_string(), date),
         ("x-ms-version".to_string(), "2026-10-06".to_string()),

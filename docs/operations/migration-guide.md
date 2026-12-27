@@ -11,6 +11,21 @@ compatibility and recovery tests, and keep a verified application-level
 backup before changing binaries. Use the applicable release transition below
 before upgrading an existing database.
 
+## 0.11.9 to 0.11.10
+
+Stop writers and complete `engine.shutdown(timeout)` before replacing the
+binary or dependency. FORMAT 9 and FORMAT 10 databases open without a format
+migration. Lease records and backup manifests keep their RFC 3339 timestamps.
+
+Code that calls `cntryl_midge_durability::lease::LeaseClock::now()` directly
+now receives `time::UtcDateTime`. Replace `clock.now().timestamp_millis()`
+with `clock.now_millis()`. The engine's public clock still reports Unix
+milliseconds through `Clock::now_millis()`.
+
+Rollback to 0.11.9 is supported. If a 0.11.10 writer crashed, complete recovery
+with 0.11.10 and shut it down cleanly before restarting with 0.11.9. If recovery
+fails, restore a verified backup.
+
 ## 0.11.8 to 0.11.9
 
 Stop writers and complete `engine.shutdown(timeout)` before replacing the

@@ -5,6 +5,7 @@ use cntryl_midge::{
     MemoryBudget, MidgeError, OpenOptions, OpenOptionsBuilder, Query, RuntimeMetricsSnapshot,
     TransactionMode, WorkloadProfile, WriteOptions,
 };
+use cntryl_midge_core::common::time::calendar::{aws_dates, http_date};
 use cntryl_stress::{
     LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome, ProgressHandle,
     StressContext,
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::UtcDateTime;
 
 #[path = "stress_scenarios/client_progress.rs"]
 mod client_progress;
@@ -2550,9 +2552,7 @@ fn signed_s3_namespace(namespace: &str) -> Result<(), String> {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or("127.0.0.1")),
         None => url.host_str().unwrap_or("127.0.0.1").to_string(),
     };
-    let now = chrono::Utc::now();
-    let date = now.format("%Y%m%d").to_string();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let (date, amz_date) = aws_dates(UtcDateTime::now());
     let payload_hash = hex::encode(Sha256::digest(b""));
     let path = format!("/{namespace}");
     let canonical_headers =
@@ -2597,9 +2597,7 @@ fn signed_azure_namespace(container: &str) -> Result<(), String> {
     use sha2::Sha256;
 
     let endpoint = sqrzl_endpoint();
-    let date = chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let date = http_date(UtcDateTime::now());
     let path = format!("/admin/{container}");
     let canonical_headers = format!("x-ms-date:{date}\nx-ms-version:2025-01-05\n");
     let canonical_resource = format!("/admin{path}\nrestype:container");
@@ -2628,9 +2626,7 @@ fn signed_gcs_xml_namespace(bucket: &str) -> Result<(), String> {
 
     let endpoint = sqrzl_endpoint();
     let path = format!("/{bucket}");
-    let date = chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
+    let date = http_date(UtcDateTime::now());
     let string_to_sign = format!("PUT\n\n\n{date}\n{path}");
     let secret = sqrzl_secret()?;
     let mut mac =

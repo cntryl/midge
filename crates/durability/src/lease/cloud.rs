@@ -13,12 +13,14 @@ use super::traits::{
     CloudMetadataGenerationIdentity, CloudMetadataHead, LeaderAcquisition, LeaderRecord,
     LeaderStore, LeaseError, LeaseGuard, LeaseValidity, PrimaryLease,
 };
+use cntryl_midge_core::common::time::calendar::{parse_rfc3339, rfc3339};
 use cntryl_midge_storage::cloud::{
     CloudError, CloudEvent, CloudOutcome, CloudStorage, ObjectMetadata,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use time::{SignedDuration, UtcDateTime};
 
 /// Default TTL for cloud leases (30 seconds).
 const DEFAULT_CLOUD_LEASE_TTL_SECS: u64 = 30;
@@ -73,8 +75,8 @@ struct CachedMigrationGate {
 
 struct LeaseDeadlines {
     valid_until: Instant,
-    now: chrono::DateTime<chrono::Utc>,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    now: UtcDateTime,
+    expires_at: UtcDateTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,8 +255,8 @@ impl ProviderLeaderStore {
             epoch: Some(epoch),
             holder_id: holder_id.to_string(),
             owner_token: Some(self.owner_token.clone()),
-            acquired_at: now.to_rfc3339(),
-            expires_at: expires_at.to_rfc3339(),
+            acquired_at: rfc3339(now),
+            expires_at: rfc3339(expires_at),
             committed_metadata: None,
             migration_gate,
         };
@@ -372,11 +374,8 @@ pub struct CloudStorageLease {
 
 /// Keep the full TTL precision in the shared expiry so it cannot precede
 /// the holder's monotonic validity because of truncation.
-pub(super) fn lease_expiry(
-    now: chrono::DateTime<chrono::Utc>,
-    ttl: Duration,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    now.checked_add_signed(chrono::Duration::from_std(ttl).ok()?)
+pub(super) fn lease_expiry(now: UtcDateTime, ttl: Duration) -> Option<UtcDateTime> {
+    now.checked_add(SignedDuration::try_from(ttl).ok()?)
 }
 
 impl CloudStorageLease {
@@ -790,25 +789,25 @@ impl LeaseDocument {
     /// Check if the lease has expired based on `expires_at`.
     #[cfg(test)]
     fn is_expired(&self) -> Result<bool, LeaseError> {
-        self.is_expired_with_tolerance(Duration::ZERO, chrono::Utc::now())
+        self.is_expired_with_tolerance(Duration::ZERO, UtcDateTime::now())
     }
 
     /// Whether the lease had expired, beyond `tolerance`, at `now`.
     fn is_expired_with_tolerance(
         &self,
         tolerance: Duration,
-        now: chrono::DateTime<chrono::Utc>,
+        now: UtcDateTime,
     ) -> Result<bool, LeaseError> {
-        let expires = chrono::DateTime::parse_from_rfc3339(&self.expires_at).map_err(|_| {
+        let expires = parse_rfc3339(&self.expires_at).ok_or_else(|| {
             LeaseError::Indeterminate(format!(
                 "cloud lease expiry is invalid; ownership is ambiguous (holder: {}, epoch: {:?})",
                 self.holder_id, self.epoch
             ))
         })?;
-        let tolerance = chrono::Duration::from_std(tolerance).map_err(|_| {
+        let tolerance = SignedDuration::try_from(tolerance).map_err(|_| {
             LeaseError::Internal("lease clock-skew tolerance is out of range".to_string())
         })?;
-        Ok(now.signed_duration_since(expires) > tolerance)
+        Ok(now - expires > tolerance)
     }
 }
 
@@ -1744,13 +1743,9 @@ fn spawn_ambiguous_renewal_reconciler(
     clock_skew_tolerance: Duration,
     clock: LeaseClock,
 ) {
-    let expected_expiry = chrono::DateTime::parse_from_rfc3339(&expected.expires_at)
-        .map_or_else(|_| clock.now(), |value| value.with_timezone(&chrono::Utc));
-    let tolerance =
-        chrono::Duration::from_std(clock_skew_tolerance).unwrap_or(chrono::Duration::MAX);
-    let reconcile_until = expected_expiry
-        .checked_add_signed(tolerance)
-        .and_then(|value| value.checked_add_signed(chrono::Duration::seconds(1)))
+    let expected_expiry = parse_rfc3339(&expected.expires_at).unwrap_or_else(|| clock.now());
+    let reconcile_until = lease_expiry(expected_expiry, clock_skew_tolerance)
+        .and_then(|value| value.checked_add(SignedDuration::seconds(1)))
         .unwrap_or(expected_expiry);
 
     let spawn = std::thread::Builder::new()
@@ -1778,12 +1773,12 @@ fn spawn_ambiguous_renewal_reconciler(
                         .unwrap_or(false)
                     {
                         if let Some(headers) = mutation_precondition_headers(&metadata) {
-                            let release_offset =
-                                clock_skew_tolerance.saturating_add(Duration::from_millis(1));
-                            let chrono_offset = chrono::Duration::from_std(release_offset)
-                                .unwrap_or(chrono::Duration::MAX);
+                            let Some(expiry) = release_expiry(clock.now(), clock_skew_tolerance)
+                            else {
+                                return;
+                            };
                             let expired = LeaseDocument {
-                                expires_at: (clock.now() - chrono_offset).to_rfc3339(),
+                                expires_at: rfc3339(expiry),
                                 ..current
                             };
                             let _ = provider_write_doc_with_timeout(
@@ -1804,6 +1799,11 @@ fn spawn_ambiguous_renewal_reconciler(
     if let Err(error) = spawn {
         tracing::error!(%error, "failed to start ambiguous lease-renewal reconciler");
     }
+}
+
+fn release_expiry(now: UtcDateTime, tolerance: Duration) -> Option<UtcDateTime> {
+    let offset = tolerance.saturating_add(Duration::from_millis(1));
+    now.checked_sub(SignedDuration::try_from(offset).ok()?)
 }
 
 #[cfg(test)]

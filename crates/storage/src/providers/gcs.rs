@@ -25,7 +25,7 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use chrono::Utc;
+use cntryl_midge_core::common::time::calendar::{http_date, parse_rfc3339};
 use cntryl_midge_core::{MidgeError, MidgeResult};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
@@ -37,6 +37,7 @@ use serde_json::json;
 use sha1::Sha1;
 use std::path::PathBuf;
 use std::sync::Arc;
+use time::UtcDateTime;
 
 // ---------------------------------------------------------------------------
 // Credentials
@@ -923,9 +924,8 @@ fn parse_impersonated_access_token_json(body: &str) -> MidgeResult<CachedGcsToke
                     .into(),
             )
         })?;
-    let expires_at = chrono::DateTime::parse_from_rfc3339(expire_time)
-        .ok()
-        .and_then(|datetime| u64::try_from(datetime.timestamp()).ok())
+    let expires_at = parse_rfc3339(expire_time)
+        .and_then(|datetime| u64::try_from(datetime.unix_timestamp()).ok())
         .filter(|expires_at| *expires_at > current_unix_secs())
         .ok_or_else(|| {
             MidgeError::Internal(
@@ -2302,7 +2302,7 @@ impl Goog1HmacSigner {
 
 impl CloudSigner for Goog1HmacSigner {
     fn sign(&self, request: &mut CloudRequest) -> MidgeResult<()> {
-        let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = http_date(UtcDateTime::now());
         self.sign_with_date(request, &date)
     }
 }

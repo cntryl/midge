@@ -11,6 +11,7 @@ use super::{
     LeaderRecord, LeaderStore, LeaseDeadlines, LeaseDocument, LeaseDocumentVersion, LeaseError,
     ObjectMetadata, ProviderLeaderStore, MAX_LEASE_DOCUMENT_BYTES, RENEWAL_WRITE_DEADLINE_MARGIN,
 };
+use super::{release_expiry, rfc3339};
 
 impl ProviderLeaderStore {
     pub(super) fn read_migration_lease(
@@ -509,7 +510,7 @@ impl LeaderStore for ProviderLeaderStore {
                 ..
             } = self.lease_deadlines()?;
             let document = LeaseDocument {
-                expires_at: expires_at.to_rfc3339(),
+                expires_at: rfc3339(expires_at),
                 ..existing
             };
             let write_timeout = deadline
@@ -567,11 +568,6 @@ impl LeaderStore for ProviderLeaderStore {
         expected_epoch: u64,
         timeout: Duration,
     ) -> Result<(), LeaseError> {
-        let release_offset = chrono::Duration::from_std(
-            self.clock_skew_tolerance()
-                .saturating_add(Duration::from_millis(1)),
-        )
-        .unwrap_or(chrono::Duration::MAX);
         let deadline = Instant::now()
             .checked_add(timeout.min(self.cloud.callback_timeout()))
             .ok_or_else(|| {
@@ -603,8 +599,12 @@ impl LeaderStore for ProviderLeaderStore {
             let headers = mutation_precondition_headers(&metadata).ok_or_else(|| {
                 LeaseError::IoError("cloud lease release lacks a conditional token".to_string())
             })?;
+            let expiry =
+                release_expiry(self.clock.now(), self.clock_skew_tolerance()).ok_or_else(|| {
+                    LeaseError::Internal("cloud lease release expiry is out of range".into())
+                })?;
             let released = LeaseDocument {
-                expires_at: (self.clock.now() - release_offset).to_rfc3339(),
+                expires_at: rfc3339(expiry),
                 ..current
             };
             let remaining = deadline.saturating_duration_since(Instant::now());

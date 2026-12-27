@@ -4,8 +4,10 @@ use crate::lease::cloud::{
     BACKUP_EXPIRED_TIMESTAMP,
 };
 use crate::lease::{LeaderStore, LeaseClock, LeaseValidity};
+use cntryl_midge_core::common::time::calendar::rfc3339;
 use std::sync::Arc;
 use std::time::Instant;
+use time::{SignedDuration, UtcDateTime};
 
 fn store(cloud: Arc<CloudStorage>, epoch: u64) -> ProviderLeaderStore {
     let validity = Arc::new(LeaseValidity::new());
@@ -28,8 +30,8 @@ fn document(epoch: u64) -> LeaseDocument {
         epoch: Some(epoch),
         holder_id: format!("holder-{epoch}"),
         owner_token: Some(format!("owner-{epoch}")),
-        acquired_at: chrono::Utc::now().to_rfc3339(),
-        expires_at: (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
+        acquired_at: rfc3339(UtcDateTime::now()),
+        expires_at: rfc3339(UtcDateTime::now() + SignedDuration::minutes(1)),
         committed_metadata: None,
         migration_gate: None,
     }

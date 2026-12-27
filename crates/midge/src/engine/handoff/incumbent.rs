@@ -660,12 +660,7 @@ impl Worker {
 
 fn attempt_deadline(record: &Record, clock: &LeaseClock) -> OperationDeadline {
     OperationDeadline::from_budget(Duration::from_millis(
-        u64::try_from(
-            record
-                .expires_ms
-                .saturating_sub(clock.now().timestamp_millis()),
-        )
-        .unwrap_or(0),
+        u64::try_from(record.expires_ms.saturating_sub(clock.now_millis())).unwrap_or(0),
     ))
 }
 

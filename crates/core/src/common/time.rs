@@ -1,5 +1,7 @@
 //! Shared wall-clock helpers for persisted timestamps.
 
+pub mod calendar;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 

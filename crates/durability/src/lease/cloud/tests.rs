@@ -945,14 +945,14 @@ fn should_not_treat_missing_cas_token_as_confirmed_contention() {
     ));
     provider_create_authority_sentinel(&cloud, Duration::from_secs(1))
         .expect("seed initialized authority");
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let expired = LeaseDocument {
         version: LeaseDocumentVersion::V3,
         epoch: Some(1),
         holder_id: "old-holder@host".to_string(),
         owner_token: Some("old-token".to_string()),
-        acquired_at: (now - chrono::Duration::seconds(120)).to_rfc3339(),
-        expires_at: (now - chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now - SignedDuration::seconds(120)),
+        expires_at: rfc3339(now - SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -1107,7 +1107,7 @@ fn should_repair_owned_shared_expiry_when_conditional_renewal_succeeds() {
         .read_lease_file()
         .expect("read repaired lease")
         .expect("repaired lease exists");
-    assert!(chrono::DateTime::parse_from_rfc3339(&repaired.expires_at).is_ok());
+    assert!(parse_rfc3339(&repaired.expires_at).is_some());
 }
 
 #[test]
@@ -1197,7 +1197,7 @@ fn should_not_resurrect_authority_when_provider_put_lands_after_watchdog_fence()
         .expect("lease record retained for epoch history");
     assert!(
         persisted
-            .is_expired_with_tolerance(lease.clock_skew_tolerance, chrono::Utc::now())
+            .is_expired_with_tolerance(lease.clock_skew_tolerance, UtcDateTime::now())
             .expect("parse reconciled expiry"),
         "late provider side effect must be conditionally expired"
     );
@@ -1241,7 +1241,7 @@ fn should_eventually_expire_late_renewal_after_timeout_readback_saw_old_object()
             .expect("read eventual cleanup state")
             .expect("lease record retained");
         if current
-            .is_expired_with_tolerance(stale.clock_skew_tolerance, chrono::Utc::now())
+            .is_expired_with_tolerance(stale.clock_skew_tolerance, UtcDateTime::now())
             .expect("parse cleanup expiry")
         {
             break;
@@ -1278,7 +1278,7 @@ fn should_eventually_expire_late_renewal_after_timeout_readback_saw_old_object()
         Some(takeover_owner.as_str())
     );
     assert!(!after_takeover
-        .is_expired_with_tolerance(takeover.clock_skew_tolerance, chrono::Utc::now())
+        .is_expired_with_tolerance(takeover.clock_skew_tolerance, UtcDateTime::now())
         .expect("parse takeover expiry"));
 }
 
@@ -1314,7 +1314,7 @@ fn should_release_lease_when_held() {
     assert!(result.is_ok());
     let released = lease.read_lease_file().unwrap().unwrap();
     assert!(released
-        .is_expired_with_tolerance(Duration::ZERO, chrono::Utc::now())
+        .is_expired_with_tolerance(Duration::ZERO, UtcDateTime::now())
         .unwrap());
 }
 
@@ -1324,14 +1324,14 @@ fn should_reject_simulated_lease_read_through_symlink() {
     // Arrange
     let cache_path = temp_cache_path();
     let outside_path = temp_cache_path().join("outside-lease");
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let document = LeaseDocument {
         version: LeaseDocumentVersion::Legacy,
         epoch: Some(1),
         holder_id: "outside-holder@host".to_string(),
         owner_token: Some("outside-owner-token".to_string()),
-        acquired_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now),
+        expires_at: rfc3339(now + SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -1363,7 +1363,7 @@ fn should_preserve_newer_owner_given_stale_guard_drop_when_releasing() {
         .read_lease_file()
         .expect("read stale lease")
         .expect("stale lease exists");
-    expired.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    expired.expires_at = rfc3339(UtcDateTime::now() - SignedDuration::seconds(1));
     stale.write_lease_file(&expired).unwrap();
 
     let current = Arc::new(
@@ -1395,7 +1395,7 @@ fn should_not_renew_newer_simulated_lease_from_stale_same_process_holder() {
         .read_lease_file()
         .expect("read stale lease")
         .expect("stale lease exists");
-    expired.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    expired.expires_at = rfc3339(UtcDateTime::now() - SignedDuration::seconds(1));
     stale.write_lease_file(&expired).unwrap();
 
     let current = Arc::new(
@@ -1493,14 +1493,14 @@ fn should_not_delete_new_holder_lease_given_stale_process_release_when_releasing
     ));
     let _guard = Arc::clone(&lease).try_acquire().unwrap();
 
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let new_holder_doc = LeaseDocument {
         version: LeaseDocumentVersion::V3,
         epoch: Some(lease.epoch().saturating_add(1)),
         holder_id: "new-holder@host".to_string(),
         owner_token: Some("new-holder-token".to_string()),
-        acquired_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now),
+        expires_at: rfc3339(now + SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -1613,14 +1613,14 @@ fn should_validate_provider_epoch_through_leader_store() {
     let leader_store = lease
         .get_leader_store()
         .expect("provider lease should expose its remote leader store");
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let newer = LeaseDocument {
         version: LeaseDocumentVersion::V3,
         epoch: Some(acquired_epoch + 1),
         holder_id: "new-holder@host".to_string(),
         owner_token: Some("new-holder-token".to_string()),
-        acquired_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now),
+        expires_at: rfc3339(now + SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -1673,7 +1673,7 @@ fn should_reject_provider_epoch_validation_when_persisted_expiry_is_past() {
     ));
     let _guard = Arc::clone(&lease).try_acquire().expect("acquire lease");
     let mut document = provider_read_doc(&cloud).unwrap().expect("lease document");
-    document.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    document.expires_at = rfc3339(UtcDateTime::now() - SignedDuration::seconds(60));
     put_remote_lease(&cloud, format_lease_document(&document));
 
     // Act
@@ -1699,14 +1699,14 @@ fn should_not_overwrite_newer_provider_epoch_on_stale_release() {
     let _guard = Arc::clone(&lease)
         .try_acquire()
         .expect("acquire provider lease");
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let newer = LeaseDocument {
         version: LeaseDocumentVersion::V3,
         epoch: Some(2),
         holder_id: lease.holder_id(),
         owner_token: Some("new-owner-token".to_string()),
-        acquired_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now),
+        expires_at: rfc3339(now + SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -1727,7 +1727,7 @@ fn should_increment_remote_epoch_given_expired_provider_lease_when_reacquiring()
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
     provider_create_authority_sentinel(&cloud, Duration::from_secs(1))
         .expect("seed initialized authority");
-    let past = chrono::Utc::now() - chrono::Duration::seconds(60);
+    let past = UtcDateTime::now() - SignedDuration::seconds(60);
     put_remote_lease(
         &cloud,
         format_lease_document(&LeaseDocument {
@@ -1735,8 +1735,8 @@ fn should_increment_remote_epoch_given_expired_provider_lease_when_reacquiring()
             epoch: Some(41),
             holder_id: "old-holder@host".to_string(),
             owner_token: Some("old-token".to_string()),
-            acquired_at: (past - chrono::Duration::seconds(30)).to_rfc3339(),
-            expires_at: past.to_rfc3339(),
+            acquired_at: rfc3339(past - SignedDuration::seconds(30)),
+            expires_at: rfc3339(past),
             committed_metadata: None,
             migration_gate: None,
         }),
@@ -1808,20 +1808,20 @@ fn should_repair_malformed_expiry_when_current_provider_owner_renews() {
     // Assert
     assert!(result.is_ok());
     let repaired = parse_lease_document(&read_remote_lease(&cloud)).expect("parse repaired");
-    assert!(chrono::DateTime::parse_from_rfc3339(&repaired.expires_at).is_ok());
+    assert!(parse_rfc3339(&repaired.expires_at).is_some());
 }
 
 #[test]
 fn should_fail_closed_on_legacy_provider_lease_even_after_expiry() {
     // Arrange
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     put_remote_lease(
         &cloud,
         format!(
             "holder_id: legacy-holder@host\nacquired_at: {}\nexpires_at: {}\n",
-            now.to_rfc3339(),
-            (now + chrono::Duration::seconds(60)).to_rfc3339()
+            rfc3339(now),
+            rfc3339(now + SignedDuration::seconds(60))
         ),
     );
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
@@ -1832,13 +1832,13 @@ fn should_fail_closed_on_legacy_provider_lease_even_after_expiry() {
 
     // Act
     let active_result = Arc::clone(&lease).try_acquire();
-    let past = now - chrono::Duration::seconds(60);
+    let past = now - SignedDuration::seconds(60);
     put_remote_lease(
         &cloud,
         format!(
             "holder_id: legacy-holder@host\nacquired_at: {}\nexpires_at: {}\n",
-            (past - chrono::Duration::seconds(30)).to_rfc3339(),
-            past.to_rfc3339()
+            rfc3339(past - SignedDuration::seconds(30)),
+            rfc3339(past)
         ),
     );
     let expired_result = Arc::clone(&lease).try_acquire();
@@ -1883,14 +1883,14 @@ fn should_report_provider_ownership_change_when_owner_token_changes() {
     let _guard = Arc::clone(&lease)
         .try_acquire()
         .expect("acquire provider lease");
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let successor = LeaseDocument {
         version: LeaseDocumentVersion::V3,
         epoch: Some(lease.epoch()),
         holder_id: lease.holder_id(),
         owner_token: Some("successor-owner-token".to_string()),
-        acquired_at: now.to_rfc3339(),
-        expires_at: (now + chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(now),
+        expires_at: rfc3339(now + SignedDuration::seconds(60)),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -2004,14 +2004,14 @@ fn should_parse_lease_document_roundtrip() {
 #[test]
 fn should_detect_expired_lease() {
     // Arrange
-    let past = chrono::Utc::now() - chrono::Duration::seconds(60);
+    let past = UtcDateTime::now() - SignedDuration::seconds(60);
     let doc = LeaseDocument {
         version: LeaseDocumentVersion::Legacy,
         epoch: None,
         holder_id: "test".to_string(),
         owner_token: None,
-        acquired_at: (past - chrono::Duration::seconds(30)).to_rfc3339(),
-        expires_at: past.to_rfc3339(),
+        acquired_at: rfc3339(past - SignedDuration::seconds(30)),
+        expires_at: rfc3339(past),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -2026,24 +2026,24 @@ fn should_detect_expired_lease() {
 #[test]
 fn should_delay_takeover_until_clock_skew_tolerance_elapses() {
     // Arrange
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     let document = LeaseDocument {
         version: LeaseDocumentVersion::Legacy,
         epoch: Some(7),
         holder_id: "skewed-holder".to_string(),
         owner_token: Some("token".to_string()),
-        acquired_at: (now - chrono::Duration::seconds(30)).to_rfc3339(),
-        expires_at: (now - chrono::Duration::seconds(5)).to_rfc3339(),
+        acquired_at: rfc3339(now - SignedDuration::seconds(30)),
+        expires_at: rfc3339(now - SignedDuration::seconds(5)),
         committed_metadata: None,
         migration_gate: None,
     };
 
     // Act
     let without_tolerance = document
-        .is_expired_with_tolerance(Duration::ZERO, chrono::Utc::now())
+        .is_expired_with_tolerance(Duration::ZERO, UtcDateTime::now())
         .unwrap();
     let with_tolerance = document
-        .is_expired_with_tolerance(Duration::from_secs(15), chrono::Utc::now())
+        .is_expired_with_tolerance(Duration::from_secs(15), UtcDateTime::now())
         .unwrap();
 
     // Assert
@@ -2052,21 +2052,42 @@ fn should_delay_takeover_until_clock_skew_tolerance_elapses() {
 }
 
 #[test]
+fn should_preserve_lease_until_the_first_nanosecond_after_skew_tolerance() {
+    // Arrange
+    let document = LeaseDocument {
+        version: LeaseDocumentVersion::V4,
+        epoch: Some(7),
+        holder_id: "writer".into(),
+        owner_token: Some("token".into()),
+        acquired_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: "2026-01-01T01:00:00.123456789+01:00".into(),
+        committed_metadata: None,
+        migration_gate: None,
+    };
+    let boundary = time::macros::utc_datetime!(2026-01-01 00:00:01.123456789);
+    let tolerance = Duration::from_secs(1);
+
+    // Act
+    let at = document.is_expired_with_tolerance(tolerance, boundary);
+    let after = document.is_expired_with_tolerance(tolerance, boundary + Duration::from_nanos(1));
+
+    // Assert
+    assert!(!at.unwrap());
+    assert!(after.unwrap());
+}
+
+#[test]
 fn should_preserve_lease_when_skew_exceeds_remaining_wall_clock_range() {
     // Arrange
-    let expiry = chrono::Utc::now();
-    let tolerance = chrono::DateTime::<chrono::Utc>::MAX_UTC
-        .signed_duration_since(expiry)
-        .to_std()
-        .unwrap()
-        + Duration::from_secs(1);
+    let expiry = UtcDateTime::now();
+    let tolerance = (UtcDateTime::MAX - expiry).unsigned_abs() + Duration::from_secs(1);
     let document = LeaseDocument {
         version: LeaseDocumentVersion::V4,
         epoch: Some(7),
         holder_id: "skewed-holder".into(),
         owner_token: Some("token".into()),
-        acquired_at: (expiry - chrono::Duration::seconds(30)).to_rfc3339(),
-        expires_at: expiry.to_rfc3339(),
+        acquired_at: rfc3339(expiry - SignedDuration::seconds(30)),
+        expires_at: rfc3339(expiry),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -2083,14 +2104,14 @@ fn should_preserve_lease_when_skew_exceeds_remaining_wall_clock_range() {
 #[test]
 fn should_detect_active_lease() {
     // Arrange
-    let future = chrono::Utc::now() + chrono::Duration::seconds(60);
+    let future = UtcDateTime::now() + SignedDuration::seconds(60);
     let doc = LeaseDocument {
         version: LeaseDocumentVersion::Legacy,
         epoch: None,
         holder_id: "test".to_string(),
         owner_token: None,
-        acquired_at: chrono::Utc::now().to_rfc3339(),
-        expires_at: future.to_rfc3339(),
+        acquired_at: rfc3339(UtcDateTime::now()),
+        expires_at: rfc3339(future),
         committed_metadata: None,
         migration_gate: None,
     };
@@ -2302,7 +2323,7 @@ fn should_activate_pending_marker_when_first_activation_failed() {
         .unwrap()
         .expect("first lease exists");
     assert!(expired.committed_metadata.is_none());
-    expired.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    expired.expires_at = rfc3339(UtcDateTime::now() - SignedDuration::seconds(60));
     put_remote_lease(&cloud, format_lease_document(&expired));
     let second = Arc::new(CloudStorageLease::new_provider_backed(
         test_config(),
@@ -2355,8 +2376,8 @@ fn should_reject_pending_marker_with_committed_lease_pointer() {
         epoch: Some(7),
         holder_id: "previous@host".into(),
         owner_token: Some("previous-token".into()),
-        acquired_at: (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339(),
-        expires_at: (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339(),
+        acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(120)),
+        expires_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(60)),
         committed_metadata: Some(test_metadata_generation(5)),
         migration_gate: None,
     };
@@ -2413,7 +2434,7 @@ fn should_refuse_v3_lease_when_permanent_authority_sentinel_is_missing() {
     // Arrange: a V3 lease without its durable marker could lose the pointer
     // undetectably if the lease object were later deleted.
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
-    let now = chrono::Utc::now();
+    let now = UtcDateTime::now();
     put_remote_lease(
         &cloud,
         format_lease_document(&LeaseDocument {
@@ -2421,8 +2442,8 @@ fn should_refuse_v3_lease_when_permanent_authority_sentinel_is_missing() {
             epoch: Some(5),
             holder_id: "previous-holder@host".into(),
             owner_token: Some("previous-token".into()),
-            acquired_at: (now - chrono::Duration::seconds(120)).to_rfc3339(),
-            expires_at: (now - chrono::Duration::seconds(60)).to_rfc3339(),
+            acquired_at: rfc3339(now - SignedDuration::seconds(120)),
+            expires_at: rfc3339(now - SignedDuration::seconds(60)),
             committed_metadata: Some(test_metadata_generation(3)),
             migration_gate: None,
         }),
@@ -3458,7 +3479,7 @@ fn should_complete_provider_release_when_same_epoch_pointer_cas_wins() {
         CloudMetadataHead::Committed(generation)
     );
     assert!(persisted
-        .is_expired_with_tolerance(lease.clock_skew_tolerance, chrono::Utc::now())
+        .is_expired_with_tolerance(lease.clock_skew_tolerance, UtcDateTime::now())
         .unwrap());
 }
 
@@ -3492,7 +3513,7 @@ fn should_deactivate_local_validity_when_provider_release_fails() {
     lease.release().expect("retry provider lease release");
     let persisted = provider_read_doc(&cloud).unwrap().expect("lease document");
     assert!(persisted
-        .is_expired_with_tolerance(lease.clock_skew_tolerance, chrono::Utc::now())
+        .is_expired_with_tolerance(lease.clock_skew_tolerance, UtcDateTime::now())
         .expect("released lease expiry"));
 }
 
@@ -3526,7 +3547,7 @@ fn should_release_provider_lease_after_terminal_renewal_failure() {
     released.expect("release must conditionally expire the old lease");
     let persisted = provider_read_doc(&cloud).unwrap().expect("lease document");
     assert!(persisted
-        .is_expired_with_tolerance(lease.clock_skew_tolerance, chrono::Utc::now())
+        .is_expired_with_tolerance(lease.clock_skew_tolerance, UtcDateTime::now())
         .expect("released lease expiry"));
 }
 
@@ -3570,24 +3591,21 @@ fn should_reject_noncanonical_v3_lease_documents() {
 fn should_reject_lease_with_embedded_committed_metadata_pointer_when_old_layout_remains() {
     // Arrange: an old-layout (V3) lease embedding a metadata pointer, one live
     // and one long expired, plus a V4 wire form that still carries the pointer.
-    let now = chrono::Utc::now();
-    let old_layout = |acquired: chrono::DateTime<chrono::Utc>,
-                      expires: chrono::DateTime<chrono::Utc>| {
-        LeaseDocument {
-            version: LeaseDocumentVersion::V3,
-            epoch: Some(8),
-            holder_id: "old-holder@host".to_string(),
-            owner_token: Some("owner-token".to_string()),
-            acquired_at: acquired.to_rfc3339(),
-            expires_at: expires.to_rfc3339(),
-            committed_metadata: Some(test_metadata_generation(4)),
-            migration_gate: None,
-        }
+    let now = UtcDateTime::now();
+    let old_layout = |acquired: UtcDateTime, expires: UtcDateTime| LeaseDocument {
+        version: LeaseDocumentVersion::V3,
+        epoch: Some(8),
+        holder_id: "old-holder@host".to_string(),
+        owner_token: Some("owner-token".to_string()),
+        acquired_at: rfc3339(acquired),
+        expires_at: rfc3339(expires),
+        committed_metadata: Some(test_metadata_generation(4)),
+        migration_gate: None,
     };
-    let live = old_layout(now, now + chrono::Duration::seconds(60));
+    let live = old_layout(now, now + SignedDuration::seconds(60));
     let expired = old_layout(
-        now - chrono::Duration::seconds(120),
-        now - chrono::Duration::seconds(60),
+        now - SignedDuration::seconds(120),
+        now - SignedDuration::seconds(60),
     );
     let forged_v4 =
         format_lease_document(&live).replacen("lease_version: 3", "lease_version: 4", 1);
@@ -3700,11 +3718,9 @@ fn should_persist_expiry_not_before_local_validity_when_ttl_has_fractional_secon
     // Assert
     let stored = std::fs::read_to_string(dir.path().join(LEASE_OBJECT_KEY)).expect("lease doc");
     let doc = parse_lease_document(&stored).expect("parse lease doc");
-    let acquired = chrono::DateTime::parse_from_rfc3339(&doc.acquired_at).expect("acquired_at");
-    let expires = chrono::DateTime::parse_from_rfc3339(&doc.expires_at).expect("expires_at");
-    let persisted = (expires - acquired)
-        .to_std()
-        .expect("positive lease duration");
+    let acquired = parse_rfc3339(&doc.acquired_at).expect("acquired_at");
+    let expires = parse_rfc3339(&doc.expires_at).expect("expires_at");
+    let persisted = Duration::try_from(expires - acquired).expect("positive lease duration");
     assert!(
         persisted >= ttl,
         "persisted lease duration {persisted:?} is shorter than the holder's validity {ttl:?}"
