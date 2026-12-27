@@ -35,6 +35,7 @@ pub mod bloom;
 pub mod cache;
 pub(crate) mod data_block;
 pub mod encoding;
+pub mod erf;
 pub mod fs;
 pub mod identity;
 pub mod index;

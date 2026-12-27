@@ -329,6 +329,38 @@ impl ReadResources {
         &self.data_budget
     }
 
+    #[cfg(feature = "internal-testing")]
+    pub(super) fn metadata_budget(&self) -> &ReadMemory {
+        &self.metadata_budget
+    }
+
+    /// Read the raw entries through the same pinned filesystem used for cloud
+    /// reads. Bypass the reader cache so building the router cannot warm it.
+    #[cfg(feature = "internal-testing")]
+    pub(super) fn open_for_optical_field(&self, file: &FileMeta) -> MidgeResult<SstFileIo> {
+        use cntryl_midge_core::io::{FsError, FsPath};
+        use cntryl_midge_table::sst::identity::ProofPolicy;
+
+        let path = sst_read_path(&self.sst_path_prefix, &file.name);
+        let fs = self
+            .sst_fs
+            .immutable_read_view(&FsPath::new(&path))
+            .map_err(FsError::into_midge)?
+            .unwrap_or_else(|| Arc::clone(&self.sst_fs));
+        let chunk = usize::try_from(file.size_bytes.min(1024 * 1024)).expect("CRC chunk fits");
+        let scratch = self
+            .data_budget
+            .reserve_spare(chunk, "optical field checksum")?;
+        cntryl_midge_table::sst::fs::identity_with_fs(&fs, Path::new(&path))?
+            .verify_against(file.expected_sst(), None, ProofPolicy::Required)
+            .map_err(|error| MidgeError::Corruption(error.to_string()))?;
+        drop(scratch);
+        Ok(
+            SstFileIo::open_for_compaction(&path, fs, self.metadata_budget.clone())?
+                .with_data_budget(self.data_budget.clone()),
+        )
+    }
+
     pub(crate) fn reader_for(&self, file_meta: &FileMeta) -> MidgeResult<Arc<SstFileIo>> {
         self.reader_for_with_metrics(file_meta, true)
     }

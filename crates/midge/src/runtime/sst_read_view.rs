@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(feature = "internal-testing")]
+mod optical;
+#[cfg(feature = "internal-testing")]
+pub(super) use optical::Route;
+
 #[derive(Debug)]
 struct LevelReadView {
     ordered: Vec<Arc<FileMeta>>,
@@ -59,6 +64,8 @@ pub(crate) struct SstReadView {
     l0_runs: Vec<Vec<Arc<FileMeta>>>,
     levels: BTreeMap<u32, LevelReadView>,
     pinned_sst_names: Arc<HashSet<String>>,
+    #[cfg(feature = "internal-testing")]
+    optical: std::sync::OnceLock<Box<optical::OpticalRouter>>,
     #[cfg(test)]
     metadata_comparisons: AtomicUsize,
     #[cfg(test)]
@@ -111,6 +118,8 @@ impl SstReadView {
             l0_runs,
             levels,
             pinned_sst_names: Arc::new(pinned_sst_names),
+            #[cfg(feature = "internal-testing")]
+            optical: std::sync::OnceLock::new(),
             #[cfg(test)]
             metadata_comparisons: AtomicUsize::new(0),
             #[cfg(test)]
@@ -119,13 +128,17 @@ impl SstReadView {
     }
 
     /// Every SST of the family, in no particular order.
-    #[cfg(feature = "otel")]
-    pub(crate) fn files(&self) -> impl Iterator<Item = &FileMeta> {
+    #[cfg(any(feature = "otel", feature = "internal-testing"))]
+    fn shared_files(&self) -> impl Iterator<Item = &Arc<FileMeta>> {
         self.levels
             .values()
             .flat_map(|level| level.ordered.iter().chain(&level.fallback))
             .chain(&self.l0)
-            .map(AsRef::as_ref)
+    }
+
+    #[cfg(feature = "otel")]
+    pub(crate) fn files(&self) -> impl Iterator<Item = &FileMeta> {
+        self.shared_files().map(AsRef::as_ref)
     }
 
     #[cfg(test)]

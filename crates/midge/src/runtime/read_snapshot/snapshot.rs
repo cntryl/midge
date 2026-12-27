@@ -195,6 +195,16 @@ impl ReadSnapshot {
         self.sst_view.pinned_sst_names()
     }
 
+    #[cfg(feature = "internal-testing")]
+    pub(crate) fn prepare_optical_field(&self, buckets: usize) -> MidgeResult<()> {
+        let resources = self.read_resources.as_ref().ok_or_else(|| {
+            cntryl_midge_core::common::MidgeError::InvalidArgument(
+                "optical field requires disk-backed SSTs".into(),
+            )
+        })?;
+        self.sst_view.prepare_optical_field(resources, buckets)
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_sst_view_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.sst_view, &other.sst_view)

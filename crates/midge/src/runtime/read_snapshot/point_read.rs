@@ -250,6 +250,20 @@ impl ReadSnapshot {
             return Ok(walk);
         }
 
+        // The full audit must remain independent of every fast path.
+        #[cfg(feature = "internal-testing")]
+        if extent == Extent::FirstHit {
+            use crate::runtime::sst_read_view::Route;
+            match self.sst_view.optical_route(key) {
+                Route::Absent => return Ok(walk),
+                Route::Candidate(file) => {
+                    walk.visit_sst(self, file, key)?;
+                    return Ok(walk);
+                }
+                Route::Fallback => {}
+            }
+        }
+
         // Complete manifest bounds drive indexed selection. Legacy bounds stay
         // in the view's fallback bucket and are still opened conservatively.
         let candidates = self.sst_view.point_candidates(key);

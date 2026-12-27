@@ -3,10 +3,13 @@
 //! cold reader open costs one HEAD plus one tail read instead of one request
 //! per metadata block.
 
-use cntryl_midge::__internal::simulation::{Operation, Schedule, SimulatedObjectStore};
+use cntryl_midge::__internal::runtime::prepare_optical_field;
+use cntryl_midge::__internal::simulation::{
+    Failure, Fate, Operation, Schedule, SimulatedObjectStore,
+};
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, EngineHealth, MemoryBudget, OpenOptions,
-    RecoveryPolicy, TransactionMode, WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, Engine, EngineHealth, MemoryBudget, MidgeResult,
+    OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,6 +54,148 @@ fn provider_options(cache: &Path, store: &SimulatedObjectStore) -> OpenOptions {
     .background_compaction(false)
     .build()
     .expect("provider options")
+}
+
+#[test]
+fn should_route_cloud_point_reads_when_overlapping_ssts_have_a_prepared_field() -> MidgeResult<()> {
+    // Arrange: three overlapping files, all spanning the missing key and the
+    // older value. The newest two have no point entry for either key.
+    let dir = tempfile::tempdir()?;
+    let store = SimulatedObjectStore::eager();
+    let options = provider_options(dir.path(), &store);
+    let mut engine = Engine::open(options.clone())?;
+    let cf = engine.create_column_family("data")?;
+    for (low, high) in [(b"a", b"z"), (b"b", b"y"), (b"c", b"x")] {
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        tx.put(low.to_vec(), b"left".to_vec(), None)?;
+        tx.put(high.to_vec(), b"right".to_vec(), None)?;
+        if low == b"a" {
+            tx.put(b"m".to_vec(), b"old".to_vec(), None)?;
+        }
+        tx.commit(WriteOptions::cloud_strict())?;
+        engine.flush_cf(&cf)?;
+    }
+    engine.shutdown(Duration::from_secs(30))?;
+    drop(engine);
+
+    let mut engine = Engine::open(options)?;
+    let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    let cold = engine.read_path_diagnostics_snapshot_for_benchmarks();
+    prepare_optical_field(&tx, 256)?;
+    let prepared = engine.read_path_diagnostics_snapshot_for_benchmarks();
+    let before_miss = range_reads(&store);
+
+    // Act
+    let missing = tx.get(b"n")?;
+    let miss = engine.read_path_diagnostics_snapshot_for_benchmarks();
+    let after_miss = range_reads(&store);
+    let value = tx.get(b"m")?;
+    let hit = engine.read_path_diagnostics_snapshot_for_benchmarks();
+
+    // Assert: account for the build separately from the lookup.
+    assert!(prepared.remote_range_requests_total > cold.remote_range_requests_total);
+    assert!(missing.is_none());
+    assert_eq!(after_miss, before_miss);
+    assert_eq!(
+        miss.remote_range_requests_total,
+        prepared.remote_range_requests_total
+    );
+    assert_eq!(
+        miss.candidate_sst_files_checked,
+        prepared.candidate_sst_files_checked
+    );
+    assert_eq!(value.as_deref(), Some(b"old".as_slice()));
+    assert_eq!(
+        hit.candidate_sst_files_checked - miss.candidate_sst_files_checked,
+        1
+    );
+    assert_eq!(
+        hit.sst_reader_cache_misses - miss.sst_reader_cache_misses,
+        1
+    );
+    let shared = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    let before_reuse = range_reads(&store);
+    prepare_optical_field(&shared, 256)?;
+    assert!(shared.get(b"n")?.is_none());
+    assert_eq!(range_reads(&store), before_reuse);
+    drop(shared);
+    drop(tx);
+    engine.shutdown(Duration::from_secs(30))
+}
+
+#[test]
+fn should_preserve_old_snapshots_when_new_files_delete_points_and_ranges() -> MidgeResult<()> {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let store = SimulatedObjectStore::eager();
+    let mut engine = Engine::open(provider_options(dir.path(), &store))?;
+    let cf = engine.create_column_family("data")?;
+    let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    for key in [b"a", b"m", b"z"] {
+        tx.put(key.to_vec(), b"old".to_vec(), None)?;
+    }
+    tx.commit(WriteOptions::cloud_strict())?;
+    engine.flush_cf(&cf)?;
+    let old = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    prepare_optical_field(&old, 64)?;
+
+    // Act
+    let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    tx.delete(b"m".to_vec())?;
+    tx.put(b"n".to_vec(), b"new".to_vec(), None)?;
+    tx.commit(WriteOptions::cloud_strict())?;
+    engine.flush_cf(&cf)?;
+    let point = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    prepare_optical_field(&point, 64)?;
+    let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    tx.delete_range(b"a".to_vec(), b"z".to_vec())?;
+    tx.commit(WriteOptions::cloud_strict())?;
+    engine.flush_cf(&cf)?;
+    let range = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    prepare_optical_field(&range, 64)?;
+
+    // Assert
+    assert_eq!(old.get(b"m")?.as_deref(), Some(b"old".as_slice()));
+    assert!(old.get(b"n")?.is_none());
+    assert!(point.get(b"m")?.is_none());
+    assert_eq!(point.get(b"n")?.as_deref(), Some(b"new".as_slice()));
+    assert!(range.get(b"n")?.is_none());
+    assert_eq!(range.get(b"z")?.as_deref(), Some(b"old".as_slice()));
+    drop((old, point, range));
+    engine.shutdown(Duration::from_secs(30))
+}
+
+#[test]
+fn should_keep_cloud_reads_correct_when_optical_preparation_fails_and_retries() -> MidgeResult<()> {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let store = SimulatedObjectStore::eager();
+    let mut engine = cold_engine(dir.path(), &store);
+    let cf = engine.get_column_family("data").expect("recovered CF");
+    let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    store.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: Vec::new(),
+        operations: vec![Operation::RangeRead],
+    });
+
+    // Act
+    let failed = prepare_optical_field(&tx, 2048);
+    store.set_schedule(Schedule::Eager);
+    let last = key(KEYS_PER_SST * SST_COUNT - 1);
+    let recovered = tx.get(&last)?;
+    prepare_optical_field(&tx, 2048)?;
+
+    // Assert
+    assert!(failed.is_err());
+    assert_eq!(
+        recovered.as_deref(),
+        Some(value(KEYS_PER_SST * SST_COUNT - 1).as_slice())
+    );
+    assert_eq!(tx.get(&last)?, recovered);
+    drop(tx);
+    engine.shutdown(Duration::from_secs(30))
 }
 
 /// Publish four SSTs to the simulated provider and reopen cold, so every block

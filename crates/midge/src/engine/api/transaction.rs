@@ -1007,6 +1007,15 @@ impl Transaction {
         result
     }
 
+    #[cfg(feature = "internal-testing")]
+    pub(crate) fn prepare_optical_field(&self, buckets: usize) -> MidgeResult<()> {
+        let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
+            MidgeError::Internal("read snapshot not available - this is a bug".to_string())
+        })?;
+        self.runtime_handle
+            .read_with_authority(|| snapshot.prepare_optical_field(buckets))
+    }
+
     fn get_value(&self, key: &[u8]) -> MidgeResult<Option<bytes::Bytes>> {
         // Check transaction's write set first (read-your-own-writes)
         if let Some(value) = self.write_set.latest_for_key(key)? {

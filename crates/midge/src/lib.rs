@@ -145,6 +145,19 @@ pub mod __internal {
     pub mod runtime {
         pub use crate::runtime::keyed_group_commit::KeyedGroupCommit;
         pub use crate::runtime::read_snapshot::point_read::audit::set_point_read_level_order_audit;
+
+        /// Prepare the experimental point router for this transaction's pinned
+        /// SST view. Build I/O is separate from subsequent point reads.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the view cannot be read or the router cannot fit.
+        pub fn prepare_optical_field(
+            tx: &crate::Transaction,
+            buckets: usize,
+        ) -> crate::MidgeResult<()> {
+            tx.prepare_optical_field(buckets)
+        }
     }
     pub mod startup {
         #[cfg(feature = "failpoints")]
