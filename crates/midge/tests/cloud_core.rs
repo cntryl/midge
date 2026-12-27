@@ -1,8 +1,24 @@
-//! Cloud Storage Tests
-//!
-//! Consolidated from: `cloud_recovery.rs`, `cloud_crash_recovery.rs`, `cloud_eventual_flush.rs`, `cloud_persistence_hardening.rs`, `cloud_remote_sst.rs`, `cloud_remote_sst_compaction_recovery.rs`, `cloud_salvage_local.rs`, `cloud_small_memory.rs`, `cloud_many_families.rs`, `cloud_local_disk_admission.rs`, `cloud_ddl_two_phase_hardening.rs`, `cloud_provider_validation.rs`, `cloudfirst_benchmark_safe.rs`, `engine_cloud.rs`, `engine_gc_cloud.rs`
+//! Simulated cloud reads, writes, recovery, and provider configuration.
 
 mod common;
+
+#[path = "cloud_core/cloud_ddl.rs"]
+mod cloud_ddl;
+
+#[path = "cloud_core/engine_gc_cloud.rs"]
+mod engine_gc_cloud;
+
+#[path = "cloud_core/hybrid_storage.rs"]
+mod hybrid_storage;
+
+#[path = "common/cloud_sst_fixture.rs"]
+mod cloud_sst_fixture;
+
+#[path = "cloud_core/cloud_persistence_hardening.rs"]
+mod cloud_persistence_hardening;
+
+#[path = "common/cloud_wal_fixture.rs"]
+mod cloud_wal_fixture;
 
 #[path = "cloud_core/cloud_durable_wait.rs"]
 mod cloud_durable_wait;
@@ -696,49 +712,68 @@ mod cloud_salvage_local {
 }
 
 mod cloud_provider_validation {
-    #![cfg(feature = "cloud-oci")]
-
-    use cntryl_midge::{
-        CloudProviderConfig, CloudStorageLocation, MemoryBudget, MidgeError, OpenOptions,
-        S3CredentialSource,
-    };
+    use cntryl_midge::{CloudProviderConfig, GcsApiStyle, GcsCredentialSource};
 
     #[test]
-    fn should_reject_unsafe_oci_endpoint_given_open_options_when_endpoint_is_overridden() {
+    fn should_select_json_api_given_application_default_gcs_credentials() {
         // Arrange
-        let invalid_endpoints = [
-            "ftp://objectstorage.example.test",
-            "https://user:secret@objectstorage.example.test",
-            "https://objectstorage.example.test?credential=secret",
-            "https://objectstorage.example.test#fragment",
-        ];
+        let provider = CloudProviderConfig::gcs("bucket");
 
         // Act
-        let errors = invalid_endpoints.map(|endpoint| {
-            let cache = tempfile::tempdir().expect("temporary OCI cache");
-            let provider = CloudProviderConfig::oci_object_storage(
-                "namespace",
-                "bucket",
-                "us-phoenix-1",
-                S3CredentialSource::access_key("access", "secret"),
-            )
-            .with_endpoint(endpoint)
-            .expect("OCI supports endpoint overrides");
-            OpenOptions::cloud(
-                cache.path(),
-                CloudStorageLocation::new(provider, "validation/"),
-            )
-            .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-            .build()
-            .expect_err("unsafe OCI endpoint must fail before engine startup")
-        });
+        let configured = provider
+            .with_gcs_credentials(GcsCredentialSource::application_default())
+            .expect("configure GCS credentials");
 
         // Assert
-        for error in errors {
-            assert!(matches!(
-                error,
-                MidgeError::InvalidArgument(message) if message.contains("endpoint")
-            ));
+        assert!(
+            matches!(configured, CloudProviderConfig::Gcs(config) if config.api_style() == GcsApiStyle::Json)
+        );
+    }
+
+    #[cfg(feature = "cloud-oci")]
+    mod oci {
+        use cntryl_midge::{
+            CloudProviderConfig, CloudStorageLocation, MemoryBudget, MidgeError, OpenOptions,
+            S3CredentialSource,
+        };
+
+        #[test]
+        fn should_reject_unsafe_oci_endpoint_given_open_options_when_endpoint_is_overridden() {
+            // Arrange
+            let invalid_endpoints = [
+                "ftp://objectstorage.example.test",
+                "https://user:secret@objectstorage.example.test",
+                "https://objectstorage.example.test?credential=secret",
+                "https://objectstorage.example.test#fragment",
+            ];
+
+            // Act
+            let errors = invalid_endpoints.map(|endpoint| {
+                let cache = tempfile::tempdir().expect("temporary OCI cache");
+                let provider = CloudProviderConfig::oci_object_storage(
+                    "namespace",
+                    "bucket",
+                    "us-phoenix-1",
+                    S3CredentialSource::access_key("access", "secret"),
+                )
+                .with_endpoint(endpoint)
+                .expect("OCI supports endpoint overrides");
+                OpenOptions::cloud(
+                    cache.path(),
+                    CloudStorageLocation::new(provider, "validation/"),
+                )
+                .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
+                .build()
+                .expect_err("unsafe OCI endpoint must fail before engine startup")
+            });
+
+            // Assert
+            for error in errors {
+                assert!(matches!(
+                    error,
+                    MidgeError::InvalidArgument(message) if message.contains("endpoint")
+                ));
+            }
         }
     }
 }

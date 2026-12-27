@@ -1,8 +1,9 @@
-//! Storage Layer Tests
-//!
-//! Consolidated from: `hybrid_storage.rs`, `storage_verification_hardening.rs`, `sst_reads_integration.rs`, `sst_regressions.rs`, `streaming_scan_hardening.rs`, `compression_compatibility.rs`, `compatibility_fixtures.rs`, `provider_feature_contract.rs`
+//! SST reads, streaming scans, compression, and on-disk format compatibility.
 
 mod common;
+
+#[path = "storage_layer/storage_verification.rs"]
+mod storage_verification;
 
 mod sst_reads_integration {
     use crate::common;
@@ -215,10 +216,15 @@ mod sst_reads_integration {
     }
 }
 
-mod sst_regressions {
+mod sst_visibility {
+    //! Point reads across flushed generations, including empty and overlapping keys.
+
+    use crate::common::{open_with_mode, opts_for_mode};
+    use bytes::Bytes;
+    use cntryl_midge::{Engine, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
+
     #[test]
     fn should_preserve_empty_key_through_engine_flush_with_deep_trie() {
-        use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
         // Arrange
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(
@@ -279,211 +285,76 @@ mod sst_regressions {
     }
 
     #[test]
-    fn should_reject_oversized_value_before_transaction_stages_it() {
-        use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    fn should_return_latest_value_given_overlapping_l0_keys_when_multiple_batches_flushed(
+    ) -> MidgeResult<()> {
         // Arrange
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(OpenOptions::local(dir.path()).build().unwrap()).unwrap();
-        let cf = engine.create_column_family("probe").unwrap();
-        for insert in [false, true] {
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .unwrap();
-            let value = vec![b'v'; 64 * 1024 * 1024];
-            // Act
-            let result = if insert {
-                tx.insert(b"key".to_vec(), value, Some(60))
-            } else {
-                tx.put(b"key".to_vec(), value, None)
-            };
-            // Assert
-            assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
-            tx.put(b"valid".to_vec(), b"value".to_vec(), None).unwrap();
-            tx.commit(WriteOptions::sync()).unwrap();
-            assert!(engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .unwrap()
-                .get(b"key")
-                .unwrap()
-                .is_none());
-        }
-        engine.flush_cf(&cf).unwrap();
-        assert!(engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .unwrap()
-            .get(b"valid")
-            .unwrap()
-            .is_some());
-    }
+        let engine = open_with_mode(&opts_for_mode("local"), "local");
+        let cf = engine.create_column_family("test").expect("create cf");
 
-    #[test]
-    fn should_preserve_transaction_when_oversized_range_delete_is_rejected() {
-        use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
-        // Arrange
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(OpenOptions::local(dir.path()).build().unwrap()).unwrap();
-        let cf = engine.create_column_family("range-admission").unwrap();
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .unwrap();
-        tx.put(b"middle".to_vec(), b"value".to_vec(), None).unwrap();
-        // Act
-        let result = tx.delete_range(b"a".to_vec(), vec![b'z'; 64 * 1024 * 1024]);
-        // Assert
-        assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
-        assert_eq!(
-            tx.get(b"middle").unwrap().as_deref(),
-            Some(b"value".as_slice())
-        );
-        tx.commit(WriteOptions::sync()).unwrap();
-        engine.flush_cf(&cf).unwrap();
-        assert_eq!(
-            engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .unwrap()
-                .get(b"middle")
-                .unwrap()
-                .as_deref(),
-            Some(b"value".as_slice())
-        );
-    }
-
-    #[test]
-    fn should_continue_writing_across_l0_ceiling_when_background_compaction_is_disabled() {
-        // Arrange: callers immediately attempt the next commit after each flush.
-        let recover_before_commit = false;
-        // Act
-        let (_, published_compactions, rewritten_bytes) =
-            exercise_l0_pressure_recovery(recover_before_commit);
-        // Assert: disabled ordinary background work still completes real pressure recovery.
-        assert!(published_compactions > 0);
-        assert!(rewritten_bytes > 0);
-    }
-
-    #[test]
-    fn should_continue_writing_when_pressure_recovery_precedes_commit() {
-        // Arrange: callers wait for recovery to clear pressure before admitting each write.
-        let recover_before_commit = true;
-        // Act
-        let (rejected, published_compactions, rewritten_bytes) =
-            exercise_l0_pressure_recovery(recover_before_commit);
-        // Assert: completed recovery can keep every caller from observing a rejection.
-        assert_eq!(rejected, 0);
-        assert!(published_compactions > 0);
-        assert!(rewritten_bytes > 0);
-    }
-
-    const L0_PRESSURE_ANCHOR: &[u8] = b"l0-pressure/anchor";
-
-    fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64) {
-        use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
-        use std::time::Duration;
-        // Arrange
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(
-            OpenOptions::local(dir.path())
-                .background_compaction(false)
-                .build()
-                .unwrap(),
-        )
-        .unwrap();
-        let cf = engine.create_column_family("l0-pressure").unwrap();
-        let mut rejected = 0_u64;
-        // Act: the common anchor makes every flushed SST overlap. Pressure
-        // recovery must physically merge this history instead of moving files.
-        for index in 0_u32..32 {
-            if recover_before_commit {
-                assert!(engine
-                    .wait_for_write_stall_clear(cf.id(), Duration::from_secs(10))
-                    .unwrap());
-            }
-            let before = engine.metrics().get_runtime_metrics().unwrap();
-            let commit = || {
+        for batch in 0..3 {
+            for i in 0..5 {
+                let key = format!("key{i:03}");
+                let value = format!("value_batch{batch}");
                 let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
-                tx.put(index.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-                tx.put(
-                    L0_PRESSURE_ANCHOR.to_vec(),
-                    index.to_be_bytes().to_vec(),
-                    None,
-                )?;
-                tx.commit(WriteOptions::sync())
-            };
-            match commit() {
-                Ok(()) => {}
-                Err(MidgeError::WriteStall(_)) => {
-                    rejected += 1;
-                    let after = engine.metrics().get_runtime_metrics().unwrap();
-                    assert_eq!(after.current_sequence, before.current_sequence);
-                    assert_eq!(after.wal_append_count, before.wal_append_count);
-                    let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
-                    assert_eq!(read.get(&index.to_be_bytes()).unwrap(), None);
-                    let previous_anchor = index.checked_sub(1).map(u32::to_be_bytes);
-                    assert_eq!(
-                        read.get(L0_PRESSURE_ANCHOR).unwrap().as_deref(),
-                        previous_anchor.as_ref().map(<[u8; 4]>::as_slice)
-                    );
-                    drop(read);
-                    assert!(engine
-                        .wait_for_write_stall_clear(cf.id(), Duration::from_secs(10))
-                        .unwrap());
-                    commit().unwrap();
-                }
-                Err(error) => panic!("unexpected write failure: {error}"),
+                tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)?;
+                tx.commit(WriteOptions::best_effort())?;
             }
-            engine.flush_cf(&cf).unwrap();
+            engine.flush_cf(&cf)?;
         }
-        // Publication can win the race with the caller's next admission. Count
-        // actual completed pressure work instead of requiring a losing caller.
-        let recovered = engine.metrics().get_runtime_metrics().unwrap();
-        let counts = cntryl_midge::__internal::diagnostics::write_admission_snapshot(&engine);
-        assert_eq!(counts.commit_write_stall_total, rejected);
-        assert_eq!(counts.l0_total + counts.ingest_hint_total, rejected);
+
+        // Act
+        let read_tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+
+        // Assert
         assert_eq!(
-            counts.queue_total + counts.cloud_generation_total + counts.cloud_wal_total,
-            0
+            read_tx.get(b"key000")?,
+            Some(Bytes::from_static(b"value_batch2"))
         );
-        engine.shutdown(Duration::from_secs(30)).unwrap();
-        let reopened = Engine::open(
-            OpenOptions::local(dir.path())
-                .background_compaction(false)
-                .build()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_l0_history_after_reopen(&reopened);
-        eprintln!(
-            "L0 recovery: wait_before_commit={recover_before_commit} rejected={rejected} published_compactions={} rewritten_bytes={}",
-            recovered.compactions_run, recovered.compaction_bytes_rewritten,
+        assert_eq!(
+            read_tx.get(b"key004")?,
+            Some(Bytes::from_static(b"value_batch2"))
         );
-        (
-            rejected,
-            recovered.compactions_run,
-            recovered.compaction_bytes_rewritten,
-        )
+        Ok(())
     }
 
-    fn assert_l0_history_after_reopen(reopened: &cntryl_midge::Engine) {
-        let cf = reopened.get_column_family("l0-pressure").unwrap();
-        let tx = reopened
-            .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
-            .unwrap();
-        // Assert: every original row and the last atomic anchor survive restart.
-        for index in 0_u32..32 {
-            assert_eq!(
-                tx.get(&index.to_be_bytes()).unwrap().as_deref(),
-                Some(b"value".as_slice())
-            );
+    #[test]
+    fn should_find_keys_given_disjoint_key_ranges_when_flushed() -> MidgeResult<()> {
+        // Arrange
+        let engine = open_with_mode(&opts_for_mode("local"), "local");
+        let cf = engine.create_column_family("test").expect("create cf");
+
+        for i in 0..10 {
+            let key = format!("a{i:03}");
+            let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+            tx.put(key.as_bytes().to_vec(), b"value_a".to_vec(), None)?;
+            tx.commit(WriteOptions::best_effort())?;
         }
-        assert_eq!(
-            tx.get(L0_PRESSURE_ANCHOR).unwrap().as_deref(),
-            Some(31_u32.to_be_bytes().as_slice())
-        );
-        let index_rows = tx
-            .scan(&cntryl_midge::Query::new().prefix(vec![0_u8].into()))
-            .unwrap()
-            .try_collect()
-            .unwrap();
-        assert_eq!(index_rows.len(), 32);
+        engine.flush_cf(&cf)?;
+
+        for i in 0..10 {
+            let key = format!("b{i:03}");
+            let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+            tx.put(key.as_bytes().to_vec(), b"value_b".to_vec(), None)?;
+            tx.commit(WriteOptions::best_effort())?;
+        }
+        engine.flush_cf(&cf)?;
+
+        for i in 0..10 {
+            let key = format!("c{i:03}");
+            let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+            tx.put(key.as_bytes().to_vec(), b"value_c".to_vec(), None)?;
+            tx.commit(WriteOptions::best_effort())?;
+        }
+        engine.flush_cf(&cf)?;
+
+        // Act
+        let read_tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+
+        // Assert
+        assert_eq!(read_tx.get(b"b005")?, Some(Bytes::from_static(b"value_b")));
+        assert_eq!(read_tx.get(b"a005")?, Some(Bytes::from_static(b"value_a")));
+        assert_eq!(read_tx.get(b"c005")?, Some(Bytes::from_static(b"value_c")));
+        Ok(())
     }
 }
 

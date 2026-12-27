@@ -1,6 +1,9 @@
+use cntryl_midge::{Engine, EngineHealth, OpenOptions, TransactionMode, WriteOptions};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
+use tempfile::TempDir;
 
 fn fixture_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
@@ -85,6 +88,234 @@ fn should_emit_v1_json_given_populated_release_fixture_when_midge_verify_runs() 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(parse_stdout(&output), expected);
     assert_eq!(output.stderr, [] as [u8; 0]);
+}
+
+#[test]
+fn should_report_degraded_health_given_obsolete_sst_files_and_json_verification() {
+    // Arrange
+    let temp_dir = TempDir::new().expect("temp dir");
+    let db_path = temp_dir.path();
+
+    let engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        .expect("open engine");
+    let default_cf = engine
+        .get_column_family("default")
+        .expect("default column family");
+
+    let mut tx = engine
+        .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
+        .expect("begin tx");
+    tx.put(b"charlie".to_vec(), b"value-charlie".to_vec(), None)
+        .expect("put charlie");
+    tx.commit(WriteOptions::best_effort())
+        .expect("commit best effort");
+    engine.flush_cf(&default_cf).expect("flush default cf");
+
+    std::fs::write(db_path.join("sst").join("orphan.sst"), b"orphan-bytes")
+        .expect("write orphan file");
+
+    // Act
+    let metrics = engine
+        .metrics()
+        .get_runtime_metrics()
+        .expect("runtime metrics");
+    let layout = engine
+        .metrics()
+        .get_storage_layout()
+        .expect("storage layout");
+    let report = engine
+        .storage_verifier()
+        .verify_storage(Duration::from_secs(5))
+        .expect("verify storage");
+    let output = run_verify(&["verify", "--json", db_path.to_str().expect("database path")]);
+
+    // Assert
+    assert_eq!(metrics.health, EngineHealth::Degraded);
+    assert!(
+        metrics.obsolete_file_backlog >= 1,
+        "obsolete file backlog should reflect orphaned SST files"
+    );
+    assert_eq!(layout.health, EngineHealth::Degraded);
+    assert!(
+        layout
+            .obsolete_files
+            .iter()
+            .any(|name| name == "orphan.sst"),
+        "storage layout should report obsolete SST artifacts"
+    );
+    assert_eq!(report.health, EngineHealth::Degraded);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "degraded verification should exit with code 1"
+    );
+
+    let json = parse_stdout(&output);
+    assert_eq!(json["health"], "Degraded");
+    assert_eq!(json["intent_entries_loaded"], 0);
+}
+
+#[test]
+fn should_exit_zero_given_healthy_database_when_midge_verify_runs() {
+    // Arrange
+    let temp_dir = TempDir::new().expect("temp dir");
+    let db_path = temp_dir.path();
+    let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        .expect("open engine");
+    engine
+        .shutdown(Duration::from_secs(2))
+        .expect("shutdown healthy engine");
+
+    // Act
+    let output = run_verify(&["verify", "--json", db_path.to_str().expect("database path")]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(0));
+    let report = parse_stdout(&output);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["health"], "Healthy");
+    assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[test]
+fn should_emit_json_error_object_given_verify_failure_when_json_flag_requested() {
+    // Arrange
+    let temp_dir = TempDir::new().expect("temp dir");
+    let missing_path = temp_dir.path().join("missing-db");
+
+    // Act
+    let output = run_verify(&[
+        "verify",
+        "--json",
+        missing_path.to_str().expect("database path"),
+    ]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(3));
+    let error = parse_stdout(&output);
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["error_kind"], "storage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("does not exist")),
+        "unexpected structured error: {error}"
+    );
+    assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn should_exit_three_given_inaccessible_storage_when_midge_verify_runs() {
+    // Arrange
+    let temp_dir = TempDir::new().expect("temp dir");
+    let db_path = temp_dir.path();
+    let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        .expect("open engine");
+    engine
+        .shutdown(Duration::from_secs(2))
+        .expect("shutdown healthy engine");
+    let marker_path = db_path.join("FORMAT");
+    std::fs::remove_file(&marker_path).expect("remove FORMAT file");
+    std::fs::create_dir(&marker_path).expect("replace FORMAT with directory");
+
+    // Act
+    let output = run_verify(&["verify", "--json", db_path.to_str().expect("database path")]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(3));
+    let error = parse_stdout(&output);
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["error_kind"], "storage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Is a directory")),
+        "unexpected inaccessible-storage error: {error}"
+    );
+    assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[test]
+fn should_report_usage_error_given_missing_db_path_when_verify_invoked() {
+    // Arrange
+
+    // Act
+    let output = run_verify(&["verify", "--json"]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(2));
+    let error = parse_stdout(&output);
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["error_kind"], "usage");
+    assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[test]
+fn should_treat_unrecognized_flag_as_path_given_typoed_json_flag_when_verify_invoked() {
+    // Arrange
+
+    // Act
+    let output = run_verify(&["verify", "--Json"]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("unknown flag '--Json'"),
+        "unexpected usage error: {stderr}"
+    );
+    assert!(
+        !stderr.contains("FORMAT"),
+        "unknown flags must not be treated as storage paths: {stderr}"
+    );
+}
+
+#[test]
+fn should_exit_four_given_corrupt_database_when_midge_verify_runs() {
+    // Arrange
+    let temp_dir = TempDir::new().expect("temp dir");
+    let db_path = temp_dir.path();
+    let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        .expect("open engine");
+    let default_cf = engine
+        .get_column_family("default")
+        .expect("default column family");
+    let mut tx = engine
+        .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
+        .expect("begin write");
+    tx.put(b"corrupt-me".to_vec(), b"value".to_vec(), None)
+        .expect("put value");
+    tx.commit(WriteOptions::sync()).expect("commit value");
+    engine.flush_cf(&default_cf).expect("flush value");
+    engine
+        .shutdown(Duration::from_secs(2))
+        .expect("shutdown before corruption");
+    let sst_path = std::fs::read_dir(db_path.join("sst"))
+        .expect("list SST directory")
+        .map(|entry| entry.expect("read SST directory entry"))
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
+        .expect("flushed SST");
+    let mut bytes = std::fs::read(&sst_path).expect("read SST");
+    let last = bytes.last_mut().expect("non-empty SST");
+    *last ^= 0x01;
+    std::fs::write(&sst_path, bytes).expect("write corrupt SST");
+
+    // Act
+    let output = run_verify(&["verify", "--json", db_path.to_str().expect("database path")]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(4));
+    let error = parse_stdout(&output);
+    assert_eq!(error["schema_version"], 1);
+    assert_eq!(error["status"], "error");
+    assert_eq!(error["error_kind"], "corruption");
+    assert_eq!(output.stderr, Vec::<u8>::new());
 }
 
 #[test]
