@@ -369,23 +369,52 @@ in `qualification-cloud.yml`; the baseline runner selects it with
 `--with-sqrzl`. All regressions are active in their Cargo targets, including
 unresolved failures.
 
-## Watchdog contention qualification
+## Recovery progress and watchdog checks
 
-The Cargo-native watchdog executable can repeat its complete suite while CPU
-contenders run in the parent process. Use a clean, committed checkout and retain
-the evidence outside it:
+Run the recovery regressions through the engine library. The five
+`recovery_progress_tests` cases use the actual remote WAL planner and replay,
+SST inventory, and journal reader. They check exact recovery results and
+credit only the active caller. Holding the first range read or inventory HEAD
+through its timeout must yield zero completed work. The sixth case checks
+that a failed remote probe earns no credit even when salvage retains the local SST.
 
 ```sh
-MIDGE_WATCHDOG_CPU_WORKERS=4 MIDGE_WATCHDOG_REPEATS=3 \
-MIDGE_WATCHDOG_EVIDENCE_DIR=/tmp/midge-watchdog-contention \
-cargo test --locked --all-features --test stress_workload_watchdog
+cargo test --locked -p cntryl-midge --lib --features internal-testing -- \
+  recovery_progress_tests:: should_not_report_recovery_progress_when_salvage_retains_local_sst_after_failed_probe \
+  --test-threads=1
 ```
 
-Each repeat runs all 20 checks, including fresh warmup/measured/cooldown inputs,
-four deliberate no-progress failures with zero completed units, and independently
-bounded preparation and execution children. Receipts and child logs are grouped
-under `run-01`, `run-02`, and `run-03`. CPU contenders stop and join on exit.
-Healthy recovery runs must exceed the actual three-second native idle budget;
-held and progressing controls use that same budget. These fixtures qualify
-watchdog signaling and supervision under CPU contention, not disk latency or
-engine capacity. Production watchdog settings remain unchanged.
+Run the held-worker and write-pressure cases serially. The flush tests pause
+build or publication and check foreground progress and writer lease retention.
+The L0 case holds pressure recovery, verifies rejection before WAL admission,
+then releases compaction and checks the recovered keys.
+
+```sh
+cargo test --locked -p cntryl-midge --test fault_injection --features failpoints -- \
+  --test-threads=1 background_flush_pipeline:: l0_pressure::
+```
+
+For a concurrent workload, run one four-client stage with the Tier 5
+`cntryl-stress` watchdog. This smoke run uses the workflow's 60-second
+no-progress limit and a separate 180-second total limit.
+
+```sh
+MIDGE_TIER5_DURATION_SECS=9 MIDGE_STRESS_COMPARISON_CLIENTS=4 \
+  cargo bench --locked -p cntryl-midge --features stress-soak --bench tier5_stress_workloads -- \
+  --workload tier5_balanced_local --profile smoke --samples 1 --warmup-samples 0 \
+  --no-progress-timeout-secs 60 --timeout-secs 180
+```
+
+Check the new `balanced-local-*` directory under `crates/midge/target/midge-stress/`.
+In `workload-status.json`, expect `status` to be `passed`, positive
+`progress_completed_units`, and two successful shutdowns. In
+`verification-summary.json`, expect all six flush and reopen checks to pass
+with zero value mismatches. See [Benchmarks](benchmarks.md) for the longer runs.
+
+The pinned `cntryl-stress` crate tests watchdog expiry in its own harness.
+`stale_heartbeat_returns_a_typed_no_progress_failure` checks the
+`no_progress_timeout` result, zero completed units, and exit code 124.
+The former 20-case campaign used a three-second idle limit and isolated child
+processes under CPU contention. Its results apply to the historical revision.
+The current commands check recovery credit, blocked engine workers, and a
+concurrent workload with the Tier 5 watchdog interval.
