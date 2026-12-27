@@ -112,17 +112,19 @@ cutover in #819. Recovery now selects complete transactions from persisted famil
 frontiers and does not probe SST values. The `benchmark_investigation` example
 retains its independent `checkpoint` campaign.
 
-Native watchdog controls exercise actual delayed WAL range reads, held first
-ranges, delayed manifest-authoritative SST inventory and held inventory requests.
-The journal control restores required family frontier rows from real durable
-create records. Run the paired progressing and held controls with:
+Run the current engine recovery controls with Cargo.
 
 ```sh
-cargo test --all-features --test stress_workload_watchdog -- --test-threads=1
+cargo test --locked -p cntryl-midge --lib --features internal-testing -- \
+  recovery_progress_tests:: should_not_report_recovery_progress_when_salvage_retains_local_sst_after_failed_probe \
+  --test-threads=1
 ```
 
-These controls measure completed real I/O and parser work. They do not inject
-coverage pauses or substitute synthetic coverage counters for progress.
+The tests check completed WAL range reads and replay, authoritative SST HEAD
+validation, journal frontier restoration, and caller isolation. Held first
+requests and failed inventory probes must earn zero credit. For the concurrent
+Tier 5 workload and the limits of current watchdog coverage, see
+[Recovery progress and watchdog checks](testing.md#recovery-progress-and-watchdog-checks).
 
 ## Delivery boundaries
 
@@ -172,5 +174,5 @@ baseline and does not establish a speedup against older reports.
 
 Probe receipts are written after each completed row with `complete=false`
 until the planned matrix finishes. A later failure retains earlier results and
-job logs, but cannot qualify the whole matrix. Recovery watchdog controls require
-actual nonzero completed range requests and bytes in their progressing case.
+job logs, but cannot qualify the whole matrix. The remote WAL recovery test
+requires nonzero completed range requests and bytes in its progressing case.

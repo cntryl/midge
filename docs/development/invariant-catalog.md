@@ -170,13 +170,15 @@ qualification in [`discovery-0.3.1.md`](discovery-0.3.1.md).
 | RES-7 | Compaction work and scratch are bounded independently of total target-level cardinality. Under successful storage operations and admitted writes no faster than service, maintenance has a decreasing progress measure; persistent I/O failure or true resource exhaustion may stop progress explicitly. | [Exact evidence](invariant-evidence.md#res-7) |
 | RES-8 | Shutdown or engine drop does not release writer authority while an accepted durability worker could still mutate storage. Teardown may continue in a reaper after the caller's shutdown wait expires. | [Exact evidence](invariant-evidence.md#res-8) |
 
-Owners: `src/common/resource_budget.rs`, `src/runtime/transaction_spill/`,
-`src/runtime/read_resources/`, `src/storage/hybrid/`,
-`src/runtime/event_loop/scheduler.rs`, `src/runtime/retry_schedule.rs`,
-`src/compaction/`, and `src/engine/mod.rs`. Evidence includes
-`tests/cloud_admission.rs`, `tests/stress_workload_progress.rs`,
-`tests/stress_workload_watchdog.rs`, transaction spill tests, and the deterministic
-work-bound evidence in
+Owners include `crates/core/src/common/resource_budget.rs`,
+`crates/storage/src/hybrid/`, and the engine's transaction spill, read
+resources, scheduler, retry, compaction, and shutdown modules. Current tests
+cover [cloud admission](../../crates/midge/tests/cloud_admission.rs),
+[write backpressure](../../crates/midge/tests/write_backpressure.rs),
+[transaction spill](../../crates/midge/tests/transactions/transaction_spill_runs.rs),
+and serial fault injection for [held L0 pressure](../../crates/midge/tests/fault_injection/l0_pressure.rs)
+and [blocked flush workers](../../crates/midge/tests/fault_injection.rs).
+See the deterministic work-bound evidence in
 [`cardinality-independent-architecture.md`](cardinality-independent-architecture.md).
 
 ### Completed-work recovery progress
@@ -186,13 +188,18 @@ work-bound evidence in
 | PROG-1 | Startup recovery progress advances only when bounded work completes: decoded manifest records and family frontiers, verified WAL bytes and frames, or successful non-empty remote ranges. Request submission, a held callback, an error, or an empty response is not progress. | [Exact evidence](invariant-evidence.md#prog-1) |
 | PROG-2 | Progress is credited only to the active recovery caller and phase generation. A phase transition, completed scope, unrelated workload event, or background thread cannot keep an old recovery watchdog alive. | [Exact evidence](invariant-evidence.md#prog-2) |
 
-Owners are `src/telemetry/recovery_progress.rs`, WAL frame/replay, metadata
-journal/inventory and private cloud-recovery filesystem views. Actual
-producer/held-request watchdog cases are mapped at PROG-1; constructed
-consumer scope filtering is separately labeled at PROG-2. Completed bounded
-work is distinct from startup completion. These delivered regressions do not
-supply the separate qualification of all fourteen one-hour workloads
-at the final accounting revision.
+The producer lives in `crates/core/src/telemetry/recovery_progress.rs`.
+The workload listener lives in
+`crates/midge/benches/bench_support/stress_scenarios/recovery_progress.rs`.
+For PROG-1, the [recovery progress tests](../../crates/midge/src/runtime/recovery_progress_tests.rs)
+check completed WAL replay, inventory and journal work, plus held first requests.
+The [cloud recovery tests](../../crates/midge/src/runtime/cloud_startup/cloud_recovery/tests.rs)
+cover a failed inventory probe during salvage. For PROG-2,
+`should_credit_only_current_caller_recovery_work` runs six real recoveries
+across thread, phase, generation, and scope changes.
+The [testing guide](testing.md#recovery-progress-and-watchdog-checks) gives
+the current commands and distinguishes recovery credit from external watchdog
+expiry and full-hour workload qualification.
 
 ### Metadata accounting and measurement boundaries
 
@@ -304,9 +311,9 @@ The delivery history and remaining qualification work are tracked separately:
   its catalog criterion. Full-hour correctness/recovery acceptance uses the
   final merged catalog source, with receipts tracked on GitHub issue #711.
 
-Recovery-progress/watchdog and explicit flush admission/wake fixes have been
-delivered. Their bounded fixtures remain distinct from final full-hour
-qualification. The accepted transaction-spill and replay-cache designs, deletion's storage-leak
+The recovery progress and flush admission regressions cover bounded schedules.
+The former watchdog contention campaign belongs to the historical evidence.
+The accepted transaction-spill and replay-cache designs, deletion's storage-leak
 boundary, provider-environment qualification, and bounded-schedule assurance
 limits remain documented scope boundaries rather than new defects.
 
