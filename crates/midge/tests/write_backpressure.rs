@@ -306,3 +306,139 @@ fn verify_idle_aggregate_pressure(
     verify(&reopened)?;
     reopened.shutdown(WAIT)
 }
+
+#[test]
+fn should_continue_writing_across_l0_ceiling_when_background_compaction_is_disabled() {
+    // Arrange: callers immediately attempt the next commit after each flush.
+    let recover_before_commit = false;
+    // Act
+    let (_, published_compactions, rewritten_bytes) =
+        exercise_l0_pressure_recovery(recover_before_commit);
+    // Assert: disabled ordinary background work still completes real pressure recovery.
+    assert!(published_compactions > 0);
+    assert!(rewritten_bytes > 0);
+}
+
+#[test]
+fn should_continue_writing_when_pressure_recovery_precedes_commit() {
+    // Arrange: callers wait for recovery to clear pressure before admitting each write.
+    let recover_before_commit = true;
+    // Act
+    let (rejected, published_compactions, rewritten_bytes) =
+        exercise_l0_pressure_recovery(recover_before_commit);
+    // Assert: completed recovery can keep every caller from observing a rejection.
+    assert_eq!(rejected, 0);
+    assert!(published_compactions > 0);
+    assert!(rewritten_bytes > 0);
+}
+
+const L0_PRESSURE_ANCHOR: &[u8] = b"l0-pressure/anchor";
+
+fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64) {
+    // Arrange
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(
+        OpenOptions::local(dir.path())
+            .background_compaction(false)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let cf = engine.create_column_family("l0-pressure").unwrap();
+    let mut rejected = 0_u64;
+    // Act: the common anchor makes every flushed SST overlap. Pressure
+    // recovery must physically merge this history instead of moving files.
+    for index in 0_u32..32 {
+        if recover_before_commit {
+            assert!(engine
+                .wait_for_write_stall_clear(cf.id(), Duration::from_secs(10))
+                .unwrap());
+        }
+        let before = engine.metrics().get_runtime_metrics().unwrap();
+        let commit = || {
+            let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+            tx.put(index.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
+            tx.put(
+                L0_PRESSURE_ANCHOR.to_vec(),
+                index.to_be_bytes().to_vec(),
+                None,
+            )?;
+            tx.commit(WriteOptions::sync())
+        };
+        match commit() {
+            Ok(()) => {}
+            Err(MidgeError::WriteStall(_)) => {
+                rejected += 1;
+                let after = engine.metrics().get_runtime_metrics().unwrap();
+                assert_eq!(after.current_sequence, before.current_sequence);
+                assert_eq!(after.wal_append_count, before.wal_append_count);
+                let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
+                assert_eq!(read.get(&index.to_be_bytes()).unwrap(), None);
+                let previous_anchor = index.checked_sub(1).map(u32::to_be_bytes);
+                assert_eq!(
+                    read.get(L0_PRESSURE_ANCHOR).unwrap().as_deref(),
+                    previous_anchor.as_ref().map(<[u8; 4]>::as_slice)
+                );
+                drop(read);
+                assert!(engine
+                    .wait_for_write_stall_clear(cf.id(), Duration::from_secs(10))
+                    .unwrap());
+                commit().unwrap();
+            }
+            Err(error) => panic!("unexpected write failure: {error}"),
+        }
+        engine.flush_cf(&cf).unwrap();
+    }
+    // Publication can win the race with the caller's next admission. Count
+    // actual completed pressure work instead of requiring a losing caller.
+    let recovered = engine.metrics().get_runtime_metrics().unwrap();
+    let counts = cntryl_midge::__internal::diagnostics::write_admission_snapshot(&engine);
+    assert_eq!(counts.commit_write_stall_total, rejected);
+    assert_eq!(counts.l0_total + counts.ingest_hint_total, rejected);
+    assert_eq!(
+        counts.queue_total + counts.cloud_generation_total + counts.cloud_wal_total,
+        0
+    );
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    let reopened = Engine::open(
+        OpenOptions::local(dir.path())
+            .background_compaction(false)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_l0_history_after_reopen(&reopened);
+    eprintln!(
+        "L0 recovery: wait_before_commit={recover_before_commit} rejected={rejected} published_compactions={} rewritten_bytes={}",
+        recovered.compactions_run, recovered.compaction_bytes_rewritten,
+    );
+    (
+        rejected,
+        recovered.compactions_run,
+        recovered.compaction_bytes_rewritten,
+    )
+}
+
+fn assert_l0_history_after_reopen(reopened: &cntryl_midge::Engine) {
+    let cf = reopened.get_column_family("l0-pressure").unwrap();
+    let tx = reopened
+        .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
+        .unwrap();
+    // Assert: every original row and the last atomic anchor survive restart.
+    for index in 0_u32..32 {
+        assert_eq!(
+            tx.get(&index.to_be_bytes()).unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
+    assert_eq!(
+        tx.get(L0_PRESSURE_ANCHOR).unwrap().as_deref(),
+        Some(31_u32.to_be_bytes().as_slice())
+    );
+    let index_rows = tx
+        .scan(&cntryl_midge::Query::new().prefix(vec![0_u8].into()))
+        .unwrap()
+        .try_collect()
+        .unwrap();
+    assert_eq!(index_rows.len(), 32);
+}

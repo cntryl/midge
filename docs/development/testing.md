@@ -9,10 +9,14 @@ workspace crate keeps its own tests alongside its implementation.
 cargo test --locked --workspace
 ```
 
-Run a specific integration file:
+Select an integration target with `--test` and narrow it by module or behavior.
 
 ```bash
 cargo test --locked -p cntryl-midge --test durability -- durability_recovery
+cargo test --locked -p cntryl-midge --test api_contracts -- config_api::
+cargo test --locked -p cntryl-midge --test transactions -- transaction_spill
+cargo test --locked -p cntryl-midge --test storage_layer -- storage_verification::
+cargo test --locked -p cntryl-midge --test verification_cli
 cargo test --locked -p cntryl-midge-core --test compression_compatibility
 cargo test --locked -p cntryl-midge-table --test block_cache_lifecycle
 cargo test --locked -p cntryl-midge-durability --test wal_encoding_allocations
@@ -174,7 +178,7 @@ Use this matrix when updating guarantees or reviewing whether Midge is safe enou
 | Guarantee | Representative tests |
 |---|---|
 | restart after committed writes restores state | `tests/durability.rs` — `should_restore_committed_write_given_local_restart_when_sync_commit_returned` |
-| truncated WAL tail keeps valid prefix only | `tests/durability.rs` — `should_keep_valid_prefix_given_truncated_wal_tail_when_reopening_in_strict_mode` |
+| truncated WAL tail keeps valid prefix only | `tests/durability.rs` — `should_skip_corrupted_wal_tail_given_truncated_tail_when_recovering` |
 | corrupted durable WAL prefix fails strict recovery | `tests/durability.rs` — `should_fail_strict_but_salvage_valid_prefix_given_corrupted_first_wal_frame_when_reopening` |
 | flush failure does not publish orphan SST state | `tests/fault_injection.rs` — `should_ignore_orphan_sst_when_flush_intent_log_save_hits_no_space` |
 | flush restart recovers from WAL after interrupted publish | `tests/fault_injection.rs` — `should_retry_flush_given_transient_publish_failure_when_reopening` |
@@ -182,7 +186,7 @@ Use this matrix when updating guarantees or reviewing whether Midge is safe enou
 | compaction crash after publish keeps data visible and cleanup idempotent | `tests/fault_injection.rs` — `should_not_delete_input_ssts_given_compaction_gc_failure_after_manifest_publish` |
 | iterators honor tombstones and latest-version resolution across SST boundaries | `tests/engine_api.rs` — `should_respect_range_tombstones_given_delete_range_when_scanning`, `should_return_latest_value_across_levels_given_overwrite_in_newer_sst_when_scanning` |
 | strict vs salvage recovery is explicit | `tests/durability.rs` — `should_fail_strict_open_when_wal_is_corrupt`, `should_open_in_salvage_mode_when_wal_is_corrupt` |
-| pre-ledger (format 3 and older) and future-format fixtures fail with `CompatibilityError` | `tests/storage_layer.rs` — `should_reject_populated_release_v3_fixture_given_unsupported_format_when_reopening`, `should_reject_future_v9_fixture_given_unsupported_version_when_reopening` |
+| pre-ledger (format 3 and older) and future-format fixtures fail with `CompatibilityError` | `tests/storage_layer.rs` — `should_reject_populated_release_v3_fixture_given_unsupported_format_when_reopening`, `should_reject_future_v11_fixture_when_reopening` |
 
 ## External-Adopter Gate
 
@@ -206,6 +210,29 @@ This is the minimum “safe enough to try” gate for local-disk evaluation.
 
 Prefer extending an existing file when the guarantee already has a home. Add a new file only when it becomes a clearer public test category.
 
+For engine integration tests, choose the target by the behavior the assertions cover.
+The following filters select the relevant cases in `crates/midge/tests/`.
+
+| Behavior | Target | Module or filter |
+| --- | --- | --- |
+| Open options, defaults, and workload profiles | `api_contracts` | `config_api::` |
+| Entry limits and write stalls | `entry_size_admission`, `write_backpressure` | `oversized`, `should_continue_writing` |
+| Expected values and concurrent commits | `transactions` | `transaction_assertions::`, `transaction_conflicts::`, `commit_visibility::` |
+| Spill recovery, run cleanup, and WAL framing | `transactions` | `transaction_spill` |
+| Flush visibility and compaction publication | `engine_api` | `flush_visibility::`, `engine_compaction::` |
+| SST visibility and storage verification | `storage_layer` | `sst_visibility::`, `storage_verification::` |
+| Directory cleanup on open | `startup_directory_contents` | `reopen` |
+| Backup consistency and path isolation | `backup_consistency`, `backup_paths` | `backup`, `restore` |
+| Cloud disk admission and transaction spill pressure | `cloud_admission` | `cloud_local_disk_admission::`, `transaction_spill::` |
+| Cloud recovery, eviction, and garbage collection | `cloud_core` | `cloud_persistence_hardening::`, `hybrid_storage::`, `engine_gc_cloud::` |
+| Runtime metrics and request deadlines | `observability` | `runtime_metrics::` |
+| Verify CLI exit codes and JSON reports | `verification_cli` | `should_exit`, `should_emit_v1` |
+
+Use the serial `fault_injection` target for scenarios that need exclusive
+access to process-global failpoints. Keep ordinary recovery and verification
+cases in their feature suites so they run with default features. A subprocess
+that uses `--exact` must select a child in the same test binary.
+
 ## Test Through the Real Entry Point
 
 Behavioral tests must enter through the same public or crate-level boundary as
@@ -221,10 +248,11 @@ method were deleted and its implementation inlined into its caller? If not,
 move the test to the real entry point or explicitly classify it as a local unit
 invariant rather than mechanism-reachability evidence.
 
-`tests/transactions.rs` (`should_preserve_runtime_coalescing_when_threads_write_concurrently`) is the current #120 example: it
-drives concurrent commits through the engine and compares logical operations
-with physical WAL appends. The deleted caller-side leader/follower grouping is
-not assigned counters because it is no longer a production mechanism.
+The `commit_visibility` module in `tests/transactions.rs` checks every value
+after concurrent commits through the public engine. The event-loop test
+`should_coalesce_independent_buffered_transactions_into_one_wal_append` in
+`src/runtime/event_loop/write_batch/tests.rs` checks that three transactions
+produce one WAL append and three successful responses.
 
 ## Acceptance Evidence Before Merge
 

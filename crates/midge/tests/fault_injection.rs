@@ -1,8 +1,15 @@
-//! Fault Injection Tests (failpoints)
-//!
-//! Consolidated from: `failure_injection.rs`, `chaos_real.rs`, `chaos_intent_log.rs`, `chaos_compaction.rs`, `background_flush_pipeline.rs`, `shutdown_orchestration.rs`, `compaction_snapshot_publication.rs`, `transaction_crash_boundaries.rs`
+//! Serial failpoint scenarios, crash recovery, and the external adopter smoke suite.
 
 mod common;
+
+#[path = "common/cloud_sst_fixture.rs"]
+mod cloud_sst_fixture;
+
+#[path = "common/cloud_wal_fixture.rs"]
+mod cloud_wal_fixture;
+
+#[path = "common/spill_fixture.rs"]
+mod spill_fixture;
 
 #[path = "fault_injection/maintenance_concurrency.rs"]
 mod maintenance_concurrency;
@@ -9172,94 +9179,21 @@ mod cloud_crash_recovery {
 }
 
 mod cloud_persistence_hardening {
-    use crate::common::{crash, opts_for_mode, MidgeOptions, StorageMode};
+    use crate::cloud_wal_fixture::{
+        cloud_db_path, default_cf, get_default, put_default, reset_dir, shutdown_test_engine,
+        wait_for_remote_wal_count_at_least,
+    };
+    use crate::common::opts_for_mode;
     use bytes::Bytes;
     use cntryl_midge::__internal::wal::catalog::WalPublicationCatalog;
-    use cntryl_midge::{
-        Engine, EngineHealth, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode,
-        WriteOptions,
-    };
+    use cntryl_midge::{Engine, EngineHealth, MidgeError, TransactionMode, WriteOptions};
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
     static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    const CORRUPT_WAL_CHILD_TEST_NAME: &str =
-        "cloud_persistence_hardening::should_abort_in_child_process_when_remote_wal_corruption_scenario_requested";
-    const CORRUPT_WAL_ENV_DB_PATH: &str = "MIDGE_CORRUPT_REMOTE_WAL_DB_PATH";
-    const CORRUPT_WAL_SCENARIO: &str = "remote_wal_corruption_after_strict_ack";
-    const CORRUPT_WAL_TRIGGER: &str = "manual::remote_wal_corruption_after_strict_ack";
-    // Damaged copies of a current-format (v2) catalog: torn JSON, not
-    // another format version.
-    const TRUNCATED_PRIMARY_CATALOG: &[u8] = b"{\"format_version\":2";
-    const TRUNCATED_MIRROR_CATALOG: &[u8] = b"{\"format_version\":2,\"fencing_epoch\":";
-
     #[test]
-    fn should_abort_in_child_process_when_remote_wal_corruption_scenario_requested() {
-        // Arrange
-        let Some(db_path) = std::env::var_os(CORRUPT_WAL_ENV_DB_PATH) else {
-            return;
-        };
-        let engine = Engine::open(cloud_open_options(
-            Path::new(&db_path),
-            RecoveryPolicy::Strict,
-        ))
-        .expect("open cloud engine in crash child");
-        put_default(
-            &engine,
-            b"prefix-key",
-            b"prefix-value",
-            WriteOptions::cloud_strict(),
-        );
-        put_default(
-            &engine,
-            b"truncated-key",
-            b"truncated-value",
-            WriteOptions::cloud_strict(),
-        );
-
-        // Act
-        // Assert
-        crash::abort_at_trigger(CORRUPT_WAL_SCENARIO, CORRUPT_WAL_TRIGGER);
-    }
-
-    #[test]
-    fn should_recover_cloud_strict_write_from_authoritative_remote_wal_after_local_cache_loss() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-        put_default(
-            &engine,
-            b"strict-remote-key",
-            b"strict-remote-value",
-            WriteOptions::cloud_strict(),
-        );
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-
-        // Act
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert_eq!(
-            get_default(&reopened, b"strict-remote-key"),
-            Some(Bytes::from_static(b"strict-remote-value"))
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    #[cfg(feature = "failpoints")]
     fn should_observe_converged_catalogs_when_retirement_is_quiescent() {
         // Arrange
         let _guard = failpoint_test_lock()
@@ -9349,485 +9283,6 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_recover_from_valid_catalog_mirror_when_primary_catalog_has_torn_tail() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        put_default(
-            &engine,
-            b"catalog-mirror-key",
-            b"catalog-mirror-value",
-            WriteOptions::cloud_strict(),
-        );
-        engine
-            .shutdown(Duration::from_secs(5))
-            .expect("shutdown before damaging primary catalog");
-
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let primary_catalog = remote_wal_dir.join("publication-catalog.v1.json");
-        let mirror_catalog = remote_wal_dir.join("publication-catalog.v1.mirror.json");
-        let valid_catalog = fs::read(&primary_catalog).expect("read valid primary WAL catalog");
-        assert_eq!(
-            fs::read(&mirror_catalog).expect("read valid WAL catalog mirror"),
-            valid_catalog,
-            "successful strict publication must converge the catalog mirror"
-        );
-        fs::write(
-            &primary_catalog,
-            &valid_catalog[..valid_catalog.len().saturating_sub(7)],
-        )
-        .expect("truncate primary WAL catalog tail");
-        reset_dir(&db_path.join("wal"));
-
-        // Act
-        let mut reopened =
-            Engine::open(opts.to_open_options()).expect("recover through catalog mirror");
-
-        // Assert
-        assert_eq!(
-            get_default(&reopened, b"catalog-mirror-key"),
-            Some(Bytes::from_static(b"catalog-mirror-value"))
-        );
-        // Runtime retirement may publish the primary before the mirror. Join
-        // all catalog writers before observing equality across the two files.
-        reopened
-            .shutdown(Duration::from_secs(5))
-            .expect("quiesce recovered engine before comparing catalog copies");
-        let repaired = fs::read(&primary_catalog).expect("read repaired primary WAL catalog");
-        // Decoding succeeds only for this build's catalog format version, so
-        // both copies share it.
-        let fenced = WalPublicationCatalog::decode(&repaired).expect("decode repaired WAL catalog");
-        let previous =
-            WalPublicationCatalog::decode(&valid_catalog).expect("decode original WAL catalog");
-        assert!(fenced.fencing_epoch() > previous.fencing_epoch());
-        assert_eq!(
-            repaired,
-            fs::read(&mirror_catalog).expect("read converged WAL catalog mirror"),
-            "quiescent catalogs must retain repaired, fenced authority"
-        );
-    }
-
-    #[test]
-    fn should_fail_closed_when_both_cloud_wal_catalog_copies_are_invalid() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        put_default(
-            &engine,
-            b"doubly-corrupt-catalog-key",
-            b"must-not-be-ambiguously-recovered",
-            WriteOptions::cloud_strict(),
-        );
-        engine
-            .shutdown(Duration::from_secs(5))
-            .expect("shutdown before damaging catalog copies");
-
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        fs::write(
-            remote_wal_dir.join("publication-catalog.v1.json"),
-            TRUNCATED_PRIMARY_CATALOG,
-        )
-        .expect("damage primary WAL catalog");
-        fs::write(
-            remote_wal_dir.join("publication-catalog.v1.mirror.json"),
-            TRUNCATED_MIRROR_CATALOG,
-        )
-        .expect("damage WAL catalog mirror");
-        reset_dir(&db_path.join("wal"));
-
-        // Act
-        let error = expect_engine_open_error(opts.to_open_options());
-
-        // Assert
-        assert!(
-            matches!(&error, MidgeError::Corruption(message) if message.contains("both cloud WAL publication catalogs are invalid")),
-            "unexpected catalog corruption error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn should_remove_local_wal_segment_after_cloud_durable_upload() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-        // Act
-        put_default(
-            &engine,
-            b"cloud-pruned-local-wal",
-            b"remote-wal-value",
-            WriteOptions::cloud_strict(),
-        );
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let local_segments = crate::common::sealed_wal_segment_files(&db_path);
-        let remote_segments =
-            list_files_with_extension(&db_path.join("cloud_store").join("wal"), "wal");
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert!(
-            metrics.wal_cloud_durable_seq >= metrics.current_sequence,
-            "cloud-strict write should advance the cloud durability frontier"
-        );
-        assert!(
-            local_segments.is_empty(),
-            "cloud-durable local WAL segments should be removed, found: {local_segments:?}"
-        );
-        assert!(
-            !remote_segments.is_empty(),
-            "authoritative remote WAL segment should remain available"
-        );
-        assert_eq!(
-            get_default(&reopened, b"cloud-pruned-local-wal"),
-            Some(Bytes::from_static(b"remote-wal-value"))
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_prune_remote_wal_segment_after_cloud_sst_covers_it() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-        put_default(
-            &engine,
-            b"remote-pruned-after-flush",
-            b"covered-by-sst",
-            WriteOptions::cloud_strict(),
-        );
-        assert!(
-            !list_files_with_extension(&remote_wal_dir, "wal").is_empty(),
-            "cloud-strict write should create an authoritative remote WAL segment"
-        );
-        let default_cf = default_cf(&engine);
-
-        // Act
-        engine.flush_cf(&default_cf).expect("flush default cf");
-        let remote_segments = wait_for_remote_wal_count(&remote_wal_dir, 0);
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert!(
-            remote_segments.is_empty(),
-            "remote WAL should be pruned after cloud SST coverage"
-        );
-        assert_eq!(
-            get_default(&reopened, b"remote-pruned-after-flush"),
-            Some(Bytes::from_static(b"covered-by-sst"))
-        );
-        assert!(
-            list_files_with_extension(&db_path.join("sst"), "sst").is_empty(),
-            "reopen should read covered values without restoring full SST files"
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_ignore_reintroduced_manifest_covered_remote_wal_after_restart() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        put_default(
-            &engine,
-            b"restart-prune-key",
-            b"restart-prune-value",
-            WriteOptions::cloud_strict(),
-        );
-        let retained_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1)
-            .into_iter()
-            .map(|path| {
-                let bytes = fs::read(&path).expect("read remote WAL before simulated interruption");
-                (
-                    path.strip_prefix(&remote_wal_dir)
-                        .expect("remote WAL path below WAL root")
-                        .to_owned(),
-                    bytes,
-                )
-            })
-            .collect::<Vec<_>>();
-        let default_cf = default_cf(&engine);
-        engine.flush_cf(&default_cf).expect("flush covered value");
-        assert_eq!(
-            wait_for_remote_wal_count(&remote_wal_dir, 0),
-            Vec::<PathBuf>::new()
-        );
-        engine
-            .shutdown(Duration::from_secs(5))
-            .expect("shutdown before restoring interrupted prune residue");
-
-        fs::create_dir_all(&remote_wal_dir).expect("recreate remote WAL directory");
-        for (relative_path, bytes) in retained_segments {
-            let restored_path = remote_wal_dir.join(relative_path);
-            fs::create_dir_all(restored_path.parent().expect("remote WAL parent"))
-                .expect("restore remote WAL epoch directory");
-            fs::write(restored_path, bytes).expect("restore covered remote WAL residue");
-        }
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-
-        // Act
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-        let remaining = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1);
-
-        // Assert
-        assert!(
-            !remaining.is_empty(),
-            "a WAL object reintroduced after catalog retirement should remain a harmless orphan"
-        );
-        assert_eq!(
-            get_default(&reopened, b"restart-prune-key"),
-            Some(Bytes::from_static(b"restart-prune-value"))
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_recover_delete_range_given_remote_wal_only_when_local_cache_is_lost() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
-
-        put_default(
-            &engine,
-            b"range-10",
-            b"covered-before-delete",
-            WriteOptions::cloud_strict(),
-        );
-        put_default(
-            &engine,
-            b"range-15",
-            b"covered-before-delete",
-            WriteOptions::cloud_strict(),
-        );
-        put_default(
-            &engine,
-            b"range-25",
-            b"outside-delete-range",
-            WriteOptions::cloud_strict(),
-        );
-        let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin delete-range tx");
-        tx.delete_range(b"range-10".to_vec(), b"range-20".to_vec())
-            .expect("delete range");
-        tx.commit(WriteOptions::cloud_strict())
-            .expect("commit delete range");
-        assert!(
-            !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
-            "cloud-strict writes should create remote WAL before flush"
-        );
-
-        // Act: leave the range deletion and preceding values WAL-only.
-        let remote_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1);
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert!(
-            !remote_segments.is_empty(),
-            "unflushed range deletion must remain in authoritative remote WAL"
-        );
-        assert_eq!(get_default(&reopened, b"range-10"), None);
-        assert_eq!(get_default(&reopened, b"range-15"), None);
-        assert_eq!(
-            get_default(&reopened, b"range-25"),
-            Some(Bytes::from_static(b"outside-delete-range"))
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_preserve_remote_wal_when_unflushed_column_family_still_depends_on_it_given_partial_gc(
-    ) {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
-        let other_cf = engine
-            .create_column_family("other")
-            .expect("create other cf");
-
-        put_cf(
-            &engine,
-            &default_cf,
-            b"default-buffered",
-            b"default-value",
-            WriteOptions::cloud_async(),
-        );
-        put_cf(
-            &engine,
-            &other_cf,
-            b"other-buffered",
-            b"other-value",
-            WriteOptions::cloud_async(),
-        );
-        put_cf(
-            &engine,
-            &default_cf,
-            b"default-strict",
-            b"default-strict-value",
-            WriteOptions::cloud_strict(),
-        );
-        assert!(
-            !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
-            "shared remote WAL segment should exist before partial flush"
-        );
-
-        // Act
-        engine.flush_cf(&default_cf).expect("flush default cf");
-        wait_for_no_remote_wal_prune(&remote_wal_dir);
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert_eq!(
-            get_cf(&reopened, "other", b"other-buffered"),
-            Some(Bytes::from_static(b"other-value")),
-            "unflushed column family data should still recover from retained remote WAL"
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopening() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
-
-        put_default(
-            &engine,
-            b"covered-before-partial-cleanup",
-            b"covered-value",
-            WriteOptions::cloud_strict(),
-        );
-        assert!(
-            !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
-            "first strict write should create remote WAL before flush"
-        );
-        engine.flush_cf(&default_cf).expect("flush covered value");
-        wait_for_remote_wal_count(&remote_wal_dir, 0);
-
-        // Act: a later strict write remains WAL-backed after the earlier segment was pruned.
-        put_default(
-            &engine,
-            b"retained-after-partial-cleanup",
-            b"retained-value",
-            WriteOptions::cloud_strict(),
-        );
-        let retained_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1);
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert_eq!(
-            get_default(&reopened, b"covered-before-partial-cleanup"),
-            Some(Bytes::from_static(b"covered-value")),
-            "covered data should recover from cloud SST after its remote WAL was pruned"
-        );
-        assert_eq!(
-            get_default(&reopened, b"retained-after-partial-cleanup"),
-            Some(Bytes::from_static(b"retained-value")),
-            "later unflushed data should recover from the retained remote WAL"
-        );
-        assert!(
-            !retained_segments.is_empty(),
-            "test must prove at least one later remote WAL segment survived partial cleanup"
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_reject_sync_buffered_options_given_cloud_storage_when_committing() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-        // Act
-        let default_cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin write tx");
-        tx.put(b"sync-local-only".to_vec(), b"sync-value".to_vec(), None)
-            .expect("put sync-local-only value");
-        let error = tx
-            .commit(WriteOptions::sync())
-            .expect_err("sync() should be rejected for cloud-backed storage");
-
-        // Assert
-        assert!(
-            matches!(error, MidgeError::InvalidArgument(message) if message.contains("local-only"))
-        );
-        shutdown_test_engine(engine);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
     fn should_keep_cloud_async_commit_visible_given_cloud_upload_failure_when_committing() {
         // Arrange
         let _guard = failpoint_test_lock()
@@ -9875,7 +9330,6 @@ mod cloud_persistence_hardening {
         shutdown_test_engine(reopened);
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_recover_cloud_async_commit_given_intact_local_wal_when_upload_fails() {
         // Arrange
@@ -9925,7 +9379,6 @@ mod cloud_persistence_hardening {
         shutdown_test_engine(reopened);
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_finish_cloud_strict_upload_after_reporting_unknown_outcome_when_provider_recovers() {
         // Arrange: every upload attempt fails until the provider recovers.
@@ -9976,201 +9429,6 @@ mod cloud_persistence_hardening {
         shutdown_test_engine(reopened);
     }
 
-    #[test]
-    fn should_salvage_valid_prefix_when_remote_wal_segment_is_corrupt() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        run_remote_wal_corruption_child(&db_path);
-        expire_crashed_process_lease(&db_path);
-
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let corrupt_remote_wal = list_files_with_extension(&remote_wal_dir, "wal")
-            .into_iter()
-            .max()
-            .expect("remote WAL object to corrupt");
-        corrupt_last_file(&remote_wal_dir);
-        let corrupt_authoritative_bytes =
-            fs::read(&corrupt_remote_wal).expect("read corrupt authoritative WAL bytes");
-        reset_dir(&db_path.join("wal"));
-
-        // Act
-        let Err(strict_error) = Engine::open(opts.clone().to_open_options()) else {
-            panic!("strict cloud reopen should fail on corrupt authoritative WAL");
-        };
-        let salvaged = Engine::open(cloud_open_options(&db_path, RecoveryPolicy::Salvage))
-            .expect("salvage cloud reopen");
-        let metrics = salvaged
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-
-        // Assert
-        match strict_error {
-            MidgeError::RecoveryFailed(_) => {}
-            other => panic!("expected strict recovery failure, got: {other:?}"),
-        }
-        assert_eq!(metrics.health, EngineHealth::SalvageMode);
-        assert_eq!(
-            get_default(&salvaged, b"prefix-key"),
-            Some(Bytes::from_static(b"prefix-value"))
-        );
-        assert_eq!(get_default(&salvaged, b"truncated-key"), None);
-        assert!(
-            corrupt_remote_wal.exists(),
-            "corrupt recovered WAL must be retained when it cannot be proven safe to delete"
-        );
-        assert_eq!(
-            fs::read(&corrupt_remote_wal).expect("read retained corrupt authoritative WAL"),
-            corrupt_authoritative_bytes,
-            "salvage recovery must retain corrupt authoritative WAL byte-for-byte"
-        );
-        shutdown_test_engine(salvaged);
-    }
-
-    fn run_remote_wal_corruption_child(db_path: &Path) {
-        let current_exe = std::env::current_exe().expect("current test executable");
-        let mut command = Command::new(current_exe);
-        command
-            .arg("--exact")
-            .arg(CORRUPT_WAL_CHILD_TEST_NAME)
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env(CORRUPT_WAL_ENV_DB_PATH, db_path);
-        crash::run_child_expect_abort(
-            &mut command,
-            CORRUPT_WAL_SCENARIO,
-            CORRUPT_WAL_TRIGGER,
-            db_path,
-        );
-    }
-
-    fn expire_crashed_process_lease(db_path: &Path) {
-        // Simulated cloud keeps its lease document in the shared object store.
-        let lease_path = db_path.join("cloud_store").join("midge_primary_lease.json");
-        if lease_path.exists() {
-            let mut content = fs::read_to_string(&lease_path).expect("read crashed lease record");
-            if content.contains("acquired: ") || content.contains("expires: ") {
-                content = content
-                    .lines()
-                    .map(|line| {
-                        if line.starts_with("acquired: ") {
-                            "acquired: 1970-01-01T00:00:00Z".to_string()
-                        } else if line.starts_with("expires: ") {
-                            "expires: 1970-01-01T00:00:00Z".to_string()
-                        } else {
-                            line.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                content.push('\n');
-                fs::write(&lease_path, content).expect("expire crashed lease record");
-            }
-        }
-        crash::clear_crashed_process_acquisition_lock(db_path);
-    }
-
-    #[test]
-    fn should_read_authoritative_remote_sst_when_reopening_after_cache_loss() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
-
-        put_default(
-            &engine,
-            b"sst-restore-key",
-            b"sst-restore-value",
-            WriteOptions::best_effort(),
-        );
-        engine.flush_cf(&default_cf).expect("flush default cf");
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-
-        reset_dir(&db_path.join("sst"));
-
-        // Act
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
-
-        // Assert
-        assert_eq!(
-            get_default(&reopened, b"sst-restore-key"),
-            Some(Bytes::from_static(b"sst-restore-value"))
-        );
-        assert!(
-            list_files_with_extension(&db_path.join("sst"), "sst").is_empty(),
-            "reads should leave the full SST in authoritative cloud storage"
-        );
-        shutdown_test_engine(reopened);
-    }
-
-    #[test]
-    fn should_fail_strict_recovery_given_authoritative_remote_sst_missing_when_reopening() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
-
-        put_default(
-            &engine,
-            b"missing-remote-sst-key",
-            b"sst-value",
-            WriteOptions::best_effort(),
-        );
-        engine.flush_cf(&default_cf).expect("flush default cf");
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown before reopen");
-
-        for remote_sst in list_files_with_extension(&db_path.join("cloud_store").join("sst"), "sst")
-        {
-            fs::remove_file(&remote_sst).expect("delete authoritative remote sst");
-        }
-
-        // Act
-        let Err(error) = Engine::open(opts.to_open_options()) else {
-            panic!("strict reopen should reject missing remote sst");
-        };
-
-        // Assert
-        match error {
-            MidgeError::RecoveryFailed(message) => {
-                assert!(
-                    message.contains("authoritative cloud SST"),
-                    "expected remote SST recovery failure, got: {message}"
-                );
-            }
-            other => panic!("expected recovery failure, got: {other:?}"),
-        }
-    }
-
-    fn cloud_db_path(opts: &MidgeOptions) -> PathBuf {
-        match &opts.storage_mode {
-            StorageMode::CloudBacked { local_cache_path } => local_cache_path.clone(),
-            _ => panic!("expected cloud-backed storage mode"),
-        }
-    }
-
-    fn shutdown_test_engine(mut engine: Engine) {
-        engine
-            .shutdown(Duration::from_secs(5))
-            .expect("shut down cloud test engine");
-    }
-
-    #[cfg(feature = "failpoints")]
     fn assert_shutdown_fails_with_pending_cloud_uploads(engine: &mut Engine) {
         let started = Instant::now();
         let error = engine
@@ -10192,67 +9450,6 @@ mod cloud_persistence_hardening {
         );
     }
 
-    fn cloud_open_options(db_path: &Path, recovery_policy: RecoveryPolicy) -> OpenOptions {
-        OpenOptions::cloud_simulated(
-            db_path.to_path_buf(),
-            "test-bucket".to_string(),
-            "test-prefix/".to_string(),
-        )
-        .recovery_policy(recovery_policy)
-        .build()
-        .expect("build cloud options")
-    }
-
-    fn default_cf(engine: &Engine) -> cntryl_midge::ColumnFamilyHandle {
-        engine
-            .get_column_family("default")
-            .expect("default column family")
-    }
-
-    fn put_default(engine: &Engine, key: &[u8], value: &[u8], opts: WriteOptions) {
-        let default_cf = default_cf(engine);
-        put_cf(engine, &default_cf, key, value, opts);
-    }
-
-    fn put_cf(
-        engine: &Engine,
-        cf: &cntryl_midge::ColumnFamilyHandle,
-        key: &[u8],
-        value: &[u8],
-        opts: WriteOptions,
-    ) {
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin write tx");
-        tx.put(key.to_vec(), value.to_vec(), None)
-            .expect("put value");
-        tx.commit(opts).expect("commit value");
-    }
-
-    fn get_default(engine: &Engine, key: &[u8]) -> Option<Bytes> {
-        let default_cf = default_cf(engine);
-        get_cf_by_handle(engine, &default_cf, key)
-    }
-
-    fn get_cf(engine: &Engine, name: &str, key: &[u8]) -> Option<Bytes> {
-        let cf = engine
-            .get_column_family(name)
-            .unwrap_or_else(|| panic!("missing column family: {name}"));
-        get_cf_by_handle(engine, &cf, key)
-    }
-
-    fn get_cf_by_handle(
-        engine: &Engine,
-        cf: &cntryl_midge::ColumnFamilyHandle,
-        key: &[u8],
-    ) -> Option<Bytes> {
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin read tx");
-        tx.get(key).expect("get value")
-    }
-
-    #[cfg(feature = "failpoints")]
     fn wait_for_cloud_gap(
         engine: &Engine,
         min_sequence: u64,
@@ -10281,7 +9478,6 @@ mod cloud_persistence_hardening {
         }
     }
 
-    #[cfg(feature = "failpoints")]
     fn wait_for_cloud_catch_up(
         engine: &Engine,
         min_sequence: u64,
@@ -10309,100 +9505,8 @@ mod cloud_persistence_hardening {
         }
     }
 
-    fn corrupt_last_file(dir: &Path) {
-        let mut files = list_files_with_extension(dir, "wal");
-        files.sort();
-        let target = files.pop().expect("expected at least one file to corrupt");
-        fs::write(&target, b"\x01\x02\x03").expect("corrupt remote wal segment");
-    }
-
-    fn list_files_with_extension(dir: &Path, extension: &str) -> Vec<PathBuf> {
-        list_files(dir)
-            .into_iter()
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(extension))
-            .collect()
-    }
-
-    fn list_files(dir: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        collect_files(dir, &mut files);
-        files
-    }
-
-    fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
-        for entry in
-            fs::read_dir(dir).unwrap_or_else(|error| panic!("read_dir({}): {error}", dir.display()))
-        {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                collect_files(&path, files);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-
-    fn wait_for_remote_wal_count(dir: &Path, expected: usize) -> Vec<PathBuf> {
-        wait_for_remote_wal_condition(dir, |files| files.len() == expected)
-    }
-
-    fn wait_for_remote_wal_count_at_least(dir: &Path, expected: usize) -> Vec<PathBuf> {
-        wait_for_remote_wal_condition(dir, |files| files.len() >= expected)
-    }
-
-    fn wait_for_no_remote_wal_prune(dir: &Path) {
-        let deadline = Instant::now() + Duration::from_millis(300);
-        loop {
-            let files = list_files_with_extension(dir, "wal");
-            assert!(
-                !files.is_empty(),
-                "remote WAL segment was pruned while another column family still needed it"
-            );
-            if Instant::now() >= deadline {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    fn wait_for_remote_wal_condition<F>(dir: &Path, predicate: F) -> Vec<PathBuf>
-    where
-        F: Fn(&[PathBuf]) -> bool,
-    {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let files = list_files_with_extension(dir, "wal");
-            if predicate(&files) {
-                return files;
-            }
-
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for remote WAL condition; found: {files:?}"
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    fn reset_dir(dir: &Path) {
-        match fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("remove cache {}: {error}", dir.display()),
-        }
-        fs::create_dir_all(dir).expect("recreate directory");
-        assert!(fs::read_dir(dir).expect("list cold cache").next().is_none());
-    }
-
     fn failpoint_test_lock() -> &'static Mutex<()> {
         FAILPOINT_TEST_LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    fn expect_engine_open_error(options: OpenOptions) -> MidgeError {
-        match Engine::open(options) {
-            Ok(_) => panic!("engine open unexpectedly succeeded"),
-            Err(error) => error,
-        }
     }
 }
 
@@ -10697,41 +9801,6 @@ mod cloud_ddl_two_phase_hardening {
             assert_eq!(recovered_exists, !drop_family, "recovered catalog");
             assert!(matches!(result, Err(MidgeError::OutcomeUnknown(_))));
         }
-    }
-
-    #[test]
-    fn should_converge_local_remote_ddl_state_given_normal_create_drop_when_reopening() {
-        // Arrange
-        #[cfg(feature = "failpoints")]
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let created = engine
-            .create_column_family("two-phase-cf")
-            .expect("create column family");
-        shutdown(engine);
-
-        // Act
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("two-phase-cf").is_some());
-        reopened
-            .drop_column_family(created.id())
-            .expect("drop column family");
-        shutdown(reopened);
-        let final_open = open_cloud(temp.path());
-
-        // Assert
-        assert!(final_open.get_column_family("two-phase-cf").is_none());
-        let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-            .expect("read authoritative DDL registry");
-        let registry: serde_json::Value =
-            serde_json::from_slice(&registry).expect("decode registry");
-        assert_eq!(registry["ddl_epoch"], 2);
-        assert_eq!(registry["operations"].as_array().map(Vec::len), Some(2));
-        shutdown(final_open);
     }
 
     #[cfg(feature = "failpoints")]
@@ -11250,226 +10319,9 @@ mod cloud_ddl_two_phase_hardening {
 }
 
 mod engine_gc_cloud {
-    //! Cloud-Specific Garbage Collection Tests
-    //!
-    //! Tests garbage collection of cloud objects:
-    //! - Orphaned cloud SST deletion after compaction
-    //! - Preservation of referenced cloud objects
-    //! - Graceful handling of cloud delete failures
-    //!
-    //! **Storage Modes**: Cloud only (uses `MockStorage` for failure injection)
-    //!
-    //! Naming convention:
-    //! should_<behavior>_given_<context>_when_<condition>
-
-    use crate::common::*;
+    use crate::cloud_sst_fixture::sst_object_names;
     use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-    use std::collections::BTreeSet;
-    use std::path::Path;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    // ============================================================================
-    // HELPERS
-    // ============================================================================
-
-    /// List the `.sst` object names directly inside `dir` (non-recursive).
-    fn sst_object_names(dir: &Path) -> BTreeSet<String> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(error) => panic!("list SST objects {}: {error}", dir.display()),
-        };
-        entries
-            .map(|entry| entry.expect("read SST object entry"))
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
-            })
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect()
-    }
-
-    // ============================================================================
-    // TEST GROUP: Cloud Object Garbage Collection
-    // ============================================================================
-
-    #[test]
-    fn should_collect_orphaned_cloud_objects_after_compaction() {
-        eprintln!("\n=== Cloud GC: Collect Orphaned Objects ===");
-
-        // Arrange: a real simulated cloud backend (filesystem-backed bucket),
-        // not "local" mode standing in for it, so we can observe the actual
-        // cloud object store before and after compaction.
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = Engine::open(
-            OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-orphan-objects")
-                .background_compaction(false)
-                .build()
-                .expect("build simulated cloud options"),
-        )
-        .expect("open simulated cloud engine");
-        let cf = engine.create_column_family("test").expect("create cf");
-
-        // Write the same overlapping key range across four separate flushes.
-        // Use four files so the fixture exceeds the derived default L0 trigger;
-        // the overlapping keys make every bounded pass a genuine L0 -> L1 merge.
-        for batch in 0..4 {
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin_tx");
-            for i in 0..200 {
-                let key = format!("cloudsst_key_{i:04}");
-                tx.put(
-                    key.into_bytes(),
-                    format!("cloud_value_{batch}").into_bytes(),
-                    None,
-                )
-                .expect("put");
-            }
-            tx.commit(WriteOptions::cloud_async()).expect("commit");
-            engine.flush_cf(&cf).expect("flush batch");
-        }
-
-        let cloud_sst_dir = db_path.join("cloud_store").join("sst");
-        let before_objects = sst_object_names(&cloud_sst_dir);
-        assert!(
-            before_objects.len() >= 4,
-            "expected all four flushed SSTs to be mirrored to cloud storage, got {before_objects:?}"
-        );
-
-        // Act: Compact. Each merge batch stays bounded, while compact_all walks
-        // every batch until the logical L0 debt is clear.
-        engine.compact_all().expect("compact_all");
-
-        // The cloud delete of orphaned inputs runs on a background worker, so
-        // poll until at least one pre-compaction object is gone and at least
-        // one new object has appeared (bounded wait).
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut after_objects;
-        loop {
-            after_objects = sst_object_names(&cloud_sst_dir);
-            let removed = before_objects.difference(&after_objects).count();
-            let added = after_objects.difference(&before_objects).count();
-            if removed > 0 && added > 0 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for orphaned cloud SST objects to be collected; \
-                 before={before_objects:?} after={after_objects:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        // Assert: at least one pre-compaction object is actually gone from cloud
-        // storage (a real orphan collection, not a no-op), and the compacted
-        // output object is present in its place.
-        let removed: Vec<_> = before_objects.difference(&after_objects).collect();
-        let added: Vec<_> = after_objects.difference(&before_objects).collect();
-        assert!(
-            !removed.is_empty(),
-            "expected at least one orphaned cloud object to be collected after compaction"
-        );
-        assert!(
-            !added.is_empty(),
-            "expected the compacted output SST to be present in cloud storage"
-        );
-
-        // Assert: all data survived compaction.
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin_tx");
-        for i in 0..200 {
-            let key = format!("cloudsst_key_{i:04}");
-            let val = tx.get(key.as_bytes()).expect("get");
-            assert_eq!(
-                val.as_deref(),
-                Some(b"cloud_value_3".as_slice()),
-                "latest acknowledged version of {key}"
-            );
-        }
-
-        eprintln!("✓ Cloud GC successfully cleaned up orphaned objects");
-    }
-
-    #[test]
-    fn should_not_collect_cloud_objects_referenced_by_manifest() {
-        for_each_storage_mode(&["cloud"], |mode, opts| {
-            eprintln!("\n=== Cloud GC: Preserve Referenced Objects (mode: {mode}) ===");
-
-            // Arrange
-            let engine = open_with_mode(&opts, mode);
-            let cf = engine.create_column_family("test").expect("create cf");
-
-            // Create active SST
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin_tx");
-            for i in 0..100 {
-                let key = format!("ref_key_{i:04}");
-                tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
-                    .expect("stage referenced value");
-            }
-            tx.commit(WriteOptions::cloud_strict()).expect("commit");
-            engine.flush_cf(&cf).expect("flush");
-
-            // Act: exercise genuine cloud compaction/GC on another family.
-            let churn = engine.create_column_family("gc-churn").unwrap();
-            for generation in 0..4 {
-                let mut write = engine
-                    .begin_tx(churn.id(), TransactionMode::ReadWrite)
-                    .unwrap();
-                write
-                    .put(b"churn".to_vec(), vec![generation], None)
-                    .unwrap();
-                write.commit(WriteOptions::cloud_strict()).unwrap();
-                engine.flush_cf(&churn).unwrap();
-            }
-            engine.compact_all().expect("run cloud compaction and GC");
-            assert!(
-                engine
-                    .metrics()
-                    .get_runtime_metrics()
-                    .unwrap()
-                    .compactions_run
-                    > 0
-            );
-            let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
-                panic!("cloud fixture");
-            };
-            let layout = engine.metrics().get_storage_layout().unwrap();
-            for file in layout.levels.iter().flat_map(|level| &level.files) {
-                assert!(
-                    local_cache_path
-                        .join("cloud_store/sst")
-                        .join(&file.name)
-                        .is_file(),
-                    "manifest-owned object {} must survive GC",
-                    file.name
-                );
-            }
-            let tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin_tx");
-
-            // Assert: Check manifest indirectly via data availability
-            for i in 0..100 {
-                let key = format!("ref_key_{i:04}");
-                assert_eq!(
-                    tx.get(key.as_bytes()).unwrap().as_deref(),
-                    Some(b"value".as_slice()),
-                    "referenced member {i}"
-                );
-            }
-
-            eprintln!("✓ All manifest-referenced cloud objects preserved");
-        });
-    }
+    use std::time::Duration;
 
     /// Simulates a cloud provider outage that specifically affects deleting
     /// GC'd (orphaned) objects, without disturbing the output upload that must
@@ -11477,7 +10329,6 @@ mod engine_gc_cloud {
     /// deterministic even when the process has permission to delete read-only
     /// files, as root does inside the Docker qualification image.
     #[test]
-    #[cfg(feature = "failpoints")]
     fn should_handle_gc_when_cloud_delete_fails() {
         let _guard = failpoint_test_lock()
             .lock()
@@ -11577,7 +10428,6 @@ mod engine_gc_cloud {
         eprintln!("✓ Engine gracefully handled cloud delete failure");
     }
 
-    #[cfg(feature = "failpoints")]
     fn failpoint_test_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -11847,568 +10697,15 @@ mod external_adopter_smoke {
         }
     }
 }
-mod observability_api {
-    use cntryl_midge::{
-        Engine, EngineHealth, MidgeError, OpenOptions, TransactionMode, WriteOptions,
-    };
-    use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
+mod startup_cleanup {
+    use cntryl_midge::{Engine, EngineHealth, OpenOptions, TransactionMode, WriteOptions};
     use std::time::Duration;
     use tempfile::TempDir;
 
-    static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    #[test]
-    fn should_expose_local_engine_observability_surfaces() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-
-        let engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        let default_cf = engine
-            .get_column_family("default")
-            .expect("default column family");
-
-        let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin tx");
-        tx.put(b"alpha".to_vec(), b"value-alpha".to_vec(), None)
-            .expect("put alpha");
-        tx.put(b"bravo".to_vec(), b"value-bravo".to_vec(), None)
-            .expect("put bravo");
-        tx.commit(WriteOptions::best_effort())
-            .expect("commit best effort");
-        engine.flush_cf(&default_cf).expect("flush default cf");
-
-        // Act
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let report = engine
-            .storage_verifier()
-            .verify_storage(Duration::from_secs(5))
-            .expect("verify storage");
-        let offline_report =
-            cntryl_midge::StorageVerifier::verify_path(db_path).expect("offline verify path");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-        assert!(
-            metrics.sst_count >= 1,
-            "flush should publish at least one SST"
-        );
-        assert!(
-            metrics.manifest_flush_frontiers[&0].expect("default family remains live")
-                >= metrics.current_sequence,
-            "flush should advance manifest durability frontier"
-        );
-        assert_eq!(
-            metrics.max_memtable_wal_segment_gap, 0,
-            "local explicit flush should leave no outstanding WAL segment gap"
-        );
-        assert_eq!(
-            metrics.wal_append_count, 0,
-            "a best-effort commit does not append to this engine's WAL"
-        );
-        assert!(metrics.flush_build_count >= 1);
-        assert!(metrics.flush_publish_count >= 1);
-        assert!(metrics.flush_enqueued_total >= metrics.flush_build_count);
-        assert!(metrics.flush_build_ns_total >= metrics.flush_build_ns_max);
-        assert!(metrics.flush_publish_ns_total >= metrics.flush_publish_ns_max);
-        assert_eq!(metrics.flush_queue_depth, 0);
-        assert_eq!(metrics.flush_inflight, 0);
-        assert_eq!(metrics.flush_failures_total, 0);
-        assert_eq!(metrics.flush_retries_total, 0);
-        if metrics.wal_fsync_count > 0 {
-            assert!(metrics.wal_fsync_ns_max > 0);
-            assert!(metrics.wal_fsync_ns_total >= metrics.wal_fsync_ns_max);
-        }
-        assert_eq!(metrics.cache_hits + metrics.cache_misses, 0);
-        assert_eq!(metrics.cloud_async_wal_uploads_failed, 0);
-        assert_eq!(metrics.hybrid_pending_evictions, 0);
-        let sealed_local_wal = crate::common::sealed_wal_segment_files(db_path);
-        assert!(
-            sealed_local_wal.is_empty(),
-            "manifest-covered sealed local WAL segments should be pruned: {sealed_local_wal:?}"
-        );
-        assert_eq!(layout.health, EngineHealth::Healthy);
-        assert!(
-            layout
-                .levels
-                .iter()
-                .map(|level| level.file_count)
-                .sum::<usize>()
-                >= 1,
-            "layout should report the flushed SST"
-        );
-        assert!(
-            layout
-                .levels
-                .iter()
-                .flat_map(|level| level.files.iter())
-                .all(|file| file.smallest_key.is_some()
-                    && file.largest_key.is_some()
-                    && file.smallest_seq.is_some()
-                    && file.largest_seq.is_some()
-                    && file.size_bytes > 0),
-            "published SSTs must have complete metadata"
-        );
-        assert!(report.manifest_files_verified >= 1);
-        assert!(report.sst_files_verified >= 1);
-        assert_eq!(report.health, EngineHealth::Healthy);
-        assert_eq!(offline_report.health, EngineHealth::Healthy);
-        assert!(offline_report.manifest_files_verified >= 1);
-    }
-
-    #[test]
-    fn should_reject_storage_verification_in_memory_mode() {
-        // Arrange
-        let engine = Engine::open(OpenOptions::in_memory().build().expect("build options"))
-            .expect("open in-memory engine");
-
-        // Act
-        let result = engine
-            .storage_verifier()
-            .verify_storage(Duration::from_secs(5));
-
-        // Assert
-        match result {
-            Err(MidgeError::NotSupported(message)) => {
-                assert!(
-                    message.contains("not supported"),
-                    "expected descriptive not-supported message, got: {message}"
-                );
-            }
-            other => panic!("expected NotSupported from verify_storage, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn should_install_explicit_memtable_size_in_runtime_metrics() {
-        // Arrange
-        let memtable_size = 128 * 1024;
-
-        let engine = Engine::open(
-            OpenOptions::in_memory()
-                .with_memtable_size_limit(memtable_size)
-                .build()
-                .expect("build options"),
-        )
-        .expect("open in-memory engine");
-
-        // Act
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-
-        // Assert
-        assert_eq!(metrics.memtable_size_limit, memtable_size);
-        assert_eq!(metrics.memtable_flush_threshold, memtable_size);
-        assert_eq!(metrics.max_memtable_wal_segment_gap, 0);
-    }
-
-    #[test]
-    fn should_install_explicit_memtable_limits_in_runtime_metrics_when_both_are_set() {
-        // Arrange
-        let memtable_size = 256 * 1024;
-        let flush_threshold = 128 * 1024;
-
-        let engine = Engine::open(
-            OpenOptions::in_memory()
-                .with_memtable_size_limit(memtable_size)
-                .with_memtable_flush_threshold(flush_threshold)
-                .build()
-                .expect("build options"),
-        )
-        .expect("open in-memory engine");
-
-        // Act
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-
-        // Assert
-        assert_eq!(metrics.memtable_size_limit, memtable_size);
-        assert_eq!(metrics.memtable_flush_threshold, flush_threshold);
-        assert_eq!(metrics.max_memtable_wal_segment_gap, 0);
-    }
-
-    #[test]
-    fn should_report_degraded_health_given_obsolete_sst_files_and_json_verification() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-
-        let engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        let default_cf = engine
-            .get_column_family("default")
-            .expect("default column family");
-
-        let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin tx");
-        tx.put(b"charlie".to_vec(), b"value-charlie".to_vec(), None)
-            .expect("put charlie");
-        tx.commit(WriteOptions::best_effort())
-            .expect("commit best effort");
-        engine.flush_cf(&default_cf).expect("flush default cf");
-
-        std::fs::write(db_path.join("sst").join("orphan.sst"), b"orphan-bytes")
-            .expect("write orphan file");
-
-        // Act
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let report = engine
-            .storage_verifier()
-            .verify_storage(Duration::from_secs(5))
-            .expect("verify storage");
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .arg(db_path)
-            .output()
-            .expect("run midge verify");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Degraded);
-        assert!(
-            metrics.obsolete_file_backlog >= 1,
-            "obsolete file backlog should reflect orphaned SST files"
-        );
-        assert_eq!(layout.health, EngineHealth::Degraded);
-        assert!(
-            layout
-                .obsolete_files
-                .iter()
-                .any(|name| name == "orphan.sst"),
-            "storage layout should report obsolete SST artifacts"
-        );
-        assert_eq!(report.health, EngineHealth::Degraded);
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "degraded verification should exit with code 1"
-        );
-
-        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("parse json");
-        assert_eq!(json["health"], "Degraded");
-        assert_eq!(json["intent_entries_loaded"], 0);
-    }
-
-    #[test]
-    fn should_exit_zero_given_healthy_database_when_midge_verify_runs() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown healthy engine");
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .arg(db_path)
-            .output()
-            .expect("run midge verify");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(0));
-        let report: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("parse healthy report");
-        assert_eq!(report["schema_version"], 1);
-        assert_eq!(report["health"], "Healthy");
-        assert_eq!(output.stderr, Vec::<u8>::new());
-    }
-
-    #[test]
-    fn should_emit_json_error_object_given_verify_failure_when_json_flag_requested() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let missing_path = temp_dir.path().join("missing-db");
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .arg(&missing_path)
-            .output()
-            .expect("run midge verify");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(3));
-        let error: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("parse structured error");
-        assert_eq!(error["schema_version"], 1);
-        assert_eq!(error["status"], "error");
-        assert_eq!(error["error_kind"], "storage");
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("does not exist")),
-            "unexpected structured error: {error}"
-        );
-        assert_eq!(output.stderr, Vec::<u8>::new());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_exit_three_given_inaccessible_storage_when_midge_verify_runs() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown healthy engine");
-        let marker_path = db_path.join("FORMAT");
-        std::fs::remove_file(&marker_path).expect("remove FORMAT file");
-        std::fs::create_dir(&marker_path).expect("replace FORMAT with directory");
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .arg(db_path)
-            .output()
-            .expect("run midge verify");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(3));
-        let error: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("parse inaccessible-storage error");
-        assert_eq!(error["schema_version"], 1);
-        assert_eq!(error["status"], "error");
-        assert_eq!(error["error_kind"], "storage");
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Is a directory")),
-            "unexpected inaccessible-storage error: {error}"
-        );
-        assert_eq!(output.stderr, Vec::<u8>::new());
-    }
-
-    #[test]
-    fn should_report_usage_error_given_missing_db_path_when_verify_invoked() {
-        // Arrange
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .output()
-            .expect("run midge verify without path");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(2));
-        let error: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("parse structured usage error");
-        assert_eq!(error["schema_version"], 1);
-        assert_eq!(error["status"], "error");
-        assert_eq!(error["error_kind"], "usage");
-        assert_eq!(output.stderr, Vec::<u8>::new());
-    }
-
-    #[test]
-    fn should_treat_unrecognized_flag_as_path_given_typoed_json_flag_when_verify_invoked() {
-        // Arrange
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--Json")
-            .output()
-            .expect("run midge verify with unknown flag");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(output.stdout, Vec::<u8>::new());
-        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-        assert!(
-            stderr.contains("unknown flag '--Json'"),
-            "unexpected usage error: {stderr}"
-        );
-        assert!(
-            !stderr.contains("FORMAT"),
-            "unknown flags must not be treated as storage paths: {stderr}"
-        );
-    }
-
-    #[test]
-    fn should_exit_four_given_corrupt_database_when_midge_verify_runs() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        let default_cf = engine
-            .get_column_family("default")
-            .expect("default column family");
-        let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin write");
-        tx.put(b"corrupt-me".to_vec(), b"value".to_vec(), None)
-            .expect("put value");
-        tx.commit(WriteOptions::sync()).expect("commit value");
-        engine.flush_cf(&default_cf).expect("flush value");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown before corruption");
-        let sst_path = std::fs::read_dir(db_path.join("sst"))
-            .expect("list SST directory")
-            .map(|entry| entry.expect("read SST directory entry"))
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
-            .expect("flushed SST");
-        let mut bytes = std::fs::read(&sst_path).expect("read SST");
-        let last = bytes.last_mut().expect("non-empty SST");
-        *last ^= 0x01;
-        std::fs::write(&sst_path, bytes).expect("write corrupt SST");
-
-        // Act
-        let output = Command::new(env!("CARGO_BIN_EXE_midge"))
-            .arg("verify")
-            .arg("--json")
-            .arg(db_path)
-            .output()
-            .expect("run midge verify");
-
-        // Assert
-        assert_eq!(output.status.code(), Some(4));
-        let error: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("parse corruption error");
-        assert_eq!(error["schema_version"], 1);
-        assert_eq!(error["status"], "error");
-        assert_eq!(error["error_kind"], "corruption");
-        assert_eq!(output.stderr, Vec::<u8>::new());
-    }
-
-    #[test]
-    fn should_ignore_stale_sst_temp_files_on_reopen() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown before reopen");
-
-        std::fs::create_dir_all(db_path.join("sst")).expect("create sst dir");
-        std::fs::write(db_path.join("sst").join("orphan.sst.tmp"), b"temp-bytes")
-            .expect("write stale temp sst");
-
-        // Act
-        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("reopen engine");
-        let metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let layout = reopened
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let report = reopened
-            .storage_verifier()
-            .verify_storage(Duration::from_secs(5))
-            .expect("verify storage");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-        assert_eq!(metrics.obsolete_file_backlog, 0);
-        assert_eq!(layout.health, EngineHealth::Healthy);
-        assert!(
-            layout.obsolete_files.is_empty(),
-            "temp SST residue must not be reported as authoritative storage residue"
-        );
-        assert_eq!(report.health, EngineHealth::Healthy);
-        assert!(
-            !db_path.join("sst").join("orphan.sst.tmp").exists(),
-            "startup cleanup should remove stale temp SST residue"
-        );
-    }
-
-    #[test]
-    fn should_delete_orphan_sst_residue_during_startup_cleanup() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-
-        {
-            let mut engine =
-                Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-                    .expect("open engine");
-            let default_cf = engine
-                .get_column_family("default")
-                .expect("default column family");
-
-            let mut tx = engine
-                .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-                .expect("begin tx");
-            tx.put(b"delta".to_vec(), b"value-delta".to_vec(), None)
-                .expect("put delta");
-            tx.commit(WriteOptions::best_effort())
-                .expect("commit best effort");
-            engine.flush_cf(&default_cf).expect("flush default cf");
-            engine
-                .shutdown(Duration::from_secs(2))
-                .expect("shutdown before reopen");
-        }
-
-        std::fs::write(db_path.join("sst").join("orphan.sst"), b"orphan-bytes")
-            .expect("write orphan sst");
-
-        // Act
-        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("reopen engine");
-        let metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let report =
-            cntryl_midge::StorageVerifier::verify_path(db_path).expect("offline verify path");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-        assert_eq!(metrics.obsolete_file_backlog, 0);
-        assert_eq!(report.health, EngineHealth::Healthy);
-        assert!(
-            !db_path.join("sst").join("orphan.sst").exists(),
-            "startup cleanup should delete orphan final SST residue when possible"
-        );
-    }
-
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_report_degraded_health_when_orphan_sst_cleanup_is_blocked() {
         // Arrange
-        let _guard = failpoint_test_lock()
+        let _guard = super::metrics_and_cleanup_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
@@ -12474,116 +10771,17 @@ mod observability_api {
         fail::remove("midge::recovery::inject_orphan_sst_delete_failure");
         scenario.teardown();
     }
+}
 
-    #[test]
-    fn should_ignore_stale_metadata_temp_files_on_reopen() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
+mod observability_api {
+    use cntryl_midge::{Engine, EngineHealth, MidgeError, OpenOptions};
+    use std::time::Duration;
+    use tempfile::TempDir;
 
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown before reopen");
-
-        let temp_manifest = serde_json::json!({
-            "flushed_through": [{"cf_id": 0, "through_sequence": 99}],
-            "ssts": [],
-            "files": [{
-                "name": "ghost.sst",
-                "level": 0,
-                "size_bytes": 123,
-                "cf_id": 0,
-                "sst_seq": 0,
-                "smallest_key": null,
-                "largest_key": null,
-                "smallest_seq": null,
-                "largest_seq": null,
-                "sublevel": 0
-            }],
-            "column_families": [],
-            "next_sst_seqs": {}
-        });
-        std::fs::write(
-            db_path.join("manifest.json.tmp"),
-            serde_json::to_vec_pretty(&temp_manifest).expect("serialize temp manifest"),
-        )
-        .expect("write temp manifest");
-        std::fs::write(
-            db_path.join("manifest.snapshot.json.tmp"),
-            serde_json::to_vec_pretty(&temp_manifest).expect("serialize temp snapshot"),
-        )
-        .expect("write temp snapshot");
-        std::fs::write(
-            db_path.join("intent_log.json.tmp"),
-            br#"[{"WalSynced":{"segment_id":7,"seqno":11}}]"#,
-        )
-        .expect("write temp intent log");
-
-        // Act
-        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("reopen engine");
-        let metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        let layout = reopened
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-        assert_eq!(metrics.sst_count, 0);
-        assert_eq!(
-            metrics.manifest_flush_frontiers[&0].expect("default family remains live"),
-            0
-        );
-        assert!(
-            layout.levels.iter().all(|level| level.file_count == 0),
-            "stale metadata temp files must not publish SST state on reopen"
-        );
-        assert!(
-            !db_path.join("manifest.json.tmp").exists(),
-            "manifest staging residue should be cleaned up on reopen"
-        );
-        assert!(
-            !db_path.join("manifest.snapshot.json.tmp").exists(),
-            "snapshot staging residue should be cleaned up on reopen"
-        );
-        assert!(
-            !db_path.join("intent_log.json.tmp").exists(),
-            "intent staging residue should be cleaned up on reopen"
-        );
-    }
-
-    #[test]
-    fn should_return_runtime_metrics_within_generous_timeout() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let engine = Engine::open(
-            OpenOptions::local(temp_dir.path())
-                .build()
-                .expect("build options"),
-        )
-        .expect("open engine");
-
-        // Act
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics_with_timeout(Duration::from_secs(2))
-            .expect("runtime metrics within timeout");
-
-        // Assert
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-    }
-
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_unregister_response_slot_when_runtime_metrics_response_times_out() {
         // Arrange
-        let _guard = failpoint_test_lock()
+        let _guard = super::metrics_and_cleanup_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scenario = fail::FailScenario::setup();
@@ -12625,41 +10823,9 @@ mod observability_api {
     }
 
     #[test]
-    fn should_reject_zero_deadline_for_runtime_metrics_without_sending_a_request() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let engine = Engine::open(
-            OpenOptions::local(temp_dir.path())
-                .build()
-                .expect("build options"),
-        )
-        .expect("open engine");
-
-        // Act
-        let result = engine
-            .metrics()
-            .get_runtime_metrics_with_timeout(Duration::ZERO);
-
-        // Assert
-        assert!(
-            matches!(result, Err(MidgeError::Timeout(_))),
-            "expected an immediate Timeout for a zero deadline, got: {result:?}"
-        );
-
-        // A zero deadline must fail fast without ever registering a response
-        // slot, so the runtime must still answer a normal request afterward.
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(metrics.health, EngineHealth::Healthy);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
     fn should_return_runtime_metrics_when_stall_clears_before_deadline() {
         // Arrange
-        let _guard = failpoint_test_lock()
+        let _guard = super::metrics_and_cleanup_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scenario = fail::FailScenario::setup();
@@ -12693,11 +10859,10 @@ mod observability_api {
         assert_eq!(metrics.health, EngineHealth::Healthy);
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_not_leak_response_slots_across_repeated_timeouts() {
         // Arrange
-        let _guard = failpoint_test_lock()
+        let _guard = super::metrics_and_cleanup_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scenario = fail::FailScenario::setup();
@@ -12739,489 +10904,24 @@ mod observability_api {
             .expect("runtime metrics after repeated timeouts");
         assert_eq!(metrics.health, EngineHealth::Healthy);
     }
+}
 
-    #[test]
-    fn should_reject_runtime_metrics_request_after_engine_shutdown() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let mut engine = Engine::open(
-            OpenOptions::local(temp_dir.path())
-                .build()
-                .expect("build options"),
-        )
-        .expect("open engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown engine");
-
-        // Act
-        let result = engine
-            .metrics()
-            .get_runtime_metrics_with_timeout(Duration::from_secs(2));
-
-        // Assert: a closed engine must reject the request rather than hang until
-        // the deadline.
-        assert!(
-            matches!(result, Err(MidgeError::Closed(_))),
-            "expected a closed-runtime rejection, got: {result:?}"
-        );
-    }
-
-    fn failpoint_test_lock() -> &'static Mutex<()> {
-        FAILPOINT_TEST_LOCK.get_or_init(|| Mutex::new(()))
-    }
+fn metrics_and_cleanup_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
 }
 mod hybrid_storage {
-    //! Hybrid Storage & Eviction Tests
-    //!
-    //! Tests memory budget management, eviction triggering, and cloud-local coordination:
-    //! - High watermark eviction triggering
-    //! - Emergency watermark write blocking
-    //! - Backpressure and recovery
-    //! - Read preference (local before cloud)
-    //! - Cloud fetch after eviction
-    //! - Eviction state persistence across restarts
-    //! - Reader isolation during eviction
-    //!
-    //! **Storage Modes**: Cloud only (hybrid storage requires cloud backend)
-    //! **Memory config**: Explicitly configured budgets for testing eviction thresholds
-    //!
-    //! Naming convention:
-    //! should_<behavior>_given_<context>_when_<condition>
+    use crate::cloud_sst_fixture::count_files_recursive;
+    use crate::common::test_temp_dir;
+    use cntryl_midge::{
+        Engine, EngineHealth, MidgeError, OpenOptions, TransactionMode, WriteOptions,
+    };
 
-    use crate::common::*;
-    #[cfg(feature = "failpoints")]
-    use cntryl_midge::EngineHealth;
-    #[cfg(feature = "failpoints")]
-    use cntryl_midge::MidgeError;
-    use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-    use std::thread;
-    use std::time::Duration;
-
-    #[cfg(feature = "failpoints")]
     const CLOUD_OUTAGE_CHILD_ENV: &str = "MIDGE_HYBRID_CLOUD_OUTAGE_CHILD";
 
-    /// Count files nested anywhere under `root`, used to prove that the
-    /// filesystem-backed simulated cloud/local stores actually received or lost
-    /// data, rather than trusting a `get()` result alone.
-    fn count_files_recursive(root: &std::path::Path) -> usize {
-        let entries = match std::fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
-            Err(error) => panic!("list data directory {}: {error}", root.display()),
-        };
-        let mut count = 0;
-        for entry in entries {
-            let entry = entry.expect("read data directory entry");
-            let path = entry.path();
-            if path.is_dir() {
-                count += count_files_recursive(&path);
-            } else {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    /// A value that defeats SST compression, so its on-disk footprint tracks its
-    /// logical size closely enough to reliably cross a storage budget.
-    fn incompressible_value(len: usize, seed: u8) -> Vec<u8> {
-        let mut random = 0x9e37_79b9_u32 ^ u32::from(seed);
-        (0..len)
-            .map(|_| {
-                random ^= random << 13;
-                random ^= random >> 17;
-                random ^= random << 5;
-                random.to_le_bytes()[0]
-            })
-            .collect()
-    }
-
-    // ============================================================================
-    // TEST GROUP: Memory Budget & Eviction Control
-    // ============================================================================
-
     #[test]
-    fn should_apply_simulated_cloud_local_storage_budget_when_opening_simulated_cloud() {
-        // Arrange
-        let temp_dir = test_temp_dir();
-        let budget_bytes = 8 * 1024 * 1024;
-        let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .with_simulated_cloud_local_storage_budget(budget_bytes)
-            .build()
-            .expect("build options");
-
-        // Act
-        let engine = Engine::open(opts).expect("open simulated cloud engine");
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-
-        // Assert
-        assert_eq!(metrics.hybrid_max_local_bytes, budget_bytes);
-    }
-
-    #[test]
-    fn should_keep_all_large_values_readable_after_cloud_publication_releases_staging() {
-        for_each_storage_mode(&["cloud"], |mode, opts| {
-            // Arrange: the complete atomic transaction fits the working-disk window.
-            let opts = opts.with_simulated_cloud_local_storage_budget(128 * 1024 * 1024);
-            let engine = open_with_mode(&opts, mode);
-            let cf = engine.create_column_family("test").expect("create cf");
-
-            // The complete ten-value batch fits its admitted staging window.
-            let large_value = vec![b'X'; 1024 * 1024]; // 1MB value
-
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin_tx");
-            for i in 0..10 {
-                let key = format!("large_key_{i:02}");
-                tx.put(key.as_bytes().to_vec(), large_value.clone(), None)
-                    .expect("stage large value");
-            }
-            tx.commit(buffered_write_options(mode)).expect("commit");
-
-            // Act: publish the complete SST remotely and release its staging file.
-            engine.flush_cf(&cf).expect("flush");
-            let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
-                panic!("cloud fixture");
-            };
-            assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
-            assert!(count_files_recursive(&local_cache_path.join("cloud_store/sst")) > 0);
-
-            // Assert: every large value survives publication and staging cleanup.
-
-            let tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin_tx");
-            for index in 0..10 {
-                assert_eq!(
-                    tx.get(format!("large_key_{index:02}").as_bytes())
-                        .unwrap()
-                        .as_deref(),
-                    Some(large_value.as_slice()),
-                    "acknowledged large member {index}"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
-        // Arrange
-        let temp_dir = test_temp_dir();
-        let budget_bytes = 1024 * 1024;
-        let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .local_storage_budget(budget_bytes)
-            .background_compaction(false)
-            .build()
-            .expect("build options");
-        let engine = Engine::open(opts).expect("open cloud-simulated engine");
-        let cf = engine.create_column_family("test").expect("create cf");
-
-        // Act
-        for attempt in 0_u8..12 {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                let mut tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                tx.put(
-                    format!("budget-key-{attempt:02}").into_bytes(),
-                    incompressible_value(100 * 1024, attempt),
-                    None,
-                )
-                .expect("put");
-                match tx.commit(WriteOptions::cloud_strict()) {
-                    Ok(()) => break,
-                    Err(MidgeError::NoSpace(message))
-                        if message == "ephemeral local disk budget cannot admit WAL append" =>
-                    {
-                        let storage = engine
-                            .metrics()
-                            .get_runtime_metrics()
-                            .expect("runtime metrics")
-                            .local_storage;
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "WAL admission did not recover for write {attempt}: {storage:?}"
-                        );
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(error) => panic!("cloud commit {attempt} failed: {error:?}"),
-                }
-            }
-            engine
-                .flush_cf(&cf)
-                .expect("flush and release published local SST");
-        }
-
-        // Assert
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let local_sst_dir = temp_dir.path().join("sst");
-        loop {
-            let metrics = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("runtime metrics");
-            let local_sst_files = count_files_recursive(&local_sst_dir);
-            if metrics.hybrid_total_committed_bytes <= budget_bytes && local_sst_files == 0 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "published SSTs did not leave the local budget: committed={} budget={budget_bytes} local_files={local_sst_files}",
-                metrics.hybrid_total_committed_bytes
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
-        let remote_bytes: u64 = std::fs::read_dir(temp_dir.path().join("cloud_store/sst"))
-            .expect("remote SST directory")
-            .map(|entry| {
-                entry
-                    .expect("remote SST")
-                    .metadata()
-                    .expect("SST metadata")
-                    .len()
-            })
-            .sum();
-        assert!(remote_bytes > budget_bytes);
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("read transaction");
-        for attempt in 0_u8..12 {
-            let expected = incompressible_value(100 * 1024, attempt);
-            assert_eq!(
-                tx.get(format!("budget-key-{attempt:02}").as_bytes())
-                    .expect("read")
-                    .as_deref(),
-                Some(expected.as_slice())
-            );
-        }
-    }
-
-    #[test]
-    fn should_accept_more_writes_after_cloud_flush_releases_staging() {
-        for_each_storage_mode(&["cloud"], |mode, opts| {
-            // Arrange
-            let opts = opts.with_simulated_cloud_local_storage_budget(16 * 1024 * 1024);
-            let engine = open_with_mode(&opts, mode);
-            let cf = engine.create_column_family("test").expect("create cf");
-
-            // Each atomic batch fits the staging window; publication releases it.
-            let medium_value = vec![b'Z'; 256 * 1024]; // 256KB
-
-            for batch in 0..5 {
-                let mut tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                for i in batch * 4..(batch + 1) * 4 {
-                    let key = format!("pressure_key_{i:02}");
-                    tx.put(key.as_bytes().to_vec(), medium_value.clone(), None)
-                        .expect("stage initial value");
-                }
-                tx.commit(buffered_write_options(mode)).expect("commit");
-                engine.flush_cf(&cf).expect("publish admitted batch");
-            }
-
-            // Act: flush releases actual local SST staging before more commits.
-            engine.flush_cf(&cf).expect("flush");
-            let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
-                panic!("cloud fixture");
-            };
-            assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
-
-            // Resume writes after eviction
-            for i in 0..5 {
-                let mut tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                let key = format!("resume_key_{i:02}");
-                tx.put(key.as_bytes().to_vec(), medium_value.clone(), None)
-                    .expect("stage subsequent value");
-                tx.commit(WriteOptions::cloud_strict())
-                    .expect("acknowledge subsequent write");
-            }
-
-            // Assert: publication preserves every initial and subsequent member.
-            let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
-            for (prefix, count) in [("pressure_key", 20), ("resume_key", 5)] {
-                for index in 0..count {
-                    assert_eq!(
-                        read.get(format!("{prefix}_{index:02}").as_bytes())
-                            .unwrap()
-                            .as_deref(),
-                        Some(medium_value.as_slice())
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn should_read_published_cloud_ssts_without_local_replica() {
-        // Arrange
-        // A large working budget still does not require a permanent SST replica.
-        let temp_dir = test_temp_dir();
-        let budget_bytes = 64 * 1024 * 1024; // comfortably above the data written
-        let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .with_simulated_cloud_local_storage_budget(budget_bytes)
-            .build()
-            .expect("build options");
-        let engine = Engine::open(opts).expect("open cloud-simulated engine");
-        let cf = engine.create_column_family("test").expect("create cf");
-
-        let small_value = b"cached_value";
-
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin_tx");
-        for i in 0..50 {
-            let key = format!("local_pref_key_{i:04}");
-            tx.put(key.as_bytes().to_vec(), small_value.to_vec(), None)
-                .expect("put");
-        }
-        tx.commit(WriteOptions::cloud_async()).expect("commit");
-        engine.flush_cf(&cf).expect("flush");
-
-        // Act: Read published SST blocks through the cloud-backed reader.
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin_tx");
-
-        // Assert
-        for i in 0..50 {
-            let key = format!("local_pref_key_{i:04}");
-            assert_eq!(
-                tx.get(key.as_bytes())
-                    .expect("read published key")
-                    .as_deref(),
-                Some(small_value.as_slice()),
-                "published member {i}"
-            );
-        }
-
-        assert_eq!(count_files_recursive(&temp_dir.path().join("sst")), 0);
-        assert!(count_files_recursive(&temp_dir.path().join("cloud_store/sst")) > 0);
-    }
-
-    #[test]
-    fn should_fetch_from_cloud_after_local_eviction() {
-        // Arrange
-        // Verify published SSTs remain readable after their local staging files are removed.
-        let temp_dir = test_temp_dir();
-        let budget_bytes = 8 * 1024 * 1024; // Each transaction fits the 4 MiB flush window.
-        let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .with_simulated_cloud_local_storage_budget(budget_bytes)
-            .build()
-            .expect("build options");
-        let engine = Engine::open(opts).expect("open cloud-simulated engine");
-        let cf = engine.create_column_family("test").expect("create cf");
-
-        // Preserve all 20 values while keeping each atomic batch within admission.
-        let value = vec![b'V'; 64 * 1024];
-
-        for batch in 0..2 {
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin_tx");
-            for i in batch * 10..(batch + 1) * 10 {
-                let key = format!("evict_fetch_key_{i:02}");
-                tx.put(key.as_bytes().to_vec(), value.clone(), None)
-                    .expect("put");
-            }
-            tx.commit(WriteOptions::cloud_async()).expect("commit");
-        }
-        engine.flush_cf(&cf).expect("publish and evict SST");
-
-        // Act: read from the published cloud SST after local staging is removed.
-        assert!(count_files_recursive(&temp_dir.path().join("cloud_store/sst")) > 0);
-        assert_eq!(count_files_recursive(&temp_dir.path().join("sst")), 0);
-
-        // Now read evicted data (must trigger a cloud fetch to succeed)
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin_tx");
-
-        // Assert
-        for i in 0..20 {
-            let key = format!("evict_fetch_key_{i:02}");
-            assert_eq!(
-                tx.get(key.as_bytes())
-                    .expect("read cloud-evicted key")
-                    .as_deref(),
-                Some(value.as_slice()),
-                "published member {i}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_recover_every_published_cloud_value_without_restoring_local_sst_replicas() {
-        for_each_storage_mode(&["cloud"], |mode, opts| {
-            eprintln!("\n=== Hybrid: Persist Eviction State (mode: {mode}) ===");
-
-            // Arrange
-            // Act: Write, evict, note manifest state
-            {
-                let mut engine = open_with_mode(&opts, mode);
-                let cf = engine.create_column_family("test").expect("create cf");
-
-                let value = vec![b'E'; 128 * 1024]; // 128KB
-
-                let mut tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                for i in 0..15 {
-                    let key = format!("persist_evict_key_{i:02}");
-                    tx.put(key.as_bytes().to_vec(), value.clone(), None)
-                        .expect("stage published value");
-                }
-                tx.commit(buffered_write_options(mode)).expect("commit");
-                engine.flush_cf(&cf).expect("flush");
-
-                engine
-                    .shutdown(Duration::from_secs(5))
-                    .expect("shutdown before same-path restart");
-            }
-
-            // Assert: Restart and verify eviction state
-            {
-                let engine = open_with_mode(&opts, mode);
-                let cf = engine.create_column_family("test").expect("create cf");
-
-                // Verify:
-                // 1. Manifest loaded correctly
-                // 2. Evicted SSTs marked as such
-                // 3. Data still accessible (no re-load from cloud into cache)
-
-                let tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                    .expect("begin_tx");
-
-                for i in 0..15 {
-                    let key = format!("persist_evict_key_{i:02}");
-                    assert_eq!(
-                        tx.get(key.as_bytes())
-                            .expect("read recovered cloud value")
-                            .as_deref(),
-                        Some(vec![b'E'; 128 * 1024].as_slice()),
-                        "acknowledged key {key}"
-                    );
-                }
-                let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
-                    panic!("cloud fixture");
-                };
-                assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
-            }
-        });
-    }
-
-    #[test]
-    #[cfg(feature = "failpoints")]
     fn should_handle_cloud_unavailable_during_eviction() {
+        // Arrange
         // Failpoints are process-global. Run the injection in an exact-test child
         // so parallel tests in this binary cannot observe the simulated outage.
         if std::env::var_os(CLOUD_OUTAGE_CHILD_ENV).is_none() {
@@ -13322,101 +11022,27 @@ mod hybrid_storage {
             "engine must not become corrupt after a transient cloud outage"
         );
     }
-
-    #[test]
-    fn should_preserve_snapshot_values_when_cloud_publication_removes_local_staging() {
-        for_each_storage_mode(&["cloud"], |mode, opts| {
-            // Arrange
-            let engine = open_with_mode(&opts, mode);
-            let cf = engine.create_column_family("test").expect("create cf");
-
-            // Arrange: Write and create snapshot
-            let value = vec![b'A'; 64 * 1024]; // 64KB
-
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin_tx");
-            for i in 0..25 {
-                let key = format!("reader_protect_key_{i:02}");
-                tx.put(key.as_bytes().to_vec(), value.clone(), None)
-                    .expect("stage snapshot value");
-            }
-            tx.commit(WriteOptions::cloud_strict()).expect("commit");
-            engine.flush_cf(&cf).expect("flush");
-
-            // Create read snapshot (holds reference to SST)
-            let snapshot = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin_tx");
-
-            // Act: publish replacements while the old snapshot remains held.
-            let replacement = vec![b'B'; 64 * 1024];
-            let mut writer = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .unwrap();
-            for i in 0..25 {
-                let key = format!("reader_protect_key_{i:02}");
-                writer
-                    .put(key.into_bytes(), replacement.clone(), None)
-                    .unwrap();
-            }
-            writer.commit(WriteOptions::cloud_strict()).unwrap();
-            engine.flush_cf(&cf).expect("publish replacement SST");
-            engine
-                .compact_all()
-                .expect("compact with pinned cloud reader");
-            let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
-                panic!("cloud fixture");
-            };
-            assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
-            assert!(count_files_recursive(&local_cache_path.join("cloud_store/sst")) > 0);
-
-            // Assert: every old/new snapshot member has its exact version.
-            let current = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
-            for index in 0..25 {
-                let key = format!("reader_protect_key_{index:02}");
-                assert_eq!(
-                    snapshot.get(key.as_bytes()).unwrap().as_deref(),
-                    Some(value.as_slice())
-                );
-                assert_eq!(
-                    current.get(key.as_bytes()).unwrap().as_deref(),
-                    Some(replacement.as_slice())
-                );
-            }
-        });
-    }
 }
 
 mod storage_verification_hardening {
-    use cntryl_midge::{Engine, OpenOptions};
-    #[cfg(feature = "failpoints")]
-    use cntryl_midge::{MidgeError, TransactionMode, WriteOptions};
-    use serde_json::json;
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
     use std::path::Path;
-    #[cfg(feature = "failpoints")]
     use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
-    #[cfg(feature = "failpoints")]
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    #[cfg(feature = "failpoints")]
     static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-    #[cfg(feature = "failpoints")]
     struct VerificationHold {
         point: &'static str,
         resume: crossbeam::channel::Sender<()>,
     }
 
-    #[cfg(feature = "failpoints")]
     impl VerificationHold {
         fn release(&self) {
             let _ = self.resume.try_send(());
         }
     }
 
-    #[cfg(feature = "failpoints")]
     impl Drop for VerificationHold {
         fn drop(&mut self) {
             self.release();
@@ -13424,7 +11050,6 @@ mod storage_verification_hardening {
         }
     }
 
-    #[cfg(feature = "failpoints")]
     fn hold_verification(
         point: &'static str,
     ) -> (crossbeam::channel::Receiver<()>, VerificationHold) {
@@ -13440,7 +11065,6 @@ mod storage_verification_hardening {
         (observed, VerificationHold { point, resume })
     }
 
-    #[cfg(feature = "failpoints")]
     fn time_out_held_verification(
         engine: &Engine,
         entered: &crossbeam::channel::Receiver<()>,
@@ -13453,184 +11077,6 @@ mod storage_verification_hardening {
         caller.join().expect("join bounded verification caller")
     }
 
-    fn write_empty_storage_fixture(db_path: &Path) {
-        std::fs::write(db_path.join("FORMAT"), "midge-format-version=9\n")
-            .expect("write format marker");
-        std::fs::write(
-            db_path.join("manifest.json"),
-            crate::common::metadata_fixtures::manifest(&json!({
-                "flushed_through": [{"cf_id": 0, "through_sequence": 0}],
-                "files": [],
-                "column_families": [],
-                "next_sst_seqs": {},
-                "edit_checkpoint_id": 0
-            })),
-        )
-        .expect("write empty manifest");
-    }
-
-    #[test]
-    fn should_not_create_storage_directories_when_offline_verification_runs() {
-        // Arrange
-        let temp_dir = tempfile::tempdir().expect("create temp directory");
-        write_empty_storage_fixture(temp_dir.path());
-        let wal_dir = temp_dir.path().join("wal");
-        let sst_dir = temp_dir.path().join("sst");
-        // Without `wal/` the database has lost its WAL and does not verify.
-        std::fs::create_dir(&wal_dir).expect("create empty WAL directory");
-        assert!(!sst_dir.exists());
-
-        // Act
-        cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-            .expect("verify empty storage fixture");
-
-        // Assert
-        assert_eq!(
-            std::fs::read_dir(&wal_dir)
-                .expect("list WAL directory")
-                .count(),
-            0,
-            "offline verification must not create WAL files"
-        );
-        assert!(
-            !sst_dir.exists(),
-            "offline verification must not create sst/"
-        );
-    }
-
-    #[test]
-    fn should_reject_parent_sst_name_when_intent_log_is_loaded() {
-        // Arrange
-        let temp_dir = tempfile::tempdir().expect("create temp directory");
-        write_empty_storage_fixture(temp_dir.path());
-        std::fs::write(
-            temp_dir.path().join("intent_log.json"),
-            crate::common::metadata_fixtures::intents(&json!([
-                {
-                    "SstAdded": {
-                        "file_meta": {
-                            "name": "../escape.sst",
-                            "level": 0,
-                            "size_bytes": 0,
-                            "cf_id": 0,
-                            "sst_seq": 1,
-                            "sublevel": 0
-                        }
-                    }
-                }
-            ])),
-        )
-        .expect("write unsafe intent");
-
-        // Act
-        let error = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-            .expect_err("unsafe persisted SST name must fail verification");
-
-        // Assert
-        assert!(
-            error.to_string().contains("SST name"),
-            "expected persisted-name error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn should_reject_absolute_sst_name_when_intent_log_is_loaded() {
-        // Arrange
-        let temp_dir = tempfile::tempdir().expect("create temp directory");
-        write_empty_storage_fixture(temp_dir.path());
-        std::fs::write(
-            temp_dir.path().join("intent_log.json"),
-            crate::common::metadata_fixtures::intents(&json!([
-                {
-                    "CompactionApplied": {
-                        "removed": ["/tmp/escape.sst"],
-                        "added": []
-                    }
-                }
-            ])),
-        )
-        .expect("write unsafe intent");
-
-        // Act
-        let error = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-            .expect_err("absolute persisted SST name must fail verification");
-
-        // Assert
-        assert!(
-            error.to_string().contains("SST name"),
-            "expected persisted-name error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn should_report_local_storage_as_authoritative_when_recovery_intents_remain() {
-        // Arrange
-        let temp_dir = tempfile::tempdir().expect("create temp directory");
-        // Metadata without a WAL does not verify; a first open creates one.
-        Engine::open(
-            OpenOptions::local(temp_dir.path())
-                .build()
-                .expect("build local options"),
-        )
-        .expect("open new database")
-        .shutdown(Duration::from_secs(5))
-        .expect("close new database");
-        write_empty_storage_fixture(temp_dir.path());
-        std::fs::write(
-            temp_dir.path().join("intent_log.json"),
-            crate::common::metadata_fixtures::intents(&json!([
-                {
-                    "WalSynced": {
-                        "segment_id": 7,
-                        "seqno": 11
-                    }
-                }
-            ])),
-        )
-        .expect("write recovery intent");
-
-        // Act
-        let report = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-            .expect("verify local storage");
-
-        // Assert
-        assert!(
-            report.authoritative,
-            "pending recovery work affects health, not local storage authority"
-        );
-        assert_eq!(report.intent_entries_loaded, 1);
-    }
-
-    #[test]
-    fn should_verify_online_layout_within_caller_timeout() {
-        // Arrange
-        #[cfg(feature = "failpoints")]
-        let _guard = FAILPOINT_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = tempfile::tempdir().expect("create temp directory");
-        let mut engine = Engine::open(
-            OpenOptions::local(temp_dir.path())
-                .build()
-                .expect("build local options"),
-        )
-        .expect("open local engine");
-
-        // Act
-        let report = engine
-            .storage_verifier()
-            .verify_storage(Duration::from_secs(2))
-            .expect("verify online storage");
-
-        // Assert
-        assert!(report.authoritative);
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown verified engine");
-    }
-
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_retain_verification_barrier_when_online_verification_times_out() {
         // Arrange
@@ -13697,7 +11143,6 @@ mod storage_verification_hardening {
             .expect("shutdown verified engine");
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_release_verification_barrier_when_acquire_response_is_lost() {
         // Arrange
@@ -13740,13 +11185,11 @@ mod storage_verification_hardening {
             .expect("shutdown after barrier cleanup");
     }
 
-    #[cfg(feature = "failpoints")]
     type UseAfterProbe = [Result<(), MidgeError>; 3];
 
     /// Hold a sync commit in its fsync, let `probe` time out behind it, then
     /// finish the fsync. Returns the next commit, the next verification and
     /// the shutdown.
-    #[cfg(feature = "failpoints")]
     fn use_engine_after_a_probe_timed_out_behind_a_slow_sync(
         options: impl FnOnce(&Path) -> OpenOptions,
         durability: WriteOptions,
@@ -13804,12 +11247,10 @@ mod storage_verification_hardening {
         [commit, verification, shutdown]
     }
 
-    #[cfg(feature = "failpoints")]
     fn local_options(path: &Path) -> OpenOptions {
         OpenOptions::local(path).build().expect("local options")
     }
 
-    #[cfg(feature = "failpoints")]
     fn cloud_options(path: &Path) -> OpenOptions {
         OpenOptions::cloud_simulated(path, "bucket", "lost-barrier")
             .background_compaction(false)
@@ -13817,7 +11258,6 @@ mod storage_verification_hardening {
             .expect("cloud options")
     }
 
-    #[cfg(feature = "failpoints")]
     fn verification_times_out(engine: &Engine) -> bool {
         matches!(
             engine
@@ -13827,7 +11267,6 @@ mod storage_verification_hardening {
         )
     }
 
-    #[cfg(feature = "failpoints")]
     fn backup_times_out(engine: &Engine) -> bool {
         let parent = tempfile::tempdir().expect("backup parent");
         matches!(
@@ -13836,7 +11275,6 @@ mod storage_verification_hardening {
         )
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_accept_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
         // Arrange
@@ -13853,7 +11291,6 @@ mod storage_verification_hardening {
         assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_accept_writes_when_a_backup_timed_out_behind_a_slow_wal_sync() {
         // Arrange
@@ -13870,7 +11307,6 @@ mod storage_verification_hardening {
         assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_accept_cloud_writes_when_a_verification_timed_out_behind_a_slow_wal_sync() {
         // Arrange
@@ -13887,7 +11323,6 @@ mod storage_verification_hardening {
         assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_retain_primary_lease_when_shutdown_overlaps_timed_out_verification() {
         // Arrange
@@ -13947,561 +11382,28 @@ mod storage_verification_hardening {
             .expect("shutdown reopened engine");
     }
 }
-mod transaction_spill_hardening {
-    //! Hardening contract for bounded transaction memory and durable spill runs.
 
-    use bytes::Bytes;
-    use cntryl_midge::__internal::wal::{WalOpKind, WalRecord};
-    use cntryl_midge::{
-        Engine, MemoryBudget, MidgeError, OpenOptions, Query, TransactionMode, WriteOptions,
+mod transaction_spill_hardening {
+    //! Crash before the commit marker of a spilled transaction.
+
+    use crate::common::crash;
+    use crate::spill_fixture::{
+        assert_spill_members, default_cf, fill_transaction, open_local, read_wal_frames,
+        spill_files, spill_shutdown_timeout,
     };
+    use cntryl_midge::__internal::wal::WalOpKind;
+    use cntryl_midge::{TransactionMode, WriteOptions};
     use std::fs;
     use std::path::{Path, PathBuf};
-    #[cfg(feature = "failpoints")]
     use std::process::Command;
-    use std::time::Duration;
     use tempfile::TempDir;
 
-    #[cfg(feature = "failpoints")]
-    use crate::common::crash;
-
-    const SMALL_POOL_BYTES: usize = 24 * 1024;
-    const VALUE_BYTES: usize = 12 * 1024;
-
-    fn spill_shutdown_timeout() -> Duration {
-        // Windows CI runs this filesystem-heavy test binary in parallel. Leave
-        // enough bounded time for durable lease cleanup under that contention.
-        if cfg!(windows) {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_secs(2)
-        }
-    }
-    #[cfg(feature = "failpoints")]
     const CHILD_TEST_NAME: &str =
         "transaction_spill_hardening::should_abort_in_child_process_when_spilled_transaction_commit_is_interrupted";
-    #[cfg(feature = "failpoints")]
     const ENV_SCENARIO: &str = "MIDGE_SPILL_CRASH_SCENARIO";
-    #[cfg(feature = "failpoints")]
     const ENV_DB_PATH: &str = "MIDGE_SPILL_CRASH_DB_PATH";
-    #[cfg(feature = "failpoints")]
     const CHILD_REACHED_SPILL_MARKER: &str = "spill-child-ready";
 
-    #[test]
-    fn should_batch_spill_when_two_transactions_pressure_the_shared_resident_pool() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), SMALL_POOL_BYTES);
-        let cf = default_cf(&engine);
-        let mut first = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin first transaction");
-        let mut second = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin second transaction");
-
-        // Act
-        first
-            .put(b"first".to_vec(), vec![b'a'; VALUE_BYTES], None)
-            .expect("put first value");
-        second
-            .put(b"second".to_vec(), vec![b'b'; VALUE_BYTES], None)
-            .expect("put second value");
-        let before_full_batch = spill_files(temp.path());
-        let staged = engine
-            .metrics()
-            .get_runtime_metrics()
-            .unwrap()
-            .memory_budget
-            .unwrap();
-        second
-            .put(b"tail".to_vec(), vec![b'c'; VALUE_BYTES], None)
-            .expect("fill the spill staging allowance");
-        let spills = spill_files(temp.path());
-        let first_value = first.get(b"first").expect("read first intent");
-        let second_value = second.get(b"second").expect("read second intent");
-        let tail_value = second.get(b"tail").expect("read staged tail");
-        first.rollback().expect("rollback first transaction");
-        second.rollback().expect("rollback second transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(before_full_batch.is_empty());
-        assert!((SMALL_POOL_BYTES..2 * SMALL_POOL_BYTES).contains(&staged.transaction_bytes));
-        assert!(
-            !spills.is_empty(),
-            "a full staging batch must become a physical run"
-        );
-        assert_eq!(first_value.unwrap().as_ref(), vec![b'a'; VALUE_BYTES]);
-        assert_eq!(second_value.unwrap().as_ref(), vec![b'b'; VALUE_BYTES]);
-        assert_eq!(tail_value.unwrap().as_ref(), vec![b'c'; VALUE_BYTES]);
-    }
-
-    #[test]
-    fn should_create_engine_private_runs_under_txn_when_durable_transaction_spills() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-
-        // Act
-        fill_transaction(&mut tx, "durable", 4, 8 * 1024);
-        let files = spill_files(temp.path());
-        let all_are_files = files.iter().all(|path| path.is_file());
-        tx.rollback().expect("rollback transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(!files.is_empty(), "durable pressure must create spill runs");
-        assert!(files
-            .iter()
-            .all(|path| path.starts_with(temp.path().join("txn"))));
-        assert!(all_are_files);
-    }
-
-    #[test]
-    fn should_read_latest_point_intent_after_spilling() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        tx.put(b"point".to_vec(), b"before-spill".to_vec(), None)
-            .expect("put initial point value");
-
-        // Act
-        fill_transaction(&mut tx, "point-fill", 4, 8 * 1024);
-        let before_update = tx.get(b"point").expect("read spilled point");
-        tx.put(b"point".to_vec(), b"after-spill".to_vec(), None)
-            .expect("replace point value");
-        let after_update = tx.get(b"point").expect("read latest point");
-        let had_spills = !spill_files(temp.path()).is_empty();
-        tx.rollback().expect("rollback transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(had_spills, "test must cross a physical spill boundary");
-        assert_eq!(before_update, Some(Bytes::from_static(b"before-spill")));
-        assert_eq!(after_update, Some(Bytes::from_static(b"after-spill")));
-    }
-
-    #[test]
-    fn should_merge_transaction_intents_when_scanning_after_spill() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut seed = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin seed transaction");
-        seed.put(b"scan:base".to_vec(), b"snapshot".to_vec(), None)
-            .expect("seed snapshot value");
-        seed.commit(WriteOptions::sync()).expect("commit seed");
-
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin scanning transaction");
-        tx.put(b"scan:a".to_vec(), b"resident-or-spilled-a".to_vec(), None)
-            .expect("put scan a");
-        fill_transaction(&mut tx, "outside-prefix", 4, 8 * 1024);
-        tx.put(b"scan:b".to_vec(), b"resident-or-spilled-b".to_vec(), None)
-            .expect("put scan b");
-        tx.put(b"scan:base".to_vec(), b"overridden".to_vec(), None)
-            .expect("override snapshot value");
-
-        // Act
-        let rows = tx
-            .scan(&Query::new().prefix(Bytes::from_static(b"scan:")))
-            .expect("scan intents")
-            .try_collect()
-            .expect("collect scan intents");
-        let had_spills = !spill_files(temp.path()).is_empty();
-        tx.rollback().expect("rollback transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(had_spills, "test must merge at least one spill run");
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    Bytes::from_static(b"scan:a"),
-                    Bytes::from_static(b"resident-or-spilled-a")
-                ),
-                (
-                    Bytes::from_static(b"scan:b"),
-                    Bytes::from_static(b"resident-or-spilled-b")
-                ),
-                (
-                    Bytes::from_static(b"scan:base"),
-                    Bytes::from_static(b"overridden")
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn should_return_reverse_rows_in_descending_order_given_prefix_and_limit_when_scanning() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin scanning transaction");
-        tx.put(b"scan:a".to_vec(), b"a".to_vec(), None)
-            .expect("put scan a");
-        tx.put(b"scan:b".to_vec(), b"b".to_vec(), None)
-            .expect("put scan b");
-        fill_transaction(&mut tx, "outside-prefix", 4, 8 * 1024);
-        tx.put(b"scan:c".to_vec(), b"c".to_vec(), None)
-            .expect("put scan c");
-        tx.put(b"scan:d".to_vec(), b"d".to_vec(), None)
-            .expect("put scan d");
-        let had_spills = !spill_files(temp.path()).is_empty();
-
-        // Act
-        let mut scan = tx
-            .scan(
-                &Query::new()
-                    .prefix(Bytes::from_static(b"scan:"))
-                    .reverse()
-                    .limit(3),
-            )
-            .expect("reverse prefix scan");
-        let mut rows = Vec::new();
-        for row in scan.by_ref() {
-            rows.push(row.expect("reverse scan row"));
-        }
-
-        // Assert
-        assert!(had_spills, "reverse scan must merge a physical spill run");
-        assert!(scan.exhausted());
-        assert!(scan.next().is_none());
-        assert_eq!(
-            rows,
-            vec![
-                (Bytes::from_static(b"scan:d"), Bytes::from_static(b"d")),
-                (Bytes::from_static(b"scan:c"), Bytes::from_static(b"c")),
-                (Bytes::from_static(b"scan:b"), Bytes::from_static(b"b")),
-            ]
-        );
-        drop(scan);
-        tx.rollback().expect("rollback scanning transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-    }
-
-    #[test]
-    fn should_preserve_transaction_atomicity_given_spill_run_read_failure_when_committing() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin spilled transaction");
-        fill_transaction(&mut tx, "atomic", 6, 8 * 1024);
-        let data_run = spill_files(temp.path())
-            .into_iter()
-            .find(|path| path.extension().is_some_and(|extension| extension == "run"))
-            .expect("transaction must create a data run");
-        fs::remove_file(&data_run).expect("remove spill data run");
-
-        // Act
-        let result = tx.commit(WriteOptions::sync());
-        let read = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin read after failed commit");
-
-        // Assert
-        assert!(matches!(
-            result,
-            Err(MidgeError::Io(_) | MidgeError::Corruption(_))
-        ));
-        for index in 0..6 {
-            assert_eq!(
-                read.get(format!("atomic-{index:03}").as_bytes())
-                    .expect("read key after failed commit"),
-                None,
-                "spill read failure must not partially publish transaction key {index}"
-            );
-        }
-        drop(read);
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-        let mut reopened = open_local(temp.path(), 8 * 1024);
-        assert_spill_members(&reopened, "atomic", 6, None);
-        reopened
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown recovered failed transaction");
-    }
-
-    #[test]
-    fn should_preserve_put_delete_insert_ordinals_across_spill_runs() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        tx.put(b"ordered".to_vec(), b"first".to_vec(), None)
-            .expect("put ordered value");
-        fill_transaction(&mut tx, "ordinal-a", 2, 8 * 1024);
-        tx.delete(b"ordered".to_vec())
-            .expect("delete ordered value");
-        fill_transaction(&mut tx, "ordinal-b", 2, 8 * 1024);
-        tx.insert(b"ordered".to_vec(), b"final".to_vec(), None)
-            .expect("insert replacement");
-        let before_commit = tx.get(b"ordered").expect("read latest ordinal");
-        let had_spills = !spill_files(temp.path()).is_empty();
-
-        // Act
-        tx.commit(WriteOptions::sync()).expect("commit transaction");
-        let read = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin read transaction");
-        let after_commit = read.get(b"ordered").expect("read committed ordinal");
-        drop(read);
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(had_spills, "ordinal sequence must cross spill runs");
-        assert_eq!(before_commit, Some(Bytes::from_static(b"final")));
-        assert_eq!(after_commit, Some(Bytes::from_static(b"final")));
-    }
-
-    #[test]
-    fn should_reject_duplicate_insert_when_duplicate_is_in_older_spill_run() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        tx.insert(b"duplicate".to_vec(), b"first".to_vec(), None)
-            .expect("insert first value");
-        fill_transaction(&mut tx, "duplicate-fill", 3, 8 * 1024);
-        tx.insert(b"duplicate".to_vec(), b"second".to_vec(), None)
-            .expect("record duplicate insert intent");
-        let had_spills = !spill_files(temp.path()).is_empty();
-
-        // Act
-        let result = tx.commit(WriteOptions::sync());
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(
-            had_spills,
-            "duplicate must be resolved across a spill boundary"
-        );
-        assert!(matches!(result, Err(MidgeError::InvalidArgument(_))));
-    }
-
-    #[test]
-    fn should_remove_spill_runs_when_transaction_rolls_back() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        fill_transaction(&mut tx, "rollback", 4, 8 * 1024);
-        let before = spill_files(temp.path());
-
-        // Act
-        tx.rollback().expect("rollback transaction");
-        let after = spill_files(temp.path());
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(!before.is_empty(), "rollback test must create spill runs");
-        assert!(
-            after.is_empty(),
-            "rollback must remove every spill run: {after:?}"
-        );
-    }
-
-    #[test]
-    fn should_remove_spill_runs_when_transaction_is_dropped() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        fill_transaction(&mut tx, "drop", 4, 8 * 1024);
-        let before = spill_files(temp.path());
-
-        // Act
-        drop(tx);
-        let after = spill_files(temp.path());
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown engine");
-
-        // Assert
-        assert!(!before.is_empty(), "drop test must create spill runs");
-        assert!(
-            after.is_empty(),
-            "drop must remove every spill run: {after:?}"
-        );
-    }
-
-    #[test]
-    fn should_return_resource_limit_when_memory_mode_exhausts_transaction_pool() {
-        // Arrange
-        let mut engine = Engine::open(
-            OpenOptions::in_memory()
-                .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-                .transaction_memory_pool_size(8 * 1024)
-                .build()
-                .expect("build memory options"),
-        )
-        .expect("open memory engine");
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-
-        // Act
-        let mut resource_error = None;
-        for index in 0..8 {
-            if let Err(error) = tx.put(
-                format!("memory-{index:02}").into_bytes(),
-                vec![b'm'; 8 * 1024],
-                None,
-            ) {
-                resource_error = Some(error);
-                break;
-            }
-        }
-        drop(tx);
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown memory engine");
-
-        // Assert
-        assert!(
-            matches!(resource_error, Some(MidgeError::ResourceLimit(_))),
-            "memory mode must refuse growth instead of spilling: {resource_error:?}"
-        );
-    }
-
-    #[test]
-    fn should_remove_orphaned_spill_runs_when_engine_starts() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut initialized = open_local(temp.path(), SMALL_POOL_BYTES);
-        initialized
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown initialized engine");
-        let txn_dir = temp.path().join("txn");
-        fs::create_dir_all(&txn_dir).expect("create txn dir");
-        fs::write(
-            txn_dir.join("0000000000000001-00000000.run"),
-            b"uncommitted spill residue",
-        )
-        .expect("write orphan spill run");
-
-        // Act
-        let mut reopened = open_local(temp.path(), SMALL_POOL_BYTES);
-        let remaining = spill_files(temp.path());
-        reopened
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown reopened engine");
-
-        // Assert
-        assert!(
-            remaining.is_empty(),
-            "startup must remove orphaned uncommitted spill files: {remaining:?}"
-        );
-    }
-
-    #[test]
-    fn should_frame_large_transaction_with_one_commit_marker() {
-        // Arrange
-        let temp = TempDir::new().expect("temp dir");
-        let mut engine = open_local(temp.path(), 8 * 1024);
-        let cf = default_cf(&engine);
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction");
-        fill_transaction(&mut tx, "chunked", 12, 8 * 1024);
-        let logical_value_bytes = 12 * 8 * 1024;
-
-        // Act
-        tx.commit(WriteOptions::sync())
-            .expect("commit large transaction");
-        engine
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown committed engine");
-        let frames = read_wal_frames(&crate::common::open_wal_segment(temp.path()));
-        let records = frames.iter().map(|(record, _)| record).collect::<Vec<_>>();
-
-        let mut reopened = open_local(temp.path(), 8 * 1024);
-        assert_spill_members(&reopened, "chunked", 12, Some(&[b'x'; 8 * 1024]));
-        reopened
-            .shutdown(spill_shutdown_timeout())
-            .expect("shutdown reopened engine");
-
-        // Assert
-        assert_eq!(
-            records.first().map(|record| record.op),
-            Some(WalOpKind::TxnBegin)
-        );
-        assert_eq!(
-            records.last().map(|record| record.op),
-            Some(WalOpKind::TxnCommit)
-        );
-        assert!(
-            records.len() >= 4,
-            "large transaction must use more than one bounded chunk: {records:?}"
-        );
-        assert!(records
-            .iter()
-            .all(|record| record.op != WalOpKind::TxnBatch));
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.op == WalOpKind::TxnCommit)
-                .count(),
-            1
-        );
-        assert!(
-            frames
-                .iter()
-                .all(|(_, payload_len)| *payload_len < logical_value_bytes),
-            "no WAL frame may reconstruct the complete transaction"
-        );
-    }
-
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_hide_spilled_transaction_when_commit_marker_is_missing() {
         // Arrange
@@ -14545,7 +11447,6 @@ mod transaction_spill_hardening {
         );
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
     fn should_abort_in_child_process_when_spilled_transaction_commit_is_interrupted() {
         // Arrange
@@ -14577,116 +11478,6 @@ mod transaction_spill_hardening {
         panic!("child commit returned without aborting before its commit marker");
     }
 
-    fn assert_spill_members(engine: &Engine, prefix: &str, count: usize, expected: Option<&[u8]>) {
-        let cf = default_cf(engine);
-        let read = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("read spilled members");
-        for index in 0..count {
-            assert_eq!(
-                read.get(format!("{prefix}-{index:03}").as_bytes())
-                    .unwrap()
-                    .as_deref(),
-                expected,
-                "transaction member {index}"
-            );
-        }
-        let rows = read
-            .scan(&Query::new().prefix(Bytes::from(format!("{prefix}-"))))
-            .unwrap()
-            .try_collect()
-            .unwrap();
-        assert_eq!(rows.len(), if expected.is_some() { count } else { 0 });
-    }
-
-    fn open_local(path: &Path, transaction_pool_bytes: usize) -> Engine {
-        Engine::open(
-            OpenOptions::local(path)
-                .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-                .transaction_memory_pool_size(transaction_pool_bytes)
-                .background_compaction(false)
-                .build()
-                .expect("build local options"),
-        )
-        .expect("open local engine")
-    }
-
-    fn default_cf(engine: &Engine) -> cntryl_midge::ColumnFamilyHandle {
-        engine
-            .get_column_family("default")
-            .expect("default column family")
-    }
-
-    fn fill_transaction(
-        tx: &mut cntryl_midge::Transaction,
-        prefix: &str,
-        count: usize,
-        value_bytes: usize,
-    ) {
-        for index in 0..count {
-            tx.put(
-                format!("{prefix}-{index:03}").into_bytes(),
-                vec![b'x'; value_bytes],
-                None,
-            )
-            .expect("put transaction filler");
-        }
-    }
-
-    fn spill_files(db_path: &Path) -> Vec<PathBuf> {
-        fn collect(path: &Path, files: &mut Vec<PathBuf>) {
-            let entries = match fs::read_dir(path) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error) => panic!("list spill directory {}: {error}", path.display()),
-            };
-            for entry in entries {
-                let entry = entry.expect("read spill directory entry");
-                let path = entry.path();
-                if path.is_dir() {
-                    collect(&path, files);
-                } else {
-                    files.push(path);
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        collect(&db_path.join("txn"), &mut files);
-        files.sort();
-        files
-    }
-
-    /// Every record frame of the segment file `path` with its payload
-    /// length, after the segment header; a footer frame is skipped.
-    fn read_wal_frames(path: &Path) -> Vec<(WalRecord, usize)> {
-        use cntryl_midge::__internal::wal::{encoding, frame, segment};
-
-        let bytes = fs::read(path).expect("read active WAL");
-        let mut frames = Vec::new();
-        let mut offset = segment::HEADER_LEN;
-        while offset < bytes.len() {
-            let header_end = offset + frame::WAL_FRAME_HEADER_LEN;
-            let (payload_len, expected_crc) =
-                frame::decode_frame_header(&bytes[offset..header_end])
-                    .expect("decode WAL frame header");
-            let payload_start = header_end;
-            let payload_end = payload_start + payload_len;
-            let payload = &bytes[payload_start..payload_end];
-            frame::verify_frame_crc(payload, expected_crc).expect("verify WAL frame CRC");
-            offset = payload_end;
-            if segment::is_footer_payload(payload) {
-                continue;
-            }
-            frames.push((
-                encoding::decode(payload).expect("decode WAL record"),
-                payload_len,
-            ));
-        }
-        frames
-    }
-
-    #[cfg(feature = "failpoints")]
     fn run_spill_child_expect_abort(db_path: &Path) {
         let mut command = Command::new(std::env::current_exe().expect("current test executable"));
         command
@@ -14704,7 +11495,6 @@ mod transaction_spill_hardening {
         );
     }
 
-    #[cfg(feature = "failpoints")]
     fn expire_crashed_process_lease(db_path: &Path) {
         let leader_path = db_path.join(".midge_leader");
         if !leader_path.exists() {

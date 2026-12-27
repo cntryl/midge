@@ -35,7 +35,7 @@ Owned by:
 `src/wal/recovery.rs`
 
 Validated by:
-`tests/durability.rs` (`should_keep_valid_prefix_given_truncated_wal_tail_when_reopening_in_strict_mode`
+`tests/durability.rs` (`should_skip_corrupted_wal_tail_given_truncated_tail_when_recovering`
 and `should_drop_partial_wal_entry_given_manual_tail_append_when_reopening_in_salvage_mode`).
 
 ## 4. Tombstones and range tombstones override older values

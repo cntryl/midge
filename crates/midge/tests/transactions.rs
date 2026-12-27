@@ -1,8 +1,12 @@
-//! Transaction Tests
-//!
-//! Consolidated from: `transaction_basic.rs`, `transaction_advanced.rs`, `transaction_conflicts.rs`, `transaction_isolation.rs`, `transaction_isolation_lww.rs`, `transaction_semantics_hardening.rs`, `transaction_snapshot_tracking.rs`, `transaction_spill.rs`, `transaction_spill_hardening.rs`, `runtime_transaction_coalescing.rs`
+//! Transaction lifecycle, recovery, assertions, conflicts, isolation, and spill.
 
 mod common;
+
+#[path = "common/spill_fixture.rs"]
+mod spill_fixture;
+
+#[path = "transactions/transaction_spill_runs.rs"]
+mod transaction_spill_runs;
 
 #[derive(Debug)]
 struct TtlClock(std::sync::atomic::AtomicU64);
@@ -1009,19 +1013,11 @@ mod transaction_basic {
     }
 }
 
-mod transaction_advanced {
-    //! Tests for transaction recovery across clean restart.
-    //!
-    //! All tests parametrized across durable storage modes only (`LocalDisk`, `CloudBacked`)
-    //! Pattern: `for_each_storage_mode(&durable_storage_modes()`, |mode, opts| { ... })
+mod transaction_recovery {
+    //! Clean restarts in local and simulated cloud storage.
 
     use crate::common::*;
     use bytes::Bytes;
-
-    // ============================================================================
-    // TRANSACTION RESTART RECOVERY
-    // ============================================================================
-
     /// Verify every committed transaction value persists across clean restart.
     /// Phase 1: Commit transaction, then shut down the engine.
     /// Phase 2: Restart and verify transaction data persisted
@@ -1195,121 +1191,6 @@ mod transaction_advanced {
         });
     }
 
-    /// `should_recover_committed_spill_given_restart_after_commit`
-    /// Verify large transaction with spill commits and recovers data
-    #[test]
-    fn should_recover_committed_spill_given_restart_after_commit() {
-        for_each_storage_mode(durable_storage_modes(), |mode, opts| {
-            // Arrange
-            let opts_clone = opts.clone();
-            let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
-
-            // Act: Phase 1 - Write large transaction
-            {
-                let mut engine = open_with_mode(&opts, mode);
-                let cf = engine.create_column_family("test").expect("create cf");
-
-                let mut tx = engine
-                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                for i in 0..200 {
-                    let key = format!("spill_key{i:04}");
-                    let value = format!("spill_value_{i:04}");
-                    tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
-                        .expect("put");
-                }
-                assert!(
-                    !super::spill_runs(&opts).is_empty(),
-                    "fixture must spill before commit"
-                );
-                tx.commit(sync_write_options(mode)).expect("commit");
-                engine
-                    .shutdown(std::time::Duration::from_secs(5))
-                    .expect("shutdown before spill restart");
-            }
-
-            // Assert: Phase 2 - Recover and verify
-            {
-                let engine = open_with_mode(&opts_clone, mode);
-                let cf = engine.get_column_family("test").expect("get cf");
-
-                let tx_read = engine
-                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
-                    .expect("begin_tx");
-                for i in 0..200 {
-                    let key = format!("spill_key{i:04}");
-                    let expected = format!("spill_value_{i:04}");
-                    let got = tx_read.get(key.as_bytes()).expect("get");
-                    let got_str = got.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-                    assert_eq!(
-                        got_str,
-                        Some(expected),
-                        "spill key {key} mismatch in mode: {mode}"
-                    );
-                }
-            }
-        });
-    }
-
-    /// `should_rollback_uncommitted_spill_given_restart_before_commit`
-    /// Verify spilled data from uncommitted transaction is not recovered
-    #[test]
-    fn should_rollback_uncommitted_spill_given_restart_before_commit() {
-        for_each_storage_mode(durable_storage_modes(), |mode, opts| {
-            // Arrange
-            let opts_clone = opts.clone();
-            let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
-
-            // Act: Phase 1 - Write but don't commit
-            {
-                let mut engine = open_with_mode(&opts, mode);
-                let cf = engine.create_column_family("test").expect("create cf");
-
-                let mut tx = engine
-                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
-                    .expect("begin_tx");
-                for i in 0..200 {
-                    let key = format!("uncom_key{i:04}");
-                    let value = format!("uncom_value_{i:04}");
-                    tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
-                        .expect("put");
-                }
-                assert!(
-                    !super::spill_runs(&opts).is_empty(),
-                    "fixture must spill before rollback"
-                );
-                drop(tx);
-                assert!(
-                    super::spill_runs(&opts).is_empty(),
-                    "rollback must remove owned spill runs"
-                );
-                engine
-                    .shutdown(std::time::Duration::from_secs(5))
-                    .expect("shutdown before spill restart");
-            }
-
-            // Assert: Phase 2 - Verify no data recovered
-            {
-                let engine = open_with_mode(&opts_clone, mode);
-                let cf = engine.get_column_family("test").expect("get cf");
-
-                let tx_read = engine
-                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
-                    .expect("begin_tx");
-                for i in 0..200 {
-                    let key = format!("uncom_key{i:04}");
-                    let got = tx_read.get(key.as_bytes()).expect("get");
-                    assert_eq!(
-                        got, None,
-                        "uncommitted spill data {key} recovered in mode: {mode}"
-                    );
-                }
-            }
-        });
-    }
-
     /// `should_handle_transaction_abort_idempotency_given_multiple_restart_cycles`
     /// Verify that an aborted (dropped-without-commit) transaction never resurfaces
     /// across repeated abort+commit+restart cycles, while the sibling committed
@@ -1414,19 +1295,15 @@ mod transaction_advanced {
     }
 }
 
-mod transaction_conflicts {
+mod transaction_assertions {
     //! Copyright (c) 2025 Cntryl, Inc.
     //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-
-    // Transaction conflict tests - validates LWW semantics, write conflict handling, and concurrent transaction behavior.
-    //
-    // Tests ensure that concurrent transactions follow Last-Write-Wins semantics and handle conflicts appropriately.
-    // These tests validate logical transaction behavior across all storage modes (Memory, FS, Cloud).
+    //!
+    //! Expected-value checks at staging and commit, including conflicts after spill.
 
     use crate::common::*;
     use bytes::Bytes;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn should_assert_expected_value_without_creating_a_write_conflict() {
@@ -2371,10 +2248,15 @@ mod transaction_conflicts {
             );
         });
     }
+}
 
-    // ============================================================================
-    // BASIC LWW SEMANTICS TESTS
-    // ============================================================================
+mod transaction_conflicts {
+    //! Concurrent writes, last-write-wins ordering, and conflict recovery.
+
+    use crate::common::*;
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn should_allow_concurrent_puts_to_same_key_given_lww_semantics() {
@@ -6350,6 +6232,116 @@ mod transaction_spill {
         });
     }
 
+    #[test]
+    fn should_recover_distinct_spilled_values_when_reopening_after_commit() {
+        for_each_storage_mode(durable_storage_modes(), |mode, opts| {
+            // Arrange
+            let opts_clone = opts.clone();
+            let mut opts = opts.clone();
+            opts = opts.transaction_memory_pool_size(8 * 1024);
+
+            // Act: Phase 1 - Write large transaction
+            {
+                let mut engine = open_with_mode(&opts, mode);
+                let cf = engine.create_column_family("test").expect("create cf");
+
+                let mut tx = engine
+                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
+                    .expect("begin_tx");
+                for i in 0..200 {
+                    let key = format!("spill_key{i:04}");
+                    let value = format!("spill_value_{i:04}");
+                    tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
+                        .expect("put");
+                }
+                assert!(
+                    !super::spill_runs(&opts).is_empty(),
+                    "fixture must spill before commit"
+                );
+                tx.commit(sync_write_options(mode)).expect("commit");
+                engine
+                    .shutdown(std::time::Duration::from_secs(5))
+                    .expect("shutdown before spill restart");
+            }
+
+            // Assert: Phase 2 - Recover and verify
+            {
+                let engine = open_with_mode(&opts_clone, mode);
+                let cf = engine.get_column_family("test").expect("get cf");
+
+                let tx_read = engine
+                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
+                    .expect("begin_tx");
+                for i in 0..200 {
+                    let key = format!("spill_key{i:04}");
+                    let expected = format!("spill_value_{i:04}");
+                    let got = tx_read.get(key.as_bytes()).expect("get");
+                    assert_eq!(
+                        got,
+                        Some(Bytes::from(expected)),
+                        "spill key {key} mismatch in mode: {mode}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn should_discard_distinct_spilled_values_when_reopening_after_rollback() {
+        for_each_storage_mode(durable_storage_modes(), |mode, opts| {
+            // Arrange
+            let opts_clone = opts.clone();
+            let mut opts = opts.clone();
+            opts = opts.transaction_memory_pool_size(8 * 1024);
+
+            // Act: Phase 1 - Write but don't commit
+            {
+                let mut engine = open_with_mode(&opts, mode);
+                let cf = engine.create_column_family("test").expect("create cf");
+
+                let mut tx = engine
+                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
+                    .expect("begin_tx");
+                for i in 0..200 {
+                    let key = format!("uncom_key{i:04}");
+                    let value = format!("uncom_value_{i:04}");
+                    tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
+                        .expect("put");
+                }
+                assert!(
+                    !super::spill_runs(&opts).is_empty(),
+                    "fixture must spill before rollback"
+                );
+                drop(tx);
+                assert!(
+                    super::spill_runs(&opts).is_empty(),
+                    "rollback must remove owned spill runs"
+                );
+                engine
+                    .shutdown(std::time::Duration::from_secs(5))
+                    .expect("shutdown before spill restart");
+            }
+
+            // Assert: Phase 2 - Verify no data recovered
+            {
+                let engine = open_with_mode(&opts_clone, mode);
+                let cf = engine.get_column_family("test").expect("get cf");
+
+                let tx_read = engine
+                    .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
+                    .expect("begin_tx");
+                for i in 0..200 {
+                    let key = format!("uncom_key{i:04}");
+                    let got = tx_read.get(key.as_bytes()).expect("get");
+                    assert_eq!(
+                        got, None,
+                        "uncommitted spill data {key} recovered in mode: {mode}"
+                    );
+                }
+            }
+        });
+    }
+
     /// `should_rollback_uncommitted_spill_given_restart_before_commit`
     /// Verify spilled data rolled back after restart if not committed
     #[test]
@@ -6863,7 +6855,9 @@ mod transaction_spill {
     }
 }
 
-mod runtime_transaction_coalescing {
+mod commit_visibility {
+    //! Every committed value must be visible after concurrent or sequential writes.
+
     use crate::common::opts_for_mode;
     use cntryl_midge::Query;
     use std::sync::Arc;
