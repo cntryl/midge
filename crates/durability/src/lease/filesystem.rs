@@ -27,6 +27,7 @@ use super::handoff::HandoffStore;
 use super::traits::{
     LeaderRecord, LeaderStore, LeaseError, LeaseGuard, LeaseValidity, PrimaryLease,
 };
+use cntryl_midge_core::common::time::calendar::parse_rfc3339;
 use cntryl_midge_core::io::Fs;
 #[cfg(any(test, feature = "internal-testing"))]
 use cntryl_midge_core::io::{MockFs, RealFs};
@@ -182,26 +183,20 @@ impl FileSystemLease {
             return Ok(());
         }
 
-        let acquired_at =
-            chrono::DateTime::parse_from_rfc3339(&existing.acquired_at).map_err(|_| {
-                LeaseError::Indeterminate(format!(
-                    "leader timestamp is invalid; ownership is ambiguous (holder: {}, epoch: {})",
-                    existing.holder_id, existing.epoch
-                ))
-            })?;
-        let signed_age = self.clock.now().signed_duration_since(acquired_at);
-        if signed_age < chrono::Duration::zero() {
+        let acquired_at = parse_rfc3339(&existing.acquired_at).ok_or_else(|| {
+            LeaseError::Indeterminate(format!(
+                "leader timestamp is invalid; ownership is ambiguous (holder: {}, epoch: {})",
+                existing.holder_id, existing.epoch
+            ))
+        })?;
+        let signed_age = self.clock.now() - acquired_at;
+        if signed_age.is_negative() {
             return Err(LeaseError::Indeterminate(format!(
                 "leader timestamp is in the future; ownership is ambiguous (holder: {}, epoch: {})",
                 existing.holder_id, existing.epoch
             )));
         }
-        let age = signed_age.to_std().map_err(|_| {
-            LeaseError::Indeterminate(format!(
-                "leader age is ambiguous (holder: {}, epoch: {})",
-                existing.holder_id, existing.epoch
-            ))
-        })?;
+        let age = signed_age.unsigned_abs();
         let stale_after = self.ttl.saturating_add(self.clock_skew_tolerance);
         if age < stale_after {
             return Err(LeaseError::AcquisitionFailed(format!(
@@ -279,16 +274,12 @@ impl FileSystemLease {
             let current = observed.as_ref().ok_or_else(|| {
                 LeaseError::AcquisitionFailed("assigned filesystem lease is missing".into())
             })?;
-            let acquired = chrono::DateTime::parse_from_rfc3339(&current.acquired_at)
-                .map_err(|error| LeaseError::Indeterminate(error.to_string()))?;
-            let age = self
-                .clock
-                .now()
-                .signed_duration_since(acquired)
-                .to_std()
-                .map_err(|_| {
-                    LeaseError::Indeterminate("assigned lease timestamp lies in the future".into())
-                })?;
+            let acquired = parse_rfc3339(&current.acquired_at).ok_or_else(|| {
+                LeaseError::Indeterminate("invalid assigned lease timestamp".into())
+            })?;
+            let age = Duration::try_from(self.clock.now() - acquired).map_err(|_| {
+                LeaseError::Indeterminate("assigned lease timestamp lies in the future".into())
+            })?;
             if current.holder_id != self.holder_id || current.epoch != epoch || age >= self.ttl {
                 return Err(LeaseError::AcquisitionFailed(
                     "filesystem lease reservation changed or expired".into(),
@@ -537,6 +528,8 @@ impl PrimaryLease for FileSystemLease {
 mod tests {
     use super::super::traits::{format_leader_record, LeaderRecord};
     use super::*;
+    use cntryl_midge_core::common::time::calendar::rfc3339;
+    use time::{SignedDuration, UtcDateTime};
 
     #[derive(Clone)]
     struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -610,7 +603,7 @@ mod tests {
             let record = LeaderRecord {
                 epoch: second_epoch,
                 holder_id: "expired-holder".to_string(),
-                acquired_at: (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::minutes(2)),
             };
             std::fs::write(
                 dir.path().join(".midge_leader"),
@@ -1141,7 +1134,7 @@ mod tests {
         let newer_record = LeaderRecord {
             epoch: original_epoch + 1,
             holder_id: "newer-holder".to_string(),
-            acquired_at: chrono::Utc::now().to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now()),
         };
         std::fs::write(
             temp_dir.path().join(".midge_leader"),
@@ -1178,7 +1171,7 @@ mod tests {
         let future_record = LeaderRecord {
             epoch: 41,
             holder_id: "future-node".to_string(),
-            acquired_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now() + SignedDuration::minutes(5)),
         };
         std::fs::write(
             temp_dir.path().join(".midge_leader"),
@@ -1211,7 +1204,7 @@ mod tests {
         let live_record = LeaderRecord {
             epoch: 17,
             holder_id: "live-node".to_string(),
-            acquired_at: (chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(2)),
         };
         std::fs::write(
             temp_dir.path().join(".midge_leader"),
@@ -1231,7 +1224,7 @@ mod tests {
         // Act
         let live_result = Arc::clone(&lease).try_acquire();
         let stale_record = LeaderRecord {
-            acquired_at: (chrono::Utc::now() - chrono::Duration::seconds(4)).to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(4)),
             ..live_record.clone()
         };
         std::fs::write(
@@ -1299,7 +1292,7 @@ mod tests {
         let stale_record = LeaderRecord {
             epoch: first_epoch,
             holder_id: first.holder_id(),
-            acquired_at: (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(3)),
         };
         std::fs::write(
             temp_dir.path().join(".midge_leader"),

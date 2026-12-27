@@ -23,7 +23,7 @@ use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as Base64Engine};
-use chrono::Utc;
+use cntryl_midge_core::common::time::calendar::http_date;
 use cntryl_midge_core::{MidgeError, MidgeResult};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
@@ -32,6 +32,7 @@ use sha2::Sha256;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use time::UtcDateTime;
 
 const ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -1747,8 +1748,7 @@ impl CloudSigner for SharedKeySigner {
             .map_err(|e| MidgeError::InvalidArgument(format!("url parse: {e}")))?;
 
         // Ensure mandatory x-ms-* headers.
-        let now = Utc::now();
-        let date = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = http_date(UtcDateTime::now());
 
         // Remove any stale date / version headers.
         request.headers.retain(|(n, _)| {
@@ -1951,7 +1951,7 @@ impl CloudSigner for OAuthTokenSigner {
         request
             .headers
             .push(("Authorization".into(), format!("Bearer {token}")));
-        let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = http_date(UtcDateTime::now());
         request.headers.push(("x-ms-date".into(), date));
         request
             .headers
@@ -2244,8 +2244,7 @@ impl CloudSigner for ManagedIdentitySigner {
             .push(("Authorization".into(), format!("Bearer {token}")));
 
         // Add required Azure headers
-        let now = Utc::now();
-        let date = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = http_date(UtcDateTime::now());
         request.headers.push(("x-ms-date".into(), date));
         request
             .headers

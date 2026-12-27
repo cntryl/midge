@@ -3829,9 +3829,11 @@ mod failure_injection {
 
 mod backup_capture {
     use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge_core::common::time::calendar::parse_rfc3339;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+    use time::UtcDateTime;
 
     struct ResumeCopy(crossbeam::channel::Sender<()>);
 
@@ -4008,7 +4010,7 @@ mod backup_capture {
             entered_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("backup reached post-capture materialization");
-            let latest_cut_time = chrono::Utc::now();
+            let latest_cut_time = UtcDateTime::now();
             std::thread::sleep(Duration::from_millis(20));
             resume_tx.send(()).expect("resume backup materialization");
             (backup_task.join().expect("backup task"), latest_cut_time)
@@ -4016,8 +4018,7 @@ mod backup_capture {
         fail::remove("midge::backup::after_object_copy");
         scenario.teardown();
         let backup = backup.expect("finish backup");
-        let captured_at = chrono::DateTime::parse_from_rfc3339(&backup.captured_at)
-            .expect("RFC 3339 capture time");
+        let captured_at = parse_rfc3339(&backup.captured_at).expect("RFC 3339 capture time");
 
         // Assert
         assert!(

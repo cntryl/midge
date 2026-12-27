@@ -9,6 +9,21 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.11.10] - 2026-12-27
+
+### Changed
+
+- Replace the unmaintained `chrono` dependency with `time` for lease records,
+  backup timestamps, credential expiry and provider signing (#1439).
+- In `cntryl-midge-durability`, `LeaseClock::now()` now returns
+  `time::UtcDateTime`. Use `LeaseClock::now_millis()` for Unix milliseconds.
+
+### Rollback
+
+- Rollback to 0.11.9 is supported after clean shutdown. Both releases use the
+  same database formats and UTC timestamp representation. Follow the
+  [migration guide](docs/operations/migration-guide.md) after a crash.
+
 ## [0.11.9] - 2026-12-26
 
 ### Fixed

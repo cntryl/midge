@@ -2,6 +2,7 @@
 
 use super::verification::VerificationBarrierGuard;
 use super::{Engine, OpenOptions, Storage};
+use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_storage::filesystem::is_publication_staging_file;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+use time::UtcDateTime;
 
 mod paths;
 
@@ -134,7 +136,7 @@ impl Engine {
             ));
         }
         let durability_frontier = barrier.sequence();
-        let captured_at = chrono::Utc::now().to_rfc3339();
+        let captured_at = rfc3339(UtcDateTime::now());
         barrier.release()?;
 
         let backup_id = uuid::Uuid::new_v4().to_string();
@@ -1001,7 +1003,7 @@ mod tests {
             pinned,
             &artifact,
             uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
+            rfc3339(UtcDateTime::now()),
             1,
             cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION + 1,
             BackupStorageKind::Local,
@@ -1133,7 +1135,7 @@ mod tests {
             pinned,
             &staging,
             uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
+            rfc3339(UtcDateTime::now()),
             0,
             cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION,
             BackupStorageKind::Local,

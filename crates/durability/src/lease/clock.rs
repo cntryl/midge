@@ -11,6 +11,7 @@
 
 use cntryl_midge_core::common::time::Clock;
 use std::sync::Arc;
+use time::UtcDateTime;
 
 #[derive(Clone, Default)]
 pub struct LeaseClock(Option<Arc<dyn Clock>>);
@@ -32,13 +33,22 @@ impl LeaseClock {
         Self(Some(clock))
     }
 
-    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+    /// Read the lease wall clock at its full available precision.
+    #[must_use]
+    pub fn now(&self) -> UtcDateTime {
         match &self.0 {
-            None => chrono::Utc::now(),
-            Some(clock) => i64::try_from(clock.now_millis())
-                .ok()
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .expect("an injected lease clock reads a representable time"),
+            None => UtcDateTime::now(),
+            Some(clock) => {
+                UtcDateTime::from_unix_timestamp_nanos(i128::from(clock.now_millis()) * 1_000_000)
+                    .expect("an injected lease clock reads a representable time")
+            }
         }
+    }
+
+    /// Millisecond precision for the handoff record, using the same lease clock.
+    #[must_use]
+    pub fn now_millis(&self) -> i64 {
+        i64::try_from(self.now().unix_timestamp_nanos().div_euclid(1_000_000))
+            .expect("calendar timestamps fit in signed milliseconds")
     }
 }

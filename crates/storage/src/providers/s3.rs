@@ -23,8 +23,8 @@ use crate::cloud::redact::credential_request_error;
 use crate::cloud::{
     CloudDeleteCapability, CloudHeadCapability, CloudReadCapability, CloudWriteCapability,
 };
-use chrono::Utc;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::common::time::calendar::{aws_dates, parse_rfc3339};
 use cntryl_midge_core::{MidgeError, MidgeResult};
 use hex;
 use hmac::{Hmac, KeyInit, Mac};
@@ -35,6 +35,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use time::UtcDateTime;
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -789,9 +790,7 @@ fn parse_ini_section(
 }
 
 fn parse_rfc3339_epoch(value: &str) -> Option<u64> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| u64::try_from(dt.timestamp().max(0)).unwrap_or(0))
+    parse_rfc3339(value).map(|dt| u64::try_from(dt.unix_timestamp().max(0)).unwrap_or(0))
 }
 
 fn required_temporary_credential_field(
@@ -1774,9 +1773,7 @@ impl CloudSigner for SigV4Signer {
                 && !name.eq_ignore_ascii_case("authorization")
         });
         request.headers.push(("Host".into(), host));
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date = now.format("%Y%m%d").to_string();
+        let (date, amz_date) = aws_dates(UtcDateTime::now());
         let payload_hash = if let Some(body) = request.body.as_ref() {
             let mut hasher = Sha256::new();
             hasher.update(body);

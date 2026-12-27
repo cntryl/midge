@@ -20,6 +20,7 @@ use super::traits::{
 };
 use super::writer_effect_groups::{TransitionPermit, WriterEffectCoordinator};
 use super::{ActiveWriterEffect, WriterEffectGroup, WriterEffectGroupContext, WriterEffectGroups};
+use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::io::{
     staging, Durability, Fs, FsError, FsLock, FsPath, OpenMode, OpenOptions,
 };
@@ -455,7 +456,7 @@ impl FsLeaderStore {
             .map_err(LockAttemptError::Failed)?;
         let now = self.clock.now();
         let owner_token = uuid::Uuid::new_v4().to_string();
-        let payload = Self::lock_contents(holder_id, &owner_token, &now.to_rfc3339());
+        let payload = Self::lock_contents(holder_id, &owner_token, &rfc3339(now));
 
         // Retain exact ownership even if create-new completes after caller
         // cancellation. Scoped open could otherwise discard the handle and
@@ -558,7 +559,7 @@ impl FsLeaderStore {
     ) -> Result<(), LockAttemptError> {
         let payload = format!(
             "{}{LEADER_NATIVE_LOCK_MARKER}\n",
-            Self::lock_contents(holder_id, owner_token, &self.clock.now().to_rfc3339())
+            Self::lock_contents(holder_id, owner_token, &rfc3339(self.clock.now()))
         );
         let mut staged = self
             .cleanup_fs
@@ -1218,7 +1219,7 @@ impl FsLeaderStore {
         }
 
         // Write updated record with fresh timestamp (same epoch)
-        let now = self.clock.now().to_rfc3339();
+        let now = rfc3339(self.clock.now());
         let refreshed = LeaderRecord {
             epoch: expected_epoch,
             holder_id: holder_id.to_string(),
@@ -1321,7 +1322,7 @@ impl FsLeaderStore {
             .max(minimum_epoch)
             .checked_add(1)
             .ok_or(LeaseError::EpochExhausted)?;
-        let now = self.clock.now().to_rfc3339();
+        let now = rfc3339(self.clock.now());
 
         let new_record = LeaderRecord {
             epoch: new_epoch,
@@ -1377,6 +1378,7 @@ mod tests {
     use cntryl_midge_core::io::{MockFs, ReadFs};
     use std::sync::Barrier;
     use std::thread;
+    use time::{SignedDuration, UtcDateTime};
 
     fn make_store() -> FsLeaderStore {
         FsLeaderStore::new(
@@ -1606,7 +1608,7 @@ mod tests {
         let maxed_record = LeaderRecord {
             epoch: u64::MAX,
             holder_id: "prior-holder".to_string(),
-            acquired_at: chrono::Utc::now().to_rfc3339(),
+            acquired_at: rfc3339(UtcDateTime::now()),
         };
         store
             .fs
@@ -2287,7 +2289,7 @@ mod tests {
             LockGuardKind::File { owner_token, .. } => owner_token,
             LockGuardKind::Filesystem { .. } => panic!("lease mutation uses a file lock"),
         };
-        let stale_timestamp = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let stale_timestamp = rfc3339(UtcDateTime::now() - SignedDuration::days(1));
         let lock_path = FsPath::new(LEADER_LOCK_FILE);
         let mut lock_file = fs
             .open(

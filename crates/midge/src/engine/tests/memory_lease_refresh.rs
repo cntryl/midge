@@ -1,6 +1,8 @@
 use super::*;
+use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::io::{staging, Fs, FsPath};
 use std::sync::atomic::{AtomicBool, Ordering};
+use time::UtcDateTime;
 
 const RECORD: &str = ".midge_leader";
 const AFTER_LENGTH: &str = "midge::fs_lease::after_leader_record_len";
@@ -52,17 +54,20 @@ fn should_commit_when_a_shorter_lease_refresh_replaces_the_record_during_admissi
     let _scenario = fail::FailScenario::setup();
     let engine = open_with_manual_refresh()?;
     let lease = engine.lease_state.lease.as_ref().unwrap();
-    let timestamp = chrono::Utc::now();
+    let timestamp = UtcDateTime::now();
     let old = checked_record(
         &lease.holder_id(),
         lease.epoch(),
-        &timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
+        &rfc3339(timestamp.replace_nanosecond(123_456_789).unwrap()),
     );
     let refreshed = checked_record(
         &lease.holder_id(),
         lease.epoch(),
-        &(timestamp + chrono::TimeDelta::seconds(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        &rfc3339(
+            (timestamp + Duration::from_secs(1))
+                .replace_nanosecond(0)
+                .unwrap(),
+        ),
     );
     assert!(
         refreshed.len() < old.len(),
@@ -100,7 +105,7 @@ fn should_refuse_an_indeterminate_memory_writer_lease_record() -> MidgeResult<()
         "epoch: {}\nholder_id: {}\nacquired_at: {}\nchecksum: invalid\n",
         lease.epoch(),
         lease.holder_id(),
-        chrono::Utc::now().to_rfc3339()
+        rfc3339(UtcDateTime::now())
     );
     replace_record(&engine.root, &corrupt)?;
 
@@ -127,7 +132,7 @@ fn should_fence_superseded_memory_writer_after_a_valid_lease_replacement() -> Mi
     let rival = checked_record(
         "replacement-writer",
         lease.epoch() + 1,
-        &chrono::Utc::now().to_rfc3339(),
+        &rfc3339(UtcDateTime::now()),
     );
     replace_record(&engine.root, &rival)?;
 

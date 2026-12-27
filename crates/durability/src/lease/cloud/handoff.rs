@@ -5,6 +5,7 @@ use super::{
     ProviderLeaderStore,
 };
 use crate::lease::handoff::{HandoffStore, MailboxEntry, Revision, RECORD_KEY};
+use cntryl_midge_core::common::time::calendar::rfc3339;
 
 impl ProviderLeaderStore {
     fn read_mailbox(
@@ -97,8 +98,8 @@ impl HandoffStore for ProviderLeaderStore {
                 holder_id: successor.into(),
                 owner_token: Some(successor.into()), // The named candidate claims this reservation exactly once.
                 epoch: Some(epoch.checked_add(1).ok_or(LeaseError::EpochExhausted)?),
-                acquired_at: times.now.to_rfc3339(),
-                expires_at: times.expires_at.to_rfc3339(),
+                acquired_at: rfc3339(times.now),
+                expires_at: rfc3339(times.expires_at),
                 ..current
             };
             let headers = mutation_precondition_headers(&metadata)
@@ -143,7 +144,7 @@ impl HandoffStore for ProviderLeaderStore {
         let times = self.lease_deadlines()?;
         let claimed = LeaseDocument {
             owner_token: Some(self.owner_token.clone()),
-            expires_at: times.expires_at.to_rfc3339(),
+            expires_at: rfc3339(times.expires_at),
             ..current
         };
         let headers = mutation_precondition_headers(&metadata)
