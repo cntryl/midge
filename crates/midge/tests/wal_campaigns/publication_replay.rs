@@ -142,9 +142,12 @@ fn should_replay_publication_before_lease_loss_independent_of_worker_arrival() {
             reverse_arrival: run % 2 == 1,
             reverse_release: run == 4,
         });
-        let recorded: Image = serde_json::from_slice(&serde_json::to_vec(&image).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("replay");
+        crate::images::save_image(&path, &image);
+        let recorded = crate::images::load_image(&path);
         observations
-            .push(Campaign::replay_publication(&image, recorded.publication.unwrap()).unwrap());
+            .push(Campaign::replay_publication(&recorded, recorded.publication.unwrap()).unwrap());
     }
 
     // Assert

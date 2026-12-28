@@ -138,6 +138,8 @@ pub(crate) struct Campaign {
     images: Vec<Image>,
     /// Resurrected lease mutation locks removed after power loss.
     stale_lease_locks: usize,
+    #[cfg(feature = "failpoints")]
+    publication: Option<publication_replay::Schedule>,
     config: Config,
 }
 
@@ -183,6 +185,8 @@ impl Campaign {
             values: image.values,
             images: Vec::new(),
             stale_lease_locks: 0,
+            #[cfg(feature = "failpoints")]
+            publication: image.publication,
             config: image.config,
         }
     }
@@ -199,6 +203,12 @@ impl Campaign {
             .filesystem_for_testing(root);
         #[cfg(feature = "failpoints")]
         let builder = builder.fast_cloud_retries_for_testing();
+        #[cfg(feature = "failpoints")]
+        let builder = if self.publication.is_some() {
+            builder.compaction_concurrency(2)
+        } else {
+            builder
+        };
         builder.build().expect("open options")
     }
     fn engine(&self) -> &Engine {
@@ -235,7 +245,7 @@ impl Campaign {
             values: self.values,
             remaining: remaining.to_vec(),
             #[cfg(feature = "failpoints")]
-            publication: None,
+            publication: self.publication,
             stop,
             lease_clock_millis: self.clock.now_millis(),
             store: self.store.image(),

@@ -226,6 +226,10 @@ fn run_task(task: &CompactionPublishTask) -> MidgeResult<()> {
             mirror_control_metadata(task, &deadline)?;
             validate_task_lease(task, &deadline)?;
             verify_or_stage_outputs(task, &deadline)?;
+            cntryl_midge_core::failpoints::fail_point!(&format!(
+                "midge::compaction::output::{}",
+                task.token.cf_id
+            ));
             cntryl_midge_core::failpoints::fail_point!(
                 "slice7::after_compaction_output_durable_before_manifest_publish"
             );

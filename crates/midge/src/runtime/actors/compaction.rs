@@ -1533,6 +1533,10 @@ impl CompactionJobActor {
             let _span = job_span.clone().entered();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cntryl_midge_core::failpoints::fail_point!("midge::compaction::before_compute");
+                // Campaigns can order two disjoint families without binding a
+                // logical job to a particular worker thread.
+                cntryl_midge_core::failpoints::fail_point!(&format!("midge::compaction::arrive::{}", plan_clone.cf_id));
+                cntryl_midge_core::failpoints::fail_point!(&format!("midge::compaction::compute::{}", plan_clone.cf_id));
                 let abort_check = || worker_cancel.load(Ordering::Acquire);
                 let result = if trivial_move {
                     let mut names = plan_clone.input_files.clone(); names.sort_unstable(); Ok(names)
