@@ -9,6 +9,7 @@ use std::io::Read;
 pub mod local;
 pub mod namespace;
 pub mod remote;
+pub mod table;
 pub mod wal;
 mod wire;
 

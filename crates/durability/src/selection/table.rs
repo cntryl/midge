@@ -1,0 +1,131 @@
+//! A V6 publication proof shared by the intent and manifest. The object path
+//! is derived from the selected identity. Local reopen hashes the same handle
+//! used for queries, so a path replacement cannot race the check.
+
+use super::{invalid, wire, Fingerprint, Identity};
+use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::io::{FsError, FsPath, ReadFile, ReadFs};
+use cntryl_midge_table::sst::{
+    read_memory::ReadMemory,
+    v6::{Reader, FOOTER_SIZE, TAIL_BYTES},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const MAGIC: [u8; 8] = *b"MDGT6F11";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableId {
+    pub database: Identity,
+    pub table: Identity,
+    pub family: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedTable {
+    id: TableId,
+    length: u64,
+    digest: Fingerprint,
+}
+
+fn fingerprint(file: &dyn ReadFile, length: u64, memory: &ReadMemory) -> MidgeResult<Fingerprint> {
+    let capacity =
+        usize::try_from(length.min(TAIL_BYTES as u64)).map_err(|_| invalid("table extent"))?;
+    let _charge = memory.reserve(capacity, "V6 identity check")?;
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    while offset < length {
+        let size = (length - offset).min(TAIL_BYTES as u64);
+        let bytes = file.read_at(offset, size).map_err(FsError::into_midge)?;
+        if bytes.len() as u64 != size {
+            return Err(invalid("short selected V6 table"));
+        }
+        hash.update(&bytes);
+        offset += size;
+    }
+    Ok(hash.finalize().into())
+}
+
+impl TableId {
+    fn validate(self) -> MidgeResult<()> {
+        if self.table == [0; 16] || self.database == [0; 16] {
+            return Err(invalid("empty table or database identity"));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn name(self) -> String {
+        format!(
+            "{}-{:08x}-{}.sst",
+            hex::encode(self.database),
+            self.family,
+            hex::encode(self.table)
+        )
+    }
+
+    fn file(self, fs: &dyn ReadFs) -> MidgeResult<Box<dyn ReadFile + '_>> {
+        let name = self.name();
+        fs.open_read(&FsPath::new(&name))
+            .map_err(|e| e.into_midge_for_existing_file(&name))
+    }
+
+    /// Verify every data page, filter, fence and property before turning the
+    /// immutable file into a reference. The caller owns durability barriers.
+    ///
+    /// # Errors
+    /// Rejects missing, misidentified, inconsistent or unreadable candidates.
+    pub fn verify(self, fs: &dyn ReadFs, memory: ReadMemory) -> MidgeResult<VerifiedTable> {
+        self.validate()?;
+        let file = self.file(fs)?;
+        let length = file.len().map_err(FsError::into_midge)?;
+        if length < FOOTER_SIZE as u64 {
+            return Err(invalid("missing V6 footer"));
+        }
+        let digest = fingerprint(file.as_ref(), length, &memory)?;
+        let reader = Reader::open(file, self.table, self.family, memory)?;
+        reader.verify()?;
+        Ok(VerifiedTable {
+            id: self,
+            length,
+            digest,
+        })
+    }
+
+    /// # Errors
+    /// Rejects legacy bytes, a foreign identity, malformed references and
+    /// noncanonical fields before consulting storage.
+    pub fn decode(self, bytes: &[u8]) -> MidgeResult<VerifiedTable> {
+        self.validate()?;
+        let selected: VerifiedTable = wire::decode(MAGIC, bytes)?;
+        if selected.id != self || selected.length < FOOTER_SIZE as u64 || selected.digest == [0; 32]
+        {
+            return Err(invalid("selected V6 reference"));
+        }
+        Ok(selected)
+    }
+}
+
+impl VerifiedTable {
+    /// # Errors
+    /// Returns a wire encoding error for an unrepresentable reference.
+    pub fn encode(&self) -> MidgeResult<Vec<u8>> {
+        wire::encode(MAGIC, self)
+    }
+
+    /// # Errors
+    /// Returns an error before serving if any byte has changed since verification.
+    pub fn open_local<'a>(
+        &self,
+        fs: &'a dyn ReadFs,
+        memory: ReadMemory,
+    ) -> MidgeResult<Reader<'a>> {
+        let file = self.id.file(fs)?;
+        if file.len().map_err(FsError::into_midge)? != self.length
+            || fingerprint(file.as_ref(), self.length, &memory)? != self.digest
+        {
+            return Err(invalid("local table differs from selected content"));
+        }
+        Reader::open(file, self.id.table, self.id.family, memory)
+    }
+}
