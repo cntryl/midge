@@ -13,7 +13,9 @@ use cntryl_midge_core::io::{
 };
 use std::sync::Arc;
 
+mod cache;
 mod group;
+pub use cache::CacheJournal;
 pub use group::AppendedGroup;
 
 #[must_use]
@@ -57,8 +59,17 @@ fn create(
                         return Err(invalid("existing local selection"));
                     }
                     records.store(fs, initial)?;
-                    let file = new_file(fs, &segment_path(1))?;
-                    let mut log = SegmentWriter::start(FileWriter::new(file), initial, 1, None)?;
+                    let prefix = initial
+                        .active
+                        .ok_or_else(|| invalid("missing active prefix"))?;
+                    let previous = super::history::anchor(initial);
+                    let file = new_file(fs, &segment_path(prefix.segment))?;
+                    let mut log = SegmentWriter::start(
+                        FileWriter::new(file),
+                        initial,
+                        prefix.segment,
+                        previous,
+                    )?;
                     if Some(log.sync(durable)?) != initial.active {
                         return Err(invalid("unexpected initial WAL bytes"));
                     }
@@ -177,7 +188,7 @@ impl Journal {
             return Err(invalid("invalid initial journal"));
         }
         let (mut initial, catalog, records) = genesis.prepare()?;
-        initial.active = Some(initial_prefix(&initial)?);
+        initial.active = Some(initial_prefix(&initial, 1, None)?);
         initial.validate()?;
         let log = create(fs.as_ref(), lease.as_ref(), &initial, &records)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;

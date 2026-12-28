@@ -207,24 +207,39 @@ pub(super) fn inventory(
     visit(segment_path(active.segment), active.end)
 }
 
+pub(super) fn anchor(root: &Root) -> Option<Link> {
+    (root.retired != 0).then_some(Link {
+        segment: root.retired,
+        digest: root.anchor,
+        last_sequence: root.anchor_sequence,
+    })
+}
+
 fn walk(
     fs: &dyn ReadFs,
     root: &Root,
     pages: &[Page],
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
-    let mut previous = (root.retired != 0).then_some(Link {
-        segment: root.retired,
-        digest: root.anchor,
-        last_sequence: root.anchor_sequence,
-    });
+    walk_segments(fs, root, pages, |_, txn, row| visit(txn, row))
+}
+
+fn walk_segments(
+    fs: &dyn ReadFs,
+    root: &Root,
+    pages: &[Page],
+    mut visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    let mut previous = anchor(root);
     let mut scan = |prefix: Prefix| {
         let path = segment_path(prefix.segment);
         let file = fs
             .open_read(&path)
             .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
         let mut source = FileReader::new(file).map_err(MidgeError::Io)?;
-        let result = wal::scan(&mut source, root, prefix, previous, &mut visit)?;
+        let result = wal::scan(&mut source, root, prefix, previous, |txn, row| {
+            visit(prefix.segment, txn, row)
+        })?;
         previous = Some(result.link);
         Ok::<_, MidgeError>(result)
     };
@@ -240,6 +255,33 @@ fn walk(
         }
     }
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
+}
+
+pub(super) fn cache_suffix(
+    fs: &dyn ReadFs,
+    root: &Root,
+    remote_tip: Option<Link>,
+    catalog: &super::Catalog,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let pages = pages(fs, root)?;
+    let covered = remote_tip.map_or(0, |link| link.segment);
+    let last = walk_segments(fs, root, &pages, |segment, txn, row| {
+        if segment > covered && catalog.needs_replay(txn)? {
+            visit(txn, row)?;
+        }
+        Ok(())
+    })?;
+    let matches = anchor(root) == remote_tip
+        || Some(last.link) == remote_tip
+        || pages
+            .iter()
+            .flat_map(|page| &page.entries)
+            .any(|entry| Some(entry.summary.link) == remote_tip);
+    if !matches {
+        return Err(invalid("private WAL diverges from selected remote history"));
+    }
+    Ok(())
 }
 
 pub(super) fn verify(

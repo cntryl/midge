@@ -1,0 +1,142 @@
+//! Recover a private suffix only when the selected remote chain proves the
+//! same ancestor and the exact last overlapping segment, including its digest.
+use super::{
+    history, invalid, BlockingCloud, Catalog, ControlStore, Identity, MidgeError, MidgeResult,
+    Namespace, OperationDeadline, Root, Selected, Writer, MAX_ROOT_BYTES,
+};
+use crate::selection::{
+    digest,
+    local::{self, CacheJournal},
+    wal::Transaction,
+    Fingerprint,
+};
+use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::io::{Fs, ReadFs};
+use std::sync::Arc;
+
+impl Writer<'_> {
+    /// Bind one private cache to this writer's confirmed reservation.
+    ///
+    /// # Errors
+    /// Rejects stale owners, exhausted ranges and an already claimed cache.
+    pub fn start_cache(&mut self, fs: Arc<dyn Fs>, attempt: Identity) -> MidgeResult<CacheJournal> {
+        self.upload_plan()?;
+        if self.cache_started {
+            return Err(MidgeError::Fenced(
+                "a cache already owns this reservation".into(),
+            ));
+        }
+        let segment = self
+            .tip
+            .map_or(0, |link| link.segment)
+            .max(self.segment_floor)
+            .checked_add(1)
+            .filter(|id| *id <= self.selected.segment_limit)
+            .ok_or_else(|| MidgeError::Busy("reserve a private segment first".into()))?;
+        self.cache_started = true;
+        CacheJournal::create(
+            fs,
+            &self.selected,
+            &self.catalog,
+            attempt,
+            self.tip,
+            segment,
+            self.sequence_floor,
+        )
+    }
+}
+
+fn ancestor(io: &BlockingCloud<'_>, current: &Root, expected: Fingerprint) -> MidgeResult<Root> {
+    let mut root = current.clone();
+    // Bound the number of historical references checked on a damaged cache.
+    for _ in 0..=1024 {
+        if root.identity()? == expected {
+            return Ok(root);
+        }
+        if root.generation == 1 {
+            break;
+        }
+        let key = Selected::key(root.predecessor);
+        let bytes = io
+            .get_bounded(&key, MAX_ROOT_BYTES as u64)?
+            .ok_or_else(|| invalid("missing cache ancestor"))?;
+        if digest(&bytes) != root.predecessor {
+            return Err(invalid("cache predecessor digest mismatch"));
+        }
+        let previous = Root::decode(&bytes, current.database)?;
+        root.validate_after(&previous)?;
+        root = previous;
+    }
+    Err(invalid("unproven remote cache ancestor"))
+}
+
+fn validate_cache(io: &BlockingCloud<'_>, cache: &Root, remote: &Root) -> MidgeResult<()> {
+    let base = ancestor(
+        io,
+        remote,
+        cache
+            .remote_ancestor
+            .ok_or_else(|| invalid("missing cache ancestor"))?,
+    )?;
+    if base.owner != cache.owner
+        || base.epoch != cache.epoch
+        || base.sequence_limit != cache.sequence_limit
+        || base.segment_limit != cache.segment_limit
+    {
+        return Err(invalid("cache reservation disagrees with its ancestor"));
+    }
+    let catalog = Catalog::read_cloud(io, &base)?;
+    let tip = history::walk(io, &base, &catalog, |_, _| Ok(()))?;
+    if tip != crate::selection::history::anchor(cache) {
+        return Err(invalid("cache anchor disagrees with the selected ancestor"));
+    }
+    Ok(())
+}
+
+impl ControlStore {
+    /// Read the selected cloud history and the exact unpublished local suffix.
+    /// A caller must hold the private cache stable and discard staged rows on
+    /// any failure. This read does not acquire or transfer writer authority.
+    ///
+    /// # Errors
+    /// Refuses foreign caches, ownership changes, divergent chains and damage.
+    pub fn replay_with_cache(
+        &self,
+        fs: &dyn ReadFs,
+        deadline: &OperationDeadline,
+        mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<Root> {
+        if !Namespace::read_local(fs)?.is_some_and(|ns| ns.matches_local(self.database, true)) {
+            return Err(invalid("foreign private cache"));
+        }
+        let cache = local::read(fs, self.database)?;
+        let (control, version, snapshot) = self.recover(deadline)?;
+        if control.epoch != cache.epoch || control.owner != cache.owner || control.handoff.is_some()
+        {
+            return Err(MidgeError::Fenced(
+                "private cache belongs to a different writer".into(),
+            ));
+        }
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        validate_cache(&io, &cache, &snapshot.root)?;
+        Catalog::read(fs, &cache)?;
+        let suffix = |visit: &mut dyn FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>| {
+            crate::selection::history::cache_suffix(
+                fs,
+                &cache,
+                snapshot.tip,
+                &snapshot.catalog,
+                visit,
+            )
+        };
+        suffix(&mut |_, _| Ok(()))?;
+        history::walk(&io, &snapshot.root, &snapshot.catalog, &mut visit)?;
+        suffix(&mut visit)?;
+        if self.load(&io)? != (control, version) || local::read(fs, self.database)? != cache {
+            return Err(MidgeError::Fenced(
+                "selection changed during cache recovery".into(),
+            ));
+        }
+        Ok(snapshot.root)
+    }
+}

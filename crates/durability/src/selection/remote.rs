@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod backup;
+mod cache;
 mod handoff;
 mod publication;
 mod uploads;
@@ -139,6 +140,7 @@ pub struct Writer<'a> {
     tip: Option<Link>,
     sequence_floor: u64,
     segment_floor: u64,
+    cache_started: bool,
     valid_until: Instant,
     fenced: bool,
 }
@@ -364,6 +366,7 @@ impl ControlStore {
             current,
             version,
             tip: snapshot.tip,
+            cache_started: false,
             sequence_floor: if takeover {
                 snapshot.root.sequence_limit
             } else {

@@ -239,7 +239,7 @@ impl Root {
             || self.retired == previous.retired && self.anchor_sequence != previous.anchor_sequence
             || (self.retired == previous.retired && self.anchor != previous.anchor)
             || self.active.is_some() != previous.active.is_some()
-            || self.remote_ancestor.is_some() != previous.remote_ancestor.is_some()
+            || self.remote_ancestor != previous.remote_ancestor
         {
             return Err(invalid("stale or divergent predecessor"));
         }

@@ -176,6 +176,27 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
 }
 
 impl Catalog {
+    pub(super) fn cache_metadata(&self, root: &mut Root) -> MidgeResult<(Self, Encoded)> {
+        let mut catalog = Self {
+            live: Manifest {
+                database: root.database,
+                edit: root.publication,
+                next_family: self.live.next_family,
+                names: self.live.names.clone(),
+                frontiers: self.live.frontiers.clone(),
+                tables: BTreeMap::new(),
+                retired: BTreeMap::new(),
+            },
+            intents: Intents {
+                database: root.database,
+                edit: root.publication,
+                pending: BTreeMap::new(),
+            },
+        };
+        let bodies = catalog.prepare(self, root)?;
+        Ok((catalog, bodies))
+    }
+
     fn encode(&self) -> MidgeResult<Encoded> {
         let manifest = wire::encode_bounded(MANIFEST, &self.live, LIMIT)?;
         let intents = wire::encode_bounded(INTENTS, &self.intents, LIMIT - manifest.len())?;

@@ -171,12 +171,16 @@ struct Progress {
     limit: u64,
 }
 
-pub(super) fn initial_prefix(root: &Root) -> MidgeResult<Prefix> {
+pub(super) fn initial_prefix(
+    root: &Root,
+    segment: u64,
+    previous: Option<Link>,
+) -> MidgeResult<Prefix> {
     let mut bytes = Vec::new();
-    let header = Header::new(root, 1, None);
+    let header = Header::new(root, segment, previous);
     crate::wal::frame::append_frame(&mut bytes, &header.encode())?;
     Ok(Prefix {
-        segment: 1,
+        segment,
         end: bytes.len() as u64,
         digest: super::digest(&bytes),
     })

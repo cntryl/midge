@@ -224,11 +224,7 @@ fn verify_pages(
     pages: &[Page],
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
-    let mut previous = (root.retired != 0).then_some(Link {
-        segment: root.retired,
-        digest: root.anchor,
-        last_sequence: root.anchor_sequence,
-    });
+    let mut previous = super::anchor(root);
     for entry in pages.iter().flat_map(|page| &page.entries) {
         let link = entry.summary.link;
         let prefix = Prefix {
