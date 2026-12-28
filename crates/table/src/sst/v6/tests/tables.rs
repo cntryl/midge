@@ -235,6 +235,67 @@ fn should_refuse_an_incorrect_fence_even_if_the_frame_checksum_matches() {
 }
 
 #[test]
+fn should_write_the_same_v6_bytes_when_sorted_rows_arrive_one_at_a_time() {
+    // Arrange
+    let mut rows: Vec<_> = (0..4096_u32)
+        .map(|i| point(&i.to_be_bytes(), 4, 42))
+        .collect();
+    rows.insert(5, rows[5].clone());
+    let ranges = [RangeTombstone::new(vec![0], vec![255], 5)];
+    let expected = table(rows.clone(), &ranges);
+    let builder = Builder {
+        table: [1; 16],
+        family: 4,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let pool = ResourceBudget::new(2 * 1024 * 1024);
+    let mut bytes = vec![];
+    let mut writer = builder.stream(&mut bytes, pool.clone()).unwrap();
+
+    // Act
+    for row in rows {
+        writer.push(row).unwrap();
+    }
+    let emitted = writer.bytes_written();
+    let footer = writer.finish(&ranges).unwrap();
+
+    // Assert
+    assert!(emitted > 4 * 1024 * 1024);
+    assert_eq!(footer.length, bytes.len() as u64);
+    assert_eq!(expected.bytes.as_ref(), bytes);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn should_disallow_finishing_after_a_conflicting_row_or_exhausted_budget() {
+    for (budget, value) in [(1024 * 1024, 1), (4096, 42)] {
+        // Arrange
+        let builder = Builder {
+            table: [1; 16],
+            family: 4,
+            page_bytes: 4096,
+            compression: CompressionPolicy::None,
+        };
+        let pool = ResourceBudget::new(budget);
+        let mut bytes = vec![];
+        let mut writer = builder.stream(&mut bytes, pool.clone()).unwrap();
+
+        // Act
+        let result = writer
+            .push(point(b"k", 7, 42))
+            .and_then(|()| writer.push(point(b"k", 7, value)));
+        let finish = writer.finish(&[]);
+
+        // Assert
+        assert!(result.is_err());
+        assert!(finish.is_err());
+        assert!(bytes.is_empty());
+        assert_eq!(pool.used(), 0);
+    }
+}
+
+#[test]
 fn should_stream_physical_versions_within_compaction_memory_across_partition_boundaries() {
     // Arrange
     let mut rows = (0..4096_u32)
