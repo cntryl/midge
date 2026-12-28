@@ -7,9 +7,11 @@ use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaderStore
 use cntryl_midge_durability::selection::{
     local::{self, Catalog, Journal, TableFactory},
     namespace::{Namespace, Roles},
+    wal::Transaction,
     Genesis, Identity,
 };
-use cntryl_midge_table::sst::SstFactory;
+use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
+use cntryl_midge_table::{memtable::SkipListMemtable, sst::SstFactory};
 use std::sync::Arc;
 
 const DB: Identity = [1; 16];
@@ -41,21 +43,95 @@ fn flush(
     through: u64,
 ) -> MidgeResult<String> {
     let factory = TableFactory::new(journal, 0, 4096, CompressionPolicy::None)?;
-    let mut writer = factory.create_for_compaction(pool.clone())?;
-    let name = writer.output_name().unwrap();
+    let source = SkipListMemtable::new();
     if through == 5 {
-        writer.add_sorted_with_meta(b"a", Some(b"old"), 2, EntryType::Put, None)?;
-        writer.add_sorted_with_meta(b"b", Some(b"hidden"), 3, EntryType::Put, None)?;
+        source.put_with_seq(b"a".to_vec(), b"old".to_vec(), 2, None)?;
+        source.put_with_seq(b"b".to_vec(), b"hidden".to_vec(), 3, None)?;
     } else {
-        writer.add_sorted_with_meta(b"a", Some(b"new"), 6, EntryType::Put, Some(100))?;
-        writer.add_range_tombstone(b"b", b"c", 7)?;
-        writer.add_sorted_with_meta(b"c", Some(b"live"), 8, EntryType::Put, None)?;
+        source.put_with_seq(b"a".to_vec(), b"new".to_vec(), 6, Some(100))?;
+        source.delete_range_with_seq(b"b", b"c", 7)?;
+        source.put_with_seq(b"c".to_vec(), b"live".to_vec(), 8, None)?;
     }
-    writer.finish_to_path(Path::new(&name))?;
-    let output = factory.verify_output(&name, pool.clone())?;
-    journal.prepare_flush([id; 16], through, vec![output])?;
+    let output = factory.flush(&source, through, pool)?;
+    let name = output.id().name();
+    journal.prepare_flush([id; 16], output)?;
     journal.commit_intent([id; 16], [id + 1; 16])?;
     Ok(name)
+}
+
+#[test]
+fn should_recover_shadowed_rows_from_a_frozen_flush_after_wal_retirement() -> MidgeResult<()> {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let device = CrashDevice::new();
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let mut journal = start(fs.clone())?;
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let txn = Transaction {
+        id: 1,
+        family: 0,
+        begin: 1,
+        commit: 5,
+    };
+    let put = |seq, value: &'static [u8], expiration| TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Put,
+        key: bytes::Bytes::from_static(b"key"),
+        value: Some(bytes::Bytes::from_static(value)),
+        seq,
+        expiration,
+        range_end: None,
+    };
+    let deletion = TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::DeleteRange,
+        key: bytes::Bytes::from_static(b"a"),
+        value: None,
+        seq: 4,
+        expiration: None,
+        range_end: Some(bytes::Bytes::from_static(b"z")),
+    };
+    journal.append(
+        txn,
+        [Ok([
+            put(2, b"old", None),
+            put(3, b"new", Some(100)),
+            deletion,
+        ])],
+    )?;
+    journal.rotate([5; 16])?;
+    let frozen = local::recover_memtables(fs.as_ref(), DB, &memory)?;
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let flush = factory.flush(&frozen.memtables[&0], txn.commit, &memory)?;
+
+    // Act
+    journal.prepare_flush([6; 16], flush)?;
+    journal.commit_intent([6; 16], [7; 16])?;
+    let retired = journal.retire_covered([8; 16])?;
+    drop(journal);
+    drop(frozen);
+    device.power_loss_with(|d| d.options - 1);
+    let restarted = device.fs();
+    let recovered = local::recover_memtables(&restarted, DB, &memory)?;
+    let catalog = Catalog::read(&restarted, &recovered.root)?;
+    let (_, table) = catalog.tables().next().unwrap();
+    let reader = table.open_local(&restarted, memory.clone().into())?;
+
+    // Assert
+    assert_eq!(retired, 1);
+    assert!(recovered.memtables.is_empty());
+    assert!(
+        matches!(reader.get(b"key", 2, 100)?, KeyState::Value(v, 2, None, _) if v.as_ref() == b"old")
+    );
+    assert!(
+        matches!(reader.get(b"key", 3, 99)?, KeyState::Value(v, 3, Some(100), _) if v.as_ref() == b"new")
+    );
+    assert_eq!(reader.get(b"key", 3, 100)?, KeyState::Tombstone(3));
+    assert_eq!(reader.get(b"key", 5, 99)?, KeyState::Tombstone(4));
+    drop(reader);
+    assert_eq!(memory.used(), 0);
+    Ok(())
 }
 
 #[test]

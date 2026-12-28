@@ -1,37 +1,24 @@
 //! Changes to family frontiers and table membership are single control edits.
-use super::{
-    history, invalid, BlockingCloud, Catalog, Identity, MidgeResult, OperationDeadline, Writer,
-};
-use crate::selection::table::VerifiedTable;
+use super::{history, BlockingCloud, Catalog, Identity, MidgeResult, OperationDeadline, Writer};
+use crate::selection::table::{FrozenFlush, VerifiedTable};
 
 impl Writer<'_> {
     /// Bind a flush of the caller's complete frozen family through this cut.
     ///
     /// # Errors
-    /// Rejects split transactions, foreign outputs, stale selections and failed I/O.
+    /// Rejects missing rows, split transactions, stale selections and failed I/O.
     pub fn prepare_flush(
         &mut self,
         id: Identity,
-        through: u64,
-        outputs: Vec<VerifiedTable>,
+        flush: FrozenFlush<'_>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
         self.check()?;
-        let family = outputs
-            .first()
-            .ok_or_else(|| invalid("missing flush output"))?
-            .id()
-            .family;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
-        history::walk(&io, &self.selected, &self.catalog, |txn, _| {
-            if txn.family == family && txn.begin <= through && txn.commit > through {
-                return Err(invalid("flush splits selected transaction"));
-            }
-            Ok(())
+        history::walk(&io, &self.selected, &self.catalog, |txn, row| {
+            flush.check(&self.catalog, txn, &row)
         })?;
-        self.edit_catalog(id, deadline, |catalog| {
-            catalog.stage(id, vec![], 0, Some(through), outputs)
-        })
+        self.edit_catalog(id, deadline, |catalog| flush.stage(catalog, id))
     }
 
     /// # Errors

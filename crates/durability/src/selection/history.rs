@@ -144,20 +144,14 @@ pub(super) fn check_extent(fs: &dyn ReadFs, root: &Root) -> MidgeResult<()> {
     pages(fs, root).map(drop)
 }
 
-pub(super) fn check_boundary(
+pub(super) fn check_flush(
     fs: &dyn ReadFs,
     root: &Root,
-    family: u32,
-    through: u64,
+    catalog: &super::Catalog,
+    flush: &super::table::FrozenFlush<'_>,
 ) -> MidgeResult<()> {
     let chain = pages(fs, root)?;
-    walk(fs, root, &chain, |txn, _| {
-        if txn.family == family && txn.begin <= through && txn.commit > through {
-            return Err(invalid("flush splits selected transaction"));
-        }
-        Ok(())
-    })
-    .map(drop)
+    walk(fs, root, &chain, |txn, row| flush.check(catalog, txn, &row)).map(drop)
 }
 
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {

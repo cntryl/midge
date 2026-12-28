@@ -209,6 +209,19 @@ impl Reader<'_> {
     /// # Errors
     /// Fails on incomplete coverage, content disagreement or any read error.
     pub fn verify(&self) -> MidgeResult<()> {
+        self.verify_with(|_, _| Ok(()), |_| Ok(()))
+    }
+
+    /// Observe raw entries during the checked publication walk. A visitor's
+    /// results are usable only after the entire verification succeeds.
+    ///
+    /// # Errors
+    /// Propagates structural, integrity, I/O and visitor failures.
+    pub fn verify_with(
+        &self,
+        mut point: impl FnMut(&[u8], &KeyState) -> MidgeResult<()>,
+        mut range: impl FnMut(&RangeTombstone) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
         let mut proof = Proof::default();
         if let Some(handle) = self.footer.points {
             self.walk_points(
@@ -217,7 +230,7 @@ impl Reader<'_> {
                 None,
                 &mut PointWalk {
                     reverse: false,
-                    visit: &mut |_, _| Ok(true),
+                    visit: &mut |key, state| point(key, &state).map(|()| true),
                     proof: Some(&mut proof),
                 },
             )?;
@@ -229,7 +242,7 @@ impl Reader<'_> {
                 None,
                 &mut RangeWalk {
                     reverse: false,
-                    visit: &mut |_| Ok(true),
+                    visit: &mut |row| range(row).map(|()| true),
                     proof: Some(&mut proof),
                 },
                 &mut Bounds::default(),

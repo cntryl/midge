@@ -2,10 +2,11 @@
 //! catalog throughout the merge. A worker cannot advance a frontier or
 //! replace the inputs by writing an SST.
 use super::{invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, MidgeError, MidgeResult};
-use crate::selection::table::{TableId, VerifiedTable};
+use crate::selection::table::{FrozenFlush, TableId, VerifiedTable};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{open_persistent_handle, OpenOptions};
+use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{DynSstWriter, SstFactory, SstReaderExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +67,33 @@ impl<'a> TableFactory<'a> {
             return Err(invalid("foreign V6 filename"));
         }
         Ok(id)
+    }
+
+    /// Stream the complete frozen family into a new V6 table and verify
+    /// the physical output against the source before preparing its intent.
+    ///
+    /// # Errors
+    /// Rejects inconsistent coverage, invalid inputs and insufficient memory.
+    pub fn flush<'s>(
+        &self,
+        source: &'s SkipListMemtable,
+        through: u64,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<FrozenFlush<'s>> {
+        let mut writer = self.create_for_compaction(budget.clone())?;
+        let name = writer
+            .output_name()
+            .ok_or_else(|| invalid("missing V6 output ID"))?;
+        source.visit_frozen_versions(budget, |key, value, seq, expiration, op| {
+            writer.add_sorted_with_meta(key, value, seq, entry_type_of(op), expiration)
+        })?;
+        source.visit_frozen_ranges(|range| {
+            writer.add_range_tombstone(&range.start, &range.end, range.seq)
+        })?;
+        let path = Path::new(&name);
+        writer.finish_to_path(path)?;
+        self.identity(path)?
+            .verify_flush(self.fs.as_ref(), source, through, budget)
     }
 
     /// Validate the entire finished file before it can enter the intent set.

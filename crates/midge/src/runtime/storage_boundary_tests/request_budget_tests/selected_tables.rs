@@ -6,12 +6,15 @@ use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_durability::selection::table::TableId;
 use cntryl_midge_durability::selection::{
     remote::ControlStore,
-    table::VerifiedTable,
+    table::FrozenFlush,
     wal::{SegmentWriter, Transaction},
     Genesis,
 };
 use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
-use cntryl_midge_table::sst::v6::{Builder, Point};
+use cntryl_midge_table::{
+    memtable::SkipListMemtable,
+    sst::v6::{Builder, Point},
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,12 +90,11 @@ fn should_rebind_selected_v6_tables_when_restoring_to_a_new_cloud_namespace() {
     let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
     let memory = ResourceBudget::new(4 * 1024 * 1024);
     let mut writer = source.initialize([3; 16], genesis, &deadline).unwrap();
-    let table = remote_output(&fixture, cloud(&fixture), &deadline, 5);
+    let source_rows = frozen_rows();
+    let table = remote_flush(&fixture, cloud(&fixture), &deadline, &source_rows, 3);
     let key = table.id().remote_key();
     let path = fixture.dialect.path(&key);
-    writer
-        .prepare_flush([6; 16], 3, vec![table], &deadline)
-        .unwrap();
+    writer.prepare_flush([6; 16], table, &deadline).unwrap();
     writer.commit_intent([6; 16], [7; 16], &deadline).unwrap();
     source
         .backup(&archive, [8; 16], &memory, &deadline)
@@ -152,10 +154,9 @@ fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transactio
         .unwrap()
         .stage(&bytes, prefix, None, &deadline)
         .unwrap();
-    let table = remote_output(&fixture, cloud, &deadline, 5);
-    writer
-        .prepare_flush([6; 16], 4, vec![table], &deadline)
-        .unwrap();
+    let source_rows = frozen_rows();
+    let table = remote_flush(&fixture, cloud, &deadline, &source_rows, 4);
+    writer.prepare_flush([6; 16], table, &deadline).unwrap();
 
     // Act
     let pending = writer.publish_wal([7; 16], &staged, &deadline);
@@ -206,18 +207,22 @@ fn should_read_the_compacted_cloud_table_when_the_wal_has_retired() {
         .stage(&bytes, prefix, None, &deadline)
         .unwrap();
     writer.publish_wal([4; 16], &staged, &deadline).unwrap();
-    let output = remote_output(&fixture, cloud.clone(), &deadline, 5);
+    let source_rows = frozen_rows();
+    let output = remote_flush(&fixture, cloud.clone(), &deadline, &source_rows, 3);
+    let split = remote_flush(&fixture, cloud.clone(), &deadline, &source_rows, 2);
 
     // Act
-    assert!(writer
-        .prepare_flush([6; 16], 2, vec![output.clone()], &deadline)
-        .is_err());
-    writer
-        .prepare_flush([7; 16], 3, vec![output], &deadline)
-        .unwrap();
+    assert!(writer.prepare_flush([6; 16], split, &deadline).is_err());
+    writer.prepare_flush([7; 16], output, &deadline).unwrap();
     assert_eq!(writer.retire_covered([8; 16], &deadline).unwrap(), 0);
     writer.commit_intent([7; 16], [9; 16], &deadline).unwrap();
-    let next = remote_output(&fixture, cloud.clone(), &deadline, 10);
+    let (id, local) = remote_candidate(&fixture, 10);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let next = id
+        .verify(local.as_ref(), memory.clone().into())
+        .unwrap()
+        .bind_remote(local, cloud.clone(), &deadline, &memory.into())
+        .unwrap();
     writer
         .prepare_compaction([11; 16], vec![[5; 16]], 1, vec![next], &deadline)
         .unwrap();
@@ -250,12 +255,30 @@ fn should_read_the_compacted_cloud_table_when_the_wal_has_retired() {
     );
 }
 
-fn remote_output(
+fn frozen_rows() -> SkipListMemtable {
+    let source = SkipListMemtable::new();
+    source
+        .put_with_seq(b"k".to_vec(), b"v".to_vec(), 2, None)
+        .unwrap();
+    source
+}
+
+fn remote_flush<'a>(
     fixture: &Fixture,
     cloud: Arc<CloudStorage>,
     deadline: &OperationDeadline,
-    id: u8,
-) -> VerifiedTable {
+    source: &'a SkipListMemtable,
+    through: u64,
+) -> FrozenFlush<'a> {
+    let (id, local) = remote_candidate(fixture, 5);
+    let memory = ResourceBudget::new(1024 * 1024);
+    id.verify_flush(local.as_ref(), source, through, &memory)
+        .unwrap()
+        .bind_remote(local, cloud, deadline, &memory)
+        .unwrap()
+}
+
+fn remote_candidate(fixture: &Fixture, id: u8) -> (TableId, Arc<dyn Fs>) {
     let table = TableId {
         database: ID.database,
         family: 0,
@@ -268,13 +291,7 @@ fn remote_output(
         sequence: 2,
         expiration: None,
     };
-    let local = stage_table(fixture, table, std::iter::once(row));
-    let memory = ResourceBudget::new(1024 * 1024);
-    table
-        .verify(local.as_ref(), memory.clone().into())
-        .unwrap()
-        .bind_remote(local, cloud, deadline, &memory.into())
-        .unwrap()
+    (table, stage_table(fixture, table, std::iter::once(row)))
 }
 
 #[test]

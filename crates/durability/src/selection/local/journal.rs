@@ -5,7 +5,7 @@ use super::{
     MidgeError, MidgeResult, Namespace, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
 };
 use super::{Catalog, Genesis};
-use crate::selection::table::VerifiedTable;
+use crate::selection::table::{FrozenFlush, VerifiedTable};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
 use cntryl_midge_core::io::{
@@ -426,27 +426,14 @@ impl Journal {
         self.edit_catalog(publication, |catalog| catalog.drop_family(id))
     }
 
-    /// Prepare the verified outputs of a complete frozen family. The caller
-    /// owns the freeze and must include all updates through the supplied cut.
+    /// Prepare the exact verified output of a complete frozen family.
     ///
     /// # Errors
-    /// Rejects a cut through a transaction or inconsistent output evidence.
-    pub fn prepare_flush(
-        &mut self,
-        id: Identity,
-        through: u64,
-        outputs: Vec<VerifiedTable>,
-    ) -> MidgeResult<()> {
+    /// Rejects incomplete WAL coverage, split transactions and inconsistent output.
+    pub fn prepare_flush(&mut self, id: Identity, flush: FrozenFlush<'_>) -> MidgeResult<()> {
         let candidate = self.proposal(id)?;
-        let family = outputs
-            .first()
-            .ok_or_else(|| invalid("missing flush output"))?
-            .id()
-            .family;
-        super::history::check_boundary(self.selector.fs.as_ref(), &candidate, family, through)?;
-        self.edit_catalog(id, |catalog| {
-            catalog.stage(id, Vec::new(), 0, Some(through), outputs)
-        })
+        super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
+        self.edit_catalog(id, |catalog| flush.stage(catalog, id))
     }
 
     /// # Errors

@@ -1,0 +1,215 @@
+//! A flush must prove the exact frozen rows, including shadowed versions.
+//! The journal also checks the selected WAL before advancing a family cut.
+use super::{invalid, Fingerprint, Identity, MidgeResult, ReadFs, TableId, VerifiedTable};
+use crate::selection::{wal::Transaction, Catalog};
+use crate::wal::{encoding::TxnBatchRecord, types::WalOpRole};
+use cntryl_midge_core::common::{
+    resource_budget::{ResourceBudget, ResourceReservation},
+    OperationDeadline,
+};
+use cntryl_midge_core::io::Fs;
+use cntryl_midge_core::types::{KeyState, RangeTombstone, VersionContent};
+use cntryl_midge_storage::cloud::CloudStorage;
+use cntryl_midge_table::memtable::SkipListMemtable;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+/// This proof is deliberately in-memory. A decoded manifest entry alone
+/// cannot authorize a new flush. The owner keeps its memtable frozen until
+/// the publication attempt ends.
+pub struct FrozenFlush<'a> {
+    table: VerifiedTable,
+    through: u64,
+    source: &'a SkipListMemtable,
+    points: Fingerprint,
+    budget: ResourceBudget,
+    ranges: Vec<RangeTombstone>,
+    _charge: ResourceReservation,
+}
+
+fn point(hash: &mut Sha256, key: &[u8], seq: u64, value: Option<&[u8]>, expiry: Option<u64>) {
+    hash.update(seq.to_le_bytes());
+    hash.update((key.len() as u64).to_le_bytes());
+    hash.update(key);
+    hash.update([u8::from(value.is_some()), u8::from(expiry.is_some())]);
+    hash.update(expiry.unwrap_or(0).to_le_bytes());
+    let data = value.unwrap_or_default();
+    hash.update((data.len() as u64).to_le_bytes());
+    hash.update(data);
+}
+
+fn frozen_points(source: &SkipListMemtable, budget: &ResourceBudget) -> MidgeResult<Fingerprint> {
+    let mut hash = Sha256::new();
+    source.visit_frozen_versions(budget, |key, value, seq, expiry, _| {
+        point(&mut hash, key, seq, value, expiry);
+        Ok(())
+    })?;
+    Ok(hash.finalize().into())
+}
+
+fn compare_range(a: &RangeTombstone, start: &[u8], seq: u64, end: &[u8]) -> Ordering {
+    a.start
+        .as_slice()
+        .cmp(start)
+        .then_with(|| seq.cmp(&a.seq))
+        .then_with(|| a.end.as_slice().cmp(end))
+}
+
+fn frozen_ranges(
+    source: &SkipListMemtable,
+    budget: &ResourceBudget,
+) -> MidgeResult<(Vec<RangeTombstone>, ResourceReservation)> {
+    let mut ranges = Vec::new();
+    let mut charge = budget.reserve(0, "frozen flush ranges")?;
+    source.visit_frozen_ranges(|range| {
+        let bytes = std::mem::size_of::<RangeTombstone>()
+            .saturating_mul(2)
+            .saturating_add(range.start.len())
+            .saturating_add(range.end.len());
+        charge.resize(charge.bytes().saturating_add(bytes), "frozen flush ranges")?;
+        ranges.push(range.clone());
+        Ok(())
+    })?;
+    ranges.sort_unstable_by(|a, b| compare_range(a, &b.start, b.seq, &b.end));
+    Ok((ranges, charge))
+}
+
+impl TableId {
+    /// Prove the output against a complete immutable family in one checked
+    /// table walk. The source and writer use the same sorted version order.
+    ///
+    /// # Errors
+    /// Rejects missing or extra rows, changed metadata, a cut before the
+    /// newest row, invalid files and exhausted memory.
+    pub fn verify_flush<'a>(
+        self,
+        fs: &dyn ReadFs,
+        source: &'a SkipListMemtable,
+        through: u64,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<FrozenFlush<'a>> {
+        let expected = frozen_points(source, budget)?;
+        let (ranges, charge) = frozen_ranges(source, budget)?;
+        let mut remaining = ranges.iter();
+        let mut actual = Sha256::new();
+        let table = self.verify_with(fs, budget.clone().into(), |reader| {
+            reader.verify_with(
+                |key, state| {
+                    let seq = match state {
+                        KeyState::Tombstone(seq) | KeyState::Value(_, seq, ..) => *seq,
+                        KeyState::Absent => return Err(invalid("absent flush row")),
+                    };
+                    let content = VersionContent::from_state(state)
+                        .ok_or_else(|| invalid("absent flush row"))?;
+                    point(&mut actual, key, seq, content.value, content.expiration);
+                    Ok(())
+                },
+                |range| {
+                    if remaining.next() != Some(range) {
+                        return Err(invalid("flush range differs from frozen source"));
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        if expected != Fingerprint::from(actual.finalize())
+            || remaining.next().is_some()
+            || table.max_sequence > through
+        {
+            return Err(invalid("flush differs from frozen source or cut"));
+        }
+        Ok(FrozenFlush {
+            table,
+            through,
+            source,
+            points: expected,
+            budget: budget.clone(),
+            ranges,
+            _charge: charge,
+        })
+    }
+}
+
+impl FrozenFlush<'_> {
+    #[must_use]
+    pub fn id(&self) -> TableId {
+        self.table.id()
+    }
+
+    /// Bind this exact checked output to the immutable uploaded generation.
+    ///
+    /// # Errors
+    /// Rejects a changed object or an unproven provider identity.
+    pub fn bind_remote(
+        mut self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<Self> {
+        self.table = self
+            .table
+            .bind_remote(local, cloud, deadline, &budget.clone().into())?;
+        Ok(self)
+    }
+
+    pub(in crate::selection) fn check(
+        &self,
+        catalog: &Catalog,
+        txn: Transaction,
+        row: &TxnBatchRecord,
+    ) -> MidgeResult<()> {
+        if txn.family != self.table.id.family
+            || txn.begin > self.through
+            || !catalog.needs_replay(txn)?
+        {
+            return Ok(());
+        }
+        if txn.commit > self.through {
+            return Err(invalid("flush splits selected transaction"));
+        }
+        let covered = match row.op.role() {
+            WalOpRole::ValueWrite => matches!(
+                self.source.get_raw_key_state_at(&row.key, row.seq),
+                KeyState::Value(value, seq, expiry, _) if seq == row.seq
+                    && row.value.as_ref() == Some(&value) && expiry == row.expiration
+            ),
+            WalOpRole::PointDelete => matches!(
+                self.source.get_raw_key_state_at(&row.key, row.seq),
+                KeyState::Tombstone(seq) if seq == row.seq
+            ),
+            WalOpRole::RangeDelete => row.range_end.as_ref().is_some_and(|end| {
+                self.ranges
+                    .binary_search_by(|range| compare_range(range, &row.key, row.seq, end))
+                    .is_ok()
+            }),
+            _ => false,
+        };
+        if !covered {
+            return Err(invalid("frozen flush omits a selected WAL row"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::selection) fn stage(
+        self,
+        catalog: &mut Catalog,
+        id: Identity,
+    ) -> MidgeResult<()> {
+        // A shared memtable reference permits interior mutation. Recheck after
+        // WAL membership so a late insert cannot stand in for a missing row.
+        if frozen_points(self.source, &self.budget)? != self.points {
+            return Err(invalid("frozen points changed during flush"));
+        }
+        let mut count = 0;
+        self.source.visit_frozen_ranges(|_| {
+            count += 1;
+            Ok(())
+        })?;
+        if count != self.ranges.len() {
+            return Err(invalid("frozen ranges changed during flush"));
+        }
+        catalog.stage(id, vec![], 0, Some(self.through), vec![self.table])
+    }
+}

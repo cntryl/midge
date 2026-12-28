@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: [u8; 8] = *b"MDGT6F11";
 
+mod flush;
 mod remote;
+pub use flush::FrozenFlush;
 pub use remote::RemoteView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,15 @@ impl TableId {
     /// # Errors
     /// Rejects missing, misidentified, inconsistent or unreadable candidates.
     pub fn verify(self, fs: &dyn ReadFs, memory: ReadMemory) -> MidgeResult<VerifiedTable> {
+        self.verify_with(fs, memory, Reader::verify)
+    }
+
+    fn verify_with<'a>(
+        self,
+        fs: &'a dyn ReadFs,
+        memory: ReadMemory,
+        check: impl FnOnce(&Reader<'a>) -> MidgeResult<()>,
+    ) -> MidgeResult<VerifiedTable> {
         self.validate()?;
         let file = self.file(fs)?;
         let length = file.len().map_err(FsError::into_midge)?;
@@ -90,7 +101,7 @@ impl TableId {
         }
         let digest = fingerprint(file.as_ref(), length, &memory)?;
         let reader = Reader::open(file, self.table, self.family, memory)?;
-        reader.verify()?;
+        check(&reader)?;
         Ok(VerifiedTable {
             id: self,
             length,

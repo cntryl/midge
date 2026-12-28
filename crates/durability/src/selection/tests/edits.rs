@@ -13,9 +13,12 @@ use cntryl_midge_core::{
     io::{Fs, FsPath, OpenMode, OpenOptions},
     types::EntryType,
 };
-use cntryl_midge_table::sst::v6::{Builder, Point};
+use cntryl_midge_table::{
+    memtable::SkipListMemtable,
+    sst::v6::{Builder, Point},
+};
 
-fn candidate(device: &CrashDevice, table: Identity) -> VerifiedTable {
+fn write_candidate(device: &CrashDevice, table: Identity) -> TableId {
     let id = TableId {
         database: DATABASE,
         table,
@@ -53,15 +56,31 @@ fn candidate(device: &CrashDevice, table: Identity) -> VerifiedTable {
         )
         .unwrap();
     file.write_at(0, bytes.into()).unwrap();
-    id.verify(&fs, ResourceBudget::new(512 * 1024).into())
+    id
+}
+
+fn candidate(device: &CrashDevice, table: Identity) -> VerifiedTable {
+    write_candidate(device, table)
+        .verify(&device.fs(), ResourceBudget::new(512 * 1024).into())
         .unwrap()
+}
+
+fn frozen() -> SkipListMemtable {
+    let source = SkipListMemtable::new();
+    source
+        .put_with_seq(b"key".to_vec(), vec![], 2, Some(123))
+        .unwrap();
+    source
 }
 
 fn pending(device: &CrashDevice) -> local::Journal {
     let mut log = journal(device);
     log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
-    log.prepare_flush([10; 16], 3, vec![candidate(device, [11; 16])])
+    let source = frozen();
+    let flush = write_candidate(device, [11; 16])
+        .verify_flush(&device.fs(), &source, 3, &ResourceBudget::new(512 * 1024))
         .unwrap();
+    log.prepare_flush([10; 16], flush).unwrap();
     log
 }
 
@@ -316,6 +335,60 @@ fn should_keep_restore_unopenable_when_a_selected_object_sync_fails() {
 }
 
 #[test]
+fn should_reject_a_table_that_omits_a_frozen_version_or_range() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let source = frozen();
+    let id = write_candidate(&device, [11; 16]);
+    let budget = ResourceBudget::new(512 * 1024);
+    let before = log.sync_group([8; 16]).unwrap().clone();
+
+    // Act
+    source
+        .put_with_seq(b"key".to_vec(), b"other".to_vec(), 1, Some(123))
+        .unwrap();
+    let missing_version = id.verify_flush(&device.fs(), &source, 5, &budget);
+    let ranges = frozen();
+    ranges.delete_range_with_seq(b"key", b"z", 4).unwrap();
+    let missing_range = id.verify_flush(&device.fs(), &ranges, 5, &budget);
+
+    // Assert
+    assert!(missing_version.is_err());
+    assert!(missing_range.is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn should_refuse_a_flush_when_the_source_gains_a_wal_row_after_table_verification() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let mut extra = row(3);
+    extra.key = bytes::Bytes::from_static(b"later");
+    log.append(batch(1, 2), [Ok([row(2), extra])]).unwrap();
+    let before = log.sync_group([7; 16]).unwrap().clone();
+    let source = frozen();
+    let budget = ResourceBudget::new(512 * 1024);
+    let output = write_candidate(&device, [11; 16])
+        .verify_flush(&device.fs(), &source, 4, &budget)
+        .unwrap();
+    source
+        .put_with_seq(b"later".to_vec(), vec![], 3, Some(123))
+        .unwrap();
+
+    // Act
+    let result = log.prepare_flush([10; 16], output);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+    assert_eq!(recovered(&device).1, [2, 3]);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn should_recover_all_acknowledged_rows_when_a_valid_flush_omits_a_key() {
     // Arrange
     let device = CrashDevice::new();
@@ -326,10 +399,13 @@ fn should_recover_all_acknowledged_rows_when_a_valid_flush_omits_a_key() {
     log.append(batch(1, 2), [Ok([row(2), hidden])]).unwrap();
     log.rotate([7; 16]).unwrap();
     let before = local::read(&device.fs(), DATABASE).unwrap();
-    let output = candidate(&device, [11; 16]);
+    let source = frozen();
+    let output = write_candidate(&device, [11; 16])
+        .verify_flush(&device.fs(), &source, 4, &ResourceBudget::new(512 * 1024))
+        .unwrap();
 
     // Act
-    let result = log.prepare_flush([10; 16], 4, vec![output]);
+    let result = log.prepare_flush([10; 16], output);
     drop(log);
     device.power_loss_with(|d| d.options - 1);
     let (catalog, rows) = recovered(&device);
@@ -350,7 +426,11 @@ fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
     let before = log.sync_group([8; 16]).unwrap().clone();
 
     // Act
-    let result = log.prepare_flush([10; 16], 2, vec![candidate(&device, [11; 16])]);
+    let source = frozen();
+    let output = write_candidate(&device, [11; 16])
+        .verify_flush(&device.fs(), &source, 2, &ResourceBudget::new(512 * 1024))
+        .unwrap();
+    let result = log.prepare_flush([10; 16], output);
 
     // Assert
     assert!(result.is_err());
