@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 fn row(seq: u64) -> TxnBatchRecord {
     TxnBatchRecord {
-        cf_id: 4,
+        cf_id: 0,
         op: WalOpKind::Insert,
         key: Bytes::from_static(b"key"),
         value: Some(Bytes::new()),
@@ -27,13 +27,109 @@ fn journal(device: &CrashDevice) -> local::Journal {
     let owner = Namespace::new(DATABASE, [6; 16], Roles::ALL).unwrap();
     let claim = owner.claim_local(fs.as_ref()).unwrap();
     let lease = Arc::new(FsLeaderStore::new(Arc::clone(&fs), LeaseClock::default()));
-    let mut root = first();
-    root.active = None;
-    root.epoch = lease
+    let epoch = lease
         .acquire_leadership(&hex::encode(WRITER))
         .unwrap()
         .epoch;
-    local::Journal::initialize(fs, lease, claim, root).unwrap()
+    let genesis = local::Genesis {
+        database: DATABASE,
+        owner: WRITER,
+        epoch,
+        publication: [3; 16],
+        sequence_limit: 16,
+        segment_limit: 4,
+    };
+    local::Journal::initialize(fs, lease, claim, genesis).unwrap()
+}
+
+#[test]
+fn should_refuse_missing_or_damaged_metadata_before_delivering_selected_wal_rows() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let selected = log.sync_group([8; 16]).unwrap().clone();
+    drop(log);
+    device.power_loss_with(|_| 0);
+
+    // Act
+    for reference in [&selected.manifest, &selected.intents] {
+        let path = local::metadata_path(reference).unwrap();
+        let mut files = device.files();
+        let data = files.get_mut(&path.0).unwrap();
+        reference.verify(data, None).unwrap();
+        data[0] ^= 1;
+
+        // Assert
+        let bad = CrashDevice::with_files(&files);
+        assert!(local::replay(&bad.fs(), DATABASE, |_, _| panic!("unverified metadata")).is_err());
+        files.remove(&path.0);
+        let missing = CrashDevice::with_files(&files);
+        assert!(local::replay(&missing.fs(), DATABASE, |_, _| panic!("missing metadata")).is_err());
+    }
+}
+
+#[test]
+fn should_exclude_dropped_family_rows_when_the_name_is_recreated_after_a_crash() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let original = log.create_family("events", [31; 16]).unwrap();
+    let old_txn = Transaction {
+        family: original,
+        ..batch(1, 1)
+    };
+    let old_record = TxnBatchRecord {
+        cf_id: original,
+        ..row(2)
+    };
+    log.append(old_txn, [Ok([old_record])]).unwrap();
+    log.sync_group([32; 16]).unwrap();
+    log.rotate([33; 16]).unwrap();
+
+    // Act
+    log.drop_family(original, [34; 16]).unwrap();
+    let next = log.create_family("events", [35; 16]).unwrap();
+    let stale = Transaction {
+        family: original,
+        ..batch(4, 1)
+    };
+    assert!(log
+        .append(
+            stale,
+            [Ok([TxnBatchRecord {
+                cf_id: original,
+                ..row(5)
+            }])]
+        )
+        .is_err());
+    let retained = TxnBatchRecord {
+        cf_id: next,
+        ..row(5)
+    };
+    log.append(
+        Transaction {
+            family: next,
+            ..batch(4, 1)
+        },
+        [Ok([retained.clone()])],
+    )
+    .unwrap();
+    log.sync_group([36; 16]).unwrap();
+    drop(log);
+    device.power_loss_with(|_| 0);
+
+    // Assert
+    assert!(next > original);
+    let mut rows = Vec::new();
+    let selected = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, [retained]);
+    let catalog = local::Catalog::read(&device.fs(), &selected).unwrap();
+    assert_eq!(catalog.family_id("events"), Some(next));
 }
 
 #[test]
@@ -106,7 +202,7 @@ fn should_fence_without_advancing_the_root_when_the_group_wal_sync_fails() {
 fn batch(begin: u64, count: u64) -> Transaction {
     Transaction {
         id: 100 + begin,
-        family: 4,
+        family: 0,
         begin,
         commit: begin + count + 1,
     }
@@ -295,7 +391,7 @@ fn should_recover_only_complete_selected_commits_when_rotation_leaves_an_unselec
         recovered,
         [(3, row(2)), (12, row(9)), (12, row(10)), (12, row(11))]
     );
-    assert_eq!(summary.maxima[&4], 12);
+    assert_eq!(summary.maxima[&0], 12);
     assert_eq!(summary.link.last_sequence, 12);
     assert_eq!(summary.link.digest, root.active.unwrap().digest);
 }
