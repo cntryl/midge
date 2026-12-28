@@ -100,14 +100,19 @@ fn exercise_lost_reply(point: &str, spill: bool) -> MidgeResult<()> {
 }
 
 #[test]
-fn should_credit_once_when_a_strict_commit_reply_is_lost() -> MidgeResult<()> {
+fn should_credit_once_when_a_strict_commit_reply_is_lost() {
+    // Arrange
+    let boundaries = [
+        "midge::wal::txn_after_commit_append_before_sync",
+        "midge::wal::txn_after_sync_before_ack",
+    ];
     for spill in [false, true] {
-        for point in [
-            "midge::wal::txn_after_commit_append_before_sync",
-            "midge::wal::txn_after_sync_before_ack",
-        ] {
-            exercise_lost_reply(point, spill)?;
+        for point in boundaries {
+            // Act
+            let result = exercise_lost_reply(point, spill);
+
+            // Assert
+            assert!(result.is_ok(), "{point}, spill={spill}: {result:?}");
         }
     }
-    Ok(())
 }

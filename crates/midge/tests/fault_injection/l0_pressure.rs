@@ -5,7 +5,7 @@ use std::time::Duration;
 const OVERLAP_ANCHOR: &[u8] = b"held-l0-pressure/anchor";
 
 #[test]
-fn should_drain_l0_and_resume_admission_when_the_publisher_is_released() -> MidgeResult<()> {
+fn should_resume_admission_when_the_l0_publisher_is_released() -> MidgeResult<()> {
     // Arrange
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;

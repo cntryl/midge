@@ -75,7 +75,7 @@ fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
 }
 
 #[test]
-fn should_fsync_resident_and_spilled_async_writes_before_remote_publication() {
+fn should_fsync_async_writes_when_remote_publication_is_delayed() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let store = SimulatedObjectStore::new(Schedule::Eager);
