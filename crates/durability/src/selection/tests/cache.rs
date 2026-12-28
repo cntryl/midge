@@ -50,6 +50,112 @@ fn append_one(writer: &dyn WalWriter, begin: u64) {
 }
 
 #[test]
+fn should_refuse_handoff_when_the_private_cache_has_unpublished_durable_rows() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    cache.sync_group([9; 16]).unwrap();
+    drop(cache);
+    let remote = store.read(&deadline).unwrap();
+    let before = cloud.image();
+
+    // Act
+    let result = writer.offer_handoff([10; 16], &remote, &deadline);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(before.objects, cloud.image().objects);
+    let mut recovered = vec![];
+    store
+        .replay_with_cache(&device.fs(), &deadline, |_, row| {
+            recovered.push(row);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recovered, [row(2)]);
+}
+
+#[test]
+fn should_refuse_release_when_the_cache_is_live_or_its_sealed_tip_is_missing_remotely() {
+    for closed in [false, true] {
+        // Arrange
+        let cloud = SimulatedObjectStore::eager();
+        let clock = SimulatedClock::new();
+        let store = control(&cloud, &clock);
+        let deadline = OperationDeadline::unbounded();
+        let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+        let device = CrashDevice::new();
+        let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+        cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+        let prefix = cache.rotate([9; 16]).unwrap();
+        let mut live = Some(cache);
+        if closed {
+            drop(live.take());
+        } else {
+            let plan = writer.upload_plan().unwrap();
+            let memory = ResourceBudget::new(1024 * 1024);
+            let staged = plan
+                .stage_cached(&device.fs(), prefix.segment, &memory, &deadline)
+                .unwrap();
+            writer.publish_wal([10; 16], &staged, &deadline).unwrap();
+        }
+        let before = cloud.image();
+
+        // Act
+        let result = writer.release(&deadline);
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(before.objects, cloud.image().objects);
+        drop(live);
+    }
+}
+
+#[test]
+fn should_transfer_the_published_tip_when_the_private_cache_is_closed() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let prefix = cache.rotate([9; 16]).unwrap();
+    drop(cache);
+    let plan = writer.upload_plan().unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let staged = plan
+        .stage_cached(&device.fs(), prefix.segment, &memory, &deadline)
+        .unwrap();
+    writer.publish_wal([10; 16], &staged, &deadline).unwrap();
+    let selected = store.read(&deadline).unwrap();
+
+    // Act
+    writer
+        .offer_handoff([11; 16], &selected, &deadline)
+        .unwrap();
+    let mut rows = vec![];
+    store
+        .replay(&deadline, |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(rows, [row(2)]);
+    assert!(store.pending_handoff([11; 16], &deadline).is_ok());
+}
+
+#[test]
 fn should_fence_the_cache_worker_when_ownership_changes_before_sync() {
     // Arrange
     let cloud = SimulatedObjectStore::eager();
