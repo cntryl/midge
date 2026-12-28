@@ -1321,6 +1321,54 @@ mod compatibility_fixtures {
     }
 
     #[test]
+    fn should_refuse_a_foreign_cloud_namespace_before_creating_the_cache_or_lease() {
+        use cntryl_midge::__internal::simulation::{Operation, Schedule, SimulatedObjectStore};
+        use cntryl_midge::{CloudProviderConfig, CloudStorageLocation, CloudStorageTopology};
+        use std::sync::Arc;
+
+        for prefix in ["control", "wal", "sst"] {
+            // Arrange
+            let empty = SimulatedObjectStore::eager();
+            let mut image = empty.image();
+            image.objects.insert(
+                format!("{prefix}/NAMESPACE"),
+                b"interrupted creation".to_vec(),
+            );
+            let store = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+            let location = |prefix: &str| {
+                CloudStorageLocation::new(
+                    CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret"),
+                    prefix,
+                )
+            };
+            let topology = CloudStorageTopology::new(location("control"))
+                .with_wal(location("wal"))
+                .with_sst(location("sst"));
+            let parent = tempfile::tempdir().unwrap();
+            let cache = parent.path().join("absent");
+            let options = OpenOptions::cloud_multi(&cache, topology)
+                .object_store_for_testing(Arc::new(store.process()))
+                .build()
+                .unwrap();
+
+            // Act
+            let result = Engine::open(options);
+
+            // Assert
+            assert!(
+                matches!(result, Err(MidgeError::CompatibilityError(_))),
+                "{prefix}"
+            );
+            assert!(!cache.exists(), "{prefix}");
+            assert_eq!(store.image().objects, image.objects);
+            assert!(store.trace().iter().all(|(request, _)| !matches!(
+                request.operation,
+                Operation::Put | Operation::Delete
+            )));
+        }
+    }
+
+    #[test]
     fn should_reject_incompatible_roots_before_any_writer_effect() {
         use cntryl_midge::__internal::simulation::CrashDevice;
         use std::collections::BTreeMap;
