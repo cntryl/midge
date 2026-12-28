@@ -8,6 +8,7 @@ use super::{Catalog, Genesis};
 use crate::selection::table::{FrozenFlush, VerifiedTable};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{
     open_persistent_handle, stream::FileWriter, Durability, File, OpenMode, OpenOptions,
 };
@@ -88,6 +89,7 @@ fn create(
 /// A single writer serializes appends and exact group barriers. Once a
 /// publication is uncertain this handle cannot issue further effects.
 pub struct Journal {
+    pub(super) edit_memory: ResourceBudget,
     pub(super) catalog: Catalog,
     pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
@@ -196,6 +198,7 @@ impl Journal {
         let log = create(fs.as_ref(), lease.as_ref(), &initial, &records)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
+            edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             catalog,
             selector,
             log,
@@ -251,6 +254,7 @@ impl Journal {
         let selected = successor(&selector.selected, restart.publication)?;
         let log = install(&mut selector, selected, next, end, summary)?;
         Ok(Self {
+            edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             catalog,
             selector,
             log,
@@ -385,8 +389,9 @@ impl Journal {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
-        let mut catalog = self.catalog.clone();
-        let value = edit(&mut catalog)?;
+        let (mut catalog, value, _staging) =
+            self.catalog
+                .edit(&self.selector.selected, &self.edit_memory, edit)?;
         let encoded = catalog.prepare(&self.catalog, &mut candidate)?;
         let selector = &mut self.selector;
         let current = &selector.selected;
@@ -420,6 +425,9 @@ impl Journal {
     /// # Errors
     /// Rejects duplicate names, exhausted identifiers and failed publications.
     pub fn create_family(&mut self, name: &str, publication: Identity) -> MidgeResult<u32> {
+        let _name = self
+            .edit_memory
+            .reserve(name.len(), "FORMAT 11 family name")?;
         self.edit_catalog(publication, |catalog| catalog.create(name))
     }
 

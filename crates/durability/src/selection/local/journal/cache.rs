@@ -85,6 +85,7 @@ impl CacheJournal {
             authority,
             sealed_tip: previous,
             journal: Journal {
+                edit_memory: super::ResourceBudget::new(crate::selection::CONTROL_LIMIT),
                 catalog,
                 selector,
                 log,

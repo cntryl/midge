@@ -44,6 +44,38 @@ pub(super) fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> C
 }
 
 #[test]
+fn should_preserve_shared_control_when_catalog_memory_is_busy() {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let source = control(&store, &clock).with_catalog_budget(&memory);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let before = store.image();
+    let busy = memory
+        .reserve(memory.limit() - 128, "held by recovery")
+        .unwrap();
+
+    // Act
+    let refused = writer.create_family("events", [8; 16], &deadline);
+    let after = store.image();
+    drop(busy);
+    let id = writer.create_family("events", [9; 16], &deadline);
+    writer.release(&deadline).unwrap();
+    let successor = source.acquire([10; 16], &deadline).unwrap();
+
+    // Assert
+    assert!(matches!(refused, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(before.objects, after.objects);
+    assert_eq!(id.unwrap(), 1);
+    assert_eq!(successor.catalog().family_id("events"), Some(1));
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
 fn should_recover_the_selected_family_incarnation_when_a_drop_reply_is_lost() {
     // Arrange
     let store = SimulatedObjectStore::eager();

@@ -330,6 +330,9 @@ fn should_exclude_dropped_family_rows_when_the_name_is_recreated_after_a_crash()
     assert_eq!(rows, [retained]);
     let catalog = local::Catalog::read(&device.fs(), &selected).unwrap();
     assert_eq!(catalog.family_id("events"), Some(next));
+    assert_eq!(catalog.family_frontier(next).unwrap(), 0);
+    assert!(catalog.family_frontier(original).is_err());
+    assert!(catalog.family_frontier(next + 1).is_err());
 }
 
 #[test]
@@ -479,6 +482,46 @@ fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
     .unwrap();
     assert_eq!(rows, [row(2)]);
     assert_eq!(recovered, before);
+}
+
+#[test]
+fn should_preserve_the_local_selection_when_catalog_memory_is_busy() {
+    use cntryl_midge_core::common::{
+        resource_budget::ResourceBudget, MidgeError, DEFAULT_STORAGE_IO_TIMEOUT,
+    };
+
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (mut journal, recovered) = local::open(
+        Arc::new(device.fs()),
+        WRITER,
+        &memory,
+        DEFAULT_STORAGE_IO_TIMEOUT,
+    )
+    .unwrap();
+    let before = device.files();
+    let busy = memory
+        .reserve(memory.limit() - 128, "held by recovery")
+        .unwrap();
+
+    // Act
+    let refused = journal.create_family("events", [7; 16]);
+    let after = device.files();
+    drop(busy);
+    let id = journal.create_family("events", [8; 16]);
+    drop(journal);
+    device.power_loss_with(|_| 0);
+    let root = local::read(&device.fs(), recovered.root.database).unwrap();
+    let selected = local::Catalog::read(&device.fs(), &root).unwrap();
+
+    // Assert
+    assert!(matches!(refused, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(before, after);
+    assert_eq!(id.unwrap(), 1);
+    assert_eq!(selected.family_id("events"), Some(1));
+    assert_eq!(root.publication, [8; 16]);
+    assert_eq!(memory.used(), 0);
 }
 
 #[test]

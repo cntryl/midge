@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod cloud;
+mod edit;
 mod publication;
 const MANIFEST: [u8; 8] = *b"MDGEMF11";
 const INTENTS: [u8; 8] = *b"MDGEIN11";
@@ -275,6 +276,17 @@ impl Catalog {
             .names
             .iter()
             .find_map(|(&id, current)| (name == current).then_some(id))
+    }
+
+    /// Return the inclusive sequence covered by this live family's tables.
+    ///
+    /// # Errors
+    /// Refuses unallocated IDs and retired incarnations.
+    pub fn family_frontier(&self, family: u32) -> MidgeResult<u64> {
+        match self.live.frontiers.get(family)? {
+            FamilyFrontier::Live { through_sequence } => Ok(through_sequence),
+            FamilyFrontier::Dropped => Err(invalid("retired family")),
+        }
     }
 
     pub(super) fn is_live(&self, family: u32) -> bool {

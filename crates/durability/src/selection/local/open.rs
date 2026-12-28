@@ -38,7 +38,7 @@ pub fn open(
         timeout,
     ));
     let Some(namespace) = Namespace::read_local(fs.as_ref())? else {
-        return initialize(fs, &lease, owner);
+        return initialize(fs, &lease, owner, memory);
     };
     let database = namespace.local_database()?;
     let recovered = super::recover_memtables(fs.as_ref(), database, memory)?;
@@ -81,11 +81,12 @@ pub fn open(
         sequence_limit,
         segment_limit,
     };
-    let journal = Selector::open(fs, lease.clone(), database)
+    let mut journal = Selector::open(fs, lease.clone(), database)
         .and_then(|selector| Journal::resume_selected(selector, restart, root))
         .inspect_err(|_| {
             let _ = lease.release_if_owner(&holder, granted.epoch);
         })?;
+    journal.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
     Ok((journal, recovered))
 }
 
@@ -93,6 +94,7 @@ fn initialize(
     fs: Arc<dyn Fs>,
     lease: &Arc<FsLeaderStore>,
     owner: Identity,
+    memory: &ResourceBudget,
 ) -> MidgeResult<(Journal, RecoveredWal)> {
     let database = identity();
     let claim = Namespace::new(database, identity(), Roles::ALL)?.claim_local(fs.as_ref())?;
@@ -109,9 +111,10 @@ fn initialize(
         sequence_limit: RESERVATION_BLOCK,
         segment_limit: SEGMENTS,
     };
-    let journal = Journal::initialize(fs, lease.clone(), claim, genesis).inspect_err(|_| {
+    let mut journal = Journal::initialize(fs, lease.clone(), claim, genesis).inspect_err(|_| {
         let _ = lease.release_if_owner(&holder, epoch);
     })?;
+    journal.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
     let recovered = RecoveredWal {
         root: journal.selector.selected.clone(),
         memtables: HashMap::new(),

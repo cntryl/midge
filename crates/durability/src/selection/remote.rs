@@ -5,6 +5,7 @@
 use super::namespace::{Namespace, Roles};
 use super::{digest, invalid, wire, Catalog, Fingerprint, Genesis, Identity, Root, MAX_ROOT_BYTES};
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::time::{Clock, ObservedClock};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
@@ -119,6 +120,7 @@ impl Control {
 
 pub struct ControlStore {
     cloud: Arc<CloudStorage>,
+    edit_memory: ResourceBudget,
     database: Identity,
     clock: Arc<ObservedClock>,
     ttl: u64,
@@ -166,11 +168,20 @@ impl ControlStore {
         }
         Ok(Self {
             cloud,
+            edit_memory: ResourceBudget::new(super::CONTROL_LIMIT),
             database,
             clock: Arc::new(ObservedClock::new(clock)),
             ttl,
             skew,
         })
+    }
+
+    /// Share the caller's pool across catalog edits, including staging and
+    /// verification of the immutable metadata objects.
+    #[must_use]
+    pub fn with_catalog_budget(mut self, memory: &ResourceBudget) -> Self {
+        self.edit_memory = memory.child(super::CONTROL_LIMIT);
+        self
     }
 
     fn expiration(&self) -> MidgeResult<u64> {
@@ -407,8 +418,9 @@ impl Writer<'_> {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
-        let mut catalog = self.catalog.clone();
-        let value = edit(&mut catalog)?;
+        let (mut catalog, value, _staging) =
+            self.catalog
+                .edit(&self.selected, &self.store.edit_memory, edit)?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
         for table in catalog.selected_tables() {
             table.check_remote(&io)?;
@@ -428,6 +440,10 @@ impl Writer<'_> {
         publication: Identity,
         deadline: &OperationDeadline,
     ) -> MidgeResult<u32> {
+        let _name = self
+            .store
+            .edit_memory
+            .reserve(name.len(), "FORMAT 11 family name")?;
         self.edit_catalog(publication, deadline, |catalog| catalog.create(name))
     }
 
