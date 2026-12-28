@@ -28,8 +28,8 @@ struct ScanEntryMeta {
 
 /// One entry handed to the scan; `key` and `value` share their block's
 /// buffers, so cloning either is a reference count.
-pub(super) struct ScanEntry {
-    pub(super) key: Bytes,
+pub(crate) struct ScanEntry {
+    pub(crate) key: Bytes,
     pub(super) value: Option<Bytes>,
     pub(super) sequence: u64,
     pub(super) entry_type: EntryType,
@@ -61,7 +61,7 @@ impl DecodedScanBlock {
 /// with its reservation. The key arena is not carried: keys handed out are
 /// slices of it (#945).
 #[derive(Default)]
-pub(super) struct ScanIntervalScratch {
+pub(crate) struct ScanIntervalScratch {
     decoder: BlockEntryDecoder,
     entries: Vec<ScanEntryMeta>,
     entries_charge: Option<super::ResourceReservation>,

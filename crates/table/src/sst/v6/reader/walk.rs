@@ -264,7 +264,7 @@ impl Reader<'_> {
         walk: &mut PointWalk<'_>,
     ) -> MidgeResult<bool> {
         let page = self.frame(handle, Kind::PointIndex, ordinal)?;
-        let dir = Directory::parse(page.data(), handle.offset, page.ordinal, true)?;
+        let dir = Directory::parse(&page, handle.offset, true)?;
         if expected.is_some_and(|depth| depth != dir.depth) {
             return Err(invalid("wrong point depth"));
         }
@@ -344,7 +344,7 @@ impl Reader<'_> {
         bounds: &mut Bounds,
     ) -> MidgeResult<bool> {
         let page = self.frame(handle, Kind::RangeIndex, ordinal)?;
-        let dir = Directory::parse(page.data(), handle.offset, page.ordinal, false)?;
+        let dir = Directory::parse(&page, handle.offset, false)?;
         if expected.is_some_and(|depth| depth != dir.depth) {
             return Err(invalid("wrong range depth"));
         }

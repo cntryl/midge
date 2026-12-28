@@ -106,7 +106,7 @@ impl Reader<'_> {
     ) -> MidgeResult<bool> {
         let page = self.frame(handle, kind, ordinal)?;
         let points = kind == Kind::PointIndex;
-        let dir = Directory::parse(page.data(), handle.offset, page.ordinal, points)?;
+        let dir = Directory::parse(&page, handle.offset, points)?;
         if depth.is_some_and(|expected| expected != dir.depth) {
             return Err(invalid("incorrect inspection depth"));
         }

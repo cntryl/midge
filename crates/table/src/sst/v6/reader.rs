@@ -17,7 +17,7 @@ mod cursor;
 mod inspect;
 mod merge;
 mod walk;
-pub use cursor::RawCursor;
+pub use cursor::{RawCursor, SnapshotCursor};
 pub use inspect::{Boundary, IndexEntry, Properties};
 
 /// One immutable handle backs the tail and all later reads. A remote caller
@@ -235,12 +235,12 @@ impl<'a> Reader<'a> {
         let mut best = KeyState::Absent;
         if let Some(handle) = self.footer.points {
             let root = self.frame(handle, Kind::PointIndex, None)?;
-            let dir = Directory::parse(root.data(), handle.offset, root.ordinal, true)?;
+            let dir = Directory::parse(&root, handle.offset, true)?;
             self.point(&dir, key, snapshot, &mut best)?;
         }
         if let Some(handle) = self.footer.ranges {
             let root = self.frame(handle, Kind::RangeIndex, None)?;
-            let dir = Directory::parse(root.data(), handle.offset, root.ordinal, false)?;
+            let dir = Directory::parse(&root, handle.offset, false)?;
             self.covering(&dir, key, snapshot, &mut best)?;
         }
         match best {
@@ -253,7 +253,7 @@ impl<'a> Reader<'a> {
 
     fn point(
         &self,
-        dir: &Directory<'_>,
+        dir: &Directory,
         key: &[u8],
         snapshot: u64,
         best: &mut KeyState,
@@ -265,8 +265,7 @@ impl<'a> Reader<'a> {
             let record = dir.point(index, &mut upper)?;
             if dir.depth != 0 {
                 let page = self.child(record.child, Kind::PointIndex)?;
-                let child =
-                    Directory::parse(page.data(), record.child.handle.offset, page.ordinal, true)?;
+                let child = Directory::parse(&page, record.child.handle.offset, true)?;
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("point tree depth"));
                 }
@@ -302,7 +301,7 @@ impl<'a> Reader<'a> {
 
     fn covering(
         &self,
-        dir: &Directory<'_>,
+        dir: &Directory,
         key: &[u8],
         snapshot: u64,
         best: &mut KeyState,
@@ -330,8 +329,7 @@ impl<'a> Reader<'a> {
                 }
             } else {
                 let page = self.child(record.child, Kind::RangeIndex)?;
-                let child =
-                    Directory::parse(page.data(), record.child.handle.offset, page.ordinal, false)?;
+                let child = Directory::parse(&page, record.child.handle.offset, false)?;
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("range tree depth"));
                 }

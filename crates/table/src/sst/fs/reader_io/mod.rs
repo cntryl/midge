@@ -159,7 +159,7 @@ pub struct DecoderFixtureBlocks {
 }
 
 /// Walks one decoded block's entries in either direction without copying.
-struct BlockEntryCursor {
+pub(crate) struct BlockEntryCursor {
     encoded: Bytes,
     data_budget: Option<ReadMemory>,
     block: Option<state::DecodedScanBlock>,
@@ -172,7 +172,7 @@ struct BlockEntryCursor {
 }
 
 impl BlockEntryCursor {
-    fn new(
+    pub(crate) fn new(
         encoded: Bytes,
         reverse: bool,
         data_budget: Option<ReadMemory>,
@@ -192,14 +192,14 @@ impl BlockEntryCursor {
     }
 
     /// Ends the walk, keeping its scratch for the next block.
-    fn into_scratch(mut self) -> state::ScanIntervalScratch {
+    pub(crate) fn into_scratch(mut self) -> state::ScanIntervalScratch {
         if let Some(consumed) = self.block.take() {
             self.scratch.recycle(consumed);
         }
         self.scratch
     }
 
-    fn next(&mut self) -> MidgeResult<Option<state::ScanEntry>> {
+    pub(crate) fn next(&mut self) -> MidgeResult<Option<state::ScanEntry>> {
         let remaining = self
             .block
             .as_ref()
@@ -912,56 +912,53 @@ impl SstStateScan {
         }
     }
 
-    fn consider_entry(&self, best: &mut KeyState, entry: state::ScanEntry) -> MidgeResult<()> {
-        if self.snapshot_seq != u64::MAX && entry.sequence > self.snapshot_seq {
-            return Ok(());
-        }
-        SstFileIo::merge_newer_state(best, SstFileIo::state_from_scan_entry(entry))
-    }
-
     fn next_state(&mut self) -> MidgeResult<Option<(Bytes, KeyState)>> {
+        let mut pending = self.pending_entry.take();
+        let result = next_snapshot_state(
+            &mut pending,
+            self.snapshot_seq,
+            (!self.raw_state).then_some(self.now_millis),
+            || self.next_raw_entry(),
+        );
+        self.pending_entry = pending;
+        result
+    }
+}
+
+/// Both formats use the same point ordering, duplicate checks and TTL rules.
+/// Keep one entry of lookahead when the visible run ends on a block boundary.
+pub(crate) fn next_snapshot_state(
+    pending: &mut Option<ScanEntry>,
+    snapshot: u64,
+    now: Option<u64>,
+    mut next: impl FnMut() -> MidgeResult<Option<ScanEntry>>,
+) -> MidgeResult<Option<(Bytes, KeyState)>> {
+    loop {
+        let Some(mut entry) = pending.take().map_or_else(&mut next, |entry| Ok(Some(entry)))?
+        else {
+            return Ok(None);
+        };
+        let key = entry.key.clone();
+        let mut best = KeyState::Absent;
         loop {
-            let Some(first) = self
-                .pending_entry
-                .take()
-                .map_or_else(|| self.next_raw_entry(), |entry| Ok(Some(entry)))?
-            else {
-                return Ok(None);
+            if entry.sequence <= snapshot {
+                SstFileIo::merge_newer_state(&mut best, SstFileIo::state_from_scan_entry(entry))?;
+            }
+            let Some(following) = next()? else {
+                break;
             };
-
-            // A reference count, not a copy: the key is a slice of its
-            // block's key arena (#945).
-            let key = first.key.clone();
-            let mut best = KeyState::Absent;
-            self.consider_entry(&mut best, first)?;
-
-            while let Some(entry) = self.next_raw_entry()? {
-                if entry.key == key {
-                    self.consider_entry(&mut best, entry)?;
-                } else {
-                    self.pending_entry = Some(entry);
-                    break;
-                }
+            if following.key != key {
+                *pending = Some(following);
+                break;
             }
-
-            if !matches!(best, KeyState::Absent) {
-                let state = if self.raw_state {
-                    best
-                } else {
-                    match best {
-                        KeyState::Value(_, seq, expiration, _)
-                            if cntryl_midge_core::common::time::is_expired_at(
-                                expiration,
-                                self.now_millis,
-                            ) =>
-                        {
-                            KeyState::Tombstone(seq)
-                        }
-                        state => state,
-                    }
-                };
-                return Ok(Some((key, state)));
+            entry = following;
+        }
+        match best {
+            KeyState::Absent => {}
+            KeyState::Value(_, seq, Some(expiry), _) if now.is_some_and(|time| expiry <= time) => {
+                return Ok(Some((key, KeyState::Tombstone(seq))));
             }
+            state => return Ok(Some((key, state))),
         }
     }
 }
@@ -1007,6 +1004,7 @@ mod index;
 mod io;
 mod scan;
 mod state;
+pub(crate) use state::{ScanEntry, ScanIntervalScratch};
 
 impl SstFileIo {
     /// On-disk control metadata used by the V5 point benchmark.

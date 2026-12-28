@@ -1,34 +1,127 @@
-//! A raw merge walks one path through the point index at a time. Keep the
-//! directory pages pinned and reconstruct fences in a single reusable buffer.
+//! Raw merges and snapshot scans pin one validated path through the point
+//! index. A single scratch buffer reconstructs the compressed leaf fences.
 use super::{
-    invalid, BlockHandle, Child, Directory, Kind, MidgeError, MidgeResult, Page, Reader,
-    ResourceReservation,
+    invalid, BlockHandle, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page,
+    Reader, ResourceReservation,
 };
-use crate::sst::fs::reader_io::RawRows;
+use crate::sst::fs::reader_io::{
+    next_snapshot_state, BlockEntryCursor, RawRows, ScanEntry, ScanIntervalScratch,
+};
 use crate::sst::traits::RawSstVersion;
 use crate::sst::v6::directory::MAX_DEPTH;
 use std::sync::Arc;
 
 struct Branch {
-    page: Arc<Page>,
-    offset: u64,
+    directory: Directory,
     next: usize,
 }
 
-impl Branch {
-    fn directory(&self) -> MidgeResult<Directory<'_>> {
-        Directory::parse(self.page.data(), self.offset, self.page.ordinal, true)
+struct PointPath {
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    reverse: bool,
+    path: Vec<Branch>,
+    fence: Vec<u8>,
+    fence_charge: ResourceReservation,
+    _bounds: ResourceReservation,
+}
+
+impl PointPath {
+    fn new(
+        reader: &Reader<'_>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        reverse: bool,
+    ) -> MidgeResult<Self> {
+        let capacity = MAX_DEPTH as usize + 1;
+        let bytes = std::mem::size_of::<Branch>() * capacity
+            + start.as_ref().map_or(0, Vec::capacity)
+            + end.as_ref().map_or(0, Vec::capacity);
+        let bounds = reader
+            .memory
+            .reserve(bytes, "V6 point cursor path and bounds")?;
+        let fence_charge = reader.memory.reserve(0, "V6 point cursor fence")?;
+        let mut cursor = Self {
+            start,
+            end,
+            reverse,
+            path: Vec::with_capacity(capacity),
+            fence: Vec::new(),
+            fence_charge,
+            _bounds: bounds,
+        };
+        if let Some(handle) = reader.footer.points {
+            if !matches!((&cursor.start, &cursor.end), (Some(a), Some(b)) if a >= b) {
+                cursor.push(reader, handle, None, None)?;
+            }
+        }
+        Ok(cursor)
+    }
+
+    fn push(
+        &mut self,
+        reader: &Reader<'_>,
+        handle: BlockHandle,
+        ordinal: Option<u32>,
+        depth: Option<u32>,
+    ) -> MidgeResult<()> {
+        let page = reader.frame(handle, Kind::PointIndex, ordinal)?;
+        let directory = Directory::parse(&page, handle.offset, true)?;
+        if depth.is_some_and(|expected| directory.depth != expected) {
+            return Err(invalid("wrong point depth"));
+        }
+        if directory.key_bound() > self.fence.capacity() {
+            self.fence_charge
+                .resize(directory.key_bound(), "V6 point cursor fence")?;
+            self.fence = Vec::with_capacity(directory.key_bound());
+        }
+        let next = if self.reverse {
+            // The first page whose inclusive fence reaches the exclusive end
+            // may still contain earlier keys. Start there and filter its rows.
+            match &self.end {
+                Some(end) => {
+                    (directory.seek(end, u64::MAX, &mut self.fence)? + 1).min(directory.count)
+                }
+                None => directory.count,
+            }
+        } else {
+            match &self.start {
+                Some(start) => directory.seek(start, u64::MAX, &mut self.fence)?,
+                None => 0,
+            }
+        };
+        self.path.push(Branch { directory, next });
+        Ok(())
+    }
+
+    fn next_leaf(&mut self, reader: &Reader<'_>) -> MidgeResult<Option<Child>> {
+        while let Some(branch) = self.path.last_mut() {
+            let dir = &branch.directory;
+            if (self.reverse && branch.next == 0) || (!self.reverse && branch.next == dir.count) {
+                self.path.pop();
+                continue;
+            }
+            let index = if self.reverse {
+                branch.next -= 1;
+                branch.next
+            } else {
+                branch.next += 1;
+                branch.next - 1
+            };
+            let child = dir.point(index, &mut self.fence)?.child;
+            let depth = dir.depth;
+            if depth == 0 {
+                return Ok(Some(child));
+            }
+            self.push(reader, child.handle, Some(child.ordinal), Some(depth - 1))?;
+        }
+        Ok(None)
     }
 }
 
 pub struct RawCursor<'a> {
     reader: Reader<'a>,
-    start: Option<Vec<u8>>,
-    end: Option<Vec<u8>>,
-    path: Vec<Branch>,
-    fence: Vec<u8>,
-    fence_charge: ResourceReservation,
-    _bounds: ResourceReservation,
+    points: PointPath,
     block: Option<Arc<Page>>,
     rows: RawRows,
     failed: Option<MidgeError>,
@@ -45,94 +138,29 @@ impl<'a> Reader<'a> {
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> MidgeResult<RawCursor<'a>> {
-        let capacity = MAX_DEPTH as usize + 1;
-        let bytes = std::mem::size_of::<Branch>() * capacity
-            + start.as_ref().map_or(0, Vec::capacity)
-            + end.as_ref().map_or(0, Vec::capacity);
-        let bounds = self
-            .memory
-            .reserve(bytes, "V6 raw cursor path and bounds")?;
-        let fence_charge = self.memory.reserve(0, "V6 raw cursor fence")?;
-        let root = self.footer.points;
-        let mut cursor = RawCursor {
+        let points = PointPath::new(&self, start, end, false)?;
+        Ok(RawCursor {
             reader: self.without_cache(),
-            start,
-            end,
-            path: Vec::with_capacity(capacity),
-            fence: Vec::new(),
-            fence_charge,
-            _bounds: bounds,
+            points,
             block: None,
             rows: RawRows::default(),
             failed: None,
-        };
-        if let Some(handle) = root {
-            if !matches!((&cursor.start, &cursor.end), (Some(a),Some(b)) if a >= b) {
-                cursor.push(handle, None, None)?;
-            }
-        }
-        Ok(cursor)
+        })
     }
 }
 
 impl RawCursor<'_> {
-    fn push(
-        &mut self,
-        handle: BlockHandle,
-        ordinal: Option<u32>,
-        depth: Option<u32>,
-    ) -> MidgeResult<()> {
-        let page = self.reader.frame(handle, Kind::PointIndex, ordinal)?;
-        let mut branch = Branch {
-            page,
-            offset: handle.offset,
-            next: 0,
-        };
-        let dir = branch.directory()?;
-        if depth.is_some_and(|expected| dir.depth != expected) {
-            return Err(invalid("wrong point depth"));
-        }
-        if dir.key_bound() > self.fence.capacity() {
-            self.fence_charge
-                .resize(dir.key_bound(), "V6 raw cursor fence")?;
-            self.fence = Vec::with_capacity(dir.key_bound());
-        }
-        if let Some(start) = &self.start {
-            branch.next = dir.seek(start, u64::MAX, &mut self.fence)?;
-        }
-        self.path.push(branch);
-        Ok(())
-    }
-
-    fn next_leaf(&mut self) -> MidgeResult<Option<Child>> {
-        while let Some(branch) = self.path.last_mut() {
-            let dir = branch.directory()?;
-            if branch.next == dir.count {
-                self.path.pop();
-                continue;
-            }
-            let child = dir.point(branch.next, &mut self.fence)?.child;
-            let depth = dir.depth;
-            branch.next += 1;
-            if depth == 0 {
-                return Ok(Some(child));
-            }
-            self.push(child.handle, Some(child.ordinal), Some(depth - 1))?;
-        }
-        Ok(None)
-    }
-
     fn advance(&mut self) -> MidgeResult<Option<RawSstVersion>> {
         loop {
             if let Some(page) = &self.block {
                 if let Some(row) = self.rows.next(
                     &page.data,
                     Some(&self.reader.memory),
-                    self.start.as_deref(),
+                    self.points.start.as_deref(),
                     None,
                 )? {
-                    if self.end.as_ref().is_some_and(|end| &row.key >= end) {
-                        self.path.clear();
+                    if self.points.end.as_ref().is_some_and(|end| &row.key >= end) {
+                        self.points.path.clear();
                         self.block = None;
                         self.rows = RawRows::default();
                         return Ok(None);
@@ -142,7 +170,7 @@ impl RawCursor<'_> {
             }
             self.rows = RawRows::default();
             self.block = None;
-            let Some(child) = self.next_leaf()? else {
+            let Some(child) = self.points.next_leaf(&self.reader)? else {
                 return Ok(None);
             };
             self.block = Some(self.reader.child(child, Kind::Points)?);
@@ -160,9 +188,119 @@ impl Iterator for RawCursor<'_> {
         match self.advance() {
             Ok(row) => row.map(Ok),
             Err(error) => {
-                self.path.clear();
+                self.points.path.clear();
                 self.block = None;
                 self.rows = RawRows::default();
+                self.failed = Some(error.replay());
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+/// A point-state scan borrows the table and keeps only the current index
+/// path, a restart interval and the first entry of the following key.
+pub struct SnapshotCursor<'a> {
+    reader: &'a Reader<'a>,
+    points: PointPath,
+    snapshot: u64,
+    now: u64,
+    entries: Option<BlockEntryCursor>,
+    pending: Option<ScanEntry>,
+    failed: Option<MidgeError>,
+}
+
+impl Reader<'_> {
+    /// Scan points in `[start, end)`, selecting one state per visible key.
+    /// Range tombstones are a separate input to the caller's merge, as in
+    /// the V5 state scan. Expired winners become tombstones at `now`.
+    ///
+    /// # Errors
+    /// Returns an error for invalid index pages, I/O or insufficient memory.
+    /// Iteration also checks each data page and duplicate version it reaches.
+    pub fn state_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        reverse: bool,
+        snapshot: u64,
+        now: u64,
+    ) -> MidgeResult<SnapshotCursor<'_>> {
+        Ok(SnapshotCursor {
+            reader: self,
+            points: PointPath::new(self, start, end, reverse)?,
+            snapshot,
+            now,
+            entries: None,
+            pending: None,
+            failed: None,
+        })
+    }
+}
+
+impl SnapshotCursor<'_> {
+    fn next_entry(&mut self) -> MidgeResult<Option<ScanEntry>> {
+        loop {
+            if let Some(entries) = self.entries.as_mut() {
+                if let Some(entry) = entries.next()? {
+                    let below = self
+                        .points
+                        .start
+                        .as_ref()
+                        .is_some_and(|start| entry.key.as_ref() < start.as_slice());
+                    let above = self
+                        .points
+                        .end
+                        .as_ref()
+                        .is_some_and(|end| entry.key.as_ref() >= end.as_slice());
+                    if (self.points.reverse && below) || (!self.points.reverse && above) {
+                        self.points.path.clear();
+                        self.entries = None;
+                        return Ok(None);
+                    }
+                    if below || above {
+                        continue;
+                    }
+                    return Ok(Some(entry));
+                }
+            }
+            let scratch = self
+                .entries
+                .take()
+                .map_or_else(ScanIntervalScratch::default, BlockEntryCursor::into_scratch);
+            let Some(child) = self.points.next_leaf(self.reader)? else {
+                return Ok(None);
+            };
+            let page = self.reader.child(child, Kind::Points)?;
+            self.entries = Some(BlockEntryCursor::new(
+                page.data.clone(),
+                self.points.reverse,
+                Some(self.reader.memory.clone()),
+                scratch,
+            )?);
+        }
+    }
+}
+
+impl Iterator for SnapshotCursor<'_> {
+    type Item = MidgeResult<(Bytes, KeyState)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(error) = &self.failed {
+            return Some(Err(error.replay()));
+        }
+        let mut pending = self.pending.take();
+        let result = next_snapshot_state(&mut pending, self.snapshot, Some(self.now), || {
+            self.next_entry()
+        });
+        match result {
+            Ok(row) => {
+                self.pending = pending;
+                row.map(Ok)
+            }
+            Err(error) => {
+                self.points.path.clear();
+                self.entries = None;
                 self.failed = Some(error.replay());
                 Some(Err(error))
             }

@@ -2,7 +2,7 @@
 //! fences and range summaries are independent, so a lookup can binary search
 //! without materializing a table-wide key arena.
 
-use super::{checked_end, invalid, size, BlockHandle, Buf, BufMut, MidgeResult};
+use super::{checked_end, invalid, size, BlockHandle, Buf, BufMut, Bytes, MidgeResult, Page};
 use crate::sst::data_block::RESTART_INTERVAL;
 use crate::sst::encoding::{put_varint, take, take_varint};
 
@@ -116,12 +116,14 @@ pub(super) fn encode(depth: u32, rows: &[(Fence, Child)]) -> MidgeResult<Vec<u8>
     Ok(bytes)
 }
 
-pub(super) struct Directory<'a> {
+/// The validated offsets and the page they refer to travel together. The
+/// slices retain the page's charge for the lifetime of a cursor or cache hit.
+pub(super) struct Directory {
     pub depth: u32,
     pub count: usize,
-    records: &'a [u8],
-    filters: &'a [u8],
-    offsets: &'a [u8],
+    records: Bytes,
+    filters: Bytes,
+    offsets: Bytes,
     limit: u64,
     ordinal: u32,
 }
@@ -141,12 +143,13 @@ pub(super) struct RangeRecord<'a> {
     pub child: Child,
 }
 
-impl<'a> Directory<'a> {
+impl Directory {
     pub fn key_bound(&self) -> usize {
         self.records.len()
     }
 
-    pub fn parse(mut bytes: &'a [u8], limit: u64, ordinal: u32, points: bool) -> MidgeResult<Self> {
+    pub fn parse(page: &Page, limit: u64, points: bool) -> MidgeResult<Self> {
+        let mut bytes = page.data();
         if bytes.len() < 16 {
             return Err(invalid("short directory header"));
         }
@@ -170,11 +173,11 @@ impl<'a> Directory<'a> {
         let dir = Self {
             depth,
             count,
-            records,
-            filters,
-            offsets,
+            records: page.data.slice_ref(records),
+            filters: page.data.slice_ref(filters),
+            offsets: page.data.slice_ref(offsets),
             limit,
-            ordinal,
+            ordinal: page.ordinal,
         };
         if dir.offset(0) != 0 || (0..count).any(|i| dir.offset(i) >= dir.offset(i + 1)) {
             return Err(invalid("directory offset order"));
@@ -189,7 +192,7 @@ impl<'a> Directory<'a> {
         (&self.offsets[index * 4..]).get_u32_le() as usize
     }
 
-    fn row(&self, index: usize) -> &'a [u8] {
+    fn row(&self, index: usize) -> &[u8] {
         &self.records[self.offset(index)..self.offset(index + 1)]
     }
 
@@ -203,7 +206,7 @@ impl<'a> Directory<'a> {
         Ok(Child { handle, ordinal })
     }
 
-    pub fn range(&self, index: usize) -> MidgeResult<RangeRecord<'a>> {
+    pub fn range(&self, index: usize) -> MidgeResult<RangeRecord<'_>> {
         let row = self.row(index);
         let mut pos = 0;
         let start = key(row, &mut pos)?;
@@ -226,7 +229,7 @@ impl<'a> Directory<'a> {
         })
     }
 
-    pub fn point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'a>> {
+    pub fn point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
         upper.clear();
         let first = if self.depth == 0 {
             index - index % RESTART_INTERVAL
@@ -261,7 +264,7 @@ impl<'a> Directory<'a> {
             if flags > 1 {
                 return Err(invalid("unknown boundary flags"));
             }
-            (take(self.filters, &mut offset, length)?, flags != 0)
+            (take(&self.filters, &mut offset, length)?, flags != 0)
         } else {
             (&[][..], false)
         };
