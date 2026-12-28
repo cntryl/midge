@@ -1,6 +1,6 @@
 use super::{invalid, Transaction};
 use crate::wal::{
-    encoding::TxnBatchRecord,
+    encoding::{TxnBatchEncodeRecord, TxnBatchRecord},
     frame::{WAL_MAX_RECORD_LEN, WAL_MAX_VALUE_LEN},
     types::{WalOpKind, WalOpRole},
 };
@@ -14,11 +14,10 @@ const TRAILER: usize = 4 + 32;
 const OP: usize = 2 + 4 + 4;
 const TTL: u8 = 1;
 
-fn parts(row: &TxnBatchRecord) -> MidgeResult<&[u8]> {
+fn parts(row: TxnBatchEncodeRecord<'_>) -> MidgeResult<&[u8]> {
     match row.op.role() {
         WalOpRole::ValueWrite if row.range_end.is_none() => row
             .value
-            .as_deref()
             .filter(|v| v.len() <= WAL_MAX_VALUE_LEN)
             .ok_or_else(|| invalid("missing or oversized WAL value")),
         WalOpRole::PointDelete
@@ -28,19 +27,21 @@ fn parts(row: &TxnBatchRecord) -> MidgeResult<&[u8]> {
         }
         WalOpRole::RangeDelete if row.value.is_none() && row.expiration.is_none() => row
             .range_end
-            .as_deref()
-            .filter(|end| *end > row.key.as_ref())
+            .filter(|end| *end > row.key)
             .ok_or_else(|| invalid("invalid WAL range")),
         _ => Err(invalid("WAL operation and fields disagree")),
     }
 }
 
-fn put_row(out: &mut Vec<u8>, row: &TxnBatchRecord, limit: usize) -> MidgeResult<()> {
-    let data = parts(row)?;
-    let size = OP
-        .saturating_add(row.key.len())
+fn row_size(row: TxnBatchEncodeRecord<'_>, data: &[u8]) -> usize {
+    OP.saturating_add(row.key.len())
         .saturating_add(data.len())
-        .saturating_add(usize::from(row.expiration.is_some()) * 8);
+        .saturating_add(usize::from(row.expiration.is_some()) * 8)
+}
+
+fn put_row(out: &mut Vec<u8>, row: TxnBatchEncodeRecord<'_>, limit: usize) -> MidgeResult<()> {
+    let data = parts(row)?;
+    let size = row_size(row, data);
     if out.len().saturating_add(size) > limit {
         return Err(invalid("oversized WAL chunk"));
     }
@@ -51,7 +52,7 @@ fn put_row(out: &mut Vec<u8>, row: &TxnBatchRecord, limit: usize) -> MidgeResult
     if let Some(ttl) = row.expiration {
         out.put_u64_le(ttl);
     }
-    out.put_slice(&row.key);
+    out.put_slice(row.key);
     out.put_slice(data);
     Ok(())
 }
@@ -89,8 +90,21 @@ fn get_row(src: &mut Bytes, cf_id: u32, seq: u64) -> MidgeResult<TxnBatchRecord>
         expiration,
         range_end,
     };
-    parts(&row)?;
+    parts(view(&row, None))?;
     Ok(row)
+}
+
+fn view(row: &TxnBatchRecord, txn_id: Option<u64>) -> TxnBatchEncodeRecord<'_> {
+    TxnBatchEncodeRecord {
+        cf_id: row.cf_id,
+        op: row.op,
+        key: &row.key,
+        value: row.value.as_deref(),
+        seq: row.seq,
+        expiration: row.expiration,
+        range_end: row.range_end.as_deref(),
+        txn_id,
+    }
 }
 
 pub(super) struct Chunks {
@@ -123,6 +137,15 @@ impl Chunks {
     }
 
     pub fn encode(&mut self, rows: &[TxnBatchRecord], out: &mut Vec<u8>) -> MidgeResult<()> {
+        let id = self.txn.id;
+        self.encode_views(rows.iter().map(|row| view(row, Some(id))), out)
+    }
+
+    pub fn encode_views<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = TxnBatchEncodeRecord<'a>>,
+        out: &mut Vec<u8>,
+    ) -> MidgeResult<()> {
         let start = self.written;
         let count = u32::try_from(rows.len()).map_err(|_| invalid("WAL member count"))?;
         self.advance(start, count)?;
@@ -136,7 +159,10 @@ impl Chunks {
         out.put_u32_le(count);
         let limit = base + WAL_MAX_RECORD_LEN - if self.complete() { TRAILER } else { 0 };
         for (index, row) in (start..).zip(rows) {
-            if row.cf_id != self.txn.family || row.seq != self.txn.begin + 1 + u64::from(index) {
+            if row.cf_id != self.txn.family
+                || row.txn_id != Some(self.txn.id)
+                || row.seq != self.txn.begin + 1 + u64::from(index)
+            {
                 return Err(invalid("WAL family or sequence changed"));
             }
             put_row(out, row, limit)?;
@@ -196,4 +222,27 @@ impl Chunks {
         }
         Ok(())
     }
+}
+
+pub(in crate::selection) fn check_unit(
+    txn: Transaction,
+    unit: &crate::wal::sequenced::SequencedWalUnit,
+) -> MidgeResult<()> {
+    if txn.count()? as usize != unit.operations.len() {
+        return Err(invalid("WAL member count mismatch"));
+    }
+    let mut size = FIXED + TRAILER;
+    for (index, row) in crate::wal::encoding::txn_batch_views(&unit.operations).enumerate() {
+        if row.cf_id != txn.family
+            || row.txn_id != Some(txn.id)
+            || row.seq != txn.begin + 1 + index as u64
+        {
+            return Err(invalid("WAL member identity mismatch"));
+        }
+        size = size.saturating_add(row_size(row, parts(row)?));
+        if size > WAL_MAX_RECORD_LEN {
+            return Err(invalid("oversized WAL transaction"));
+        }
+    }
+    Ok(())
 }

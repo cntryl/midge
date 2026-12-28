@@ -1,0 +1,130 @@
+//! Engine transaction groups are validated before their first physical write.
+//! A receipt names the precise prefix that the worker may select after sync.
+use super::{invalid, successor, Identity, Journal, MidgeResult, Transaction};
+use crate::selection::{wal, Prefix};
+use crate::wal::{
+    append_completion::{WalAppendCompletion, WalAppendPrefix},
+    sequenced::SequencedWalUnit,
+    traits::{WalSyncCompletion, WalSyncPrefix},
+};
+use std::time::Instant;
+
+pub struct AppendedGroup {
+    database: Identity,
+    owner: Identity,
+    prefix: Prefix,
+    completion: WalAppendCompletion,
+}
+
+impl AppendedGroup {
+    #[must_use]
+    pub fn completion(&self) -> WalAppendCompletion {
+        self.completion
+    }
+}
+
+impl Journal {
+    /// Append the engine's prepared transactions without a durability barrier.
+    /// The worker holds the writer-effect fence across the entire group.
+    ///
+    /// # Errors
+    /// Rejects mismatched sequence assignments, ownership, family, size and I/O failures.
+    pub fn append_sequenced(
+        &mut self,
+        expected: WalAppendPrefix,
+        units: &[SequencedWalUnit],
+    ) -> MidgeResult<AppendedGroup> {
+        self.ready()?;
+        let started = Instant::now();
+        let root = &self.selector.selected;
+        let (database, owner) = (root.database, root.owner);
+        let start = self.log.prefix()?;
+        if expected.writer_epoch != root.epoch
+            || expected.segment_id != start.segment
+            || units
+                .first()
+                .is_none_or(|unit| unit.begin_sequence != expected.first_sequence)
+            || units
+                .last()
+                .is_none_or(|unit| unit.commit_sequence != expected.last_sequence)
+        {
+            return Err(invalid("WAL group does not match its ticket"));
+        }
+        let mut previous = self.log.last_sequence();
+        for unit in units {
+            let txn = Transaction::from(unit);
+            self.admit(txn)?;
+            if txn.begin <= previous {
+                return Err(invalid("overlapping WAL group"));
+            }
+            wal::check_unit(txn, unit)?;
+            previous = txn.commit;
+        }
+        let mut last_record_offset = start.end;
+        self.append_under_lease(|log| {
+            for unit in units {
+                last_record_offset = log.prefix()?.end;
+                log.append_unit(unit)?;
+            }
+            Ok(())
+        })?;
+        let prefix = self.log.prefix()?;
+        Ok(AppendedGroup {
+            database,
+            owner,
+            prefix,
+            completion: WalAppendCompletion {
+                prefix: expected,
+                start_offset: start.end,
+                last_record_offset,
+                end_offset: prefix.end,
+                elapsed: started.elapsed(),
+            },
+        })
+    }
+
+    /// Sync the file, then select exactly the admitted prefix. A later
+    /// buffered append can reach the device without entering this selection.
+    ///
+    /// # Errors
+    /// Refuses stale, foreign and mismatched tickets. A failed barrier fences
+    /// the writer and withholds its completion.
+    pub fn sync_sequenced(
+        &mut self,
+        group: &AppendedGroup,
+        ticket: WalSyncPrefix,
+        publication: Identity,
+    ) -> MidgeResult<WalSyncCompletion> {
+        self.ready()?;
+        let started = Instant::now();
+        let current = &self.selector.selected;
+        let append = group.completion.prefix;
+        let active = current
+            .active
+            .ok_or_else(|| invalid("missing active WAL"))?;
+        if group.database != current.database
+            || group.owner != current.owner
+            || ticket.writer_epoch != current.epoch
+            || ticket.writer_epoch != append.writer_epoch
+            || ticket.barrier_id != append.barrier_id
+            || ticket.segment_id != active.segment
+            || ticket.segment_id != append.segment_id
+            || ticket.first_sequence != append.first_sequence
+            || ticket.last_sequence != append.last_sequence
+            || ticket.end_offset != group.prefix.end
+            || ticket.end_offset <= active.end
+            || ticket.end_offset > self.log.prefix()?.end
+        {
+            return Err(invalid("WAL sync does not match the admitted prefix"));
+        }
+        let mut candidate = successor(current, publication)?;
+        candidate.active = Some(group.prefix);
+        self.sync_selection(candidate)?;
+        let completed_at = Instant::now();
+        Ok(WalSyncCompletion {
+            prefix: ticket,
+            elapsed: completed_at.saturating_duration_since(started),
+            completed_at,
+        })
+    }
+}

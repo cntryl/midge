@@ -21,6 +21,31 @@ pub struct SegmentWriter<W> {
 }
 
 impl<W: Write> SegmentWriter<W> {
+    pub(in crate::selection) fn last_sequence(&self) -> u64 {
+        self.progress.last
+    }
+
+    pub(in crate::selection) fn append_unit(
+        &mut self,
+        unit: &crate::wal::sequenced::SequencedWalUnit,
+    ) -> MidgeResult<()> {
+        if self.failed {
+            return Err(invalid("interrupted WAL append"));
+        }
+        self.failed = true;
+        let txn = Transaction::from(unit);
+        let mut state = Chunks::new(txn, self.progress.admit(txn)?);
+        append_frame_encoded(&mut self.frame, |out| {
+            state.encode_views(crate::wal::encoding::txn_batch_views(&unit.operations), out)
+        })?;
+        if !state.complete() {
+            return Err(invalid("unfinished WAL transaction"));
+        }
+        self.write_frame()?;
+        self.progress.commit(txn);
+        self.failed = false;
+        Ok(())
+    }
     pub(in crate::selection) fn extend_limit(&mut self, selected: &Root) {
         self.progress.limit = selected.sequence_limit;
     }

@@ -1067,15 +1067,40 @@ fn should_not_force_sync_immediately() -> MidgeResult<()> {
     Ok(())
 }
 
-#[test]
-fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> MidgeResult<()> {
-    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+fn selected_journal(
+    fs: Arc<dyn Fs>,
+    database: [u8; 16],
+) -> MidgeResult<(cntryl_midge_durability::selection::local::Journal, u64)> {
     use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaderStore, LeaseClock};
     use cntryl_midge_durability::selection::{
         local,
         namespace::{Namespace, Roles},
         Genesis,
     };
+    let owner = [2; 16];
+    let claim = Namespace::new(database, [3; 16], Roles::ALL)?.claim_local(fs.as_ref())?;
+    let lease = Arc::new(FsLeaderStore::new(fs.clone(), LeaseClock::default()));
+    let epoch = lease.acquire_leadership(&hex::encode(owner)).unwrap().epoch;
+    let journal = local::Journal::initialize(
+        fs,
+        lease,
+        claim,
+        Genesis {
+            database,
+            owner,
+            epoch,
+            publication: [4; 16],
+            sequence_limit: 32,
+            segment_limit: 4,
+        },
+    )?;
+    Ok((journal, epoch))
+}
+
+#[test]
+fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> MidgeResult<()> {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::selection::local;
     use cntryl_midge_durability::wal::{append_completion::WalAppendPrefix, traits::WalSyncPrefix};
 
     // Arrange
@@ -1113,25 +1138,8 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
         DurabilityPolicy::Batched,
     )?;
     let device = CrashDevice::new();
-    let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let database = [1; 16];
-    let owner = [2; 16];
-    let claim = Namespace::new(database, [3; 16], Roles::ALL)?.claim_local(fs.as_ref())?;
-    let lease = Arc::new(FsLeaderStore::new(fs.clone(), LeaseClock::default()));
-    let epoch = lease.acquire_leadership(&hex::encode(owner)).unwrap().epoch;
-    let mut journal = local::Journal::initialize(
-        fs,
-        lease,
-        claim,
-        Genesis {
-            database,
-            owner,
-            epoch,
-            publication: [4; 16],
-            sequence_limit: 32,
-            segment_limit: 4,
-        },
-    )?;
+    let (mut journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
     let group = [
         first.wal_batch.unit.unwrap(),
         second.wal_batch.unit.unwrap(),
@@ -1164,7 +1172,7 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
     )?;
 
     // Act
-    let stale = journal.sync_sequenced(
+    let wrong_ticket = journal.sync_sequenced(
         &admitted,
         WalSyncPrefix {
             barrier_id: 11,
@@ -1182,7 +1190,7 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
     })?;
 
     // Assert
-    assert!(stale.is_err());
+    assert!(wrong_ticket.is_err());
     assert_eq!(receipt.prefix, barrier);
     assert_eq!(selected.active.unwrap().end, barrier.end_offset);
     assert_eq!(keys, [Bytes::from_static(b"a"), Bytes::from_static(b"b")]);

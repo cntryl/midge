@@ -13,6 +13,9 @@ use cntryl_midge_core::io::{
 };
 use std::sync::Arc;
 
+mod group;
+pub use group::AppendedGroup;
+
 #[must_use]
 pub fn segment_path(id: u64) -> FsPath {
     FsPath::new(format!("WAL-{id:020}"))
@@ -271,6 +274,11 @@ impl Journal {
         txn: Transaction,
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
+        self.admit(txn)?;
+        self.append_under_lease(|log| log.append(txn, chunks))
+    }
+
+    fn admit(&self, txn: Transaction) -> MidgeResult<()> {
         self.ready()?;
         self.catalog.admit_append(txn)?;
         if txn.begin <= self.sequence_floor {
@@ -281,7 +289,14 @@ impl Journal {
                 "extend the sequence reservation before appending".into(),
             ));
         }
-        let mut chunks = Some(chunks);
+        Ok(())
+    }
+
+    fn append_under_lease(
+        &mut self,
+        append: impl FnOnce(&mut SegmentWriter<FileWriter>) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        let mut append = Some(append);
         let mut result = Err(invalid("WAL append did not run"));
         let root = &self.selector.selected;
         self.selector.fenced = true;
@@ -292,15 +307,11 @@ impl Journal {
                 root.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
-                    result = (|| {
-                        self.log.append(
-                            txn,
-                            chunks
-                                .take()
-                                .ok_or_else(|| invalid("repeated WAL append"))?,
-                        )?;
-                        self.log.flush()
-                    })();
+                    result = append
+                        .take()
+                        .ok_or_else(|| invalid("repeated WAL append"))
+                        .and_then(|write| write(&mut self.log))
+                        .and_then(|()| self.log.flush());
                 },
             )
             .map_err(|e| e.into_writer_effect_error("journal append"))?;
@@ -486,6 +497,11 @@ impl Journal {
     /// Returns no selection on a failed barrier, lost authority or stale root.
     pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
         let candidate = self.proposal(publication)?;
+        self.sync_selection(candidate)
+    }
+
+    fn sync_selection(&mut self, candidate: Root) -> MidgeResult<&Root> {
+        candidate.validate_after(&self.selector.selected)?;
         self.selector.fenced = true;
         self.log.sync(durable)?;
         self.selector.fenced = false;

@@ -17,7 +17,7 @@ mod tables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, restore};
 pub use history::{history_path, replay};
-pub use journal::{segment_path, Journal, Restart};
+pub use journal::{segment_path, AppendedGroup, Journal, Restart};
 pub use tables::TableFactory;
 
 /// Read the selected record only, without acquiring a writer lease.

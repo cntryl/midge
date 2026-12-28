@@ -16,6 +16,7 @@ mod records;
 mod writer;
 pub(super) use reader::{scan, scan_stream};
 pub use reader::{RawRecord, SalvageReport};
+pub(super) use records::check_unit;
 pub use writer::SegmentWriter;
 
 const MAGIC: &[u8; 8] = b"MDGEWL11";
@@ -50,6 +51,17 @@ impl Transaction {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n != 0)
             .ok_or_else(|| invalid("empty or overflowing WAL transaction"))
+    }
+}
+
+impl From<&crate::wal::sequenced::SequencedWalUnit> for Transaction {
+    fn from(unit: &crate::wal::sequenced::SequencedWalUnit) -> Self {
+        Self {
+            family: unit.cf_id,
+            begin: unit.begin_sequence,
+            commit: unit.commit_sequence,
+            id: unit.txn_id,
+        }
     }
 }
 
