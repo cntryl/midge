@@ -937,6 +937,44 @@ fn should_return_unknown_outcome_when_spilled_strict_sync_fails(
 const RUNTIME_PANIC_CHILD: &str = "MIDGE_RUNTIME_PANIC_CHILD";
 
 #[test]
+fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let state = RuntimeState::new(directory.path().to_path_buf(), false);
+    let config = RuntimeConfig {
+        write_backpressure: crate::config::WriteBackpressureConfig {
+            pending_compaction_hard_limit: Some(1024),
+            ..Default::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    let (runtime, _) = Runtime::new();
+    let (mut runtime, handle) = runtime.start_with_config(state, config)?;
+    handle.write_admission.update_manifest(1024);
+
+    // Act
+    let stalled = handle.check_ingest_write_stall(0);
+    handle.write_admission.update_manifest(0);
+    let cleared = handle.check_ingest_write_stall(0);
+
+    // Assert
+    assert!(matches!(stalled, Err(MidgeError::WriteStall(message))
+        if message.contains("pending compaction debt") && !message.contains("memory")));
+    assert!(cleared.is_ok());
+    assert_eq!(
+        handle
+            .diagnostics
+            .write_admission_snapshot()
+            .ingest_hint_total,
+        1
+    );
+    handle.shutdown(Duration::from_secs(2))?;
+    assert!(runtime.wait_for_exit(Duration::from_secs(2)));
+    Ok(())
+}
+
+#[test]
 fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
     // Arrange
     let (_runtime, mut handle) = Runtime::new();
@@ -945,7 +983,7 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
     let mask = crate::diagnostics::PRESSURE_MEMORY | crate::diagnostics::PRESSURE_CLOUD_PENDING;
 
     // Act
-    let stalled = thread::scope(|scope| {
+    let rejected = thread::scope(|scope| {
         let check = scope.spawn(|| handle.check_ingest_write_stall(0));
         let RuntimeMsg::CheckWriteStall { request_id, cf_id } = rx.recv().unwrap() else {
             panic!("expected advisory preflight");
@@ -953,14 +991,14 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
         assert_eq!(cf_id, 0);
         handle.router.complete(RuntimeResponse::WriteStallStatus {
             request_id,
-            is_stalled: true,
             pressure_mask: mask,
         });
-        check.join().unwrap().unwrap()
+        check.join().unwrap()
     });
 
     // Assert: overlapping causes describe one rejected preflight.
-    assert!(stalled);
+    assert!(matches!(&rejected, Err(MidgeError::WriteStall(message))
+        if message.contains("memtable memory pressure") && message.contains("cloud WAL backlog")));
     let counts = handle.diagnostics.write_admission_snapshot();
     assert_eq!(counts.ingest_hint_total, 1);
     assert_eq!(counts.hint_memory_total, 1);
@@ -976,7 +1014,6 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
         };
         handle.router.complete(RuntimeResponse::WriteStallStatus {
             request_id,
-            is_stalled: true,
             pressure_mask: mask,
         });
         assert!(check.join().unwrap().unwrap());
@@ -992,12 +1029,53 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
 fn should_retain_conservative_preflight_when_pressure_check_times_out() {
     // Arrange
     let (_runtime, mut handle) = Runtime::new();
-    let (tx, _rx) = crossbeam::channel::bounded(1);
+    let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
+    let coordinator = crate::engine::IngestCoordinator::new(0);
+    let submit = || {
+        coordinator.submit_ops(
+            &handle,
+            TransactionSubmission {
+                ops: vec![TransactionOp::Delete {
+                    cf_id: 0,
+                    key: bytes::Bytes::from_static(b"key"),
+                }],
+                charge: None,
+                assertions: Vec::new(),
+                durability_policy: Some(DurabilityPolicy::Batched),
+                start_sequence: None,
+                conflict_policy: ConflictPolicy::LastWriteWins,
+            },
+            false,
+        )
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(submit);
+        let RuntimeMsg::ApplyTransaction { request_id, .. } = rx.recv().unwrap() else {
+            panic!("expected first write");
+        };
+        handle.router.complete(RuntimeResponse::TransactionApplied {
+            request_id,
+            last_sequence: 1,
+            op_count: 1,
+            write_stall_hint: true,
+        });
+        assert_eq!(first.join().unwrap().unwrap(), 1);
+    });
+
     // Act
-    let stalled = handle.check_ingest_write_stall(0).unwrap();
+    let rejected = submit();
+
     // Assert
-    assert!(stalled);
+    assert!(
+        matches!(&rejected, Err(MidgeError::WriteStall(message)) if message == "write stalled for CF 0"),
+        "{rejected:?}"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(RuntimeMsg::CheckWriteStall { cf_id: 0, .. })
+    ));
+    assert!(rx.is_empty());
     let counts = handle.diagnostics.write_admission_snapshot();
     assert_eq!(counts.ingest_hint_total, 1);
     assert_eq!(counts.hint_unknown_total, 1);

@@ -248,6 +248,13 @@ Reads do not take a durability level: a reader sees every visible write,
 including `cloud_async()` writes that are not yet cloud durable. A read
 pinned at the cloud-durable frontier is tracked as a separate feature (#958).
 
+Before submitting a write, Midge may recheck pressure reported by an earlier
+commit. A failed check returns a retryable `MidgeError::WriteStall` before the
+new transaction reaches the WAL. The message identifies known causes, such
+as a full L0 or a cloud WAL backlog. If the runtime cannot answer the probe,
+the message identifies the stalled column family. Retry with a fresh
+transaction after pressure clears.
+
 Every synchronous runtime response also has a deadline. When the response to a
 commit with writes misses it, the runtime may already have accepted the
 transaction and may complete it later: the timeout removes the caller's response

@@ -2428,6 +2428,47 @@ fn should_report_stall_hint_for_transaction_actual_column_family() -> MidgeResul
 }
 
 #[test]
+fn should_scope_stall_pressure_to_the_probed_column_family() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = EventLoopFixture::batched()?;
+    let state = &mut fixture.event_loop.state;
+    let cf_id = state.create_cf("full".to_string())?;
+    state.limits.l0_compaction_trigger = 1;
+    state.limits.max_immutable_memtables = 1;
+    state.manifest.test_mut().files.extend((0..3).map(|index| {
+        cntryl_midge_durability::metadata::FileMeta {
+            name: format!("l0-{index}.sst"),
+            level: 0,
+            cf_id,
+            ..Default::default()
+        }
+    }));
+    let full = fixture.register(905);
+    let clear = fixture.register(906);
+
+    // Act
+    fixture.event_loop.handle_check_write_stall(905, cf_id);
+    fixture.event_loop.handle_check_write_stall(906, 0);
+
+    // Assert
+    assert!(matches!(
+        recv_response(&full),
+        RuntimeResponse::WriteStallStatus {
+            pressure_mask: crate::diagnostics::PRESSURE_L0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        recv_response(&clear),
+        RuntimeResponse::WriteStallStatus {
+            pressure_mask: 0,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
 fn should_stall_before_wal_when_transaction_would_exceed_hard_l0_ceiling() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;

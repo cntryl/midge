@@ -99,6 +99,8 @@ pub(crate) const PRESSURE_L0: u8 = 2;
 pub(crate) const PRESSURE_MEMORY: u8 = 4;
 pub(crate) const PRESSURE_CLOUD_PENDING: u8 = 8;
 pub(crate) const PRESSURE_UPLOAD_STALLED: u8 = 16;
+pub(crate) const PRESSURE_COMPACTION_DEBT: u8 = 32;
+pub(crate) const PRESSURE_CLOUD_CAPACITY: u8 = 64;
 
 /// Read-path counters owned by one runtime.
 ///
@@ -302,7 +304,10 @@ impl RuntimeDiagnostics {
             self.record_write_admission_rejection(WriteAdmissionRejection::HintUnknown);
         }
         for (bit, reason) in [
-            (PRESSURE_RUNTIME, WriteAdmissionRejection::HintRuntime),
+            (
+                PRESSURE_RUNTIME | PRESSURE_COMPACTION_DEBT,
+                WriteAdmissionRejection::HintRuntime,
+            ),
             (PRESSURE_L0, WriteAdmissionRejection::HintL0),
             (PRESSURE_MEMORY, WriteAdmissionRejection::HintMemory),
             (
@@ -310,7 +315,7 @@ impl RuntimeDiagnostics {
                 WriteAdmissionRejection::HintCloudPending,
             ),
             (
-                PRESSURE_UPLOAD_STALLED,
+                PRESSURE_UPLOAD_STALLED | PRESSURE_CLOUD_CAPACITY,
                 WriteAdmissionRejection::HintUploadStalled,
             ),
         ] {
