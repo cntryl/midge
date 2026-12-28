@@ -1,7 +1,7 @@
 //! Shared input and correctness checks for the SST layout comparisons.
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{Fs, FsPath, RealFs};
-use cntryl_midge_core::types::{EntryType, KeyState};
+use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use cntryl_midge_table::sst::{
     fs::{finish_writer_to_path, SstFileIo},
     v6, FsSstFactoryIo, SstFactory,
@@ -38,21 +38,26 @@ impl Fixture {
         let mut writer = factory.create().expect("SST writer");
         let mut rng = StdRng::seed_from_u64(0x5e11_0001);
         let history = key(KEYS * 2);
+        let covered = key(KEYS * 2 + 1);
+        let expires = key(KEYS * 2 + 2);
+        let deletion = RangeTombstone::new(covered.to_vec(), expires.to_vec(), 9);
         let rows = (0..KEYS)
             .map(|id| (key(id * 2), id + 1))
             .chain((1..=VERSIONS).rev().map(|seq| (history, seq)))
+            .chain([(covered, 7), (expires, 8), (expires, 3)])
             .map(|(key, sequence)| {
+                let expiration = (key == expires && sequence == 8).then_some(20);
                 let mut value = vec![0; VALUE_LEN];
                 rng.fill_bytes(&mut value);
                 writer
-                    .add_sorted_with_meta(&key, Some(&value), sequence, EntryType::Put, None)
+                    .add_sorted_with_meta(&key, Some(&value), sequence, EntryType::Put, expiration)
                     .expect("write V5 control");
                 v6::Point {
                     key: key.to_vec(),
                     sequence,
                     value: Some(value),
                     op_type: EntryType::Put,
-                    expiration: None,
+                    expiration,
                 }
             });
         let mut sink = std::fs::File::create(directory.path().join(V6)).expect("V6 fixture");
@@ -62,9 +67,12 @@ impl Fixture {
             page_bytes: block_size,
             compression: cntryl_midge_core::codec::CompressionPolicy::default(),
         }
-        .write(&mut sink, rows, &[])
+        .write(&mut sink, rows, &[deletion])
         .expect("write V6");
         drop(sink);
+        writer
+            .add_range_tombstone(&covered, &expires, 9)
+            .expect("write V5 range");
         finish_writer_to_path(writer, &directory.path().join(V5)).expect("finalize SST");
         let probes = (0..512_u64)
             .map(|i| key((i * 7_919 % KEYS) * 2 + i % 2))
@@ -76,7 +84,25 @@ impl Fixture {
             history,
         };
         let v5 = fixture.open(false);
-        fixture.v6().verify().expect("verify all V6 frames");
+        let checked = fixture.v6();
+        checked.verify().expect("verify all V6 frames");
+        assert_eq!(
+            checked.get(&covered, 9, 20).unwrap(),
+            KeyState::Tombstone(9)
+        );
+        assert_eq!(
+            checked.get(&expires, 9, 20).unwrap(),
+            KeyState::Tombstone(8)
+        );
+        assert!(matches!(
+            checked.get(&covered, 8, 20).unwrap(),
+            KeyState::Value(_, 7, ..)
+        ));
+        assert!(matches!(
+            checked.get(&expires, 9, 19).unwrap(),
+            KeyState::Value(_, 8, ..)
+        ));
+        drop(checked);
         let trial = fixture.open(true);
         for (i, key) in fixture.probes.iter().enumerate() {
             let control = v5.get(key, u64::MAX).0;

@@ -7,9 +7,15 @@ use layout::{key, Fixture, KEYS};
 
 #[test]
 fn should_preserve_probe_results_after_eviction_and_reopen_with_the_layout_fixture() {
+    for page in [8, 16, 32, 64] {
+        check_eviction(page * 1024);
+    }
+}
+
+fn check_eviction(page: usize) {
     // Arrange
-    let fixture = Fixture::new(8 * 1024);
-    let budget = ResourceBudget::new(384 * 1024);
+    let fixture = Fixture::new(page);
+    let budget = ResourceBudget::new(384 * 1024 + page * 4);
     let control = fixture.open(false);
     assert!(fixture.size(true) > budget.limit() as u64);
     assert!(control.metadata_bytes() > 0);
