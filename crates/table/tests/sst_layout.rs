@@ -2,9 +2,101 @@
 mod layout;
 
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_core::types::KeyState;
-use layout::{key, Fixture, Reader, KEYS};
+use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
+use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
+use cntryl_midge_table::sst::v6;
+use layout::{key, Fixture, Reader, KEYS, TABLE};
 use std::sync::Arc;
+
+fn write_table(
+    points: impl IntoIterator<Item = v6::Point>,
+    ranges: &[RangeTombstone],
+) -> (tempfile::TempDir, RealFs, v6::Footer) {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = RealFs::new(dir.path()).unwrap();
+    let mut file = std::fs::File::create(dir.path().join("table.sst")).unwrap();
+    let footer = v6::Builder {
+        table: TABLE,
+        family: 0,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    }
+    .write(&mut file, points, ranges)
+    .unwrap();
+    (dir, fs, footer)
+}
+
+fn point(key: Vec<u8>) -> v6::Point {
+    v6::Point {
+        key,
+        sequence: 1,
+        value: Some(vec![42; 1024]),
+        op_type: EntryType::Put,
+        expiration: None,
+    }
+}
+
+#[test]
+fn should_stream_a_full_scan_without_filling_the_random_read_cache() {
+    // Arrange
+    let (_dir, fs, _) = write_table((0..120).map(|id| point(key(id).to_vec())), &[]);
+    let pool = ResourceBudget::new(96 * 1024);
+    let file = fs.open_read(&FsPath::new("table.sst")).unwrap();
+    let reader = v6::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
+
+    for reverse in [false, true] {
+        // Act
+        let scan = reader.state_scan(None, None, reverse, 1, 0).unwrap();
+        let mut rows = 0;
+        for row in scan {
+            let (found, value) = row.unwrap();
+            let expected = if reverse { 119 - rows } else { rows };
+            assert_eq!(&found[..], &key(expected));
+            assert!(matches!(value, KeyState::Value(bytes, 1, ..) if bytes.len() == 1024));
+            rows += 1;
+        }
+
+        // Assert
+        assert_eq!(rows, 120);
+        assert!(pool.used() < 80 * 1024, "the completed scan pinned data pages");
+    }
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn should_reuse_external_roots_until_cache_admission_is_disabled() {
+    // Arrange
+    let range = RangeTombstone::new(vec![b'a'; 34 * 1024], vec![b'z'; 34 * 1024], 2);
+    let (_dir, fs, footer) = write_table([point(vec![b'k'; 16 * 1024])], &[range]);
+    let points = footer.points.unwrap();
+    let ranges = footer.ranges.unwrap();
+    let tail = v6::TAIL_BYTES as u64;
+    assert!(points.offset < footer.length - tail);
+    assert!(ranges.offset < footer.length - tail);
+    let pool = ResourceBudget::new(1024 * 1024);
+    let file = fs.open_read(&FsPath::new("table.sst")).unwrap();
+    let reader = v6::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
+    let before = pool.used();
+
+    // Act
+    assert_eq!(reader.get(b"\xff", 2, 0).unwrap(), KeyState::Absent);
+    let first = reader.read_counts();
+    assert_eq!(reader.get(b"\xff", 2, 0).unwrap(), KeyState::Absent);
+
+    // Assert
+    assert_eq!(first, (tail + points.size + ranges.size, 0, 0));
+    assert_eq!(reader.read_counts(), first);
+    assert!(pool.used() > before);
+    let reader = reader.without_cache();
+    assert_eq!(pool.used(), before);
+    assert_eq!(reader.get(b"\xff", 2, 0).unwrap(), KeyState::Absent);
+    assert_eq!(reader.read_counts().0, first.0 + points.size + ranges.size);
+    assert_eq!(pool.used(), before);
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+}
 
 #[test]
 fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs() {
