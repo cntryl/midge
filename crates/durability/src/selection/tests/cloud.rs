@@ -41,6 +41,92 @@ fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> ControlStore
 }
 
 #[test]
+fn should_recover_the_selected_family_incarnation_when_a_drop_reply_is_lost() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let original = writer.create_family("events", [8; 16], &deadline).unwrap();
+    store.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+
+    // Act
+    writer.drop_family(original, [9; 16], &deadline).unwrap();
+    store.set_schedule(Schedule::Eager);
+    let next = writer.create_family("events", [10; 16], &deadline).unwrap();
+    let selected = source.read(&deadline).unwrap();
+    writer.release(&deadline).unwrap();
+    let fresh = control(&store, &clock);
+    let successor = fresh.acquire([11; 16], &deadline).unwrap();
+
+    // Assert
+    assert_ne!(original, next);
+    assert_eq!(successor.catalog().family_id("events"), Some(next));
+    assert_eq!(successor.catalog().family_id("default"), Some(0));
+    assert_eq!(selected.manifest.id, [10; 16]);
+    assert_eq!(selected.intents.id, selected.manifest.id);
+}
+
+#[test]
+fn should_refuse_acquisition_before_mutation_when_a_selected_catalog_body_is_damaged() {
+    for kind in [Kind::Manifest, Kind::Intents] {
+        // Arrange
+        let store = SimulatedObjectStore::eager();
+        let clock = SimulatedClock::new();
+        let source = control(&store, &clock);
+        let deadline = OperationDeadline::unbounded();
+        let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+        writer.create_family("events", [8; 16], &deadline).unwrap();
+        writer.release(&deadline).unwrap();
+        let root = source.read(&deadline).unwrap();
+        let selected = if kind == Kind::Manifest {
+            root.manifest
+        } else {
+            root.intents
+        };
+        let key = format!("db/{}", local::metadata_path(&selected).unwrap().0);
+        let mut image = store.image();
+        image.objects.get_mut(&key).unwrap()[11] ^= 1;
+        let damaged = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+        let restarted = control(&damaged, &clock);
+
+        // Act
+        let read = restarted.read(&deadline);
+        let acquire = restarted.acquire([9; 16], &deadline);
+
+        // Assert
+        assert!(read.is_err());
+        assert!(acquire.is_err());
+        assert_eq!(damaged.image().objects, image.objects);
+    }
+}
+
+#[test]
+fn should_refuse_to_select_unverified_catalog_references_in_a_raw_proposal() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let before = source.read(&deadline).unwrap();
+    let mut candidate = writer.proposal([8; 16]).unwrap();
+    candidate.manifest.id = [9; 16];
+    candidate.intents.id = [9; 16];
+
+    // Act
+    let result = writer.publish(candidate, &deadline);
+
+    // Assert
+    assert!(
+        result.is_err(),
+        "selected a manifest that was never uploaded"
+    );
+    assert_eq!(source.read(&deadline).unwrap(), before);
+}
+
+#[test]
 fn should_grant_the_final_cut_to_one_replacement_even_when_acceptance_loses_its_reply() {
     // Arrange
     let store = SimulatedObjectStore::eager();
