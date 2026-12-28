@@ -18,6 +18,7 @@ use cntryl_midge_table::{
     sst::v6::{Builder, Point},
 };
 
+mod restart;
 mod worker;
 
 fn write_candidate(device: &CrashDevice, table: Identity) -> TableId {
