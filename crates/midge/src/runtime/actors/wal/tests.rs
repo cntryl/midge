@@ -1099,6 +1099,59 @@ fn selected_journal(
 }
 
 #[test]
+fn should_recover_buffered_rows_after_a_strict_commit_across_an_unlogged_gap() -> MidgeResult<()> {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::selection::local;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let device = CrashDevice::new();
+    let database = [1; 16];
+    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 32)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Batched,
+        BatchConfig::default(),
+        epoch,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    actor.replace_writer_for_test(journal.into_writer(memory.clone())?);
+    let mut write = |id, key, policy| {
+        let prepared = prepare_put_transaction(&mut actor, &mut state, id, key, b"value", policy)?;
+        actor.append_prepared_transactions(&mut state, vec![prepared])?;
+        Ok::<_, MidgeError>(())
+    };
+
+    // Act
+    write(1, b"buffered", DurabilityPolicy::Batched)?;
+    let before = local::recover_memtables(&device.fs(), database, &memory)?;
+    write(2, b"unlogged", DurabilityPolicy::BestEffort)?;
+    write(3, b"strict", DurabilityPolicy::Strict)?;
+    drop(actor);
+    device.power_loss_with(|d| d.options - 1);
+    let recovered = local::recover_memtables(&device.fs(), database, &memory)?;
+    let table = &recovered.memtables[&0];
+
+    // Assert
+    assert!(before.memtables.is_empty());
+    assert_eq!(recovered.through, state.sequence);
+    assert_eq!(
+        table.get_at_seq(b"buffered", state.sequence)?,
+        Some(b"value".to_vec())
+    );
+    assert_eq!(table.get_at_seq(b"unlogged", state.sequence)?, None);
+    assert_eq!(
+        table.get_at_seq(b"strict", state.sequence)?,
+        Some(b"value".to_vec())
+    );
+    assert_eq!(state.wal.frontiers.last_synced(), state.sequence);
+    Ok(())
+}
+
+#[test]
 fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeResult<()> {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
