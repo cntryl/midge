@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Barrier;
@@ -43,6 +44,7 @@ pub struct MultiClientRunStats {
     pub latency_p99_us: u64,
     pub latency_max_us: u64,
     latency_quantiles_us: Vec<u64>,
+    clients: Vec<ClientObservation>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -347,6 +349,9 @@ impl MultiClientRunStats {
         for latency_us in &self.latency_quantiles_us {
             ctx.record_latency(Duration::from_micros(*latency_us));
         }
+        for (id, client) in self.clients.iter().enumerate() {
+            client.record(ctx, id);
+        }
     }
 }
 
@@ -375,6 +380,7 @@ pub fn configure_workload_parameters(
     ctx.parameter("storage_profile", profile);
     ctx.parameter("clients", clients);
     ctx.parameter("measured_secs", measured.as_secs());
+    ctx.parameter("worker_heartbeat", heartbeat_enabled(watchdog_enabled()));
     ctx.parameter(
         "latency_observation_source",
         "aggregate_histogram_256_quantiles",
@@ -410,9 +416,53 @@ pub(crate) fn record_sample_count(ctx: &mut StressContext, name: &'static str, v
     );
 }
 
+#[derive(Clone, Debug, Default)]
+struct ClientObservation {
+    elapsed: Duration,
+    completed_time: Duration,
+    operations: u64,
+    retries: u64,
+    cancelled: bool,
+    p50_us: u64,
+    p99_us: u64,
+}
+
+impl ClientObservation {
+    fn record(&self, ctx: &mut StressContext, id: usize) {
+        use ObservationUnit::{Count, Microseconds, Nanoseconds};
+        let outside = self.elapsed.saturating_sub(self.completed_time);
+        for (name, value, unit) in [
+            ("completed", self.operations, Count),
+            ("retries", self.retries, Count),
+            ("cancelled", u64::from(self.cancelled), Count),
+            ("elapsed", u128_to_u64(self.elapsed.as_nanos()), Nanoseconds),
+            (
+                "completed_time",
+                u128_to_u64(self.completed_time.as_nanos()),
+                Nanoseconds,
+            ),
+            (
+                "outside_completed_time",
+                u128_to_u64(outside.as_nanos()),
+                Nanoseconds,
+            ),
+            ("p50", self.p50_us, Microseconds),
+            ("p99", self.p99_us, Microseconds),
+        ] {
+            ctx.record_observation(
+                format!("client_{id}_{name}"),
+                observation_f64(value),
+                unit,
+                ObservationDirection::Informational,
+            );
+        }
+    }
+}
+
 struct ClientRunStats {
     operations: u64,
     latency_us: Histogram<u64>,
+    observation: ClientObservation,
 }
 
 impl ClientRunStats {
@@ -420,6 +470,7 @@ impl ClientRunStats {
         Self {
             operations: 0,
             latency_us: Histogram::<u64>::new(3).expect("create client latency histogram"),
+            observation: ClientObservation::default(),
         }
     }
 
@@ -428,18 +479,27 @@ impl ClientRunStats {
             .record(duration_to_micros(elapsed))
             .expect("record client latency");
     }
+
+    fn finish_observation(&mut self, elapsed: Duration) {
+        self.observation.elapsed = elapsed;
+        self.observation.operations = self.operations;
+        self.observation.p50_us = self.latency_us.value_at_percentile(50.0);
+        self.observation.p99_us = self.latency_us.value_at_percentile(99.0);
+    }
 }
 
 /// Join every client before reporting a failure, so a partial set of
 /// operation counts can never be mistaken for a successful benchmark run.
-fn collect_client_runs(handles: Vec<thread::JoinHandle<ClientRunStats>>) -> (u64, Histogram<u64>) {
+fn collect_client_runs(handles: Vec<thread::JoinHandle<ClientRunStats>>) -> MultiClientRunStats {
     let mut total_ops = 0_u64;
+    let mut clients = Vec::with_capacity(handles.len());
     let mut latency_us = Histogram::<u64>::new(3).expect("create aggregate latency histogram");
     let mut first_failure = None;
     for handle in handles {
         match handle.join() {
             Ok(result) => {
                 total_ops = total_ops.wrapping_add(result.operations);
+                clients.push(result.observation);
                 latency_us
                     .add(&result.latency_us)
                     .expect("merge compatible latency histograms");
@@ -454,7 +514,15 @@ fn collect_client_runs(handles: Vec<thread::JoinHandle<ClientRunStats>>) -> (u64
     if let Some(failure) = first_failure {
         std::panic::resume_unwind(failure);
     }
-    (total_ops, latency_us)
+    MultiClientRunStats {
+        operations: total_ops,
+        latency_p50_us: latency_us.value_at_percentile(50.0),
+        latency_p95_us: latency_us.value_at_percentile(95.0),
+        latency_p99_us: latency_us.value_at_percentile(99.0),
+        latency_max_us: latency_us.max(),
+        latency_quantiles_us: latency_quantiles_us(&latency_us),
+        clients,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -985,6 +1053,12 @@ where
     }
 }
 
+// A worker can retry several writes inside one callback. Only a retry needs
+// to touch this counter, and the worker owns it for the duration of its loop.
+thread_local! {
+    static WRITE_RETRIES: Cell<u64> = const { Cell::new(0) };
+}
+
 /// Retry write stalls and report whether the logical operation completed.
 /// Cancellation before success returns `false`; an actual success remains
 /// completed when the stop signal arrives before the callback returns.
@@ -1001,14 +1075,19 @@ pub fn retry_write_stall_observed<F>(
 where
     F: FnMut() -> MidgeResult<()>,
 {
+    let mut retrying = false;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
 
+        if retrying {
+            WRITE_RETRIES.set(WRITE_RETRIES.get().saturating_add(1));
+        }
         match op() {
             Ok(()) => return Ok(true),
             Err(MidgeError::WriteStall(_)) => {
+                retrying = true;
                 while !stop.load(Ordering::Acquire) {
                     match engine.wait_for_write_stall_clear(cf_id, Duration::from_millis(50)) {
                         Ok(true) => break,
@@ -1096,21 +1175,22 @@ where
     let mut handles = Vec::with_capacity(clients);
 
     // Optional watchdog to detect stalls. Enable by setting MIDGE_YCSB_WATCHDOG=1.
-    let watchdog_enabled = std::env::var_os("MIDGE_YCSB_WATCHDOG").is_some();
+    let watchdog_enabled = watchdog_enabled();
     let watchdog_secs: u64 = std::env::var("MIDGE_YCSB_WATCHDOG_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
 
-    // Shared last-op timestamp (milliseconds since UNIX_EPOCH).
-    let last_op_ts = Arc::new(AtomicU64::new(millis_since_epoch()));
+    // Only a watchdog or an explicit control run needs a shared timestamp.
+    let last_op_ts =
+        heartbeat_enabled(watchdog_enabled).then(|| Arc::new(AtomicU64::new(millis_since_epoch())));
 
     for client_id in 0..clients {
         let engine = Arc::clone(engine);
         let stop = Arc::clone(&stop);
         let barrier = Arc::clone(&barrier);
         let client_step = make_client(client_id, Arc::clone(&stop));
-        let last_op_ts = Arc::clone(&last_op_ts);
+        let last_op_ts = last_op_ts.clone();
 
         // Get the CF (it was created in load phase)
         // Note: The actual CF name ("cf1", "data", etc.) varies by benchmark,
@@ -1134,7 +1214,7 @@ where
                 engine.as_ref(),
                 &cf,
                 stop.as_ref(),
-                last_op_ts.as_ref(),
+                last_op_ts.as_deref(),
                 client_id,
                 client_step,
             )
@@ -1147,7 +1227,7 @@ where
     // Start watchdog thread if enabled. It will panic with diagnostics when a stall is detected.
     let watchdog_handle = if watchdog_enabled {
         let stop = Arc::clone(&stop);
-        let last_op_ts = Arc::clone(&last_op_ts);
+        let last_op_ts = last_op_ts.expect("watchdog requires a heartbeat");
         Some(thread::spawn(move || {
             let poll_interval = std::time::Duration::from_secs(1);
             loop {
@@ -1175,22 +1255,28 @@ where
     stop.store(true, Ordering::Release);
 
     let watchdog_failure = watchdog_handle.and_then(|handle| handle.join().err());
-    let (total_ops, latency_us) = collect_client_runs(handles);
+    let stats = collect_client_runs(handles);
     if let Some(failure) = watchdog_failure {
         std::panic::resume_unwind(failure);
     }
 
-    if total_ops == 0 {
-        return MultiClientRunStats::default();
-    }
+    stats
+}
 
-    MultiClientRunStats {
-        operations: total_ops,
-        latency_p50_us: latency_us.value_at_percentile(50.0),
-        latency_p95_us: latency_us.value_at_percentile(95.0),
-        latency_p99_us: latency_us.value_at_percentile(99.0),
-        latency_max_us: latency_us.max(),
-        latency_quantiles_us: latency_quantiles_us(&latency_us),
+fn watchdog_enabled() -> bool {
+    std::env::var_os("MIDGE_YCSB_WATCHDOG").is_some()
+}
+
+fn heartbeat_enabled(watchdog: bool) -> bool {
+    let control = std::env::var_os("MIDGE_YCSB_HEARTBEAT");
+    track_heartbeat(watchdog, control.as_deref())
+}
+
+fn track_heartbeat(watchdog: bool, control: Option<&std::ffi::OsStr>) -> bool {
+    match control {
+        None => watchdog,
+        Some(value) if value == "always" => true,
+        Some(_) => panic!("MIDGE_YCSB_HEARTBEAT must be 'always' or unset"),
     }
 }
 
@@ -1198,7 +1284,7 @@ fn run_observed_client_loop<Step>(
     engine: &Engine,
     cf: &ColumnFamilyHandle,
     stop: &AtomicBool,
-    last_op_ts: &AtomicU64,
+    last_op_ts: Option<&AtomicU64>,
     client_id: usize,
     mut client_step: Step,
 ) -> ClientRunStats
@@ -1212,17 +1298,21 @@ where
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
 
+    WRITE_RETRIES.set(0);
+    let started_at = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let start = Instant::now();
         let completed = client_step(engine, cf, op_index);
         if !completed {
+            stats.observation.cancelled = true;
             break;
         }
         let elapsed = start.elapsed();
+        stats.observation.completed_time += elapsed;
 
-        // Update heartbeat timestamp after each logical operation.
-        let now_ms = millis_since_epoch();
-        last_op_ts.store(now_ms, Ordering::Release);
+        if let Some(heartbeat) = last_op_ts {
+            heartbeat.store(millis_since_epoch(), Ordering::Release);
+        }
 
         if let Some(threshold) = slow_op_ms {
             let el_ms = u128_to_u64(elapsed.as_millis());
@@ -1237,6 +1327,8 @@ where
         stats.operations = stats.operations.wrapping_add(1);
         op_index = op_index.wrapping_add(1);
     }
+    stats.observation.retries = WRITE_RETRIES.get();
+    stats.finish_observation(started_at.elapsed());
     stats
 }
 
@@ -1278,12 +1370,16 @@ where
             }
 
             let mut stats = ClientRunStats::empty();
+            let started_at = Instant::now();
             for op_index in 0..operations_per_client {
                 let start = Instant::now();
                 client_step(engine.as_ref(), &cf, op_index);
-                stats.record_latency(start.elapsed());
+                let elapsed = start.elapsed();
+                stats.observation.completed_time += elapsed;
+                stats.record_latency(elapsed);
                 stats.operations = stats.operations.wrapping_add(1);
             }
+            stats.finish_observation(started_at.elapsed());
             stats
         }));
     }
@@ -1291,25 +1387,11 @@ where
     barrier.wait();
     let started_at = Instant::now();
 
-    let (total_ops, latency_us) = collect_client_runs(handles);
+    let stats = collect_client_runs(handles);
     stop.store(true, Ordering::Release);
     let elapsed = started_at.elapsed();
 
-    if total_ops == 0 {
-        return (MultiClientRunStats::default(), elapsed);
-    }
-
-    (
-        MultiClientRunStats {
-            operations: total_ops,
-            latency_p50_us: latency_us.value_at_percentile(50.0),
-            latency_p95_us: latency_us.value_at_percentile(95.0),
-            latency_p99_us: latency_us.value_at_percentile(99.0),
-            latency_max_us: latency_us.max(),
-            latency_quantiles_us: latency_quantiles_us(&latency_us),
-        },
-        elapsed,
-    )
+    (stats, elapsed)
 }
 
 const DEFAULT_BATCH_OPS: usize = 50_000;

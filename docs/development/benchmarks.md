@@ -368,5 +368,17 @@ upload outcomes. `cache_hit_ratio` is a 0–1 ratio. These observations are
 captured outside the timed window; asynchronous cloud WAL upload failures also
 contribute to the row's correctness failures.
 
+YCSB duration workers update a shared timestamp only when
+`MIDGE_YCSB_WATCHDOG` is set or `MIDGE_YCSB_HEARTBEAT=always` enables the
+measurement control. The `worker_heartbeat` parameter records the choice.
+For a paired run, leave the watchdog off and alternate between an unset
+heartbeat control and `always` on the same source revision.
+
+Each client reports completed operations, actual write retries, cancellation,
+p50 and p99 latency, and time inside and outside completed operations. The
+elapsed time covers the worker loop after the staggered start. Time outside
+completed operations includes loop overhead and any interrupted final step.
+An uncaught worker error fails the sample.
+
 That output is the truth surface for deciding whether a row should stay a gate,
 move to diagnostic, or be rewritten.

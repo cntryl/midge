@@ -86,7 +86,7 @@ fn should_exclude_cancelled_write_when_stop_precedes_actual_commit() {
         fixture.engine.as_ref(),
         &fixture.family,
         &stop,
-        &heartbeat,
+        Some(&heartbeat),
         0,
         |engine, family, _| {
             steps += 1;
@@ -130,7 +130,7 @@ fn should_exclude_rejected_write_when_stop_interrupts_retry() {
         fixture.engine.as_ref(),
         &fixture.family,
         &stop,
-        &heartbeat,
+        Some(&heartbeat),
         0,
         |engine, family, _| {
             retry_write_stall_observed(engine, family.id(), &stop, || {
@@ -154,6 +154,8 @@ fn should_exclude_rejected_write_when_stop_interrupts_retry() {
     assert_eq!(recovered, None);
     assert_eq!(stats.operations, 0);
     assert_eq!(stats.latency_us.len(), 0);
+    assert_eq!(stats.observation.retries, 0);
+    assert!(stats.observation.cancelled);
     assert_eq!(heartbeat.load(Ordering::Acquire), 0);
 }
 
@@ -176,7 +178,7 @@ fn should_exclude_partial_rmw_when_stop_precedes_its_write() {
         fixture.engine.as_ref(),
         &fixture.family,
         &stop,
-        &heartbeat,
+        Some(&heartbeat),
         0,
         |engine, family, _| {
             let row = read_row(engine, family.id());
@@ -205,6 +207,88 @@ fn should_exclude_partial_rmw_when_stop_precedes_its_write() {
 }
 
 #[test]
+fn should_leave_heartbeat_untouched_when_watchdog_is_disabled() {
+    use super::{run_observed_client_loop, AtomicBool, AtomicU64, Ordering};
+    // Arrange
+    let fixture = LocalFixture::new();
+    let before = fixture.sequence();
+    let stop = AtomicBool::new(false);
+    let heartbeat = AtomicU64::new(0);
+
+    // Act
+    let stats = run_observed_client_loop(
+        fixture.engine.as_ref(),
+        &fixture.family,
+        &stop,
+        super::track_heartbeat(false, None).then_some(&heartbeat),
+        0,
+        |engine, family, _| {
+            commit_row(engine, family).expect("commit");
+            stop.store(true, Ordering::Release);
+            true
+        },
+    );
+    let after = fixture.sequence();
+    let row = fixture.row();
+    let recovered = fixture.finish();
+
+    // Assert
+    assert!(after > before);
+    assert_eq!(row.as_deref(), Some(b"value".as_slice()));
+    assert_eq!(recovered, row);
+    assert_eq!(stats.operations, 1);
+    assert_eq!(stats.latency_us.len(), 1);
+    assert_eq!(heartbeat.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn should_record_one_retry_when_the_control_heartbeat_tracks_a_completed_write() {
+    use super::{
+        retry_write_stall_observed, run_observed_client_loop, AtomicBool, AtomicU64, Ordering,
+    };
+    // Arrange
+    let fixture = LocalFixture::new();
+    let stop = AtomicBool::new(false);
+    let heartbeat = AtomicU64::new(0);
+    let track = super::track_heartbeat(false, Some(std::ffi::OsStr::new("always")));
+    let mut attempts = 0;
+
+    // Act
+    let stats = run_observed_client_loop(
+        fixture.engine.as_ref(),
+        &fixture.family,
+        &stop,
+        track.then_some(&heartbeat),
+        0,
+        |engine, family, _| {
+            retry_write_stall_observed(engine, family.id(), &stop, || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(cntryl_midge::MidgeError::WriteStall("test stall".into()));
+                }
+                commit_row(engine, family)?;
+                stop.store(true, Ordering::Release);
+                Ok(())
+            })
+            .expect("retry commit")
+        },
+    );
+    let row = fixture.row();
+    let recovered = fixture.finish();
+
+    // Assert
+    assert_eq!(attempts, 2);
+    assert_eq!(row.as_deref(), Some(b"value".as_slice()));
+    assert_eq!(recovered, row);
+    assert_eq!(stats.observation.retries, 1);
+    assert_eq!(stats.observation.operations, 1);
+    assert!(!stats.observation.cancelled);
+    assert_eq!(stats.latency_us.len(), 1);
+    assert!(stats.observation.elapsed >= stats.observation.completed_time);
+    assert!(heartbeat.load(Ordering::Acquire) > 0);
+}
+
+#[test]
 fn should_count_real_write_when_stop_follows_successful_commit() {
     use super::{
         retry_write_stall_observed, run_observed_client_loop, AtomicBool, AtomicU64, Ordering,
@@ -221,7 +305,7 @@ fn should_count_real_write_when_stop_follows_successful_commit() {
         fixture.engine.as_ref(),
         &fixture.family,
         &stop,
-        &heartbeat,
+        super::track_heartbeat(true, None).then_some(&heartbeat),
         0,
         |engine, family, _| {
             retry_write_stall_observed(engine, family.id(), &stop, || {
