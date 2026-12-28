@@ -5,6 +5,78 @@ use std::time::Duration;
 const OVERLAP_ANCHOR: &[u8] = b"held-l0-pressure/anchor";
 
 #[test]
+fn should_drain_l0_and_resume_admission_when_the_publisher_is_released() -> MidgeResult<()> {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let options = OpenOptions::local(directory.path())
+        .memory_budget(cntryl_midge::MemoryBudget::Bytes(64 * 1024 * 1024))
+        .compaction_concurrency(1)
+        .background_compaction(true)
+        .build()?;
+    let trigger = options.l0_compaction_trigger();
+    let mut engine = Engine::open(options)?;
+    let family = engine.create_column_family("pressure")?;
+    let hook = "slice7::after_compaction_output_durable_before_manifest_publish";
+    let (entered, held) = crossbeam::channel::bounded(1);
+    let (release, wait) = crossbeam::channel::bounded(1);
+    fail::cfg_callback(hook, move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(60))
+            .expect("publication released");
+    })
+    .unwrap();
+
+    // Act: flush overlapping L0 files until the admission gate rejects a write.
+    let mut rejected = None;
+    for index in 0..64 {
+        match commit_pressure_attempt(&engine, &family, index, b"attempt-value") {
+            Ok(()) => engine.flush_cf(&family)?,
+            Err(MidgeError::WriteStall(_)) => {
+                rejected = Some(index);
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    held.recv_timeout(Duration::from_secs(30))
+        .expect("held an actual publication");
+    let index = rejected.expect("bounded L0 admission");
+    let before = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(before.active_compactions, 1);
+    assert!(before.compacting_ssts > 0);
+    release.send(()).unwrap();
+    fail::remove(hook);
+
+    // Assert: no manual maintenance is needed to admit the retry or drain the debt.
+    assert!(engine.wait_for_write_stall_clear(family.id(), Duration::from_secs(30))?);
+    commit_pressure_attempt(&engine, &family, index, b"retry-value")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let layout = engine.metrics().get_storage_layout()?;
+        let l0 = layout
+            .levels
+            .iter()
+            .find(|level| level.level == 0)
+            .map_or(0, |level| level.file_count);
+        if l0 < trigger && layout.compacting_ssts.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stalled with {l0} L0 files"
+        );
+        std::thread::yield_now();
+    }
+    let after = engine.metrics().get_runtime_metrics()?;
+    assert!(after.compactions_run > before.compactions_run);
+    let memory = after.memory_budget.unwrap();
+    assert!(memory.peak_bytes <= memory.limit_bytes);
+    assert_values(&engine, &family, index, true);
+    engine.shutdown(Duration::from_secs(10))
+}
+
+#[test]
 fn should_reject_before_wal_when_l0_pressure_recovery_is_held() {
     // Arrange: the hook defers pressure-compaction admission without blocking
     // the event loop, so every public write and metrics request can complete.
