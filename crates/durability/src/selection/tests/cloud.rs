@@ -19,7 +19,7 @@ pub(super) fn cloud_root() -> Genesis {
     }
 }
 
-fn control_fault(fate: Fate) -> Schedule {
+pub(super) fn control_fault(fate: Fate) -> Schedule {
     Schedule::Seeded {
         seed: 1,
         fates: vec![fate],

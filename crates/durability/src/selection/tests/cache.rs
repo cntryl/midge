@@ -1,0 +1,110 @@
+use super::cloud::{cloud_root, control, control_fault};
+use super::wal::{batch, row};
+use super::*;
+use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedClock};
+use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
+
+#[test]
+fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let selected = cache.rotate([9; 16]).unwrap();
+    cache.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    cache.sync_group([10; 16]).unwrap();
+    cache.append(batch(7, 1), [Ok([row(8)])]).unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let files = device.files();
+    let bytes = &files[&local::segment_path(1).0];
+    let staged = plan.stage(bytes, selected, None, &deadline).unwrap();
+    cloud.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+    writer.publish_wal([11; 16], &staged, &deadline).unwrap();
+    cloud.set_schedule(Schedule::Eager);
+    drop(cache);
+    device.power_loss_with(|d| d.options - 1);
+    let restarted = control(&cloud, &clock);
+
+    // Act
+    let mut rows = vec![];
+    let cut = restarted
+        .replay_with_cache(&device.fs(), &deadline, |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(rows, [row(2), row(5)]);
+    assert_eq!(cut.publication, [11; 16]);
+    let mut fresh = vec![];
+    restarted
+        .replay(&deadline, |_, row| {
+            fresh.push(row);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fresh, [row(2)]);
+}
+
+#[test]
+fn should_leave_a_private_cache_untouched_when_another_writer_owns_the_control_record() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    cache.sync_group([9; 16]).unwrap();
+    drop(cache);
+    let before = device.files();
+    clock.advance(std::time::Duration::from_secs(34));
+    let successor = store.acquire([10; 16], &deadline).unwrap();
+
+    // Act
+    let result = store.replay_with_cache(&device.fs(), &deadline, |_, _| panic!("stale cache"));
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Fenced(_))));
+    assert_eq!(before, device.files());
+    assert_eq!(successor.wal_tip(), None);
+}
+
+#[test]
+fn should_refuse_a_divergent_cache_before_emitting_a_remote_row() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    cache.sync_group([9; 16]).unwrap();
+    let root = store.read(&deadline).unwrap();
+    let mut different = row(2);
+    different.key = bytes::Bytes::from_static(b"other");
+    let mut log = crate::selection::wal::SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    log.append(batch(1, 1), [Ok([different])]).unwrap();
+    let (bytes, prefix, _) = log.seal().unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let staged = plan.stage(&bytes, prefix, None, &deadline).unwrap();
+    writer.publish_wal([10; 16], &staged, &deadline).unwrap();
+    let before = device.files();
+
+    // Act
+    let result = store.replay_with_cache(&device.fs(), &deadline, |_, _| panic!("divergent cache"));
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(before, device.files());
+}
