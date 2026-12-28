@@ -118,6 +118,18 @@ impl TableId {
 }
 
 impl VerifiedTable {
+    #[must_use]
+    pub fn id(&self) -> TableId {
+        self.id
+    }
+
+    pub(super) fn validate_local(&self, database: Identity) -> MidgeResult<()> {
+        if self.id.database != database || self.remote.is_some() {
+            return Err(invalid("wrong table namespace"));
+        }
+        self.id.decode(&self.encode()?).map(|_| ())
+    }
+
     /// # Errors
     /// Returns a wire encoding error for an unrepresentable reference.
     pub fn encode(&self) -> MidgeResult<Vec<u8>> {

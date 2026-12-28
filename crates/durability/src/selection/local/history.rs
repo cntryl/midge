@@ -112,6 +112,10 @@ pub(super) fn extend(
     Ok(reference)
 }
 
+pub(super) fn check_extent(fs: &dyn ReadFs, root: &Root) -> MidgeResult<()> {
+    pages(fs, root).map(drop)
+}
+
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
     let mut pages = Vec::<Page>::new();
     let mut next = root.wal.clone();
@@ -166,9 +170,15 @@ fn walk(
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
 }
 
-pub(super) fn verify(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Summary> {
+pub(super) fn verify(
+    fs: &dyn ReadFs,
+    root: &Root,
+    catalog: &super::Catalog,
+) -> MidgeResult<Summary> {
     let chain = pages(fs, root)?;
-    walk(fs, root, &chain, |_, _| Ok(()))
+    walk(fs, root, &chain, |txn, _| {
+        catalog.needs_replay(txn).map(|_| ())
+    })
 }
 
 /// Verify every sealed segment and the active prefix before replaying the
@@ -179,11 +189,19 @@ pub(super) fn verify(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Summary> {
 pub fn replay(
     fs: &dyn ReadFs,
     database: Identity,
-    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Root> {
     let root = read(fs, database)?;
+    let catalog = super::Catalog::read(fs, &root)?;
     let chain = pages(fs, &root)?;
-    walk(fs, &root, &chain, |_, _| Ok(()))?;
-    walk(fs, &root, &chain, visit)?;
+    walk(fs, &root, &chain, |txn, _| {
+        catalog.needs_replay(txn).map(|_| ())
+    })?;
+    walk(fs, &root, &chain, |txn, record| {
+        if catalog.needs_replay(txn)? {
+            visit(txn, record)?;
+        }
+        Ok(())
+    })?;
     Ok(root)
 }

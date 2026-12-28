@@ -4,6 +4,7 @@ use super::{
     invalid, read, Fs, FsError, FsLeaderStore, FsPath, Identity, LeaderStore, LocalClaim,
     MidgeError, MidgeResult, Namespace, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
 };
+use super::{Catalog, Genesis};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
 use cntryl_midge_core::io::{
@@ -38,6 +39,7 @@ fn create(
     fs: &dyn Fs,
     lease: &FsLeaderStore,
     initial: &Root,
+    records: &super::catalog::Encoded,
 ) -> MidgeResult<SegmentWriter<FileWriter>> {
     let mut result = Err(invalid("initial WAL creation did not run"));
     lease
@@ -50,6 +52,7 @@ fn create(
                     if fs.exists(&FsPath::new(ROOT)).map_err(FsError::into_midge)? {
                         return Err(invalid("existing local selection"));
                     }
+                    records.store(fs, initial)?;
                     let file = new_file(fs, &segment_path(1))?;
                     let mut log = SegmentWriter::start(FileWriter::new(file), initial, 1, None)?;
                     if Some(log.sync(durable)?) != initial.active {
@@ -68,6 +71,7 @@ fn create(
 /// A single writer serializes appends and exact group barriers. Once a
 /// publication is uncertain this handle cannot issue further effects.
 pub struct Journal {
+    catalog: Catalog,
     selector: Selector,
     log: SegmentWriter<FileWriter>,
     sequence_floor: u64,
@@ -150,9 +154,8 @@ fn install(
 }
 
 impl Journal {
-    /// Establish the first active WAL under the namespace claim. The caller
-    /// supplies the already-durable manifest and intent references and leaves
-    /// the active prefix unset. The first segment is reserved by bootstrap.
+    /// Establish the empty manifest, intent set and first active WAL under
+    /// the namespace claim. Select the complete initial state last.
     ///
     /// # Errors
     /// Refuses occupied stores, incompatible claims, lost leases and failed
@@ -161,24 +164,21 @@ impl Journal {
         fs: Arc<dyn Fs>,
         lease: Arc<FsLeaderStore>,
         claim: LocalClaim,
-        mut initial: Root,
+        genesis: Genesis,
     ) -> MidgeResult<Self> {
         let namespace = claim.namespace();
-        if initial.generation != 1
-            || initial.remote_ancestor.is_some()
-            || initial.active.is_some()
-            || initial.wal.is_some()
-            || initial.retired != 0
-            || !namespace.matches_local(initial.database, initial.remote_ancestor.is_some())
+        if !namespace.matches_local(genesis.database, false)
             || Namespace::read_local(fs.as_ref())? != Some(namespace)
         {
             return Err(invalid("invalid initial journal"));
         }
+        let (mut initial, catalog, records) = genesis.prepare()?;
         initial.active = Some(initial_prefix(&initial)?);
         initial.validate()?;
-        let log = create(fs.as_ref(), lease.as_ref(), &initial)?;
+        let log = create(fs.as_ref(), lease.as_ref(), &initial, &records)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
+            catalog,
             selector,
             log,
             sequence_floor: 0,
@@ -218,7 +218,8 @@ impl Journal {
             .active
             .ok_or_else(|| invalid("missing active segment"))?
             .end;
-        let summary = super::history::verify(selector.fs.as_ref(), current)?;
+        let catalog = Catalog::read(selector.fs.as_ref(), current)?;
+        let summary = super::history::verify(selector.fs.as_ref(), current, &catalog)?;
         let mut reserved = successor(current, restart.reservation)?;
         reserved.owner = restart.owner;
         reserved.epoch = restart.epoch;
@@ -228,6 +229,7 @@ impl Journal {
         let selected = successor(&selector.selected, restart.publication)?;
         let log = install(&mut selector, selected, next, end, summary)?;
         Ok(Self {
+            catalog,
             selector,
             log,
             sequence_floor,
@@ -251,6 +253,9 @@ impl Journal {
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
         self.ready()?;
+        if !self.catalog.needs_replay(txn)? {
+            return Err(invalid("inactive or already flushed transaction"));
+        }
         if txn.begin <= self.sequence_floor {
             return Err(invalid("sequence belongs to a previous reservation"));
         }
@@ -317,6 +322,54 @@ impl Journal {
             self.log.summary()?,
         )?;
         Ok(&self.selector.selected)
+    }
+
+    fn edit_catalog<T>(
+        &mut self,
+        publication: Identity,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let mut candidate = self.proposal(publication)?;
+        let mut catalog = self.catalog.clone();
+        let value = edit(&mut catalog)?;
+        let encoded = catalog.prepare(&self.catalog, &mut candidate)?;
+        let selector = &mut self.selector;
+        let current = &selector.selected;
+        candidate.validate_after(current)?;
+        selector.fenced = true;
+        self.log.sync(durable)?;
+        let mut result = Err(invalid("metadata staging did not run"));
+        let fs = selector.fs.as_ref();
+        selector
+            .lease
+            .with_writer_epoch(
+                &hex::encode(current.owner),
+                current.epoch,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                &mut || {
+                    result = encoded
+                        .store(fs, &candidate)
+                        .and_then(|()| super::history::check_extent(fs, &candidate));
+                },
+            )
+            .map_err(|e| e.into_writer_effect_error("metadata staging"))?;
+        result?;
+        selector.fenced = false;
+        selector.publish(candidate)?;
+        self.catalog = catalog;
+        Ok(value)
+    }
+
+    /// # Errors
+    /// Rejects duplicate names, exhausted identifiers and failed publications.
+    pub fn create_family(&mut self, name: &str, publication: Identity) -> MidgeResult<u32> {
+        self.edit_catalog(publication, |catalog| catalog.create(name))
+    }
+
+    /// # Errors
+    /// Rejects the default family, absent IDs and failed publications.
+    pub fn drop_family(&mut self, id: u32, publication: Identity) -> MidgeResult<()> {
+        self.edit_catalog(publication, |catalog| catalog.drop_family(id))
     }
 
     /// Publish exactly the appended transactions after the WAL sync and ROOT

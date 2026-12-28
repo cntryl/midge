@@ -92,7 +92,7 @@ impl FlushFrontiers {
         Ok(())
     }
 
-    pub(super) fn set_validated(&mut self, cf_id: u32, value: FamilyFrontier) {
+    pub(crate) fn set_validated(&mut self, cf_id: u32, value: FamilyFrontier) {
         self.through.insert(
             cf_id,
             match value {

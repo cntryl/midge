@@ -3,6 +3,7 @@
 //! nonminimal integers and trailing bytes accepted by a permissive decoder.
 
 use super::{digest, invalid, Fingerprint, Identity, Root, MAX_ROOT_BYTES};
+use bytes::BufMut;
 use cntryl_midge_core::common::MidgeResult;
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -11,12 +12,21 @@ const HEADER: usize = 12;
 const TRAILER: usize = 4;
 
 pub(super) fn encode<T: Serialize>(magic: [u8; 8], value: &T) -> MidgeResult<Vec<u8>> {
+    encode_bounded(magic, value, MAX_ROOT_BYTES)
+}
+
+pub(super) fn encode_bounded<T: Serialize>(
+    magic: [u8; 8],
+    value: &T,
+    limit: usize,
+) -> MidgeResult<Vec<u8>> {
     let mut frame = Vec::from(magic);
     frame.extend_from_slice(&[0; 4]);
-    rmp_serde::encode::write(&mut frame, value).map_err(|_| invalid("encoding"))?;
-    if frame.len() > MAX_ROOT_BYTES - TRAILER {
-        return Err(invalid("oversized frame"));
-    }
+    let capacity = limit
+        .checked_sub(HEADER + TRAILER)
+        .ok_or_else(|| invalid("frame budget"))?;
+    let mut out = (&mut frame).limit(capacity).writer();
+    rmp_serde::encode::write(&mut out, value).map_err(|_| invalid("oversized or invalid frame"))?;
     let length = u32::try_from(frame.len() - HEADER).map_err(|_| invalid("length"))?;
     frame[8..HEADER].copy_from_slice(&length.to_le_bytes());
     frame.extend_from_slice(&crc32c::crc32c(&frame).to_le_bytes());
@@ -27,7 +37,15 @@ pub(super) fn decode<T: Serialize + DeserializeOwned>(
     magic: [u8; 8],
     bytes: &[u8],
 ) -> MidgeResult<T> {
-    if !(HEADER + TRAILER..=MAX_ROOT_BYTES).contains(&bytes.len()) || !bytes.starts_with(&magic) {
+    decode_bounded(magic, bytes, MAX_ROOT_BYTES)
+}
+
+pub(super) fn decode_bounded<T: Serialize + DeserializeOwned>(
+    magic: [u8; 8],
+    bytes: &[u8],
+    limit: usize,
+) -> MidgeResult<T> {
+    if !(HEADER + TRAILER..=limit).contains(&bytes.len()) || !bytes.starts_with(&magic) {
         return Err(invalid("frame kind, version or extent"));
     }
     let end = bytes.len() - TRAILER;
@@ -38,7 +56,7 @@ pub(super) fn decode<T: Serialize + DeserializeOwned>(
         return Err(invalid("frame length or checksum"));
     }
     let value = rmp_serde::from_slice(&bytes[HEADER..end]).map_err(|_| invalid("payload"))?;
-    if encode(magic, &value)? != bytes {
+    if encode_bounded(magic, &value, bytes.len())? != bytes {
         return Err(invalid("noncanonical encoding"));
     }
     Ok(value)
