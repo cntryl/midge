@@ -20,6 +20,47 @@ fn write_metadata_heavy_sst(directory: &tempfile::TempDir) -> MidgeResult<()> {
     crate::sst::fs::finish_writer_to_path(writer, &directory.path().join("metadata.sst"))
 }
 
+#[test]
+fn should_load_only_the_point_partitions_touched_by_lookups() -> MidgeResult<()> {
+    use super::point_layout;
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    write_metadata_heavy_sst(&directory)?;
+    let fs = cntryl_midge_core::io::real::test_root(directory.path());
+    let source = SstFileIo::open("metadata.sst", fs.clone())?;
+    point_layout::repack(&source, "metadata.trial")?;
+    let reader = point_layout::PartitionedReader::open("metadata.trial", fs)?;
+    let on_open = reader.loaded_metadata_bytes();
+
+    // Act
+    let first = reader.get(b"tenant/0000/key/00000000", u64::MAX)?;
+    let after_first = reader.loaded_metadata_bytes();
+    let last = reader.get(b"tenant/0007/key/00049999", u64::MAX)?;
+
+    // Assert
+    assert_eq!(
+        first.0,
+        source
+            .get_raw_state_at_with_stats(b"tenant/0000/key/00000000", u64::MAX)?
+            .0
+    );
+    assert_eq!(
+        last.0,
+        source
+            .get_raw_state_at_with_stats(b"tenant/0007/key/00049999", u64::MAX)?
+            .0
+    );
+    assert!(on_open < after_first);
+    assert!(after_first < reader.loaded_metadata_bytes());
+    assert!(reader.loaded_metadata_bytes() < point_layout::v5_metadata_bytes(&source)?);
+    assert_eq!(
+        reader.get(b"tenant/0003/key/00025000a", u64::MAX)?.0,
+        KeyState::Absent
+    );
+    Ok(())
+}
+
 /// Bytes the reader's parsed metadata structures actually keep allocated.
 fn retained_footprint(reader: &SstFileIo) -> MidgeResult<usize> {
     Ok(reader.index_entries()?.retained_bytes()

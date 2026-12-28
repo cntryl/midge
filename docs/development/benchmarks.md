@@ -231,6 +231,42 @@ workloads use a 5-second cloud WAL seal window to batch objects during the long
 sweeps. Data mismatches, failed recovery, a stalled workload, or the hard
 benchmark deadline fail the run.
 
+## SST Point Layout
+
+The [SST V6 design proposal](sst-v6-design.md) records the layout, measurements and open decisions.
+
+Run both targets on the same machine. Repeat each command in three fresh
+processes and keep the timestamped reports in `crates/table/target/stress/`.
+Treat noisy rows as inconclusive.
+
+```bash
+cargo bench --locked -j 2 -p cntryl-midge-table --bench tier1_hotpath_sst_layout -- --profile default --samples 7 --warmup-samples 2 --micro-sample-duration-ms 120 --no-progress
+cargo bench --locked -j 2 -p cntryl-midge-table --bench tier2_subsystem_sst_layout -- --profile default --samples 7 --warmup-samples 2 --no-progress
+```
+
+For each 8, 16, 32 and 64 KiB page target, the fixture writes 65,536 distinct
+16-byte keys and one additional key with 8,192 versions. Values are seeded
+100-byte payloads. The trial copies the V5 data frames byte for byte and
+rebuilds point routing with sequence-aware upper fences and Bloom filters
+in leaves targeting 32 KiB. Its reader uses the production block cache,
+restart decoder and version resolution. The fixture checks all 512 point
+probes and four snapshots against V5 before timing.
+
+Tier 1 measures a 50% hit mix and the oldest snapshot with resident data
+and metadata. Tier 2 opens a fresh reader for a single hit, 32 dispersed
+lookups and the oldest snapshot. It disables the engine block cache and
+allows a warm OS cache. Its 32-row and 65,536-row scans use the production
+V5 cursor on an open reader to isolate page-size effects.
+
+Compare `flat` and `partitioned` at the same page size for routing effects.
+Compare page sizes within one layout for geometry effects. The metadata
+observations count unique stored bytes covering the root, footer and loaded
+partitions, including all V5 metadata for the control. The first-hit
+observation uses the first fixture key. The oldest-snapshot page count excludes
+the index. The experiment covers point-only files in the internal testing
+build. A format decision also requires range deletes, writer costs, verification
+and recovery paths, memory limits and provider request counts.
+
 ## Comparing Changes
 
 Build registered benchmarks with `cargo bench --no-run`, then run the relevant

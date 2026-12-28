@@ -198,7 +198,7 @@ impl std::ops::Deref for RetainedRanges {
 }
 
 /// Simple in-memory SST writer that applies block-level compression.
-struct FsSstWriter {
+pub(super) struct FsSstWriter {
     write_limiter: Option<Arc<cntryl_midge_core::common::write_rate::BackgroundWriteLimiter>>,
     /// Filesystem this writer publishes through, injected by the factory so
     /// staging writes, fsyncs, the rename, and the directory sync all reach

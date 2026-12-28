@@ -190,7 +190,7 @@ impl BlockBloomFilter {
     }
 
     /// Get the number of blocks
-    #[cfg(test)]
+    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn num_blocks(&self) -> usize {
         self.num_blocks
