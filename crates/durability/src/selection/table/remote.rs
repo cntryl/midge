@@ -1,5 +1,5 @@
 //! Remote binding requires a provider generation that can be pinned on every
-//! range. An opaque ETag alone supplies no immutable content proof.
+//! range. An opaque `ETag` alone supplies no immutable content proof.
 use super::{fingerprint, invalid, MidgeResult, ReadMemory, Reader, TableId, VerifiedTable};
 use cntryl_midge_core::common::{OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;

@@ -100,7 +100,7 @@ fn should_inspect_both_indexes_without_fetching_the_data_pages_until_requested()
         .visit_index(|entry| {
             let block = reader.read_indexed(&entry)?;
             assert_eq!(block.ordinal, entry.ordinal());
-            assert!(!block.data().is_empty());
+            assert_ne!(block.data(), &[] as &[u8]);
             Ok(false)
         })
         .unwrap();
