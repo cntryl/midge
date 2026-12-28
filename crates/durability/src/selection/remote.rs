@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod handoff;
+pub use handoff::Handoff;
+
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
 const MAGIC: [u8; 8] = *b"MDGECL11";
 
@@ -83,8 +86,12 @@ impl Selected {
 struct Control {
     database: Identity,
     revision: u64,
+    // Two processes can propose identical revisions, owners and expirations.
+    // Readback after an uncertain CAS must identify this specific attempt.
+    attempt: Identity,
     epoch: u64,
     owner: Identity,
+    handoff: Option<Identity>,
     expires: u64,
     selected: Selected,
 }
@@ -97,6 +104,7 @@ impl Control {
             .ok_or_else(|| invalid("control revision exhausted"))?;
         Ok(Self {
             revision,
+            attempt: *uuid::Uuid::new_v4().as_bytes(),
             ..self.clone()
         })
     }
@@ -168,7 +176,11 @@ impl ControlStore {
         if control.database != self.database
             || control.epoch == 0
             || control.revision == 0
+            || control.attempt == [0; 16]
             || (control.expires == 0) != (control.owner == [0; 16])
+            || control.handoff.is_some_and(|target| {
+                control.expires == 0 || target == [0; 16] || target == control.owner
+            })
         {
             return Err(invalid("control identity or epoch"));
         }
@@ -244,8 +256,10 @@ impl ControlStore {
         let control = Control {
             database: self.database,
             revision: 1,
+            attempt: *uuid::Uuid::new_v4().as_bytes(),
             epoch: root.epoch,
             owner: root.owner,
+            handoff: None,
             expires: self.expiration()?,
             selected,
         };
@@ -266,8 +280,20 @@ impl ControlStore {
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
             return Err(MidgeError::Busy("control lease is still live".into()));
         }
+        self.claim(owner, &old, version, root, deadline)
+    }
+
+    fn claim(
+        &self,
+        owner: Identity,
+        old: &Control,
+        version: ObjectMetadata,
+        root: Root,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Writer<'_>> {
         let control = Control {
             owner,
+            handoff: None,
             expires: self.expiration()?,
             epoch: old
                 .epoch
