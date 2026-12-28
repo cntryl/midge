@@ -1,6 +1,7 @@
 use super::cloud::{cloud_root, control, control_fault};
 use super::wal::{batch, row};
 use super::*;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedClock};
 use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
 
@@ -20,9 +21,10 @@ fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost(
     cache.sync_group([10; 16]).unwrap();
     cache.append(batch(7, 1), [Ok([row(8)])]).unwrap();
     let plan = writer.upload_plan().unwrap();
-    let files = device.files();
-    let bytes = &files[&local::segment_path(1).0];
-    let staged = plan.stage(bytes, selected, None, &deadline).unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let staged = plan
+        .stage_cached(&device.fs(), selected.segment, &memory, &deadline)
+        .unwrap();
     cloud.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
     writer.publish_wal([11; 16], &staged, &deadline).unwrap();
     cloud.set_schedule(Schedule::Eager);
@@ -50,6 +52,59 @@ fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost(
         })
         .unwrap();
     assert_eq!(fresh, [row(2)]);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn should_reject_an_active_or_unbudgeted_cache_upload_before_remote_publication() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let first = cache.rotate([9; 16]).unwrap();
+    cache.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    cache.sync_group([10; 16]).unwrap();
+    let active = cache.selected().unwrap().active.unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+
+    // Act
+    let premature = plan.stage_cached(&device.fs(), active.segment, &memory, &deadline);
+    let limited = plan.stage_cached(
+        &device.fs(),
+        first.segment,
+        &ResourceBudget::new(1),
+        &deadline,
+    );
+    let second = cache.rotate([11; 16]).unwrap();
+    let later = plan
+        .stage_cached(&device.fs(), second.segment, &memory, &deadline)
+        .unwrap();
+    let gap = writer.publish_wal([12; 16], &later, &deadline);
+    let earlier = plan
+        .stage_cached(&device.fs(), first.segment, &memory, &deadline)
+        .unwrap();
+    writer.publish_wal([13; 16], &earlier, &deadline).unwrap();
+    writer.publish_wal([14; 16], &later, &deadline).unwrap();
+
+    // Assert
+    assert!(premature.is_err());
+    assert!(limited.is_err());
+    assert!(gap.is_err());
+    assert_eq!(memory.used(), 0);
+    let mut rows = vec![];
+    store
+        .replay(&deadline, |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, [row(2), row(5)]);
 }
 
 #[test]
