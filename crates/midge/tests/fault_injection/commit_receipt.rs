@@ -23,7 +23,19 @@ fn credit_once(engine: &Engine, expected: &[u8], spill: bool) -> MidgeResult<()>
             fill_transaction(&mut tx, "payload", 4, 8 * 1024);
         }
     }
-    tx.commit(WriteOptions::sync())
+    match tx.commit(WriteOptions::sync()) {
+        Err(error @ (MidgeError::InvalidArgument(_) | MidgeError::WriteConflict(_))) => {
+            // A competing insert can win after our absence check. Never infer
+            // success from an error class or a substring of its message.
+            let mut check = engine.begin_tx(default_cf(engine).id(), TransactionMode::ReadWrite)?;
+            if check.get(RECEIPT)?.as_deref() != Some(expected) {
+                return Err(error);
+            }
+            check.assert_value(RECEIPT.to_vec(), Some(expected.to_vec()))?;
+            check.commit(WriteOptions::sync())
+        }
+        result => result,
+    }
 }
 
 fn exercise_lost_reply(point: &str, spill: bool) -> MidgeResult<()> {

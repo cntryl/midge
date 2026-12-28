@@ -319,6 +319,32 @@ for the snapshot release contract.
 | `WriteOptions::cloud_async()` | cloud-backed WAL append barrier and memtable apply complete; seal and upload continue asynchronously | Not yet guaranteed | an intact local WAL is replayed on same-cache restart; the write may be lost if local bytes do not survive and upload was not acknowledged | intact local WAL, uploaded WAL segment, or later SST state |
 | `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
 
+### Reconciling a lost commit reply
+
+Give each request a stable operation ID. Reserve a disjoint key prefix such
+as `receipts/` in the same column family as the business data. Exclude it from
+range deletes and expiration. Retain each receipt for the whole retry window.
+
+1. Begin a fresh read-write transaction. Look up the receipt by operation ID.
+2. If absent, compute the result and stage the business mutation. Use
+   `tx.insert(receipt_key, receipt_bytes, None)?` in that same transaction.
+   Encode the request fingerprint and result together. Use assertions on
+   business keys when other operations can change inputs concurrently.
+3. If present, reject a different request fingerprint. For a match, stage
+   only `tx.assert_value(receipt_key, Some(receipt_bytes))?`. Return the stored
+   result once this transaction's durability barrier succeeds.
+4. Commit with `WriteOptions::sync()` locally or `WriteOptions::cloud_strict()`
+   in cloud mode. After an unknown outcome or a competing insert, start again
+   at step 1. A strict assertion can report `Busy` when the same family has
+   unflushed unlogged writes. Flush that family before retrying. Propagate
+   unrelated errors.
+
+The insert guard protects against a concurrent retry that also observed
+absence. Reading a matching receipt can precede durable publication, which
+is why confirmation uses a strict assertion. This covers a single-family
+database mutation. External effects such as sending a payment need their own
+idempotency protocol.
+
 ### `WriteOptions::sync()`
 
 `sync()` is valid only for local or in-memory storage. Cloud-backed storage rejects it with `MidgeError::InvalidArgument`.
