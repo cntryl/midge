@@ -18,6 +18,8 @@ const DEFAULT_FLUSH_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[path = "flush/build.rs"]
 mod build;
+mod local;
+pub(crate) use local::{LocalFlushCompletion, LocalFlushTask};
 #[cfg(all(test, feature = "failpoints"))]
 mod phase_tests;
 
@@ -239,6 +241,7 @@ pub(crate) struct FlushMirrorCompletion {
 }
 
 pub(crate) enum FlushWorkerResult {
+    Local(Box<LocalFlushCompletion>),
     Build(FlushBuildCompletion),
     Publish(FlushPublishCompletion),
     Mirror(FlushMirrorCompletion),
@@ -247,6 +250,7 @@ pub(crate) enum FlushWorkerResult {
 impl FlushWorkerResult {
     pub(crate) fn identity(&self) -> FlushIdentity {
         match self {
+            Self::Local(result) => result.identity,
             Self::Build(result) => result.identity,
             Self::Publish(result) => result.identity,
             Self::Mirror(result) => result.delta.identity,
@@ -263,6 +267,7 @@ struct FlushBuildTask {
 }
 
 enum FlushWorkerTask {
+    Local(Box<local::Submission>),
     Build(FlushBuildTask),
     Publish(Box<FlushPublishTask>),
     Mirror(Box<FlushMirrorTask>),
@@ -271,6 +276,7 @@ enum FlushWorkerTask {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlushPhase {
+    Local,
     Build,
     Publish,
     Mirror(FlushMirrorPhase),
@@ -290,6 +296,7 @@ struct FlushOwner {
 
 /// Bounded reusable workers, with one owned pipeline per column family.
 pub struct FlushActor {
+    fs: Arc<dyn cntryl_midge_core::io::Fs>,
     owners: std::collections::HashMap<u64, FlushOwner>,
     worker_limit: usize,
     submitted: u64,
@@ -351,6 +358,7 @@ impl FlushActor {
             ));
         }
         let mut actor = Self {
+            fs: Arc::clone(fs),
             owners: std::collections::HashMap::new(),
             worker_limit: workers,
             submitted: 0,
@@ -442,6 +450,7 @@ impl FlushActor {
             ));
         }
         let phase = match &task {
+            FlushWorkerTask::Local(_) => FlushPhase::Local,
             FlushWorkerTask::Build(_) => FlushPhase::Build,
             FlushWorkerTask::Publish(_) => FlushPhase::Publish,
             FlushWorkerTask::Mirror(task) => FlushPhase::Mirror(task.phase),
@@ -477,6 +486,7 @@ impl FlushActor {
     /// or another immutable generation. The worker owns the terminal flag.
     pub(crate) fn completion_is_ready(&self, completion: &FlushWorkerResult) -> bool {
         let (identity, phase) = match completion {
+            FlushWorkerResult::Local(result) => (result.identity, FlushPhase::Local),
             FlushWorkerResult::Build(result) => (result.identity, FlushPhase::Build),
             FlushWorkerResult::Publish(result) => (result.identity, FlushPhase::Publish),
             FlushWorkerResult::Mirror(result) => {
@@ -501,6 +511,22 @@ impl FlushActor {
             .expect("validated completion owner exists");
         owner.phase = None;
         true
+    }
+
+    pub(crate) fn submit_local(&mut self, task: LocalFlushTask) -> MidgeResult<()> {
+        if self.memory_mode {
+            return Err(MidgeError::Fenced(
+                "local flush requires a durable runtime".into(),
+            ));
+        }
+        self.submit_task(
+            task.identity,
+            FlushWorkerTask::Local(Box::new(local::Submission::new(
+                task,
+                Arc::clone(&self.fs),
+            )?)),
+            false,
+        )
     }
 
     pub(crate) fn submit_build(
@@ -674,6 +700,7 @@ impl FlushActor {
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
         match task {
+            FlushWorkerTask::Local(task) => task.run(finished, completion_tx),
             FlushWorkerTask::Build(mut task) => {
                 let started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

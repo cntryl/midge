@@ -166,6 +166,11 @@ impl RuntimeState {
     /// journal what only memory has, and retry a reload that failed earlier. A
     /// no-op while they match.
     pub(crate) fn sync_metadata_with_journal(&mut self) -> MidgeResult<()> {
+        if self.manifest.is_selected() {
+            // Only the catalog worker can reconcile a FORMAT 11 publication.
+            // Loading the legacy files could replace our selected read views.
+            return self.ensure_metadata_current();
+        }
         self.journal_visible_family_change(Origin::Ddl)?;
         if self.recovery.metadata == super::MetadataSync::ReloadRequired {
             self.reload_persisted_metadata().map_err(|error| {

@@ -202,6 +202,7 @@ fn record_flush_failure(
 ) {
     use crate::runtime::actors::flush::FlushWorkerResult;
     let (phase, error) = match completion {
+        FlushWorkerResult::Local(completion) => ("local", completion.result.as_ref().err()),
         FlushWorkerResult::Build(completion) => ("build", completion.result.as_ref().err()),
         FlushWorkerResult::Publish(completion) => ("publish", completion.result.as_ref().err()),
         FlushWorkerResult::Mirror(completion) => ("mirror", completion.result.as_ref().err()),

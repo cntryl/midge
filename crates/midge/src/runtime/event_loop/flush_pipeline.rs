@@ -13,11 +13,15 @@ use std::time::Duration;
 mod mirror_retry;
 mod publication;
 mod scheduling;
+mod selected;
 mod settlement;
 pub(super) use mirror_retry::PendingFlushMirror;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod selected_tests;
 
 #[cfg(all(test, feature = "failpoints"))]
 mod retry_order_tests;

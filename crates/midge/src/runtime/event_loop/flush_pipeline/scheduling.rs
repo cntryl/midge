@@ -89,7 +89,13 @@ impl EventLoop {
         let open_segment = self.state.wal.open_segment();
 
         let appended_bytes = self.state.wal.appended_bytes;
-        let sequence = self.state.sequence;
+        // On takeover the allocator skips all unused reserved IDs. These
+        // holes prove nothing about the contents of a frozen memtable.
+        let sequence = if self.state.manifest.is_selected() {
+            self.state.applied_sequence
+        } else {
+            self.state.sequence
+        };
         let frozen = {
             let cf = self.state.get_cf(cf_id).ok_or_else(|| {
                 cntryl_midge_core::common::MidgeError::Internal(format!(
@@ -137,6 +143,9 @@ impl EventLoop {
     ) -> bool {
         (self.shutdown.shutting_down && !allow_during_shutdown)
             || self.state.is_memory_mode()
+            || (self.state.manifest.is_selected()
+                && (self.publication.publication_gate.is_active()
+                    || self.state.ensure_metadata_current().is_err()))
             || (self.pipeline.inline_flush_worker && self.publication.publication_gate.is_active())
             || (!allow_during_shutdown && self.routing.pending_msg.is_some())
             || (!allow_during_shutdown
@@ -219,6 +228,12 @@ impl EventLoop {
         if flush.failures > 0 {
             let metrics = &mut self.state.flush_metrics;
             metrics.retries_total = metrics.retries_total.saturating_add(1);
+        }
+        if self.state.manifest.is_selected() {
+            if let Err(error) = self.submit_local_flush(identity, &flush) {
+                self.fail_flush_pipeline(flush.flush_id, None, &error);
+            }
+            return;
         }
         let (sst_name, sst_seq) = match self.ensure_flush_sst_identity(identity) {
             Ok(identity) => identity,
@@ -485,7 +500,11 @@ impl EventLoop {
                 return;
             }
         }
+        let release_turn = local_turn
+            && (!self.pipeline.inline_flush_worker
+                || matches!(&result, FlushWorkerResult::Local(_)));
         let should_continue = match result {
+            FlushWorkerResult::Local(completion) => self.handle_local_flush(*completion),
             FlushWorkerResult::Build(completion) => self.handle_flush_build_completion(completion),
             FlushWorkerResult::Publish(completion) => {
                 self.handle_flush_publish_completion(completion)
@@ -494,7 +513,7 @@ impl EventLoop {
                 self.handle_flush_mirror_completion(completion)
             }
         };
-        if local_turn && !self.pipeline.inline_flush_worker {
+        if release_turn {
             self.publication.publication_gate.release(&owner);
         }
         if !should_continue {

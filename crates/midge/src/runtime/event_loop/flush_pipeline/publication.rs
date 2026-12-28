@@ -487,15 +487,30 @@ impl EventLoop {
         reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
         cloud_metadata_published: bool,
     ) {
-        let Some((cf_id, flush)) = self.state.immutable_flush_by_id(delta.identity.flush_id) else {
+        self.settle_installed_flush(
+            delta.identity,
+            &delta.file_meta.name,
+            delta.file_meta.size_bytes,
+            reservation,
+            cloud_metadata_published,
+        );
+    }
+
+    pub(super) fn settle_installed_flush(
+        &mut self,
+        identity: FlushIdentity,
+        name: &str,
+        size_bytes: u64,
+        reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
+        cloud_metadata_published: bool,
+    ) {
+        let Some((cf_id, flush)) = self.state.immutable_flush_by_id(identity.flush_id) else {
             if let (Some(hybrid), Some(token)) =
                 (&self.actors.cloud_coordinator.hybrid_storage, reservation)
             {
-                hybrid.flush_completed_with_token(token, delta.file_meta.size_bytes);
+                hybrid.flush_completed_with_token(token, size_bytes);
             }
-            self.actors
-                .flush_actor
-                .finish_pipeline(delta.identity.flush_id);
+            self.actors.flush_actor.finish_pipeline(identity.flush_id);
             return;
         };
         let accounting = flush.accounting;
@@ -504,13 +519,13 @@ impl EventLoop {
         let frozen = Arc::clone(&flush.memtable);
         let observed_attempt = self
             .state
-            .finish_flush_publication_attempt(delta.identity.flush_id, false);
+            .finish_flush_publication_attempt(identity.flush_id, false);
         if let Some(removed_size) = self.state.complete_immutable_flush(cf_id, &frozen) {
             if let Some(started) = accounting.started {
                 self.state.metadata_accounting().flush_committed(
                     accounting.origin,
                     self.state.metadata_medium(),
-                    delta.file_meta.size_bytes,
+                    size_bytes,
                     started.elapsed(),
                 );
             } else {
@@ -536,23 +551,25 @@ impl EventLoop {
         if let (Some(hybrid), Some(token)) =
             (&self.actors.cloud_coordinator.hybrid_storage, reservation)
         {
-            hybrid.flush_completed_with_token(token, delta.file_meta.size_bytes);
+            hybrid.flush_completed_with_token(token, size_bytes);
         }
         if cloud_metadata_published {
-            self.evict_published_sst_cache(std::slice::from_ref(&delta.file_meta.name));
+            self.evict_published_sst_cache(&[name.to_owned()]);
         }
-        self.actors
-            .flush_actor
-            .finish_pipeline(delta.identity.flush_id);
+        self.actors.flush_actor.finish_pipeline(identity.flush_id);
         self.publish_snapshot();
         self.refresh_write_stall_timing();
         self.wake_write_stall_waiters();
         self.complete_flush_waiters(cf_id);
+        if self.state.manifest.is_selected() {
+            // Only the catalog worker can replace V6 files or advance the
+            // selected WAL anchor. Never let legacy cleanup remove either.
+            return;
+        }
         #[cfg(feature = "otel")]
-        flush_origin
-            .in_scope(|| self.schedule_compaction_after_flush_publication(&delta.file_meta.name));
+        flush_origin.in_scope(|| self.schedule_compaction_after_flush_publication(name));
         #[cfg(not(feature = "otel"))]
-        self.schedule_compaction_after_flush_publication(&delta.file_meta.name);
+        self.schedule_compaction_after_flush_publication(name);
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_wal_prune");
         if cloud_metadata_published {
             self.actors

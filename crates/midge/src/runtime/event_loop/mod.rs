@@ -176,6 +176,8 @@ struct PublicationCoordination {
 }
 
 struct PipelineCoordination {
+    storage_io_timeout: Duration,
+    compression: cntryl_midge_core::codec::CompressionPolicy,
     wal_commits: wal_pipeline::WalCommitPipeline,
     memtable_apply: memtable_apply::MemtableApplyCoordinator,
     validation: validation::ValidationCoordinator,
@@ -350,6 +352,8 @@ impl EventLoop {
                 flush_barrier_waiters: HashMap::new(),
             },
             pipeline: PipelineCoordination {
+                storage_io_timeout: config.storage_io_timeout,
+                compression: config.compression_policy.clone(),
                 wal_commits,
                 memtable_apply: memtable_apply::MemtableApplyCoordinator::new(
                     config.memtable_apply_workers,
@@ -415,8 +419,7 @@ impl EventLoop {
         let mut gc_actor = GcActor::with_retry_policy(config.retry_policy);
         gc_actor.set_retry_notifier(worker_msg_tx);
         gc_actor.set_metadata_publication_lock(config.metadata_publication_lock.clone());
-        let durability =
-            Self::create_durability_coordinator(&wal_actor, state.wal.open_segment(), config);
+        let durability = Self::create_durability_coordinator(&wal_actor, &state.wal, config);
         let compaction_actor = Self::create_compaction_actor(
             factory,
             config,
@@ -533,14 +536,16 @@ impl EventLoop {
 
     fn create_durability_coordinator(
         wal_actor: &WalActor,
-        initial_segment_id: u64,
+        wal: &crate::runtime::state::WalState,
         config: &super::RuntimeConfig,
     ) -> DurabilityCoordinator {
         let is_cloud_async = wal_actor.is_cloud_async();
         let initial_durability_key = if is_cloud_async {
-            initial_segment_id
+            wal.open_segment()
         } else {
-            0
+            // A selected WAL rejects zero as a missing barrier. Start the
+            // coordinator at one so waiters, tickets and receipts agree.
+            u64::from(wal.selected.is_some())
         };
         DurabilityCoordinator::new_with_retry_policy(
             initial_durability_key,
@@ -779,6 +784,9 @@ impl EventLoop {
     /// Whether work accepted earlier may still finish. An unsettled
     /// column-family change refuses new work only.
     fn check_accepted_work_authority(&self) -> cntryl_midge_core::common::MidgeResult<()> {
+        if self.state.manifest.is_selected() {
+            self.state.ensure_metadata_current()?;
+        }
         if self.state.partial_apply_prefix || self.pipeline.memtable_apply.terminal_prefix() {
             return Err(cntryl_midge_core::common::MidgeError::Fenced(
                 "a memtable group has an unknown applied prefix; restart before admitting writes"
