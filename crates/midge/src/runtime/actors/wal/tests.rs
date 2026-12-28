@@ -1068,6 +1068,128 @@ fn should_not_force_sync_immediately() -> MidgeResult<()> {
 }
 
 #[test]
+fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> MidgeResult<()> {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaderStore, LeaseClock};
+    use cntryl_midge_durability::selection::{
+        local,
+        namespace::{Namespace, Roles},
+        Genesis,
+    };
+    use cntryl_midge_durability::wal::{append_completion::WalAppendPrefix, traits::WalSyncPrefix};
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Strict,
+        BatchConfig::default(),
+        1,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let first = prepare_put_transaction(
+        &mut actor,
+        &mut state,
+        1,
+        b"a",
+        b"one",
+        DurabilityPolicy::Strict,
+    )?;
+    let second = prepare_put_transaction(
+        &mut actor,
+        &mut state,
+        2,
+        b"b",
+        b"two",
+        DurabilityPolicy::Strict,
+    )?;
+    let third = prepare_put_transaction(
+        &mut actor,
+        &mut state,
+        3,
+        b"c",
+        b"later",
+        DurabilityPolicy::Batched,
+    )?;
+    let device = CrashDevice::new();
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let database = [1; 16];
+    let owner = [2; 16];
+    let claim = Namespace::new(database, [3; 16], Roles::ALL)?.claim_local(fs.as_ref())?;
+    let lease = Arc::new(FsLeaderStore::new(fs.clone(), LeaseClock::default()));
+    let epoch = lease.acquire_leadership(&hex::encode(owner)).unwrap().epoch;
+    let mut journal = local::Journal::initialize(
+        fs,
+        lease,
+        claim,
+        Genesis {
+            database,
+            owner,
+            epoch,
+            publication: [4; 16],
+            sequence_limit: 32,
+            segment_limit: 4,
+        },
+    )?;
+    let group = [
+        first.wal_batch.unit.unwrap(),
+        second.wal_batch.unit.unwrap(),
+    ];
+    let append = WalAppendPrefix {
+        barrier_id: 10,
+        writer_epoch: epoch,
+        segment_id: 1,
+        first_sequence: group[0].begin_sequence,
+        last_sequence: group[1].commit_sequence,
+    };
+    let admitted = journal.append_sequenced(append, &group)?;
+    let barrier = WalSyncPrefix {
+        barrier_id: 10,
+        writer_epoch: epoch,
+        segment_id: 1,
+        first_sequence: append.first_sequence,
+        last_sequence: append.last_sequence,
+        end_offset: admitted.completion().end_offset,
+    };
+    let later = third.wal_batch.unit.unwrap();
+    journal.append_sequenced(
+        WalAppendPrefix {
+            barrier_id: 11,
+            first_sequence: later.begin_sequence,
+            last_sequence: later.commit_sequence,
+            ..append
+        },
+        &[later],
+    )?;
+
+    // Act
+    let stale = journal.sync_sequenced(
+        &admitted,
+        WalSyncPrefix {
+            barrier_id: 11,
+            ..barrier
+        },
+        [5; 16],
+    );
+    let receipt = journal.sync_sequenced(&admitted, barrier, [6; 16])?;
+    drop(journal);
+    device.power_loss_with(|d| d.options - 1);
+    let mut keys = vec![];
+    let selected = local::replay(&device.fs(), database, |_, record| {
+        keys.push(record.key);
+        Ok(())
+    })?;
+
+    // Assert
+    assert!(stale.is_err());
+    assert_eq!(receipt.prefix, barrier);
+    assert_eq!(selected.active.unwrap().end, barrier.end_offset);
+    assert_eq!(keys, [Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
+    Ok(())
+}
+
+#[test]
 fn should_append_multiple_prepared_transactions_with_one_physical_call() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
