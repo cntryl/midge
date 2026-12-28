@@ -329,10 +329,6 @@ impl BlockEntryDecoder {
         Ok(end)
     }
 
-    fn exhausted(&self) -> bool {
-        self.data_end.is_some_and(|end| self.offset >= end)
-    }
-
     /// The directory word at `next_restart`, read once per position.
     fn upcoming_restart(&mut self, block: &Bytes) -> MidgeResult<(usize, bool)> {
         if let Some((index, offset, continued)) = self.upcoming_restart {
@@ -468,6 +464,47 @@ pub struct SstStateScan {
     readahead: index::ScanReadahead,
 }
 
+/// Shared raw row decoder. A cursor keeps only the current block, its key
+/// scratch and the reservation for the last version handed to the merge.
+#[derive(Default)]
+pub(crate) struct RawRows {
+    decoder: BlockEntryDecoder,
+    yielded: Option<ResourceReservation>,
+}
+
+impl RawRows {
+    pub(crate) fn next(
+        &mut self,
+        block: &Bytes,
+        memory: Option<&ReadMemory>,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> MidgeResult<Option<crate::sst::traits::RawSstVersion>> {
+        use crate::sst::traits::RawSstVersion;
+        self.yielded = None;
+        while let Some(entry) = self.decoder.next(block, memory, "raw cursor decoder key")? {
+            let key = self.decoder.key();
+            if start.is_some_and(|bound| key < bound) || end.is_some_and(|bound| key >= bound) {
+                continue;
+            }
+            let size = std::mem::size_of::<RawSstVersion>()
+                .saturating_add(key.len())
+                .saturating_add(entry.value.map_or(0, <[u8]>::len));
+            self.yielded = memory
+                .map(|pool| pool.reserve(size, "raw cursor yielded version"))
+                .transpose()?;
+            return Ok(Some(RawSstVersion {
+                key: key.to_vec(),
+                seq: entry.sequence,
+                is_tombstone: entry.entry_type == EntryType::Delete,
+                value: entry.value.map(<[u8]>::to_vec),
+                expiration: entry.expiration,
+            }));
+        }
+        Ok(None)
+    }
+}
+
 /// Fallible, block-at-a-time cursor over every persisted logical version.
 ///
 /// Unlike [`SstStateScan`], this cursor does not collapse equal keys or apply a
@@ -485,11 +522,10 @@ struct SstRawVersionScan {
     last_block: usize,
     next_block: usize,
     block: Option<Bytes>,
-    decoder: BlockEntryDecoder,
+    rows: RawRows,
     budget: Option<ReadMemory>,
     _bounds_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     block_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
-    yield_reservation: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
 }
 
 impl SstRawVersionScan {
@@ -520,11 +556,10 @@ impl SstRawVersionScan {
             last_block: 0,
             next_block: 0,
             block: None,
-            decoder: BlockEntryDecoder::default(),
+            rows: RawRows::default(),
             budget,
             _bounds_reservation: bounds_reservation,
             block_reservation: None,
-            yield_reservation: None,
         })
     }
 
@@ -633,61 +668,28 @@ impl SstRawVersionScan {
             .record_data_block_read();
         self.block = Some(block);
         self.block_reservation = decompressed_reservation;
-        self.decoder = BlockEntryDecoder::default();
+        self.rows = RawRows::default();
         Ok(true)
     }
 
     fn next_version(&mut self) -> MidgeResult<Option<crate::sst::traits::RawSstVersion>> {
-        self.yield_reservation = None;
         loop {
-            let needs_block = self.block.as_ref().is_none_or(|_| self.decoder.exhausted());
-            if needs_block {
-                self.block = None;
-                self.block_reservation = None;
-                self.decoder = BlockEntryDecoder::default();
-                if !self.load_next_block()? {
-                    return Ok(None);
+            if let Some(block) = &self.block {
+                if let Some(row) = self.rows.next(
+                    block,
+                    self.budget.as_ref(),
+                    self.start.as_deref(),
+                    self.end.as_deref(),
+                )? {
+                    return Ok(Some(row));
                 }
             }
-
-            let block = self.block.as_ref().expect("raw cursor loaded a block");
-            let entry = self
-                .decoder
-                .next(block, self.budget.as_ref(), "raw cursor decoder key")?
-                .ok_or_else(|| MidgeError::Corruption("raw cursor lost its block entry".into()))?;
-            let key_len = self.decoder.key().len();
-            let value_len = entry.value.map_or(0, <[u8]>::len);
-            let yield_bytes = std::mem::size_of::<crate::sst::traits::RawSstVersion>()
-                .saturating_add(key_len)
-                .saturating_add(value_len);
-            let yield_reservation = self
-                .budget
-                .as_ref()
-                .map(|budget| budget.reserve(yield_bytes, "raw cursor yielded version"))
-                .transpose()?;
-
-            let key = self.decoder.key().to_vec();
-            if self
-                .start
-                .as_deref()
-                .is_some_and(|start| key.as_slice() < start)
-                || self.end.as_deref().is_some_and(|end| key.as_slice() >= end)
-            {
-                continue;
+            self.block = None;
+            self.block_reservation = None;
+            self.rows = RawRows::default();
+            if !self.load_next_block()? {
+                return Ok(None);
             }
-
-            let value = entry.value_offset.map(|offset| {
-                let end = offset.saturating_add(value_len);
-                block[offset..end].to_vec()
-            });
-            self.yield_reservation = yield_reservation;
-            return Ok(Some(crate::sst::traits::RawSstVersion {
-                key,
-                seq: entry.sequence,
-                is_tombstone: matches!(entry.entry_type, EntryType::Delete),
-                value,
-                expiration: entry.expiration,
-            }));
         }
     }
 }

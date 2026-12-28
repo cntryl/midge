@@ -13,8 +13,10 @@ use cntryl_midge_core::types::KeyState;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod cursor;
 mod inspect;
 mod walk;
+pub use cursor::RawCursor;
 pub use inspect::{Boundary, IndexEntry, Properties};
 
 /// One immutable handle backs the tail and all later reads. A remote caller
