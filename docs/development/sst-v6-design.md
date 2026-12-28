@@ -56,6 +56,12 @@ All fixed-width integers use little endian. Handle sizes include framing. Offset
 
 Total overhead is 20 bytes. V5 uses a 4-byte length and 5-byte trailer. The extra 11 bytes buy explicit allocation bounds, block type and ordinal. At 32 KiB this adds about 0.034% of the page size. Use the existing raw, LZ4, Zstd-3 and Zstd-9 algorithms with one codec identifier per frame. Define exact raw and compressed payloads in the V6 specification. Require the checked codec to produce exactly the declared length. Keep the existing 64 MiB maximum decoded extent and preflight single-entry limits.
 
+The V6 frame IDs are 1 for points, 2 for ranges, 3 for the point index,
+4 for the range index and 5 for properties. Codecs are 0 for raw, 1 for
+LZ4 with a little-endian decoded-size prefix, 2 for Zstd level 3 and 3 for
+Zstd level 9. Zstd frames carry their content size. Store raw bytes when
+compression would grow a page. Reject mismatched lengths before decoding.
+
 ### Footer
 
 | Offset | Bytes | Field |
@@ -67,7 +73,7 @@ Total overhead is 20 bytes. V5 uses a 4-byte length and 5-byte trailer. The extr
 | 32 | 16 | Range root handle or zero |
 | 48 | 16 | Properties handle |
 | 64 | 16 | Immutable table ID |
-| 80 | 8 | V6-specific magic |
+| 80 | 8 | ASCII `MDGESST6` |
 | 88 | 2 | Layout version |
 | 90 | 2 | Footer size, 96 |
 | 92 | 4 | CRC32C over bytes 0 through 91 |
