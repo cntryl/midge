@@ -235,6 +235,65 @@ fn should_refuse_an_incorrect_fence_even_if_the_frame_checksum_matches() {
 }
 
 #[test]
+fn should_stream_physical_versions_within_compaction_memory_across_partition_boundaries() {
+    // Arrange
+    let mut rows = (0..4096_u32)
+        .map(|i| point(&i.to_be_bytes(), 4, 42))
+        .collect::<Vec<_>>();
+    let key = 2048_u32.to_be_bytes();
+    let mut expired = point(&key, 7, 12);
+    expired.expiration = Some(1);
+    let mut deleted = point(&key, 9, 0);
+    deleted.op_type = EntryType::Delete;
+    deleted.value = None;
+    rows.splice(2048..2048, [deleted, expired]);
+    let object = table(rows, &[RangeTombstone::new(vec![0], vec![255], 10)]);
+    let pool = ResourceBudget::new(256 * 1024);
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap();
+
+    // Act
+    let mut cursor = reader
+        .raw_version_cursor(Some(key.to_vec()), Some(2050_u32.to_be_bytes().to_vec()))
+        .unwrap();
+    let first = cursor.next().unwrap().unwrap();
+    let remaining = cursor.collect::<MidgeResult<Vec<_>>>().unwrap();
+
+    // Assert
+    assert_eq!(first.key, key);
+    assert_eq!(first.seq, 9);
+    assert!(first.is_tombstone && first.value.is_none());
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(remaining[0].expiration, Some(1));
+    assert_eq!(remaining[0].value.as_deref(), Some(&[12; 1024][..]));
+    assert_eq!(remaining[1].seq, 4);
+    assert_eq!(remaining[2].key, 2049_u32.to_be_bytes());
+    assert!(object.requests.load(Ordering::Relaxed) < 12);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn should_keep_the_compaction_cursor_failed_after_a_corrupt_page() {
+    // Arrange
+    let mut object = table((0..512_u32).map(|i| point(&i.to_be_bytes(), 4, 42)), &[]);
+    let mut bytes = object.bytes.to_vec();
+    bytes[32] ^= 1;
+    object.bytes = bytes.into();
+    let pool = ResourceBudget::new(256 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+
+    // Act
+    let mut cursor = reader.raw_version_cursor(None, None).unwrap();
+    let first = cursor.next().unwrap();
+    let second = cursor.next().unwrap();
+    drop(cursor);
+
+    // Assert
+    assert!(matches!(first, Err(MidgeError::Corruption(_))));
+    assert!(matches!(second, Err(MidgeError::Corruption(_))));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_stream_raw_versions_in_both_directions_when_a_scan_crosses_partitions() {
     // Arrange
     let object = table(
