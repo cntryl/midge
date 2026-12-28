@@ -406,7 +406,14 @@ impl WalActor {
             None
         };
         let prevalidated = group.is_some() || self.validate_writer_admission(state)?;
-        self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+        let group = if state.wal.selected.is_some()
+            && prepared.iter().any(|unit| unit.wal_batch.unit.is_some())
+        {
+            self.append_journal_group(state, prepared, group, prevalidated)?
+        } else {
+            self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+            group
+        };
         if strict {
             let last_sequence = prepared
                 .last()

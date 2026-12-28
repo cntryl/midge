@@ -10,6 +10,7 @@ use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::append_completion::{AppendResult, WalAppendPrefix};
 use cntryl_midge_durability::wal::sequenced::SequencedWalUnit;
+use cntryl_midge_durability::wal::traits::WalAppendError;
 use std::time::Instant;
 
 impl WalActor {
@@ -52,6 +53,44 @@ impl WalActor {
         self.commit_sequenced_append(state, pending, ticket.operation_id(), completion)
     }
 
+    /// The actor's synchronous path uses the same admission, accounting and
+    /// physical receipt checks as the event loop's nonblocking path.
+    pub(super) fn append_journal_group(
+        &mut self,
+        state: &mut RuntimeState,
+        prepared: &[PreparedTransactionAppend],
+        root: Option<cntryl_midge_durability::lease::WriterEffectGroup>,
+        prevalidated: bool,
+    ) -> MidgeResult<Option<cntryl_midge_durability::lease::WriterEffectGroup>> {
+        let operation = prepared
+            .first()
+            .ok_or_else(|| MidgeError::Internal("empty journal group".into()))?
+            .sequence_plan
+            .txn_id;
+        let mut pending =
+            self.begin_sequenced_group_append(state, prepared, operation, root, prevalidated)?;
+        let completion = {
+            let mut select = crossbeam::channel::Select::new();
+            pending.physical.register_receipt(&mut select);
+            if select.ready_timeout(pending.deadline.remaining()).is_ok() {
+                pending.poll().unwrap_or_else(|| {
+                    Err(WalAppendError::unknown(MidgeError::Internal(
+                        "journal append receipt unavailable".into(),
+                    )))
+                })
+            } else {
+                Err(WalAppendError::unknown(MidgeError::Timeout(
+                    "journal append deadline expired".into(),
+                )))
+            }
+        };
+        if let Err(error) = self.commit_sequenced_append(state, &pending, operation, completion) {
+            self.fence_transition(state, format!("journal append failed: {error}"));
+            return Err(error);
+        }
+        Ok(pending.root.take())
+    }
+
     pub(super) fn begin_sequenced_group_append(
         &mut self,
         state: &mut RuntimeState,
@@ -80,16 +119,11 @@ impl WalActor {
             barrier_id: operation_id,
             writer_epoch: self.current_epoch,
             segment_id: state.wal.open_segment(),
-            first_sequence: prepared
+            first_sequence: units
                 .first()
-                .expect("nonempty group")
-                .sequence_plan
-                .begin_seq,
-            last_sequence: prepared
-                .last()
-                .expect("nonempty group")
-                .sequence_plan
-                .commit_seq,
+                .ok_or_else(|| MidgeError::Internal("missing logged transaction".into()))?
+                .begin_sequence,
+            last_sequence: units.last().expect("nonempty logged group").commit_sequence,
         };
         let admitted = self.admit_sequenced_wal(state, &units)?;
         let previous_position = self
