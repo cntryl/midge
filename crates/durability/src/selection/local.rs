@@ -10,9 +10,11 @@ use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
 use std::sync::Arc;
 
 mod catalog;
+mod cut;
 mod history;
 mod journal;
 pub use catalog::{metadata_path, Catalog, Genesis};
+pub use cut::{backup, restore};
 pub use history::{history_path, replay};
 pub use journal::{segment_path, Journal, Restart};
 

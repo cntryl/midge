@@ -160,6 +160,23 @@ fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
     Ok(pages)
 }
 
+pub(super) fn inventory(
+    fs: &dyn ReadFs,
+    root: &Root,
+    mut visit: impl FnMut(FsPath, u64) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    for page in pages(fs, root)? {
+        let path = history_path(page.id);
+        let size = fs.metadata(&path).map_err(FsError::into_midge)?.len;
+        visit(path, size)?;
+        for entry in page.entries {
+            visit(segment_path(entry.summary.link.segment), entry.end)?;
+        }
+    }
+    let active = root.active.ok_or_else(|| invalid("missing local prefix"))?;
+    visit(segment_path(active.segment), active.end)
+}
+
 fn walk(
     fs: &dyn ReadFs,
     root: &Root,
@@ -267,6 +284,9 @@ pub fn replay(
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Root> {
     let root = read(fs, database)?;
+    if !super::Namespace::read_local(fs)?.is_some_and(|n| n.matches_local(database, false)) {
+        return Err(invalid("wrong journal namespace"));
+    }
     let catalog = super::Catalog::read(fs, &root)?;
     let chain = pages(fs, &root)?;
     walk(fs, &root, &chain, |txn, _| {

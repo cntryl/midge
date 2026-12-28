@@ -8,6 +8,15 @@ use super::{
 use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
 
 impl Catalog {
+    pub(in crate::selection::local) fn selected_tables(
+        &self,
+    ) -> impl Iterator<Item = &VerifiedTable> {
+        self.live
+            .tables
+            .values()
+            .map(|p| &p.table)
+            .chain(self.intents.pending.values().flat_map(|p| &p.outputs))
+    }
     pub(in crate::selection::local) fn frozen(&self, family: u32, begin: u64) -> bool {
         self.intents
             .pending
@@ -79,13 +88,7 @@ impl Catalog {
     }
 
     pub(super) fn check_files(&self, fs: &dyn ReadFs) -> MidgeResult<()> {
-        for table in self
-            .live
-            .tables
-            .values()
-            .map(|p| &p.table)
-            .chain(self.intents.pending.values().flat_map(|p| &p.outputs))
-        {
+        for table in self.selected_tables() {
             table.check_contents(fs)?;
         }
         Ok(())

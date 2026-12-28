@@ -3,7 +3,7 @@
 //! Claiming never creates or repairs a missing selected history.
 
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions};
+use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions, ReadFs};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudListPageRequest, CloudStorage};
 use cntryl_midge_storage::StoragePrecondition;
 
@@ -20,6 +20,7 @@ impl Roles {
     pub const SST: Self = Self(4);
     pub const ALL: Self = Self(7);
     pub const CACHE: Self = Self(8);
+    pub(super) const BACKUP: Self = Self(16);
 }
 
 impl std::ops::BitOr for Roles {
@@ -62,7 +63,7 @@ impl Namespace {
     /// # Errors
     /// Rejects empty identities and an invalid combination of storage roles.
     pub fn new(database: [u8; 16], attempt: [u8; 16], roles: Roles) -> MidgeResult<Self> {
-        if database == [0; 16] || attempt == [0; 16] || !(1..=8).contains(&roles.0) {
+        if database == [0; 16] || attempt == [0; 16] || !matches!(roles.0, 1..=8 | 16) {
             return Err(incompatible());
         }
         Ok(Self {
@@ -99,7 +100,7 @@ impl Namespace {
 
     /// # Errors
     /// Fails on unreadable or torn ownership records.
-    pub fn read_local(fs: &dyn Fs) -> MidgeResult<Option<Self>> {
+    pub fn read_local(fs: &dyn ReadFs) -> MidgeResult<Option<Self>> {
         let file = match fs.open_read(&FsPath::new(NAMESPACE)) {
             Err(FsError::NotFound(_)) => return Ok(None),
             result => result.map_err(FsError::into_midge)?,
@@ -167,6 +168,10 @@ impl Namespace {
 
     pub(super) fn matches_local(self, database: super::Identity, cache: bool) -> bool {
         self.database == database && self.roles == if cache { Roles::CACHE } else { Roles::ALL }
+    }
+
+    pub(super) fn matches_backup(self, database: super::Identity) -> bool {
+        self.database == database && self.roles == Roles::BACKUP
     }
 
     /// # Errors

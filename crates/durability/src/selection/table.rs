@@ -122,6 +122,11 @@ impl TableId {
 
 impl VerifiedTable {
     #[must_use]
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    #[must_use]
     pub fn id(&self) -> TableId {
         self.id
     }
