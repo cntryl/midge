@@ -30,3 +30,19 @@ pub use journal::append_edit;
 pub use journal::ManifestEdit;
 pub use manifest::{ColumnFamilyMeta, FileMeta, Manifest};
 pub use persistence::ManifestPersistence;
+
+fn recovery_io_error(
+    error: cntryl_midge_core::io::FsError,
+    context: &str,
+) -> cntryl_midge_core::common::MidgeError {
+    use cntryl_midge_core::common::MidgeError;
+    use cntryl_midge_core::io::FsError;
+
+    match error {
+        FsError::Io(message) | FsError::Unavailable(message) => {
+            MidgeError::Io(std::io::Error::other(format!("{context}: {message}")))
+        }
+        FsError::Timeout(message) => MidgeError::Timeout(message),
+        error => MidgeError::RecoveryFailed(format!("{context}: {error:?}")),
+    }
+}

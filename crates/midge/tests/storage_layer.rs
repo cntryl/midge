@@ -1688,6 +1688,40 @@ mod compatibility_fixtures {
     }
 
     #[test]
+    fn should_verify_only_head_selected_metadata_when_legacy_files_remain(
+    ) -> cntryl_midge::MidgeResult<()> {
+        // Arrange
+        let source = copy_fixture_dir("v0_5_3_published_local");
+        let options = OpenOptions::local(source.path()).build()?;
+        let timeout = Duration::from_secs(10);
+        Engine::upgrade_format_9(&options, timeout)?;
+        let before = cntryl_midge::StorageVerifier::verify_path(source.path())?;
+        let retired = source.path().join("manifest.snapshot.json");
+        fs::write(&retired, b"retired format nine bytes")?;
+
+        // Act
+        let after = cntryl_midge::StorageVerifier::verify_path(source.path())?;
+        let mut engine = Engine::open(options)?;
+        let online = engine.storage_verifier().verify_storage(timeout)?;
+
+        // Assert
+        assert_eq!(after.manifest_epoch, before.manifest_epoch);
+        assert_eq!(after.sst_files_verified, before.sst_files_verified);
+        assert_eq!(after.health, before.health);
+        assert_eq!(online.manifest_epoch, after.manifest_epoch);
+        assert_published_v0_5_3_fixture_state(&engine);
+        engine.shutdown(timeout)?;
+        assert_eq!(fs::read(retired)?, b"retired format nine bytes");
+        let head = source.path().join("metadata/HEAD");
+        let mut selected = fs::read(&head)?;
+        *selected.last_mut().expect("selected HEAD") ^= 1;
+        fs::write(&head, &selected)?;
+        assert!(cntryl_midge::StorageVerifier::verify_path(source.path()).is_err());
+        assert_eq!(fs::read(head)?, selected);
+        Ok(())
+    }
+
+    #[test]
     fn should_restore_published_data_from_format_10_backup() {
         // Arrange
         let source = copy_fixture_dir("v0_5_3_published_local");

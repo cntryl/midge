@@ -14,6 +14,14 @@ segments it names. Orphaned segment files and the copies salvage set aside
 under `wal/` are not captured, and a ledger that cannot be read fails the
 backup.
 
+Before capture, flush every family with pending `best_effort()` writes.
+Those writes skip the WAL, so a later logged commit can advance the sequence
+past them. If a live family still has an unflushed write, `backup_to` returns
+`MidgeError::WriteStall` with its ID before publishing an artifact. Call
+`engine.flush_cf(&family)` and retry. Logged writes can remain in the WAL.
+For a complete cut during a migration, pause application writers until capture
+has succeeded.
+
 ```rust,no_run
 use cntryl_midge::{Engine, OpenOptions};
 use std::time::Duration;
@@ -57,6 +65,10 @@ this API. `CloudSimulated` backups include its local cache and simulated object
 store directories, so they can be restored only to another `CloudSimulated`
 target. A checksum, missing object, unsupported artifact version, or failed
 strict verification rejects the restore before the target becomes visible.
+For simulated cloud storage, the mirror can supply a missing or malformed
+primary WAL catalog. An unsupported primary version returns
+`MidgeError::CompatibilityError` even when the mirror is readable. Preserve
+the artifact and use a reader that supports its catalog version.
 
 ## AWS Backup for S3
 

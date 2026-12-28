@@ -106,7 +106,12 @@ fn read_log(fs: &Arc<dyn Fs>) -> MidgeResult<Option<bytes::Bytes>> {
     let file = match fs.open(&path, OpenOptions::READ_ONLY) {
         Ok(file) => file,
         Err(FsError::NotFound(_)) => return Ok(None),
-        Err(error) => return Err(super::recovery_io_error(error, "open intent edits")),
+        Err(error) => {
+            return Err(crate::metadata::recovery_io_error(
+                error,
+                "open intent edits",
+            ))
+        }
     };
     let length = file.len().map_err(FsError::into_midge)?;
     file.read_at(0, length)

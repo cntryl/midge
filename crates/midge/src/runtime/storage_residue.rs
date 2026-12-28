@@ -101,9 +101,8 @@ impl StorageResidueAssessment {
     }
 
     /// Inventory the SST directory of `fs` against the manifest. `check` runs
-    /// before each entry, so a startup deadline can stop a long listing. A
-    /// directory that cannot be listed holds no known residue, except when
-    /// the listing itself ran out of time.
+    /// before each entry, so a startup deadline can stop a long listing.
+    /// An absent directory is empty. A failed listing cannot prove that.
     pub(crate) fn scan(
         fs: &dyn Fs,
         manifest: &Manifest,
@@ -111,8 +110,8 @@ impl StorageResidueAssessment {
     ) -> MidgeResult<Self> {
         let entries = match fs.list_dir(&FsPath::new(cntryl_midge_table::sst::fs::SST_DIR)) {
             Ok(entries) => entries,
-            Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-            Err(_) => return Ok(Self::default()),
+            Err(FsError::NotFound(_)) => return Ok(Self::default()),
+            Err(error) => return Err(error.into_midge()),
         };
         let published: HashSet<_> = manifest
             .files

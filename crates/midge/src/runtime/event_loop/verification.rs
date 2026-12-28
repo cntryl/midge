@@ -96,6 +96,21 @@ impl EventLoop {
     }
 
     pub(super) fn begin_backup_capture(&mut self, request_id: u64) -> HandleOutcome {
+        if let Some(cf_id) = self.state.column_families.keys().copied().find(|&cf_id| {
+            self.state
+                .family_awaits_flush_for_durability(cf_id, self.state.sequence)
+        }) {
+            self.respond(
+                request_id,
+                RuntimeResponse::Error {
+                    request_id,
+                    error: cntryl_midge_core::common::MidgeError::WriteStall(format!(
+                        "flush column family {cf_id} before backup: unflushed best_effort writes have no WAL record"
+                    )),
+                },
+            );
+            return HandleOutcome::Continue;
+        }
         let cloud = &self.actors.cloud_coordinator;
         // A mirror releases the local manifest gate after capturing its cut,
         // then may still advance the provider pointer independently.

@@ -1,8 +1,7 @@
 # Midge operator runbook
 
-Midge 0.4.1 is an embedded, single-process Rust LSM engine. This is a local-first
-operator checklist for evaluation and controlled deployments; it is not a
-production endorsement.
+Midge is an embedded, single-process Rust LSM engine. This checklist covers
+local and cloud-backed operation in controlled deployments.
 
 ## Before opening a database
 
@@ -60,6 +59,31 @@ versioned report and exit-code meanings are documented in the
 Verification does not repair a database. Preserve the full directory and WAL
 before investigating an error, and run pre-upgrade and post-upgrade checks on a
 separate copy before changing production traffic.
+
+## Upgrade and rollback rehearsal
+
+1. Pause application writes. Flush families with `best_effort()` data and
+   record the last acknowledged sequence and representative application
+   values. For a local or simulated cloud database, capture a backup and
+   record its `durability_frontier`. For provider storage, preserve the
+   corresponding control, WAL and SST objects at one recovery point.
+2. Complete shutdown. Restore the backup to a separate empty destination
+   and check the application values. For a local database, run
+   `midge verify --json <db-path>` on the closed copy. Keep its schema
+   version, health, manifest epoch and exit code with the rehearsal record.
+3. Apply the [release-specific migration](migration-guide.md) to that copy.
+   Check the format marker, read the original values, write a new key and
+   verify it after a clean shutdown and restart. For cloud storage, use the
+   configured verifier and test recovery with a fresh cache.
+4. Rehearse rollback on a second destination. For a FORMAT 9 to FORMAT 10
+   upgrade, restore the pre-upgrade backup. Check that the original values
+   survived and the new key is absent. Record the recovery time and the
+   writes the application must replay before moving traffic.
+
+For exit 3, check storage access and retry verification. For exit 4, preserve
+the copy and inspect the reported format or integrity failure. A compatible
+reader is required for an unsupported version. A damaged copy needs a verified
+recovery point. See [backup and restore](../user-guides/backup-and-restore.md).
 
 ## Lease loss and fencing
 

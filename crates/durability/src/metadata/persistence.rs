@@ -3,10 +3,9 @@
 //! Persists manifest state in shared checksummed binary frames to enable
 //! recovery of LSM structure across restarts.
 
-use crate::metadata::Manifest;
+use crate::metadata::{recovery_io_error, Manifest};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
 use cntryl_midge_core::io::traits::FsPath;
-use cntryl_midge_core::io::FsError;
 #[cfg(any(test, feature = "internal-testing"))]
 use std::path::Path;
 #[cfg(test)]
@@ -15,13 +14,6 @@ use std::time::Instant;
 
 /// Manifest persistence operations
 pub struct ManifestPersistence;
-
-fn recovery_io_error(error: FsError, context: &str) -> MidgeError {
-    match error {
-        FsError::Timeout(message) => MidgeError::Timeout(message),
-        error => MidgeError::RecoveryFailed(format!("{context}: {error:?}")),
-    }
-}
 
 fn check_scope(scope: Option<&DeadlineScope>, context: &str) -> MidgeResult<()> {
     scope.map_or(Ok(()), |scope| scope.check(context))
@@ -283,7 +275,10 @@ impl ManifestPersistence {
                 tracing::info!(replayed = edits.len(), "manifest journal replayed");
             }
             Err(e) => {
-                if matches!(e, MidgeError::Timeout(_)) {
+                if matches!(
+                    e,
+                    MidgeError::Timeout(_) | MidgeError::Io(_) | MidgeError::CompatibilityError(_)
+                ) {
                     return Err(e);
                 }
                 if recovery_policy == crate::RecoveryPolicy::Strict {

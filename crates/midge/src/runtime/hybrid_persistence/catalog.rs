@@ -182,7 +182,7 @@ fn parser_scratch_bytes(bytes: &[u8]) -> usize {
     held.saturating_mul(3).saturating_add(4096)
 }
 
-fn decode_error(error: &CatalogDecodeError) -> MidgeError {
+pub(crate) fn decode_error(error: &CatalogDecodeError) -> MidgeError {
     match error {
         CatalogDecodeError::Incompatible(_) => MidgeError::CompatibilityError(error.to_string()),
         CatalogDecodeError::Invalid(_) => MidgeError::Corruption(error.to_string()),

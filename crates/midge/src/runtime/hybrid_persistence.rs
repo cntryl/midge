@@ -33,6 +33,7 @@ mod orphan_sweep;
 mod wal_orphan_sweep;
 pub(crate) use wal_orphan_sweep::sweep_retired_wal_within;
 mod retired_sst;
+pub(crate) use catalog::decode_error as catalog_decode_error;
 pub(crate) use catalog::refusal_error;
 pub(crate) use catalog::AdmittedCatalog;
 use catalog::{load_and_repair_catalog_within, mutate_wal_catalog_within, Missing, Mutation};
