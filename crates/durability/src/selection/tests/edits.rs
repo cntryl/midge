@@ -5,6 +5,7 @@ use super::{
 use crate::selection::{
     local,
     table::{TableId, VerifiedTable},
+    Identity,
 };
 use cntryl_midge_core::{
     codec::CompressionPolicy,
@@ -14,10 +15,10 @@ use cntryl_midge_core::{
 };
 use cntryl_midge_table::sst::v6::{Builder, Point};
 
-fn candidate(device: &CrashDevice, nonce: u8) -> VerifiedTable {
+fn candidate(device: &CrashDevice, table: Identity) -> VerifiedTable {
     let id = TableId {
         database: DATABASE,
-        table: [nonce; 16],
+        table,
         family: 0,
     };
     let mut bytes = Vec::new();
@@ -59,7 +60,7 @@ fn candidate(device: &CrashDevice, nonce: u8) -> VerifiedTable {
 fn pending(device: &CrashDevice) -> local::Journal {
     let mut log = journal(device);
     log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
-    log.prepare_flush([10; 16], 3, vec![candidate(device, 11)])
+    log.prepare_flush([10; 16], 3, vec![candidate(device, [11; 16])])
         .unwrap();
     log
 }
@@ -133,7 +134,7 @@ fn should_keep_compaction_inputs_live_until_the_replacement_is_durable() {
     let device = CrashDevice::new();
     let mut log = pending(&device);
     log.commit_intent([10; 16], [12; 16]).unwrap();
-    let output = candidate(&device, 13);
+    let output = candidate(&device, [13; 16]);
     log.prepare_compaction([14; 16], vec![[11; 16]], 1, vec![output.clone()])
         .unwrap();
     let (before, _) = recovered(&device);
@@ -229,7 +230,7 @@ fn should_restore_exactly_the_selected_local_cut_when_buffered_bytes_survive() {
     log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
     let cut = log.sync_group([14; 16]).unwrap().clone();
     log.append(batch(7, 1), [Ok([row(8)])]).unwrap();
-    let orphan = candidate(&source, 21);
+    let orphan = candidate(&source, [21; 16]);
     let backup = CrashDevice::new();
     let destination = CrashDevice::new();
 
@@ -323,7 +324,7 @@ fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
     let before = log.sync_group([8; 16]).unwrap().clone();
 
     // Act
-    let result = log.prepare_flush([10; 16], 2, vec![candidate(&device, 11)]);
+    let result = log.prepare_flush([10; 16], 2, vec![candidate(&device, [11; 16])]);
 
     // Assert
     assert!(result.is_err());

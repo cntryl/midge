@@ -4,7 +4,7 @@ use super::{
 };
 use crate::selection::local;
 use crate::selection::wal::{SegmentWriter, Transaction};
-use crate::selection::{digest, Root};
+use crate::selection::{digest, Identity, Root};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpKind};
 use bytes::Bytes;
 use std::io::Cursor;
@@ -375,13 +375,17 @@ fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
     assert_eq!(recovered, before);
 }
 
-fn takeover(device: &CrashDevice, nonce: u8) -> local::Restart {
+fn takeover(
+    device: &CrashDevice,
+    owner: Identity,
+    reservation: Identity,
+    publication: Identity,
+) -> local::Restart {
     let root = local::read(&device.fs(), DATABASE).unwrap();
     let lease = FsLeaderStore::new(Arc::new(device.fs()), LeaseClock::default());
     lease
         .release_if_owner(&hex::encode(root.owner), root.epoch)
         .unwrap();
-    let owner = [nonce; 16];
     let epoch = lease
         .acquire_leadership_with_minimum_epoch(&hex::encode(owner), root.epoch + 1)
         .unwrap()
@@ -389,8 +393,8 @@ fn takeover(device: &CrashDevice, nonce: u8) -> local::Restart {
     local::Restart {
         owner,
         epoch,
-        reservation: [nonce + 1; 16],
-        publication: [nonce + 2; 16],
+        reservation,
+        publication,
         sequence_limit: root.sequence_limit + 16,
         segment_limit: root.segment_limit + 4,
     }
@@ -415,7 +419,7 @@ fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash()
     log.append(batch(6, 1), [Ok([row(7)])]).unwrap();
     drop(log);
     device.power_loss_with(|d| d.options - 1);
-    let restart = takeover(&device, 10);
+    let restart = takeover(&device, [10; 16], [11; 16], [12; 16]);
     let fault = device.inject(Fault {
         op: FaultOp::Sync,
         path: local::segment_path(5).0,
@@ -429,7 +433,7 @@ fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash()
     assert!(device.fired(fault));
     device.power_loss_with(|d| d.options - 1);
     let reservation = local::read(&device.fs(), DATABASE).unwrap();
-    let mut successor = resume(&device, takeover(&device, 20)).unwrap();
+    let mut successor = resume(&device, takeover(&device, [20; 16], [21; 16], [22; 16])).unwrap();
     assert!(successor.append(batch(18, 1), [Ok([row(19)])]).is_err());
     successor.append(batch(33, 1), [Ok([row(34)])]).unwrap();
     let landed = successor.sync_group([30; 16]).unwrap().clone();
