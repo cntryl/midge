@@ -94,6 +94,20 @@ fn offered_rate() -> Option<u32> {
         })
 }
 
+fn wait_for_batch_slot(scheduled: &mut Instant, end: Instant, interval: Option<Duration>) -> bool {
+    if let Some(interval) = interval {
+        if *scheduled >= end {
+            return false;
+        }
+        let wait = scheduled.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        *scheduled += interval;
+    }
+    Instant::now() < end
+}
+
 fn run_write_phase(
     engine: &Arc<Engine>,
     cf_id: cntryl_midge::ColumnFamilyId,
@@ -128,20 +142,9 @@ fn run_write_phase(
             let mut scheduled = Instant::now();
             let end = scheduled + duration;
 
-            while !stop.load(Ordering::Acquire) && Instant::now() < end {
-                if let Some(interval) = interval {
-                    if scheduled >= end {
-                        break;
-                    }
-                    let wait = scheduled.saturating_duration_since(Instant::now());
-                    if !wait.is_zero() {
-                        thread::sleep(wait);
-                        if stop.load(Ordering::Acquire) || Instant::now() >= end {
-                            break;
-                        }
-                    }
-                    scheduled += interval;
-                }
+            while !stop.load(Ordering::Acquire)
+                && wait_for_batch_slot(&mut scheduled, end, interval)
+            {
                 let transaction_started_at = Instant::now();
                 loop {
                     let mut tx = engine
