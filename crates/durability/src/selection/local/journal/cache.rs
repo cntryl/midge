@@ -12,6 +12,19 @@ use std::sync::{Arc, Weak};
 pub struct CacheJournal {
     pub(super) journal: Journal,
     authority: Weak<CacheAuthority>,
+    sealed_tip: Option<Link>,
+}
+
+impl Drop for CacheJournal {
+    fn drop(&mut self) {
+        // A live handle can still append. An interrupted or populated active
+        // file cannot prove a drain even if its last sync succeeded.
+        if self.journal.ready().is_ok() && self.journal.log.is_empty() {
+            if let Some(authority) = self.authority.upgrade() {
+                authority.close(self.sealed_tip);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +78,7 @@ impl CacheJournal {
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
             authority,
+            sealed_tip: previous,
             journal: Journal {
                 catalog,
                 selector,
@@ -124,11 +138,18 @@ impl CacheJournal {
     /// # Errors
     /// Refuses exhausted reservations, failed barriers and stale ownership.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<Prefix> {
-        self.write(|journal| {
+        let (prefix, tip) = self.write(|journal| {
             let previous = journal.log.prefix()?;
+            let tip = Link {
+                segment: previous.segment,
+                digest: previous.digest,
+                last_sequence: journal.log.last_sequence(),
+            };
             journal.rotate(publication)?;
-            Ok(previous)
-        })
+            Ok((previous, tip))
+        })?;
+        self.sealed_tip = Some(tip);
+        Ok(prefix)
     }
 
     /// Inspect the selected prefix without changing the local or remote store.

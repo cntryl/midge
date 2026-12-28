@@ -21,6 +21,10 @@ pub struct SegmentWriter<W> {
 }
 
 impl<W: Write> SegmentWriter<W> {
+    pub(in crate::selection) fn is_empty(&self) -> bool {
+        !self.failed && self.progress.maxima.is_empty()
+    }
+
     pub(in crate::selection) fn last_sequence(&self) -> u64 {
         self.progress.last
     }

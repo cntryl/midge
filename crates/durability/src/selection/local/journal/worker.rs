@@ -203,7 +203,7 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
     journal.ready()?;
     let root = &journal.selector.selected;
     let active = journal.log.prefix()?;
-    if root.active != Some(active) || !journal.log.summary()?.maxima.is_empty() {
+    if root.active != Some(active) || !journal.log.is_empty() {
         return Err(invalid("worker requires a fresh active segment"));
     }
     let progress = Arc::new(Mutex::new(Progress {

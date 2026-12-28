@@ -1,7 +1,9 @@
 //! A cache worker can check cloud authority without waiting on remote I/O.
 //! Both wall-clock expiry and monotonic validity bound the same lease.
 use crate::lease::LeaseValidity;
+use crate::selection::wal::Link;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
+use parking_lot::Mutex;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -13,6 +15,11 @@ pub(super) struct CacheAuthority {
     epoch: u64,
     expires: AtomicU64,
     validity: LeaseValidity,
+    closed: Mutex<Option<ClosedCache>>,
+}
+
+struct ClosedCache {
+    tip: Option<Link>,
 }
 
 impl CacheAuthority {
@@ -31,7 +38,26 @@ impl CacheAuthority {
             epoch,
             expires: AtomicU64::new(expires),
             validity,
+            closed: Mutex::new(None),
         })
+    }
+
+    pub fn close(&self, tip: Option<Link>) {
+        *self.closed.lock() = Some(ClosedCache { tip });
+    }
+
+    pub fn require_drained(&self, remote: Option<Link>) -> MidgeResult<()> {
+        if self
+            .closed
+            .lock()
+            .as_ref()
+            .is_some_and(|closed| closed.tip == remote)
+        {
+            return Ok(());
+        }
+        Err(MidgeError::Busy(
+            "private cache must close at the published WAL tip".into(),
+        ))
     }
 
     pub fn fence(&self) {

@@ -496,6 +496,11 @@ impl Writer<'_> {
 
     fn apply(&mut self, candidate: Control, deadline: &OperationDeadline) -> MidgeResult<()> {
         self.check()?;
+        if candidate.expires == 0 || candidate.handoff.is_some() {
+            if let Some(cache) = &self.cache {
+                cache.require_drained(self.tip)?;
+            }
+        }
         self.fenced = true;
         let condition = StoragePrecondition::IfMatch(self.version.clone());
         let version = self
