@@ -14,6 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "failpoints")]
+#[path = "publication_replay.rs"]
+mod publication_replay;
+
 /// How many times a faulting store's campaign restarts a process whose open
 /// the store's faults refused, as an operator would.
 const ATTEMPTS: usize = 8;
@@ -54,6 +58,9 @@ pub(crate) struct Image {
     values: u64,
     /// The operations after this point, after the recovery itself.
     pub(crate) remaining: Vec<Op>,
+    #[cfg(feature = "failpoints")]
+    #[serde(default)]
+    publication: Option<publication_replay::Schedule>,
     /// How the engine stopped before this point, so a replay recovers and
     /// judges the same way.
     pub(crate) stop: Stop,
@@ -143,6 +150,8 @@ impl Campaign {
             names: BTreeMap::new(),
             values: 0,
             remaining: Vec::new(),
+            #[cfg(feature = "failpoints")]
+            publication: None,
             stop: Stop::Clean,
             lease_clock_millis: 0,
             store: StoreImage::default(),
@@ -225,6 +234,8 @@ impl Campaign {
             names: self.names(),
             values: self.values,
             remaining: remaining.to_vec(),
+            #[cfg(feature = "failpoints")]
+            publication: None,
             stop,
             lease_clock_millis: self.clock.now_millis(),
             store: self.store.image(),
@@ -631,6 +642,10 @@ impl Campaign {
 
     /// Replay an image from its recovery point; return what it finds.
     pub(crate) fn replay(image: &Image) -> Result<(), FindingKind> {
+        #[cfg(feature = "failpoints")]
+        if let Some(schedule) = image.publication {
+            return Self::replay_publication(image, schedule).map(|_| ());
+        }
         let mut campaign = Self::from_image(image);
         campaign.drive(&image.remaining, image.stop)
     }
