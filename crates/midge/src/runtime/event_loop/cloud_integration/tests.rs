@@ -8392,6 +8392,190 @@ fn should_resume_wal_upload_when_provider_recovers_after_attempts_are_exhausted(
     Ok(())
 }
 
+fn submit_cloud_write(
+    coordinator: &crate::engine::IngestCoordinator,
+    handle: &crate::runtime::RuntimeHandle,
+    root: &Arc<dyn cntryl_midge_core::io::Fs>,
+    key: &'static [u8],
+    spilled: bool,
+) -> MidgeResult<u64> {
+    use crate::runtime::transaction_spill::{TransactionMemoryPool, TransactionWriteSet};
+    use crate::runtime::{SpilledTransactionSubmission, TransactionOp, TransactionSubmission};
+
+    let op = TransactionOp::Put {
+        cf_id: 0,
+        key: Bytes::from_static(key),
+        value: Bytes::from_static(b"value"),
+        ttl_seconds: None,
+        insert_only: false,
+    };
+    if spilled {
+        let mut writes = TransactionWriteSet::new(
+            Arc::new(TransactionMemoryPool::new(0)),
+            root,
+            false,
+            crate::runtime::next_request_id()?,
+        );
+        writes.push(op)?;
+        assert!(writes.has_spills());
+        return coordinator.submit_spilled_ops(
+            handle,
+            SpilledTransactionSubmission {
+                source: writes.take_source(),
+                assertions: Vec::new(),
+                durability_policy: Some(DurabilityPolicy::CloudAsync),
+                start_sequence: 0,
+                conflict_policy: ConflictPolicy::LastWriteWins,
+                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+            },
+            false,
+        );
+    }
+    coordinator.submit_ops(
+        handle,
+        TransactionSubmission {
+            ops: vec![op],
+            charge: None,
+            assertions: Vec::new(),
+            durability_policy: Some(DurabilityPolicy::CloudAsync),
+            start_sequence: None,
+            conflict_policy: ConflictPolicy::LastWriteWins,
+        },
+        false,
+    )
+}
+
+fn commit_with_upload_backlog(
+    el: &mut EventLoop,
+    rx: &crossbeam::channel::Receiver<RuntimeMsg>,
+) -> MidgeResult<()> {
+    use crate::runtime::event_loop::durability_sync::AppliedTransaction;
+    let RuntimeMsg::ApplyTransaction {
+        request_id,
+        ops,
+        assertions,
+        durability_policy,
+        start_sequence,
+        conflict_policy,
+        ..
+    } = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first write")
+    else {
+        panic!("expected first transaction");
+    };
+    let (last_sequence, op_count, deferred) = el.actors.wal_actor.append_transaction(
+        &mut el.state,
+        crate::runtime::actors::wal::TransactionAppendParams {
+            request_id,
+            ops,
+            assertions,
+            durability_policy,
+            start_sequence,
+            conflict_policy,
+        },
+    )?;
+    // The failed readback returns ownership to the runtime between application
+    // and acknowledgement. The next write must recheck the resulting hint.
+    seal_segment_owned_by_runtime_backlog_for_test(el)?;
+    assert!(!el.state.should_stall_writes(0));
+    el.ack_applied_transaction(
+        request_id,
+        &AppliedTransaction {
+            last_sequence,
+            op_count,
+            deferred,
+            touched_cfs: &[0],
+        },
+    );
+    Ok(())
+}
+
+#[test]
+fn should_identify_cloud_wal_backlog_when_a_cached_hint_rejects_the_next_write() -> MidgeResult<()>
+{
+    // Arrange
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
+    )?;
+    let (_runtime, mut handle) = crate::runtime::Runtime::new();
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    handle.msg_tx = tx;
+    el.routing.router = Arc::clone(&handle.router);
+    let coordinator = crate::engine::IngestCoordinator::new(0);
+    let root = Arc::clone(&el.state.fs);
+    let submit = |key, spilled| submit_cloud_write(&coordinator, &handle, &root, key, spilled);
+    let first = std::thread::scope(|scope| {
+        let commit = scope.spawn(|| submit(b"first", false));
+        commit_with_upload_backlog(&mut el, &rx)?;
+        commit.join().expect("first commit")
+    })?;
+    let before = el.state.runtime_metrics_snapshot();
+
+    // Act
+    let rejected = [false, true].map(|spilled| {
+        std::thread::scope(|scope| {
+            let commit = scope.spawn(|| submit(b"retry", spilled));
+            let probe = rx.recv_timeout(Duration::from_secs(2)).expect("preflight");
+            assert!(matches!(
+                probe,
+                RuntimeMsg::CheckWriteStall { cf_id: 0, .. }
+            ));
+            el.handle_runtime_msg(probe, &rx);
+            commit.join().expect("second commit")
+        })
+    });
+
+    // Assert
+    for result in rejected {
+        assert!(
+            matches!(&result, Err(cntryl_midge_core::common::MidgeError::WriteStall(message))
+            if message.contains("cloud WAL backlog") && !message.contains("memory")),
+            "{result:?}"
+        );
+    }
+    assert!(rx.is_empty(), "a rejected write must not reach the runtime");
+    let after = el.state.runtime_metrics_snapshot();
+    assert_eq!(after.current_sequence, first);
+    assert_eq!(after.wal_append_count, before.wal_append_count);
+    let counts = handle.diagnostics.write_admission_snapshot();
+    assert_eq!(counts.ingest_hint_total, 2);
+    assert_eq!(counts.hint_cloud_pending_total, 2);
+    assert_eq!(counts.hint_memory_total, 0);
+
+    drive_cloud_frontier_to_for_test(&mut el, first);
+    assert_eq!(el.state.wal.frontiers.cloud_durable(), first);
+    let sequence = std::thread::scope(|scope| {
+        let commit = scope.spawn(|| submit(b"retry", false));
+        let probe = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retry probe");
+        assert!(matches!(
+            probe,
+            RuntimeMsg::CheckWriteStall { cf_id: 0, .. }
+        ));
+        el.handle_runtime_msg(probe, &rx);
+        let write = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retry write");
+        assert!(matches!(write, RuntimeMsg::ApplyTransaction { .. }));
+        el.handle_runtime_msg(write, &rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while el.wal_group_in_flight() {
+            assert!(Instant::now() < deadline, "retry never completed");
+            el.progress_wal_pipeline();
+            std::thread::yield_now();
+        }
+        commit.join().expect("retry")
+    })?;
+    let after_retry = el.state.runtime_metrics_snapshot();
+    assert_eq!(after_retry.wal_append_count, before.wal_append_count + 1);
+    assert_eq!(after_retry.current_sequence, sequence);
+    assert!(sequence > first);
+    assert!(rx.is_empty());
+    Ok(())
+}
+
 #[test]
 fn should_retry_runtime_owned_wal_upload_under_continuous_request_load(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
@@ -10032,6 +10216,17 @@ fn should_refuse_writes_when_unpublished_uploads_fill_the_upload_queue(
         "writes kept flowing behind an unpublished segment: {admission:?}"
     );
     assert_eq!(admitted, 2);
+    let status = el.routing.router.register(90_412, "CheckWriteStall");
+    el.handle_check_write_stall(90_412, 0);
+    assert!(matches!(
+        status
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pressure probe"),
+        RuntimeResponse::WriteStallStatus {
+            pressure_mask: crate::diagnostics::PRESSURE_UPLOAD_STALLED,
+            ..
+        }
+    ));
     Ok(())
 }
 

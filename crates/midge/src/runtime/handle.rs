@@ -842,39 +842,39 @@ impl RuntimeHandle {
 
     /// Check if writes should be stalled for the given column family.
     ///
-    /// Returns `true` if memory budget is exceeded (immutable memtable queue full
-    /// or total memtable memory over threshold).
+    /// Returns `true` when the runtime reports pressure for this family.
     ///
     /// This probe is an advisory preflight. If the runtime cannot answer promptly,
     /// report stalled instead of letting a client commit block indefinitely.
     ///
-    /// Used by `Engine::commit()` to expose backpressure to clients before
-    /// accepting new write transactions.
     #[cfg(test)]
     pub fn check_write_stall(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> MidgeResult<bool> {
         self.check_write_stall_status(cf_id, false)
-            .map(|(stalled, _)| stalled)
+            .map(|pressure| pressure != Some(0))
     }
 
     pub(crate) fn check_ingest_write_stall(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
-    ) -> MidgeResult<bool> {
-        let (stalled, mask) = self.check_write_stall_status(cf_id, true)?;
-        if stalled {
-            self.diagnostics.record_ingest_hint_pressure(mask);
+    ) -> MidgeResult<()> {
+        let pressure = self.check_write_stall_status(cf_id, true)?;
+        if pressure == Some(0) {
+            return Ok(());
         }
-        Ok(stalled)
+        let mask = pressure.unwrap_or_default();
+        self.diagnostics.record_ingest_hint_pressure(mask);
+        Err(ingest_stall_error(cf_id, mask))
     }
 
+    /// A missing reply is a conservative stall with no known cause.
     fn check_write_stall_status(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         ingest_admission: bool,
-    ) -> MidgeResult<(bool, u8)> {
+    ) -> MidgeResult<Option<u8>> {
         let response = self.send_and_wait_timeout(
             RuntimeMsg::CheckWriteStall {
                 request_id: next_request_id()?,
@@ -895,18 +895,41 @@ impl RuntimeHandle {
         };
 
         match response {
-            Some(RuntimeResponse::WriteStallStatus {
-                is_stalled,
-                pressure_mask,
-                ..
-            }) => Ok((is_stalled, pressure_mask)),
+            Some(RuntimeResponse::WriteStallStatus { pressure_mask, .. }) => {
+                Ok(Some(pressure_mask))
+            }
             Some(RuntimeResponse::Error { error, .. }) => Err(error),
             Some(_) => Err(MidgeError::Internal(
                 "Unexpected response to CheckWriteStall".to_string(),
             )),
-            None => Ok((true, 0)),
+            None => Ok(None),
         }
     }
+}
+
+fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8) -> MidgeError {
+    use crate::diagnostics::{
+        PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
+        PRESSURE_MEMORY, PRESSURE_UPLOAD_STALLED,
+    };
+    let causes = [
+        (PRESSURE_MEMORY, "memtable memory pressure"),
+        (PRESSURE_L0, "no free L0 slot"),
+        (PRESSURE_COMPACTION_DEBT, "pending compaction debt"),
+        (PRESSURE_CLOUD_PENDING, "cloud WAL backlog"),
+        (PRESSURE_CLOUD_CAPACITY, "cloud storage capacity"),
+        (PRESSURE_UPLOAD_STALLED, "cloud WAL upload pressure"),
+    ];
+    let reasons: Vec<_> = causes
+        .into_iter()
+        .filter_map(|(bit, cause)| (mask & bit != 0).then_some(cause))
+        .collect();
+    let mut message = format!("write stalled for CF {cf_id}");
+    if !reasons.is_empty() {
+        message.push_str(" due to ");
+        message.push_str(&reasons.join(", "));
+    }
+    MidgeError::WriteStall(message)
 }
 
 /// Snapshot acquisition held by an API thread. When it ends it queues a GC

@@ -36,6 +36,8 @@ pub use handoff::{
     PreparationStatus, PreparedReplacement, WriterHandoffConfig, WriterState, WriterStateChange,
 };
 mod ingest;
+#[cfg(test)]
+pub(crate) use ingest::IngestCoordinator;
 mod lease_state;
 mod metrics;
 mod ordered_scratch;

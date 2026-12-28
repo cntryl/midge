@@ -69,19 +69,24 @@ impl EventLoop {
             || self.cloud_storage_stalls_writes()
     }
 
+    fn cloud_capacity_stalled(&self, storage: &cntryl_midge_storage::HybridStorage) -> bool {
+        storage.write_capacity_stalled(|| {
+            (!self.wal_group_in_flight()).then(|| {
+                self.actors
+                    .wal_actor
+                    .reclaimable_cloud_wal_bytes(&self.state)
+            })
+        })
+    }
+
     fn cloud_storage_stalls_writes(&self) -> bool {
         self.actors
             .cloud_coordinator
             .hybrid_storage
             .as_ref()
             .is_some_and(|storage| {
-                storage.write_capacity_stalled(|| {
-                    (!self.wal_group_in_flight()).then(|| {
-                        self.actors
-                            .wal_actor
-                            .reclaimable_cloud_wal_bytes(&self.state)
-                    })
-                }) || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
+                self.cloud_capacity_stalled(storage)
+                    || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
             })
     }
 
@@ -89,37 +94,38 @@ impl EventLoop {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> u8 {
-        #[cfg(any(test, feature = "internal-testing"))]
+        use crate::diagnostics::{
+            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
+            PRESSURE_MEMORY, PRESSURE_RUNTIME, PRESSURE_UPLOAD_STALLED,
+        };
+        let mut mask = 0;
+        if self.state.write_pressure.admission.hard_pending_limit() {
+            mask |= PRESSURE_COMPACTION_DEBT;
+        }
+        if self.state.write_stalled() {
+            mask |= PRESSURE_RUNTIME;
+        }
+        if self.state.l0_write_slot_unavailable(cf_id) {
+            mask |= PRESSURE_L0;
+        }
+        if self.state.is_immutable_memtable_queue_full(cf_id)
+            || self.state.is_total_memtable_hard_limit_exceeded()
         {
-            use crate::diagnostics::{
-                PRESSURE_CLOUD_PENDING, PRESSURE_L0, PRESSURE_MEMORY, PRESSURE_RUNTIME,
-                PRESSURE_UPLOAD_STALLED,
-            };
-            let mut mask = 0;
-            if self.state.write_stalled() {
-                mask |= PRESSURE_RUNTIME;
+            mask |= PRESSURE_MEMORY;
+        }
+        let cloud = &self.actors.cloud_coordinator;
+        if !cloud.cloud_wal.backlog().is_empty() {
+            mask |= PRESSURE_CLOUD_PENDING;
+        }
+        if let Some(storage) = &cloud.hybrid_storage {
+            if self.cloud_capacity_stalled(storage) {
+                mask |= PRESSURE_CLOUD_CAPACITY;
             }
-            if self.state.l0_write_slot_unavailable(cf_id) {
-                mask |= PRESSURE_L0;
-            }
-            if self.state.is_immutable_memtable_queue_full(cf_id)
-                || self.state.is_total_memtable_hard_limit_exceeded()
-            {
-                mask |= PRESSURE_MEMORY;
-            }
-            if !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty() {
-                mask |= PRESSURE_CLOUD_PENDING;
-            }
-            if self.cloud_storage_stalls_writes() {
+            if storage.is_wal_upload_stalled(cloud.held_uploads()) {
                 mask |= PRESSURE_UPLOAD_STALLED;
             }
-            mask
         }
-        #[cfg(not(any(test, feature = "internal-testing")))]
-        {
-            let _ = cf_id;
-            0
-        }
+        mask
     }
 
     pub(super) fn ensure_l0_write_admission(

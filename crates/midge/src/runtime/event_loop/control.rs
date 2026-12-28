@@ -37,12 +37,10 @@ impl EventLoop {
         if self.state.is_memory_mode() && !self.wal_group_in_flight() {
             self.reclaim_in_memory_versions();
         }
-        let is_stalled = self.should_stall_writes(cf_id);
         self.respond(
             request_id,
             RuntimeResponse::WriteStallStatus {
                 request_id,
-                is_stalled,
                 pressure_mask: self.write_pressure_mask(cf_id),
             },
         );
