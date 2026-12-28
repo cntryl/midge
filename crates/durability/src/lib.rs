@@ -7,6 +7,8 @@ pub mod lease;
 #[doc(hidden)]
 pub mod metadata;
 #[doc(hidden)]
+pub mod selection;
+#[doc(hidden)]
 pub mod wal;
 
 /// Recovery policy for engine open.

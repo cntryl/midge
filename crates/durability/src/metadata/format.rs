@@ -49,6 +49,16 @@ pub fn ensure_or_create_format_marker(fs: &Arc<dyn Fs>, db_path: &Path) -> Midge
 ///
 /// Rejects unreadable, malformed, unsupported and unmarked persisted state.
 pub fn probe_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<Option<u32>> {
+    // A partial bootstrap is still owned. This path only understands legacy
+    // metadata, even if a legacy FORMAT was copied over a newer database.
+    for name in crate::selection::RESERVED_NAMES {
+        if fs.exists(&FsPath::new(name)).map_err(FsError::into_midge)? {
+            return Err(MidgeError::CompatibilityError(format!(
+                "incompatible selection state {name} at '{}'",
+                db_path.display()
+            )));
+        }
+    }
     if fs
         .exists(&FsPath::new(FORMAT_FILE))
         .map_err(FsError::into_midge)?

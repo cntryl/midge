@@ -1,0 +1,223 @@
+//! Immutable ownership of one storage prefix. A claim can be retried only
+//! with the same database, creation attempt and complete set of roles.
+//! Claiming never creates or repairs a missing selected history.
+
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions};
+use cntryl_midge_storage::cloud::{BlockingCloud, CloudListPageRequest, CloudStorage};
+use cntryl_midge_storage::StoragePrecondition;
+
+pub(super) const NAMESPACE: &str = "NAMESPACE";
+const MAGIC: &[u8; 8] = b"MDGENS11";
+const LENGTH: usize = 8 + 16 + 16 + 1 + 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Roles(u8);
+
+impl Roles {
+    pub const CONTROL: Self = Self(1);
+    pub const WAL: Self = Self(2);
+    pub const SST: Self = Self(4);
+    pub const ALL: Self = Self(7);
+    pub const CACHE: Self = Self(8);
+}
+
+impl std::ops::BitOr for Roles {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Namespace {
+    database: [u8; 16],
+    attempt: [u8; 16],
+    roles: Roles,
+}
+
+fn incompatible() -> MidgeError {
+    MidgeError::CompatibilityError("occupied or incompatible FORMAT 11 namespace".into())
+}
+
+impl Namespace {
+    /// # Errors
+    /// Rejects empty identities and an invalid combination of storage roles.
+    pub fn new(database: [u8; 16], attempt: [u8; 16], roles: Roles) -> MidgeResult<Self> {
+        if database == [0; 16] || attempt == [0; 16] || !(1..=8).contains(&roles.0) {
+            return Err(incompatible());
+        }
+        Ok(Self {
+            database,
+            attempt,
+            roles,
+        })
+    }
+
+    fn encode(self) -> [u8; LENGTH] {
+        let mut bytes = [0; LENGTH];
+        bytes[..8].copy_from_slice(MAGIC);
+        bytes[8..24].copy_from_slice(&self.database);
+        bytes[24..40].copy_from_slice(&self.attempt);
+        bytes[40] = self.roles.0;
+        let checksum = crc32c::crc32c(&bytes[..41]);
+        bytes[41..].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> MidgeResult<Self> {
+        if bytes.len() != LENGTH
+            || !bytes.starts_with(MAGIC)
+            || bytes[41..] != crc32c::crc32c(&bytes[..41]).to_le_bytes()
+        {
+            return Err(MidgeError::Corruption("invalid namespace claim".into()));
+        }
+        Self::new(
+            bytes[8..24].try_into().map_err(|_| incompatible())?,
+            bytes[24..40].try_into().map_err(|_| incompatible())?,
+            Roles(bytes[40]),
+        )
+    }
+
+    /// # Errors
+    /// Fails on unreadable or torn ownership records.
+    pub fn read_local(fs: &dyn Fs) -> MidgeResult<Option<Self>> {
+        let file = match fs.open_read(&FsPath::new(NAMESPACE)) {
+            Err(FsError::NotFound(_)) => return Ok(None),
+            result => result.map_err(FsError::into_midge)?,
+        };
+        if file.len().map_err(FsError::into_midge)? != LENGTH as u64 {
+            return Err(MidgeError::Corruption("wrong namespace extent".into()));
+        }
+        let bytes = file
+            .read_at(0, LENGTH as u64)
+            .map_err(FsError::into_midge)?;
+        Self::decode(&bytes).map(Some)
+    }
+
+    /// Claim an empty directory or finish syncing this same initialization.
+    ///
+    /// # Errors
+    /// Refuses residue and conflicting claims. Propagates any I/O failure.
+    pub fn claim_local(self, fs: &dyn Fs) -> MidgeResult<()> {
+        let dir = FsPath::new(".");
+        let path = FsPath::new(NAMESPACE);
+        let existing = Self::read_local(fs)?;
+        if existing.is_some_and(|value| value != self) {
+            return Err(incompatible());
+        }
+        let check = || {
+            let entries = fs.list_dir(&dir).map_err(FsError::into_midge)?;
+            if entries
+                .iter()
+                .any(|entry| entry.is_dir || entry.name != NAMESPACE)
+            {
+                return Err(incompatible());
+            }
+            Ok(())
+        };
+        check()?;
+        let mut file = fs
+            .open(
+                &path,
+                OpenOptions {
+                    mode: OpenMode::ReadWrite,
+                    create: existing.is_none(),
+                    create_new: existing.is_none(),
+                    truncate: false,
+                },
+            )
+            .map_err(FsError::into_midge)?;
+        if existing.is_none() {
+            file.write_at(0, self.encode().to_vec().into())
+                .map_err(FsError::into_midge)?;
+        }
+        file.sync(Durability::Durable)
+            .map_err(FsError::into_midge)?;
+        fs.sync_dir(&dir, Durability::Durable)
+            .map_err(FsError::into_midge)?;
+        check()?;
+        if Self::read_local(fs)? != Some(self) {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects an ambiguous prefix, unreadable object or invalid claim.
+    pub fn read_cloud(
+        cloud: &CloudStorage,
+        prefix: &str,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Option<Self>> {
+        if !prefix.is_empty()
+            && (!prefix.ends_with('/')
+                || prefix.starts_with('/')
+                || prefix[..prefix.len() - 1]
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | "..")))
+        {
+            return Err(MidgeError::InvalidArgument(
+                "expected a canonical namespace prefix".into(),
+            ));
+        }
+        BlockingCloud::new(cloud, deadline)
+            .get_bounded(&format!("{prefix}{NAMESPACE}"), LENGTH as u64)?
+            .as_deref()
+            .map(Self::decode)
+            .transpose()
+    }
+
+    /// Bind a previously empty object prefix with a conditional create.
+    ///
+    /// # Errors
+    /// Refuses conflicting contents, unbounded listings and uncertain writes.
+    pub fn claim_cloud(
+        self,
+        cloud: &CloudStorage,
+        prefix: &str,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let key = format!("{prefix}{NAMESPACE}");
+        let io = BlockingCloud::new(cloud, deadline);
+        let existing = Self::read_cloud(cloud, prefix, deadline)?;
+        if existing.is_some_and(|value| value != self) {
+            return Err(incompatible());
+        }
+        let check = || {
+            let page = io
+                .list_page(
+                    prefix,
+                    CloudListPageRequest {
+                        continuation: None,
+                        max_keys: 2,
+                    },
+                )?
+                .ok_or_else(|| {
+                    MidgeError::NotSupported("bounded namespace listing required".into())
+                })?;
+            if page.continuation.is_some()
+                || page
+                    .keys
+                    .iter()
+                    .any(|name| cloud.strip_namespace(name) != key)
+            {
+                return Err(incompatible());
+            }
+            Ok(())
+        };
+        check()?;
+        if existing.is_none() {
+            io.put_with_precondition(&key, self.encode().to_vec(), &StoragePrecondition::IfAbsent)?;
+        }
+        check()?;
+        if Self::read_cloud(cloud, prefix, deadline)? != Some(self) {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
