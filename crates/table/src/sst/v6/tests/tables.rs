@@ -256,10 +256,26 @@ fn should_reject_a_false_restart_flag_before_publishing_a_history() {
 
     // Act
     let result = reader.verify();
+    let scans = [false, true].map(|reverse| {
+        let states = reader
+            .state_scan(None, None, reverse, u64::MAX, 0)
+            .unwrap()
+            .collect::<MidgeResult<Vec<_>>>();
+        let walk = reader.visit_points(reverse, |_, _| Ok(true));
+        (states, walk)
+    });
+    let raw = reader
+        .raw_version_cursor(None, None)
+        .unwrap()
+        .collect::<MidgeResult<Vec<_>>>();
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
-    drop(reader);
+    assert!(matches!(raw, Err(MidgeError::Corruption(_))));
+    for (states, walk) in scans {
+        assert!(matches!(states, Err(MidgeError::Corruption(_))));
+        assert!(matches!(walk, Err(MidgeError::Corruption(_))));
+    }
     assert_eq!(pool.used(), 0);
 }
 

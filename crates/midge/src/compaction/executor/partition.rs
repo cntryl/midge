@@ -617,10 +617,10 @@ fn survives_tombstone_gc<'a>(
             && tombstone_is_obsolete(version.seq, gc.snapshot_horizon)))
 }
 
+const RANGE_HEADER_BYTES: usize = 2 * std::mem::size_of::<u32>() + std::mem::size_of::<u64>();
+
 fn encoded_tombstone_upper_bound(tombstone: &RangeTombstone) -> usize {
-    std::mem::size_of::<u32>()
-        .saturating_mul(2)
-        .saturating_add(std::mem::size_of::<u64>())
+    RANGE_HEADER_BYTES
         .saturating_add(tombstone.start.len())
         .saturating_add(tombstone.end.len())
 }
@@ -787,7 +787,8 @@ impl<'a> PartitionRoller<'a> {
                 partition_tombstone_bytes,
                 tombstones.has_partition_tombstones(),
                 self.target_sst_size,
-            ) || self.reader_metadata_roll_due(partition_tombstone_bytes));
+            ) || self.reader_metadata_roll_due(partition_tombstone_bytes)
+                || self.range_workspace_roll_due(&tombstones.partition));
         let hard_roll = if let Some(limit) = self.staging.output_size_limit {
             let mut bound = prospective_partition_size(
                 self.writer(),
@@ -813,6 +814,21 @@ impl<'a> PartitionRoller<'a> {
             false
         };
         Ok(soft_roll || hard_roll)
+    }
+
+    fn range_workspace_roll_due(&self, ranges: &PartitionTombstones) -> bool {
+        // A cut cannot reclaim ranges that span it. Require at least as much
+        // new work as carried work, just as for the reader metadata limit.
+        let encoded = ranges.encoded_bytes();
+        if encoded == 0 || encoded < self.carried_tombstone_bytes.saturating_mul(2) {
+            return false;
+        }
+        let count = ranges.entries.len();
+        let keys = encoded.saturating_sub(count.saturating_mul(RANGE_HEADER_BYTES));
+        let workspace = self.writer().range_workspace_bytes(count, keys);
+        // Leave room for the next indivisible key group, input page changes
+        // and finalizing the point index. The writer still enforces admission.
+        workspace > self.budget.limit().saturating_sub(self.budget.used()) / 2
     }
 
     /// Whether the current file already gives its readers as much metadata as

@@ -105,10 +105,11 @@ impl SstFileIo {
     pub(super) fn decode_scan_interval(
         block_data: &Bytes,
         restart: usize,
+        reverse: bool,
         budget: Option<&ReadMemory>,
         scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
-        let stop = scratch.decoder.seek_restart(block_data, restart)?;
+        let stop = scratch.decoder.seek_restart(block_data, restart, reverse)?;
         let decoded = Self::decode_scan_extent(block_data, Some(stop), budget, scratch)?;
         // A seek resets the sequential decoder's entry count. Check the
         // interval here so independent scans enforce the same restart rules.
@@ -116,7 +117,16 @@ impl SstFileIo {
             || (restart + 1 < scratch.decoder.restart_count
                 && decoded.len() != crate::sst::data_block::RESTART_INTERVAL)
         {
-            return Err(MidgeError::Corruption("invalid SST restart interval length".into()));
+            return Err(MidgeError::Corruption(
+                "invalid SST restart interval length".into(),
+            ));
+        }
+        // Each interval is decoded in key order even for a reverse scan.
+        // Its last key can validate the following restart without retaining
+        // keys across seeks or relying on the order of interval visits.
+        if reverse && restart + 1 < scratch.decoder.restart_count {
+            crate::sst::data_block::DataBlockLayout::read(block_data)?
+                .validate_restart_link(restart + 1, scratch.decoder.key())?;
         }
         Ok(decoded)
     }

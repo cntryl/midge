@@ -110,6 +110,12 @@ impl DynSstWriter for Output {
         self.estimated
     }
 
+    fn range_workspace_bytes(&self, count: usize, key_bytes: usize) -> usize {
+        // The owned vector and the encoder's scratch coexist at finish.
+        size_bound::ranges_bytes(count, key_bytes)
+            .saturating_add(Stream::<Sink>::range_workspace_bytes(count, key_bytes))
+    }
+
     fn encoded_size_upper_bound(&self) -> Option<usize> {
         Some(self.bound)
     }

@@ -114,7 +114,7 @@ impl PointPath {
 }
 
 pub struct RawCursor<'a> {
-    reader: Reader<'a>,
+    reader: Arc<Reader<'a>>,
     points: PointPath,
     block: Option<Arc<Page>>,
     rows: RawRows,
@@ -132,9 +132,18 @@ impl<'a> Reader<'a> {
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> MidgeResult<RawCursor<'a>> {
-        let reader = self.without_cache();
+        RawCursor::from_shared(Arc::new(self.without_cache()), start, end)
+    }
+}
+
+impl<'a> RawCursor<'a> {
+    pub(super) fn from_shared(
+        reader: Arc<Reader<'a>>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> MidgeResult<Self> {
         let points = PointPath::new(&reader, start, end, false)?;
-        Ok(RawCursor {
+        Ok(Self {
             reader,
             points,
             block: None,

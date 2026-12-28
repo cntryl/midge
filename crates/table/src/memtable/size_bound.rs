@@ -11,7 +11,14 @@ pub fn point_bytes(key_len: usize, value_len: usize) -> usize {
 
 #[must_use]
 pub fn range_bytes(start_len: usize, end_len: usize) -> usize {
-    128usize.saturating_add(start_len.saturating_add(end_len).saturating_mul(6))
+    ranges_bytes(1, start_len.saturating_add(end_len))
+}
+
+#[must_use]
+pub fn ranges_bytes(count: usize, key_bytes: usize) -> usize {
+    count
+        .saturating_mul(128)
+        .saturating_add(key_bytes.saturating_mul(6))
 }
 
 /// Streaming scratch can coexist with a completed SST; legacy publishers

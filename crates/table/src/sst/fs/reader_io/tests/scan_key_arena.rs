@@ -31,7 +31,13 @@ fn should_hold_one_key_arena_when_decoding_an_interval_of_long_keys() -> MidgeRe
     let decoded = {
         let mut scratch = super::state::ScanIntervalScratch::default();
         scratch.attach(&block)?;
-        SstFileIo::decode_scan_interval(&block, 0, Some(&budget.clone().into()), &mut scratch)?
+        SstFileIo::decode_scan_interval(
+            &block,
+            0,
+            false,
+            Some(&budget.clone().into()),
+            &mut scratch,
+        )?
     };
 
     // Assert: beyond what the decoded interval retains, the peak held only

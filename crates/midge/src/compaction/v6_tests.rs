@@ -232,3 +232,98 @@ fn should_recover_the_selected_v6_compaction_when_the_source_tables_are_retired(
     assert_eq!(pool.used(), 0);
     Ok(())
 }
+
+#[test]
+fn should_compact_twenty_thousand_v6_ranges_with_one_mib() -> MidgeResult<()> {
+    // Arrange: the input is larger than the entire compaction pool. Leave
+    // the output target at its default so the writer must account for ranges.
+    const RANGES: u32 = 20_000;
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let mut journal = start(fs.clone())?;
+    let write_pool = ResourceBudget::new(64 * 1024 * 1024);
+    let source = SkipListMemtable::new();
+    source.put_with_seq(b"live".to_vec(), b"value".to_vec(), 1, None)?;
+    for index in 0..RANGES {
+        let start = format!("range/{index:05}/a");
+        let covered = format!("range/{index:05}/m");
+        let end = format!("range/{index:05}/z");
+        source.delete_range_with_seq(start.as_bytes(), end.as_bytes(), 5)?;
+        source.put_with_seq(covered.into_bytes(), b"covered".to_vec(), 4, None)?;
+    }
+    let table_factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let output = table_factory.flush(&source, 5, &write_pool)?;
+    let name = output.id().name();
+    journal.prepare_flush([30; 16], output)?;
+    journal.commit_intent([30; 16], [31; 16])?;
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(5);
+    plan.compaction_memory_limit = 1024 * 1024;
+    plan.add_test_source(name);
+    let budget = ResourceBudget::new(plan.compaction_memory_limit);
+
+    // Act
+    let names = execute_compaction_at_target(
+        &plan,
+        CompactionResources {
+            target_sst_size: plan.target_sst_size,
+            source_fan_in: LeveledCompactionConfig::default().max_compaction_input_files,
+            budget: budget.clone(),
+            grandparent_overlap_rolls: None,
+        },
+        &factory,
+        Path::new(""),
+        None,
+        None,
+        CompactionStaging::default(),
+    )?;
+
+    // Assert: across partition cuts, fragments must exactly cover each
+    // original half-open interval, with no gaps, overlaps or duplicates.
+    assert!(names.len() > 1);
+    assert!(budget.peak() > 0 && budget.peak() <= budget.limit());
+    assert_eq!(budget.used(), 0);
+    let mut ranges = 0;
+    let mut next = b"range/00000/a".to_vec();
+    let mut points = 0;
+    for name in names {
+        let table = factory.verify_output(&name, budget.clone())?;
+        let reader = table.open_local(fs.as_ref(), budget.clone().into())?;
+        reader.verify_with(
+            |key, state| {
+                if points == 0 {
+                    assert_eq!(key, b"live");
+                    assert!(
+                        matches!(state, KeyState::Value(v, 1, None, _) if v.as_ref() == b"value")
+                    );
+                } else {
+                    assert_eq!(key, format!("range/{:05}/m", points - 1).as_bytes());
+                    assert!(
+                        matches!(state, KeyState::Value(v, 4, None, _) if v.as_ref() == b"covered")
+                    );
+                }
+                points += 1;
+                Ok(())
+            },
+            |range| {
+                assert_eq!(range.seq, 5);
+                assert_eq!(range.start, next);
+                let end = format!("range/{ranges:05}/z");
+                assert!(range.end.as_slice() <= end.as_bytes());
+                if range.end == end.as_bytes() {
+                    ranges += 1;
+                    next = format!("range/{ranges:05}/a").into_bytes();
+                } else {
+                    next.clone_from(&range.end);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    assert_eq!(points, RANGES + 1);
+    assert_eq!(ranges, RANGES);
+    assert_eq!(next, b"range/20000/a");
+    assert_eq!(budget.used(), 0);
+    assert_eq!(write_pool.used(), 0);
+    Ok(())
+}

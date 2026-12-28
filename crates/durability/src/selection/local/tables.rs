@@ -7,7 +7,8 @@ use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{open_persistent_handle, OpenOptions};
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
-use cntryl_midge_table::sst::traits::{DynSstWriter, SstFactory, SstReaderExt};
+use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
+use cntryl_midge_table::sst::v6::Reader;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -104,6 +105,22 @@ impl<'a> TableFactory<'a> {
         self.identity(Path::new(name))?
             .verify(self.fs.as_ref(), budget.into())
     }
+
+    fn open_selected(&self, path: &Path, budget: ResourceBudget) -> MidgeResult<Reader<'static>> {
+        let id = self.identity(path)?;
+        let selected = self
+            .catalog
+            .tables()
+            .find_map(|(_, table)| (table.id() == id).then_some(table))
+            .ok_or_else(|| invalid("unselected compaction input"))?;
+        let file = open_persistent_handle(
+            self.fs.as_ref(),
+            &FsPath::new(id.name()),
+            OpenOptions::READ_ONLY,
+        )
+        .map_err(FsError::into_midge)?;
+        selected.open_verified(file, budget.into())
+    }
 }
 
 impl SstFactory for TableFactory<'_> {
@@ -137,21 +154,15 @@ impl SstFactory for TableFactory<'_> {
         path: &Path,
         budget: ResourceBudget,
     ) -> MidgeResult<Box<dyn SstReaderExt>> {
-        let id = self.identity(path)?;
-        let selected = self
-            .catalog
-            .tables()
-            .find_map(|(_, table)| (table.id() == id).then_some(table))
-            .ok_or_else(|| invalid("unselected compaction input"))?;
-        let file = open_persistent_handle(
-            self.fs.as_ref(),
-            &FsPath::new(id.name()),
-            OpenOptions::READ_ONLY,
-        )
-        .map_err(FsError::into_midge)?;
-        selected
-            .open_verified(file, budget.into())?
-            .into_compaction()
+        self.open_selected(path, budget)?.into_compaction()
+    }
+
+    fn open_compaction_cursors(
+        &self,
+        path: &Path,
+        budget: ResourceBudget,
+    ) -> MidgeResult<CompactionCursors> {
+        self.open_selected(path, budget)?.compaction_cursors()
     }
 
     #[cfg(any(test, feature = "internal-testing"))]

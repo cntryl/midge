@@ -27,6 +27,31 @@ pub struct RawSstVersion {
 pub type RawSstVersionCursor =
     Box<dyn Iterator<Item = MidgeResult<RawSstVersion>> + Send + 'static>;
 
+/// A fallible stream ordered by ascending start key. Equal starts may span
+/// pages and are grouped by the executor before it orders their events.
+pub type RawRangeCursor = Box<dyn Iterator<Item = MidgeResult<RangeTombstone>> + Send + 'static>;
+
+/// Both streams belong to the same pinned table. Keep the version stream
+/// alive until the range stream is finished so preloaded metadata remains
+/// charged for readers that transfer their range vector to the executor.
+pub struct CompactionCursors {
+    pub ranges: RawRangeCursor,
+    pub versions: RawSstVersionCursor,
+}
+
+struct MaterializedRangeCursor {
+    ranges: std::vec::IntoIter<RangeTombstone>,
+    _reservation: cntryl_midge_core::common::resource_budget::ResourceReservation,
+}
+
+impl Iterator for MaterializedRangeCursor {
+    type Item = MidgeResult<RangeTombstone>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.ranges.next().map(Ok)
+    }
+}
+
 #[cfg(any(test, feature = "internal-testing"))]
 struct MaterializedRawVersionCursor {
     versions: std::vec::IntoIter<RawSstVersion>,
@@ -308,6 +333,13 @@ pub trait DynSstWriter: Send {
         0
     }
 
+    /// Additional memory needed to finish a partition with this many ranges
+    /// and this many bytes of start and end keys. Used for early rollover
+    /// when the writer buffers range metadata until finalization.
+    fn range_workspace_bytes(&self, _count: usize, _key_bytes: usize) -> usize {
+        0
+    }
+
     /// Conservative final file size, including all data, indexes, filters,
     /// tombstones and framing, or `None` when the writer cannot establish one.
     /// Bounded local staging rejects a `None` before finalization. Required, so
@@ -465,6 +497,32 @@ pub trait SstFactory: Send + Sync {
         path: &Path,
         budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<Box<dyn SstReaderExt>>;
+
+    /// Open the two physical streams from the same table. Readers that store
+    /// ranges in pages can implement this directly without loading a vector.
+    ///
+    /// # Errors
+    /// Returns the reader or cursor error if the input cannot be opened.
+    fn open_compaction_cursors(
+        &self,
+        path: &Path,
+        budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) -> MidgeResult<CompactionCursors> {
+        let mut reader = self.open_for_compaction(path, budget.clone())?;
+        let reservation = budget.reserve(
+            reader.range_tombstone_memory_usage(),
+            "materialized compaction ranges",
+        )?;
+        let mut ranges = reader.take_range_tombstones();
+        ranges.sort_unstable_by(|left, right| left.start.cmp(&right.start));
+        Ok(CompactionCursors {
+            ranges: Box::new(MaterializedRangeCursor {
+                ranges: ranges.into_iter(),
+                _reservation: reservation,
+            }),
+            versions: reader.raw_version_cursor_with_budget(None, None, Some(budget))?,
+        })
+    }
 
     /// Open an existing SST file for reading
     ///

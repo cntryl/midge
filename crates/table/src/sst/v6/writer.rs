@@ -292,6 +292,15 @@ pub struct Stream<W> {
 }
 
 impl<W: Write> Stream<W> {
+    /// Scratch for range pages, their encoding and the range directory.
+    #[must_use]
+    pub fn range_workspace_bytes(count: usize, key_bytes: usize) -> usize {
+        count
+            .saturating_mul(128)
+            .saturating_add(key_bytes)
+            .saturating_mul(8)
+    }
+
     #[must_use]
     pub fn bytes_written(&self) -> u64 {
         self.output.offset
@@ -395,12 +404,11 @@ impl<W: Write> Stream<W> {
         }
         self.output
             .point_page(&mut self.blocks, &mut self.level, false)?;
-        let range_bytes = ranges.iter().fold(0usize, |sum, row| {
+        let key_bytes = ranges.iter().fold(0usize, |sum, row| {
             sum.saturating_add(row.start.len())
                 .saturating_add(row.end.len())
-                .saturating_add(128)
         });
-        self.admit(range_bytes.saturating_mul(8))?;
+        self.admit(Self::range_workspace_bytes(ranges.len(), key_bytes))?;
         let mut output = self.output;
         let mut stats = self.stats;
         let point_level = self.level;

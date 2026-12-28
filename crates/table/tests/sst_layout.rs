@@ -1,8 +1,8 @@
 #[path = "fixtures/layout.rs"]
 mod layout;
 
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use cntryl_midge_table::sst::v6;
@@ -59,7 +59,10 @@ fn should_stream_a_full_scan_without_filling_the_random_read_cache() {
 
         // Assert
         assert_eq!(rows, 120);
-        assert!(pool.used() < 80 * 1024, "the completed scan pinned data pages");
+        assert!(
+            pool.used() < 80 * 1024,
+            "the completed scan pinned data pages"
+        );
     }
     drop(reader);
     assert_eq!(pool.used(), 0);
@@ -141,7 +144,7 @@ fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs()
 }
 
 #[test]
-fn should_seek_and_release_the_path_when_a_snapshot_scan_is_cancelled() {
+fn should_release_the_seek_path_when_a_snapshot_scan_is_cancelled() {
     // Arrange
     let fixture = Fixture::new(8 * 1024);
     let pool = ResourceBudget::new(384 * 1024);

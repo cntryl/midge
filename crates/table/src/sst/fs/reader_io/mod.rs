@@ -214,6 +214,7 @@ impl BlockEntryCursor {
             self.block = Some(SstFileIo::decode_scan_interval(
                 &self.encoded,
                 self.next_interval,
+                self.reverse,
                 self.data_budget.as_ref(),
                 &mut self.scratch,
             )?);
@@ -239,12 +240,12 @@ impl BlockEntryCursor {
 
 /// Shared restart cursor for formats with the same row grammar.
 pub(crate) fn visit_point_page(
-    bytes: Bytes,
+    bytes: &Bytes,
     reverse: bool,
     memory: ReadMemory,
     mut visit: impl FnMut(Bytes, KeyState) -> MidgeResult<bool>,
 ) -> MidgeResult<bool> {
-    let layout = crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
+    crate::sst::data_block::DataBlockLayout::parse(bytes)?;
     let mut cursor = BlockEntryCursor::new(
         bytes.clone(),
         reverse,
@@ -252,14 +253,6 @@ pub(crate) fn visit_point_page(
         state::ScanIntervalScratch::default(),
     )?;
     while let Some(row) = cursor.next()? {
-        // Independent restart seeks cannot check the continuation flag.
-        // Forward publication walks have the preceding key at each boundary.
-        if !reverse
-            && cursor.remaining_intervals > 0
-            && cursor.block.as_ref().is_some_and(|block| cursor.taken == block.len())
-        {
-            layout.validate_restart_link(cursor.next_interval, &row.key)?;
-        }
         let state = match row.value {
             Some(value) => KeyState::Value(value, row.sequence, row.expiration, row.entry_type),
             None => KeyState::Tombstone(row.sequence),
@@ -314,10 +307,9 @@ impl BlockEntryDecoder {
         self.previous_key.clear();
     }
 
-    /// Positions at `restart` of the attached block, as `at_restart` would
-    /// without reading the directory header again, and returns the end of
-    /// that interval.
-    fn seek_restart(&mut self, block: &Bytes, restart: usize) -> MidgeResult<usize> {
+    /// A forward scan keeps the previous key so `next` checks the link on
+    /// entry. Reverse scans check the link after decoding the earlier interval.
+    fn seek_restart(&mut self, block: &Bytes, restart: usize, reverse: bool) -> MidgeResult<usize> {
         if restart >= self.restart_count {
             return Err(MidgeError::Corruption(
                 "restart ordinal exceeds directory".into(),
@@ -332,9 +324,11 @@ impl BlockEntryDecoder {
         self.offset = offset;
         self.next_restart = restart;
         self.entries_in_interval = 0;
-        self.skip_initial_continuation = restart > 0;
+        self.skip_initial_continuation = reverse && restart > 0;
         self.upcoming_restart = None;
-        self.previous_key.clear();
+        if reverse {
+            self.previous_key.clear();
+        }
         Ok(end)
     }
 
@@ -934,7 +928,9 @@ pub(crate) fn next_snapshot_state(
     mut next: impl FnMut() -> MidgeResult<Option<ScanEntry>>,
 ) -> MidgeResult<Option<(Bytes, KeyState)>> {
     loop {
-        let Some(mut entry) = pending.take().map_or_else(&mut next, |entry| Ok(Some(entry)))?
+        let Some(mut entry) = pending
+            .take()
+            .map_or_else(&mut next, |entry| Ok(Some(entry)))?
         else {
             return Ok(None);
         };

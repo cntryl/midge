@@ -295,7 +295,7 @@ impl Reader<'_> {
                     .transpose()?;
                 let mut first = true;
                 let complete = visit_point_page(
-                    data.data.clone(),
+                    &data.data,
                     walk.reverse,
                     self.memory.clone(),
                     |key, state| {

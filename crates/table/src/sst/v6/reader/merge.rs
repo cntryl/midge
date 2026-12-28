@@ -1,11 +1,14 @@
-//! The compaction executor takes ownership of the range events and the raw
-//! point stream. Keep the range reservation alive with the stream.
+//! A compaction input owns one verified file and advances the two physical
+//! streams independently. The diagnostic reader still exposes owned ranges.
 #[cfg(any(test, feature = "internal-testing"))]
 use super::{Bytes, KeyState};
 use super::{RawCursor, Reader, ResourceReservation};
-use crate::sst::traits::{RawSstVersion, RawSstVersionCursor, SstStateReader};
+use crate::sst::traits::{CompactionCursors, RawSstVersion, RawSstVersionCursor, SstStateReader};
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult};
 use cntryl_midge_core::types::RangeTombstone;
+use std::sync::Arc;
+
+mod ranges;
 
 struct MergeInput {
     reader: Reader<'static>,
@@ -27,8 +30,20 @@ impl Iterator for MergeCursor {
 }
 
 impl Reader<'static> {
-    /// Collect only the range endpoints for the merge. Point history stays
-    /// on disk until the executor asks for the next version.
+    /// Stream both point versions and ordered range starts on the same handle.
+    ///
+    /// # Errors
+    /// Rejects invalid roots or insufficient memory for either index path.
+    pub fn compaction_cursors(self) -> MidgeResult<CompactionCursors> {
+        let reader = Arc::new(self.without_cache());
+        let ranges = ranges::RangeCursor::new(Arc::clone(&reader))?;
+        Ok(CompactionCursors {
+            ranges: Box::new(ranges),
+            versions: Box::new(RawCursor::from_shared(reader, None, None)?),
+        })
+    }
+
+    /// Build a reader for consumers requiring the complete owned range list.
     ///
     /// # Errors
     /// Rejects invalid pages and range sets that exceed the compaction pool.
