@@ -4,10 +4,13 @@ use super::{
     ReadMemory, ResourceReservation, FOOTER_SIZE, TAIL_BYTES,
 };
 use crate::sst::bloom::reader::BloomView;
+use crate::sst::cache::{BlockCache, CacheKey, CachePolicyType};
 use crate::sst::fs::SstFileIo;
 use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound, SST_FORMAT_V5};
+use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod walk;
@@ -16,12 +19,21 @@ mod walk;
 /// must open this handle against the exact version selected by the manifest.
 pub struct Reader<'a> {
     family: u32,
-    file: &'a dyn ReadFile,
+    file: Box<dyn ReadFile + 'a>,
+    cache: Option<BlockCache>,
+    reads: ReadCounts,
     memory: ReadMemory,
     footer: Footer,
     tail: Bytes,
     tail_start: u64,
     _tail_charge: ResourceReservation,
+}
+
+#[derive(Default)]
+struct ReadCounts {
+    index_bytes: AtomicU64,
+    data_pages: AtomicU64,
+    decoded_bytes: AtomicU64,
 }
 
 fn sequence(state: &KeyState) -> u64 {
@@ -35,7 +47,7 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Refuses mismatched identities, corrupt metadata and insufficient memory.
     pub fn open(
-        file: &'a dyn ReadFile,
+        file: Box<dyn ReadFile + 'a>,
         table: [u8; 16],
         family: u32,
         memory: ReadMemory,
@@ -57,15 +69,19 @@ impl<'a> Reader<'a> {
             return Err(invalid("short tail read"));
         }
         let footer = Footer::decode(&tail[tail.len() - FOOTER_SIZE..], len, table)?;
+        let capacity = memory.share().limit() / 3;
         let reader = Self {
             family,
             file,
+            cache: Some(BlockCache::new(capacity as u64, 1, CachePolicyType::Lru)),
+            reads: ReadCounts::default(),
             memory,
             footer,
             tail,
             tail_start,
             _tail_charge: charge,
         };
+        reader.reads.index_bytes.store(extent, Ordering::Relaxed);
         let properties = reader.frame(footer.properties, Kind::Properties, None)?;
         reader.validate_properties(&properties, family)?;
         Ok(reader)
@@ -128,7 +144,49 @@ impl<'a> Reader<'a> {
     }
 
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
-        self.frame(child.handle, kind, Some(child.ordinal))
+        // The cache belongs to this exact table version. A child identity
+        // includes its kind, ordinal and full extent within that table.
+        let identity = (u64::from(child.ordinal) << 32) | ((kind as u64) << 28) | child.handle.size;
+        let key = CacheKey::for_data(identity, child.handle.offset);
+        if let Some(hit) = self.cache.as_ref().and_then(|cache| cache.get(&key)) {
+            return Ok(Arc::new(Page {
+                ordinal: child.ordinal,
+                data: hit.data,
+            }));
+        }
+        let page = self.frame(child.handle, kind, Some(child.ordinal))?;
+        if matches!(kind, Kind::Points | Kind::Ranges) {
+            self.reads.data_pages.fetch_add(1, Ordering::Relaxed);
+            self.reads
+                .decoded_bytes
+                .fetch_add(page.data.len() as u64, Ordering::Relaxed);
+        } else if child.handle.offset < self.tail_start {
+            self.reads
+                .index_bytes
+                .fetch_add(child.handle.size, Ordering::Relaxed);
+        }
+        if let Some(cache) = &self.cache {
+            cache.put(key, &page.data);
+        }
+        Ok(page)
+    }
+
+    /// Keep the charged tail but bypass all page admission.
+    #[must_use]
+    pub fn without_cache(mut self) -> Self {
+        self.cache = None;
+        self
+    }
+
+    /// Read traffic for the tail plus external partition loads, data page
+    /// decodes and decoded data bytes. Cache hits incur none of these costs.
+    #[must_use]
+    pub fn read_counts(&self) -> (u64, u64, u64) {
+        (
+            self.reads.index_bytes.load(Ordering::Relaxed),
+            self.reads.data_pages.load(Ordering::Relaxed),
+            self.reads.decoded_bytes.load(Ordering::Relaxed),
+        )
     }
 
     /// Resolve the snapshot before interpreting expiration. A Bloom miss
@@ -137,6 +195,27 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Returns any read, budget, integrity or equal-sequence conflict error.
     pub fn get(&self, key: &[u8], snapshot: u64, now: u64) -> MidgeResult<KeyState> {
+        let result = self.lookup(key, snapshot, now);
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) {
+            if let Some(cache) = &self.cache {
+                if cache.evict_one().is_some() {
+                    // Bound this pass even if concurrent readers keep
+                    // populating the cache. Pinned values retain their charge.
+                    let mut remaining = cache.size_bytes();
+                    while remaining > 0 {
+                        let Some(bytes) = cache.evict_one() else {
+                            break;
+                        };
+                        remaining = remaining.saturating_sub(bytes.max(1) as u64);
+                    }
+                    return self.lookup(key, snapshot, now);
+                }
+            }
+        }
+        result
+    }
+
+    fn lookup(&self, key: &[u8], snapshot: u64, now: u64) -> MidgeResult<KeyState> {
         let mut best = KeyState::Absent;
         if let Some(handle) = self.footer.points {
             let root = self.frame(handle, Kind::PointIndex, None)?;

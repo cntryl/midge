@@ -3,9 +3,10 @@ use cntryl_midge_core::io::{FsError, FsResult, ReadFile};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Clone)]
 struct Object {
     bytes: Bytes,
-    requests: AtomicUsize,
+    requests: Arc<AtomicUsize>,
 }
 
 impl ReadFile for Object {
@@ -47,7 +48,7 @@ fn table(points: impl IntoIterator<Item = Point>, ranges: &[RangeTombstone]) -> 
     .unwrap();
     Object {
         bytes: bytes.into(),
-        requests: AtomicUsize::new(0),
+        requests: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -59,7 +60,7 @@ fn should_hide_older_versions_when_a_winner_expires_or_a_range_covers_it() {
     let erased = RangeTombstone::new(b"b".to_vec(), b"d".to_vec(), 6);
     let object = table(rows, &[erased]);
     let pool = ResourceBudget::new(256 * 1024);
-    let reader = Reader::open(&object, [1; 16], 4, pool.clone().into()).unwrap();
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap();
 
     // Act
     let expired = reader.get(b"a", 8, 20).unwrap();
@@ -74,7 +75,7 @@ fn should_hide_older_versions_when_a_winner_expires_or_a_range_covers_it() {
     assert_eq!(gap, KeyState::Tombstone(6));
     assert_eq!(reader.get(b"d", 8, 20).unwrap(), KeyState::Absent);
     assert_eq!(object.requests.load(Ordering::Relaxed), 1);
-    assert!(Reader::open(&object, [1; 16], 5, pool.clone().into()).is_err());
+    assert!(Reader::open(Box::new(object.clone()), [1; 16], 5, pool.clone().into()).is_err());
     drop(reader);
     assert_eq!(pool.used(), 0);
 }
@@ -89,7 +90,7 @@ fn should_find_visible_versions_across_partition_boundaries_under_pressure() {
         &[],
     );
     let pool = ResourceBudget::new(256 * 1024);
-    let reader = Reader::open(&object, [1; 16], 4, pool.clone().into()).unwrap();
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap();
 
     // Act
     let selected = reader.get(b"hot", 2501, 0).unwrap();
@@ -119,7 +120,13 @@ fn should_preserve_exclusive_endpoints_when_a_table_contains_only_range_deletes(
             RangeTombstone::new(vec![2], vec![7], 6),
         ],
     );
-    let reader = Reader::open(&object, [1; 16], 4, ResourceBudget::new(128 * 1024).into()).unwrap();
+    let reader = Reader::open(
+        Box::new(object.clone()),
+        [1; 16],
+        4,
+        ResourceBudget::new(128 * 1024).into(),
+    )
+    .unwrap();
 
     // Act
     let state = reader.get(&[7], 9, 0).unwrap();
@@ -153,7 +160,13 @@ fn should_refuse_an_incorrect_fence_even_if_the_frame_checksum_matches() {
     let crc = crc32c::crc32c(&bytes[start..end]);
     bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
     object.bytes = bytes.into();
-    let reader = Reader::open(&object, [1; 16], 4, ResourceBudget::new(128 * 1024).into()).unwrap();
+    let reader = Reader::open(
+        Box::new(object.clone()),
+        [1; 16],
+        4,
+        ResourceBudget::new(128 * 1024).into(),
+    )
+    .unwrap();
 
     // Act
     let result = reader.verify();
@@ -170,7 +183,7 @@ fn should_stream_raw_versions_in_both_directions_when_a_scan_crosses_partitions(
         &[RangeTombstone::new(vec![0], vec![255], 5)],
     );
     let pool = ResourceBudget::new(512 * 1024);
-    let reader = Reader::open(&object, [1; 16], 4, pool.clone().into()).unwrap();
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap();
     let mut seen = Vec::new();
     let mut ranges = Vec::new();
 
@@ -204,7 +217,7 @@ fn should_reuse_verified_pages_until_eviction_when_read_memory_is_bounded() {
     // Arrange
     let object = table((0..4096_u32).map(|i| point(&i.to_be_bytes(), 4, 42)), &[]);
     let pool = ResourceBudget::new(224 * 1024);
-    let reader = Reader::open(&object, [1; 16], 4, pool.clone().into()).unwrap();
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap();
     let key = 12_u32.to_be_bytes();
     let value = reader.get(&key, 4, 0).unwrap();
     let first = object.requests.load(Ordering::Relaxed);
@@ -230,7 +243,13 @@ fn should_reuse_verified_pages_until_eviction_when_read_memory_is_bounded() {
 fn should_stop_reading_when_a_reverse_consumer_cancels() {
     // Arrange
     let object = table((0..4096_u32).map(|i| point(&i.to_be_bytes(), 4, 42)), &[]);
-    let reader = Reader::open(&object, [1; 16], 4, ResourceBudget::new(256 * 1024).into()).unwrap();
+    let reader = Reader::open(
+        Box::new(object.clone()),
+        [1; 16],
+        4,
+        ResourceBudget::new(256 * 1024).into(),
+    )
+    .unwrap();
     let mut seen = vec![];
 
     // Act

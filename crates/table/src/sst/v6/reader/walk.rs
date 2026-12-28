@@ -273,7 +273,7 @@ impl Reader<'_> {
                     return Ok(false);
                 }
             } else {
-                let data = self.child(child, Kind::Points)?;
+                let data = self.frame(child.handle, Kind::Points, Some(child.ordinal))?;
                 if let Some(proof) = walk.proof.as_deref_mut() {
                     proof.record(Kind::Points, 0, child.handle, &data)?;
                 }
@@ -353,7 +353,7 @@ impl Reader<'_> {
                     return Ok(false);
                 }
             } else {
-                let data = self.child(child, Kind::Ranges)?;
+                let data = self.frame(child.handle, Kind::Ranges, Some(child.ordinal))?;
                 if let Some(proof) = walk.proof.as_deref_mut() {
                     proof.record(Kind::Ranges, 0, child.handle, &data)?;
                 }
