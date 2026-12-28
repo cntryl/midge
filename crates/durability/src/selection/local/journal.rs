@@ -91,6 +91,7 @@ pub struct Journal {
     pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
     sequence_floor: u64,
+    selected_through: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +199,7 @@ impl Journal {
             selector,
             log,
             sequence_floor: 0,
+            selected_through: 0,
         })
     }
 
@@ -249,6 +251,7 @@ impl Journal {
             selector,
             log,
             sequence_floor,
+            selected_through: sequence_floor,
         })
     }
 
@@ -368,6 +371,7 @@ impl Journal {
             prefix.end,
             self.log.summary()?,
         )?;
+        self.selected_through = self.log.last_sequence().max(self.sequence_floor);
         Ok(&self.selector.selected)
     }
 
@@ -404,6 +408,7 @@ impl Journal {
         result?;
         selector.fenced = false;
         selector.publish(candidate)?;
+        self.selected_through = self.log.last_sequence().max(self.sequence_floor);
         self.catalog = catalog;
         Ok(value)
     }
@@ -509,15 +514,16 @@ impl Journal {
     /// Returns no selection on a failed barrier, lost authority or stale root.
     pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
         let candidate = self.proposal(publication)?;
-        self.sync_selection(candidate)
+        self.sync_selection(candidate, self.log.last_sequence().max(self.sequence_floor))
     }
 
-    fn sync_selection(&mut self, candidate: Root) -> MidgeResult<&Root> {
+    fn sync_selection(&mut self, candidate: Root, through: u64) -> MidgeResult<&Root> {
         candidate.validate_after(&self.selector.selected)?;
         self.selector.fenced = true;
         self.log.sync(durable)?;
         self.selector.fenced = false;
         self.selector.publish(candidate)?;
+        self.selected_through = through;
         Ok(&self.selector.selected)
     }
 }

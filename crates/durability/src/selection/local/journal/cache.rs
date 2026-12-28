@@ -70,6 +70,7 @@ impl CacheJournal {
                 selector,
                 log,
                 sequence_floor,
+                selected_through: sequence_floor,
             },
         })
     }

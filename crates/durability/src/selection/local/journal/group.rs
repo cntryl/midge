@@ -83,8 +83,9 @@ impl Journal {
         })
     }
 
-    /// Sync the file, then select exactly the admitted prefix. A later
-    /// buffered append can reach the device without entering this selection.
+    /// Sync the file, then select exactly the admitted prefix. Sync generations
+    /// and append IDs are independent. The barrier starts after the previous
+    /// selection and can cover multiple appends, including buffered ones.
     ///
     /// # Errors
     /// Refuses stale, foreign and mismatched tickets. A failed barrier fences
@@ -106,10 +107,11 @@ impl Journal {
             || group.owner != current.owner
             || ticket.writer_epoch != current.epoch
             || ticket.writer_epoch != append.writer_epoch
-            || ticket.barrier_id != append.barrier_id
+            || ticket.barrier_id == 0
             || ticket.segment_id != active.segment
             || ticket.segment_id != append.segment_id
-            || ticket.first_sequence != append.first_sequence
+            || ticket.first_sequence != self.selected_through.saturating_add(1)
+            || ticket.first_sequence > append.first_sequence
             || ticket.last_sequence != append.last_sequence
             || ticket.end_offset != group.prefix.end
             || ticket.end_offset <= active.end
@@ -119,7 +121,7 @@ impl Journal {
         }
         let mut candidate = successor(current, publication)?;
         candidate.active = Some(group.prefix);
-        self.sync_selection(candidate)?;
+        self.sync_selection(candidate, ticket.last_sequence)?;
         let completed_at = Instant::now();
         Ok(WalSyncCompletion {
             prefix: ticket,
