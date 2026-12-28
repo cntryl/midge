@@ -719,6 +719,45 @@ impl TestRuntimeMsg {
     }
 }
 
+/// The worker and WAL prefix observed together at a storage barrier.
+/// The caller reads the worker's verified selection while the barrier is held.
+pub struct LocalCapture {
+    pub(super) catalog: cntryl_midge_durability::selection::local::CatalogHandle,
+    pub(super) prefix: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+    pub(crate) memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
+}
+
+impl LocalCapture {
+    pub(crate) fn selected(
+        &self,
+        timeout: std::time::Duration,
+    ) -> MidgeResult<cntryl_midge_durability::selection::local::LocalSelection> {
+        let selected = self.catalog.selected(timeout)?;
+        let root = selected.root();
+        let prefix = self.prefix;
+        if root.epoch != prefix.writer_epoch
+            || root.sequence_limit != prefix.sequence_limit
+            || !root.active.is_some_and(|active| {
+                active.segment == prefix.segment_id && active.end == prefix.end_offset
+            })
+        {
+            return Err(MidgeError::Fenced(
+                "storage barrier WAL selection changed".into(),
+            ));
+        }
+        Ok(selected)
+    }
+}
+
+impl std::fmt::Debug for LocalCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalCapture")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Response from runtime operations.
 ///
 /// Maintainer: every response variant MUST carry the originating `request_id`.
@@ -807,6 +846,12 @@ pub enum RuntimeResponse {
         health: cntryl_midge_core::types::EngineHealth,
         sequence: u64,
     },
+    LocalStorageBarrier {
+        request_id: u64,
+        health: cntryl_midge_core::types::EngineHealth,
+        sequence: u64,
+        capture: Box<LocalCapture>,
+    },
 
     /// Current authoritative runtime sequence.
     #[cfg(test)]
@@ -862,6 +907,7 @@ impl RuntimeResponse {
             | RuntimeResponse::StorageLayoutSnapshot { request_id, .. }
             | RuntimeResponse::HandoffFlushRequired { request_id }
             | RuntimeResponse::StorageVerificationBarrier { request_id, .. }
+            | RuntimeResponse::LocalStorageBarrier { request_id, .. }
             | RuntimeResponse::BeginTransactionResult { request_id, .. }
             | RuntimeResponse::WriteStallStatus { request_id, .. } => *request_id,
             #[cfg(test)]
@@ -888,6 +934,7 @@ impl RuntimeResponse {
             RuntimeResponse::StorageLayoutSnapshot { .. } => "StorageLayoutSnapshot",
             RuntimeResponse::HandoffFlushRequired { .. } => "HandoffFlushRequired",
             RuntimeResponse::StorageVerificationBarrier { .. } => "StorageVerificationBarrier",
+            RuntimeResponse::LocalStorageBarrier { .. } => "LocalStorageBarrier",
             RuntimeResponse::BeginTransactionResult { .. } => "BeginTransactionResult",
             RuntimeResponse::WriteStallStatus { .. } => "WriteStallStatus",
             #[cfg(test)]

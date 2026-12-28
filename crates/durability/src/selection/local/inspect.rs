@@ -1,5 +1,5 @@
-//! An offline inspection never acquires a writer lease. Its counters are
-//! returned only after checking the entire selected cut and re-reading ROOT.
+//! Inspection reads the selected cut without taking a writer lease. Return
+//! counters only after checking the complete cut and re-reading ROOT.
 use super::{
     history, invalid, read, Catalog, FsError, FsPath, MidgeError, MidgeResult, Namespace, ReadFs,
     Root, ROOT, STAGED_ROOT,
@@ -10,6 +10,8 @@ use crate::selection::{
     Identity, Prefix,
 };
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::{DeadlineScope, OperationDeadline};
+use cntryl_midge_core::io::scope_read_fs;
 use cntryl_midge_core::io::stream::FileReader;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use cntryl_midge_table::sst::v6::{Properties, Reader};
@@ -105,7 +107,36 @@ pub fn inspect(fs: &dyn ReadFs, memory: &ResourceBudget) -> MidgeResult<Option<I
     let Some((namespace, root)) = selection(fs)? else {
         return Ok(None);
     };
-    let catalog = Catalog::read_metadata(fs, &root)?;
+    inspect_cut(fs, memory, namespace, &root).map(Some)
+}
+
+impl super::LocalSelection {
+    /// Verify the exact local selection captured at a runtime barrier.
+    ///
+    /// # Errors
+    /// Refuses a changed selection, corrupt storage, expired deadline or
+    /// insufficient memory. A scheduled WAL sync can advance ROOT while
+    /// the barrier is active, so check both before and after inspection.
+    pub fn inspect(
+        &self,
+        memory: &ResourceBudget,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<Inspection> {
+        let fs = scope_read_fs(self.fs.clone(), DeadlineScope::new(deadline));
+        let (namespace, _) = selection(fs.as_ref())?
+            .filter(|(_, root)| root == self.root())
+            .ok_or_else(|| MidgeError::Fenced("selection changed before inspection".into()))?;
+        inspect_cut(fs.as_ref(), memory, namespace, self.root())
+    }
+}
+
+fn inspect_cut(
+    fs: &dyn ReadFs,
+    memory: &ResourceBudget,
+    namespace: Namespace,
+    root: &Root,
+) -> MidgeResult<Inspection> {
+    let catalog = Catalog::read_metadata(fs, root)?;
     let mut report = Inspection {
         generation: root.generation,
         live_tables: catalog.tables().count(),
@@ -118,7 +149,7 @@ pub fn inspect(fs: &dyn ReadFs, memory: &ResourceBudget) -> MidgeResult<Option<I
         report.table_bytes = report.table_bytes.saturating_add(properties.file_bytes);
         report.data_pages += u64::from(properties.data_pages);
     }
-    history::verify_with(fs, &root, &catalog, |txn, row| {
+    history::verify_with(fs, root, &catalog, |txn, row| {
         report.wal_boundary = Some(txn.commit);
         report.wal_records += 1;
         let bytes = row.key.len()
@@ -127,8 +158,8 @@ pub fn inspect(fs: &dyn ReadFs, memory: &ResourceBudget) -> MidgeResult<Option<I
         report.wal_bytes = report.wal_bytes.saturating_add(bytes as u64);
     })?;
     report.orphan_tables = orphan_tables(fs, &catalog)?;
-    recheck(fs, namespace, &root)?;
-    Ok(Some(report))
+    recheck(fs, namespace, root)?;
+    Ok(report)
 }
 
 /// Raw evidence carries no claim about visibility, expiry or family lifetime.

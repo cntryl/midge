@@ -1,5 +1,6 @@
 use super::{EventLoop, HandleOutcome};
 use crate::runtime::{RuntimeMsg, RuntimeResponse, VerificationBarrierAction};
+use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 impl EventLoop {
     pub(super) fn gate_message_for_flush_publication(
@@ -190,23 +191,57 @@ impl EventLoop {
             }
         }
 
+        let response = match self.barrier_response(request_id, sync_wal) {
+            Ok(response) => response,
+            Err(error) => {
+                self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                return HandleOutcome::Continue;
+            }
+        };
         cntryl_midge_core::failpoints::fail_point!("midge::verification::before_barrier_response");
         // This thread makes every layout change, so none can come between the
         // answer and the activation.
-        let delivered = self
-            .routing
-            .router
-            .deliver(RuntimeResponse::StorageVerificationBarrier {
-                request_id,
-                token: request_id,
-                health: self.state.health(),
-                sequence: self.state.sequence,
-            });
+        let delivered = self.routing.router.deliver(response);
         if delivered {
             let activated = self.publication.verification_barrier.activate(request_id);
             debug_assert!(activated);
         }
         HandleOutcome::Continue
+    }
+
+    fn barrier_response(&self, request_id: u64, backup: bool) -> MidgeResult<RuntimeResponse> {
+        let state = &self.state;
+        let health = state.health();
+        if state.manifest.is_selected() || state.wal.selected.is_some() {
+            let prefix = state
+                .wal
+                .selected
+                .filter(|prefix| {
+                    state.manifest.is_selected()
+                        && !(backup && state.partial_apply_prefix)
+                        && prefix.writer_epoch == state.writer_epoch
+                })
+                .ok_or_else(|| MidgeError::Fenced("no matching local storage prefix".into()))?;
+            let capture = crate::runtime::protocol::LocalCapture {
+                catalog: state.wal.local_catalog()?.clone(),
+                prefix,
+                memory: state.wal.local_memory()?.clone(),
+            };
+            // The allocator skips unused reservations on restart. Its high
+            // water mark can exceed every commit in the selected history.
+            return Ok(RuntimeResponse::LocalStorageBarrier {
+                request_id,
+                health,
+                sequence: state.applied_sequence,
+                capture: Box::new(capture),
+            });
+        }
+        Ok(RuntimeResponse::StorageVerificationBarrier {
+            request_id,
+            token: request_id,
+            health,
+            sequence: state.sequence,
+        })
     }
 
     pub(super) fn end_storage_verification(

@@ -1,6 +1,8 @@
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, OpenMode, OpenOptions};
 use cntryl_midge_core::types::{EngineHealth, StorageVerificationReport};
+use cntryl_midge_durability::selection::local::{self, LocalSelection};
 use cntryl_midge_durability::RecoveryPolicy;
 use std::path::Path;
 use std::sync::Arc;
@@ -353,28 +355,33 @@ pub(super) fn verify_storage_path(
     let root = super::startup::existing_host_root(db_path)?;
     // Decode one V6 table at a time. Leave space for stored and decoded
     // frames, the active directory path and the restart cursor.
-    let memory = cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-        4 * cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE,
-    );
-    if let Some(cut) = cntryl_midge_durability::selection::local::inspect(root.as_ref(), &memory)? {
-        return Ok(StorageVerificationReport {
-            manifest_epoch: cut.generation,
-            manifest_files_verified: cut.live_tables,
-            sst_files_verified: cut.verified_tables,
-            bytes_verified: cut.table_bytes.saturating_add(cut.wal_bytes),
-            data_blocks_verified: cut.data_pages,
-            wal_boundary: cut.wal_boundary,
-            wal_recovery_records_replayed: cut.wal_records,
-            wal_recovery_bytes_replayed: cut.wal_bytes,
-            intent_entries_loaded: cut.pending_intents,
-            authoritative: true,
-            health: verification_health(runtime_health, cut.pending_intents, cut.orphan_tables),
-        });
+    let memory = ResourceBudget::new(4 * cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE);
+    if let Some(cut) = local::inspect(root.as_ref(), &memory)? {
+        return Ok(selected_report(&cut, runtime_health));
     }
     let report = verify_storage_root(&root, db_path, runtime_health, None, None)?;
     // A missing WAL replays nothing, as an empty one does (#1340).
     super::startup::lost_wal::verify(&root, db_path)?;
     Ok(report)
+}
+
+fn selected_report(
+    cut: &local::Inspection,
+    runtime_health: Option<EngineHealth>,
+) -> StorageVerificationReport {
+    StorageVerificationReport {
+        manifest_epoch: cut.generation,
+        manifest_files_verified: cut.live_tables,
+        sst_files_verified: cut.verified_tables,
+        bytes_verified: cut.table_bytes.saturating_add(cut.wal_bytes),
+        data_blocks_verified: cut.data_pages,
+        wal_boundary: cut.wal_boundary,
+        wal_recovery_records_replayed: cut.wal_records,
+        wal_recovery_bytes_replayed: cut.wal_bytes,
+        intent_entries_loaded: cut.pending_intents,
+        authoritative: true,
+        health: verification_health(runtime_health, cut.pending_intents, cut.orphan_tables),
+    }
 }
 
 /// Verify the database served by `fs`; `db_path` names it in errors.
@@ -487,6 +494,7 @@ pub(super) struct VerificationBarrierGuard {
     token: u64,
     health: EngineHealth,
     sequence: u64,
+    local_cut: Option<(Box<LocalSelection>, ResourceBudget)>,
     released: bool,
 }
 
@@ -497,6 +505,7 @@ impl VerificationBarrierGuard {
             token,
             health: EngineHealth::Healthy,
             sequence: 0,
+            local_cut: None,
             released: false,
         }
     }
@@ -511,6 +520,10 @@ impl VerificationBarrierGuard {
 
     pub(super) fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    pub(super) fn take_local_backup(&mut self) -> Option<Box<LocalSelection>> {
+        self.local_cut.take().map(|(selection, _)| selection)
     }
 
     fn acquire(
@@ -556,6 +569,22 @@ impl VerificationBarrierGuard {
                     }
                 };
             match response {
+                Some(crate::runtime::RuntimeResponse::LocalStorageBarrier {
+                    request_id: token,
+                    health,
+                    sequence,
+                    capture,
+                }) => {
+                    debug_assert_eq!(token, request_id);
+                    pending_barrier.token = token;
+                    // Keep the worker read within the original request budget.
+                    // A failure drops this guard and releases the active barrier.
+                    let selected = capture.selected(timeout.saturating_sub(started.elapsed()))?;
+                    pending_barrier.health = health;
+                    pending_barrier.sequence = sequence;
+                    pending_barrier.local_cut = Some((Box::new(selected), capture.memory));
+                    return Ok(pending_barrier);
+                }
                 Some(crate::runtime::RuntimeResponse::StorageVerificationBarrier {
                     token,
                     health,
@@ -675,13 +704,21 @@ pub(super) fn verify_storage_online(
             cntryl_midge_core::failpoints::fail_point!(
                 "midge::verification::after_barrier_acquired"
             );
-            let mut result = verify_storage_root(
-                &root,
-                &db_path,
-                Some(runtime_health),
-                sst_fs.as_ref(),
-                Some(&deadline),
-            );
+            let mut result = match &barrier.local_cut {
+                Some((selection, _)) if cloud_mode || !selection.belongs_to(&root) => {
+                    Err(MidgeError::Fenced("foreign local verification cut".into()))
+                }
+                Some((selection, memory)) => selection
+                    .inspect(memory, deadline)
+                    .map(|cut| selected_report(&cut, Some(runtime_health))),
+                None => verify_storage_root(
+                    &root,
+                    &db_path,
+                    Some(runtime_health),
+                    sst_fs.as_ref(),
+                    Some(&deadline),
+                ),
+            };
             if let Ok(report) = &mut result {
                 if cloud_mode {
                     report.authoritative = false;

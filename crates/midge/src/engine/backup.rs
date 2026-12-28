@@ -66,23 +66,7 @@ struct PinnedFile {
 }
 
 impl Engine {
-    /// Capture a consistent, durable database image into a new backup directory.
-    ///
-    /// The event loop fences mutations while it syncs the current WAL, opens
-    /// durable files, and freezes the mutable manifest journal. Bulk file
-    /// content is copied after the mutation barrier is released.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when capture is unsupported, the barrier cannot be
-    /// acquired, durable files cannot be pinned or copied, or the artifact
-    /// cannot be atomically published. The destination must be disjoint from
-    /// the source database; publication never replaces an existing target.
-    pub fn backup_to(
-        &self,
-        destination: impl AsRef<Path>,
-        timeout: Duration,
-    ) -> MidgeResult<BackupManifest> {
+    fn checked_backup_source(&self, timeout: Duration) -> MidgeResult<&Path> {
         if self.memory_mode {
             return Err(MidgeError::NotSupported(
                 "backup is not supported in memory mode".to_string(),
@@ -105,12 +89,32 @@ impl Engine {
             ));
         }
 
-        let source = self.backup_source.clone().ok_or_else(|| {
+        self.backup_source.as_deref().ok_or_else(|| {
             MidgeError::NotSupported(
                 "backup captures a database served from a host directory".to_string(),
             )
-        })?;
-        let destination = paths::prepare_target(&source, destination.as_ref())?;
+        })
+    }
+
+    /// Capture a consistent, durable database image into a new backup directory.
+    ///
+    /// The event loop fences mutations while it syncs the WAL and captures
+    /// the selected metadata or pins the durable files. Bulk file content
+    /// is copied after the mutation barrier is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when capture is unsupported, the barrier cannot be
+    /// acquired, durable files cannot be pinned or copied, or the artifact
+    /// cannot be atomically published. The destination must be disjoint from
+    /// the source database. Publication never replaces an existing target.
+    pub fn backup_to(
+        &self,
+        destination: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> MidgeResult<BackupManifest> {
+        let source = self.checked_backup_source(timeout)?;
+        let destination = paths::prepare_target(source, destination.as_ref())?;
         let parent = destination.parent().ok_or_else(|| {
             MidgeError::InvalidArgument("backup destination requires a parent".into())
         })?;
@@ -125,12 +129,23 @@ impl Engine {
                 "backup capture barrier reports an unhealthy engine".to_string(),
             ));
         }
+        if let Some(selection) = barrier.take_local_backup() {
+            if self.cloud_mode
+                || !selection.belongs_to(&self.root)
+                || !self.is_primary_lease_healthy()
+            {
+                return Err(MidgeError::Fenced("local backup authority changed".into()));
+            }
+            let through = barrier.sequence();
+            barrier.release()?;
+            return selected::capture(&selection, through, &destination);
+        }
         let database_format_version =
             cntryl_midge_durability::metadata::format::validate_format_marker(
                 self.root.as_ref(),
-                &source,
+                source,
             )?;
-        let pinned = self.pin_backup_source(&source, parent, timeout, database_format_version)?;
+        let pinned = self.pin_backup_source(source, parent, timeout, database_format_version)?;
         if !self.is_primary_lease_healthy() {
             return Err(MidgeError::Fenced(
                 "primary lease became unhealthy during backup capture".to_string(),

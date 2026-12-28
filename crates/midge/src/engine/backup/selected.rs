@@ -6,9 +6,12 @@ use super::{
 };
 use crate::runtime::ReadSnapshot;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, time::unix_time_millis};
-use cntryl_midge_durability::selection::local::{self, BackupCut};
+use cntryl_midge_durability::selection::local::{self, BackupCut, LocalSelection};
 use cntryl_midge_table::sst::cache::CacheFill;
 use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
 
 fn inventory(artifact: &Path) -> MidgeResult<Vec<BackupObject>> {
     let mut objects = Vec::new();
@@ -32,6 +35,52 @@ fn inventory(artifact: &Path) -> MidgeResult<Vec<BackupObject>> {
     }
     objects.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(objects)
+}
+
+fn manifest(cut: BackupCut, objects: Vec<BackupObject>) -> BackupManifest {
+    BackupManifest {
+        backup_version: 2,
+        backup_id: uuid::Uuid::from_bytes(cut.attempt).to_string(),
+        captured_at: cut.captured_at,
+        durability_frontier: cut.through,
+        database_format_version: 11,
+        engine_version: cut.engine_version,
+        storage_kind: BackupStorageKind::Local,
+        objects,
+    }
+}
+
+/// The caller has released the runtime barrier. Copy the captured selector
+/// and its exact extents even if the active WAL has grown in the meantime.
+pub(super) fn capture(
+    selected: &LocalSelection,
+    through: u64,
+    destination: &Path,
+) -> MidgeResult<BackupManifest> {
+    let parent = destination.parent().ok_or_else(|| {
+        MidgeError::InvalidArgument("backup destination requires a parent".into())
+    })?;
+    let stage = tempfile::Builder::new()
+        .prefix(".midge-backup-")
+        .suffix(".tmp")
+        .tempdir_in(parent)?;
+    let target = crate::engine::startup::existing_host_root(stage.path())?;
+    let cut = selected.backup(target.as_ref(), *uuid::Uuid::new_v4().as_bytes())?;
+    if cut.through != through {
+        return Err(MidgeError::Corruption(
+            "selected backup does not prove the applied transaction frontier".into(),
+        ));
+    }
+    let objects = inventory(stage.path())?;
+    if local::read_backup(target.as_ref())? != cut {
+        return Err(MidgeError::Corruption("staged backup cut changed".into()));
+    }
+    drop(target);
+    sync_directory(stage.path())?;
+    cntryl_midge_core::failpoints::fail_point!("midge::backup::before_backup_publish");
+    paths::publish(stage.path(), destination)?;
+    sync_directory(parent)?;
+    Ok(manifest(cut, objects))
 }
 
 fn verify_restored(path: &Path, cut: &BackupCut, memory: &ResourceBudget) -> MidgeResult<()> {
@@ -103,14 +152,5 @@ pub(super) fn restore(artifact: &Path, options: &OpenOptions) -> MidgeResult<Bac
     cntryl_midge_core::failpoints::fail_point!("midge::backup::before_restore_publish");
     paths::publish(stage.path(), &target)?;
     sync_directory(parent)?;
-    Ok(BackupManifest {
-        backup_version: 2,
-        backup_id: uuid::Uuid::from_bytes(cut.attempt).to_string(),
-        captured_at: cut.captured_at,
-        durability_frontier: cut.through,
-        database_format_version: 11,
-        engine_version: cut.engine_version,
-        storage_kind: BackupStorageKind::Local,
-        objects,
-    })
+    Ok(manifest(cut, objects))
 }
