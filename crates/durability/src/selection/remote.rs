@@ -148,6 +148,7 @@ pub struct Writer<'a> {
     sequence_floor: u64,
     segment_floor: u64,
     cache: Option<Arc<super::cache_authority::CacheAuthority>>,
+    cache_generation: u64,
     valid_until: Instant,
     fenced: bool,
 }
@@ -391,6 +392,7 @@ impl ControlStore {
             version,
             tip: snapshot.tip,
             cache: None,
+            cache_generation: 0,
             sequence_floor: if takeover {
                 snapshot.root.sequence_limit
             } else {
@@ -612,6 +614,9 @@ impl Writer<'_> {
         if root.owner != self.current.owner || root.epoch != self.current.epoch {
             return Err(MidgeError::Fenced("wrong cloud writer".into()));
         }
+        // Only the predecessor and its WAL tip are already confirmed. Keep
+        // the old private ROOT recoverable even if the next CAS is uncertain.
+        self.checkpoint_cache(deadline)?;
         let selected = Selected::stage(&BlockingCloud::new(&self.store.cloud, deadline), &root)?;
         self.apply(
             Control {

@@ -488,6 +488,19 @@ impl Journal {
             return Ok(current.retired);
         };
         let mut candidate = successor(current, publication)?;
+        self.stage_checkpoint(checkpoint, &mut candidate)?;
+        self.selector.publish(candidate)?;
+        Ok(self.selector.selected.retired)
+    }
+
+    fn stage_checkpoint(
+        &mut self,
+        checkpoint: super::history::Checkpoint,
+        candidate: &mut Root,
+    ) -> MidgeResult<()> {
+        let selector = &mut self.selector;
+        let current = &selector.selected;
+        let fs = selector.fs.as_ref();
         candidate.validate_after(current)?;
         let mut pending = Some(checkpoint);
         let mut result = Err(invalid("retirement did not run"));
@@ -502,15 +515,14 @@ impl Journal {
                     result = pending
                         .take()
                         .ok_or_else(|| invalid("repeated retirement"))
-                        .and_then(|checkpoint| checkpoint.stage(fs, &mut candidate));
+                        .and_then(|checkpoint| checkpoint.stage(fs, candidate));
                 },
             )
             .map_err(|e| e.into_writer_effect_error("retirement"))?;
         result?;
         candidate.validate_after(current)?;
         selector.fenced = false;
-        selector.publish(candidate)?;
-        Ok(selector.selected.retired)
+        Ok(())
     }
 
     /// Publish exactly the appended transactions after the WAL sync and ROOT

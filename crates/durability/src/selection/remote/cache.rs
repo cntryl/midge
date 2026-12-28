@@ -6,16 +6,20 @@ use super::{
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
+    cache_authority::CacheGrant,
     digest,
     local::{self, CacheJournal},
     wal::Transaction,
     Fingerprint,
 };
 use crate::wal::encoding::TxnBatchRecord;
+use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::io::{Fs, ReadFs};
 use std::sync::Arc;
 
 mod resume;
+
+const MAX_ANCESTORS: u64 = 1024;
 
 impl super::Control {
     fn check_cache(&self, cache: &Root, tip: Option<super::Link>) -> MidgeResult<()> {
@@ -85,7 +89,98 @@ impl Writer<'_> {
             resume,
         )?;
         self.cache = Some(authority);
+        self.cache_generation = self.selected.generation;
         Ok(journal)
+    }
+
+    /// Extend the live cache to at least these inclusive sequence and segment
+    /// limits. Confirm the shared reservation before making it usable locally.
+    /// Retrying the same limits consumes no further IDs. The returned prefix
+    /// still excludes any buffered appends awaiting a sync.
+    ///
+    /// # Errors
+    /// Refuses missing workers, lost ownership and divergent WAL histories.
+    /// An uncertain local publication fences both sides of this session.
+    pub fn reserve_cache(
+        &mut self,
+        through_sequence: u64,
+        through_segment: u64,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<SelectedWalPrefix> {
+        self.cache_worker(deadline)?;
+        let sequences = through_sequence.saturating_sub(self.selected.sequence_limit);
+        let segments = through_segment.saturating_sub(self.selected.segment_limit);
+        if sequences != 0 || segments != 0 {
+            self.reserve(
+                *uuid::Uuid::new_v4().as_bytes(),
+                sequences,
+                segments,
+                deadline,
+            )?;
+        }
+        self.refresh_cache(deadline)
+    }
+
+    pub(super) fn checkpoint_cache(&mut self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        // Leave room for an interrupted takeover and its recovery. The
+        // ancestor walk stays bounded even after many unrelated catalog edits.
+        if self.cache.is_some()
+            && self
+                .selected
+                .generation
+                .saturating_sub(self.cache_generation)
+                >= MAX_ANCESTORS / 2
+        {
+            self.refresh_cache(deadline)?;
+        }
+        Ok(())
+    }
+
+    fn cache_worker(&self, deadline: &OperationDeadline) -> MidgeResult<&local::CacheHandle> {
+        self.check()?;
+        if deadline.is_expired() {
+            return Err(MidgeError::Timeout("cache reservation expired".into()));
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| MidgeError::Busy("no private WAL cache".into()))?;
+        cache.check()?;
+        let worker = cache
+            .worker
+            .get()
+            .ok_or_else(|| MidgeError::Busy("no private WAL worker".into()))?;
+        worker.ensure_running()?;
+        Ok(worker)
+    }
+
+    fn refresh_cache(&mut self, deadline: &OperationDeadline) -> MidgeResult<SelectedWalPrefix> {
+        let worker = self.cache_worker(deadline)?;
+        let grant = CacheGrant {
+            database: self.selected.database,
+            owner: self.selected.owner,
+            epoch: self.selected.epoch,
+            ancestor: self.current.selected.digest,
+            tip: self.tip,
+            sequence_limit: self.selected.sequence_limit,
+            segment_limit: self.selected.segment_limit,
+        };
+        let prefix = worker.extend(grant, deadline).inspect_err(|error| {
+            // A full queue declined admission. Any failure from an admitted
+            // update may have occurred after the local selector changed.
+            if !matches!(error, MidgeError::WriteStall(_)) {
+                self.fenced = true;
+                if let Some(cache) = &self.cache {
+                    cache.fence();
+                }
+            }
+        })?;
+        self.check()?;
+        if let Some(cache) = &self.cache {
+            cache.check()?;
+        }
+        self.cache_generation = self.selected.generation;
+        Ok(prefix)
     }
 }
 
@@ -98,7 +193,7 @@ fn ancestor(
     let mut root = current.clone();
     let mut proven = lease.is_none();
     // Bound the number of historical references checked on a damaged cache.
-    for _ in 0..=1024 {
+    for _ in 0..=MAX_ANCESTORS {
         // A crash after local lease acquisition but before ROOT replacement
         // can leave the lease at an intermediate, already selected epoch.
         proven |= lease.is_some_and(|record| {

@@ -10,6 +10,7 @@ use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedC
 use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
 
 mod drain;
+mod reservation;
 mod resume;
 
 pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {

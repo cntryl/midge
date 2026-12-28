@@ -1,7 +1,7 @@
 //! A cache worker can check cloud authority without waiting on remote I/O.
 //! Both wall-clock expiry and monotonic validity bound the same lease.
 use crate::lease::LeaseValidity;
-use crate::selection::{local::CacheHandle, wal::Link, Root};
+use crate::selection::{local::CacheHandle, wal::Link, Fingerprint, Identity, Root};
 use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
@@ -30,6 +30,17 @@ pub(super) struct CacheCut {
     pub root: Root,
     pub tip: Option<Link>,
     pub next: SelectedWalPrefix,
+}
+
+/// Sent only by the bound cloud writer after its conditional update succeeds.
+pub(super) struct CacheGrant {
+    pub database: Identity,
+    pub owner: Identity,
+    pub epoch: u64,
+    pub ancestor: Fingerprint,
+    pub tip: Option<Link>,
+    pub sequence_limit: u64,
+    pub segment_limit: u64,
 }
 
 #[derive(Default)]

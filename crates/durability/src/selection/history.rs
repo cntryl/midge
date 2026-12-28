@@ -381,6 +381,43 @@ pub(super) struct Checkpoint {
     suffix: Vec<Page>,
 }
 
+/// A cache may trim only up to the exact sealed link selected remotely.
+/// In particular a matching segment ID alone does not prove overlap.
+pub(super) fn shared_prefix(
+    fs: &dyn ReadFs,
+    root: &Root,
+    tip: Option<Link>,
+) -> MidgeResult<Option<Checkpoint>> {
+    if anchor(root) == tip {
+        return Ok(None);
+    }
+    let tip = tip.ok_or_else(|| invalid("remote WAL precedes the private anchor"))?;
+    let mut suffix = pages(fs, root)?;
+    let mut found = false;
+    for page in &mut suffix {
+        if let Some(index) = page
+            .entries
+            .iter()
+            .position(|entry| entry.summary.link == tip)
+        {
+            page.entries.drain(..=index);
+            found = true;
+            break;
+        }
+        page.entries.clear();
+    }
+    if !found {
+        return Err(invalid(
+            "remote WAL tip is absent from sealed cache history",
+        ));
+    }
+    suffix.retain(|page| !page.entries.is_empty());
+    Ok(Some(Checkpoint {
+        anchor: tip,
+        suffix,
+    }))
+}
+
 pub(super) fn checkpoint(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Option<Checkpoint>> {
     let catalog = super::Catalog::read(fs, root)?;
     let suffix = pages(fs, root)?;

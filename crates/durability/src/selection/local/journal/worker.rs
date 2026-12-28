@@ -125,6 +125,7 @@ enum Request {
         response: Sender<AppendResult>,
     },
     SealCache(cache::SealRequest),
+    ExtendCache(cache::ExtendRequest),
     Edit {
         edit: Edit,
         effect: PendingWriterEffect,
@@ -287,6 +288,7 @@ impl Worker {
                     failed
                 }
                 Request::SealCache(request) => self.seal_cache(request),
+                Request::ExtendCache(request) => self.extend_cache(request),
                 Request::Edit {
                     edit,
                     effect,

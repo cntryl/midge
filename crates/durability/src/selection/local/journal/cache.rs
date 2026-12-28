@@ -6,7 +6,7 @@ use super::{
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use crate::lease::LeaseClock;
-use crate::selection::cache_authority::CacheAuthority;
+use crate::selection::cache_authority::{CacheAuthority, CacheGrant};
 use crate::selection::{namespace::Roles, wal::Link, Catalog, Prefix};
 use std::sync::{Arc, Weak};
 
@@ -38,6 +38,58 @@ pub(in crate::selection) struct CacheReservation<'a> {
 }
 
 impl CacheJournal {
+    /// Rebase to the confirmed remote cut without selecting any buffered
+    /// bytes. The next append and the outstanding sync ticket still refer
+    /// to the same active file. Keep the old files for interrupted recovery.
+    pub(super) fn extend(&mut self, grant: &CacheGrant) -> MidgeResult<()> {
+        self.write(std::iter::empty(), |journal| {
+            journal.ready()?;
+            let current = &journal.selector.selected;
+            if current.database != grant.database
+                || current.owner != grant.owner
+                || current.epoch != grant.epoch
+                || current.remote_ancestor.is_none()
+                || current.sequence_limit > grant.sequence_limit
+                || current.segment_limit > grant.segment_limit
+            {
+                return Err(MidgeError::Fenced("stale cache reservation".into()));
+            }
+            if current.remote_ancestor == Some(grant.ancestor) {
+                if current.sequence_limit != grant.sequence_limit
+                    || current.segment_limit != grant.segment_limit
+                    || crate::selection::history::anchor(current) != grant.tip
+                {
+                    return Err(super::invalid("inconsistent cache grant"));
+                }
+                return Ok(());
+            }
+            let fs = journal.selector.fs.as_ref();
+            let mut next = super::successor(current, *uuid::Uuid::new_v4().as_bytes())?;
+            next.sequence_limit = grant.sequence_limit;
+            next.segment_limit = grant.segment_limit;
+            if let Some(shared) = crate::selection::history::shared_prefix(fs, current, grant.tip)?
+            {
+                journal.stage_checkpoint(shared, &mut next)?;
+            }
+            let selector = &mut journal.selector;
+            // Ordinary local transitions cannot change the remote ancestor.
+            // Check all other invariants before binding the proven new one.
+            next.validate_after(&selector.selected)?;
+            next.remote_ancestor = Some(grant.ancestor);
+            selector.fenced = true;
+            super::super::replace(
+                &selector.fs,
+                &selector.lease,
+                Some(&selector.selected),
+                &next,
+            )?;
+            selector.selected = next;
+            selector.fenced = false;
+            journal.log.extend_limit(&selector.selected);
+            Ok(())
+        })
+    }
+
     pub(in crate::selection) fn create(
         fs: Arc<dyn Fs>,
         reservation: CacheReservation<'_>,
