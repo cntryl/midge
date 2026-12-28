@@ -17,7 +17,7 @@ mod writer;
 
 pub use super::fs::factory_io::PendingEntry as Point;
 pub use reader::{Boundary, IndexEntry, Properties, RawCursor, Reader};
-pub use writer::Builder;
+pub use writer::{Builder, Stream};
 
 pub const FRAME_OVERHEAD: usize = 20;
 pub const FOOTER_SIZE: usize = 96;

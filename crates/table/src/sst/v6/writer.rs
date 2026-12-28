@@ -7,9 +7,11 @@ use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
 use crate::sst::fs::factory_io::BlockPipeline;
 use crate::sst::types::{encode_range_tombstones, validate_range_tombstone_size};
 use cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use std::io::Write;
 
+#[derive(Clone)]
 pub struct Builder {
     pub table: [u8; 16],
     pub family: u32,
@@ -17,14 +19,14 @@ pub struct Builder {
     pub compression: CompressionPolicy,
 }
 
-struct Output<'a, W> {
-    sink: &'a mut W,
+struct Output<W> {
+    sink: W,
     offset: u64,
     ordinal: u32,
-    config: &'a Builder,
+    config: Builder,
 }
 
-impl<W: Write> Output<'_, W> {
+impl<W: Write> Output<W> {
     fn frame(&mut self, kind: Kind, data: &[u8]) -> MidgeResult<Child> {
         let bytes = encode_frame(kind, self.ordinal, data, &self.config.compression)?;
         let child = Child {
@@ -41,43 +43,6 @@ impl<W: Write> Output<'_, W> {
             .ok_or_else(|| invalid("ordinal overflow"))?;
         self.sink.write_all(&bytes).map_err(MidgeError::Io)?;
         Ok(child)
-    }
-
-    fn points(
-        &mut self,
-        points: impl IntoIterator<Item = Point>,
-        stats: &mut Stats,
-    ) -> MidgeResult<Level> {
-        let mut rows = points.into_iter().peekable();
-        let mut blocks = BlockPipeline::new();
-        let mut level = Level::default();
-        while let Some(row) = rows.next() {
-            crate::sst::encoding::validate_entry_size(
-                row.key.len(),
-                row.value.as_ref().map_or(0, Vec::len),
-            )?;
-            if (row.op_type == EntryType::Delete) != row.value.is_none() {
-                return Err(invalid("point kind disagrees with value"));
-            }
-            if let Some(next) = rows.peek() {
-                if next.key == row.key
-                    && next.sequence == row.sequence
-                    && (next.value != row.value || next.expiration != row.expiration)
-                {
-                    return Err(invalid("conflicting equal-sequence versions"));
-                }
-            }
-            stats.observe(&row.key, &row.key, row.sequence);
-            stats.points += 1;
-            if let Some(expiry) = row.expiration {
-                stats.expiry = Some(stats.expiry.map_or(expiry, |old| old.min(expiry)));
-            }
-            blocks.append_row(row, self.config.page_bytes, |block, continues| {
-                self.point_page(block, &mut level, continues)
-            })?;
-        }
-        self.point_page(&mut blocks, &mut level, false)?;
-        Ok(level)
     }
 
     fn point_page(
@@ -311,34 +276,136 @@ impl Stats {
     }
 }
 
-impl Builder {
-    /// Write sorted rows to an empty sink without seeking. The caller must
-    /// discard the entire candidate if any page or final verification fails.
+/// Sorted output for flush and compaction. Only a single lookahead row is
+/// needed to check equal-sequence conflicts before encoding the previous row.
+pub struct Stream<W> {
+    output: Output<W>,
+    stats: Stats,
+    blocks: BlockPipeline,
+    level: Level,
+    pending: Option<(Point, usize)>,
+    failed: bool,
+    charge: Option<ResourceReservation>,
+    page_bytes: usize,
+    peak_page_bytes: usize,
+    max_key_bytes: usize,
+}
+
+impl<W: Write> Stream<W> {
+    #[must_use]
+    pub fn bytes_written(&self) -> u64 {
+        self.output.offset
+    }
+
+    fn admit(&mut self, extra: usize) -> MidgeResult<()> {
+        if let Some(charge) = &mut self.charge {
+            let target = self
+                .peak_page_bytes
+                .saturating_add(self.max_key_bytes.saturating_mul(8))
+                .saturating_add(self.level.bytes.saturating_mul(4))
+                .saturating_add(extra);
+            if target > charge.bytes() {
+                charge.resize(target, "V6 output workspace")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Supply the next physical version in ascending key, descending sequence order.
     ///
     /// # Errors
-    /// Returns ordering, size, encoding and output errors.
-    pub fn write(
-        &self,
-        sink: &mut impl Write,
-        points: impl IntoIterator<Item = Point>,
-        ranges: &[RangeTombstone],
-    ) -> MidgeResult<Footer> {
-        if !(4096..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&self.page_bytes) || self.table == [0; 16]
-        {
-            return Err(MidgeError::InvalidArgument(
-                "invalid V6 page target or table identity".into(),
-            ));
+    /// Refuses invalid or conflicting data, failed writes and exhausted memory.
+    pub fn push(&mut self, row: Point) -> MidgeResult<()> {
+        if self.failed {
+            return Err(invalid("interrupted table build"));
         }
-        let mut output = Output {
-            sink,
-            offset: 0,
-            ordinal: 0,
-            config: self,
-        };
-        let mut stats = Stats::default();
-        let point_level = output.points(points, &mut stats)?;
+        self.failed = true;
+        crate::sst::encoding::validate_entry_size(
+            row.key.len(),
+            row.value.as_ref().map_or(0, Vec::len),
+        )?;
+        if (row.op_type == EntryType::Delete) != row.value.is_none() {
+            return Err(invalid("point kind disagrees with value"));
+        }
+        if let Some((old, _)) = &self.pending {
+            if old.key == row.key
+                && old.sequence == row.sequence
+                && (old.value != row.value || old.expiration != row.expiration)
+            {
+                return Err(invalid("conflicting equal-sequence versions"));
+            }
+        }
+        let bytes = row
+            .key
+            .capacity()
+            .saturating_mul(8)
+            .saturating_add(
+                row.value
+                    .as_ref()
+                    .map_or(0, Vec::capacity)
+                    .saturating_mul(4),
+            )
+            .saturating_add(256);
+        self.max_key_bytes = self.max_key_bytes.max(row.key.len());
+        let pending = self.pending.as_ref().map_or(0, |(_, size)| *size);
+        self.peak_page_bytes = self
+            .peak_page_bytes
+            .max(self.page_bytes.saturating_add(pending));
+        self.admit(bytes)?;
+        if let Some((previous, size)) = self.pending.replace((row, bytes)) {
+            self.append(previous, size)?;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    fn append(&mut self, row: Point, size: usize) -> MidgeResult<()> {
+        self.stats.observe(&row.key, &row.key, row.sequence);
+        self.stats.points += 1;
+        if let Some(expiry) = row.expiration {
+            self.stats.expiry = Some(self.stats.expiry.map_or(expiry, |old| old.min(expiry)));
+        }
+        self.blocks
+            .append_row(row, self.output.config.page_bytes, |block, continues| {
+                self.page_bytes = 0;
+                self.output.point_page(block, &mut self.level, continues)
+            })?;
+        self.page_bytes = self.page_bytes.saturating_add(size);
+        Ok(())
+    }
+
+    /// Complete the point and range indexes and append the footer.
+    ///
+    /// # Errors
+    /// Refuses interrupted builds, invalid ranges and failed output.
+    pub fn finish(self, ranges: &[RangeTombstone]) -> MidgeResult<Footer> {
+        self.finish_with_sink(ranges).map(|(_, footer)| footer)
+    }
+
+    /// Return the same sink for the caller's durability barrier.
+    ///
+    /// # Errors
+    /// Refuses interrupted builds, invalid ranges and failed output.
+    pub fn finish_with_sink(mut self, ranges: &[RangeTombstone]) -> MidgeResult<(W, Footer)> {
+        if self.failed {
+            return Err(invalid("interrupted table build"));
+        }
+        if let Some((row, size)) = self.pending.take() {
+            self.append(row, size)?;
+        }
+        self.output
+            .point_page(&mut self.blocks, &mut self.level, false)?;
+        let range_bytes = ranges.iter().fold(0usize, |sum, row| {
+            sum.saturating_add(row.start.len())
+                .saturating_add(row.end.len())
+                .saturating_add(128)
+        });
+        self.admit(range_bytes.saturating_mul(8))?;
+        let mut output = self.output;
+        let mut stats = self.stats;
+        let point_level = self.level;
         let range_level = output.ranges(ranges, &mut stats)?;
-        let properties = stats.encode(self.family, output.ordinal)?;
+        let properties = stats.encode(output.config.family, output.ordinal)?;
         let point_root = output.partition(point_level, Kind::PointIndex)?;
         let range_root = output.partition(range_level, Kind::RangeIndex)?;
         let points = point_root
@@ -352,7 +419,7 @@ impl Builder {
             points,
             ranges,
             properties,
-            table: self.table,
+            table: output.config.table,
             length: output
                 .offset
                 .checked_add(FOOTER_SIZE as u64)
@@ -362,6 +429,63 @@ impl Builder {
             .sink
             .write_all(&footer.encode()?)
             .map_err(MidgeError::Io)?;
-        Ok(footer)
+        Ok((output.sink, footer))
+    }
+}
+
+impl Builder {
+    /// Start a bounded incremental build. The sink must be empty and exclusively owned.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration or unavailable memory.
+    pub fn stream<W: Write>(&self, sink: W, budget: ResourceBudget) -> MidgeResult<Stream<W>> {
+        self.start(sink, Some(budget.reserve(0, "V6 output workspace")?))
+    }
+
+    fn start<W: Write>(
+        &self,
+        sink: W,
+        charge: Option<ResourceReservation>,
+    ) -> MidgeResult<Stream<W>> {
+        if !(4096..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&self.page_bytes) || self.table == [0; 16]
+        {
+            return Err(MidgeError::InvalidArgument(
+                "invalid V6 page target or table identity".into(),
+            ));
+        }
+        Ok(Stream {
+            output: Output {
+                sink,
+                offset: 0,
+                ordinal: 0,
+                config: self.clone(),
+            },
+            stats: Stats::default(),
+            blocks: BlockPipeline::new(),
+            level: Level::default(),
+            pending: None,
+            failed: false,
+            charge,
+            page_bytes: 0,
+            peak_page_bytes: 0,
+            max_key_bytes: 0,
+        })
+    }
+    /// Write sorted rows to an empty sink without seeking. The caller must
+    /// discard the entire candidate if any page or final verification fails.
+    ///
+    /// # Errors
+    /// Returns ordering, size, encoding and output errors.
+    pub fn write(
+        &self,
+        sink: &mut impl Write,
+        points: impl IntoIterator<Item = Point>,
+        ranges: &[RangeTombstone],
+    ) -> MidgeResult<Footer> {
+        let mut stream = self.start(sink, None)?;
+        for row in points {
+            stream.push(row)?;
+        }
+        stream.finish(ranges)
     }
 }
