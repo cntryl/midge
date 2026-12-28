@@ -70,6 +70,83 @@ fn create(
 pub struct Journal {
     selector: Selector,
     log: SegmentWriter<FileWriter>,
+    sequence_floor: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Restart {
+    pub owner: Identity,
+    pub epoch: u64,
+    pub reservation: Identity,
+    pub publication: Identity,
+    pub sequence_limit: u64,
+    pub segment_limit: u64,
+}
+
+fn successor(current: &Root, publication: Identity) -> MidgeResult<Root> {
+    let mut candidate = current.clone();
+    candidate.generation = current
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("generation overflow"))?;
+    candidate.predecessor = current.identity()?;
+    candidate.publication = publication;
+    Ok(candidate)
+}
+
+fn install(
+    selector: &mut Selector,
+    mut candidate: Root,
+    next: u64,
+    end: u64,
+    summary: crate::selection::wal::Summary,
+) -> MidgeResult<SegmentWriter<FileWriter>> {
+    let current = &selector.selected;
+    let publication = candidate.publication;
+    let mut pending = Some(summary);
+    selector.fenced = true;
+    let mut result = Err(invalid("rotation did not run"));
+    let fs = selector.fs.as_ref();
+    selector
+        .lease
+        .with_writer_epoch(
+            &hex::encode(current.owner),
+            current.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut || {
+                result = (|| {
+                    if read(fs, current.database)? != *current {
+                        return Err(MidgeError::Fenced(
+                            "WAL rotation predecessor changed".into(),
+                        ));
+                    }
+                    let summary = pending
+                        .take()
+                        .ok_or_else(|| invalid("repeated WAL installation"))?;
+                    let previous = summary.link;
+                    candidate.wal = Some(super::history::extend(
+                        fs,
+                        current,
+                        publication,
+                        end,
+                        summary,
+                    )?);
+                    let file = new_file(fs, &segment_path(next))?;
+                    let mut log =
+                        SegmentWriter::start(FileWriter::new(file), current, next, Some(previous))?;
+                    candidate.active = Some(log.sync(durable)?);
+                    fs.sync_dir(&FsPath::new("."), Durability::Durable)
+                        .map_err(FsError::into_midge)?;
+                    Ok(log)
+                })();
+            },
+        )
+        .map_err(|e| e.into_writer_effect_error("WAL rotation"))?;
+    let log = result?;
+    candidate.validate_after(current)?;
+    selector.fenced = false;
+    selector.publish(candidate)?;
+    Ok(log)
 }
 
 impl Journal {
@@ -88,6 +165,7 @@ impl Journal {
     ) -> MidgeResult<Self> {
         let namespace = claim.namespace();
         if initial.generation != 1
+            || initial.remote_ancestor.is_some()
             || initial.active.is_some()
             || initial.wal.is_some()
             || initial.retired != 0
@@ -100,7 +178,60 @@ impl Journal {
         initial.validate()?;
         let log = create(fs.as_ref(), lease.as_ref(), &initial)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
-        Ok(Self { selector, log })
+        Ok(Self {
+            selector,
+            log,
+            sequence_floor: 0,
+        })
+    }
+
+    /// Verify the selected WAL, reserve above every ID that could have been
+    /// handed out and switch to a fresh file. Preserve any unselected suffix
+    /// in the old file. Cloud caches require a separate remote reservation.
+    ///
+    /// # Errors
+    /// Rejects a damaged chain, stale lease, reused reservation or failed
+    /// barrier. Any consumed reservation remains consumed after a crash.
+    pub fn resume(
+        fs: Arc<dyn Fs>,
+        lease: Arc<FsLeaderStore>,
+        database: Identity,
+        restart: Restart,
+    ) -> MidgeResult<Self> {
+        let mut selector = Selector::open(fs, lease, database)?;
+        let current = &selector.selected;
+        if current.remote_ancestor.is_some()
+            || restart.epoch <= current.epoch
+            || restart.sequence_limit <= current.sequence_limit
+            || restart.segment_limit <= current.segment_limit
+            || restart.publication == [0; 16]
+            || restart.publication == restart.reservation
+        {
+            return Err(invalid("invalid local WAL takeover"));
+        }
+        let sequence_floor = current.sequence_limit;
+        let next = current
+            .segment_limit
+            .checked_add(1)
+            .ok_or_else(|| invalid("WAL id overflow"))?;
+        let end = current
+            .active
+            .ok_or_else(|| invalid("missing active segment"))?
+            .end;
+        let summary = super::history::verify(selector.fs.as_ref(), current)?;
+        let mut reserved = successor(current, restart.reservation)?;
+        reserved.owner = restart.owner;
+        reserved.epoch = restart.epoch;
+        reserved.sequence_limit = restart.sequence_limit;
+        reserved.segment_limit = restart.segment_limit;
+        selector.publish(reserved)?;
+        let selected = successor(&selector.selected, restart.publication)?;
+        let log = install(&mut selector, selected, next, end, summary)?;
+        Ok(Self {
+            selector,
+            log,
+            sequence_floor,
+        })
     }
 
     fn ready(&self) -> MidgeResult<()> {
@@ -120,6 +251,9 @@ impl Journal {
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
         self.ready()?;
+        if txn.begin <= self.sequence_floor {
+            return Err(invalid("sequence belongs to a previous reservation"));
+        }
         let mut chunks = Some(chunks);
         let mut result = Err(invalid("WAL append did not run"));
         let root = &self.selector.selected;
@@ -151,13 +285,7 @@ impl Journal {
     fn proposal(&self, publication: Identity) -> MidgeResult<Root> {
         self.ready()?;
         let current = &self.selector.selected;
-        let mut candidate = current.clone();
-        candidate.generation = current
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("generation overflow"))?;
-        candidate.predecessor = current.identity()?;
-        candidate.publication = publication;
+        let mut candidate = successor(current, publication)?;
         candidate.active = Some(self.log.prefix()?);
         candidate.validate_after(current)?;
         Ok(candidate)
@@ -170,7 +298,7 @@ impl Journal {
     /// Rejects exhausted reservations. On failed I/O the journal is fenced
     /// and all potentially referenced objects are retained.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<&Root> {
-        let mut candidate = self.proposal(publication)?;
+        let candidate = self.proposal(publication)?;
         let current = &self.selector.selected;
         let next = self
             .log
@@ -180,51 +308,14 @@ impl Journal {
             .filter(|&id| id <= current.segment_limit)
             .ok_or_else(|| invalid("WAL reservation exhausted"))?;
         self.selector.fenced = true;
-        let mut result = Err(invalid("rotation did not run"));
-        let fs = self.selector.fs.as_ref();
-        self.selector
-            .lease
-            .with_writer_epoch(
-                &hex::encode(current.owner),
-                current.epoch,
-                DEFAULT_STORAGE_IO_TIMEOUT,
-                &mut || {
-                    result = (|| {
-                        if read(fs, current.database)? != *current {
-                            return Err(MidgeError::Fenced(
-                                "WAL rotation predecessor changed".into(),
-                            ));
-                        }
-                        let prefix = self.log.sync(durable)?;
-                        let summary = self.log.summary()?;
-                        let previous = summary.link;
-                        candidate.wal = Some(super::history::extend(
-                            fs,
-                            current,
-                            publication,
-                            prefix.end,
-                            summary,
-                        )?);
-                        let file = new_file(fs, &segment_path(next))?;
-                        let mut log = SegmentWriter::start(
-                            FileWriter::new(file),
-                            current,
-                            next,
-                            Some(previous),
-                        )?;
-                        candidate.active = Some(log.sync(durable)?);
-                        fs.sync_dir(&FsPath::new("."), Durability::Durable)
-                            .map_err(FsError::into_midge)?;
-                        Ok(log)
-                    })();
-                },
-            )
-            .map_err(|e| e.into_writer_effect_error("WAL rotation"))?;
-        let log = result?;
-        candidate.validate_after(current)?;
-        self.selector.fenced = false;
-        self.selector.publish(candidate)?;
-        self.log = log;
+        let prefix = self.log.sync(durable)?;
+        self.log = install(
+            &mut self.selector,
+            candidate,
+            next,
+            prefix.end,
+            self.log.summary()?,
+        )?;
         Ok(&self.selector.selected)
     }
 

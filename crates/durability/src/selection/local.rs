@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod history;
 mod journal;
 pub use history::{history_path, replay};
-pub use journal::{segment_path, Journal};
+pub use journal::{segment_path, Journal, Restart};
 
 /// Read the selected record only, without acquiring a writer lease.
 ///
@@ -37,7 +37,7 @@ pub fn read(fs: &dyn ReadFs, database: Identity) -> MidgeResult<Root> {
     Ok(root)
 }
 
-pub struct Selector {
+pub(super) struct Selector {
     fs: Arc<dyn Fs>,
     lease: Arc<FsLeaderStore>,
     selected: Root,

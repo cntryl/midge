@@ -121,14 +121,14 @@ fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
             return Err(invalid("WAL history exceeds recovery budget"));
         }
         extent += reference.length;
-        let page = Page::read(fs, root, &reference)?;
+        let mut page = Page::read(fs, root, &reference)?;
         if pages
             .last()
             .is_some_and(|newer| newer.depth != page.depth + 1)
         {
             return Err(invalid("broken WAL history links"));
         }
-        next = page.previous.clone();
+        next = page.previous.take();
         pages.push(page);
     }
     pages.reverse();
@@ -164,6 +164,11 @@ fn walk(
         }
     }
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
+}
+
+pub(super) fn verify(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Summary> {
+    let chain = pages(fs, root)?;
+    walk(fs, root, &chain, |_, _| Ok(()))
 }
 
 /// Verify every sealed segment and the active prefix before replaying the

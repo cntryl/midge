@@ -113,7 +113,7 @@ fn batch(begin: u64, count: u64) -> Transaction {
 }
 
 #[test]
-fn should_replay_a_rotated_chain_once_and_reject_damage_before_delivering_any_rows() {
+fn should_replay_once_when_the_entire_rotated_chain_is_intact() {
     // Arrange
     let device = CrashDevice::new();
     let mut log = journal(&device);
@@ -312,7 +312,11 @@ fn should_refuse_every_short_selected_prefix_before_applying_the_first_row() {
     // Arrange
     let (mut root, bytes, _) = segment();
 
-    // Act / Assert
+    // Act
+    let valid = root.replay_active(&mut Cursor::new(&bytes), None, |_, _| Ok(()));
+
+    // Assert
+    assert!(valid.is_ok());
     for end in 0..bytes.len() {
         refuses(&root, &bytes[..end]);
     }
@@ -328,7 +332,7 @@ fn frame_end(bytes: &[u8], start: usize) -> usize {
 }
 
 #[test]
-fn should_reject_reordered_duplicate_and_unfinished_spills_even_with_a_matching_prefix_digest() {
+fn should_reject_broken_spill_sequences_when_the_prefix_digest_matches() {
     // Arrange
     let (mut root, bytes, a) = segment();
     let b = frame_end(&bytes, a);
