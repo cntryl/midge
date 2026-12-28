@@ -110,10 +110,13 @@ impl SstFileIo {
     ) -> MidgeResult<DecodedScanBlock> {
         let stop = scratch.decoder.seek_restart(block_data, restart)?;
         let decoded = Self::decode_scan_extent(block_data, Some(stop), budget, scratch)?;
-        // Every interval of a valid block starts with an entry; an empty one
-        // means its restart offsets repeat or run backwards.
-        if decoded.len() == 0 {
-            return Err(MidgeError::Corruption("empty SST restart interval".into()));
+        // A seek resets the sequential decoder's entry count. Check the
+        // interval here so independent scans enforce the same restart rules.
+        if decoded.len() == 0
+            || (restart + 1 < scratch.decoder.restart_count
+                && decoded.len() != crate::sst::data_block::RESTART_INTERVAL)
+        {
+            return Err(MidgeError::Corruption("invalid SST restart interval length".into()));
         }
         Ok(decoded)
     }
