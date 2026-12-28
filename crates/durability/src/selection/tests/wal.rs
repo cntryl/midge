@@ -1,9 +1,14 @@
-use super::first;
+use super::{
+    first, CrashDevice, Fault, FaultEffect, FaultError, FaultOp, Fs, FsLeaderStore, LeaderStore,
+    LeaseClock, Namespace, Roles, DATABASE, WRITER,
+};
+use crate::selection::local;
 use crate::selection::wal::{SegmentWriter, Transaction};
 use crate::selection::{digest, Root};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpKind};
 use bytes::Bytes;
 use std::io::Cursor;
+use std::sync::Arc;
 
 fn row(seq: u64) -> TxnBatchRecord {
     TxnBatchRecord {
@@ -14,6 +19,87 @@ fn row(seq: u64) -> TxnBatchRecord {
         seq,
         expiration: Some(123),
         range_end: None,
+    }
+}
+
+fn journal(device: &CrashDevice) -> local::Journal {
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let owner = Namespace::new(DATABASE, [6; 16], Roles::ALL).unwrap();
+    let claim = owner.claim_local(fs.as_ref()).unwrap();
+    let lease = Arc::new(FsLeaderStore::new(Arc::clone(&fs), LeaseClock::default()));
+    let mut root = first();
+    root.active = None;
+    root.epoch = lease
+        .acquire_leadership(&hex::encode(WRITER))
+        .unwrap()
+        .epoch;
+    local::Journal::initialize(fs, lease, claim, root).unwrap()
+}
+
+#[test]
+fn should_recover_only_synced_groups_when_buffered_writes_reach_disk_before_a_crash() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    let selected = log.sync_group([8; 16]).unwrap().clone();
+    log.append(batch(7, 1), [Ok([row(8)])]).unwrap();
+    drop(log);
+
+    // Act
+    device.power_loss_with(|decision| decision.options - 1);
+    let mut rows = Vec::new();
+    let recovered = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    assert_eq!(selected, recovered);
+    assert_eq!(rows, [row(2), row(5)]);
+    let mut files = device.files();
+    let wal = files.get_mut(&local::segment_path(1).0).unwrap();
+    let end = usize::try_from(selected.active.unwrap().end).unwrap();
+    assert!(wal.len() > end);
+    wal.truncate(end - 1);
+    assert!(local::replay(
+        &CrashDevice::with_files(&files).fs(),
+        DATABASE,
+        |_, _| panic!("partial")
+    )
+    .is_err());
+}
+
+#[test]
+fn should_fence_without_advancing_the_root_when_the_group_wal_sync_fails() {
+    for effect in [FaultEffect::Before, FaultEffect::After] {
+        // Arrange
+        let device = CrashDevice::new();
+        let mut log = journal(&device);
+        let root = local::read(&device.fs(), DATABASE).unwrap();
+        log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+        let fault = device.inject(Fault {
+            op: FaultOp::Sync,
+            path: local::segment_path(1).0,
+            nth: 1,
+            effect,
+            error: FaultError::Io,
+        });
+
+        // Act
+        let result = log.sync_group([8; 16]);
+
+        // Assert
+        assert!(result.is_err());
+        assert!(device.fired(fault));
+        assert!(log.append(batch(4, 1), [Ok([row(5)])]).is_err());
+        device.power_loss_with(|_| 0);
+        assert_eq!(
+            local::replay(&device.fs(), DATABASE, |_, _| panic!("unselected")).unwrap(),
+            root
+        );
     }
 }
 
