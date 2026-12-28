@@ -989,6 +989,9 @@ pub(crate) use progress::SstSummaryProgress;
 mod block_index;
 mod index;
 mod io;
+#[cfg(any(test, feature = "internal-testing"))]
+#[doc(hidden)]
+pub mod point_layout;
 mod scan;
 mod state;
 

@@ -61,6 +61,10 @@ name = "tier1_hotpath_sst"
 harness = false
 
 [[bench]]
+name = "tier1_hotpath_sst_layout"
+harness = false
+
+[[bench]]
 name = "tier1_hotpath_trie"
 harness = false
 
@@ -78,6 +82,10 @@ harness = false
 
 [[bench]]
 name = "tier2_subsystem_range_scan_cache"
+harness = false
+
+[[bench]]
+name = "tier2_subsystem_sst_layout"
 harness = false
 
 [lints]

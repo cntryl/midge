@@ -60,6 +60,80 @@ fn should_read_only_the_first_block_when_the_latest_version_is_visible() -> Midg
 }
 
 #[test]
+fn should_seek_old_snapshots_without_reading_newer_version_pages() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let source = version_heavy_reader(&directory)?;
+    super::point_layout::repack(&source, "versions.trial")?;
+    let reader = super::point_layout::PartitionedReader::open(
+        "versions.trial",
+        cntryl_midge_core::io::real::test_root(directory.path()),
+    )?;
+
+    // Act
+    let oldest = reader.get(b"m/hot", 1)?;
+    let latest = reader.get(b"m/hot", u64::MAX)?;
+
+    // Assert
+    assert_eq!(oldest, (expected_state(1), 1));
+    assert_eq!(latest.0, expected_state(VERSIONS));
+    for sequence in [0, 97, VERSIONS / 2, VERSIONS - 1] {
+        let expected = source.get_raw_state_at_with_stats(b"m/hot", sequence)?.0;
+        assert_eq!(reader.get(b"m/hot", sequence)?.0, expected);
+    }
+    assert_eq!(reader.get(b"m/miss", u64::MAX)?.0, KeyState::Absent);
+    Ok(())
+}
+
+#[test]
+fn should_reject_a_damaged_filter_partition_when_first_accessed() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let source = version_heavy_reader(&directory)?;
+    super::point_layout::repack(&source, "versions.trial")?;
+    let last = source.index_entries()?.iter().last().expect("data page").1;
+    let path = directory.path().join("versions.trial");
+    let mut bytes = std::fs::read(&path)?;
+    // The first leaf immediately follows the copied data frames.
+    bytes[usize::try_from(last.offset + last.size).unwrap() + 4] ^= 1;
+    std::fs::write(path, bytes)?;
+
+    // Act
+    let reader = super::point_layout::PartitionedReader::open(
+        "versions.trial",
+        cntryl_midge_core::io::real::test_root(directory.path()),
+    )?;
+    let outcome = reader.get(b"m/hot", 1);
+
+    // Assert
+    assert!(matches!(outcome, Err(MidgeError::Corruption(_))));
+    Ok(())
+}
+
+#[test]
+fn should_reject_conflicting_versions_across_trial_page_boundaries() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let source = straddling_duplicate_reader(&directory, &vec![b'y'; 3000])?;
+    super::point_layout::repack(&source, "dup.trial")?;
+    let reader = super::point_layout::PartitionedReader::open(
+        "dup.trial",
+        cntryl_midge_core::io::real::test_root(directory.path()),
+    )?;
+
+    // Act
+    let conflicting = reader.get(b"dup", u64::MAX);
+
+    // Assert
+    assert!(matches!(conflicting, Err(MidgeError::Corruption(_))));
+    assert_eq!(
+        reader.get(b"dup", 99)?.0,
+        source.get_raw_state_at_with_stats(b"dup", 99)?.0
+    );
+    Ok(())
+}
+
+#[test]
 fn should_return_exact_versions_when_snapshots_select_middle_and_oldest_versions() -> MidgeResult<()>
 {
     // Arrange

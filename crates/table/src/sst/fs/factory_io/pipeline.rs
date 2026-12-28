@@ -441,7 +441,7 @@ impl FsSstWriter {
         Ok((encoded_len, total_len))
     }
 
-    pub(super) fn serialize_index(
+    pub(in crate::sst::fs) fn serialize_index(
         index_entries: &[(Vec<u8>, BlockHandle)],
     ) -> MidgeResult<Vec<u8>> {
         let mut index_bytes = Vec::new();
