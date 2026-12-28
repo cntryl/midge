@@ -11,6 +11,15 @@ For previously evaluated leads and the evidence needed to reopen them, see
 
 ## Running Benchmarks
 
+For sustained compaction, set `MIDGE_COMPACTION_WRITES_PER_SEC` to a positive
+integer before running `tier4_system_compaction_backpressure`. Omit it for
+unpaced ingestion. The two pressure workloads report the offered rate (zero
+means unpaced), admitted writes per second, commit p99 including retries, L0
+bytes at each quarter of the window, peak engine reservations and the time
+to drain below the configured L0 trigger after ingest stops. Drain includes
+outstanding immutable memtables and active compactions. Compare matched
+rates and retain hard stalls and any throughput shortfall in the report.
+
 Run one suite:
 
 ```bash

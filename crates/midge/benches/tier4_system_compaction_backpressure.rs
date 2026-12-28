@@ -31,6 +31,7 @@ struct PhaseResult {
     transactions: u64,
     hard_stalls: u64,
     commit_latencies: Vec<Duration>,
+    l0_bytes: [u64; 4],
 }
 
 fn make_value(fill: u8) -> [u8; VALUE_SIZE] {
@@ -58,11 +59,39 @@ fn counter_as_f64(value: u64) -> f64 {
     f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
-fn open_compaction_engine(mut opts: MidgeOptions, compaction_concurrency: usize) -> Engine {
+fn open_compaction_engine(
+    mut opts: MidgeOptions,
+    compaction_concurrency: usize,
+) -> (Engine, usize) {
     opts.enable_compaction = true;
     opts.memtable_size = COMPACTION_MEMTABLE_SIZE_BYTES;
-    Engine::open(opts.to_open_options_with_compaction_concurrency(compaction_concurrency))
-        .expect("open compaction backpressure engine")
+    let options = opts.to_open_options_with_compaction_concurrency(compaction_concurrency);
+    let trigger = options.l0_compaction_trigger();
+    (
+        Engine::open(options).expect("open compaction backpressure engine"),
+        trigger,
+    )
+}
+
+fn l0_debt(engine: &Engine) -> (usize, u64) {
+    engine
+        .metrics()
+        .get_storage_layout()
+        .expect("read compaction debt")
+        .levels
+        .iter()
+        .find(|level| level.level == 0)
+        .map_or((0, 0), |level| (level.file_count, level.total_bytes))
+}
+
+fn offered_rate() -> Option<u32> {
+    std::env::var("MIDGE_COMPACTION_WRITES_PER_SEC")
+        .ok()
+        .map(|value| {
+            let rate = value.parse::<u32>().expect("positive writes per second");
+            assert!(rate > 0);
+            rate
+        })
 }
 
 fn run_write_phase(
@@ -70,15 +99,20 @@ fn run_write_phase(
     cf_id: cntryl_midge::ColumnFamilyId,
     write_options: fn() -> WriteOptions,
     next_key: &Arc<AtomicU64>,
-    writers: usize,
+    rate: Option<u32>,
     duration: Duration,
     count: bool,
 ) -> PhaseResult {
     let stop = Arc::new(AtomicBool::new(false));
-    let barrier = Arc::new(Barrier::new(writers + 1));
-    let mut handles = Vec::with_capacity(writers);
+    let barrier = Arc::new(Barrier::new(WRITERS + 1));
+    let mut handles = Vec::with_capacity(WRITERS);
+    let interval = rate.map(|rate| {
+        Duration::from_secs_f64(
+            f64::from(u32::try_from(WRITE_BATCH_SIZE * WRITERS).unwrap()) / f64::from(rate),
+        )
+    });
 
-    for _ in 0..writers {
+    for _ in 0..WRITERS {
         let engine = Arc::clone(engine);
         let stop = Arc::clone(&stop);
         let barrier = Arc::clone(&barrier);
@@ -91,8 +125,23 @@ fn run_write_phase(
             let mut local_transactions = 0u64;
             let mut hard_stalls = 0u64;
             let mut commit_latencies = Vec::new();
+            let mut scheduled = Instant::now();
+            let end = scheduled + duration;
 
-            while !stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) && Instant::now() < end {
+                if let Some(interval) = interval {
+                    if scheduled >= end {
+                        break;
+                    }
+                    let wait = scheduled.saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                        if stop.load(Ordering::Acquire) || Instant::now() >= end {
+                            break;
+                        }
+                    }
+                    scheduled += interval;
+                }
                 let transaction_started_at = Instant::now();
                 loop {
                     let mut tx = engine
@@ -117,6 +166,10 @@ fn run_write_phase(
                             break;
                         }
                         Err(MidgeError::WriteStall(_)) => {
+                            assert!(
+                                Instant::now() < end + Duration::from_secs(120),
+                                "compaction did not resume stalled writes"
+                            );
                             if count {
                                 hard_stalls = hard_stalls.saturating_add(1);
                             }
@@ -141,12 +194,17 @@ fn run_write_phase(
 
     barrier.wait();
     let started_at = Instant::now();
-    thread::sleep(duration);
-    let elapsed = started_at.elapsed();
+    let mut l0_bytes = [0; 4];
+    for (sample, fraction) in l0_bytes.iter_mut().zip(1..=4) {
+        thread::sleep((duration * fraction / 4).saturating_sub(started_at.elapsed()));
+        if count {
+            *sample = l0_debt(engine).1;
+        }
+    }
     stop.store(true, Ordering::Release);
 
     let mut out = PhaseResult {
-        elapsed,
+        l0_bytes,
         ..PhaseResult::default()
     };
     for handle in handles {
@@ -159,7 +217,74 @@ fn run_write_phase(
         out.commit_latencies.extend(result.commit_latencies);
     }
 
+    out.elapsed = started_at.elapsed();
     out
+}
+
+fn record_drain(ctx: &mut StressContext, engine: &Engine, trigger: usize, phase: &mut PhaseResult) {
+    let start = Instant::now();
+    let drained = loop {
+        let metrics = engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("read drain progress");
+        if metrics.active_compactions == 0
+            && metrics.immutable_memtables == 0
+            && l0_debt(engine).0 < trigger
+        {
+            break metrics;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "L0 debt did not drain"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let elapsed = start.elapsed();
+    let info = ObservationDirection::Informational;
+    for (name, bytes) in [
+        "l0_bytes_25pct",
+        "l0_bytes_50pct",
+        "l0_bytes_75pct",
+        "l0_bytes_100pct",
+    ]
+    .into_iter()
+    .zip(phase.l0_bytes)
+    {
+        ctx.record_observation(name, counter_as_f64(bytes), ObservationUnit::Bytes, info);
+    }
+    let peak = drained
+        .memory_budget
+        .expect("engine reservation accounting")
+        .peak_bytes;
+    ctx.record_observation(
+        "peak_reserved_bytes",
+        counter_as_f64(u64::try_from(peak).unwrap()),
+        ObservationUnit::Bytes,
+        info,
+    );
+    ctx.record_observation(
+        "l0_drain_ns",
+        elapsed.as_secs_f64() * 1e9,
+        ObservationUnit::Nanoseconds,
+        info,
+    );
+    ctx.record_observation(
+        "admitted_writes_per_second",
+        counter_as_f64(phase.writes) / phase.elapsed.as_secs_f64(),
+        ObservationUnit::Count,
+        info,
+    );
+    let rank = (phase.commit_latencies.len() * 99).div_ceil(100);
+    let (_, p99, _) = phase
+        .commit_latencies
+        .select_nth_unstable(rank.checked_sub(1).expect("no commits completed"));
+    ctx.record_observation(
+        "commit_p99_ns",
+        p99.as_secs_f64() * 1e9,
+        ObservationUnit::Nanoseconds,
+        info,
+    );
 }
 
 fn run_compaction_backpressure_case(
@@ -187,7 +312,11 @@ fn run_compaction_backpressure_case(
     #[cfg(not(feature = "candidate-write-backpressure-bench"))]
     let opts = stress_config::opts_for_mode(mode);
     let compaction_concurrency = compaction_concurrency();
-    let engine = Arc::new(open_compaction_engine(opts, compaction_concurrency));
+    let (engine, trigger) = open_compaction_engine(opts, compaction_concurrency);
+    let engine = Arc::new(engine);
+    let rate = offered_rate();
+    ctx.parameter("offered_writes_per_second", rate.unwrap_or_default());
+    ctx.parameter("l0_trigger", trigger);
     let cf = engine
         .create_column_family("cf1")
         .expect("create compaction pressure column family");
@@ -198,7 +327,7 @@ fn run_compaction_backpressure_case(
         cf_id,
         write_options,
         &next_key,
-        WRITERS,
+        rate,
         WARMUP,
         false,
     );
@@ -209,12 +338,12 @@ fn run_compaction_backpressure_case(
         .get_runtime_metrics()
         .expect("capture backpressure metrics before measurement");
     let admission_before = write_admission_snapshot(&engine);
-    let measured = run_write_phase(
+    let mut measured = run_write_phase(
         &engine,
         cf_id,
         write_options,
         &next_key,
-        WRITERS,
+        rate,
         measured_duration,
         true,
     );
@@ -266,6 +395,7 @@ fn run_compaction_backpressure_case(
         measured.hard_stalls,
         deferrals,
     );
+    record_drain(ctx, &engine, trigger, &mut measured);
 }
 
 fn record_backpressure_parameters(
