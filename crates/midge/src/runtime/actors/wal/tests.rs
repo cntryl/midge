@@ -1099,6 +1099,38 @@ fn selected_journal(
 }
 
 #[test]
+fn should_refuse_a_ledger_writer_when_the_selected_worker_is_missing() -> MidgeResult<()> {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let device = CrashDevice::new();
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let (journal, epoch) = selected_journal(fs.clone(), [1; 16], 32)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let writer = journal.into_writer(ResourceBudget::new(1024 * 1024))?;
+    state.wal.selected = writer.selected_prefix();
+    state.fs = fs;
+    drop(writer);
+    let before = device.files();
+
+    // Act
+    let opened = WalActor::open(
+        &state,
+        DurabilityPolicy::Strict,
+        BatchConfig::default(),
+        epoch,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    );
+
+    // Assert
+    assert!(matches!(opened, Err(MidgeError::Fenced(_))));
+    assert_eq!(before, device.files());
+    Ok(())
+}
+
+#[test]
 fn should_recover_buffered_rows_after_a_strict_commit_across_an_unlogged_gap() -> MidgeResult<()> {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
@@ -1108,8 +1140,12 @@ fn should_recover_buffered_rows_after_a_strict_commit_across_an_unlogged_gap() -
     let temp = tempfile::tempdir()?;
     let device = CrashDevice::new();
     let database = [1; 16];
-    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 32)?;
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    state.fs = Arc::new(device.fs());
+    let (journal, epoch) = selected_journal(state.fs.clone(), database, 32)?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    state.wal = (journal, memory.clone()).try_into()?;
+    state.begin_wal_epoch(epoch)?;
     let mut actor = WalActor::open(
         &state,
         DurabilityPolicy::Batched,
@@ -1117,8 +1153,6 @@ fn should_recover_buffered_rows_after_a_strict_commit_across_an_unlogged_gap() -
         epoch,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let memory = ResourceBudget::new(1024 * 1024);
-    actor.replace_writer_for_test(journal.into_writer(memory.clone())?);
     let mut write = |id, key, policy| {
         let prepared = prepare_put_transaction(&mut actor, &mut state, id, key, b"value", policy)?;
         actor.append_prepared_transactions(&mut state, vec![prepared])?;
@@ -1161,8 +1195,12 @@ fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeRes
     let temp = tempfile::tempdir()?;
     let device = CrashDevice::new();
     let database = [1; 16];
-    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 32)?;
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    state.fs = Arc::new(device.fs());
+    let (journal, epoch) = selected_journal(state.fs.clone(), database, 32)?;
+    let budget = ResourceBudget::new(512 * 1024);
+    state.wal = (journal, budget.clone()).try_into()?;
+    state.begin_wal_epoch(epoch)?;
     let mut actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -1170,8 +1208,6 @@ fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeRes
         epoch,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let budget = ResourceBudget::new(512 * 1024);
-    actor.replace_writer_for_test(journal.into_writer(budget.clone())?);
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
     let mut writes = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,
@@ -1237,7 +1273,11 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let device = CrashDevice::new();
     let database = [1; 16];
-    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 3)?;
+    state.fs = Arc::new(device.fs());
+    let (journal, epoch) = selected_journal(state.fs.clone(), database, 3)?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    state.wal = (journal, memory.clone()).try_into()?;
+    state.begin_wal_epoch(epoch)?;
     let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
     let mut actor = WalActor::open(
         &state,
@@ -1246,8 +1286,6 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
         epoch,
         timeout,
     )?;
-    let memory = ResourceBudget::new(1024 * 1024);
-    actor.replace_writer_for_test(journal.into_writer(memory.clone())?);
     let before = state.wal.history.ledger_sync_counts();
 
     // Act
@@ -1317,6 +1355,78 @@ fn submit_selected_group(
     let receipt = actor.finish_strict_group_submission(state, &pending, &ticket, sync)?;
     actor.commit_sync_transition(state, receipt, &ticket)?;
     Ok(expected)
+}
+
+#[test]
+fn should_start_above_the_previous_reservation_when_reopening_the_selected_journal(
+) -> MidgeResult<()> {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaseClock};
+    use cntryl_midge_durability::selection::local;
+
+    // Arrange
+    let device = CrashDevice::new();
+    let temp = tempfile::tempdir()?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    state.fs = Arc::new(device.fs());
+    let (journal, initial) = local::open(state.fs.clone(), [8; 16], &memory, timeout)?;
+    state.wal = (journal, memory.clone()).try_into()?;
+    let epoch = initial.root.epoch;
+    let open = |state: &RuntimeState, epoch| {
+        WalActor::open(
+            state,
+            DurabilityPolicy::Strict,
+            BatchConfig::default(),
+            epoch,
+            timeout,
+        )
+    };
+    state.begin_wal_epoch(epoch)?;
+    let mut actor = open(&state, epoch)?;
+    let first = submit_selected_group(&mut actor, &mut state, 1, b"first")?;
+    drop(actor);
+    drop(state);
+    device.power_loss_with(|_| 0);
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let lease = FsLeaderStore::new(fs.clone(), LeaseClock::default());
+    lease
+        .release_if_owner(&hex::encode([8; 16]), epoch)
+        .unwrap();
+
+    // Act
+    let (resumed, recovered) = local::open(fs.clone(), [9; 16], &memory, timeout)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    state.wal = (resumed, memory.clone()).try_into()?;
+    state.sequence = recovered.through;
+    let next = state.wal.selected.unwrap();
+    let old_epoch = state.begin_wal_epoch(epoch);
+    let foreign = open(&state, next.writer_epoch);
+    state.fs = fs;
+    state.begin_wal_epoch(next.writer_epoch)?;
+    let floor = state.sequence;
+    let mut actor = open(&state, next.writer_epoch)?;
+    let duplicate = open(&state, next.writer_epoch);
+    let second = submit_selected_group(&mut actor, &mut state, 2, b"second")?;
+    drop(actor);
+    device.power_loss_with(|_| 0);
+    let final_cut = local::recover_memtables(&device.fs(), initial.root.database, &memory)?;
+
+    // Assert
+    assert!(matches!(old_epoch, Err(MidgeError::Fenced(_))));
+    assert!(matches!(foreign, Err(MidgeError::Fenced(_))));
+    assert!(matches!(duplicate, Err(MidgeError::Fenced(_))));
+    assert_eq!(recovered.through, first);
+    assert_eq!(floor, recovered.root.sequence_limit);
+    assert!(second > floor);
+    assert!(next.segment_id > recovered.root.segment_limit);
+    assert_eq!(final_cut.through, second);
+    let rows = &final_cut.memtables[&0];
+    assert_eq!(rows.get_at_seq(b"first", first)?, Some(b"value".to_vec()));
+    assert_eq!(rows.get_at_seq(b"second", second)?, Some(b"value".to_vec()));
+    Ok(())
 }
 
 #[test]

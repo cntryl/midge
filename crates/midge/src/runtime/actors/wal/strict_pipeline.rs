@@ -146,16 +146,18 @@ impl WalActor {
         Self::sync_failure_boundary()?;
         let mut receipt = self.capture_sync_receipt(state);
         receipt.generation = Some(ticket.generation());
+        // On takeover the journal skips the predecessor's entire reservation.
+        // No sync by this process has occurred yet, so last_synced alone may
+        // still be zero. The selected prefix is the actual barrier boundary.
+        let previous = state.wal.selected.map_or_else(
+            || state.wal.frontiers.last_synced(),
+            |prefix| prefix.through,
+        );
         let expected = WalSyncPrefix {
             barrier_id: ticket.generation(),
             writer_epoch: self.current_epoch,
             segment_id: state.wal.open_segment(),
-            first_sequence: state
-                .wal
-                .frontiers
-                .last_synced()
-                .saturating_add(1)
-                .min(receipt.durable_sequence),
+            first_sequence: previous.saturating_add(1).min(receipt.durable_sequence),
             last_sequence: receipt.durable_sequence,
             end_offset: receipt.end_offset.ok_or_else(|| {
                 MidgeError::Internal("strict pipeline has no filesystem prefix".into())

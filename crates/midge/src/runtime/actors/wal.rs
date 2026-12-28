@@ -9,7 +9,7 @@
 //! - Managing pending requests waiting for cloud durability
 //!
 //! ARCHITECTURAL RULES:
-//! - ALWAYS uses `FsWalWriter` (never creates new backends)
+//! - Uses the recovery-owned journal or opens the ledger's active segment
 //! - Assigns global sequence numbers via `state.next_sequence()`
 //! - Tracks two durability frontiers for `CloudAsync` mode
 //! - Does NOT block event loop waiting for cloud
@@ -806,14 +806,25 @@ impl WalActor {
         storage_io_timeout: Duration,
     ) -> MidgeResult<Self> {
         let counters = cntryl_midge_core::telemetry::CounterSink::default();
-        let io = match state.wal.history.segment_files() {
-            None => WalIoState::Memory,
-            Some(fs) => {
-                let factory = FsWalFactoryIo::new(Arc::clone(&fs))
-                    .with_io_timeout(storage_io_timeout)
-                    .with_counters(counters.clone());
-                let writer = factory.open_segment(state.wal.open_segment())?;
-                WalIoState::Open { fs, writer }
+        let io = if let Some(writer) =
+            state
+                .wal
+                .take_local_writer(&state.fs, writer_epoch, storage_io_timeout)?
+        {
+            WalIoState::Open {
+                fs: state.fs.clone(),
+                writer,
+            }
+        } else {
+            match state.wal.history.segment_files() {
+                None => WalIoState::Memory,
+                Some(fs) => {
+                    let factory = FsWalFactoryIo::new(Arc::clone(&fs))
+                        .with_io_timeout(storage_io_timeout)
+                        .with_counters(counters.clone());
+                    let writer = factory.open_segment(state.wal.open_segment())?;
+                    WalIoState::Open { fs, writer }
+                }
             }
         };
 

@@ -23,6 +23,13 @@ pub struct LocalSelection {
 }
 
 impl LocalSelection {
+    /// The WAL and table readers must use the same filesystem instance,
+    /// including when the caller supplies an injected filesystem.
+    #[must_use]
+    pub fn belongs_to(&self, fs: &Arc<dyn Fs>) -> bool {
+        Arc::ptr_eq(&self.fs, fs)
+    }
+
     #[must_use]
     pub fn root(&self) -> &Root {
         &self.root

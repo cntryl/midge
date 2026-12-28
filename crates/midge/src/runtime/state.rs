@@ -23,6 +23,7 @@ mod accounting;
 mod flush;
 mod manifest;
 mod recovery;
+mod selected_wal;
 mod snapshots;
 mod unlogged;
 
@@ -285,6 +286,7 @@ pub struct WalState {
     /// Active prefix confirmed by the journal worker. A ledger-backed writer
     /// derives its segment from the ledger instead.
     pub(crate) selected: Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix>,
+    local_journal: Option<Box<selected_wal::LocalJournal>>,
     /// The segment ledger for ledger-backed and in-memory writers.
     pub(crate) history: crate::runtime::wal_history::WalHistory,
 }
@@ -297,6 +299,7 @@ impl WalState {
             frontiers: crate::runtime::frontiers::WalFrontiers::default(),
             appended_bytes: 0,
             selected: None,
+            local_journal: None,
             history,
         }
     }
@@ -1572,6 +1575,17 @@ impl RuntimeState {
         &mut self,
         epoch: u64,
     ) -> MidgeResult<Option<crate::runtime::wal_history::SealedSegment>> {
+        if let Some(prefix) = self.wal.selected {
+            // Local selection already sealed the old tail and reserved the
+            // next range under the new lease. Never start a second ledger.
+            self.wal.check_local_epoch(epoch)?;
+            if self.sequence > prefix.through {
+                return Err(MidgeError::Fenced("recovery exceeds journal floor".into()));
+            }
+            self.sequence = prefix.through;
+            self.wal.frontiers.advance_local_to(prefix.through);
+            return Ok(None);
+        }
         let last = cntryl_midge_durability::wal::sequence::opening_last(
             self.sequence,
             self.compaction_output_generation,

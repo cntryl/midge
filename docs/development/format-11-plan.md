@@ -106,8 +106,12 @@ The actor validates the selected epoch, segment, offset and sequence
 before advancing its frontier. It uses the journal's reservation for
 allocation and refills the local limit without selecting buffered bytes.
 The private cache needs a separate remote grant to extend its range.
-Actor tests inject this worker, commit on either side of a rotation,
-exhaust the first reservation and recover both groups after power loss.
+The WAL actor accepts the recovered local worker once, after checking its
+filesystem, prefix and epoch. It rejects a missing worker in a selected
+state. The first strict barrier after takeover starts above the previous
+reservation even when this process has never synced. Actor tests commit
+on either side of a rotation, exhaust the first reservation and recover
+both groups after power loss.
 Resident writes and spilled transactions use the selected journal. The
 [spill handoff](../../crates/durability/src/wal/spill.rs) bounds the
 resident rows and requires explicit completion. A disconnected source
