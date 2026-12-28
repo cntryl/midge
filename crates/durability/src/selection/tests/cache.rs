@@ -11,6 +11,7 @@ use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjec
 
 mod ddl;
 mod drain;
+mod release;
 mod reservation;
 mod resume;
 
