@@ -15,7 +15,7 @@ mod cloud;
 mod publication;
 const MANIFEST: [u8; 8] = *b"MDGEMF11";
 const INTENTS: [u8; 8] = *b"MDGEIN11";
-const LIMIT: usize = 64 * 1024 * 1024;
+use super::CONTROL_LIMIT as LIMIT;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Genesis {
@@ -254,6 +254,10 @@ impl Catalog {
             .names
             .iter()
             .find_map(|(&id, current)| (name == current).then_some(id))
+    }
+
+    pub(super) fn admits(&self, family: u32) -> bool {
+        self.live.names.contains_key(&family)
     }
 
     pub(super) fn needs_replay(&self, txn: Transaction) -> MidgeResult<bool> {

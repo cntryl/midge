@@ -14,6 +14,90 @@ fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>
 }
 
 #[test]
+fn should_replay_a_transaction_across_multiple_bounded_cloud_ranges() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let mut log = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let mut big = row(2);
+    big.value = Some(vec![47; 150_000].into());
+    log.append(batch(1, 2), [Ok([big.clone()]), Ok([row(3)])])
+        .unwrap();
+    let (bytes, prefix, _) = log.seal().unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let staged = plan.stage(&bytes, prefix, None, &deadline).unwrap();
+    writer.publish_wal([8; 16], &staged, &deadline).unwrap();
+    let start = store.trace().len();
+
+    // Act
+    let mut rows = vec![];
+    source
+        .replay(&deadline, |_, record| {
+            rows.push(record);
+            Ok(())
+        })
+        .unwrap();
+    let reads = store.trace()[start..]
+        .iter()
+        .filter(|(request, _)| {
+            request.operation == cntryl_midge_storage::object_store::Operation::RangeRead
+                && request.key.starts_with("db/wal/")
+        })
+        .count();
+
+    // Assert
+    assert_eq!(rows, [big, row(3)]);
+    assert!(
+        reads >= 6,
+        "each verification and replay pass needs at least three ranges"
+    );
+}
+
+#[test]
+fn should_exclude_a_late_upload_from_the_next_writer_epoch() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let (a, first, _) = segment(&root, 1, None, 1);
+    writer.release(&deadline).unwrap();
+    let mut next = source.acquire([8; 16], &deadline).unwrap();
+    next.reserve([9; 16], 16, 4, &deadline).unwrap();
+
+    // Act
+    let late = plan.stage(&a, first, None, &deadline).unwrap();
+    let stale = next.publish_wal([10; 16], &late, &deadline);
+    let selected = source.read(&deadline).unwrap();
+    let (b, second, _) = segment(&selected, 5, None, 17);
+    let fresh = next
+        .upload_plan()
+        .unwrap()
+        .stage(&b, second, None, &deadline)
+        .unwrap();
+    next.publish_wal([11; 16], &fresh, &deadline).unwrap();
+    let mut rows = vec![];
+    source
+        .replay(&deadline, |_, record| {
+            rows.push(record);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert!(matches!(stale, Err(MidgeError::Fenced(_))));
+    assert_eq!(selected.wal, None);
+    assert_eq!(rows, [row(18)]);
+}
+
+#[test]
 fn should_wait_for_the_missing_predecessor_when_uploads_finish_in_reverse_order() {
     // Arrange
     let store = SimulatedObjectStore::eager();

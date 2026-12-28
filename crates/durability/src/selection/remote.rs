@@ -14,7 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod handoff;
+mod uploads;
+use super::history::cloud as history;
+use super::wal::Link;
 pub use handoff::Handoff;
+pub use uploads::{StagedWal, UploadPlan};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
 const MAGIC: [u8; 8] = *b"MDGECL11";
@@ -121,6 +125,7 @@ pub struct ControlStore {
 struct Snapshot {
     root: Root,
     catalog: Catalog,
+    tip: Option<Link>,
 }
 
 pub struct Writer<'a> {
@@ -129,6 +134,9 @@ pub struct Writer<'a> {
     version: ObjectMetadata,
     selected: Root,
     catalog: Catalog,
+    tip: Option<Link>,
+    sequence_floor: u64,
+    segment_floor: u64,
     valid_until: Instant,
     fenced: bool,
 }
@@ -211,7 +219,8 @@ impl ControlStore {
             return Err(invalid("root writer exceeds selected ownership"));
         }
         let catalog = Catalog::read_cloud(&io, &root)?;
-        Ok((control, version, Snapshot { root, catalog }))
+        let tip = history::walk(&io, &root, &catalog, |_, _| Ok(()))?;
+        Ok((control, version, Snapshot { root, catalog, tip }))
     }
 
     /// # Errors
@@ -278,7 +287,11 @@ impl ControlStore {
         };
         self.install(
             control,
-            Snapshot { root, catalog },
+            Snapshot {
+                root,
+                catalog,
+                tip: None,
+            },
             &StoragePrecondition::IfAbsent,
             deadline,
         )
@@ -336,10 +349,22 @@ impl ControlStore {
     ) -> MidgeResult<Writer<'_>> {
         let valid_until = self.valid_until(current.expires)?;
         let version = self.compare(&current, condition, deadline)?;
+        let takeover = current.epoch != snapshot.root.epoch;
         let writer = Writer {
             store: self,
             current,
             version,
+            tip: snapshot.tip,
+            sequence_floor: if takeover {
+                snapshot.root.sequence_limit
+            } else {
+                0
+            },
+            segment_floor: if takeover {
+                snapshot.root.segment_limit
+            } else {
+                0
+            },
             selected: snapshot.root,
             catalog: snapshot.catalog,
             valid_until,
@@ -374,6 +399,7 @@ impl Writer<'_> {
         let value = edit(&mut catalog)?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
         catalog.stage_cloud_edit(&io, &self.catalog, &mut candidate)?;
+        history::check_extent(&io, &candidate)?;
         self.publish_verified(candidate, deadline)?;
         self.catalog = catalog;
         Ok(value)

@@ -226,12 +226,30 @@ impl<'a> BlockingCloud<'a> {
         key: &str,
         identity: ObjectMetadata,
     ) -> MidgeResult<Option<Vec<u8>>> {
+        self.get_identity_slice(key, 0..identity.size, identity)
+    }
+
+    /// Fetch one bounded slice of a pinned object within this operation's deadline.
+    ///
+    /// # Errors
+    /// Refuses an invalid extent or provider identity mismatch.
+    pub fn get_identity_slice(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+        identity: ObjectMetadata,
+    ) -> MidgeResult<Option<Vec<u8>>> {
+        if range.start >= range.end || range.end > identity.size {
+            return Err(MidgeError::InvalidArgument(
+                "invalid cloud object slice".into(),
+            ));
+        }
         let deadline = self.begin("range", key)?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.cloud.reads.read(
             &self.cloud.full_path(key),
             CloudReadOptions::default()
-                .with_range(0..identity.size, identity)
+                .with_range(range, identity)
                 .with_request_options(
                     CloudRequestOptions::default()
                         .with_deadline(deadline)

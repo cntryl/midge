@@ -3,16 +3,22 @@
 //! manifest and intent references. Listings play no part in recovery.
 
 use super::{
-    invalid, read, segment_path, Fs, FsError, FsPath, Identity, MidgeError, MidgeResult, ReadFs,
-    Root,
+    invalid,
+    local::{new_file, read, segment_path},
+    namespace::Namespace,
+    Identity, Root,
 };
 use crate::selection::{
     wal::{self, Link, Summary, Transaction},
     wire, Kind, Prefix, Reference, MAX_CONTROL_BYTES, MAX_ROOT_BYTES,
 };
 use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{stream::FileReader, Durability};
+use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
 use serde::{Deserialize, Serialize};
+
+pub(super) mod cloud;
 
 const MAGIC: [u8; 8] = *b"MDGEWH11";
 const MAX_PAGES: u8 = 14;
@@ -26,6 +32,7 @@ pub fn history_path(id: Identity) -> FsPath {
 struct Sealed {
     end: u64,
     summary: Summary,
+    version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,15 +61,24 @@ impl Page {
             .map_err(FsError::into_midge)?;
         reference.verify(&bytes, None)?;
         let page: Self = wire::decode(MAGIC, &bytes)?;
-        if page.database != root.database
-            || page.id != reference.id
-            || page.entries.is_empty()
-            || !(1..=MAX_PAGES).contains(&page.depth)
-            || (page.depth == 1) != page.previous.is_none()
+        page.validate(root, reference)?;
+        Ok(page)
+    }
+
+    fn validate(&self, root: &Root, reference: &Reference) -> MidgeResult<()> {
+        if self.database != root.database
+            || self.id != reference.id
+            || self.entries.is_empty()
+            || !(1..=MAX_PAGES).contains(&self.depth)
+            || (self.depth == 1) != self.previous.is_none()
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.version.is_some() != root.active.is_none())
         {
             return Err(invalid("WAL history page identity or depth"));
         }
-        Ok(page)
+        Ok(())
     }
 
     fn append(mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
@@ -99,7 +115,14 @@ pub(super) fn extend(
         },
     };
     page.id = id;
-    let bytes = page.append(Sealed { end, summary }, root.wal.clone())?;
+    let bytes = page.append(
+        Sealed {
+            end,
+            summary,
+            version: None,
+        },
+        root.wal.clone(),
+    )?;
     let reference = store_page(fs, id, bytes)?;
     let mut candidate = root.clone();
     candidate.wal = Some(reference.clone());
@@ -109,7 +132,7 @@ pub(super) fn extend(
 
 fn store_page(fs: &dyn Fs, id: Identity, bytes: Vec<u8>) -> MidgeResult<Reference> {
     let reference = Reference::from_bytes(Kind::WalHistory, id, &bytes, None);
-    let mut file = super::journal::new_file(fs, &history_path(id))?;
+    let mut file = new_file(fs, &history_path(id))?;
     file.write_at(0, bytes.into())
         .map_err(FsError::into_midge)?;
     file.sync(Durability::Durable)
@@ -138,6 +161,13 @@ pub(super) fn check_boundary(
 }
 
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
+    load_pages(root, |reference| Page::read(fs, root, reference))
+}
+
+fn load_pages(
+    root: &Root,
+    mut load: impl FnMut(&Reference) -> MidgeResult<Page>,
+) -> MidgeResult<Vec<Page>> {
     let mut pages = Vec::<Page>::new();
     let mut next = root.wal.clone();
     let mut extent = root.manifest.length + root.intents.length;
@@ -146,7 +176,7 @@ fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
             return Err(invalid("WAL history exceeds recovery budget"));
         }
         extent += reference.length;
-        let mut page = Page::read(fs, root, &reference)?;
+        let mut page = load(&reference)?;
         if pages
             .last()
             .is_some_and(|newer| newer.depth != page.depth + 1)
@@ -284,7 +314,7 @@ pub fn replay(
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Root> {
     let root = read(fs, database)?;
-    if !super::Namespace::read_local(fs)?.is_some_and(|n| n.matches_local(database, false)) {
+    if !Namespace::read_local(fs)?.is_some_and(|n| n.matches_local(database, false)) {
         return Err(invalid("wrong journal namespace"));
     }
     let catalog = super::Catalog::read(fs, &root)?;

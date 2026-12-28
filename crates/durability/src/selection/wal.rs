@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 mod reader;
 mod records;
 mod writer;
-pub(super) use reader::scan;
+pub(super) use reader::{scan, scan_stream};
 pub use reader::{RawRecord, SalvageReport};
 pub use writer::SegmentWriter;
 
@@ -168,6 +168,20 @@ pub(super) fn initial_prefix(root: &Root) -> MidgeResult<Prefix> {
         end: bytes.len() as u64,
         digest: super::digest(&bytes),
     })
+}
+
+pub(super) fn check_writer(
+    root: &Root,
+    segment: u64,
+    previous: Option<Link>,
+    bytes: &[u8],
+) -> MidgeResult<()> {
+    let mut header = Vec::new();
+    crate::wal::frame::append_frame(&mut header, &Header::new(root, segment, previous).encode())?;
+    if !bytes.starts_with(&header) {
+        return Err(invalid("upload belongs to a different WAL writer"));
+    }
+    Ok(())
 }
 
 impl Progress {

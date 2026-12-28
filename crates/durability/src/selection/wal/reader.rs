@@ -79,13 +79,12 @@ impl<R: Read> Frames<'_, R> {
     }
 }
 
-fn open<'a, R: Read + Seek>(
+fn open<'a, R: Read>(
     source: &'a mut R,
     root: &Root,
     prefix: Prefix,
     previous: Option<Link>,
 ) -> MidgeResult<Frames<'a, R>> {
-    source.rewind().map_err(MidgeError::Io)?;
     let mut frames = Frames {
         source,
         remaining: prefix.end,
@@ -96,6 +95,17 @@ fn open<'a, R: Read + Seek>(
 }
 
 pub(in crate::selection) fn scan<R: Read + Seek>(
+    source: &mut R,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    source.rewind().map_err(MidgeError::Io)?;
+    scan_stream(source, root, prefix, previous, visit)
+}
+
+pub(in crate::selection) fn scan_stream<R: Read>(
     source: &mut R,
     root: &Root,
     prefix: Prefix,
@@ -129,6 +139,7 @@ impl Root {
     ) -> MidgeResult<SalvageReport> {
         self.validate()?;
         let selected = self.active.ok_or_else(|| invalid("no active WAL"))?;
+        source.rewind().map_err(MidgeError::Io)?;
         let mut frames = open(source, self, selected, previous)?;
         let mut progress = Progress::new(previous, self.sequence_limit);
         let (verified, damage) = loop {

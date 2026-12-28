@@ -1,0 +1,181 @@
+//! A sealed segment is immutable. The head of its history page chain is
+//! the only membership proof. A completed upload by itself is invisible.
+use super::{
+    invalid, load_pages, wal, Kind, Link, MidgeResult, Page, Prefix, Reference, Root, Sealed,
+    Summary, Transaction, TxnBatchRecord, MAGIC, MAX_ROOT_BYTES,
+};
+use crate::selection::{objects, Catalog};
+use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
+use std::io::{self, BufReader, Read};
+
+const WINDOW: usize = 64 * 1024;
+
+pub(in crate::selection) fn key(prefix: Prefix) -> String {
+    format!("wal/{:020}-{}", prefix.segment, hex::encode(prefix.digest))
+}
+
+struct RemoteSegment<'a, 'b> {
+    cloud: &'a BlockingCloud<'b>,
+    key: String,
+    identity: ObjectMetadata,
+    offset: u64,
+}
+
+impl Read for RemoteSegment<'_, '_> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let count = dst.len().min(WINDOW) as u64;
+        let end = self.offset.saturating_add(count).min(self.identity.size);
+        if end == self.offset {
+            return Ok(0);
+        }
+        let bytes = self
+            .cloud
+            .get_identity_slice(&self.key, self.offset..end, self.identity.clone())
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("selected segment disappeared"))?;
+        if bytes.len() as u64 != end - self.offset {
+            return Err(io::Error::other("invalid segment slice length"));
+        }
+        dst[..bytes.len()].copy_from_slice(&bytes);
+        self.offset = end;
+        Ok(bytes.len())
+    }
+}
+
+fn read_page(io: &BlockingCloud<'_>, root: &Root, reference: &Reference) -> MidgeResult<Page> {
+    reference.validate(Kind::WalHistory, true)?;
+    if reference.length > MAX_ROOT_BYTES as u64 {
+        return Err(invalid("remote WAL history extent"));
+    }
+    let page: Page = objects::load(io, reference, MAGIC)?;
+    page.validate(root, reference)?;
+    Ok(page)
+}
+
+pub(in crate::selection) fn identity(
+    io: &BlockingCloud<'_>,
+    prefix: Prefix,
+) -> MidgeResult<ObjectMetadata> {
+    let head = io
+        .range_identity(&key(prefix))?
+        .ok_or_else(|| invalid("missing sealed WAL"))?;
+    if head.size != prefix.end || prefix.end == 0 {
+        return Err(invalid("changed sealed WAL length"));
+    }
+    Ok(head)
+}
+
+fn scan(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+    head: ObjectMetadata,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    let source = RemoteSegment {
+        cloud: io,
+        key: key(prefix),
+        identity: head,
+        offset: 0,
+    };
+    wal::scan_stream(
+        &mut BufReader::with_capacity(WINDOW, source),
+        root,
+        prefix,
+        previous,
+        visit,
+    )
+}
+
+pub(in crate::selection) fn verify_upload(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+    floor: u64,
+) -> MidgeResult<(Summary, String)> {
+    let head = identity(io, prefix)?;
+    let version = objects::version(&head)?;
+    let summary = scan(io, root, prefix, previous, head, |txn, _| {
+        if txn.begin <= floor {
+            return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
+        }
+        Ok(())
+    })?;
+    Ok((summary, version))
+}
+
+pub(in crate::selection) fn extend(
+    io: &BlockingCloud<'_>,
+    candidate: &mut Root,
+    prefix: Prefix,
+    summary: Summary,
+    version: String,
+) -> MidgeResult<()> {
+    if objects::version(&identity(io, prefix)?)? != version {
+        return Err(invalid("staged WAL changed before publication"));
+    }
+    let id = candidate.publication;
+    let mut page = match &candidate.wal {
+        Some(old) => read_page(io, candidate, old)?,
+        None => Page {
+            database: candidate.database,
+            id,
+            depth: 1,
+            previous: None,
+            entries: vec![],
+        },
+    };
+    page.id = id;
+    let entry = Sealed {
+        end: prefix.end,
+        summary,
+        version: Some(version),
+    };
+    let bytes = page.append(entry, candidate.wal.clone())?;
+    candidate.wal = Some(objects::store(io, Kind::WalHistory, id, &bytes)?);
+    candidate.validate()?;
+    check_extent(io, candidate)
+}
+
+pub(in crate::selection) fn check_extent(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<()> {
+    load_pages(root, |reference| read_page(io, root, reference)).map(drop)
+}
+
+pub(in crate::selection) fn walk(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    catalog: &Catalog,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Option<Link>> {
+    let pages = load_pages(root, |reference| read_page(io, root, reference))?;
+    let mut previous = (root.retired != 0).then_some(Link {
+        segment: root.retired,
+        digest: root.anchor,
+        last_sequence: root.anchor_sequence,
+    });
+    for entry in pages.iter().flat_map(|page| &page.entries) {
+        let link = entry.summary.link;
+        let prefix = Prefix {
+            segment: link.segment,
+            digest: link.digest,
+            end: entry.end,
+        };
+        let head = identity(io, prefix)?;
+        if entry.version.as_ref() != Some(&objects::version(&head)?) {
+            return Err(invalid("changed sealed WAL version"));
+        }
+        let actual = scan(io, root, prefix, previous, head, |txn, row| {
+            if catalog.needs_replay(txn)? {
+                visit(txn, row)?;
+            }
+            Ok(())
+        })?;
+        if actual != entry.summary {
+            return Err(invalid("selected cloud WAL family maxima or link"));
+        }
+        previous = Some(link);
+    }
+    Ok(previous)
+}

@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 
 mod catalog;
+mod history;
 pub use catalog::{Catalog, Genesis};
 pub mod local;
 pub mod namespace;
+mod objects;
 pub mod remote;
 pub mod table;
 pub mod wal;
@@ -20,7 +22,8 @@ const STAGED_ROOT: &str = "ROOT.tmp";
 pub(crate) const RESERVED_NAMES: [&str; 3] = [namespace::NAMESPACE, ROOT, STAGED_ROOT];
 
 pub const MAX_ROOT_BYTES: usize = 64 * 1024;
-const MAX_CONTROL_BYTES: u64 = 64 * 1024 * 1024;
+const CONTROL_LIMIT: usize = 64 * 1024 * 1024;
+const MAX_CONTROL_BYTES: u64 = CONTROL_LIMIT as u64;
 pub type Identity = [u8; 16];
 pub type Fingerprint = [u8; 32];
 
