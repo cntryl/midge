@@ -113,11 +113,6 @@ pub struct Engine {
     /// `None` when the root, or a simulated cloud's store, is not a host
     /// directory.
     backup_source: Option<PathBuf>,
-    /// Latest committed sequence observed by the engine.
-    ///
-    /// Sequence numbers are allocated inside the runtime (at WAL append time) and
-    /// returned via `RuntimeResponse::WalAppended { sequence, .. }`.
-    sequence: Arc<std::sync::atomic::AtomicU64>,
     /// Next snapshot ID counter (local only, not related to sequence numbers)
     next_snapshot_id: std::sync::atomic::AtomicU64,
     lease_state: LeaseState,
@@ -429,11 +424,12 @@ impl Engine {
         // so an obsolete SST cannot be deleted in the capture/register window.
         // GC only try-locks it, because this thread may wait on the event loop
         // (a snapshot-cache miss) while holding the guard.
-        // Any snapshot captured below starts at or after the committed
-        // sequence read here, so it is a safe floor for the compaction horizon.
-        let _snapshot_acquisition = self
-            .runtime_handle
-            .begin_snapshot_acquisition(self.sequence.load(std::sync::atomic::Ordering::SeqCst));
+        // The runtime publishes family sources before releasing the applied
+        // sequence. Use that cut for the whole acquisition, including a miss.
+        let floor = self.runtime_handle.snapshot_cache.applied_sequence();
+        let _snapshot_acquisition = self.runtime_handle.begin_snapshot_acquisition(floor);
+        #[cfg(test)]
+        tests::snapshot_publication::pause_caller();
 
         if !self
             .runtime_handle
@@ -447,7 +443,7 @@ impl Engine {
         }
 
         let (start_sequence, read_snapshot) =
-            self.acquire_transaction_snapshot(cf_id, is_read_only)?;
+            self.acquire_transaction_snapshot(cf_id, is_read_only, floor)?;
 
         // A shared shard lock finds the existing coordinator; only the first
         // transaction on a family takes the exclusive one to insert it.
@@ -487,7 +483,6 @@ impl Engine {
         Ok(api::Transaction::new(api::TransactionInit {
             runtime_handle: self.runtime_handle.clone(),
             coordinator,
-            sequence_publisher: Arc::clone(&self.sequence),
             id: txn_id,
             cf_id,
             mode,
@@ -505,13 +500,13 @@ impl Engine {
         &self,
         cf_id: ColumnFamilyId,
         is_read_only: bool,
+        floor: u64,
     ) -> MidgeResult<(u64, Arc<crate::runtime::ReadSnapshot>)> {
-        let committed_sequence = self.sequence.load(std::sync::atomic::Ordering::SeqCst);
         if let Some((cached_sequence, snapshot)) = self
             .runtime_handle
             .snapshot_cache
             .load_family(cf_id)
-            .filter(|(sequence, _)| *sequence >= committed_sequence)
+            .filter(|(sequence, _)| *sequence >= floor)
         {
             if is_read_only {
                 self.runtime_handle
@@ -536,7 +531,14 @@ impl Engine {
                 start_sequence,
                 snapshot: Some(snapshot),
                 ..
-            } => Ok((start_sequence, snapshot)),
+            } if start_sequence >= floor => Ok((start_sequence, snapshot)),
+            RuntimeResponse::BeginTransactionResult {
+                start_sequence,
+                snapshot: Some(_),
+                ..
+            } => Err(MidgeError::Internal(format!(
+                "runtime snapshot {start_sequence} precedes acquisition floor {floor}"
+            ))),
             RuntimeResponse::BeginTransactionResult { snapshot: None, .. } => Err(
                 MidgeError::InvalidArgument(format!("column family {cf_id} does not exist")),
             ),

@@ -5,7 +5,9 @@
 //! edit. The pending operation survives that provider work. Settlement may
 //! release only its own gate; a stale result cannot release another owner.
 
-use crate::runtime::event_loop::coordination::{ManifestPublicationGate, ManifestPublicationOwner};
+use crate::runtime::event_loop::coordination::{
+    ManifestPublicationGate, ManifestPublicationOwner, PublicationTurn,
+};
 
 /// Holds at most one in-flight publication together with its gate owner.
 #[derive(Debug)]
@@ -52,6 +54,15 @@ impl<P> PublicationSlot<P> {
 
     pub(in crate::runtime::event_loop) fn get_mut(&mut self) -> Option<&mut P> {
         self.pending.as_mut().map(|(_, pending)| pending)
+    }
+
+    /// Use the identity recorded when the slot was installed. A worker
+    /// completion can prove it belongs to this slot but cannot choose its owner.
+    pub(in crate::runtime::event_loop) fn resume(
+        &self,
+        gate: &mut ManifestPublicationGate,
+    ) -> Option<PublicationTurn> {
+        self.pending.as_ref().map(|(owner, _)| gate.resume(owner))
     }
 
     /// Settle the in-flight publication and release its owner's local turn

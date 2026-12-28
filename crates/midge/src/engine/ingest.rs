@@ -42,13 +42,11 @@ impl IngestCoordinator {
         if submission.ops.is_empty() && submission.assertions.is_empty() {
             return Ok(0);
         }
-        self.check_write_stall(runtime)?;
-        let expected_op_count = submission.ops.len();
-        self.send_apply_transaction(
+        self.submit(
             runtime,
-            submission,
+            submission.ops.len(),
             collect_submit_timing,
-            Some(expected_op_count),
+            |request_id| runtime.send_apply_transaction_and_wait(request_id, submission),
         )
     }
 
@@ -61,16 +59,11 @@ impl IngestCoordinator {
         if submission.source.is_empty() && submission.assertions.is_empty() {
             return Ok(0);
         }
-        self.check_write_stall(runtime)?;
-        let expected_op_count = submission.source.len();
-        let request_id = next_request_id()?;
-        let started_at = submit_timing_phase_start(collect_submit_timing);
-        let response = runtime.send_spilled_transaction_and_wait(request_id, submission);
-        record_submit_runtime_apply(started_at);
-        Self::decode_apply_transaction_response(
-            response?,
-            Some(expected_op_count),
-            &self.stall_flag,
+        self.submit(
+            runtime,
+            submission.source.len(),
+            collect_submit_timing,
+            |request_id| runtime.send_spilled_transaction_and_wait(request_id, submission),
         )
     }
 
@@ -82,39 +75,30 @@ impl IngestCoordinator {
         Ok(())
     }
 
-    fn send_apply_transaction(
+    fn submit(
         &self,
         runtime: &RuntimeHandle,
-        submission: TransactionSubmission,
+        expected_op_count: usize,
         collect_submit_timing: bool,
-        expected_op_count: Option<usize>,
+        send: impl FnOnce(u64) -> MidgeResult<RuntimeResponse>,
     ) -> MidgeResult<u64> {
+        self.check_write_stall(runtime)?;
         let request_id = next_request_id()?;
         let started_at = submit_timing_phase_start(collect_submit_timing);
-        let response = runtime.send_apply_transaction_and_wait(request_id, submission);
+        let response = send(request_id);
         record_submit_runtime_apply(started_at);
-        Self::decode_apply_transaction_response(response?, expected_op_count, &self.stall_flag)
-    }
-
-    fn decode_apply_transaction_response(
-        response: RuntimeResponse,
-        expected_op_count: Option<usize>,
-        stall_flag: &AtomicBool,
-    ) -> MidgeResult<u64> {
-        match response {
+        match response? {
             RuntimeResponse::TransactionApplied {
                 last_sequence,
                 op_count,
                 write_stall_hint,
                 ..
             } => {
-                stall_flag.store(write_stall_hint, Ordering::Release);
-                if let Some(expected) = expected_op_count {
-                    if op_count != expected {
-                        return Err(MidgeError::Internal(format!(
-                            "Batch op count mismatch: expected {expected}, got {op_count}"
-                        )));
-                    }
+                self.stall_flag.store(write_stall_hint, Ordering::Release);
+                if op_count != expected_op_count {
+                    return Err(MidgeError::Internal(format!(
+                        "Batch op count mismatch: expected {expected_op_count}, got {op_count}"
+                    )));
                 }
                 Ok(last_sequence)
             }

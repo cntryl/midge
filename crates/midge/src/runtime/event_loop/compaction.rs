@@ -1557,15 +1557,19 @@ impl CompactionCoordinator {
         ) {
             return;
         }
-        let owner = Self::publication_owner(&pending.token);
-        if !event_loop.publication.publication_gate.is_owned_by(&owner)
-            && !event_loop.publication.publication_gate.try_acquire(owner)
+        let publication = &mut event_loop.publication;
+        match publication
+            .compaction_publication
+            .resume(&mut publication.publication_gate)
         {
-            event_loop
-                .publication
-                .deferred_compaction_result
-                .get_or_insert(completion);
-            return;
+            Some(super::coordination::PublicationTurn::Deferred) => {
+                publication
+                    .deferred_compaction_result
+                    .get_or_insert(completion);
+                return;
+            }
+            None => return,
+            Some(_) => {}
         }
         event_loop.actors.compaction_publish_actor.finish_task();
         let result = if event_loop.awaits_column_family_change() {

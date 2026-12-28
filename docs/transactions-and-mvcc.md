@@ -168,10 +168,16 @@ A transaction with only assertions and no writes commits without allocating a se
 
 ### How snapshots are created
 
-Every `begin_tx` call does a single wait-free `ArcSwap::load()` on the `SnapshotCache`. The cache holds the most recently published `PublishedSnapshot`, which contains:
+The runtime publishes each affected family snapshot before advancing the
+applied sequence in `SnapshotCache`. A returning commit caller does not
+publish a second sequence. `begin_tx` uses the applied sequence as its
+acquisition floor and holds the registry's shared guard through pin
+registration. Compaction observes that floor until the snapshot is pinned.
 
-- `sequence: u64` — the sequence at the time of the last publish.
-- A `HashMap<cf_id, CfSnapshotData>` mapping each column family to its `ReadSnapshot`.
+The cache holds a snapshot slot per family. A reader can use a newer
+published slot or ask the runtime for a snapshot on a miss. Both paths
+must return a sequence at or above the acquisition floor. GC defers if it
+cannot acquire the exclusive guard during capture.
 
 A `ReadSnapshot` holds:
 - `Arc<SkipListMemtable>` — reference-counted pointer to the active memtable.

@@ -808,7 +808,6 @@ fn should_flush_but_not_hard_stall_when_active_memtable_exceeds_flush_threshold(
     // Assert
     assert_eq!(state.needs_flush(), Some(0));
     assert!(!state.should_hard_stall_writes(0));
-    assert!(!state.should_stall_writes(0));
     assert!(!state.has_any_hard_write_stall());
 }
 

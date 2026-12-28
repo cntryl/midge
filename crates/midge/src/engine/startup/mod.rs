@@ -72,6 +72,7 @@ struct RuntimeRecoveryMaterialization {
 }
 
 struct StartedRuntime {
+    max_replayable_txn_bytes: Option<usize>,
     memory: crate::runtime::memory::EngineMemory,
     #[cfg(feature = "internal-testing")]
     metadata_accounting: cntryl_midge_durability::metadata::accounting::MetricsHandle,

@@ -1135,12 +1135,20 @@ fn should_not_reuse_flush_sst_name_when_crash_follows_remote_upload() {
 fn replay_bounded_options(path: &std::path::Path) -> OpenOptions {
     // 16 MiB budget: the transaction pool is ~1.6 MiB and cloud replay
     // accepts at most 1 MiB per transaction.
-    OpenOptions::cloud_simulated(path, "bucket", "replay-bounded")
+    replay_bounded_builder(OpenOptions::cloud_simulated(
+        path,
+        "bucket",
+        "replay-bounded",
+    ))
+    .build()
+    .expect("replay-bounded options")
+}
+
+fn replay_bounded_builder(builder: crate::OpenOptionsBuilder) -> crate::OpenOptionsBuilder {
+    builder
         .memory_budget(crate::MemoryBudget::Bytes(16 * 1024 * 1024))
         .local_storage_budget(64 * 1024 * 1024)
         .background_compaction(false)
-        .build()
-        .expect("replay-bounded options")
 }
 
 fn incompressible(len: usize) -> Vec<u8> {
@@ -1151,6 +1159,68 @@ fn commit_one(engine: &Engine, key: &[u8], value: Vec<u8>) -> crate::MidgeResult
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
     tx.commit(crate::WriteOptions::cloud_strict())
+}
+
+#[test]
+fn should_replay_only_admitted_writes_when_cloud_topologies_share_the_same_limit(
+) -> crate::MidgeResult<()> {
+    use cntryl_midge_storage::simulation::SimulatedObjectStore;
+
+    for provider in [false, true] {
+        for spilled in [false, true] {
+            // Arrange
+            let dir = tempfile::tempdir()?;
+            let builder = if provider {
+                let store = SimulatedObjectStore::eager();
+                OpenOptions::cloud(
+                    dir.path(),
+                    crate::CloudStorageLocation::new(
+                        crate::CloudProviderConfig::aws_s3_static(
+                            "bucket",
+                            "us-east-1",
+                            "access",
+                            "secret",
+                        ),
+                        "replay-bounded/",
+                    ),
+                )
+                .object_store_for_testing(std::sync::Arc::new(store.process()))
+            } else {
+                OpenOptions::cloud_simulated(dir.path(), "bucket", "replay-bounded")
+            };
+            let mut builder = replay_bounded_builder(builder);
+            if spilled {
+                builder = builder.transaction_memory_pool_size(8 * 1024);
+            }
+            let options = builder.build()?;
+            let limit = super::StartupWalReplay::writer_max_txn_bytes(&options);
+            let accepted = incompressible(limit / 2 - 4096);
+            let mut engine = Engine::open(options.clone())?;
+
+            // Act
+            commit_one(&engine, b"accepted", accepted.clone())?;
+            let before = engine.metrics().get_runtime_metrics()?;
+            let refused = commit_one(&engine, b"refused", incompressible(limit + 1));
+            let after = engine.metrics().get_runtime_metrics()?;
+            engine.shutdown(Duration::from_secs(30))?;
+            let reopened = Engine::open(options)?;
+            let reader = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+
+            // Assert
+            assert!(
+                matches!(refused, Err(crate::MidgeError::ResourceLimit(_))),
+                "{refused:?}"
+            );
+            assert_eq!(after.current_sequence, before.current_sequence);
+            assert_eq!(after.wal_append_count, before.wal_append_count);
+            assert_eq!(
+                reader.get(b"accepted")?.as_deref(),
+                Some(accepted.as_slice())
+            );
+            assert!(reader.get(b"refused")?.is_none());
+        }
+    }
+    Ok(())
 }
 
 #[test]

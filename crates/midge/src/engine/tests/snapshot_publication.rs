@@ -1,5 +1,186 @@
 use super::*;
 
+type Pause = (
+    crossbeam::channel::Sender<()>,
+    crossbeam::channel::Receiver<()>,
+);
+
+thread_local! {
+    static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the armed caller stops. Other writers, readers and the event loop
+/// continue through their normal paths.
+pub(in crate::engine) fn pause_caller() {
+    if let Some((entered, resume)) = PAUSE.take() {
+        entered.send(()).expect("signal paused caller");
+        resume
+            .recv_timeout(Duration::from_secs(10))
+            .expect("resume paused caller");
+    }
+}
+
+fn while_paused<T: Send>(action: impl FnOnce() -> T + Send, during: impl FnOnce()) -> T {
+    let (entered, reached) = crossbeam::channel::bounded(1);
+    let (resume, released) = crossbeam::channel::bounded(1);
+    std::thread::scope(|scope| {
+        let caller = scope.spawn(move || {
+            PAUSE.replace(Some((entered, released)));
+            action()
+        });
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("caller reached boundary");
+        during();
+        resume.send(()).expect("release caller");
+        caller.join().expect("join caller")
+    })
+}
+
+#[test]
+fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_order(
+) -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let cf_id = engine.create_column_family("ordered")?.id();
+    let mut earlier = engine.begin_tx(cf_id, TransactionMode::ReadWrite)?;
+    earlier.put(b"a".to_vec(), b"first".to_vec(), None)?;
+    let mut later = engine.begin_tx(cf_id, TransactionMode::ReadWrite)?;
+    later.put(b"b".to_vec(), b"second".to_vec(), None)?;
+    let mut latest = 0;
+
+    // Act: the runtime has applied A, but B returns first.
+    let first = while_paused(
+        || earlier.commit_with_sequence(WriteOptions::buffered()),
+        || {
+            latest = later
+                .commit_with_sequence(WriteOptions::buffered())
+                .expect("later commit");
+        },
+    )?;
+    assert!(latest > first);
+    let pins = &engine.runtime_handle.snapshot_pins;
+    assert_eq!(pins.oldest_sequence(), None);
+    let reader = while_paused(
+        || engine.begin_tx(cf_id, TransactionMode::ReadOnly),
+        || {
+            assert_eq!(pins.oldest_sequence(), Some(latest));
+            assert_eq!(pins.try_reclamation_horizon(latest), None);
+        },
+    )?;
+
+    // Assert
+    assert_eq!(reader.get(b"a")?.as_deref(), Some(b"first".as_slice()));
+    assert_eq!(reader.get(b"b")?.as_deref(), Some(b"second".as_slice()));
+    assert_eq!(pins.oldest_sequence(), Some(latest));
+    assert_eq!(
+        reader.commit_with_sequence(WriteOptions::buffered())?,
+        latest
+    );
+    assert_eq!(pins.oldest_sequence(), None);
+    assert_eq!(pins.try_reclamation_horizon(latest), Some(latest));
+    Ok(())
+}
+
+#[test]
+fn should_report_unknown_outcome_when_shutdown_blocks_cloud_confirmation_after_apply(
+) -> MidgeResult<()> {
+    for spilled in [false, true] {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let mut options =
+            OpenOptions::cloud_simulated(directory.path(), "confirmation", "database")
+                .background_compaction(false);
+        if spilled {
+            options = options.transaction_memory_pool_size(8 * 1024);
+        }
+        let options = options.build()?;
+        let mut engine = Engine::open(options.clone())?;
+        let value = vec![7; 16 * 1024];
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        tx.put(b"k".to_vec(), value.clone(), None)?;
+        let has_run = std::fs::read_dir(directory.path().join("txn")).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
+            })
+        });
+        assert_eq!(has_run, spilled);
+
+        // Act: close submission after the applied value is visible but before
+        // the caller can request its cloud barrier.
+        let result = while_paused(
+            || tx.commit_with_sequence(WriteOptions::cloud_strict()),
+            || {
+                let reader = engine.begin_tx(0, TransactionMode::ReadOnly).expect("read");
+                assert_eq!(reader.get(b"k").unwrap().as_deref(), Some(value.as_slice()));
+                drop(reader);
+                engine.runtime_handle.lifecycle.begin_shutdown();
+            },
+        );
+
+        // Assert
+        assert!(
+            matches!(&result, Err(MidgeError::OutcomeUnknown(message))
+            if message.contains("applied")),
+            "{result:?}"
+        );
+        engine.shutdown(Duration::from_secs(10))?;
+        let reopened = Engine::open(options)?;
+        let reader = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+        assert_eq!(reader.get(b"k")?.as_deref(), Some(value.as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let options = OpenOptions::local(directory.path())
+        .background_compaction(false)
+        .build()?;
+    let mut writer = Engine::open(options.clone())?;
+    let cf_id = writer.create_column_family("recovered")?.id();
+    let mut tx = writer.begin_tx(cf_id, TransactionMode::ReadWrite)?;
+    tx.put(b"key".to_vec(), b"recovered".to_vec(), None)?;
+    let sequence = tx.commit_with_sequence(WriteOptions::sync())?;
+    writer.shutdown(Duration::from_secs(10))?;
+    let engine = Engine::open(options)?;
+    let handle = &engine.runtime_handle;
+    let before = handle.diagnostics.snapshot();
+    handle.snapshot_cache.retain_families(|id| id != cf_id);
+
+    // Act
+    let reader = while_paused(
+        || engine.begin_tx(cf_id, TransactionMode::ReadOnly),
+        || assert_eq!(handle.snapshot_pins.oldest_sequence(), Some(sequence)),
+    )?;
+
+    // Assert
+    assert_eq!(
+        handle
+            .diagnostics
+            .snapshot()
+            .read_only_snapshot_cache_misses,
+        before.read_only_snapshot_cache_misses + 1
+    );
+    assert_eq!(
+        reader.get(b"key")?.as_deref(),
+        Some(b"recovered".as_slice())
+    );
+    assert_eq!(
+        reader.commit_with_sequence(WriteOptions::buffered())?,
+        sequence
+    );
+    assert_eq!(handle.snapshot_pins.oldest_sequence(), None);
+    Ok(())
+}
+
 struct ReaderStopGuard(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for ReaderStopGuard {

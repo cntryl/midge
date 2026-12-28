@@ -108,8 +108,10 @@ use crate::runtime::actors::compaction::publication::{
 use crate::runtime::actors::flush::FlushWorkerResult;
 
 struct RecoveredCloudWalConfig {
-    remote_segments: BTreeMap<u64, crate::runtime::RecoveredCloudWalSegment>,
-    local_segments: BTreeMap<u64, crate::runtime::RecoveredCloudWalSegment>,
+    // Obligations need only the segment ID and last sequence. The catalog
+    // proves remote identity, and upload validates the local segment header.
+    remote_segments: BTreeMap<u64, u64>,
+    local_segments: BTreeMap<u64, u64>,
     /// Recovery sealed the tail at open: start the uploads it owes then,
     /// as far as the upload queue admits (#843).
     upload_at_open: bool,
@@ -123,7 +125,11 @@ impl RecoveredCloudWalConfig {
         config: &super::RuntimeConfig,
         sealed_tail: Option<crate::runtime::wal_history::SealedSegment>,
     ) -> Self {
-        let mut recovered = Self::from(config);
+        let mut recovered = Self {
+            remote_segments: config.recovered_cloud_wal_segments.clone(),
+            local_segments: config.recovered_local_wal_segments.clone(),
+            upload_at_open: false,
+        };
         if config.wal_durability_policy
             != cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
         {
@@ -131,45 +137,11 @@ impl RecoveredCloudWalConfig {
         }
         if let Some(sealed) = sealed_tail {
             recovered.upload_at_open = true;
-            recovered.local_segments.insert(
-                sealed.id,
-                crate::runtime::RecoveredCloudWalSegment {
-                    max_sequence: sealed.facts.link.last_seq,
-                    writer_epoch: sealed.epoch,
-                },
-            );
+            recovered
+                .local_segments
+                .insert(sealed.id, sealed.facts.link.last_seq);
         }
         recovered
-    }
-}
-
-impl From<&super::RuntimeConfig> for RecoveredCloudWalConfig {
-    fn from(config: &super::RuntimeConfig) -> Self {
-        let with_epochs = |segments: &BTreeMap<u64, u64>, epochs: &BTreeMap<u64, u64>| {
-            segments
-                .iter()
-                .map(|(segment_id, max_sequence)| {
-                    (
-                        *segment_id,
-                        crate::runtime::RecoveredCloudWalSegment {
-                            max_sequence: *max_sequence,
-                            writer_epoch: epochs.get(segment_id).copied().unwrap_or_default(),
-                        },
-                    )
-                })
-                .collect()
-        };
-        Self {
-            remote_segments: with_epochs(
-                &config.recovered_cloud_wal_segments,
-                &config.recovered_cloud_wal_segment_epochs,
-            ),
-            local_segments: with_epochs(
-                &config.recovered_local_wal_segments,
-                &config.recovered_local_wal_segment_epochs,
-            ),
-            upload_at_open: false,
-        }
     }
 }
 
@@ -717,24 +689,22 @@ impl EventLoop {
             })?;
 
         let mut recovered_segments = remote_segments.clone();
-        for (&segment_id, &segment) in local_segments {
+        for (&segment_id, &max_sequence) in local_segments {
             check_startup_scope(startup_scope, "recovered cloud WAL identities")?;
-            if let Some(remote_segment) = recovered_segments.insert(segment_id, segment) {
+            if let Some(remote_max) = recovered_segments.insert(segment_id, max_sequence) {
                 return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(format!(
-                    "WAL segment {segment_id} is both remote and local-only during recovery: remote max {}, local max {}",
-                    remote_segment.max_sequence,
-                    segment.max_sequence
+                    "WAL segment {segment_id} is both remote and local-only during recovery: remote max {remote_max}, local max {max_sequence}"
                 )));
             }
         }
-        for (&segment_id, segment) in &recovered_segments {
+        for (&segment_id, &max_sequence) in &recovered_segments {
             check_startup_scope(startup_scope, "recovered cloud WAL obligations")?;
             self.pipeline
                 .durability
-                .record_cloud_segment_inflight(segment_id, segment.max_sequence);
+                .record_cloud_segment_inflight(segment_id, max_sequence);
             self.pipeline.wal_transition.register_recovered(
                 segment_id,
-                segment.max_sequence,
+                max_sequence,
                 remote_segments.contains_key(&segment_id),
             );
         }
@@ -761,12 +731,12 @@ impl EventLoop {
             self.retire_cloud_local_wal(segment_id, coordination::LocalRetirement::CLOUD_DURABLE)?;
         }
 
-        for (&segment_id, segment) in local_segments {
+        for (&segment_id, &max_sequence) in local_segments {
             check_startup_scope(startup_scope, "recovered cloud WAL upload backlog")?;
             self.actors
                 .cloud_coordinator
                 .cloud_wal
-                .queue_sealed(segment_id, segment.max_sequence);
+                .queue_sealed(segment_id, max_sequence);
         }
         if config.upload_at_open {
             // The open fails rather than serve without the writer authority

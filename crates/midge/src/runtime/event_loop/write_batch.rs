@@ -12,6 +12,7 @@ use crate::runtime::transaction_spill::TransactionMemoryCharge;
 use cntryl_midge_core::common::MidgeError;
 use crossbeam::channel::{Receiver, TryRecvError};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 const EXPLICIT_TRANSACTION_COALESCE_TARGET: usize = 8;
@@ -64,68 +65,63 @@ impl EventLoop {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> bool {
-        self.state.should_stall_writes(cf_id)
-            || !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
-            || self.cloud_storage_stalls_writes()
+        self.visit_write_pressure(cf_id, |_| ControlFlow::Break(()))
+            .is_break()
     }
 
-    fn cloud_capacity_stalled(&self, storage: &cntryl_midge_storage::HybridStorage) -> bool {
-        storage.write_capacity_stalled(|| {
-            (!self.wal_group_in_flight()).then(|| {
-                self.actors
-                    .wal_actor
-                    .reclaimable_cloud_wal_bytes(&self.state)
-            })
-        })
-    }
-
-    fn cloud_storage_stalls_writes(&self) -> bool {
-        self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .is_some_and(|storage| {
-                self.cloud_capacity_stalled(storage)
-                    || storage.is_wal_upload_stalled(self.actors.cloud_coordinator.held_uploads())
-            })
+    fn visit_write_pressure(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        mut visit: impl FnMut(u8) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        use crate::runtime::write_admission::{
+            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_UPLOAD_STALLED,
+        };
+        self.state.visit_write_pressure(cf_id, &mut visit)?;
+        let cloud = &self.actors.cloud_coordinator;
+        if !cloud.cloud_wal.backlog().is_empty() {
+            visit(PRESSURE_CLOUD_PENDING)?;
+        }
+        if let Some(storage) = &cloud.hybrid_storage {
+            if storage.write_capacity_stalled(|| {
+                (!self.wal_group_in_flight()).then(|| {
+                    self.actors
+                        .wal_actor
+                        .reclaimable_cloud_wal_bytes(&self.state)
+                })
+            }) {
+                visit(PRESSURE_CLOUD_CAPACITY)?;
+            }
+            if storage.is_wal_upload_stalled(cloud.held_uploads()) {
+                visit(PRESSURE_UPLOAD_STALLED)?;
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     pub(super) fn write_pressure_mask(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> u8 {
-        use crate::diagnostics::{
-            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
-            PRESSURE_MEMORY, PRESSURE_RUNTIME, PRESSURE_UPLOAD_STALLED,
-        };
         let mut mask = 0;
-        if self.state.write_pressure.admission.hard_pending_limit() {
-            mask |= PRESSURE_COMPACTION_DEBT;
-        }
-        if self.state.write_stalled() {
-            mask |= PRESSURE_RUNTIME;
-        }
-        if self.state.l0_write_slot_unavailable(cf_id) {
-            mask |= PRESSURE_L0;
-        }
-        if self.state.is_immutable_memtable_queue_full(cf_id)
-            || self.state.is_total_memtable_hard_limit_exceeded()
-        {
-            mask |= PRESSURE_MEMORY;
-        }
-        let cloud = &self.actors.cloud_coordinator;
-        if !cloud.cloud_wal.backlog().is_empty() {
-            mask |= PRESSURE_CLOUD_PENDING;
-        }
-        if let Some(storage) = &cloud.hybrid_storage {
-            if self.cloud_capacity_stalled(storage) {
-                mask |= PRESSURE_CLOUD_CAPACITY;
-            }
-            if storage.is_wal_upload_stalled(cloud.held_uploads()) {
-                mask |= PRESSURE_UPLOAD_STALLED;
-            }
-        }
+        let _ = self.visit_write_pressure(cf_id, |cause| {
+            mask |= cause;
+            ControlFlow::Continue(())
+        });
         mask
+    }
+
+    /// A spill may have to wait for a family hold before its resource checks.
+    /// Check authority first, before inspecting the staged source.
+    pub(super) fn check_transaction_authority(&self) -> Result<(), MidgeError> {
+        self.check_lease_health()?;
+        self.check_cloud_wal_admission().inspect_err(|error| {
+            if matches!(error, MidgeError::WriteStall(_)) {
+                self.state.diagnostics.record_write_admission_rejection(
+                    crate::diagnostics::WriteAdmissionRejection::CloudWal,
+                );
+            }
+        })
     }
 
     pub(super) fn ensure_l0_write_admission(
@@ -741,7 +737,7 @@ impl EventLoop {
 
         let request_id = request.request_id;
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
-        if let Err(error) = self.admit_drained_transaction(&touched_cfs) {
+        if let Err(error) = self.admit_transaction(&touched_cfs) {
             return PrepareOutcome::Error { request_id, error };
         }
         match self.prepare_coalesced_cloud_memtables(
@@ -785,14 +781,13 @@ impl EventLoop {
         }
     }
 
-    /// Admission for writes that bypass dispatch: the lease can be lost while
-    /// a drain is running, so each write re-checks the fence before L0.
-    fn admit_drained_transaction(
+    /// Dispatch and drain share the same checks. A drained write must still
+    /// recheck authority because the lease can lapse while the batch forms.
+    pub(super) fn admit_transaction(
         &self,
         touched_cfs: &[cntryl_midge_core::types::ColumnFamilyId],
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        self.check_lease_health()?;
-        self.check_cloud_wal_admission()?;
+        self.check_transaction_authority()?;
         self.ensure_l0_write_admission(touched_cfs)
     }
 
@@ -818,7 +813,7 @@ impl EventLoop {
         let request_id = request.request_id;
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
         if let Err(error) = self
-            .admit_drained_transaction(&touched_cfs)
+            .admit_transaction(&touched_cfs)
             .and_then(|()| self.prepare_cloud_transaction_memtables(&request.ops))
         {
             self.finish_drained_write(request_id, Err(error));

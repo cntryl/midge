@@ -6,12 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecoveredCloudWalSegment {
-    pub max_sequence: u64,
-    pub writer_epoch: u64,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct CloudWalSealPolicy {
     pub min_segment_bytes: usize,
@@ -120,16 +114,10 @@ pub struct RuntimeConfig {
         BTreeMap<u64, cntryl_midge_durability::wal::cloud_catalog::CatalogEntry>,
     pub(crate) recovered_cloud_wal_anchor_sequence: u64,
     pub recovered_cloud_wal_segments: BTreeMap<u64, u64>,
-    /// Writer epochs paired with `recovered_cloud_wal_segments` by segment id.
-    /// Kept crate-private so the existing public runtime configuration remains
-    /// source-compatible while engine startup retains recovery fencing proof.
-    pub(crate) recovered_cloud_wal_segment_epochs: BTreeMap<u64, u64>,
     /// Locally recovered sealed WAL segments that were not present in remote
     /// storage and must resume upload before later segments advance the cloud
     /// durability frontier.
     pub(crate) recovered_local_wal_segments: BTreeMap<u64, u64>,
-    /// Writer epochs paired with `recovered_local_wal_segments` by segment id.
-    pub(crate) recovered_local_wal_segment_epochs: BTreeMap<u64, u64>,
     pub compression_policy: cntryl_midge_core::codec::CompressionPolicy,
     pub block_cache_size: usize,
     pub block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType,
@@ -189,9 +177,7 @@ impl Default for RuntimeConfig {
             recovered_cloud_wal_entries: BTreeMap::new(),
             recovered_cloud_wal_anchor_sequence: 0,
             recovered_cloud_wal_segments: BTreeMap::new(),
-            recovered_cloud_wal_segment_epochs: BTreeMap::new(),
             recovered_local_wal_segments: BTreeMap::new(),
-            recovered_local_wal_segment_epochs: BTreeMap::new(),
             compression_policy: cntryl_midge_core::codec::CompressionPolicy::default(),
             block_cache_size: 128 * 1024 * 1024,
             block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType::Lru,

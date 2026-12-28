@@ -729,39 +729,10 @@ fn should_fail_every_held_request_when_shutdown_drain_restores_deferred_work() {
 }
 
 #[test]
-fn should_retain_writer_epochs_in_recovered_cloud_wal_runtime_config() {
-    // Arrange
-    let config = crate::runtime::RuntimeConfig {
-        recovered_cloud_wal_segments: [(1, 60)].into_iter().collect(),
-        recovered_cloud_wal_segment_epochs: [(1, 7)].into_iter().collect(),
-        recovered_local_wal_segments: [(2, 100)].into_iter().collect(),
-        recovered_local_wal_segment_epochs: [(2, 8)].into_iter().collect(),
-        ..crate::runtime::RuntimeConfig::default()
-    };
-
-    // Act
-    let recovered = RecoveredCloudWalConfig::from(&config);
-
-    // Assert
-    assert_eq!(
-        recovered.remote_segments.get(&1),
-        Some(&crate::runtime::RecoveredCloudWalSegment {
-            max_sequence: 60,
-            writer_epoch: 7,
-        })
-    );
-    assert_eq!(
-        recovered.local_segments.get(&2),
-        Some(&crate::runtime::RecoveredCloudWalSegment {
-            max_sequence: 100,
-            writer_epoch: 8,
-        })
-    );
-}
-
-#[test]
 fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_acknowledged(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
+    use cntryl_midge_durability::wal::cloud_catalog::{WalPublicationCatalog, OBJECT_KEY};
+
     // Arrange
     let db_path = unique_test_db_path("midge_recovered_cloud_wal_gap");
     let wal_dir = db_path.join("wal");
@@ -773,7 +744,8 @@ fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_ackn
         cntryl_midge_durability::wal::format::ChainLink::GENESIS,
         &[1],
     );
-    let (local_bytes, _, _) = sealed_cloud_recovery_segment_for_test(2, 1, remote_link, &[2, 3]);
+    let (local_bytes, _, local_entry) =
+        sealed_cloud_recovery_segment_for_test(2, 1, remote_link, &[2, 3]);
     let local_segment = wal_dir.join(cntryl_midge_durability::wal::segment_file_name(2));
     std::fs::write(&local_segment, &local_bytes).expect("write recovered local WAL segment");
     let wal: Arc<dyn cntryl_midge_core::io::Fs> =
@@ -803,15 +775,16 @@ fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_ackn
             &cntryl_midge_core::common::OperationDeadline::unbounded(),
         )
         .map_err(cntryl_midge_core::common::MidgeError::from)?;
+    // A successor resumes the upload under its own fence, but the segment
+    // identity comes from the previous writer's sealed bytes.
+    cloud_persistence.fence_cloud_wal_catalog(2)?;
     let config = crate::runtime::RuntimeConfig {
         wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
         hybrid_storage: Some(Arc::clone(&hybrid_storage)),
         recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
         recovered_cloud_wal_segments: [(1, 1)].into_iter().collect(),
-        recovered_cloud_wal_segment_epochs: [(1, 1)].into_iter().collect(),
         recovered_local_wal_segments: [(2, 3)].into_iter().collect(),
-        recovered_local_wal_segment_epochs: [(2, 1)].into_iter().collect(),
-        writer_epoch: 1,
+        writer_epoch: 2,
         ..crate::runtime::RuntimeConfig::default()
     };
     let router = Arc::new(ResponseRouter::new());
@@ -846,22 +819,26 @@ fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_ackn
         Some(2)
     );
 
-    let remote_segment = db_path
-        .join("cloud_store")
-        .join(cntryl_midge_durability::wal::segment_object_key(2, 1));
-    std::fs::create_dir_all(remote_segment.parent().expect("remote WAL parent"))
-        .expect("create remote WAL directory");
-    // The upload publishes the sealed local segment's bytes.
-    std::fs::write(
-        remote_segment,
-        std::fs::read(&local_segment).expect("read the sealed local segment"),
-    )
-    .expect("publish resumed WAL segment");
-    event_loop.handle_storage_event(cntryl_midge_storage::StorageEvent::CloudAck {
-        segment_id: 2,
-        max_sequence: 3,
-    });
+    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while event_loop.state.wal.frontiers.cloud_durable() < 3 {
+        assert!(Instant::now() < deadline, "resumed upload did not publish");
+        event_loop.tick_hybrid_storage();
+        event_loop.drain_hybrid_storage_events();
+        std::thread::yield_now();
+    }
     assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 3);
+    assert_eq!(
+        std::fs::read(cloud_root.join(local_entry.object_key()))?,
+        local_bytes
+    );
+    assert!(!cloud_root
+        .join(cntryl_midge_durability::wal::segment_object_key(2, 2))
+        .exists());
+    let catalog = WalPublicationCatalog::decode(&std::fs::read(cloud_root.join(OBJECT_KEY))?)
+        .map_err(|error| cntryl_midge_core::common::MidgeError::Corruption(error.to_string()))?;
+    assert_eq!(catalog.fencing_epoch(), 2);
+    assert_eq!(catalog.entries().last(), Some(&local_entry));
     Ok(())
 }
 
@@ -2774,7 +2751,6 @@ fn should_remove_validated_local_copy_when_remote_recovery_segment_is_initially_
         hybrid_storage: Some(hybrid_storage),
         recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
         recovered_cloud_wal_segments: std::collections::BTreeMap::from([(1, 1)]),
-        recovered_cloud_wal_segment_epochs: [(1, 1)].into_iter().collect(),
         writer_epoch: 1,
         ..crate::runtime::RuntimeConfig::default()
     };

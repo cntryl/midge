@@ -73,6 +73,14 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
             result: Err(MidgeError::Internal("earlier job failed".into())),
         },
     );
+    CompactionCoordinator::handle_publication_completion(
+        &mut event_loop,
+        CompactionPublishCompletion {
+            token: token.clone(),
+            phase: CompactionPublishPhase::ManifestPublished,
+            result: Ok(()),
+        },
+    );
 
     // Assert
     assert_eq!(

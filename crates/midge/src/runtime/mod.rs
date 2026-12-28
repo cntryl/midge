@@ -54,7 +54,6 @@ pub use read_snapshot::ReadSnapshot;
 pub use cntryl_midge_core::types::ConflictPolicy;
 pub use state::RuntimeState;
 
-pub(crate) use config::RecoveredCloudWalSegment;
 pub use config::RuntimeConfig;
 pub(crate) use config::{CloudRuntimePolicy, CloudWalSealPolicy, RuntimeRetryPolicy};
 pub use handle::RuntimeHandle;

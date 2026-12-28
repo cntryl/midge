@@ -94,14 +94,6 @@ pub(crate) enum WriteAdmissionRejection {
     HintUnknown,
 }
 
-pub(crate) const PRESSURE_RUNTIME: u8 = 1;
-pub(crate) const PRESSURE_L0: u8 = 2;
-pub(crate) const PRESSURE_MEMORY: u8 = 4;
-pub(crate) const PRESSURE_CLOUD_PENDING: u8 = 8;
-pub(crate) const PRESSURE_UPLOAD_STALLED: u8 = 16;
-pub(crate) const PRESSURE_COMPACTION_DEBT: u8 = 32;
-pub(crate) const PRESSURE_CLOUD_CAPACITY: u8 = 64;
-
 /// Read-path counters owned by one runtime.
 ///
 /// A runtime owns its cache and snapshot state, so the counters must follow
@@ -299,6 +291,10 @@ impl RuntimeDiagnostics {
     pub(crate) fn record_write_admission_rejection(&self, _: WriteAdmissionRejection) {}
 
     pub(crate) fn record_ingest_hint_pressure(&self, mask: u8) {
+        use crate::runtime::write_admission::{
+            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
+            PRESSURE_MEMORY, PRESSURE_RUNTIME, PRESSURE_UPLOAD_STALLED,
+        };
         self.record_write_admission_rejection(WriteAdmissionRejection::IngestHint);
         if mask == 0 {
             self.record_write_admission_rejection(WriteAdmissionRejection::HintUnknown);

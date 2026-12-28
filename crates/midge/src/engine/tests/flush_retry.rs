@@ -399,7 +399,6 @@ fn fixture_engine(
         cloud_mode: true,
         simulated_cloud_mode: true,
         backup_source: Some(directory.to_path_buf()),
-        sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         next_snapshot_id: std::sync::atomic::AtomicU64::new(1),
         lease_state,
         ingest_coordinators,
