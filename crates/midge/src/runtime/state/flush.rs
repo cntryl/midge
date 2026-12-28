@@ -5,6 +5,7 @@ use super::{
     ImmutableFlushPhase, RuntimeState, SkipListMemtable, INITIAL_FLUSH_RETRY_BACKOFF,
     LOCAL_EVENTUAL_FLUSH_TRIGGER_MULTIPLE, MAX_FLUSH_RETRY_BACKOFF,
 };
+use std::ops::ControlFlow;
 
 impl RuntimeState {
     #[cfg(test)]
@@ -476,19 +477,35 @@ impl RuntimeState {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> bool {
+        self.visit_write_pressure(cf_id, &mut |_| ControlFlow::Break(()))
+            .is_break()
+    }
+
+    /// Visit the active blockers for one family, allowing a hint to return
+    /// before expensive checks once the first blocker is known.
+    pub(crate) fn visit_write_pressure(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        visit: &mut impl FnMut(u8) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        use crate::runtime::write_admission::{
+            PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY, PRESSURE_RUNTIME,
+        };
         if self.write_pressure.admission.hard_pending_limit() {
-            return true;
+            visit(PRESSURE_COMPACTION_DEBT)?;
         }
         if self.write_pressure.stalled {
-            return true;
+            visit(PRESSURE_RUNTIME)?;
         }
         if self.l0_write_slot_unavailable(cf_id) {
-            return true;
+            visit(PRESSURE_L0)?;
         }
-        if self.is_immutable_memtable_queue_full(cf_id) {
-            return true;
+        if self.is_immutable_memtable_queue_full(cf_id)
+            || self.is_total_memtable_hard_limit_exceeded()
+        {
+            visit(PRESSURE_MEMORY)?;
         }
-        self.is_total_memtable_hard_limit_exceeded()
+        ControlFlow::Continue(())
     }
 
     pub fn has_any_hard_write_stall(&self) -> bool {
@@ -527,11 +544,6 @@ impl RuntimeState {
             return Some(StallReason::Compaction);
         }
         self.write_pressure.stalled.then_some(StallReason::Cloud)
-    }
-
-    /// Compatibility wrapper for write-admission callsites.
-    pub fn should_stall_writes(&self, cf_id: cntryl_midge_core::types::ColumnFamilyId) -> bool {
-        self.should_hard_stall_writes(cf_id)
     }
 
     #[cfg(test)]

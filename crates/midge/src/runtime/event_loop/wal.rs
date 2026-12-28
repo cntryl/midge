@@ -126,10 +126,6 @@ impl WalCoordinator {
         if let Some(response_tx) = response_tx {
             event_loop.register_inline_response(request_id, response_tx);
         }
-        if !Self::accept_write(event_loop, request_id) {
-            return HandleOutcome::Continue;
-        }
-
         let prepared = Self::prepare_spilled_transaction(event_loop, request);
         let (request, touched_cfs) = match prepared {
             Ok(Some(prepared)) => prepared,
@@ -223,6 +219,7 @@ impl WalCoordinator {
             Vec<cntryl_midge_core::types::ColumnFamilyId>,
         )>,
     > {
+        event_loop.check_transaction_authority()?;
         let touched_cfs = request.source.touched_cf_ids()?;
         let Some(request) = event_loop.wait_for_spilled_family_hold(request, &touched_cfs) else {
             return Ok(None);
@@ -252,13 +249,9 @@ impl WalCoordinator {
         let request_id = request.request_id;
         let touched_cfs = EventLoop::transaction_cf_ids(&request.ops);
 
-        if !Self::accept_write(event_loop, request_id) {
-            return HandleOutcome::Continue;
-        }
-
         // Admission first: memtable preparation reserves flush headroom and
         // may freeze memtables, which a rejected write must not trigger.
-        if let Err(error) = event_loop.ensure_l0_write_admission(&touched_cfs) {
+        if let Err(error) = event_loop.admit_transaction(&touched_cfs) {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }
@@ -364,10 +357,7 @@ impl WalCoordinator {
             ttl_seconds,
             insert_only,
         } = request;
-        if !Self::accept_write(event_loop, request_id) {
-            return HandleOutcome::Continue;
-        }
-        if let Err(error) = event_loop.ensure_l0_write_admission(&[cf_id]) {
+        if let Err(error) = event_loop.admit_transaction(&[cf_id]) {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }
@@ -414,10 +404,7 @@ impl WalCoordinator {
         end_key: Vec<u8>,
         durability_policy: Option<DurabilityPolicy>,
     ) -> HandleOutcome {
-        if !Self::accept_write(event_loop, request_id) {
-            return HandleOutcome::Continue;
-        }
-        if let Err(error) = event_loop.ensure_l0_write_admission(&[cf_id]) {
+        if let Err(error) = event_loop.admit_transaction(&[cf_id]) {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }
@@ -641,26 +628,6 @@ impl WalCoordinator {
             );
         }
         HandleOutcome::Continue
-    }
-
-    fn accept_write(event_loop: &mut EventLoop, request_id: u64) -> bool {
-        if let Err(error) = event_loop.check_lease_health() {
-            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-            return false;
-        }
-        if let Err(error) = event_loop.check_cloud_wal_admission() {
-            if matches!(error, cntryl_midge_core::common::MidgeError::WriteStall(_)) {
-                event_loop
-                    .state
-                    .diagnostics
-                    .record_write_admission_rejection(
-                        crate::diagnostics::WriteAdmissionRejection::CloudWal,
-                    );
-            }
-            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-            return false;
-        }
-        true
     }
 
     #[cfg(test)]

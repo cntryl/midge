@@ -678,11 +678,7 @@ impl RuntimeHandle {
                 .map(super::transaction_spill::op_cf_id),
             &deadline,
         )?;
-        let submission_guard = self.lifecycle.begin_submission()?;
         let has_writes = !submission.ops.is_empty();
-        let response_rx =
-            self.router
-                .register_with_deadline(request_id, "ApplyTransaction", started, deadline);
         #[cfg(feature = "otel")]
         let caller_span = submission.ops.first().map_or_else(
             cntryl_midge_core::telemetry::CallerSpan::default,
@@ -694,7 +690,7 @@ impl RuntimeHandle {
         );
         #[cfg(not(feature = "otel"))]
         let caller_span = cntryl_midge_core::telemetry::CallerSpan::default();
-        if let Err(error) = self.msg_tx.try_send(RuntimeMsg::ApplyTransaction {
+        let message = RuntimeMsg::ApplyTransaction {
             request_id,
             ops: submission.ops,
             charge: submission.charge,
@@ -704,19 +700,8 @@ impl RuntimeHandle {
             conflict_policy: submission.conflict_policy,
             response_tx: None,
             caller_span,
-        }) {
-            self.router.cancel(request_id);
-            return Err(self.map_submission_error(error));
-        }
-        drop(submission_guard);
-
-        self.receive_routed_response(
-            &response_rx,
-            "ApplyTransaction",
-            request_id,
-            deadline.remaining(),
-            has_writes,
-        )
+        };
+        self.submit_transaction(message, started, deadline, has_writes)
     }
 
     pub(crate) fn send_spilled_transaction_and_wait(
@@ -729,15 +714,8 @@ impl RuntimeHandle {
         if self.write_admission.enabled() {
             self.slow_write_admission(submission.source.touched_cf_ids()?, &deadline)?;
         }
-        let submission_guard = self.lifecycle.begin_submission()?;
         let has_writes = !submission.source.is_empty();
-        let response_rx = self.router.register_with_deadline(
-            request_id,
-            "ApplySpilledTransaction",
-            started,
-            deadline,
-        );
-        if let Err(error) = self.msg_tx.try_send(RuntimeMsg::ApplySpilledTransaction {
+        let message = RuntimeMsg::ApplySpilledTransaction {
             request_id,
             source: submission.source,
             assertions: submission.assertions,
@@ -746,7 +724,28 @@ impl RuntimeHandle {
             conflict_policy: submission.conflict_policy,
             response_tx: None,
             caller_span: submission.caller_span,
-        }) {
+        };
+        self.submit_transaction(message, started, deadline, has_writes)
+    }
+
+    /// A refused submission has no effects. Once the queue accepts it, the
+    /// runtime owns completion even if the caller's response deadline expires.
+    fn submit_transaction(
+        &self,
+        message: RuntimeMsg,
+        started: std::time::Instant,
+        deadline: OperationDeadline,
+        has_writes: bool,
+    ) -> MidgeResult<RuntimeResponse> {
+        let request_id = message.request_id().ok_or_else(|| {
+            MidgeError::Internal("transaction submission missing request ID".into())
+        })?;
+        let kind = message.kind_name();
+        let submission_guard = self.lifecycle.begin_submission()?;
+        let response_rx = self
+            .router
+            .register_with_deadline(request_id, kind, started, deadline);
+        if let Err(error) = self.msg_tx.try_send(message) {
             self.router.cancel(request_id);
             return Err(self.map_submission_error(error));
         }
@@ -754,7 +753,7 @@ impl RuntimeHandle {
 
         self.receive_routed_response(
             &response_rx,
-            "ApplySpilledTransaction",
+            kind,
             request_id,
             deadline.remaining(),
             has_writes,
@@ -908,7 +907,7 @@ impl RuntimeHandle {
 }
 
 fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8) -> MidgeError {
-    use crate::diagnostics::{
+    use crate::runtime::write_admission::{
         PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
         PRESSURE_MEMORY, PRESSURE_UPLOAD_STALLED,
     };

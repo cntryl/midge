@@ -6,6 +6,16 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+// A preflight reports every active cause. The hot-path hint may stop at the
+// first one. Keep the bits with the admission policy, independent of telemetry.
+pub(crate) const PRESSURE_RUNTIME: u8 = 1;
+pub(crate) const PRESSURE_L0: u8 = 2;
+pub(crate) const PRESSURE_MEMORY: u8 = 4;
+pub(crate) const PRESSURE_CLOUD_PENDING: u8 = 8;
+pub(crate) const PRESSURE_UPLOAD_STALLED: u8 = 16;
+pub(crate) const PRESSURE_COMPACTION_DEBT: u8 = 32;
+pub(crate) const PRESSURE_CLOUD_CAPACITY: u8 = 64;
+
 #[derive(Default)]
 pub(crate) struct WriteAdmission {
     config: OnceLock<WriteBackpressureConfig>,

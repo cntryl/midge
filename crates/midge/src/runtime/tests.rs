@@ -980,7 +980,8 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    let mask = crate::diagnostics::PRESSURE_MEMORY | crate::diagnostics::PRESSURE_CLOUD_PENDING;
+    let mask = crate::runtime::write_admission::PRESSURE_MEMORY
+        | crate::runtime::write_admission::PRESSURE_CLOUD_PENDING;
 
     // Act
     let rejected = thread::scope(|scope| {

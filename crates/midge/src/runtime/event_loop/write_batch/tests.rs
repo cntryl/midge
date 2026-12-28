@@ -29,6 +29,13 @@ impl EventLoopFixture {
     }
 
     fn with_policy(policy: DurabilityPolicy) -> MidgeResult<Self> {
+        Self::with_config(RuntimeConfig {
+            wal_durability_policy: policy,
+            ..RuntimeConfig::default()
+        })
+    }
+
+    fn with_config(config: RuntimeConfig) -> MidgeResult<Self> {
         let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
         let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
         let router = Arc::new(ResponseRouter::new());
@@ -36,10 +43,7 @@ impl EventLoopFixture {
             state,
             false,
             Arc::clone(&router),
-            RuntimeConfig {
-                wal_durability_policy: policy,
-                ..RuntimeConfig::default()
-            },
+            config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
 
@@ -2398,8 +2402,11 @@ fn should_report_stall_hint_for_transaction_actual_column_family() -> MidgeResul
         .push(Arc::new(
             cntryl_midge_table::memtable::SkipListMemtable::new(),
         ));
-    assert!(!fixture.event_loop.state.should_stall_writes(0));
-    assert!(fixture.event_loop.state.should_stall_writes(secondary_cf));
+    assert!(!fixture.event_loop.state.should_hard_stall_writes(0));
+    assert!(fixture
+        .event_loop
+        .state
+        .should_hard_stall_writes(secondary_cf));
     let response_rx = fixture.register(901);
     let (_tx, empty_rx) = crossbeam::channel::unbounded();
 
@@ -2445,16 +2452,68 @@ fn should_scope_stall_pressure_to_the_probed_column_family() -> MidgeResult<()> 
     }));
     let full = fixture.register(905);
     let clear = fixture.register(906);
+    let waiter = fixture.register(907);
+    let resident = fixture.register(908);
+    let drained = fixture.register(909);
+    let spilled = fixture.register(910);
+    let el = &mut fixture.event_loop;
+    let before = el.state.sequence;
+    let appends = el.actors.wal_actor.append_calls();
+    let (_tx, rx) = crossbeam::channel::unbounded();
+    let op = put_op(cf_id, b"blocked", b"value");
+    let mut writes = crate::runtime::transaction_spill::TransactionWriteSet::new(
+        Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(0)),
+        &el.state.fs,
+        false,
+        910,
+    );
+    writes.push(op.clone())?;
+    assert!(writes.has_spills());
 
     // Act
-    fixture.event_loop.handle_check_write_stall(905, cf_id);
-    fixture.event_loop.handle_check_write_stall(906, 0);
+    el.handle_check_write_stall(905, cf_id);
+    el.handle_check_write_stall(906, 0);
+    el.handle_wait_for_write_stall_clear(907, cf_id);
+    el.wake_write_stall_waiters();
+    el.handle_runtime_msg(
+        txn_msg(908, vec![op.clone()], Some(DurabilityPolicy::Batched)),
+        &rx,
+    );
+    el.apply_transaction_with_coalescing(
+        &rx,
+        txn_request(909, vec![op], Some(DurabilityPolicy::Batched)),
+        1,
+    );
+    el.handle_runtime_msg(
+        RuntimeMsg::ApplySpilledTransaction {
+            request_id: 910,
+            source: writes.take_source(),
+            assertions: Vec::new(),
+            durability_policy: Some(DurabilityPolicy::Batched),
+            start_sequence: before,
+            conflict_policy: ConflictPolicy::LastWriteWins,
+            response_tx: None,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+        },
+        &rx,
+    );
 
     // Assert
+    assert!(el.write_stall_hint_for_cfs(&[cf_id]));
+    assert!(!el.write_stall_hint_for_cfs(&[0]));
+    assert!(waiter.is_empty());
+    for (response, id) in [(&resident, 908), (&drained, 909), (&spilled, 910)] {
+        expect_error(response, id, |error| {
+            matches!(error, MidgeError::WriteStall(message)
+            if message.contains("L0 slot"))
+        });
+    }
+    assert_eq!(el.state.sequence, before);
+    assert_eq!(el.actors.wal_actor.append_calls(), appends);
     assert!(matches!(
         recv_response(&full),
         RuntimeResponse::WriteStallStatus {
-            pressure_mask: crate::diagnostics::PRESSURE_L0,
+            pressure_mask: crate::runtime::write_admission::PRESSURE_L0,
             ..
         }
     ));
@@ -2465,7 +2524,74 @@ fn should_scope_stall_pressure_to_the_probed_column_family() -> MidgeResult<()> 
             ..
         }
     ));
+    el.state
+        .manifest
+        .test_mut()
+        .files
+        .retain(|file| file.cf_id != cf_id);
+    el.wake_write_stall_waiters();
+    assert!(matches!(
+        recv_response(&waiter),
+        RuntimeResponse::Ok { request_id: 907 }
+    ));
     Ok(())
+}
+
+#[test]
+fn should_keep_waiters_blocked_when_global_debt_clears_before_pinned_memory() -> MidgeResult<()> {
+    use crate::runtime::write_admission::{PRESSURE_COMPACTION_DEBT, PRESSURE_MEMORY};
+
+    // Arrange
+    let mut fixture = EventLoopFixture::with_config(RuntimeConfig {
+        wal_durability_policy: DurabilityPolicy::Batched,
+        write_backpressure: crate::WriteBackpressureConfig {
+            pending_compaction_hard_limit: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    let waiter = fixture.register(911);
+    let probe = fixture.register(912);
+    let el = &mut fixture.event_loop;
+    let other = el.state.create_cf("other".to_string())?;
+    let admission = Arc::clone(&el.state.write_pressure.admission);
+    admission.update_manifest(1);
+    el.state.limits.memtable_flush_threshold = 1024;
+    let retired = Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new());
+    retired.put_with_seq(b"pinned".to_vec(), vec![0; 2048], 1, None)?;
+    let reader = Arc::clone(&retired);
+    el.state.charge_retired_memtable(&retired);
+    drop(retired);
+    let before = el.state.sequence;
+    let appends = el.actors.wal_actor.append_calls();
+
+    // Act
+    el.handle_check_write_stall(912, other);
+    el.handle_wait_for_write_stall_clear(911, other);
+    let debt = el.admit_transaction(&[0]);
+    admission.update_manifest(0);
+    el.wake_write_stall_waiters();
+    let memory = el.admit_transaction(&[other]);
+
+    // Assert
+    let RuntimeResponse::WriteStallStatus { pressure_mask, .. } = recv_response(&probe) else {
+        panic!("expected pressure status");
+    };
+    assert_eq!(pressure_mask, PRESSURE_COMPACTION_DEBT | PRESSURE_MEMORY);
+    assert!(matches!(debt, Err(MidgeError::WriteStall(message)) if message.contains("debt")));
+    assert!(matches!(memory, Err(MidgeError::WriteStall(message)) if message.contains("retired")));
+    assert!(el.write_stall_hint_for_cfs(&[0]));
+    assert!(waiter.is_empty());
+    assert_eq!(el.state.sequence, before);
+    assert_eq!(el.actors.wal_actor.append_calls(), appends);
+    drop(reader);
+    el.wake_write_stall_waiters();
+    assert!(!el.write_stall_hint_for_cfs(&[other]));
+    assert!(matches!(
+        recv_response(&waiter),
+        RuntimeResponse::Ok { request_id: 911 }
+    ));
+    el.admit_transaction(&[other])
 }
 
 #[test]

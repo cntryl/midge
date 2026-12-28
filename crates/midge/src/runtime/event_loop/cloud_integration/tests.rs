@@ -237,6 +237,52 @@ fn should_expose_local_pressure_through_runtime_metrics(
 }
 
 #[test]
+fn should_release_a_capacity_waiter_when_a_flush_returns_reserved_space() -> MidgeResult<()> {
+    // Arrange
+    let mut el = create_test_cloud_event_loop(
+        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::new(1_000),
+    )?;
+    let storage = Arc::clone(el.actors.cloud_coordinator.hybrid_storage.as_ref().unwrap());
+    storage.enable_ephemeral_sst_cache(1_000);
+    storage.admit_local_wal_bytes(75)?;
+    storage.admit_local_scratch_bytes(475)?;
+    let flush = storage
+        .reserve_for_flush_with_token(400)
+        .expect("flush space");
+    let probe = el.routing.router.register(80_102, "CheckWriteStall");
+    let waiter = el.routing.router.register(80_103, "WaitForWriteStallClear");
+
+    // Act
+    let refused = storage.admit_write_wal(100, || 0);
+    el.handle_check_write_stall(80_102, 0);
+    el.handle_wait_for_write_stall_clear(80_103, 0);
+    el.wake_write_stall_waiters();
+
+    // Assert
+    assert!(matches!(
+        refused,
+        Err(cntryl_midge_core::common::MidgeError::WriteStall(_))
+    ));
+    assert!(el.write_stall_hint_for_cfs(&[0]));
+    assert!(matches!(
+        probe.try_recv(),
+        Ok(RuntimeResponse::WriteStallStatus {
+            pressure_mask: crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY,
+            ..
+        })
+    ));
+    assert!(waiter.is_empty());
+    storage.flush_failed_with_token(flush);
+    el.wake_write_stall_waiters();
+    assert!(matches!(
+        waiter.try_recv(),
+        Ok(RuntimeResponse::Ok { request_id: 80_103 })
+    ));
+    assert!(!el.write_stall_hint_for_cfs(&[0]));
+    storage.admit_write_wal(100, || 0)
+}
+
+#[test]
 fn should_schedule_wal_retirement_before_another_ready_flush(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
@@ -8478,7 +8524,7 @@ fn commit_with_upload_backlog(
     // The failed readback returns ownership to the runtime between application
     // and acknowledgement. The next write must recheck the resulting hint.
     seal_segment_owned_by_runtime_backlog_for_test(el)?;
-    assert!(!el.state.should_stall_writes(0));
+    assert!(!el.state.should_hard_stall_writes(0));
     el.ack_applied_transaction(
         request_id,
         &AppliedTransaction {
@@ -10223,7 +10269,7 @@ fn should_refuse_writes_when_unpublished_uploads_fill_the_upload_queue(
             .recv_timeout(Duration::from_secs(2))
             .expect("pressure probe"),
         RuntimeResponse::WriteStallStatus {
-            pressure_mask: crate::diagnostics::PRESSURE_UPLOAD_STALLED,
+            pressure_mask: crate::runtime::write_admission::PRESSURE_UPLOAD_STALLED,
             ..
         }
     ));
