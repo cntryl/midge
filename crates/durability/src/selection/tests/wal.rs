@@ -4,7 +4,7 @@ use super::{
 };
 use crate::selection::local;
 use crate::selection::wal::{SegmentWriter, Transaction};
-use crate::selection::{digest, Identity, Root};
+use crate::selection::{digest, Root};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpKind};
 use bytes::Bytes;
 use std::io::Cursor;
@@ -481,40 +481,6 @@ fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
     assert_eq!(recovered, before);
 }
 
-fn takeover(
-    device: &CrashDevice,
-    owner: Identity,
-    reservation: Identity,
-    publication: Identity,
-) -> local::Restart {
-    let root = local::read(&device.fs(), DATABASE).unwrap();
-    let lease = FsLeaderStore::new(Arc::new(device.fs()), LeaseClock::default());
-    lease
-        .release_if_owner(&hex::encode(root.owner), root.epoch)
-        .unwrap();
-    let epoch = lease
-        .acquire_leadership_with_minimum_epoch(&hex::encode(owner), root.epoch + 1)
-        .unwrap()
-        .epoch;
-    local::Restart {
-        owner,
-        epoch,
-        reservation,
-        publication,
-        sequence_limit: root.sequence_limit + 16,
-        segment_limit: root.segment_limit + 4,
-    }
-}
-
-fn resume(
-    device: &CrashDevice,
-    restart: local::Restart,
-) -> cntryl_midge_core::MidgeResult<local::Journal> {
-    let fs: Arc<dyn Fs> = Arc::new(device.fs());
-    let lease = Arc::new(FsLeaderStore::new(Arc::clone(&fs), LeaseClock::default()));
-    local::Journal::resume(fs, lease, DATABASE, restart)
-}
-
 #[test]
 fn should_open_a_new_local_writer_only_after_recovering_the_selected_cut() {
     use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
@@ -586,10 +552,14 @@ fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
     let mut damaged = initial.files();
     damaged.get_mut(&local::segment_path(1).0).unwrap().pop();
     let old = BTreeMap::from([("FORMAT".to_string(), b"midge-format-version=10\n".to_vec())]);
+    let mut mixed = initial.files();
+    mixed.insert("FORMAT".into(), b"midge-format-version=10\n".to_vec());
+    let mut unmarked = initial.files();
+    unmarked.remove("FORMAT").unwrap();
     let memory = ResourceBudget::new(1024 * 1024);
 
     // Act
-    for files in [old, damaged] {
+    for files in [old, mixed, unmarked, damaged] {
         let device = CrashDevice::with_files(&files);
         let names = device.names_ever();
         let result = local::open(
@@ -609,6 +579,8 @@ fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
 
 #[test]
 fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+
     // Arrange
     let device = CrashDevice::new();
     let mut log = journal(&device);
@@ -617,33 +589,53 @@ fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash()
     log.append(batch(6, 1), [Ok([row(7)])]).unwrap();
     drop(log);
     device.power_loss_with(|d| d.options - 1);
-    let restart = takeover(&device, [10; 16], [11; 16], [12; 16]);
+    let previous = local::read(&device.fs(), DATABASE).unwrap();
+    let lease = FsLeaderStore::new(Arc::new(device.fs()), LeaseClock::default());
+    lease
+        .release_if_owner(&hex::encode(previous.owner), previous.epoch)
+        .unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let open = |owner| {
+        local::open(
+            Arc::new(device.fs()),
+            owner,
+            &memory,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+        )
+    };
     let fault = device.inject(Fault {
         op: FaultOp::Sync,
-        path: local::segment_path(5).0,
+        path: local::segment_path(previous.segment_limit + 1).0,
         nth: 1,
         effect: FaultEffect::After,
         error: FaultError::Io,
     });
 
     // Act
-    assert!(resume(&device, restart).is_err());
+    assert!(open([10; 16]).is_err());
     assert!(device.fired(fault));
     device.power_loss_with(|d| d.options - 1);
     let reservation = local::read(&device.fs(), DATABASE).unwrap();
-    let mut successor = resume(&device, takeover(&device, [20; 16], [21; 16], [22; 16])).unwrap();
-    assert!(successor.append(batch(18, 1), [Ok([row(19)])]).is_err());
-    successor.append(batch(33, 1), [Ok([row(34)])]).unwrap();
+    let (mut successor, _) = open([20; 16]).unwrap();
+    let abandoned = previous.sequence_limit + 1;
+    assert!(successor
+        .append(batch(abandoned, 1), [Ok([row(abandoned + 1)])])
+        .is_err());
+    let next = reservation.sequence_limit + 1;
+    successor
+        .append(batch(next, 1), [Ok([row(next + 1)])])
+        .unwrap();
     let landed = successor.sync_group([30; 16]).unwrap().clone();
     drop(successor);
     device.power_loss_with(|_| 0);
 
     // Assert
+    assert!(reservation.sequence_limit > previous.sequence_limit);
+    assert!(reservation.segment_limit > previous.segment_limit);
     assert_eq!(
-        (reservation.sequence_limit, reservation.segment_limit),
-        (32, 8)
+        landed.active.unwrap().segment,
+        reservation.segment_limit + 1
     );
-    assert_eq!(landed.active.unwrap().segment, 9);
     let mut rows = Vec::new();
     let recovered = local::replay(&device.fs(), DATABASE, |_, record| {
         rows.push(record);
@@ -651,7 +643,7 @@ fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash()
     })
     .unwrap();
     assert_eq!(landed, recovered);
-    assert_eq!(rows, [row(2), row(34)]);
+    assert_eq!(rows, [row(2), row(next + 1)]);
 }
 
 fn segment() -> (Root, Vec<u8>, usize) {

@@ -199,6 +199,13 @@ impl Namespace {
         self.database == database && self.roles.0 & Roles::CONTROL.0 != 0
     }
 
+    pub(super) fn local_database(self) -> MidgeResult<super::Identity> {
+        if self.roles != Roles::ALL {
+            return Err(incompatible());
+        }
+        Ok(self.database)
+    }
+
     pub(super) fn matches_local(self, database: super::Identity, cache: bool) -> bool {
         self.database == database && self.roles == if cache { Roles::CACHE } else { Roles::ALL }
     }

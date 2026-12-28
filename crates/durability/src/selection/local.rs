@@ -13,20 +13,52 @@ use super::{catalog, history};
 pub(super) use journal::new_file;
 mod cut;
 mod journal;
+mod open;
 mod tables;
 pub use super::recovery::recover_memtables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, restore};
 pub use history::{history_path, replay};
 pub(super) use journal::CacheReservation;
-pub use journal::{segment_path, AppendedGroup, CacheJournal, Journal, Restart};
+use journal::Restart;
+pub use journal::{segment_path, AppendedGroup, CacheJournal, Journal};
+pub use open::open;
 pub use tables::TableFactory;
+
+const FORMAT: &str = "FORMAT";
+const MARKER: &[u8] = b"midge-format-version=11\n";
+
+fn write_marker(fs: &dyn Fs) -> MidgeResult<()> {
+    let mut file = new_file(fs, &FsPath::new(FORMAT))?;
+    file.write_at(0, MARKER.to_vec().into())
+        .map_err(FsError::into_midge)?;
+    file.sync(cntryl_midge_core::io::Durability::Durable)
+        .map_err(FsError::into_midge)
+}
+
+fn check_marker(fs: &dyn ReadFs) -> MidgeResult<()> {
+    let file = fs
+        .open_read(&FsPath::new(FORMAT))
+        .map_err(|e| e.into_midge_for_existing_file(FORMAT))?;
+    let length = MARKER.len() as u64;
+    if file.len().map_err(FsError::into_midge)? != length
+        || file
+            .read_at(0, length)
+            .map_err(FsError::into_midge)?
+            .as_ref()
+            != MARKER
+    {
+        return Err(MidgeError::CompatibilityError("expected FORMAT 11".into()));
+    }
+    Ok(())
+}
 
 /// Read the selected record only, without acquiring a writer lease.
 ///
 /// # Errors
 /// Missing, damaged or oversized state is fatal. Never inspect staged roots.
 pub fn read(fs: &dyn ReadFs, database: Identity) -> MidgeResult<Root> {
+    check_marker(fs)?;
     let file = fs
         .open_read(&FsPath::new(ROOT))
         .map_err(|e| e.into_midge_for_existing_file(ROOT))?;
@@ -137,6 +169,9 @@ fn replace(
                 };
                 if !unchanged {
                     return Err(MidgeError::Fenced("ROOT predecessor changed".into()));
+                }
+                if expected.is_none() {
+                    write_marker(fs.as_ref())?;
                 }
                 staging::stage_bytes_typed(fs, &FsPath::new(STAGED_ROOT), &target, &bytes, || {
                     started = true;

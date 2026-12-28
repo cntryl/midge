@@ -160,6 +160,7 @@ pub fn restore(
         &root,
         Namespace::new(database, attempt, Roles::ALL)?,
     )?;
+    super::write_marker(target)?;
     finish(target, ROOT, encoded)?;
     Ok(root)
 }

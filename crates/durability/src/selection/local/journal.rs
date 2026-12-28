@@ -96,7 +96,7 @@ pub struct Journal {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Restart {
+pub(super) struct Restart {
     pub owner: Identity,
     pub epoch: u64,
     pub reservation: Identity,
@@ -211,14 +211,17 @@ impl Journal {
     /// # Errors
     /// Rejects a damaged chain, stale lease, reused reservation or failed
     /// barrier. Any consumed reservation remains consumed after a crash.
-    pub fn resume(
-        fs: Arc<dyn Fs>,
-        lease: Arc<FsLeaderStore>,
-        database: Identity,
+    pub(super) fn resume_selected(
+        mut selector: Selector,
         restart: Restart,
+        expected: &Root,
     ) -> MidgeResult<Self> {
-        let mut selector = Selector::open(fs, lease, database)?;
         let current = &selector.selected;
+        if expected != current {
+            return Err(MidgeError::Fenced(
+                "selection changed after recovery".into(),
+            ));
+        }
         if current.remote_ancestor.is_some()
             || restart.epoch <= current.epoch
             || restart.sequence_limit <= current.sequence_limit
