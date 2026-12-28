@@ -41,6 +41,110 @@ fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> ControlStore
 }
 
 #[test]
+fn should_grant_the_final_cut_to_one_replacement_even_when_acceptance_loses_its_reply() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let incumbent = control(&store, &clock);
+    let replacement = control(&store, &clock);
+    let contender = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = incumbent
+        .initialize([7; 16], cloud_root(), &deadline)
+        .unwrap();
+    let mut drained = writer.proposal([8; 16]).unwrap();
+    drained.sequence_limit += 128;
+    writer.publish(drained.clone(), &deadline).unwrap();
+    writer.offer_handoff([9; 16], &drained, &deadline).unwrap();
+    let first = replacement.pending_handoff([9; 16], &deadline).unwrap();
+    let duplicate = contender.pending_handoff([9; 16], &deadline).unwrap();
+    let wrong_owner = contender.pending_handoff([10; 16], &deadline);
+    let competing_claim = contender.acquire([10; 16], &deadline);
+    assert_eq!(first.selected(), &drained);
+    store.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+
+    // Act
+    let mut accepted = first.accept(&deadline).unwrap();
+    store.set_schedule(Schedule::Eager);
+    let repeated = duplicate.accept(&deadline);
+    let next = accepted.proposal([11; 16]).unwrap();
+    accepted.publish(next.clone(), &deadline).unwrap();
+
+    // Assert
+    assert!(wrong_owner.is_err());
+    assert!(competing_claim.is_err());
+    assert!(repeated.is_err(), "both acceptors received write authority");
+    assert_eq!(next.owner, [9; 16]);
+    assert_eq!(next.epoch, drained.epoch + 1);
+    assert_eq!(next.predecessor, drained.identity().unwrap());
+    assert_eq!(next.sequence_limit, drained.sequence_limit);
+    assert_eq!(incumbent.read(&deadline).unwrap(), next);
+    assert!(replacement.pending_handoff([9; 16], &deadline).is_err());
+}
+
+#[test]
+fn should_refuse_a_handoff_for_an_earlier_selection_without_mutating_control() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let earlier = cloud_root();
+    let mut writer = source
+        .initialize([7; 16], earlier.clone(), &deadline)
+        .unwrap();
+    let last = writer.proposal([8; 16]).unwrap();
+    writer.publish(last.clone(), &deadline).unwrap();
+    let before = store.image();
+
+    // Act
+    let rejected = writer.offer_handoff([9; 16], &earlier, &deadline);
+
+    // Assert
+    assert!(rejected.is_err());
+    assert!(source.pending_handoff([9; 16], &deadline).is_err());
+    assert_eq!(source.read(&deadline).unwrap(), last);
+    assert_eq!(store.image().objects, before.objects);
+}
+
+#[test]
+fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let target = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let initial = cloud_root();
+    let writer = source
+        .initialize([7; 16], initial.clone(), &deadline)
+        .unwrap();
+    writer.offer_handoff([9; 16], &initial, &deadline).unwrap();
+    let delayed = target.pending_handoff([9; 16], &deadline).unwrap();
+    let stale = target.pending_handoff([9; 16], &deadline).unwrap();
+    store.set_schedule(control_fault(Fate::Late));
+
+    // Act
+    let result = delayed.accept(&deadline);
+    store.set_schedule(Schedule::Eager);
+    clock.advance(Duration::from_secs(34));
+    let mut winner = target.acquire([10; 16], &deadline).unwrap();
+    let landed = store.land_late_effects();
+    let candidate = winner.proposal([11; 16]).unwrap();
+    winner.publish(candidate.clone(), &deadline).unwrap();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::OutcomeUnknown(_))));
+    assert_eq!(landed, 1);
+    assert!(matches!(
+        stale.accept(&deadline),
+        Err(MidgeError::Fenced(_))
+    ));
+    assert!(target.pending_handoff([9; 16], &deadline).is_err());
+    assert_eq!(source.read(&deadline).unwrap(), candidate);
+}
+
+#[test]
 fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
     // Arrange
     let store = SimulatedObjectStore::eager();
