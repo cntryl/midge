@@ -126,19 +126,24 @@ fn should_transfer_the_published_tip_when_the_private_cache_is_closed() {
     let deadline = OperationDeadline::unbounded();
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
     let device = CrashDevice::new();
-    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
-    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
-    let prefix = cache.rotate([9; 16]).unwrap();
-    drop(cache);
-    let plan = writer.upload_plan().unwrap();
     let memory = ResourceBudget::new(1024 * 1024);
+    let cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    let worker = cache.into_writer(memory.clone()).unwrap();
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+    append_one(worker.as_ref(), 1);
+    worker.sync_with_timeout(timeout).unwrap();
+    let prefix = worker.selected_prefix().unwrap();
+    let plan = writer.upload_plan().unwrap();
+
+    // Act
+    let next = worker.rotate_selected(prefix, timeout).unwrap().unwrap();
+    drop(worker);
     let staged = plan
-        .stage_cached(&device.fs(), prefix.segment, &memory, &deadline)
+        .stage_cached(&device.fs(), prefix.segment_id, &memory, &deadline)
         .unwrap();
     writer.publish_wal([10; 16], &staged, &deadline).unwrap();
     let selected = store.read(&deadline).unwrap();
 
-    // Act
     writer
         .offer_handoff([11; 16], &selected, &deadline)
         .unwrap();
@@ -151,7 +156,10 @@ fn should_transfer_the_published_tip_when_the_private_cache_is_closed() {
         .unwrap();
 
     // Assert
-    assert_eq!(rows, [row(2)]);
+    assert_eq!(next.segment_id, prefix.segment_id + 1);
+    assert_eq!(next.through, prefix.through);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, bytes::Bytes::from_static(b"key"));
     assert!(store.pending_handoff([11; 16], &deadline).is_ok());
 }
 
