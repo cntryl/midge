@@ -53,6 +53,13 @@ impl PhaseRetry {
 }
 
 impl PendingCompactionPublication {
+    pub(super) fn accepts(&self, completion: &super::CompactionPublishCompletion) -> bool {
+        self.token == completion.token
+            && self.expected_phase == completion.phase
+            && self.capture_retry.is_none()
+            && !self.phase_retry.waiting
+    }
+
     /// The phase that failed, while it waits for its next attempt.
     pub(in crate::runtime::event_loop) fn waiting_phase(&self) -> Option<CompactionPublishPhase> {
         self.phase_retry.waiting.then_some(self.expected_phase)

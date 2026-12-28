@@ -1002,6 +1002,7 @@ impl CompactionCoordinator {
         canonical_outputs.sort_unstable();
         let token = CompactionPublicationToken {
             request_id,
+            attempt: 0,
             writer_epoch: event_loop.authority.fencing.writer_epoch,
             cf_id,
             target_level,
@@ -1541,10 +1542,7 @@ impl CompactionCoordinator {
             tracing::warn!(?completion.phase, "ignored stale compaction publication completion");
             return;
         };
-        if pending.token != completion.token
-            || pending.expected_phase != completion.phase
-            || pending.waiting_phase().is_some()
-        {
+        if !pending.accepts(&completion) {
             // A late/duplicate result has no authority over the current job,
             // worker ticket, reservation, publication owner or durable intent.
             tracing::warn!(?completion.phase, "ignored mismatched compaction publication completion");
@@ -1769,6 +1767,9 @@ impl CompactionCoordinator {
                 )
             })?;
         pending.expected_phase = phase;
+        pending.token.attempt = pending.token.attempt.checked_add(1).ok_or_else(|| {
+            MidgeError::Fenced("compaction publication attempt number exhausted".into())
+        })?;
         let checkpoint = (phase == CompactionPublishPhase::ManifestPublished
             && !event_loop.state.is_memory_mode()
             && event_loop

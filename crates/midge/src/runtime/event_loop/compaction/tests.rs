@@ -31,6 +31,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
     let before = std::fs::read(&intent_path)?;
     let token = CompactionPublicationToken {
         request_id: 41,
+        attempt: 1,
         writer_epoch: event_loop.state.writer_epoch,
         cf_id: 0,
         target_level: 1,
@@ -937,6 +938,7 @@ fn should_retain_compaction_intent_when_validity_expires_before_gc() -> MidgeRes
             manual_deadline: None,
             token: CompactionPublicationToken {
                 request_id: 1,
+                attempt: 1,
                 writer_epoch: epoch,
                 cf_id: 0,
                 target_level: 1,

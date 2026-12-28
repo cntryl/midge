@@ -5243,6 +5243,7 @@ fn should_handle_a_parked_compaction_result_when_wal_cleanup_is_ready_again(
     el.publication.deferred_compaction_result = Some(CompactionPublishCompletion {
         token: CompactionPublicationToken {
             request_id: 8_110,
+            attempt: 1,
             writer_epoch: el.state.writer_epoch,
             cf_id: 0,
             target_level: 1,

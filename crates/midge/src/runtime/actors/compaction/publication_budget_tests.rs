@@ -199,6 +199,7 @@ impl PublicationFixture {
         actor.submit(publication::CompactionPublishTask {
             token: publication::CompactionPublicationToken {
                 request_id: 51,
+                attempt: 1,
                 writer_epoch: 7,
                 cf_id: 0,
                 target_level: 1,

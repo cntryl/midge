@@ -16,6 +16,9 @@ const COMPACTION_PUBLISH_CHANNEL_CAPACITY: usize = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompactionPublicationToken {
     pub request_id: u64,
+    /// A worker receipt is valid for one submission, including retries
+    /// that reuse both the operation identity and phase.
+    pub attempt: u64,
     pub writer_epoch: u64,
     pub cf_id: cntryl_midge_core::types::ColumnFamilyId,
     pub target_level: u32,
@@ -442,6 +445,7 @@ mod tests {
         let task = CompactionPublishTask {
             token: CompactionPublicationToken {
                 request_id: 1,
+                attempt: 1,
                 writer_epoch: 7,
                 cf_id: 0,
                 target_level: 1,
