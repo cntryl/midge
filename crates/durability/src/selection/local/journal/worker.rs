@@ -6,6 +6,7 @@ use crate::wal::{
     append_completion::{AppendResult, WalAppendPrefix, WalPendingAppend},
     format::{SealedFacts, SegmentTail},
     sequenced::SequencedWalUnit,
+    spill::{Chunks, PendingSpill, SpillGroup},
     traits::{
         SelectedWalPrefix, WalAppendError, WalPendingSync, WalSyncCompletion, WalSyncPrefix,
         WalWriter, WriteAuthority,
@@ -92,6 +93,7 @@ struct Progress {
     tail: SegmentTail,
     position: u64,
     selected: SelectedWalPrefix,
+    stopped: bool,
 }
 
 enum Edit {
@@ -101,6 +103,12 @@ enum Edit {
 
 enum Request {
     Stop,
+    Spill {
+        group: SpillGroup,
+        chunks: Chunks,
+        effect: PendingWriterEffect,
+        response: Sender<AppendResult>,
+    },
     Edit {
         edit: Edit,
         effect: PendingWriterEffect,
@@ -127,6 +135,29 @@ struct Worker {
 }
 
 impl Worker {
+    fn append_spill(
+        &mut self,
+        effect: PendingWriterEffect,
+        spill: SpillGroup,
+        chunks: Chunks,
+    ) -> AppendResult {
+        let group = with_effect(effect, || {
+            self.log.write(
+                std::iter::once((spill.family, spill.prefix.first_sequence)),
+                |journal| journal.append_spill(spill, chunks),
+            )
+        })
+        .map_err(WalAppendError::unknown)?;
+        let completion = group.completion();
+        let mut progress = self.progress.lock();
+        progress
+            .tail
+            .count(spill.prefix.last_sequence, spill.family);
+        progress.position = completion.end_offset;
+        self.latest = Some(group);
+        Ok(completion)
+    }
+
     fn append(
         &mut self,
         effect: PendingWriterEffect,
@@ -220,14 +251,26 @@ impl Worker {
             tail: SegmentTail::default(),
             position: next.end,
             selected,
+            stopped: false,
         };
         Ok(selected)
     }
 
-    fn run(mut self, requests: Receiver<Request>) {
+    fn run(mut self, requests: &Receiver<Request>) {
         for request in requests {
             let failed = match request {
                 Request::Stop => break,
+                Request::Spill {
+                    group,
+                    chunks,
+                    effect,
+                    response,
+                } => {
+                    let result = self.append_spill(effect, group, chunks);
+                    let failed = result.is_err();
+                    let _ = response.send(result);
+                    failed
+                }
                 Request::Edit {
                     edit,
                     effect,
@@ -272,6 +315,13 @@ impl Worker {
                 break;
             }
         }
+        // A queued request owns its completion sender and possibly a lease
+        // ticket. Close admission before dropping these requests so callers
+        // can observe the failure immediately, even with the writer alive.
+        self.progress.lock().stopped = true;
+        for request in requests.try_iter() {
+            drop(request);
+        }
     }
 }
 
@@ -304,6 +354,7 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
     let progress = Arc::new(Mutex::new(Progress {
         tail: SegmentTail::default(),
         position: active.end,
+        stopped: false,
         selected: SelectedWalPrefix {
             writer_epoch: root.epoch,
             segment_id: active.segment,
@@ -320,7 +371,7 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
     let (requests, receiver) = bounded(1);
     let thread = std::thread::Builder::new()
         .name("midge-journal".into())
-        .spawn(move || worker.run(receiver))
+        .spawn(move || worker.run(&receiver))
         .map_err(MidgeError::Io)?;
     Ok(Box::new(JournalWriter {
         requests,
@@ -352,6 +403,10 @@ impl JournalWriter {
     }
 
     fn enqueue(&self, request: Request) -> MidgeResult<()> {
+        let progress = self.progress.lock();
+        if progress.stopped {
+            return Err(MidgeError::Fenced("journal worker stopped".into()));
+        }
         self.requests
             .try_send(request)
             .map_err(|error| match error {
@@ -438,6 +493,34 @@ impl WalWriter for JournalWriter {
         true
     }
 
+    fn submit_spill(
+        &self,
+        spill: SpillGroup,
+        timeout: Duration,
+        root: Option<&WriterEffectGroup>,
+    ) -> Option<Result<PendingSpill, WalAppendError>> {
+        let started = std::time::Instant::now();
+        let admission = PendingWriterEffect::admit(self.authority.read().clone(), root, timeout)
+            .map_err(WalAppendError::not_queued);
+        Some(admission.and_then(|(effect, root)| {
+            let (pending, chunks, response) =
+                PendingSpill::channel(self.memory.clone(), timeout, root);
+            if started.elapsed() >= timeout {
+                return Err(WalAppendError::not_queued(MidgeError::Timeout(
+                    "journal spill admission expired".into(),
+                )));
+            }
+            self.enqueue(Request::Spill {
+                group: spill,
+                chunks,
+                effect,
+                response,
+            })
+            .map_err(WalAppendError::unchanged)?;
+            Ok(pending)
+        }))
+    }
+
     fn supports_sync_submission(&self) -> bool {
         true
     }
@@ -491,6 +574,9 @@ impl WalWriter for JournalWriter {
 
     fn sync_with_timeout(&self, timeout: Duration) -> MidgeResult<()> {
         let progress = self.progress.lock();
+        if progress.stopped {
+            return Err(MidgeError::Fenced("journal worker stopped".into()));
+        }
         let selected = progress.selected;
         if selected.end_offset == progress.position {
             return Ok(());

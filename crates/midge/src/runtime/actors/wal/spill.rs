@@ -624,6 +624,13 @@ impl WalActor {
             return Ok((0, 0));
         }
 
+        if self
+            .writer()
+            .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix)
+            .is_some()
+        {
+            return self.append_journal_spill(request_id, context, wal_may_have_changed, group);
+        }
         let mut begin = WalRecord::new_cf(
             context.sequence_plan.cf_id,
             WalOpKind::TxnBegin,
@@ -683,6 +690,79 @@ impl WalActor {
         );
         tracing::trace!(request_id, "appended split transaction WAL frames");
         Ok((total_bytes, context.source.len().saturating_add(2)))
+    }
+
+    fn append_journal_spill(
+        &mut self,
+        request_id: u64,
+        context: &SpilledTransactionContext<'_>,
+        wal_may_have_changed: &mut bool,
+        group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+    ) -> MidgeResult<(usize, usize)> {
+        use cntryl_midge_durability::wal::{append_completion::WalAppendPrefix, spill::SpillGroup};
+        let writer = self
+            .writer()
+            .ok_or_else(|| MidgeError::Fenced("journal writer missing".into()))?;
+        let selected = writer
+            .selected_prefix()
+            .ok_or_else(|| MidgeError::Fenced("journal selection missing".into()))?;
+        let plan = context.sequence_plan;
+        let prefix = WalAppendPrefix {
+            barrier_id: request_id,
+            writer_epoch: self.current_epoch,
+            segment_id: selected.segment_id,
+            first_sequence: plan.begin_seq,
+            last_sequence: plan.commit_seq,
+        };
+        let started = Instant::now();
+        let previous = writer.current_pos();
+        let spill = SpillGroup {
+            prefix,
+            txn_id: plan.txn_id,
+            family: plan.cf_id,
+        };
+        let pending = writer
+            .submit_spill(spill, self.storage_io_timeout, group)
+            .ok_or_else(|| MidgeError::Internal("journal lost spill capability".into()))?
+            .map_err(|failure| failure.error)?;
+        *wal_may_have_changed = true;
+        context
+            .source
+            .for_each_bounded(context.memory, |ordinal, op| {
+                let seq = plan
+                    .first_op_seq
+                    .checked_add(ordinal)
+                    .ok_or_else(|| MidgeError::ResourceLimit("spill sequence exhausted".into()))?;
+                let row = TransactionApplyOp::from_source(op, seq, context.commit_time_millis);
+                pending.push(row.spill_row())
+            })?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::wal::spilled_txn_after_ops_append_before_commit"
+        );
+        let receipt = pending.finish().map_err(|failure| failure.error)?;
+        if receipt.prefix != prefix
+            || receipt.start_offset != previous
+            || receipt.end_offset != writer.current_pos()
+        {
+            return Err(MidgeError::OutcomeUnknown(
+                "journal spill receipt mismatch".into(),
+            ));
+        }
+        let bytes = receipt
+            .end_offset
+            .checked_sub(previous)
+            .ok_or_else(|| MidgeError::OutcomeUnknown("journal spill position regressed".into()))?;
+        self.finish_append_instrumentation(bytes, started.elapsed());
+        WalTransitionBoundary::AfterAppendBeforeAccounting
+            .check()
+            .map_err(Self::appended_unit_error)?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::wal::spilled_after_append_batch_before_sync"
+        );
+        Ok((
+            usize::try_from(bytes).unwrap_or(usize::MAX),
+            context.source.len(),
+        ))
     }
 
     fn append_spilled_record(

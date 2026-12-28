@@ -152,6 +152,19 @@ impl TransactionApplyOp {
         }
     }
 
+    pub(super) fn spill_row(&self) -> cntryl_midge_durability::wal::encoding::TxnBatchRecord {
+        let fields = self.record_fields();
+        cntryl_midge_durability::wal::encoding::TxnBatchRecord {
+            cf_id: fields.cf_id,
+            op: fields.op,
+            key: fields.key.clone(),
+            value: fields.value.cloned(),
+            seq: fields.sequence,
+            expiration: fields.expiration,
+            range_end: fields.range_end.cloned(),
+        }
+    }
+
     pub(super) fn wal_record(&self, txn_id: u64) -> cntryl_midge_durability::wal::WalRecord {
         let fields = self.record_fields();
         let mut record = cntryl_midge_durability::wal::WalRecord::new_cf(

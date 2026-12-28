@@ -243,6 +243,17 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
+    /// Start a single bounded transaction stream. Only an explicit finish
+    /// can complete it, and the caller must fence on an interrupted stream.
+    fn submit_spill(
+        &self,
+        _spill: crate::wal::spill::SpillGroup,
+        _timeout: Duration,
+        _group: Option<&crate::lease::WriterEffectGroup>,
+    ) -> Option<Result<crate::wal::spill::PendingSpill, WalAppendError>> {
+        None
+    }
+
     /// Whether this writer implements nonblocking sync submission.
     fn supports_sync_submission(&self) -> bool {
         false

@@ -5,6 +5,7 @@ use crate::selection::{wal, Prefix};
 use crate::wal::{
     append_completion::{WalAppendCompletion, WalAppendPrefix},
     sequenced::SequencedWalUnit,
+    spill::{Chunks, SpillGroup},
     traits::{WalSyncCompletion, WalSyncPrefix},
 };
 use std::time::Instant;
@@ -37,7 +38,6 @@ impl Journal {
         self.ready()?;
         let started = Instant::now();
         let root = &self.selector.selected;
-        let (database, owner) = (root.database, root.owner);
         let start = self.log.prefix()?;
         if expected.writer_epoch != root.epoch
             || expected.segment_id != start.segment
@@ -68,10 +68,43 @@ impl Journal {
             }
             Ok(())
         })?;
+        self.receipt(expected, start, last_record_offset, started)
+    }
+
+    pub(super) fn append_spill(
+        &mut self,
+        spill: SpillGroup,
+        chunks: Chunks,
+    ) -> MidgeResult<AppendedGroup> {
+        let started = Instant::now();
+        let prefix = spill.prefix;
+        let start = self.log.prefix()?;
+        if prefix.writer_epoch != self.selector.selected.epoch || prefix.segment_id != start.segment
+        {
+            return Err(invalid("spill does not match its writer"));
+        }
+        let txn = Transaction {
+            id: spill.txn_id,
+            family: spill.family,
+            begin: prefix.first_sequence,
+            commit: prefix.last_sequence,
+        };
+        self.append(txn, chunks)?;
+        self.receipt(prefix, start, start.end, started)
+    }
+
+    fn receipt(
+        &self,
+        expected: WalAppendPrefix,
+        start: Prefix,
+        last_record_offset: u64,
+        started: Instant,
+    ) -> MidgeResult<AppendedGroup> {
         let prefix = self.log.prefix()?;
+        let root = &self.selector.selected;
         Ok(AppendedGroup {
-            database,
-            owner,
+            database: root.database,
+            owner: root.owner,
             prefix,
             completion: WalAppendCompletion {
                 prefix: expected,

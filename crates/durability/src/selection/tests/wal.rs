@@ -43,6 +43,65 @@ pub(super) fn journal(device: &CrashDevice) -> local::Journal {
 }
 
 #[test]
+fn should_refuse_a_barrier_after_the_spill_source_disconnects_on_the_last_row() {
+    use crate::wal::{
+        append_completion::WalAppendPrefix, spill::SpillGroup, traits::WalSyncPrefix,
+    };
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(512 * 1024);
+    let worker = journal(&device).into_writer(memory.clone()).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    let txn = batch(1, 2);
+    let spill = SpillGroup {
+        prefix: WalAppendPrefix {
+            barrier_id: 1,
+            writer_epoch: before.epoch,
+            segment_id: 1,
+            first_sequence: txn.begin,
+            last_sequence: txn.commit,
+        },
+        family: txn.family,
+        txn_id: txn.id,
+    };
+    let pending = worker
+        .submit_spill(spill, DEFAULT_STORAGE_IO_TIMEOUT, None)
+        .unwrap()
+        .unwrap();
+    pending.push(row(2)).unwrap();
+    pending.push(row(3)).unwrap();
+
+    // Act
+    drop(pending);
+    let sync = worker
+        .submit_sync_prefix(
+            WalSyncPrefix {
+                barrier_id: 1,
+                writer_epoch: before.epoch,
+                segment_id: 1,
+                first_sequence: txn.begin,
+                last_sequence: txn.commit,
+                end_offset: worker.current_pos(),
+            },
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            None,
+        )
+        .unwrap()
+        .and_then(|pending| pending.wait_with_timeout(std::time::Duration::from_secs(1)));
+    drop(worker);
+    device.power_loss_with(|d| d.options - 1);
+    let root = local::replay(&device.fs(), DATABASE, |_, _| panic!("incomplete spill")).unwrap();
+
+    // Assert
+    assert!(sync.is_err());
+    assert!(!matches!(sync, Err(super::MidgeError::Timeout(_))));
+    assert_eq!(root, before);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
 fn should_materialize_the_verified_wal_under_one_recovery_budget() {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_table::memtable::SkipListMemtable;
