@@ -187,22 +187,28 @@ impl StorageVerifier {
     fn verify_simulated_cloud_wal_catalog(
         store: &Arc<dyn cntryl_midge_storage::StorageBackend>,
     ) -> MidgeResult<()> {
-        let candidates = [
-            cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY,
-            cntryl_midge_durability::wal::cloud_catalog::MIRROR_OBJECT_KEY,
-        ];
+        use cntryl_midge_durability::wal::cloud_catalog::{
+            CatalogDecodeError, WalPublicationCatalog, MIRROR_OBJECT_KEY, OBJECT_KEY,
+        };
+
         let mut decoded_catalog = None;
         let mut saw_catalog = false;
-        for key in candidates {
+        for key in [OBJECT_KEY, MIRROR_OBJECT_KEY] {
             if let Some(bytes) = Self::read_offline_object(store, key)? {
                 saw_catalog = true;
-                if let Ok(catalog) =
-                    cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-                        &bytes,
-                    )
-                {
-                    decoded_catalog = Some(catalog);
-                    break;
+                match WalPublicationCatalog::decode(&bytes) {
+                    Ok(catalog) => {
+                        decoded_catalog = Some(catalog);
+                        break;
+                    }
+                    // Recovery can repair malformed bytes from a mirror, but
+                    // another catalog version may name a newer durable history.
+                    Err(CatalogDecodeError::Invalid(_)) => {}
+                    Err(error @ CatalogDecodeError::Incompatible(_)) => {
+                        return Err(crate::runtime::hybrid_persistence::catalog_decode_error(
+                            &error,
+                        ));
+                    }
                 }
             }
         }
@@ -284,30 +290,15 @@ fn verify_manifest_sst(
         )
         .map_err(|mismatch| MidgeError::Corruption(mismatch.to_string()))?;
 
-    let reader =
-        cntryl_midge_table::sst::fs::SstFileIo::open(path, Arc::clone(fs)).map_err(|error| {
-            if matches!(error, MidgeError::CompatibilityError(_)) {
-                return error;
-            }
-            MidgeError::Corruption(format!(
-                "failed to open verified SST '{}': {error}",
-                name.as_str()
-            ))
-        })?;
+    let reader = cntryl_midge_table::sst::fs::SstFileIo::open(path, Arc::clone(fs))
+        .map_err(|error| sst_verification_error(error, "open", name.as_str()))?;
     let verification = if deadline.is_some() {
         reader.verify_all_blocks_until(deadline)
     } else {
         reader.verify_all_blocks()
     };
-    let stats = verification.map_err(|error| {
-        if matches!(error, MidgeError::Timeout(_)) {
-            return error;
-        }
-        MidgeError::Corruption(format!(
-            "failed to verify every block in SST '{}': {error}",
-            name.as_str()
-        ))
-    })?;
+    let stats = verification
+        .map_err(|error| sst_verification_error(error, "verify every block in", name.as_str()))?;
     let mut expected = file_meta.expected_sst();
     if !file_meta.key_bounds_complete {
         // Older manifests may carry advisory bounds that reads do not trust.
@@ -321,6 +312,15 @@ fn verify_manifest_sst(
     )
     .map_err(|mismatch| MidgeError::Corruption(mismatch.to_string()))?;
     Ok((stats.size_bytes, stats.data_blocks))
+}
+
+fn sst_verification_error(error: MidgeError, operation: &str, name: &str) -> MidgeError {
+    match error {
+        MidgeError::Corruption(reason) => {
+            MidgeError::Corruption(format!("failed to {operation} SST '{name}': {reason}"))
+        }
+        other => other,
+    }
 }
 
 fn ensure_verification_deadline(
@@ -365,15 +365,14 @@ fn verify_storage_root(
     sst_fs: Option<&Arc<dyn Fs>>,
     deadline: Option<&cntryl_midge_core::common::OperationDeadline>,
 ) -> MidgeResult<StorageVerificationReport> {
-    cntryl_midge_durability::metadata::validate_format_marker(fs.as_ref(), db_path)?;
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
-        fs,
-        RecoveryPolicy::Strict,
-    )
-    .map_err(MidgeError::RecoveryFailed)?;
+    let format = cntryl_midge_durability::metadata::validate_format_marker(fs.as_ref(), db_path)?;
+    let manifest =
+        cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy_typed(
+            fs,
+            RecoveryPolicy::Strict,
+        )?;
     let intents =
-        cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::load_with_fs_and_policy(fs, RecoveryPolicy::Strict)
-            .map_err(MidgeError::RecoveryFailed)?;
+        cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::load_with_fs_and_policy_typed(fs, RecoveryPolicy::Strict)?;
 
     let mut sst_bytes_verified = 0u64;
     let mut data_blocks_verified = 0u64;
@@ -405,16 +404,22 @@ fn verify_storage_root(
             )
         })
         .map_err(|error| verification_stage_error("WAL verification failed", error))?;
-    let manifest_epoch = cntryl_midge_durability::metadata::journal::highest_edit_id_with_fs(fs)
-        .map_err(|error| verification_stage_error("manifest epoch failed", error))?
-        .max(manifest.edit_checkpoint_id);
+    // FORMAT 10 replays the selected stream through its final edit. The
+    // legacy journal is outside this authority even if it is still present.
+    let manifest_epoch =
+        if format == cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION {
+            cntryl_midge_durability::metadata::journal::highest_edit_id_with_fs(fs)
+                .map_err(|error| verification_stage_error("manifest epoch failed", error))?
+                .max(manifest.edit_checkpoint_id)
+        } else {
+            manifest.edit_checkpoint_id
+        };
 
     let residue = crate::runtime::storage_residue::StorageResidueAssessment::scan(
         fs.as_ref(),
         &manifest,
-        |_| Ok(()),
-    )
-    .unwrap_or_default();
+        |_| ensure_verification_deadline(deadline),
+    )?;
     let health = match runtime_health {
         Some(EngineHealth::Healthy) | None => {
             crate::runtime::storage_residue::classify_engine_health(

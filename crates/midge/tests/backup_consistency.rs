@@ -4,6 +4,153 @@ use cntryl_midge::{
     Engine, MidgeError, OpenOptions, StorageVerifier, TransactionMode, WriteOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[test]
+fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::MidgeResult<()> {
+    for cloud in [false, true] {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        let artifact = directory.path().join("backup");
+        let target = directory.path().join("restored");
+        let options = |path: &std::path::Path| {
+            if cloud {
+                OpenOptions::cloud_simulated(path, "bucket", "prefix")
+            } else {
+                OpenOptions::local(path)
+            }
+            .background_compaction(false)
+            .transaction_memory_pool_size(8 * 1024)
+            .build()
+        };
+        let timeout = Duration::from_secs(10);
+        let engine = Engine::open(options(&source)?)?;
+        let family = engine.create_column_family("unlogged")?;
+        let value = vec![7; 16 * 1024];
+        let mut unlogged = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        unlogged.put(b"small".to_vec(), b"value".to_vec(), None)?;
+        unlogged.commit(WriteOptions::best_effort())?;
+        let mut spilled = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        spilled.put(b"large".to_vec(), value.clone(), None)?;
+        let first = spilled.commit_with_sequence(WriteOptions::best_effort())?;
+        let mut logged = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        logged.put(b"later".to_vec(), b"logged".to_vec(), None)?;
+        let latest = logged.commit_with_sequence(if cloud {
+            WriteOptions::cloud_strict()
+        } else {
+            WriteOptions::sync()
+        })?;
+        assert!(latest > first);
+
+        // Act
+        let result = engine.backup_to(&artifact, timeout);
+
+        // Assert
+        assert!(
+            matches!(&result, Err(MidgeError::WriteStall(message))
+            if message.contains("best_effort") && message.contains("flush")),
+            "{result:?}"
+        );
+        assert!(!artifact.exists());
+        engine.flush_cf(&family)?;
+        let backup = engine.backup_to(&artifact, timeout)?;
+        assert_eq!(backup.durability_frontier, latest);
+        let restored = options(&target)?;
+        Engine::restore_backup(&artifact, restored.clone())?;
+        let reopened = Engine::open(restored)?;
+        let read = reopened.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+        assert_eq!(read.get(b"small")?.as_deref(), Some(b"value".as_slice()));
+        assert_eq!(read.get(b"large")?.as_deref(), Some(value.as_slice()));
+        let logged = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+        assert_eq!(logged.get(b"later")?.as_deref(), Some(b"logged".as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_refuse_restore_when_the_primary_catalog_uses_a_future_format(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source");
+    let artifact = directory.path().join("backup");
+    let target = directory.path().join("restored");
+    let options =
+        |path: &std::path::Path| OpenOptions::cloud_simulated(path, "bucket", "prefix").build();
+    let engine = Engine::open(options(&source)?)?;
+    let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    let mut inventory = engine.backup_to(&artifact, Duration::from_secs(10))?;
+    let primary = "cloud_store/wal/publication-catalog.v1.json";
+    let catalog = artifact.join("objects").join(primary);
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&catalog)?).unwrap();
+    document["format_version"] = serde_json::json!(4);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    replace_catalog_primary(&artifact, &mut inventory, &bytes)?;
+
+    // Act
+    let result = Engine::restore_backup(&artifact, options(&target)?);
+
+    // Assert
+    assert!(
+        matches!(&result, Err(MidgeError::CompatibilityError(message))
+        if message.contains("catalog") && message.contains("version 4")),
+        "{result:?}"
+    );
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(catalog)?, bytes);
+    Ok(())
+}
+
+fn replace_catalog_primary(
+    artifact: &std::path::Path,
+    inventory: &mut cntryl_midge::BackupManifest,
+    bytes: &[u8],
+) -> cntryl_midge::MidgeResult<()> {
+    let primary = "cloud_store/wal/publication-catalog.v1.json";
+    std::fs::write(artifact.join("objects").join(primary), bytes)?;
+    let entry = inventory
+        .objects
+        .iter_mut()
+        .find(|item| item.path == primary)
+        .unwrap();
+    entry.size_bytes = u64::try_from(bytes.len()).unwrap();
+    entry.crc32c = crc32c::crc32c(bytes);
+    std::fs::write(
+        artifact.join("backup.json"),
+        serde_json::to_vec(inventory).unwrap(),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn should_recover_from_the_mirror_when_a_backup_catalog_is_malformed(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let artifact = directory.path().join("backup");
+    let options = |name: &str| {
+        OpenOptions::cloud_simulated(directory.path().join(name), "bucket", "prefix").build()
+    };
+    let engine = Engine::open(options("source")?)?;
+    let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    let mut inventory = engine.backup_to(&artifact, Duration::from_secs(10))?;
+    replace_catalog_primary(&artifact, &mut inventory, b"damaged catalog")?;
+
+    // Act
+    Engine::restore_backup(&artifact, options("restored")?)?;
+    let reopened = Engine::open(options("restored")?)?;
+    let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+
+    // Assert
+    assert_eq!(read.get(b"key")?.as_deref(), Some(b"durable".as_slice()));
+    Ok(())
+}
 
 #[test]
 fn should_capture_backup_when_snapshot_pins_retired_compaction_input() {

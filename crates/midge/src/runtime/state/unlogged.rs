@@ -1,9 +1,8 @@
 //! Commits that skipped the WAL and that no published flush covers yet.
 //!
-//! The cloud frontier counts WAL records. A `best_effort()` commit has none, so
-//! the frontier can pass its sequence although the commit is only in memory.
-//! Such a commit reaches the cloud with the flush of its memtable, and this
-//! record says which commits still wait for that.
+//! A WAL sync or cloud acknowledgement can pass a `best_effort()` sequence
+//! while its data is still in memory. A backup needs every live family's
+//! writes through its capture sequence, including those that skipped the WAL.
 
 use super::RuntimeState;
 use cntryl_midge_core::types::ColumnFamilyId;

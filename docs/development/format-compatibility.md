@@ -27,8 +27,9 @@ The compatibility policy applies to:
 
 ## Current Database Formats
 
-Database `FORMAT` version 9 is the 0.5.x format and remains the default for
-new databases. Version 5 named the WAL's
+New databases use `FORMAT` 9. Existing databases may use FORMAT 9 or the
+explicitly upgraded FORMAT 10. Both require SST V5 and cloud WAL catalog v3.
+Version 5 named the WAL's
 history with a segment ledger, `wal/LEDGER` (#842): a checksummed journal that records
 which `wal/{id:020}.wal` files are history, their order, the next segment id and
 the retirement point. Segments carry their final name from creation; there is
@@ -289,7 +290,14 @@ at `tests/fixtures/compatibility/v9_populated_v5_sst_db`. They
 also open a copy with strict recovery and read its persisted value across a
 shutdown and reopen. This fixture records new writer-produced SST bytes with
 their finalized size/CRC, binary key bounds and per-family frontiers, and has an
-empty WAL with its ledger, as every closed FORMAT 9 database does.
+ledger with no pending records. A closed database can also contain WAL records
+needed for recovery.
+
+The published 0.5.3 local and simulated cloud fixtures exercise strict
+reopen, new writes, FORMAT 10 upgrade and recovery. The local fixture also
+exercises rollback by restoring the pre-upgrade backup after FORMAT 10
+writes. The verification suite checks the selected HEAD independently of
+retired FORMAT 9 files. See the [operator rehearsal](../operations/operator-runbook.md#upgrade-and-rollback-rehearsal).
 
 Repository tests retain and reject the FORMAT 9/SST V4 fixture under strict
 and salvage recovery. They also reject the populated FORMAT 8 and FORMAT 3/SST V4 fixtures, a prior FORMAT 2

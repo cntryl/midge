@@ -28,7 +28,7 @@ impl WalActor {
             }
             DurabilityPolicy::BestEffort => {
                 // Before the apply: a record too many only delays an answer.
-                if self.is_cloud_async() {
+                if !state.is_memory_mode() {
                     state.record_unlogged_commit(sequence_plan.cf_id, sequence_plan.range());
                 }
             }

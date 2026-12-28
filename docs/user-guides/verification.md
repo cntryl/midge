@@ -17,6 +17,17 @@ command reports corruption or an inaccessible path. See the
 [migration guide](../operations/migration-guide.md) before using verification
 as part of an upgrade.
 
+FORMAT 9 verification reads the manifest snapshot and journal. FORMAT 10
+verification reports the last edit selected by `metadata/HEAD`. The legacy
+snapshot and journal may remain after an upgrade. Their contents have no
+authority over the selected generation.
+
+The Rust verifier preserves `CompatibilityError` for unsupported metadata
+encodings and `Corruption` for damaged checksums. Both map to CLI exit 4
+under schema version 1. A failed storage read or SST directory listing
+returns a storage error. A missing SST directory is valid when the manifest
+names no SSTs.
+
 ## JSON schema version 1
 
 Every JSON success and error object has an integer `schema_version` field.

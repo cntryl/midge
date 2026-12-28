@@ -276,6 +276,85 @@ fn should_treat_unrecognized_flag_as_path_given_typoed_json_flag_when_verify_inv
 }
 
 #[test]
+fn should_report_storage_failure_when_metadata_or_sst_inventory_is_unreadable() {
+    for name in ["manifest.snapshot.json", "intent_log.json", "sst"] {
+        // Arrange
+        let temp = TempDir::new().expect("database directory");
+        let root = temp.path();
+        write_empty_database(root);
+        if name == "sst" {
+            std::fs::write(root.join(name), b"not a directory").expect("block inventory");
+        } else {
+            std::fs::create_dir(root.join(name)).expect("block metadata read");
+        }
+
+        // Act
+        let output = run_verify(&["verify", "--json", root.to_str().expect("database path")]);
+
+        // Assert
+        let error = parse_stdout(&output);
+        assert_eq!(output.status.code(), Some(3), "{name}: {error}");
+        assert_eq!(error["schema_version"], 1);
+        assert_eq!(error["verification_scope"], "local_path");
+        assert_eq!(error["error_kind"], "storage");
+        assert_eq!(error["status"], "error");
+        assert_eq!(output.stderr, [] as [u8; 0]);
+    }
+}
+
+#[test]
+fn should_preserve_compatibility_errors_when_verifying_unsupported_metadata() {
+    for name in ["manifest.snapshot.json", "intent_log.json"] {
+        // Arrange
+        let temp = TempDir::new().expect("database directory");
+        let root = temp.path();
+        write_empty_database(root);
+        let path = root.join(name);
+        let mut unsupported = std::fs::read(root.join("manifest.json")).unwrap();
+        unsupported[..8].copy_from_slice(b"MDGEMD99");
+        std::fs::write(&path, &unsupported).unwrap();
+
+        // Act
+        let result = cntryl_midge::StorageVerifier::verify_path(root);
+        let output = run_verify(&["verify", "--json", root.to_str().expect("database path")]);
+
+        // Assert
+        assert!(
+            matches!(result, Err(cntryl_midge::MidgeError::CompatibilityError(_))),
+            "{name}: {result:?}"
+        );
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(parse_stdout(&output)["error_kind"], "corruption");
+        assert_eq!(std::fs::read(&path).unwrap(), unsupported);
+    }
+}
+
+#[test]
+fn should_report_corruption_when_the_manifest_checksum_is_damaged() {
+    // Arrange
+    let temp = TempDir::new().expect("database directory");
+    let root = temp.path();
+    write_empty_database(root);
+    let path = root.join("manifest.json");
+    let mut bytes = std::fs::read(&path).expect("read manifest");
+    *bytes.last_mut().expect("checksum") ^= 1;
+    std::fs::write(&path, &bytes).expect("damage checksum");
+
+    // Act
+    let result = cntryl_midge::StorageVerifier::verify_path(root);
+    let output = run_verify(&["verify", "--json", root.to_str().expect("database path")]);
+
+    // Assert
+    assert!(
+        matches!(result, Err(cntryl_midge::MidgeError::Corruption(_))),
+        "{result:?}"
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(parse_stdout(&output)["error_kind"], "corruption");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn should_exit_four_given_corrupt_database_when_midge_verify_runs() {
     // Arrange
     let temp_dir = TempDir::new().expect("temp dir");

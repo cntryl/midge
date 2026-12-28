@@ -5,7 +5,6 @@
 
 use super::intent::IntentLogEntry;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use cntryl_midge_core::io::FsError;
 #[cfg(test)]
 use std::fs;
 #[cfg(any(test, feature = "internal-testing"))]
@@ -291,13 +290,6 @@ impl IntentPersistence {
         }
         tracing::debug!(path = ?p, temp_path = ?temp, "intent file deleted");
         Ok(())
-    }
-}
-
-fn recovery_io_error(error: FsError, context: &str) -> MidgeError {
-    match error {
-        FsError::Timeout(message) => MidgeError::Timeout(message),
-        error => MidgeError::RecoveryFailed(format!("{context}: {error:?}")),
     }
 }
 
