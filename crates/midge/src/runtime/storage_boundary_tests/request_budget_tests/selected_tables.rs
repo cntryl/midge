@@ -44,8 +44,29 @@ fn candidate(fixture: &Fixture) -> Arc<dyn Fs> {
 
 #[test]
 fn should_reopen_a_verified_remote_generation_with_only_a_head_before_any_lookup() {
+    check_reopen(Dialect::GcsXml, None, None);
+}
+
+#[test]
+fn should_reject_a_changed_version_even_when_size_and_etag_are_unchanged() {
+    check_reopen(Dialect::S3, Some("v1/abc+="), Some("v2/abc+="));
+    check_reopen(
+        Dialect::Azure,
+        Some("2026-06-01T17:01:05.0000000Z"),
+        Some("2026-06-01T17:01:06.0000000Z"),
+    );
+}
+
+#[test]
+fn should_reject_a_missing_version_on_a_range_after_successful_selection() {
+    check_reopen(Dialect::S3, Some("version-1"), None);
+    check_reopen(Dialect::Azure, Some("2026-06-01T17:01:05.0000000Z"), None);
+}
+
+fn check_reopen(dialect: Dialect, initial: Option<&'static str>, replacement: Option<&'static str>) {
     // Arrange
-    let fixture = Fixture::new(Dialect::GcsXml);
+    let fixture = Fixture::new(dialect);
+    fixture.state.lock().unwrap().version_id = initial;
     let fs = candidate(&fixture);
     let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
     let deadline = OperationDeadline::from_budget(Duration::from_secs(10));
@@ -65,14 +86,14 @@ fn should_reopen_a_verified_remote_generation_with_only_a_head_before_any_lookup
     let reader = pinned.reader(memory.clone().into()).unwrap();
     let first = reader.get(&0_u32.to_be_bytes(), 1, 0).unwrap();
     let path = fixture.dialect.path(&ID.remote_key());
-    fixture
-        .state
-        .lock()
-        .unwrap()
-        .objects
-        .get_mut(&path)
-        .unwrap()
-        .1 += 1;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        if initial.is_some() {
+            state.version_id = replacement;
+        } else {
+            state.objects.get_mut(&path).unwrap().1 += 1;
+        }
+    }
 
     // Assert
     assert_eq!(startup, [("HEAD".to_string(), path)]);
@@ -83,9 +104,14 @@ fn should_reopen_a_verified_remote_generation_with_only_a_head_before_any_lookup
 
 #[test]
 fn should_reject_opaque_etags_without_immutable_generation_evidence() {
-    for dialect in [Dialect::S3, Dialect::Azure] {
+    for (dialect, version) in [
+        (Dialect::S3, None),
+        (Dialect::S3, Some("null")),
+        (Dialect::Azure, None),
+    ] {
         // Arrange
         let fixture = Fixture::new(dialect);
+        fixture.state.lock().unwrap().version_id = version;
         let fs = candidate(&fixture);
         let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
         let deadline = OperationDeadline::from_budget(Duration::from_secs(10));

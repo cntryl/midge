@@ -166,6 +166,7 @@ struct State {
     objects: HashMap<String, (Vec<u8>, usize)>,
     requests: Vec<(String, String)>,
     fault: CatalogFault,
+    version_id: Option<&'static str>,
     omit_receipts: bool,
     corrupt_upload: bool,
 }
@@ -185,6 +186,18 @@ fn respond(state: &mut State, request: Request) -> Response {
     let Some((bytes, version)) = existing else {
         return Response::new(404, Vec::new());
     };
+    let identify = |response| {
+        let mut response = dialect.identify(response, *version);
+        if let Some(id) = state.version_id {
+            let name = match dialect {
+                Dialect::S3 => "x-amz-version-id",
+                Dialect::Azure => "x-ms-version-id",
+                Dialect::GcsXml => unreachable!(),
+            };
+            response.headers.push((name.into(), id.to_owned()));
+        }
+        response
+    };
     if let Some(range) = header(&request, "range") {
         let (start, end) = range
             .strip_prefix("bytes=")
@@ -193,15 +206,14 @@ fn respond(state: &mut State, request: Request) -> Response {
             .unwrap();
         let start: usize = start.parse().unwrap();
         let end: usize = end.parse().unwrap();
-        let mut response =
-            dialect.identify(Response::new(206, bytes[start..=end].to_vec()), *version);
+        let mut response = identify(Response::new(206, bytes[start..=end].to_vec()));
         response.headers.push((
             "Content-Range".into(),
             format!("bytes {start}-{end}/{}", bytes.len()),
         ));
         return response;
     }
-    dialect.identify(Response::new(200, bytes.clone()), *version)
+    identify(Response::new(200, bytes.clone()))
 }
 
 fn put(state: &mut State, request: Request) -> Response {
@@ -250,6 +262,7 @@ impl Fixture {
             objects: HashMap::new(),
             requests: Vec::new(),
             fault: CatalogFault::None,
+            version_id: None,
             omit_receipts: false,
             corrupt_upload: false,
         }));
