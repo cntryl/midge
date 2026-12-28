@@ -53,6 +53,31 @@ fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost(
 }
 
 #[test]
+fn should_withhold_a_local_acknowledgement_when_cloud_ownership_expires() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    clock.advance(std::time::Duration::from_secs(34));
+    let _winner = store.acquire([10; 16], &deadline).unwrap();
+
+    // Act
+    let sync = cache.sync_group([11; 16]).map(|_| ());
+    let second = cache.append(batch(4, 1), [Ok([row(5)])]);
+
+    // Assert
+    assert!(matches!(sync, Err(MidgeError::Fenced(_))));
+    assert!(matches!(second, Err(MidgeError::Fenced(_))));
+    assert_eq!(before, local::read(&device.fs(), DATABASE).unwrap());
+}
+
+#[test]
 fn should_leave_a_private_cache_untouched_when_another_writer_owns_the_control_record() {
     // Arrange
     let cloud = SimulatedObjectStore::eager();
