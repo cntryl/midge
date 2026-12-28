@@ -42,12 +42,25 @@ impl StartupStoragePath {
             } => (local_cache_path.clone(), false),
         };
         let root: Arc<dyn Fs> = if let Some(injected) = opts.injected_filesystem() {
+            if !memory_mode {
+                cntryl_midge_durability::metadata::format::probe_format_marker(
+                    injected.as_ref(),
+                    &db_path,
+                )?;
+            }
             injected
         } else if memory_mode {
             Arc::new(cntryl_midge_core::io::MockFs::new())
         } else {
-            // Create durably first so a failure keeps its operating-system
-            // error kind; the root then already exists.
+            // Probe an existing host root before even syncing its parent.
+            // Never use host addressing for an injected filesystem.
+            if db_path.is_dir() {
+                let existing = existing_host_root(&db_path)?;
+                cntryl_midge_durability::metadata::format::probe_format_marker(
+                    existing.as_ref(),
+                    &db_path,
+                )?;
+            }
             cntryl_midge_core::io::durable_dir::create_path_durably(&db_path)?;
             Arc::new(
                 cntryl_midge_core::io::RealFs::open_existing(&db_path)

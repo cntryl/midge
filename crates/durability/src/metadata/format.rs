@@ -34,22 +34,36 @@ pub fn current_format_marker_bytes() -> Vec<u8> {
 /// for a database that holds state without one, and the filesystem error when
 /// the marker cannot be read or published.
 pub fn ensure_or_create_format_marker(fs: &Arc<dyn Fs>, db_path: &Path) -> MidgeResult<u32> {
+    if let Some(version) = probe_format_marker(fs.as_ref(), db_path)? {
+        validate_selected_metadata(fs.as_ref(), version)?;
+        return Ok(version);
+    }
+    publish_current_marker(fs)?;
+    Ok(CURRENT_FORMAT_VERSION)
+}
+
+/// Check compatibility without creating a marker or selecting mutable history.
+/// Startup repeats this check under writer authority before using the store.
+///
+/// # Errors
+///
+/// Rejects unreadable, malformed, unsupported and unmarked persisted state.
+pub fn probe_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<Option<u32>> {
     if fs
         .exists(&FsPath::new(FORMAT_FILE))
         .map_err(FsError::into_midge)?
     {
-        return validate_format_marker(fs.as_ref(), db_path);
+        return read_compatible_version(fs, db_path).map(Some);
     }
 
-    if has_persisted_state_without_format_marker(fs.as_ref())? {
+    if has_persisted_state_without_format_marker(fs)? {
         return Err(MidgeError::CompatibilityError(format!(
             "database at '{}' contains persisted state but no {FORMAT_FILE} marker; on-disk state without an explicit format marker is unsupported and must be rebuilt or re-imported",
             db_path.display()
         )));
     }
 
-    publish_current_marker(fs)?;
-    Ok(CURRENT_FORMAT_VERSION)
+    Ok(None)
 }
 
 /// Durably publish the current format marker for a new database.
@@ -79,6 +93,19 @@ fn publish_current_marker(fs: &Arc<dyn Fs>) -> MidgeResult<()> {
 /// Returns `CompatibilityError` for a missing, malformed or unsupported
 /// marker, and the filesystem error when it cannot be read.
 pub fn validate_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
+    let version = read_compatible_version(fs, db_path)?;
+    validate_selected_metadata(fs, version)?;
+    Ok(version)
+}
+
+fn validate_selected_metadata(fs: &dyn Fs, version: u32) -> MidgeResult<()> {
+    if version == MAX_SUPPORTED_FORMAT_VERSION {
+        super::local_authority::LocalMetadataAuthority::validate(fs)?;
+    }
+    Ok(())
+}
+
+fn read_compatible_version(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
     let marker_path = db_path.join(FORMAT_FILE);
     let bytes = read_format_marker(fs).map_err(|error| match error {
         FsError::NotFound(message) => MidgeError::CompatibilityError(format!(
@@ -117,11 +144,8 @@ pub fn validate_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
         )));
     }
 
-    if version == MAX_SUPPORTED_FORMAT_VERSION {
-        if bytes.as_ref() != b"midge-format-version=10\n" {
-            return Err(invalid());
-        }
-        super::local_authority::LocalMetadataAuthority::validate(fs)?;
+    if contents != format!("{FORMAT_PREFIX}{version}\n") {
+        return Err(invalid());
     }
 
     Ok(version)
@@ -132,18 +156,7 @@ pub fn is_format_10(fs: &dyn Fs) -> MidgeResult<bool> {
     if !fs.exists(&path).map_err(FsError::into_midge)? {
         return Ok(false);
     }
-    let bytes = read_format_marker(fs).map_err(FsError::into_midge)?;
-    let version_9 = format!("{FORMAT_PREFIX}{CURRENT_FORMAT_VERSION}\n");
-    let version_10 = format!("{FORMAT_PREFIX}{MAX_SUPPORTED_FORMAT_VERSION}\n");
-    if bytes.as_ref() == version_10.as_bytes() {
-        return Ok(true);
-    }
-    if bytes.as_ref() == version_9.as_bytes() {
-        return Ok(false);
-    }
-    // Malformed and unsupported markers must not route through the v9 path.
-    validate_format_marker(fs, Path::new("."))?;
-    Ok(false)
+    Ok(read_compatible_version(fs, Path::new("."))? == MAX_SUPPORTED_FORMAT_VERSION)
 }
 
 fn read_format_marker(fs: &dyn Fs) -> Result<bytes::Bytes, FsError> {
