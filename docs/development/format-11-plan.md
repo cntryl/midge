@@ -48,9 +48,16 @@ buffered data. [Cloud upload workers](../../crates/durability/src/selection/remo
 can stage sealed segments independently under a confirmed reservation.
 The writer accepts only the next link. The [remote replay path](../../crates/durability/src/selection/history/cloud.rs)
 checks the entire chain before delivering records. The upload API currently
-accepts a resident segment and charges for upload buffers belong to its
-caller. The runtime still needs to connect staged uploads, backpressure,
+accepts a resident segment. Its caller must budget the segment and upload
+buffers. The runtime still needs to connect staged uploads, backpressure,
 cache recovery and acknowledgement waiters to these operations.
+
+The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
+prepares flushes and compactions with verified V6 outputs. A local GCS XML
+test reads the surviving table after compaction, WAL retirement and writer
+replacement. A separate test stages a transaction before a conflicting flush
+and delivers it late. Publication checks the first transaction per family
+against both pending and installed cuts. No path here deletes retired objects.
 
 The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
 [publication checks](../../crates/durability/src/selection/table.rs) verify
