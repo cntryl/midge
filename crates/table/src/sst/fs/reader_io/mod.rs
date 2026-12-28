@@ -244,13 +244,22 @@ pub(crate) fn visit_point_page(
     memory: ReadMemory,
     mut visit: impl FnMut(Bytes, KeyState) -> MidgeResult<bool>,
 ) -> MidgeResult<bool> {
+    let layout = crate::sst::data_block::DataBlockLayout::parse(&bytes)?;
     let mut cursor = BlockEntryCursor::new(
-        bytes,
+        bytes.clone(),
         reverse,
         Some(memory),
         state::ScanIntervalScratch::default(),
     )?;
     while let Some(row) = cursor.next()? {
+        // Independent restart seeks cannot check the continuation flag.
+        // Forward publication walks have the preceding key at each boundary.
+        if !reverse
+            && cursor.remaining_intervals > 0
+            && cursor.block.as_ref().is_some_and(|block| cursor.taken == block.len())
+        {
+            layout.validate_restart_link(cursor.next_interval, &row.key)?;
+        }
         let state = match row.value {
             Some(value) => KeyState::Value(value, row.sequence, row.expiration, row.entry_type),
             None => KeyState::Tombstone(row.sequence),
