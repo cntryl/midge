@@ -220,6 +220,101 @@ fn should_retain_a_whole_segment_when_only_one_family_is_flushed() {
 }
 
 #[test]
+fn should_restore_exactly_the_selected_local_cut_when_buffered_bytes_survive() {
+    // Arrange
+    let source = CrashDevice::new();
+    let mut log = pending(&source);
+    log.commit_intent([10; 16], [12; 16]).unwrap();
+    log.rotate([13; 16]).unwrap();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    let cut = log.sync_group([14; 16]).unwrap().clone();
+    log.append(batch(7, 1), [Ok([row(8)])]).unwrap();
+    let orphan = candidate(&source, 21);
+    let backup = CrashDevice::new();
+    let destination = CrashDevice::new();
+
+    // Act
+    let saved = local::backup(&source.fs(), &backup.fs(), DATABASE, [31; 16]).unwrap();
+    log.sync_group([15; 16]).unwrap();
+    backup.power_loss_with(|_| 0);
+    let restored = local::restore(&backup.fs(), &destination.fs(), DATABASE, [32; 16]).unwrap();
+    destination.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(&destination);
+
+    // Assert
+    assert_eq!(cut, saved);
+    assert_eq!(cut, restored);
+    assert_eq!(catalog.tables().count(), 1);
+    assert_eq!(rows, [5]);
+    assert!(!backup.files().contains_key("ROOT"));
+    assert!(!destination.files().contains_key(&orphan.id().name()));
+    let selected = cut.active.unwrap();
+    assert_eq!(
+        destination.files()[&local::segment_path(selected.segment).0].len() as u64,
+        selected.end
+    );
+    assert!(local::restore(&backup.fs(), &destination.fs(), DATABASE, [33; 16]).is_err());
+    assert_eq!(recovered(&destination).1, [5]);
+}
+
+#[test]
+fn should_leave_the_destination_untouched_when_a_backup_is_incomplete_or_foreign() {
+    // Arrange
+    let source = CrashDevice::new();
+    let log = pending(&source);
+    let backup = CrashDevice::new();
+    let cut = local::backup(&source.fs(), &backup.fs(), DATABASE, [31; 16]).unwrap();
+    drop(log);
+    let mut files = backup.files();
+    files.remove(&local::metadata_path(&cut.intents).unwrap().0);
+    let incomplete = CrashDevice::with_files(&files);
+    let old =
+        CrashDevice::with_files(&[("FORMAT".into(), b"midge-format-version=10\n".to_vec())].into());
+    let destination = CrashDevice::new();
+
+    // Act
+    for (invalid, id) in [
+        (&incomplete, DATABASE),
+        (&backup, [42; 16]),
+        (&old, DATABASE),
+    ] {
+        let result = local::restore(&invalid.fs(), &destination.fs(), id, [32; 16]);
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(destination.files().len(), 0);
+    }
+}
+
+#[test]
+fn should_keep_restore_unopenable_when_a_selected_object_sync_fails() {
+    // Arrange
+    let source = CrashDevice::new();
+    let log = pending(&source);
+    let backup = CrashDevice::new();
+    local::backup(&source.fs(), &backup.fs(), DATABASE, [31; 16]).unwrap();
+    drop(log);
+    let destination = CrashDevice::new();
+    let fault = destination.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(1).0,
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let result = local::restore(&backup.fs(), &destination.fs(), DATABASE, [32; 16]);
+    destination.power_loss_with(|d| d.options - 1);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(destination.fired(fault));
+    assert!(!destination.files().contains_key("ROOT"));
+    assert!(local::read(&destination.fs(), DATABASE).is_err());
+}
+
+#[test]
 fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
     // Arrange
     let device = CrashDevice::new();
