@@ -282,9 +282,10 @@ pub struct WalState {
     /// WAL bytes appended by this process, across segments. In memory only:
     /// it measures how much local WAL a family's memtable pins (#552).
     pub(crate) appended_bytes: u64,
-    /// The segment ledger (#842): which WAL files are history and which
-    /// segment the writer appends to. It is the only open-segment authority
-    /// in every mode (#851); memory mode keeps it in memory.
+    /// Active prefix confirmed by the journal worker. A ledger-backed writer
+    /// derives its segment from the ledger instead.
+    pub(crate) selected: Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix>,
+    /// The segment ledger for ledger-backed and in-memory writers.
     pub(crate) history: crate::runtime::wal_history::WalHistory,
 }
 
@@ -295,6 +296,7 @@ impl WalState {
             pending_writes: 0,
             frontiers: crate::runtime::frontiers::WalFrontiers::default(),
             appended_bytes: 0,
+            selected: None,
             history,
         }
     }
@@ -307,9 +309,19 @@ impl WalState {
             .advance_cloud_over(sequence, open.prev.last_seq, open.first_seq);
     }
 
-    /// The segment the WAL writer appends to: the ledger's open segment.
+    /// The segment the WAL writer appends to.
     pub(crate) fn open_segment(&self) -> cntryl_midge_durability::wal::ledger::SegmentId {
-        self.history.ledger().open_segment()
+        self.selected.map_or_else(
+            || self.history.ledger().open_segment(),
+            |prefix| prefix.segment_id,
+        )
+    }
+
+    pub(crate) fn next_segment_id(&self) -> u64 {
+        self.selected.map_or_else(
+            || self.history.ledger().next_segment_id(),
+            |prefix| prefix.segment_id.saturating_add(1),
+        )
     }
 }
 
@@ -1480,6 +1492,18 @@ impl RuntimeState {
     ) -> MidgeResult<std::ops::RangeInclusive<u64>> {
         use cntryl_midge_durability::wal::sequence::{allocate, refill_due, Allocation};
         let last = self.sequence;
+        if let Some(prefix) = self.wal.selected {
+            return match allocate(last, prefix.sequence_limit, count) {
+                Some(Allocation::Ready(range)) => {
+                    self.sequence = *range.end();
+                    Ok(range)
+                }
+                Some(Allocation::NeedsReservation { .. }) => Err(MidgeError::Busy(
+                    "extend the journal sequence reservation before allocating".into(),
+                )),
+                None => Err(MidgeError::ResourceLimit("sequence space exhausted".into())),
+            };
+        }
         let reserved = self.wal.history.ledger().seq_reserved_through();
         if allocate(last, reserved, count).is_none() {
             return Err(MidgeError::ResourceLimit(

@@ -202,7 +202,7 @@ impl WalActor {
         } else {
             None
         };
-        let sequence_plan = Self::allocate_transaction_sequences(state, ops.len(), cf_id)?;
+        let sequence_plan = self.allocate_transaction_sequences(state, ops.len(), cf_id)?;
         let (apply_ops, wal_batch) = match self.build_transaction_wal_batch(
             state,
             ops,
@@ -627,6 +627,7 @@ impl WalActor {
     }
 
     pub(super) fn allocate_transaction_sequences(
+        &self,
         state: &mut RuntimeState,
         ops_count: usize,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
@@ -644,6 +645,20 @@ impl WalActor {
                     "transaction operation count exceeds sequence space".into(),
                 )
             })?;
+        if let Some(prefix) = self
+            .writer()
+            .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix)
+        {
+            if prefix.writer_epoch != self.current_epoch
+                || state.wal.selected.is_some_and(|active| active != prefix)
+                || state.sequence < prefix.through
+            {
+                return Err(MidgeError::Fenced(
+                    "journal allocation authority changed".into(),
+                ));
+            }
+            state.wal.selected = Some(prefix);
+        }
         let range = state.allocate_sequences(count)?;
         let txn_id = match state.next_txn_id() {
             Ok(txn_id) => txn_id,

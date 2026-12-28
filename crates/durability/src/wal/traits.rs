@@ -79,6 +79,8 @@ pub struct SelectedWalPrefix {
     pub segment_id: u64,
     pub end_offset: u64,
     pub through: u64,
+    /// Inclusive limit of the reservation that covers this active log.
+    pub sequence_limit: u64,
 }
 
 /// Physical completion for precisely the requested prefix. The device may

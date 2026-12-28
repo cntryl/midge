@@ -281,7 +281,7 @@ impl WalActor {
                 .unwrap_or_else(|| MidgeError::RecoveryFailed("the WAL is fenced".to_string())));
         }
         let old_segment = state.wal.open_segment();
-        let next_segment = state.wal.history.ledger().next_segment_id();
+        let next_segment = state.wal.next_segment_id();
         let max_sequence = self.open_segment_max_sequence();
         if ticket.segment_id() != old_segment
             || ticket.next_segment_id() != next_segment
@@ -295,6 +295,10 @@ impl WalActor {
             ));
             self.fence_transition(state, error.to_string());
             return Err(error);
+        }
+
+        if let Some(prefix) = state.wal.selected {
+            return self.rotate_selected(state, ticket, prefix);
         }
 
         // The next segment starts past every sequence handed out.
@@ -371,6 +375,41 @@ impl WalActor {
             next_segment,
             max_sequence,
         })
+    }
+
+    fn rotate_selected(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+        prefix: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+    ) -> MidgeResult<WalRotationReceipt> {
+        self.begin_io_transition(WalTransitionOperation::Rotate)?;
+        self.mark_transition_sealed(prefix.segment_id);
+        let result = self
+            .writer()
+            .and_then(|writer| writer.rotate_selected(prefix, self.storage_io_timeout))
+            .ok_or_else(|| MidgeError::Internal("journal worker lost rotation capability".into()))
+            .and_then(std::convert::identity)
+            .and_then(|next| {
+                if next.writer_epoch != self.current_epoch
+                    || next.segment_id != ticket.next_segment_id()
+                    || next.through != prefix.through
+                    || next.end_offset == 0
+                {
+                    return Err(MidgeError::Internal(
+                        "journal rotation receipt mismatch".into(),
+                    ));
+                }
+                self.ensure_lease_validity()?;
+                self.finish_io_transition()?;
+                state.wal.selected = Some(next);
+                Ok(WalRotationReceipt {
+                    sealed_segment: prefix.segment_id,
+                    next_segment: next.segment_id,
+                    max_sequence: ticket.max_sequence(),
+                })
+            });
+        result.inspect_err(|error| self.fence_transition(state, error.to_string()))
     }
 
     /// Undo a rotation that did nothing irreversible: the writer stays on

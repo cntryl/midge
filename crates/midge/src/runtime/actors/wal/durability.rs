@@ -317,10 +317,14 @@ impl WalActor {
                         && prefix.end_offset == bytes
                         && prefix.through == receipt.durable_sequence =>
                 {
+                    state.wal.selected = Some(prefix);
                     Ok(())
                 }
                 Some(_) => Err(MidgeError::Internal(
                     "WAL sync receipt differs from selected prefix".into(),
+                )),
+                None if state.wal.selected.is_some() => Err(MidgeError::Internal(
+                    "journal writer lost its selected prefix".into(),
                 )),
                 None => match group {
                     Some(group) => state.wal.history.record_sync_in_group(bytes, group),

@@ -74,7 +74,7 @@ impl super::EventLoop {
         }
         self.pipeline.wal_transition.ensure_ready()?;
         let segment_id = self.state.wal.open_segment();
-        let next_segment_id = self.state.wal.history.ledger().next_segment_id();
+        let next_segment_id = self.state.wal.next_segment_id();
         let max_sequence = self.actors.wal_actor.open_segment_max_sequence();
         let ticket =
             self.pipeline
@@ -110,7 +110,7 @@ impl super::EventLoop {
     pub(super) fn seal_cloud_wal_without_enqueue_for_test(&mut self) -> MidgeResult<(u64, u64)> {
         self.pipeline.wal_transition.ensure_ready()?;
         let segment_id = self.state.wal.open_segment();
-        let next_segment_id = self.state.wal.history.ledger().next_segment_id();
+        let next_segment_id = self.state.wal.next_segment_id();
         let max_sequence = self.actors.wal_actor.open_segment_max_sequence();
         let ticket =
             self.pipeline

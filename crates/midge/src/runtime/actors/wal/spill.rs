@@ -100,7 +100,7 @@ impl WalActor {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, None)?)?;
         }
         let _memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, None)?;
-        let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
+        let sequence_plan = self.allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         let op_bytes = Self::preflight_spilled_ops(
             state,
@@ -213,7 +213,7 @@ impl WalActor {
         }
         let memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, Some(memory))?;
         let (_append_reservation, append_memory) = source.reserve_append_workspace(memory)?;
-        let sequence_plan = Self::allocate_transaction_sequences(state, source.len(), cf_id)?;
+        let sequence_plan = self.allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         let op_bytes = Self::preflight_spilled_ops(
             state,

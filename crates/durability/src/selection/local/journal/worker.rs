@@ -161,6 +161,7 @@ impl Worker {
             segment_id: prefix.segment_id,
             end_offset: prefix.end_offset,
             through: prefix.last_sequence,
+            sequence_limit: self.log.journal().selector.selected.sequence_limit,
         };
         self.latest = None;
         Ok(receipt)
@@ -275,6 +276,7 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
             segment_id: active.segment,
             end_offset: active.end,
             through: journal.selected_through,
+            sequence_limit: root.sequence_limit,
         },
     }));
     let worker = Worker {
