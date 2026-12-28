@@ -123,6 +123,59 @@ fn should_rebind_selected_v6_tables_when_restoring_to_a_new_cloud_namespace() {
 }
 
 #[test]
+fn should_keep_the_private_suffix_when_a_cloud_flush_omits_a_locally_durable_row() {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (store, genesis) = control(cloud.clone());
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [4; 16]).unwrap();
+    let txn = Transaction {
+        id: 1,
+        family: 0,
+        begin: 1,
+        commit: 4,
+    };
+    let row = |seq, key: &'static [u8]| TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Put,
+        key: bytes::Bytes::from_static(key),
+        value: Some(bytes::Bytes::from_static(b"v")),
+        seq,
+        expiration: None,
+        range_end: None,
+    };
+    cache
+        .append(txn, [Ok([row(2, b"k"), row(3, b"missing")])])
+        .unwrap();
+    cache.sync_group([5; 16]).unwrap();
+    let before = store.read(&deadline).unwrap();
+    let source = frozen_rows();
+    let flush = remote_flush(&fixture, cloud, &deadline, &source, 4);
+
+    // Act
+    let result = writer.prepare_flush([6; 16], flush, &deadline);
+    drop(cache);
+    device.power_loss_with(|d| d.options - 1);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let recovered = store
+        .recover_memtables(Some(&device.fs()), &deadline, &memory)
+        .unwrap();
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(before, recovered.root);
+    assert_eq!(
+        recovered.memtables[&0].get_at_seq(b"missing", 4).unwrap(),
+        Some(b"v".to_vec())
+    );
+}
+
+#[test]
 fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transaction() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
