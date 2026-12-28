@@ -261,18 +261,18 @@ impl Level {
 }
 
 #[derive(Default)]
-struct Stats {
-    points: u64,
-    ranges: u64,
+pub(super) struct Stats {
+    pub(super) points: u64,
+    pub(super) ranges: u64,
     lower: Option<Vec<u8>>,
     upper: Vec<u8>,
     min: u64,
     max: u64,
-    expiry: Option<u64>,
+    pub(super) expiry: Option<u64>,
 }
 
 impl Stats {
-    fn observe(&mut self, low: &[u8], high: &[u8], seq: u64) {
+    pub(super) fn observe(&mut self, low: &[u8], high: &[u8], seq: u64) {
         if self.lower.is_none() {
             self.min = seq;
         }
@@ -286,7 +286,7 @@ impl Stats {
         }
     }
 
-    fn encode(&self, family: u32, pages: u32) -> MidgeResult<Vec<u8>> {
+    pub(super) fn encode(&self, family: u32, pages: u32) -> MidgeResult<Vec<u8>> {
         let mut out = Vec::new();
         out.put_u32_le(family);
         out.put_u32_le(pages);

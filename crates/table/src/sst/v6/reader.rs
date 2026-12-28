@@ -10,9 +10,12 @@ use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
 use std::sync::Arc;
 
+mod walk;
+
 /// One immutable handle backs the tail and all later reads. A remote caller
 /// must open this handle against the exact version selected by the manifest.
 pub struct Reader<'a> {
+    family: u32,
     file: &'a dyn ReadFile,
     memory: ReadMemory,
     footer: Footer,
@@ -55,6 +58,7 @@ impl<'a> Reader<'a> {
         }
         let footer = Footer::decode(&tail[tail.len() - FOOTER_SIZE..], len, table)?;
         let reader = Self {
+            family,
             file,
             memory,
             footer,

@@ -246,6 +246,32 @@ impl BlockEntryCursor {
     }
 }
 
+/// Shared restart cursor for formats with the same row grammar.
+pub(crate) fn visit_point_page(
+    bytes: Bytes,
+    reverse: bool,
+    memory: ReadMemory,
+    mut visit: impl FnMut(Bytes, KeyState) -> MidgeResult<bool>,
+) -> MidgeResult<bool> {
+    let mut cursor = BlockEntryCursor::new(
+        bytes,
+        SST_FORMAT_V5,
+        reverse,
+        Some(memory),
+        state::ScanIntervalScratch::default(),
+    )?;
+    while let Some(row) = cursor.next()? {
+        let state = match row.value {
+            Some(value) => KeyState::Value(value, row.sequence, row.expiration, row.entry_type),
+            None => KeyState::Tombstone(row.sequence),
+        };
+        if !visit(row.key, state)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Reconstructs prefix-compressed keys once for point, range, and raw scans.
 #[derive(Default)]
 struct BlockEntryDecoder {
