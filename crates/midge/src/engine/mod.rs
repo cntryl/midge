@@ -434,6 +434,8 @@ impl Engine {
         let _snapshot_acquisition = self
             .runtime_handle
             .begin_snapshot_acquisition(self.sequence.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(test)]
+        tests::snapshot_publication::pause_caller();
 
         if !self
             .runtime_handle

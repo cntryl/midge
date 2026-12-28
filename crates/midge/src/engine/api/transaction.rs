@@ -756,6 +756,8 @@ impl Transaction {
 
         let result = match commit_result {
             Ok(sequence) => {
+                #[cfg(test)]
+                crate::engine::tests::snapshot_publication::pause_caller();
                 self.sequence_publisher.store(sequence, Ordering::SeqCst);
                 let durability_started_at = CommitTiming::phase_start(timing.as_ref());
                 let result = self

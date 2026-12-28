@@ -20,7 +20,7 @@ mod memory_reclaim_cost;
 mod metadata_format_compatibility;
 mod range_tombstone_gc;
 mod shared_memory_reads;
-mod snapshot_publication;
+pub(super) mod snapshot_publication;
 mod writer_fence_wait;
 
 #[cfg(feature = "internal-testing")]
