@@ -29,6 +29,7 @@ fn first() -> Root {
         intents: Reference::from_bytes(Kind::Intents, [5; 16], b"intents", None),
         wal: None,
         retired: 0,
+        anchor_sequence: 0,
         anchor: [0; 32],
         active: Some(Prefix {
             segment: 1,

@@ -417,6 +417,45 @@ impl Journal {
         self.edit_catalog(publication, |catalog| catalog.settle(id))
     }
 
+    /// Advance the retirement anchor through the longest covered prefix.
+    /// Does not unlink any file. Returns the last retired segment ID.
+    ///
+    /// # Errors
+    /// Rejects damaged coverage, lost authority and failed publication.
+    pub fn retire_covered(&mut self, publication: Identity) -> MidgeResult<u64> {
+        self.ready()?;
+        let selector = &mut self.selector;
+        let current = &selector.selected;
+        let fs = selector.fs.as_ref();
+        let Some(checkpoint) = super::history::checkpoint(fs, current)? else {
+            return Ok(current.retired);
+        };
+        let mut candidate = successor(current, publication)?;
+        candidate.validate_after(current)?;
+        let mut pending = Some(checkpoint);
+        let mut result = Err(invalid("retirement did not run"));
+        selector.fenced = true;
+        selector
+            .lease
+            .with_writer_epoch(
+                &hex::encode(current.owner),
+                current.epoch,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                &mut || {
+                    result = pending
+                        .take()
+                        .ok_or_else(|| invalid("repeated retirement"))
+                        .and_then(|checkpoint| checkpoint.stage(fs, &mut candidate));
+                },
+            )
+            .map_err(|e| e.into_writer_effect_error("retirement"))?;
+        result?;
+        candidate.validate_after(current)?;
+        selector.fenced = false;
+        selector.publish(candidate)?;
+        Ok(selector.selected.retired)
+    }
+
     /// Publish exactly the appended transactions after the WAL sync and ROOT
     /// replacement barriers. A buffered suffix never advances this proof.
     ///

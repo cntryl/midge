@@ -136,6 +136,7 @@ pub struct Root {
     pub intents: Reference,
     pub wal: Option<Reference>,
     pub retired: u64,
+    pub anchor_sequence: u64,
     pub anchor: Fingerprint,
     pub active: Option<Prefix>,
     pub remote_ancestor: Option<Fingerprint>,
@@ -150,6 +151,8 @@ impl Root {
             || self.generation == 0
             || (self.generation == 1) != (self.predecessor == [0; 32])
             || self.retired > self.segment_limit
+            || self.anchor_sequence > self.sequence_limit
+            || self.retired == 0 && self.anchor_sequence != 0
             || (self.retired == 0) != (self.anchor == [0; 32])
             || self.remote_ancestor == Some([0; 32])
             || (self.active.is_none() && self.remote_ancestor.is_some())
@@ -194,6 +197,8 @@ impl Root {
             || self.sequence_limit < previous.sequence_limit
             || self.segment_limit < previous.segment_limit
             || self.retired < previous.retired
+            || self.anchor_sequence < previous.anchor_sequence
+            || self.retired == previous.retired && self.anchor_sequence != previous.anchor_sequence
             || (self.retired == previous.retired && self.anchor != previous.anchor)
             || self.active.is_some() != previous.active.is_some()
             || self.remote_ancestor.is_some() != previous.remote_ancestor.is_some()

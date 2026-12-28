@@ -75,7 +75,7 @@ fn recovered(device: &CrashDevice) -> (local::Catalog, Vec<u64>) {
 }
 
 #[test]
-fn should_keep_wal_rows_until_the_output_and_frontier_are_selected_together() {
+fn should_keep_wal_rows_until_the_flush_is_selected() {
     // Arrange
     let device = CrashDevice::new();
     let mut log = pending(&device);
@@ -92,7 +92,7 @@ fn should_keep_wal_rows_until_the_output_and_frontier_are_selected_together() {
     assert_eq!(old.tables().count(), 0);
     assert_eq!(old_rows, [2]);
     assert!(!selected.pending([10; 16]));
-    assert!(rows.is_empty());
+    assert_eq!(rows, Vec::<u64>::new());
     let (level, proof) = selected.tables().next().unwrap();
     assert_eq!(level, 0);
     let mut files = device.files();
@@ -149,7 +149,7 @@ fn should_keep_compaction_inputs_live_until_the_replacement_is_durable() {
     assert_eq!(before.tables().next().unwrap().1.id().table, [11; 16]);
     assert_eq!(after.tables().collect::<Vec<_>>(), [(1, &output)]);
     assert!(after.retired([11; 16]));
-    assert!(rows.is_empty());
+    assert_eq!(rows, Vec::<u64>::new());
     assert!(device
         .files()
         .contains_key(&before.tables().next().unwrap().1.id().name()));
@@ -216,7 +216,7 @@ fn should_retain_a_whole_segment_when_only_one_family_is_flushed() {
     assert_eq!(rows, [5]);
     assert_eq!(retired, 1);
     assert!(local::read(&device.fs(), DATABASE).unwrap().wal.is_none());
-    assert!(recovered(&device).1.is_empty());
+    assert_eq!(recovered(&device).1, Vec::<u64>::new());
 }
 
 #[test]

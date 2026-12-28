@@ -142,6 +142,7 @@ impl Genesis {
             intents,
             wal: None,
             retired: 0,
+            anchor_sequence: 0,
             anchor: [0; 32],
             active: None,
             remote_ancestor: None,
@@ -261,6 +262,16 @@ impl Catalog {
             }
             FamilyFrontier::Live { .. } => Err(invalid("family frontier splits a transaction")),
         }
+    }
+
+    pub(super) fn covers(&self, maxima: &BTreeMap<u32, u64>) -> MidgeResult<bool> {
+        for (&family, &last) in maxima {
+            if matches!(self.live.frontiers.get(family)?, FamilyFrontier::Live{through_sequence} if through_sequence < last)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn create(&mut self, name: &str) -> MidgeResult<u32> {

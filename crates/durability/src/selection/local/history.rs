@@ -100,15 +100,20 @@ pub(super) fn extend(
     };
     page.id = id;
     let bytes = page.append(Sealed { end, summary }, root.wal.clone())?;
+    let reference = store_page(fs, id, bytes)?;
+    let mut candidate = root.clone();
+    candidate.wal = Some(reference.clone());
+    check_extent(fs, &candidate)?;
+    Ok(reference)
+}
+
+fn store_page(fs: &dyn Fs, id: Identity, bytes: Vec<u8>) -> MidgeResult<Reference> {
     let reference = Reference::from_bytes(Kind::WalHistory, id, &bytes, None);
     let mut file = super::journal::new_file(fs, &history_path(id))?;
     file.write_at(0, bytes.into())
         .map_err(FsError::into_midge)?;
     file.sync(Durability::Durable)
         .map_err(FsError::into_midge)?;
-    let mut candidate = root.clone();
-    candidate.wal = Some(reference.clone());
-    pages(fs, &candidate)?;
     Ok(reference)
 }
 
@@ -161,7 +166,11 @@ fn walk(
     pages: &[Page],
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
-    let mut previous: Option<Link> = None;
+    let mut previous = (root.retired != 0).then_some(Link {
+        segment: root.retired,
+        digest: root.anchor,
+        last_sequence: root.anchor_sequence,
+    });
     let mut scan = |prefix: Prefix| {
         let path = segment_path(prefix.segment);
         let file = fs
@@ -195,6 +204,56 @@ pub(super) fn verify(
     walk(fs, root, &chain, |txn, _| {
         catalog.needs_replay(txn).map(|_| ())
     })
+}
+
+pub(super) struct Checkpoint {
+    anchor: Link,
+    suffix: Vec<Page>,
+}
+
+pub(super) fn checkpoint(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Option<Checkpoint>> {
+    let catalog = super::Catalog::read(fs, root)?;
+    let mut suffix = pages(fs, root)?;
+    walk(fs, root, &suffix, |txn, _| {
+        catalog.needs_replay(txn).map(|_| ())
+    })?;
+    let mut anchor = None;
+    for page in &mut suffix {
+        let mut count = 0;
+        for entry in &page.entries {
+            if !catalog.covers(&entry.summary.maxima)? {
+                break;
+            }
+            count += 1;
+            anchor = Some(entry.summary.link);
+        }
+        page.entries.drain(..count);
+        if !page.entries.is_empty() {
+            break;
+        }
+    }
+    suffix.retain(|page| !page.entries.is_empty());
+    Ok(anchor.map(|anchor| Checkpoint { anchor, suffix }))
+}
+
+impl Checkpoint {
+    pub(super) fn stage(mut self, fs: &dyn Fs, candidate: &mut Root) -> MidgeResult<()> {
+        candidate.retired = self.anchor.segment;
+        candidate.anchor = self.anchor.digest;
+        candidate.anchor_sequence = self.anchor.last_sequence;
+        candidate.wal = None;
+        for (index, page) in self.suffix.iter_mut().enumerate() {
+            page.previous = candidate.wal.take();
+            page.depth = u8::try_from(index + 1).map_err(|_| invalid("history depth"))?;
+            let seed = [candidate.publication, page.id].concat();
+            page.id
+                .copy_from_slice(&crate::selection::digest(&seed)[..16]);
+            candidate.wal = Some(store_page(fs, page.id, wire::encode(MAGIC, page)?)?);
+        }
+        fs.sync_dir(&FsPath::new("."), Durability::Durable)
+            .map_err(FsError::into_midge)?;
+        check_extent(fs, candidate)
+    }
 }
 
 /// Verify every sealed segment and the active prefix before replaying the

@@ -142,7 +142,8 @@ impl Header {
                     || p.digest == [0; 32]
                     || p.last_sequence > root.sequence_limit
                     || p.segment < root.retired
-                    || p.segment == root.retired && p.digest != root.anchor
+                    || p.segment == root.retired
+                        && (p.digest != root.anchor || p.last_sequence != root.anchor_sequence)
             })
         {
             return Err(invalid("WAL identity, reservation or predecessor"));
