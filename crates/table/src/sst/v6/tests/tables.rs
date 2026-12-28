@@ -53,6 +53,65 @@ fn table(points: impl IntoIterator<Item = Point>, ranges: &[RangeTombstone]) -> 
 }
 
 #[test]
+fn should_inspect_both_indexes_without_fetching_the_data_pages_until_requested() {
+    // Arrange
+    let mut rows = (1..=2048_u32)
+        .map(|n| point(&n.to_be_bytes(), 7, 2))
+        .collect::<Vec<_>>();
+    rows[4].expiration = Some(23);
+    let deletion = RangeTombstone::new(vec![1], vec![2], 12);
+    let object = table(rows, &[deletion]);
+    let memory = ResourceBudget::new(512 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, memory.clone().into()).unwrap();
+
+    // Act
+    let properties = reader.properties().unwrap();
+    let mut points = 0;
+    let mut ranges = 0;
+    reader
+        .visit_index(|entry| {
+            match entry.boundary {
+                Boundary::Point { upper, .. } => {
+                    assert_eq!(upper.len(), 4);
+                    points += 1;
+                }
+                Boundary::Range { start, end, .. } => {
+                    assert_eq!(start, &[1]);
+                    assert_eq!(end, &[2]);
+                    ranges += 1;
+                }
+            }
+            Ok(true)
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(properties.points, 2048);
+    assert_eq!(properties.ranges, 1);
+    assert_eq!(properties.earliest_expiry, Some(23));
+    assert_eq!((properties.min_sequence, properties.max_sequence), (7, 12));
+    assert_eq!(&properties.lower[..], &1_u32.to_be_bytes());
+    assert_eq!(&properties.upper[..], &[2]);
+    assert!(points > 1);
+    assert_eq!(ranges, 1);
+    assert_eq!(properties.data_pages, points + ranges);
+    assert_eq!(reader.read_counts().1, 0);
+    reader
+        .visit_index(|entry| {
+            let block = reader.read_indexed(&entry)?;
+            assert_eq!(block.ordinal, entry.ordinal());
+            assert!(!block.data().is_empty());
+            Ok(false)
+        })
+        .unwrap();
+    assert_eq!(reader.read_counts().1, 1);
+    drop(reader);
+    assert!(memory.used() > 0);
+    drop(properties);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
 fn should_hide_older_versions_when_a_winner_expires_or_a_range_covers_it() {
     // Arrange
     let mut rows = vec![point(b"a", 7, 7), point(b"a", 4, 4), point(b"c", 1, 1)];
