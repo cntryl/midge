@@ -1,0 +1,404 @@
+//! One worker owns the active journal. The actor observes the append tail
+//! and durable selection only after the corresponding operation succeeds.
+use super::{invalid, AppendedGroup, CacheJournal, Journal, MidgeError, MidgeResult};
+use crate::lease::WriterEffectGroup;
+use crate::wal::{
+    append_completion::{AppendResult, WalAppendPrefix, WalPendingAppend},
+    format::{SealedFacts, SegmentTail},
+    sequenced::SequencedWalUnit,
+    traits::{
+        SelectedWalPrefix, WalAppendError, WalPendingSync, WalSyncCompletion, WalSyncPrefix,
+        WalWriter, WriteAuthority,
+    },
+    writer_authority::PendingWriterEffect,
+    WalRecord,
+};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
+use parking_lot::{Mutex, RwLock};
+use std::sync::Arc;
+use std::time::Duration;
+
+impl Journal {
+    /// Transfer a fresh active segment to the WAL actor's worker.
+    ///
+    /// # Errors
+    /// Rejects an interrupted or already populated active file and thread creation failures.
+    pub fn into_writer(self, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWriter>> {
+        start_worker(Log::Local(self), memory)
+    }
+}
+
+impl CacheJournal {
+    /// Run the same worker under the private cache's cloud authority.
+    ///
+    /// # Errors
+    /// Rejects stale authority, a populated active file and thread creation failures.
+    pub fn into_writer(self, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWriter>> {
+        self.selected()?;
+        start_worker(Log::Cache(self), memory)
+    }
+}
+
+enum Log {
+    Local(Journal),
+    Cache(CacheJournal),
+}
+
+impl Log {
+    fn journal(&self) -> &Journal {
+        match self {
+            Self::Local(journal) => journal,
+            Self::Cache(cache) => &cache.journal,
+        }
+    }
+
+    fn write<T>(
+        &mut self,
+        effect: PendingWriterEffect,
+        operation: impl FnOnce(&mut Journal) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        // The journal itself acquires the filesystem effect lock. Validate
+        // the request grant outside it to avoid recursively taking that lock.
+        let active = effect.activate()?;
+        active.run(|| ()).map_err(|e| e.error)?;
+        let result = match self {
+            Self::Local(journal) => operation(journal),
+            Self::Cache(cache) => cache.write(operation),
+        }?;
+        active
+            .run(|| ())
+            .map_err(|e| MidgeError::OutcomeUnknown(e.error.to_string()))?;
+        Ok(result)
+    }
+}
+
+struct Progress {
+    tail: SegmentTail,
+    position: u64,
+    selected: SelectedWalPrefix,
+}
+
+enum Request {
+    Stop,
+    Append {
+        prefix: WalAppendPrefix,
+        units: Vec<SequencedWalUnit>,
+        charge: ResourceReservation,
+        effect: PendingWriterEffect,
+        response: Sender<AppendResult>,
+    },
+    Sync {
+        prefix: WalSyncPrefix,
+        effect: PendingWriterEffect,
+        response: Sender<MidgeResult<WalSyncCompletion>>,
+    },
+}
+
+struct Worker {
+    log: Log,
+    latest: Option<AppendedGroup>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+impl Worker {
+    fn append(
+        &mut self,
+        effect: PendingWriterEffect,
+        prefix: WalAppendPrefix,
+        units: &[SequencedWalUnit],
+    ) -> AppendResult {
+        let group = self
+            .log
+            .write(effect, |journal| journal.append_sequenced(prefix, units))
+            .map_err(WalAppendError::unknown)?;
+        let completion = group.completion();
+        let mut progress = self.progress.lock();
+        for unit in units {
+            progress.tail.count(unit.commit_sequence, unit.cf_id);
+        }
+        progress.position = completion.end_offset;
+        self.latest = Some(group);
+        Ok(completion)
+    }
+
+    fn sync(
+        &mut self,
+        effect: PendingWriterEffect,
+        prefix: WalSyncPrefix,
+    ) -> MidgeResult<WalSyncCompletion> {
+        let group = self
+            .latest
+            .as_ref()
+            .ok_or_else(|| invalid("sync without an append"))?;
+        let receipt = self.log.write(effect, |journal| {
+            journal.sync_sequenced(group, prefix, *uuid::Uuid::new_v4().as_bytes())
+        })?;
+        self.progress.lock().selected = SelectedWalPrefix {
+            writer_epoch: prefix.writer_epoch,
+            segment_id: prefix.segment_id,
+            end_offset: prefix.end_offset,
+            through: prefix.last_sequence,
+        };
+        self.latest = None;
+        Ok(receipt)
+    }
+
+    fn run(mut self, requests: Receiver<Request>) {
+        for request in requests {
+            let failed = match request {
+                Request::Stop => break,
+                Request::Append {
+                    prefix,
+                    units,
+                    charge,
+                    effect,
+                    response,
+                } => {
+                    let result = self.append(effect, prefix, &units);
+                    drop(units);
+                    drop(charge);
+                    let failed = result.is_err();
+                    let _ = response.send(result);
+                    failed
+                }
+                Request::Sync {
+                    prefix,
+                    effect,
+                    response,
+                } => {
+                    let result = self.sync(effect, prefix);
+                    let failed = result.is_err();
+                    let _ = response.send(result);
+                    failed
+                }
+            };
+            if failed {
+                break;
+            }
+        }
+    }
+}
+
+struct JournalWriter {
+    requests: Sender<Request>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    progress: Arc<Mutex<Progress>>,
+    memory: ResourceBudget,
+    authority: RwLock<Option<WriteAuthority>>,
+}
+
+impl Drop for JournalWriter {
+    fn drop(&mut self) {
+        // Keep the worker and its lease alive until admitted work is terminal.
+        let _ = self.requests.send(Request::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWriter>> {
+    let journal = log.journal();
+    journal.ready()?;
+    let root = &journal.selector.selected;
+    let active = journal.log.prefix()?;
+    if root.active != Some(active) || !journal.log.summary()?.maxima.is_empty() {
+        return Err(invalid("worker requires a fresh active segment"));
+    }
+    let progress = Arc::new(Mutex::new(Progress {
+        tail: SegmentTail::default(),
+        position: active.end,
+        selected: SelectedWalPrefix {
+            writer_epoch: root.epoch,
+            segment_id: active.segment,
+            end_offset: active.end,
+            through: journal.selected_through,
+        },
+    }));
+    let worker = Worker {
+        log,
+        latest: None,
+        progress: progress.clone(),
+    };
+    let (requests, receiver) = bounded(1);
+    let thread = std::thread::Builder::new()
+        .name("midge-journal".into())
+        .spawn(move || worker.run(receiver))
+        .map_err(MidgeError::Io)?;
+    Ok(Box::new(JournalWriter {
+        requests,
+        thread: Some(thread),
+        progress,
+        memory,
+        authority: RwLock::new(None),
+    }))
+}
+
+impl JournalWriter {
+    fn enqueue(&self, request: Request) -> MidgeResult<()> {
+        self.requests
+            .try_send(request)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => MidgeError::WriteStall("journal worker is busy".into()),
+                TrySendError::Disconnected(_) => {
+                    MidgeError::Fenced("journal worker stopped".into())
+                }
+            })
+    }
+
+    fn append(
+        &self,
+        prefix: WalAppendPrefix,
+        units: Vec<SequencedWalUnit>,
+        timeout: Duration,
+        group: Option<&WriterEffectGroup>,
+    ) -> Result<WalPendingAppend, WalAppendError> {
+        let start = std::time::Instant::now();
+        let bytes = units
+            .iter()
+            .try_fold(0usize, |total, unit| {
+                total
+                    .checked_add(unit.retained_memory_bound()?)
+                    .ok_or_else(|| MidgeError::ResourceLimit("journal memory overflow".into()))
+            })
+            .map_err(WalAppendError::unchanged)?;
+        let charge = self
+            .memory
+            .reserve(bytes, "journal append")
+            .map_err(WalAppendError::unchanged)?;
+        let (effect, root) =
+            PendingWriterEffect::admit(self.authority.read().clone(), group, timeout)
+                .map_err(WalAppendError::not_queued)?;
+        let (response, receiver) = bounded(1);
+        if start.elapsed() >= timeout {
+            return Err(WalAppendError::not_queued(MidgeError::Timeout(
+                "journal append admission expired".into(),
+            )));
+        }
+        self.enqueue(Request::Append {
+            prefix,
+            units,
+            charge,
+            effect,
+            response,
+        })
+        .map_err(WalAppendError::unchanged)?;
+        Ok(WalPendingAppend::new(
+            receiver,
+            Arc::new(|| None),
+            root,
+            Box::new(|_| Ok(())),
+        ))
+    }
+
+    fn sync(
+        &self,
+        prefix: WalSyncPrefix,
+        timeout: Duration,
+        group: Option<&WriterEffectGroup>,
+    ) -> MidgeResult<WalPendingSync> {
+        let start = std::time::Instant::now();
+        let (effect, root) =
+            PendingWriterEffect::admit(self.authority.read().clone(), group, timeout)?;
+        let (response, receiver) = bounded(1);
+        if start.elapsed() >= timeout {
+            return Err(MidgeError::Timeout("journal sync admission expired".into()));
+        }
+        self.enqueue(Request::Sync {
+            prefix,
+            effect,
+            response,
+        })?;
+        Ok(WalPendingSync::new(receiver, Arc::new(|| None), root))
+    }
+}
+
+impl WalWriter for JournalWriter {
+    fn set_write_authority(&self, authority: Option<WriteAuthority>) {
+        *self.authority.write() = authority;
+    }
+
+    fn supports_sequenced_submission(&self) -> bool {
+        true
+    }
+
+    fn supports_sync_submission(&self) -> bool {
+        true
+    }
+
+    fn submit_sequenced_batch(
+        &self,
+        prefix: WalAppendPrefix,
+        units: Vec<SequencedWalUnit>,
+        timeout: Duration,
+        group: Option<&WriterEffectGroup>,
+    ) -> Option<Result<WalPendingAppend, WalAppendError>> {
+        Some(self.append(prefix, units, timeout, group))
+    }
+
+    fn submit_sync_prefix(
+        &self,
+        prefix: WalSyncPrefix,
+        timeout: Duration,
+        group: Option<&WriterEffectGroup>,
+    ) -> Option<MidgeResult<WalPendingSync>> {
+        Some(self.sync(prefix, timeout, group))
+    }
+
+    fn current_pos(&self) -> u64 {
+        self.progress.lock().position
+    }
+
+    fn tail(&self) -> SegmentTail {
+        self.progress.lock().tail.clone()
+    }
+
+    fn selected_prefix(&self) -> Option<SelectedWalPrefix> {
+        Some(self.progress.lock().selected)
+    }
+
+    fn sync_with_timeout(&self, timeout: Duration) -> MidgeResult<()> {
+        let progress = self.progress.lock();
+        let selected = progress.selected;
+        if selected.end_offset == progress.position {
+            return Ok(());
+        }
+        let prefix = WalSyncPrefix {
+            barrier_id: 1,
+            writer_epoch: selected.writer_epoch,
+            segment_id: selected.segment_id,
+            first_sequence: selected.through.saturating_add(1),
+            last_sequence: progress
+                .tail
+                .last_seq
+                .ok_or_else(|| invalid("missing WAL tail"))?,
+            end_offset: progress.position,
+        };
+        drop(progress);
+        self.sync(prefix, timeout, None)?
+            .wait_with_timeout(timeout)
+            .map(drop)
+    }
+
+    fn append_record_accounted(&self, record: &WalRecord) -> Result<u64, WalAppendError> {
+        self.append_batch_accounted(std::slice::from_ref(record))
+    }
+
+    fn append_batch_accounted(&self, records: &[WalRecord]) -> Result<u64, WalAppendError> {
+        if records.is_empty() {
+            return Ok(self.current_pos());
+        }
+        Err(WalAppendError::unchanged(invalid(
+            "journal requires sequenced transactions",
+        )))
+    }
+
+    fn seal_facts(&self, _: Duration) -> MidgeResult<SealedFacts> {
+        Err(invalid("journal rotation requires a selection"))
+    }
+
+    fn write_footer(&self, _: &SealedFacts, _: Duration) -> MidgeResult<()> {
+        Err(invalid("journal rotation requires a selection"))
+    }
+}

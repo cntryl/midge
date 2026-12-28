@@ -1,9 +1,125 @@
 use super::cloud::{cloud_root, control, control_fault};
 use super::wal::{batch, row};
 use super::*;
+use crate::wal::{
+    append_completion::WalAppendPrefix, sequenced::SequencedWalUnit, types::WalOpKind, WalRecord,
+    WalWriter,
+};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedClock};
 use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
+
+fn append_one(writer: &dyn WalWriter, begin: u64) {
+    let prefix = writer.selected_prefix().unwrap();
+    let txn = batch(begin, 1);
+    let mut op = WalRecord::new_cf(
+        txn.family,
+        WalOpKind::Insert,
+        bytes::Bytes::from_static(b"key"),
+        Some(bytes::Bytes::new()),
+        begin + 1,
+    );
+    op.txn_id = Some(txn.id);
+    let unit = SequencedWalUnit {
+        txn_id: txn.id,
+        begin_sequence: begin,
+        commit_sequence: txn.commit,
+        cf_id: txn.family,
+        operations: vec![op],
+    };
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+    let pending = writer
+        .submit_sequenced_batch(
+            WalAppendPrefix {
+                barrier_id: begin,
+                writer_epoch: prefix.writer_epoch,
+                segment_id: prefix.segment_id,
+                first_sequence: begin,
+                last_sequence: txn.commit,
+            },
+            vec![unit],
+            timeout,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let mut select = crossbeam::channel::Select::new();
+    pending.register_receipt(&mut select);
+    select.ready_timeout(timeout).unwrap();
+    pending.try_complete().unwrap().unwrap();
+}
+
+#[test]
+fn should_fence_the_cache_worker_when_ownership_changes_before_sync() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let device = CrashDevice::new();
+    let cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let worker = cache.into_writer(memory.clone()).unwrap();
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+    append_one(worker.as_ref(), 1);
+    worker.sync_with_timeout(timeout).unwrap();
+    let selected = worker.selected_prefix().unwrap();
+    append_one(worker.as_ref(), 4);
+    drop(writer);
+
+    // Act
+    let failed = worker.sync_with_timeout(timeout);
+    let after = worker.selected_prefix().unwrap();
+    drop(worker);
+    device.power_loss_with(|d| d.options - 1);
+    let mut rows = vec![];
+    store
+        .replay_with_cache(&device.fs(), &deadline, |_, record| {
+            rows.push(record.key);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert!(matches!(failed, Err(MidgeError::Fenced(_))));
+    assert_eq!(selected, after);
+    assert_eq!(selected.through, 3);
+    assert_eq!(rows, [bytes::Bytes::from_static(b"key")]);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn should_keep_the_original_selection_when_the_worker_loses_the_fsync_reply() {
+    // Arrange
+    let device = CrashDevice::new();
+    let journal = super::wal::journal(&device);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let worker = journal.into_writer(memory.clone()).unwrap();
+    let before = worker.selected_prefix().unwrap();
+    append_one(worker.as_ref(), 1);
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(1).0,
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let failed = worker.sync_with_timeout(cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT);
+    let after = worker.selected_prefix().unwrap();
+    drop(worker);
+    device.power_loss_with(|d| d.options - 1);
+    let root = local::replay(&device.fs(), DATABASE, |_, _| panic!("unselected row")).unwrap();
+
+    // Assert
+    assert!(device.fired(fault));
+    assert!(failed.is_err());
+    assert_eq!(after, before);
+    assert_eq!(root.active.unwrap().end, before.end_offset);
+    assert_eq!(memory.used(), 0);
+}
 
 #[test]
 fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost() {

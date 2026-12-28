@@ -278,7 +278,7 @@ impl WalActor {
             }
         }
 
-        self.record_exact_sync_boundary(state, group, receipt.end_offset)?;
+        self.record_exact_sync_boundary(state, group, receipt)?;
         Ok(receipt)
     }
 
@@ -304,12 +304,28 @@ impl WalActor {
         &mut self,
         state: &mut RuntimeState,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-        end_offset: Option<u64>,
+        receipt: WalSyncReceipt,
     ) -> MidgeResult<()> {
-        if let Some(bytes) = end_offset {
-            let recorded = match group {
-                Some(group) => state.wal.history.record_sync_in_group(bytes, group),
-                None => state.wal.history.record_sync(bytes),
+        if let Some(bytes) = receipt.end_offset {
+            let selected = self
+                .writer()
+                .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix);
+            let recorded = match selected {
+                Some(prefix)
+                    if prefix.writer_epoch == receipt.writer_epoch
+                        && prefix.segment_id == receipt.segment_id
+                        && prefix.end_offset == bytes
+                        && prefix.through == receipt.durable_sequence =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(MidgeError::Internal(
+                    "WAL sync receipt differs from selected prefix".into(),
+                )),
+                None => match group {
+                    Some(group) => state.wal.history.record_sync_in_group(bytes, group),
+                    None => state.wal.history.record_sync(bytes),
+                },
             };
             if let Err(error) = recorded {
                 self.fence_transition(

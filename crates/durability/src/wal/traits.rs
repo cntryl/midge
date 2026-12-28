@@ -72,6 +72,15 @@ pub struct WalSyncPrefix {
     pub end_offset: u64,
 }
 
+/// Durable selection published by the worker before it returns a sync receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedWalPrefix {
+    pub writer_epoch: u64,
+    pub segment_id: u64,
+    pub end_offset: u64,
+    pub through: u64,
+}
+
 /// Physical completion for precisely the requested prefix. The device may
 /// have covered later bytes too; those bytes are never added to this receipt.
 #[doc(hidden)]
@@ -184,6 +193,12 @@ pub trait GroupedWalWriter: Send + Sync {
 }
 
 pub trait WalWriter: Send + Sync {
+    /// Writers with an atomic selection return its exact durable boundary.
+    /// Other writers require the caller to persist the ledger proof.
+    fn selected_prefix(&self) -> Option<SelectedWalPrefix> {
+        None
+    }
+
     fn supports_sequenced_submission(&self) -> bool {
         false
     }

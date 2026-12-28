@@ -10,7 +10,7 @@ use crate::selection::{namespace::Roles, wal::Link, Catalog, Prefix};
 use std::sync::{Arc, Weak};
 
 pub struct CacheJournal {
-    journal: Journal,
+    pub(super) journal: Journal,
     authority: Weak<CacheAuthority>,
 }
 
@@ -88,6 +88,16 @@ impl CacheJournal {
         })
     }
 
+    pub(super) fn write<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Journal) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        self.check()?;
+        let result = operation(&mut self.journal)?;
+        self.check_completion()?;
+        Ok(result)
+    }
+
     /// Append a transaction under the reserved remote range.
     ///
     /// # Errors
@@ -97,9 +107,7 @@ impl CacheJournal {
         txn: Transaction,
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
-        self.check()?;
-        self.journal.append(txn, chunks)?;
-        self.check_completion()
+        self.write(|journal| journal.append(txn, chunks))
     }
 
     /// Select the exact locally durable prefix.
@@ -107,9 +115,7 @@ impl CacheJournal {
     /// # Errors
     /// Withholds success on an incomplete barrier.
     pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
-        self.check()?;
-        self.journal.sync_group(publication)?;
-        self.check_completion()?;
+        self.write(|journal| journal.sync_group(publication).map(drop))?;
         Ok(&self.journal.selector.selected)
     }
 
@@ -118,11 +124,11 @@ impl CacheJournal {
     /// # Errors
     /// Refuses exhausted reservations, failed barriers and stale ownership.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<Prefix> {
-        self.check()?;
-        let previous = self.journal.log.prefix()?;
-        self.journal.rotate(publication)?;
-        self.check_completion()?;
-        Ok(previous)
+        self.write(|journal| {
+            let previous = journal.log.prefix()?;
+            journal.rotate(publication)?;
+            Ok(previous)
+        })
     }
 
     /// Inspect the selected prefix without changing the local or remote store.

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 mod cache;
 mod group;
+mod worker;
 pub use cache::CacheJournal;
 pub(in crate::selection) use cache::CacheReservation;
 pub use group::AppendedGroup;

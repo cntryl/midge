@@ -1181,35 +1181,16 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let first = prepare_put_transaction(
-        &mut actor,
-        &mut state,
-        1,
-        b"a",
-        b"one",
-        DurabilityPolicy::Batched,
-    )?;
-    let second = prepare_put_transaction(
-        &mut actor,
-        &mut state,
-        2,
-        b"b",
-        b"two",
-        DurabilityPolicy::Strict,
-    )?;
-    let third = prepare_put_transaction(
-        &mut actor,
-        &mut state,
-        3,
-        b"c",
-        b"later",
-        DurabilityPolicy::Batched,
-    )?;
+    let mut prepare = |id, key, policy| {
+        prepare_put_transaction(&mut actor, &mut state, id, key, b"value", policy)
+            .map(|prepared| prepared.wal_batch.unit.unwrap())
+    };
+    let buffered = prepare(1, b"a", DurabilityPolicy::Batched)?;
+    let strict = prepare(2, b"b", DurabilityPolicy::Strict)?;
+    let later = prepare(3, b"c", DurabilityPolicy::Batched)?;
     let device = CrashDevice::new();
     let database = [1; 16];
     let (mut journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
-    let buffered = first.wal_batch.unit.unwrap();
-    let strict = second.wal_batch.unit.unwrap();
     let append = WalAppendPrefix {
         barrier_id: 10,
         writer_epoch: epoch,
@@ -1233,7 +1214,6 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
         last_sequence: strict_append.last_sequence,
         end_offset: admitted.completion().end_offset,
     };
-    let later = third.wal_batch.unit.unwrap();
     journal.append_sequenced(
         WalAppendPrefix {
             barrier_id: 12,
