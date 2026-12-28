@@ -166,6 +166,7 @@ fn held_corruption_case(asynchronous: bool) -> MidgeResult<()> {
         None,
         asynchronous.then_some(tx),
         Some(deadline),
+        &CompressionPolicy::default(),
     );
     let error = if asynchronous {
         result?;
@@ -219,7 +220,14 @@ fn healthy_repair_case() -> MidgeResult<()> {
         ..Default::default()
     };
     let mut actor = CompactionActor::new_with_config(fixture.factory.clone(), config);
-    let outputs = actor.run_compaction(&mut fixture.state, &fixture.plan, None, None, None)?;
+    let outputs = actor.run_compaction(
+        &mut fixture.state,
+        &fixture.plan,
+        None,
+        None,
+        None,
+        &CompressionPolicy::default(),
+    )?;
     let origin = actor.manual_deadline_for_generation(0, 1, 3)?;
     let mut rows = Vec::new();
     for name in &outputs {

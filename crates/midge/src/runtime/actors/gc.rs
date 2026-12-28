@@ -1157,6 +1157,7 @@ mod tests {
                 ..Default::default()
             };
             let output = crate::runtime::actors::compaction::PreparedCompactionOutput {
+                local: None,
                 metadata: (&metadata).into(),
                 proof: None,
             };

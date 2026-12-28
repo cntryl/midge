@@ -253,6 +253,7 @@ impl CompactionActor {
         storage: Option<&Arc<dyn CompactionStorage>>,
         tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
         deadline: Option<OperationDeadline>,
+        compression: &cntryl_midge_core::codec::CompressionPolicy,
     ) -> MidgeResult<Vec<String>> {
         let index = self
             .slots
@@ -305,7 +306,8 @@ impl CompactionActor {
                 new_reservation = Some(self.memory.reserve(charge, "compaction selection cursor")?);
             }
         }
-        let result = self.slots[index].run_compaction(state, plan, storage, tx, deadline);
+        let result =
+            self.slots[index].run_compaction(state, plan, storage, tx, deadline, compression);
         if let Some(charge) = cursor_charge {
             if result.is_ok() {
                 // Admission only marks input files in the manifest; publication happens later.

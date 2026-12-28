@@ -18,6 +18,7 @@ use std::time::Duration;
 mod capture;
 mod compute;
 mod phase_retry;
+mod selected;
 use capture::{CaptureAdmission, CaptureRetry};
 use phase_retry::PhaseRetry;
 #[cfg(all(test, feature = "failpoints"))]
@@ -59,6 +60,18 @@ impl EventLoop {
         manual_deadline: Option<&OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<(crate::compaction::CompactionPlan, bool)> {
         CompactionCoordinator::check_manual_deadline(manual_deadline.copied())?;
+        if self.state.manifest.is_selected() {
+            // The actor needs an operation generation, but V6 writers own
+            // immutable UUIDs. No legacy filename reservation is needed.
+            if plan.output_seq == 0 {
+                plan.output_seq = crate::runtime::next_request_id()?;
+            }
+            // The selected catalog requires a replacement table. Keep
+            // deletion markers even when every value was removed.
+            plan.point_tombstone_gc_eligible = false;
+            plan.range_tombstone_gc_eligible = false;
+            return Ok((plan, false));
+        }
         if plan.output_seq == 0 {
             plan.output_seq = self.allocate_compaction_sst_name(plan.cf_id)?;
         }
@@ -261,6 +274,7 @@ impl EventLoop {
             compaction_storage.as_ref(),
             self.pipeline.worker_msg_tx.clone(),
             manual_deadline,
+            &self.pipeline.compression,
         ) {
             Ok(_) => Ok(CompactionLaunch::Started),
             Err(error) if manual_deadline.is_none() && is_resource_pressure(&error) => {
@@ -348,7 +362,7 @@ impl EventLoop {
     }
 
     fn release_unstarted_compaction_name(&mut self, plan: &crate::compaction::CompactionPlan) {
-        if self.pipeline.inline_flush_worker {
+        if self.pipeline.inline_flush_worker || self.state.manifest.is_selected() {
             return;
         }
         if let Err(error) = self.release_unadmitted_compaction_sst_name(plan.cf_id, plan.output_seq)
@@ -860,7 +874,7 @@ impl CompactionCoordinator {
             .actors
             .compaction_actor
             .take_prepared_output_names();
-        if !orphaned.is_empty() {
+        if !orphaned.is_empty() && !event_loop.state.manifest.is_selected() {
             let hybrid_storage = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
             event_loop.actors.gc_actor.delete_ssts(
                 &mut event_loop.state,
@@ -914,12 +928,17 @@ impl CompactionCoordinator {
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                if !event_loop.actors.compaction_actor.active_trivial_move() {
+                if !event_loop.state.manifest.is_selected()
+                    && !event_loop.actors.compaction_actor.active_trivial_move()
+                {
                     Self::delete_refused_outputs(event_loop, output_ssts);
                 }
                 return Err(error);
             }
         };
+        if event_loop.state.manifest.is_selected() {
+            return Self::submit_selected(event_loop, pending, &publication_owner);
+        }
         match Self::record_start_intent(event_loop, &pending.token, &pending.added) {
             Ok((move_sources, superseded_outputs)) => {
                 pending.move_sources = move_sources;
@@ -1092,7 +1111,15 @@ impl CompactionCoordinator {
                 target_level,
             );
         }
-        let output_generation = Self::validate_output_names(cf_id, target_level, output_ssts)?;
+        let selected = event_loop.state.manifest.is_selected();
+        let output_generation = if selected {
+            event_loop
+                .actors
+                .compaction_actor
+                .accepted_output_generation(cf_id, target_level)?
+        } else {
+            Self::validate_output_names(cf_id, target_level, output_ssts)?
+        };
         Self::validate_captured_target_span(event_loop, input_ssts, cf_id, target_level)?;
         let prepared = event_loop.actors.compaction_actor.prepared_outputs_exact(
             output_ssts,
@@ -1100,7 +1127,10 @@ impl CompactionCoordinator {
             target_level,
         );
         #[cfg(test)]
-        let prepared: MidgeResult<Vec<PreparedCompactionOutput>> = prepared.or_else(|_| {
+        let prepared: MidgeResult<Vec<PreparedCompactionOutput>> = prepared.or_else(|error| {
+            if selected {
+                return Err(error);
+            }
             let outputs = event_loop
                 .actors
                 .compaction_actor
@@ -1120,8 +1150,13 @@ impl CompactionCoordinator {
             Ok(outputs)
         });
         let outputs = prepared?;
-        let added =
-            Self::validate_prepared_output_metadata(cf_id, target_level, output_ssts, &outputs)?;
+        let added = Self::validate_prepared_output_metadata(
+            cf_id,
+            target_level,
+            output_ssts,
+            &outputs,
+            selected,
+        )?;
         Self::validate_fragment_replacement(event_loop, input_ssts, &added, cf_id, target_level)?;
         if event_loop
             .actors
@@ -1285,6 +1320,7 @@ impl CompactionCoordinator {
         target_level: u32,
         output_ssts: &[String],
         outputs: &[PreparedCompactionOutput],
+        selected: bool,
     ) -> Result<
         Vec<cntryl_midge_durability::metadata::intent::FileMeta>,
         cntryl_midge_core::common::MidgeError,
@@ -1301,7 +1337,8 @@ impl CompactionCoordinator {
                 if output.metadata.name != *name
                     || output.metadata.cf_id != cf_id
                     || output.metadata.level != target_level
-                    || output.metadata.content_crc32c.is_none()
+                    || output.local.is_some() != selected
+                    || (!selected && output.metadata.content_crc32c.is_none())
                     || !output.metadata.key_bounds_complete
                 {
                     return Err(cntryl_midge_core::common::MidgeError::Corruption(format!(
@@ -1570,6 +1607,10 @@ impl CompactionCoordinator {
             Some(_) => {}
         }
         event_loop.actors.compaction_publish_actor.finish_task();
+        if completion.phase == CompactionPublishPhase::LocalCommitted {
+            Self::finish_selected(event_loop, &pending, completion);
+            return;
+        }
         let result = if event_loop.awaits_column_family_change() {
             // The next phase is refused for now, so run this one again later.
             completion.result.and(event_loop.check_lease_health())
@@ -1600,6 +1641,9 @@ impl CompactionCoordinator {
         }
 
         let result = match completion.phase {
+            CompactionPublishPhase::LocalCommitted => {
+                unreachable!("handled selected receipt above")
+            }
             CompactionPublishPhase::OutputDurable => {
                 Self::install_manifest_publication(event_loop, &pending)
             }

@@ -256,6 +256,7 @@ fn deadline_input_case_inner(
         None,
         asynchronous.then_some(tx),
         Some(deadline),
+        &CompressionPolicy::default(),
     );
     let error = if asynchronous {
         result?;
@@ -730,6 +731,7 @@ fn should_roll_over_remote_compaction_outputs_to_leave_room_for_upload_workspace
             None,
             Some(&compaction_storage),
             CompactionOutputWork {
+                local: None,
                 prepared: &prepared,
                 manual_deadline: None,
                 budget: None,

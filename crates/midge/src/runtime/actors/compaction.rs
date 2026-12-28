@@ -8,6 +8,7 @@
 use super::super::state::RuntimeState;
 use crate::compaction::{Compactor, LeveledCompactionConfig};
 use crate::runtime::{next_request_id, RuntimeMsg};
+use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::FsError;
 #[cfg(test)]
@@ -21,6 +22,7 @@ use std::sync::Arc;
 /// its inputs, outputs and repair scratch relative to it; outputs land at its
 /// top level.
 const OUTPUT_DIR: &str = "";
+mod local;
 mod moves;
 
 #[cfg(test)]
@@ -59,6 +61,8 @@ pub(crate) enum CompactionMode {
 #[derive(Clone)]
 pub(crate) struct PreparedCompactionOutput {
     pub(crate) metadata: cntryl_midge_durability::metadata::intent::FileMeta,
+    /// Proof of the exact V6 candidate read back on the compute worker.
+    pub(crate) local: Option<cntryl_midge_durability::selection::table::VerifiedTable>,
     /// Present only for a partition already uploaded to the authoritative
     /// cloud. A local-only partition has nothing to prove remotely.
     pub(crate) proof: Option<cntryl_midge_storage::hybrid::backend::GuardedObjectProof>,
@@ -91,11 +95,41 @@ pub(crate) struct CompactionOutputAdmission<'a> {
 
 #[derive(Clone, Copy)]
 struct CompactionOutputWork<'a> {
+    local: Option<&'a local::Compute>,
     prepared: &'a PreparedCompactionOutputs,
     manual_deadline: Option<OperationDeadline>,
     budget: Option<&'a cntryl_midge_core::common::resource_budget::ResourceBudget>,
     grandparent_overlap_rolls: &'a Arc<std::sync::atomic::AtomicU64>,
     staging_token: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
+}
+
+impl CompactionOutputWork<'_> {
+    fn resources(
+        self,
+        plan: &crate::compaction::CompactionPlan,
+        source_fan_in: usize,
+        storage: Option<&dyn CompactionStorage>,
+    ) -> crate::compaction::CompactionResources {
+        let target_sst_size = storage.map_or(plan.target_sst_size, |storage| {
+            plan.target_sst_size
+                .min(storage.immutable_file_partition_target(plan.compaction_memory_limit))
+        });
+        let budget = self
+            .budget
+            .cloned()
+            .or_else(|| storage.and_then(CompactionStorage::maintenance_memory))
+            .unwrap_or_else(|| {
+                cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                    plan.compaction_memory_limit,
+                )
+            });
+        crate::compaction::CompactionResources {
+            target_sst_size,
+            source_fan_in,
+            budget,
+            grandparent_overlap_rolls: Some(Arc::clone(self.grandparent_overlap_rolls)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +341,7 @@ impl CompactionStorage for cntryl_midge_storage::HybridStorage {
         }
         Ok(PreparedCompactionOutput {
             metadata,
+            local: None,
             proof: Some(proof),
         })
     }
@@ -382,6 +417,7 @@ fn stage_local_output_partition(
         summarize_output_partition(fs, cf_id, level, name, path, admission)?;
     Ok(PreparedCompactionOutput {
         metadata,
+        local: None,
         proof: None,
     })
 }
@@ -748,8 +784,10 @@ impl CompactionJobActor {
         sba: Option<&Arc<dyn CompactionStorage>>,
         worker_msg_tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
         manual_deadline: Option<OperationDeadline>,
+        compression: &CompressionPolicy,
     ) -> MidgeResult<Vec<String>> {
         check_manual_deadline(manual_deadline, "before actor preparation")?;
+        let local = local::Compute::capture(state, compression, sba.is_some())?;
         let mut plan = plan.clone();
         if let Some(hybrid) = sba.filter(|hybrid| hybrid.ephemeral_sst_cache_enabled()) {
             let target_limit = usize::try_from(hybrid.max_local_bytes() / 8).unwrap_or(usize::MAX);
@@ -760,7 +798,9 @@ impl CompactionJobActor {
             }
             plan.target_sst_size = plan.target_sst_size.min(target_limit);
         }
-        let trivial_move = moves::eligible(&plan, &state.manifest.files);
+        // A selected compaction publishes replacement identities. Moving
+        // existing names belongs to the legacy intent protocol only.
+        let trivial_move = local.is_none() && moves::eligible(&plan, &state.manifest.files);
         self.prepare_compaction(state, &plan, if trivial_move { None } else { sba })?;
         if trivial_move {
             self.active_operation = ActiveCompactionOperation::Move;
@@ -771,14 +811,14 @@ impl CompactionJobActor {
             return Err(error);
         }
         if let Some(tx) = worker_msg_tx {
-            let result = self.run_async_compaction(tx, &plan, sba.cloned());
+            let result = self.run_async_compaction(tx, &plan, sba.cloned(), local);
             if result.is_err() {
                 self.abort_compaction(state, &plan, sba, result.as_ref().err());
             }
             return result;
         }
 
-        let result = self.run_sync_compaction(&plan, sba);
+        let result = self.run_sync_compaction(&plan, sba, local.as_ref());
         if result.is_err() {
             self.abort_compaction(state, &plan, sba, result.as_ref().err());
         }
@@ -1079,9 +1119,9 @@ impl CompactionJobActor {
     ) {
         self.worker_cancel.store(true, Ordering::Release);
         let mut staged_outputs = self.join_worker();
-        if self.active_trivial_move() {
-            // A logical move returns its live input identities. It created no
-            // replacement bytes that cancellation could safely unlink.
+        if state.manifest.is_selected() || self.active_trivial_move() {
+            // A move returned live names. Selected candidates might already
+            // be covered by a durable intent. Neither permits blind cleanup.
             staged_outputs.clear();
         }
         if !self.compaction_running {
@@ -1354,6 +1394,7 @@ impl CompactionJobActor {
         &mut self,
         plan: &crate::compaction::CompactionPlan,
         sba: Option<&Arc<dyn CompactionStorage>>,
+        local: Option<&local::Compute>,
     ) -> MidgeResult<Vec<String>> {
         if self.active_trivial_move() {
             let mut names = plan.input_files.clone();
@@ -1368,6 +1409,7 @@ impl CompactionJobActor {
             None,
             sba,
             CompactionOutputWork {
+                local,
                 prepared: &self.prepared_outputs,
                 manual_deadline: self.active_manual_deadline,
                 budget: self.memory_budget.as_ref(),
@@ -1395,12 +1437,24 @@ impl CompactionJobActor {
         work: CompactionOutputWork<'_>,
     ) -> MidgeResult<Vec<String>> {
         check_manual_deadline(work.manual_deadline, "before compute")?;
+        let selected = work
+            .local
+            .map(|input| input.factory(plan.cf_id))
+            .transpose()?;
+        let factory = selected
+            .as_ref()
+            .map_or(factory, |table| table as &dyn SstFactory);
         let output_fs = factory.output_fs();
         let sink =
             |name: &str,
              path: &std::path::Path,
              budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
              finalized: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
+                if let Some(table) = &selected {
+                    let output = local::verify(table, name, plan.target_level, budget)?;
+                    work.prepared.lock().insert(name.to_owned(), output);
+                    return Ok(());
+                }
                 record_staged_output_partition(
                     storage.map(Arc::as_ref),
                     &output_fs,
@@ -1420,10 +1474,6 @@ impl CompactionJobActor {
         // what keeps a local-only compaction's full-file re-read and CRC off
         // the event loop.
         let output_sink = Some(&sink as &crate::compaction::CompactionOutputSink<'_>);
-        let target = storage.map_or(plan.target_sst_size, |storage| {
-            plan.target_sst_size
-                .min(storage.immutable_file_partition_target(plan.compaction_memory_limit))
-        });
         let abort_cause = std::cell::Cell::new(None);
         let combined_abort =
             combined_compaction_abort(abort_check, work.manual_deadline, &abort_cause);
@@ -1453,20 +1503,7 @@ impl CompactionJobActor {
         };
         let output_ssts = crate::compaction::execute_compaction_at_target(
             plan,
-            crate::compaction::CompactionResources {
-                target_sst_size: target,
-                source_fan_in,
-                budget: work
-                    .budget
-                    .cloned()
-                    .or_else(|| storage.and_then(|storage| storage.maintenance_memory()))
-                    .unwrap_or_else(|| {
-                        cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-                            plan.compaction_memory_limit,
-                        )
-                    }),
-                grandparent_overlap_rolls: Some(Arc::clone(work.grandparent_overlap_rolls)),
-            },
+            work.resources(plan, source_fan_in, storage.map(Arc::as_ref)),
             factory,
             output_dir,
             compute_abort,
@@ -1496,6 +1533,7 @@ impl CompactionJobActor {
         tx: crossbeam::channel::Sender<RuntimeMsg>,
         plan: &crate::compaction::CompactionPlan,
         hybrid_storage: Option<Arc<dyn CompactionStorage>>,
+        local: Option<local::Compute>,
     ) -> MidgeResult<Vec<String>> {
         let sst_factory = Arc::clone(&self.sst_factory);
         let output_dir = Path::new(OUTPUT_DIR);
@@ -1548,6 +1586,7 @@ impl CompactionJobActor {
                     Some(&abort_check),
                     hybrid_storage.as_ref(),
                     CompactionOutputWork {
+                        local: local.as_ref(),
                         prepared: &prepared_outputs,
                         manual_deadline,
                         budget: memory_budget.as_ref(),
@@ -2547,6 +2586,7 @@ mod tests {
                 Some(&compaction_storage),
                 Some(completion_tx),
                 None,
+                &CompressionPolicy::default(),
             )
             .expect("launch actual async compaction");
         assert_eq!(state.active_compactions.load(Ordering::SeqCst), 1);

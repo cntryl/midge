@@ -4,6 +4,7 @@
 //! worker owns only full-file and provider work, returning a small completion
 //! after each durable publication boundary.
 
+pub(crate) use super::local::LocalPublication;
 use super::PreparedCompactionOutput;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,8 @@ pub(crate) struct CompactionPublicationToken {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPublishPhase {
+    /// FORMAT 11 atomically selects replacement tables and settles its intent.
+    LocalCommitted,
     /// The `OutputDurable` intent is local; prove outputs and mirror that intent.
     OutputDurable,
     /// The manifest batch is local; mirror its new control state.
@@ -71,13 +74,16 @@ pub(crate) struct CompactionPublishCompletion {
     pub token: CompactionPublicationToken,
     pub phase: CompactionPublishPhase,
     pub result: MidgeResult<()>,
+    pub local: Option<Arc<cntryl_midge_durability::selection::local::LocalSelection>>,
+}
+
+enum Publication {
+    Legacy(Box<CompactionPublishTask>),
+    Local(Box<LocalPublication>),
 }
 
 enum CompactionPublishWorkerTask {
-    Publish(
-        Box<CompactionPublishTask>,
-        cntryl_midge_core::failpoints::WorkerGate,
-    ),
+    Publish(Publication, cntryl_midge_core::failpoints::WorkerGate),
     Shutdown,
 }
 
@@ -134,6 +140,14 @@ impl CompactionPublishActor {
     }
 
     pub(crate) fn submit(&mut self, task: CompactionPublishTask) -> MidgeResult<()> {
+        self.enqueue(Publication::Legacy(Box::new(task)))
+    }
+
+    pub(crate) fn submit_local(&mut self, task: LocalPublication) -> MidgeResult<()> {
+        self.enqueue(Publication::Local(Box::new(task)))
+    }
+
+    fn enqueue(&mut self, task: Publication) -> MidgeResult<()> {
         if self.in_progress {
             return Err(MidgeError::Busy(
                 "compaction publication worker already has an in-flight task".to_string(),
@@ -141,7 +155,7 @@ impl CompactionPublishActor {
         }
         if self.inline {
             self.in_progress = true;
-            Self::send_completion(&self.completion_tx, &task);
+            Self::send_completion(&self.completion_tx, task);
             return Ok(());
         }
 
@@ -151,7 +165,7 @@ impl CompactionPublishActor {
                 MidgeError::Internal("compaction publication worker is unavailable".to_string())
             })?
             .try_send(CompactionPublishWorkerTask::Publish(
-                Box::new(task),
+                task,
                 cntryl_midge_core::failpoints::worker_gate(),
             ))
             .map_err(|error| {
@@ -191,7 +205,7 @@ impl CompactionPublishActor {
         while let Ok(task) = task_rx.recv() {
             match task {
                 CompactionPublishWorkerTask::Publish(task, gate) => {
-                    gate.run(|| Self::send_completion(completion_tx, &task));
+                    gate.run(|| Self::send_completion(completion_tx, task));
                 }
                 CompactionPublishWorkerTask::Shutdown => break,
             }
@@ -200,11 +214,18 @@ impl CompactionPublishActor {
 
     fn send_completion(
         completion_tx: &crossbeam::channel::Sender<CompactionPublishCompletion>,
-        task: &CompactionPublishTask,
+        publication: Publication,
     ) {
+        let task = match publication {
+            Publication::Local(task) => {
+                let _ = completion_tx.send(task.run());
+                return;
+            }
+            Publication::Legacy(task) => task,
+        };
         let token = task.token.clone();
         let phase = task.phase;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(task)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(&task)))
             .unwrap_or_else(|panic| {
                 tracing::error!(?panic, "compaction publication task panicked");
                 Err(MidgeError::Internal(
@@ -212,6 +233,7 @@ impl CompactionPublishActor {
                 ))
             });
         let _ = completion_tx.send(CompactionPublishCompletion {
+            local: None,
             token,
             phase,
             result,
@@ -224,6 +246,11 @@ fn run_task(task: &CompactionPublishTask) -> MidgeResult<()> {
         .manual_deadline
         .unwrap_or_else(|| OperationDeadline::from_budget(task.runtime_response_timeout));
     match task.phase {
+        CompactionPublishPhase::LocalCommitted => {
+            return Err(MidgeError::Fenced(
+                "missing local publication authority".into(),
+            ));
+        }
         CompactionPublishPhase::OutputDurable => {
             validate_task_lease(task, &deadline)?;
             mirror_control_metadata(task, &deadline)?;

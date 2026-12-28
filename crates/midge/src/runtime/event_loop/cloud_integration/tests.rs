@@ -5241,6 +5241,7 @@ fn should_handle_a_parked_compaction_result_when_wal_cleanup_is_ready_again(
     // Arrange
     let mut el = event_loop_with_finished_cleanup_and_ready_segment()?;
     el.publication.deferred_compaction_result = Some(CompactionPublishCompletion {
+        local: None,
         token: CompactionPublicationToken {
             request_id: 8_110,
             attempt: 1,
@@ -9688,6 +9689,7 @@ fn should_head_each_compaction_output_once_when_publishing_prepared_remote_outpu
     el.actors.compaction_actor.insert_prepared_output_for_test(
         &output_sst,
         crate::runtime::actors::compaction::PreparedCompactionOutput {
+            local: None,
             metadata: cntryl_midge_durability::metadata::intent::FileMeta {
                 name: output_sst.clone(),
                 level: 1,
