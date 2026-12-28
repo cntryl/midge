@@ -14,6 +14,61 @@ use std::time::Duration;
 const TABLE: [u8; 16] = [5; 16];
 const OBJECT: &str = "db/sst/test.sst";
 
+fn identity() -> crate::selection::table::TableId {
+    crate::selection::table::TableId {
+        database: super::DATABASE,
+        table: TABLE,
+        family: 2,
+    }
+}
+
+#[test]
+fn should_reject_an_equally_sized_valid_replacement_before_serving_the_selected_table() {
+    // Arrange
+    let id = identity();
+    let original = table(256, 5);
+    let different = table(256, 6);
+    assert_eq!(original.len(), different.len());
+    let store = CrashDevice::with_files(&[(id.name(), original)].into()).fs();
+    let other = CrashDevice::with_files(&[(id.name(), different)].into()).fs();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let evidence = id.verify(&store, memory.clone().into()).unwrap();
+    let bytes = evidence.encode().unwrap();
+    let selected = id.decode(&bytes).unwrap();
+
+    // Act
+    let reopened = selected.open_local(&store, memory.clone().into()).unwrap();
+    let wrong_file = selected.open_local(&other, memory.clone().into());
+    let mut foreign = id;
+    foreign.database[0] ^= 1;
+
+    // Assert
+    assert!(
+        matches!(reopened.get(&0_u32.to_be_bytes(),7,0).unwrap(),KeyState::Value(value,7,..) if value[0]==5)
+    );
+    assert!(wrong_file.is_err());
+    assert!(foreign.decode(&bytes).is_err());
+    drop((reopened, wrong_file));
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn should_refuse_publication_when_a_damaged_data_frame_is_outside_the_tail() {
+    // Arrange
+    let id = identity();
+    let mut damaged = table(256, 5);
+    damaged[30] ^= 1;
+    let store = CrashDevice::with_files(&[(id.name(), damaged)].into()).fs();
+    let memory = ResourceBudget::new(1024 * 1024);
+
+    // Act
+    let verified = id.verify(&store, memory.clone().into());
+
+    // Assert
+    assert!(verified.is_err());
+    assert_eq!(memory.used(), 0);
+}
+
 fn table(count: u32, value: u8) -> Vec<u8> {
     let mut bytes = Vec::new();
     let rows = (0..count).map(|n| Point {
