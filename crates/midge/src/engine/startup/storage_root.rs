@@ -8,8 +8,10 @@ use super::super::OpenOptions;
 use super::super::IN_MEMORY_OPEN_COUNTER;
 use super::StartupStoragePath;
 use crate::config::Storage;
-use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::{DeadlineScope, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
+use cntryl_midge_durability::selection::namespace::Namespace;
+use cntryl_midge_storage::cloud::CloudStorage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +21,14 @@ impl StartupStoragePath {
     /// and each missing parent directory, is made durable before startup
     /// writes anything below it.
     pub(super) fn resolve(opts: &OpenOptions) -> MidgeResult<Self> {
+        Self::resolve_scoped(opts, None)
+    }
+
+    pub(super) fn resolve_scoped(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        probe_cloud_claims(opts, scope)?;
         let (db_path, memory_mode) = match opts.storage() {
             Storage::InMemory => {
                 let counter = IN_MEMORY_OPEN_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -89,6 +99,60 @@ impl StartupStoragePath {
                 .map_err(FsError::into_midge)?;
         Ok(())
     }
+}
+
+/// A partially initialized namespace has no usable lease or catalog yet.
+/// Probe each physical store before creating even a private cache directory.
+fn probe_cloud_claims(opts: &OpenOptions, scope: Option<&DeadlineScope>) -> MidgeResult<()> {
+    let timeout = opts.storage_io_timeout();
+    let deadline = scope.map_or_else(
+        || OperationDeadline::from_budget(timeout),
+        DeadlineScope::deadline,
+    );
+    let probe = |store: &CloudStorage| {
+        if let Some(scope) = scope {
+            scope.check("cloud namespace admission")?;
+            Namespace::refuse_claimed_cloud(&store.with_startup_scope(scope.clone()), &deadline)
+        } else {
+            Namespace::refuse_claimed_cloud(store, &deadline)
+        }
+    };
+    match opts.storage() {
+        Storage::Cloud { topology, .. } => {
+            let stores = crate::engine::handoff::recovery::CloudStores::provider(opts, topology)?;
+            probe(&stores.control)?;
+            if !Arc::ptr_eq(&stores.wal, &stores.control) {
+                probe(&stores.wal)?;
+            }
+            if !Arc::ptr_eq(&stores.sst, &stores.control) && !Arc::ptr_eq(&stores.sst, &stores.wal)
+            {
+                probe(&stores.sst)?;
+            }
+        }
+        Storage::CloudSimulated {
+            local_cache_path, ..
+        } => {
+            if let Some(backend) = opts.injected_object_store() {
+                probe(&CloudStorage::new_with_timeout(
+                    backend,
+                    String::new(),
+                    timeout,
+                ))?;
+            } else if local_cache_path.is_dir() && opts.injected_filesystem().is_none() {
+                let root = existing_host_root(local_cache_path)?;
+                let store = cntryl_midge_storage::simulated::SimulatedCloud::locate(
+                    root.as_ref(),
+                    None,
+                    timeout,
+                )?;
+                if let Some(existing) = store.open_existing()? {
+                    probe(&CloudStorage::from_object_store(existing, timeout))?;
+                }
+            }
+        }
+        Storage::Local { .. } | Storage::InMemory => {}
+    }
+    Ok(())
 }
 
 /// Open an existing host database directory for offline inspection, without

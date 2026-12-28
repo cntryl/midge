@@ -221,7 +221,7 @@ impl EngineStartup {
         check_scope(scope, "startup entry")?;
         let memory = crate::runtime::memory::EngineMemory::new(opts);
         Self::trace_open(opts);
-        let mut storage_path = StartupStoragePath::resolve(opts)?;
+        let mut storage_path = StartupStoragePath::resolve_scoped(opts, scope)?;
         check_scope(scope, "storage path preparation")?;
         let cache = crate::engine::handoff::PrivateCache::reserve(opts, &storage_path.root)?;
         check_scope(scope, "private cache reservation")?;

@@ -60,6 +60,24 @@ fn incompatible() -> MidgeError {
 }
 
 impl Namespace {
+    /// Check for an exclusive claim before this build attempts to bootstrap
+    /// a different format. A torn claim still reserves the prefix.
+    ///
+    /// # Errors
+    /// Propagates failed probes and refuses any existing claim.
+    pub fn refuse_claimed_cloud(
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        if BlockingCloud::new(cloud, deadline)
+            .head_optional(NAMESPACE)?
+            .is_some()
+        {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
     /// # Errors
     /// Rejects empty identities and an invalid combination of storage roles.
     pub fn new(database: [u8; 16], attempt: [u8; 16], roles: Roles) -> MidgeResult<Self> {
