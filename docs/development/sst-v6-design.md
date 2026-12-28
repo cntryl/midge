@@ -209,7 +209,7 @@ The first process ran more slowly. Use the within-process ratios. All 32 KiB row
 
 The 8 KiB control was fastest on short scans and gave up about 10–13% on full scans against 64 KiB. The 16 KiB control gave up about 2–8% on full scans. The 32 KiB control stayed within 1% in each process and roughly doubled short scan throughput. This favors 32 KiB as the general-purpose starting point. Keep 8 and 16 KiB available for short scans and point-heavy files. The 16 KiB trial had a noisy first-hit result in the first process, so its first-hit speed remains inconclusive.
 
-The [fixture](../../crates/table/benches/sst_layout/mod.rs) uses 65,536 distinct 16-byte keys, one additional key with 8,192 versions and seeded 100-byte values. The historical trial at `5080be90` used V5 page framing with a separate point index. The [benchmark guide](benchmarks.md#sst-point-layout) now describes the V6 writer and reader. Keep the results from these two implementations separate.
+The historical trial at `5080be90` used V5 page framing with a separate point index. The [current fixture](../../crates/table/tests/fixtures/layout.rs) keeps the 65,536 distinct probe keys, one key with 8,192 versions and seeded 100-byte values. It adds a covering range deletion and a key whose newest value expires. The [benchmark guide](benchmarks.md#sst-point-layout) describes the V6 writer and reader. Keep the results from these two implementations separate.
 
 ## Warm point lookups
 

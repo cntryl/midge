@@ -1,6 +1,6 @@
 # FORMAT 11 and SST V6 implementation plan
 
-**Proposed, unqualified.** Deliver the ten changes below in one coordinated PR, starting
+**In development, unqualified.** Deliver the ten changes below in one coordinated PR, starting
 from `5080be907835110f1ddca55d798e17f2fc6103f7`. The
 [current formats](format-compatibility.md) and [current write guarantees](../user-guides/transaction-durability-contract.md)
 remain in force until the code changes. Timed runs and release qualification are deferred.
@@ -10,7 +10,43 @@ only. No upgrade, dual reader, legacy writer, in-place conversion or automatic
 reset. Refusing a store never grants permission to erase it. Keep old deployments,
 their binaries and their backups separate.
 
-## Decisions worth changing before implementation
+## Development status
+
+[Draft PR 1457](https://github.com/cntryl/midge/pull/1457) keeps the existing
+engine formats active until the cutover. Opening a database with this branch
+does not convert it. The engine already persists an exact WAL sync boundary
+for each durable group and waits for local durability on `cloud_async()`.
+The delayed sync proof option and the experimental SST point repacker have
+been removed.
+
+The [local journal](../../crates/durability/src/selection/local/journal.rs)
+can select a group, rotate, replay and reserve fresh IDs after takeover on an
+injected filesystem. It requires an already acquired lease and assumes its
+manifest and intent references have been made durable. WAL replay alone
+does not reconstruct a database. Its read-only salvage API reports raw
+transactions and omitted extents for an active segment only.
+
+The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
+[publication checks](../../crates/durability/src/selection/table.rs) verify
+the full file before selection. Local reopen checks the selected digest.
+Cloud reopen needs an immutable generation that the provider can enforce
+on every range. The local GCS XML fixture exercises this path. The S3 and
+Azure fixtures supply only opaque ETags and fail closed on this development
+path. Provide equivalent verifiable identity for these backends before cutover.
+
+The shared row codec in `cntryl-midge-table` now exposes
+`sst::encoding::encode_entry` and `sst::encoding::decode`. These replace
+`encode_v5` and `decode_with_format`. Validate the table format at file
+admission before decoding its rows. Passing a version to the row decoder
+no longer selects or rejects a file.
+
+The remaining integration work includes immutable manifest and intent edits,
+family and retirement proofs, wire-level compatibility checks at every entry
+point, cloud reconciliation and handoff, V6 engine reads and writes, CLI
+inspection and salvage, backup and restore, and retirement of the superseded
+implementations. Keep the draft open until all ten gates are accounted for.
+
+## Design decisions
 
 | Earlier proposal | Failure or cost | Revised decision |
 |---|---|---|
@@ -288,8 +324,8 @@ No implicit import or automatic rollback.
 
 **Red.** Extend the layout fixture with a covering range deletion, an expired
 winner and enough dispersed probes to exceed the metadata budget. Require
-correct results after eviction and reopen. The [existing trial](sst-v6-design.md#measured-point-layout)
-repacks point pages and retains visited leaves. Its timings cannot qualify
+correct results after eviction and reopen. The [historical trial](sst-v6-design.md#measured-point-layout)
+repacked point pages and retained visited leaves. Its timings cannot qualify
 the V6 writer, range index, memory policy or durability changes.
 
 **Green for code.** Exercise production V6 through `tier1_hotpath_sst_layout`

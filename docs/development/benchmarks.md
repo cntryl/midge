@@ -253,11 +253,15 @@ cargo bench --locked -j 2 -p cntryl-midge-table --bench tier1_hotpath_sst_layout
 cargo bench --locked -j 2 -p cntryl-midge-table --bench tier2_subsystem_sst_layout -- --profile default --samples 7 --warmup-samples 2 --no-progress
 ```
 
-For each 8, 16, 32 and 64 KiB page target, the fixture writes 65,536 distinct
-16-byte keys and one additional key with 8,192 versions. Values are seeded
-100-byte payloads. The same row stream feeds the V5 control and V6 writer.
-The fixture verifies the V6 file and compares all 512 probes and four
-snapshots against V5 before timing.
+For each 8, 16, 32 and 64 KiB page target, the
+[shared fixture](../../crates/table/tests/fixtures/layout.rs) writes 65,536
+distinct 16-byte probe keys, a key with 8,192 versions and two additional
+keys for range deletion and expiry. Values are seeded 100-byte payloads.
+The same row stream and range deletion feed the V5 control and V6 writer.
+Before timing, the fixture verifies the V6 file, checks the deletion and
+expiry boundaries and compares 512 probes and four snapshots against V5.
+Run `cargo test --locked -j 2 -p cntryl-midge-table --test sst_layout` to
+check eviction, reopen and memory release without timing the workload.
 
 Tier 1 measures a 50% hit mix and the oldest snapshot with resident data
 and metadata. Tier 2 opens a fresh reader for a single hit, 32 dispersed
@@ -271,9 +275,9 @@ point-only repacker results separate. The V5 metadata metric counts the
 stored extent beyond the last point page. V6 reports the tail request
 and additional index traffic, including repeated reads. The first-hit
 observation uses the first fixture key. The oldest-snapshot page count excludes
-the index. The experiment covers point-only files in the internal testing
-build. A format decision also requires range deletes, writer costs, verification
-and recovery paths, memory limits and provider request counts.
+the index. The timed probes target point keys. A format decision also requires
+measurements of overlapping deletes, writer costs, verification and recovery
+paths, memory limits and provider request counts.
 
 ## Comparing Changes
 
