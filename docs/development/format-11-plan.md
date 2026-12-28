@@ -48,7 +48,9 @@ changes and ID reservations return only after conditional publication.
 A handoff consumes the incumbent and names one target and one final cut.
 The target checks that offer and conditionally accepts it. A unique attempt
 ID distinguishes identical competing requests even if a reply is lost.
-The engine must still drain the incumbent and reconcile its private cache.
+Release and handoff require the private cache to close with an empty
+active segment and a sealed tip matching the shared chain. The engine
+must still drain writers, upload the final segment and flush unlogged rows.
 
 Both journals can extend sequence and segment reservations without selecting
 buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
@@ -73,10 +75,13 @@ reach storage. Append IDs and sync generations are independent. The
 [journal worker](../../crates/durability/src/selection/local/journal/worker.rs)
 owns the active log and handles the WAL actor's sequenced submissions.
 The actor validates the selected epoch, segment, offset and sequence
-before advancing its frontier. The journal provides the durable proof.
-An actor test injects this worker and recovers the strict group after
-power loss. Engine startup still opens the existing writer. Rotation,
-spill and the remaining write policies need their own integration.
+before advancing its frontier. It uses the journal's reservation for
+allocation and refills the local limit without selecting buffered bytes.
+The private cache needs a separate remote grant to extend its range.
+An actor test injects this worker, commits on either side of a rotation,
+exhausts the first reservation and recovers both groups after power loss.
+Engine startup still opens the existing writer. Spill, cloud scheduling
+and the remaining write policies need their own integration.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
 prepares flushes and compactions with verified V6 outputs. A local GCS XML
