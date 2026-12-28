@@ -1,0 +1,145 @@
+//! Local selector replacement is serialized with writer takeover. The active
+//! lease protects the predecessor check through the directory sync. Callers
+//! must finish writing and verifying referenced objects before proposing them.
+
+use super::namespace::{LocalClaim, Namespace};
+use super::{invalid, Identity, Root, MAX_ROOT_BYTES, ROOT, STAGED_ROOT};
+use crate::lease::{fs_leader_store::FsLeaderStore, LeaderStore};
+use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT};
+use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
+use std::sync::Arc;
+
+/// Read the selected record only, without acquiring a writer lease.
+///
+/// # Errors
+/// Missing, damaged or oversized state is fatal. Never inspect staged roots.
+pub fn read(fs: &dyn ReadFs, database: Identity) -> MidgeResult<Root> {
+    let file = fs
+        .open_read(&FsPath::new(ROOT))
+        .map_err(|e| e.into_midge_for_existing_file(ROOT))?;
+    let len = file.len().map_err(FsError::into_midge)?;
+    if len > MAX_ROOT_BYTES as u64 {
+        return Err(invalid("oversized ROOT"));
+    }
+    let bytes = file.read_at(0, len).map_err(FsError::into_midge)?;
+    if bytes.len() as u64 != len {
+        return Err(invalid("short ROOT read"));
+    }
+    let root = Root::decode(&bytes, database)?;
+    if root.active.is_none() {
+        return Err(invalid("remote selection in a local store"));
+    }
+    Ok(root)
+}
+
+pub struct Selector {
+    fs: Arc<dyn Fs>,
+    lease: Arc<FsLeaderStore>,
+    selected: Root,
+    fenced: bool,
+}
+
+impl Selector {
+    /// # Errors
+    /// Refuses mismatched ownership, existing selection or uncertain publication.
+    pub fn initialize(
+        fs: Arc<dyn Fs>,
+        lease: Arc<FsLeaderStore>,
+        claim: LocalClaim,
+        initial: Root,
+    ) -> MidgeResult<Self> {
+        let owner = Namespace::from(claim);
+        if !owner.matches_local(initial.database, initial.remote_ancestor.is_some())
+            || initial.generation != 1
+            || initial.active.is_none()
+            || Namespace::read_local(fs.as_ref())? != Some(owner)
+        {
+            return Err(invalid("initial owner or generation"));
+        }
+        replace(&fs, &lease, None, &initial)?;
+        Ok(Self {
+            fs,
+            lease,
+            selected: initial,
+            fenced: false,
+        })
+    }
+
+    /// # Errors
+    /// Fails closed on a missing, mismatched or damaged authority.
+    pub fn open(
+        fs: Arc<dyn Fs>,
+        lease: Arc<FsLeaderStore>,
+        database: Identity,
+    ) -> MidgeResult<Self> {
+        let selected = read(fs.as_ref(), database)?;
+        if !Namespace::read_local(fs.as_ref())?
+            .is_some_and(|owner| owner.matches_local(database, selected.remote_ancestor.is_some()))
+        {
+            return Err(invalid("wrong local ownership"));
+        }
+        Ok(Self {
+            fs,
+            lease,
+            selected,
+            fenced: false,
+        })
+    }
+
+    /// # Errors
+    /// Fences the writer on failed publication. A rejected proposal that
+    /// never reached storage leaves the current selection usable.
+    pub fn publish(&mut self, candidate: Root) -> MidgeResult<()> {
+        if self.fenced {
+            return Err(MidgeError::Fenced("unresolved ROOT publication".into()));
+        }
+        candidate.validate_after(&self.selected)?;
+        self.fenced = true;
+        replace(&self.fs, &self.lease, Some(&self.selected), &candidate)?;
+        self.selected = candidate;
+        self.fenced = false;
+        Ok(())
+    }
+}
+
+fn replace(
+    fs: &Arc<dyn Fs>,
+    lease: &FsLeaderStore,
+    expected: Option<&Root>,
+    next: &Root,
+) -> MidgeResult<()> {
+    let bytes = next.encode()?;
+    let target = FsPath::new(ROOT);
+    let mut result = Err(MidgeError::Fenced("ROOT mutation did not run".into()));
+    let mut started = false;
+    let authority = lease.with_writer_epoch(
+        &hex::encode(next.owner),
+        next.epoch,
+        DEFAULT_STORAGE_IO_TIMEOUT,
+        &mut || {
+            result = (|| {
+                let unchanged = match expected {
+                    Some(root) => read(fs.as_ref(), next.database)? == *root,
+                    None => !fs.exists(&target).map_err(FsError::into_midge)?,
+                };
+                if !unchanged {
+                    return Err(MidgeError::Fenced("ROOT predecessor changed".into()));
+                }
+                staging::stage_bytes_typed(fs, &FsPath::new(STAGED_ROOT), &target, &bytes, || {
+                    started = true;
+                    Ok(())
+                })
+            })();
+        },
+    );
+    authority
+        .map_err(|e| e.into_writer_effect_error("local ROOT publication"))
+        .and(result)
+        .map_err(|e| {
+            if started {
+                MidgeError::OutcomeUnknown(format!("ROOT replacement unresolved: {e}"))
+            } else {
+                e
+            }
+        })
+}

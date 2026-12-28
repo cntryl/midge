@@ -1,0 +1,71 @@
+//! The selector is a single canonical tuple. Bound the whole frame before
+//! decoding. Re-encoding also rejects maps, duplicate fields, unknown fields,
+//! nonminimal integers and trailing bytes accepted by a permissive decoder.
+
+use super::{digest, invalid, Fingerprint, Identity, Root, MAX_ROOT_BYTES};
+use cntryl_midge_core::common::MidgeResult;
+use serde::{de::DeserializeOwned, Serialize};
+
+const ROOT_MAGIC: [u8; 8] = *b"MDGERT11";
+const HEADER: usize = 12;
+const TRAILER: usize = 4;
+
+pub(super) fn encode<T: Serialize>(magic: [u8; 8], value: &T) -> MidgeResult<Vec<u8>> {
+    let mut frame = Vec::from(magic);
+    frame.extend_from_slice(&[0; 4]);
+    rmp_serde::encode::write(&mut frame, value).map_err(|_| invalid("encoding"))?;
+    if frame.len() > MAX_ROOT_BYTES - TRAILER {
+        return Err(invalid("oversized frame"));
+    }
+    let length = u32::try_from(frame.len() - HEADER).map_err(|_| invalid("length"))?;
+    frame[8..HEADER].copy_from_slice(&length.to_le_bytes());
+    frame.extend_from_slice(&crc32c::crc32c(&frame).to_le_bytes());
+    Ok(frame)
+}
+
+pub(super) fn decode<T: Serialize + DeserializeOwned>(
+    magic: [u8; 8],
+    bytes: &[u8],
+) -> MidgeResult<T> {
+    if !(HEADER + TRAILER..=MAX_ROOT_BYTES).contains(&bytes.len()) || !bytes.starts_with(&magic) {
+        return Err(invalid("frame kind, version or extent"));
+    }
+    let end = bytes.len() - TRAILER;
+    let length = u32::from_le_bytes(bytes[8..HEADER].try_into().map_err(|_| invalid("header"))?);
+    if length as usize != end - HEADER
+        || bytes[end..] != crc32c::crc32c(&bytes[..end]).to_le_bytes()
+    {
+        return Err(invalid("frame length or checksum"));
+    }
+    let value = rmp_serde::from_slice(&bytes[HEADER..end]).map_err(|_| invalid("payload"))?;
+    if encode(magic, &value)? != bytes {
+        return Err(invalid("noncanonical encoding"));
+    }
+    Ok(value)
+}
+
+impl Root {
+    /// # Errors
+    /// Rejects inconsistent or oversized selections.
+    pub fn encode(&self) -> MidgeResult<Vec<u8>> {
+        self.validate()?;
+        encode(ROOT_MAGIC, self)
+    }
+
+    /// # Errors
+    /// Rejects damaged, noncanonical or foreign selections.
+    pub fn decode(bytes: &[u8], database: Identity) -> MidgeResult<Self> {
+        let root: Self = decode(ROOT_MAGIC, bytes)?;
+        root.validate()?;
+        if root.database != database {
+            return Err(invalid("wrong database"));
+        }
+        Ok(root)
+    }
+
+    /// # Errors
+    /// Only a valid, encodable selector has a publication identity.
+    pub fn identity(&self) -> MidgeResult<Fingerprint> {
+        self.encode().map(|bytes| digest(&bytes))
+    }
+}

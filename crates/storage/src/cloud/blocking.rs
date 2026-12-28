@@ -330,6 +330,15 @@ impl<'a> BlockingCloud<'a> {
         &self,
         key: &str,
         data: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> MidgeResult<()> {
+        self.put(key, data, headers)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        data: Vec<u8>,
         mut headers: Vec<(String, String)>,
     ) -> MidgeResult<()> {
         let deadline = self.begin("put", key)?;
@@ -360,7 +369,6 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
-    #[cfg(any(test, feature = "internal-testing"))]
     pub fn put_with_precondition(
         &self,
         key: &str,
@@ -370,6 +378,6 @@ impl<'a> BlockingCloud<'a> {
         let headers = precondition
             .headers()
             .map_err(|error| MidgeError::Internal(error.to_string()))?;
-        self.put_with_headers(key, data, headers)
+        self.put(key, data, headers)
     }
 }

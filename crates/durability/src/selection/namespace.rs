@@ -37,6 +37,17 @@ pub struct Namespace {
     roles: Roles,
 }
 
+/// Consumed by first publication. Reading an existing namespace alone
+/// cannot grant permission to manufacture an empty root.
+#[derive(Debug)]
+pub struct LocalClaim(Namespace);
+
+impl From<LocalClaim> for Namespace {
+    fn from(claim: LocalClaim) -> Self {
+        claim.0
+    }
+}
+
 fn incompatible() -> MidgeError {
     MidgeError::CompatibilityError("occupied or incompatible FORMAT 11 namespace".into())
 }
@@ -100,7 +111,7 @@ impl Namespace {
     ///
     /// # Errors
     /// Refuses residue and conflicting claims. Propagates any I/O failure.
-    pub fn claim_local(self, fs: &dyn Fs) -> MidgeResult<()> {
+    pub fn claim_local(self, fs: &dyn Fs) -> MidgeResult<LocalClaim> {
         let dir = FsPath::new(".");
         let path = FsPath::new(NAMESPACE);
         let existing = Self::read_local(fs)?;
@@ -141,7 +152,11 @@ impl Namespace {
         if Self::read_local(fs)? != Some(self) {
             return Err(incompatible());
         }
-        Ok(())
+        Ok(LocalClaim(self))
+    }
+
+    pub(super) fn matches_local(self, database: super::Identity, cache: bool) -> bool {
+        self.database == database && self.roles == if cache { Roles::CACHE } else { Roles::ALL }
     }
 
     /// # Errors
