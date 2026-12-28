@@ -80,6 +80,21 @@ pub struct TxnBatchRecord {
     pub range_end: Option<Bytes>,
 }
 
+impl TxnBatchRecord {
+    pub(crate) fn into_record(self, txn_id: Option<u64>) -> WalRecord {
+        WalRecord {
+            cf_id: self.cf_id,
+            op: self.op,
+            key: self.key,
+            value: self.value,
+            seq: self.seq,
+            expiration: self.expiration,
+            range_end: self.range_end,
+            txn_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TxnBatchEncodeRecord<'a> {
     pub cf_id: u32,

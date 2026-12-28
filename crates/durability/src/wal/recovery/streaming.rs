@@ -1076,16 +1076,7 @@ impl ReplayState<'_> {
             Ok(())
         };
         let txn_id = record.txn_id;
-        let member = |op: crate::wal::encoding::TxnBatchRecord| WalRecord {
-            cf_id: op.cf_id,
-            op: op.op,
-            key: op.key,
-            value: op.value,
-            seq: op.seq,
-            expiration: op.expiration,
-            range_end: op.range_end,
-            txn_id,
-        };
+        let member = |op: crate::wal::encoding::TxnBatchRecord| op.into_record(txn_id);
         let decoded_bytes = crate::wal::encoding::txn_batch_allocation_bound(&record, payload)?;
         if let Some(scratch) = self.options.scratch {
             let selected = self.options.should_apply_unit(record.cf_id, record.seq)?;
@@ -1489,7 +1480,7 @@ fn record_memtable_bytes(record: &WalRecord) -> usize {
     }
 }
 
-fn apply_record_with_memory(
+pub(crate) fn apply_record_with_memory(
     record: &WalRecord,
     tables: &mut Memtables,
     budget: Option<&ResourceBudget>,

@@ -1129,11 +1129,8 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     let second = submit_selected_group(&mut actor, &mut state, 2, b"second")?;
     drop(actor);
     device.power_loss_with(|d| d.options - 1);
-    let mut keys = vec![];
-    let root = local::replay(&device.fs(), database, |_, record| {
-        keys.push(record.key);
-        Ok(())
-    })?;
+    let recovered = local::recover_memtables(&device.fs(), database, &memory)?;
+    let table = &recovered.memtables[&0];
 
     // Assert
     assert_eq!(rotated.max_sequence(), first);
@@ -1143,13 +1140,20 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
         state.wal.history.ledger_sync_counts().file_attempts,
         before.file_attempts
     );
+    assert_eq!(table.get_at_seq(b"first", first)?, Some(b"value".to_vec()));
+    assert_eq!(table.get_at_seq(b"second", first)?, None);
     assert_eq!(
-        keys,
-        [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        table.get_at_seq(b"second", second)?,
+        Some(b"value".to_vec())
     );
-    assert_eq!(root.generation, 5);
-    assert!(root.sequence_limit >= second);
-    assert_eq!(root.active.unwrap().segment, rotated.next_segment());
+    assert_eq!(recovered.through, second);
+    assert_eq!(recovered.root.generation, 5);
+    assert!(recovered.root.sequence_limit >= second);
+    assert_eq!(
+        recovered.root.active.unwrap().segment,
+        rotated.next_segment()
+    );
+    drop(recovered);
     assert_eq!(memory.used(), 0);
     Ok(())
 }

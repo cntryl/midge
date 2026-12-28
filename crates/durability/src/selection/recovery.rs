@@ -1,0 +1,71 @@
+//! Materialize verified WAL rows into private memtables. Only complete
+//! recovery transfers their memory reservations to the caller.
+use super::{local, remote::ControlStore, wal::Transaction, Identity, Root};
+use crate::wal::encoding::TxnBatchRecord;
+use crate::wal::recovery::streaming::apply_record_with_memory;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult, OperationDeadline};
+use cntryl_midge_core::io::ReadFs;
+use cntryl_midge_table::memtable::SkipListMemtable;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub struct RecoveredWal {
+    pub root: Root,
+    pub memtables: HashMap<u32, Arc<SkipListMemtable>>,
+    /// Highest commit represented by replayed rows. The root's reservation
+    /// separately bounds the next writer's starting sequence.
+    pub through: u64,
+}
+
+fn materialize(
+    memory: &ResourceBudget,
+    replay: impl FnOnce(
+        &mut dyn FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<Root>,
+) -> MidgeResult<RecoveredWal> {
+    let mut memtables = HashMap::new();
+    let mut through = 0;
+    let root = replay(&mut |txn, row| {
+        let record = row.into_record(Some(txn.id));
+        apply_record_with_memory(&record, &mut memtables, Some(memory))?;
+        through = through.max(txn.commit);
+        Ok(())
+    })?;
+    Ok(RecoveredWal {
+        root,
+        memtables,
+        through,
+    })
+}
+
+/// Recover selected local rows without modifying the source. The caller pins
+/// the selection until recovery completes.
+///
+/// # Errors
+/// Fails on invalid history or insufficient memory. Discards all staged rows.
+pub fn recover_memtables(
+    fs: &dyn ReadFs,
+    database: Identity,
+    memory: &ResourceBudget,
+) -> MidgeResult<RecoveredWal> {
+    materialize(memory, |visit| local::replay(fs, database, visit))
+}
+
+impl ControlStore {
+    /// Recover the selected shared rows and, when supplied, the verified
+    /// unpublished suffix of this writer's private cache.
+    ///
+    /// # Errors
+    /// Rejects invalid selections, changed ownership and insufficient memory.
+    pub fn recover_memtables(
+        &self,
+        cache: Option<&dyn ReadFs>,
+        deadline: &OperationDeadline,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<RecoveredWal> {
+        materialize(memory, |visit| match cache {
+            Some(fs) => self.replay_with_cache(fs, deadline, visit),
+            None => self.replay(deadline, visit),
+        })
+    }
+}

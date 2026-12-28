@@ -68,6 +68,13 @@ overlap at the remote tip. It replays only the unpublished selected suffix.
 It is read-only. The runtime still needs to reconcile this suffix under
 writer authority and connect uploads, backpressure and acknowledgement waiters.
 
+[WAL recovery](../../crates/durability/src/selection/recovery.rs) can
+materialize local, shared or same-cache rows into the engine's memtable
+type. It charges each mutation to the supplied budget and discards all
+staged tables on failure. Expiry remains a read-time decision. The
+highest replayed commit describes the recovered rows. A new writer
+must still skip all IDs reserved by its predecessor.
+
 The [journal group adapter](../../crates/durability/src/selection/local/journal/group.rs)
 accepts the engine's prepared transactions. A strict barrier can cover
 earlier buffered groups and select an exact offset even when later bytes

@@ -310,6 +310,18 @@ fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost(
         })
         .unwrap();
     assert_eq!(fresh, [row(2)]);
+    let recovered = restarted
+        .recover_memtables(Some(&device.fs()), &deadline, &memory)
+        .unwrap();
+    let shared = restarted
+        .recover_memtables(None, &deadline, &memory)
+        .unwrap();
+    assert_eq!(recovered.through, 6);
+    assert_eq!(shared.through, 3);
+    assert!(recovered.memtables[&0].contains_key_sequence(b"key", 5));
+    assert!(!shared.memtables[&0].contains_key_sequence(b"key", 5));
+    assert!(!recovered.memtables[&0].contains_key_sequence(b"key", 8));
+    drop((recovered, shared));
     assert_eq!(memory.used(), 0);
 }
 

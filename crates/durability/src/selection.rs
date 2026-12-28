@@ -13,6 +13,8 @@ pub use catalog::{Catalog, Genesis};
 pub mod local;
 pub mod namespace;
 mod objects;
+mod recovery;
+pub use recovery::RecoveredWal;
 pub mod remote;
 pub mod table;
 pub mod wal;

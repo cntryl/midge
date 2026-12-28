@@ -14,6 +14,7 @@ pub(super) use journal::new_file;
 mod cut;
 mod journal;
 mod tables;
+pub use super::recovery::recover_memtables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, restore};
 pub use history::{history_path, replay};
