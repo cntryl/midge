@@ -108,6 +108,41 @@ fn should_replace_replayed_rows_with_a_verified_table_when_flushing_after_takeov
 }
 
 #[test]
+fn should_launch_background_compaction_when_a_selected_flush_reaches_the_trigger() -> MidgeResult<()>
+{
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let mut runtime = recovered_loop(&device, &memory)?;
+    runtime.pipeline.inline_flush_worker = false;
+    runtime.state.set_compaction_enabled(true);
+    runtime
+        .actors
+        .compaction_actor
+        .set_l0_file_count_threshold(1);
+    let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
+    runtime.pipeline.worker_msg_tx = Some(worker_tx);
+    let response = runtime.routing.router.register(42, "FlushMemtable");
+
+    // Act
+    FlushCoordinator::flush_memtable(&mut runtime, 42, 0);
+    let result = recv_flush_result(&runtime);
+    runtime.handle_flush_worker_result(result);
+
+    // Assert
+    assert!(matches!(
+        response.try_recv().unwrap(),
+        RuntimeResponse::Ok { .. }
+    ));
+    assert_eq!(
+        runtime.state.local_selection()?.catalog().tables().count(),
+        1
+    );
+    assert_eq!(runtime.actors.compaction_actor.active_count(), 1);
+    Ok(())
+}
+
+#[test]
 fn should_fence_the_frozen_rows_when_installing_a_committed_flush_fails() -> MidgeResult<()> {
     // Arrange
     let device = CrashDevice::new();
