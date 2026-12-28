@@ -1,6 +1,6 @@
 use super::{CloudStorage, Dialect, Fixture, OperationDeadline};
 use cntryl_midge_core::codec::CompressionPolicy;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeError};
 use cntryl_midge_core::io::{Fs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_durability::selection::table::TableId;
@@ -179,13 +179,73 @@ fn should_keep_the_private_suffix_when_a_cloud_flush_omits_a_locally_durable_row
         .unwrap();
 
     // Assert
-    assert!(result.is_err());
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
     assert_eq!(before, recovered.root);
     assert_eq!(recovered.through, 7);
     assert_eq!(
         recovered.memtables[&0].get_at_seq(b"missing", 4).unwrap(),
         Some(b"v".to_vec())
     );
+}
+
+#[test]
+fn should_wait_for_the_private_wal_upload_before_preparing_a_matching_cloud_flush() {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (store, genesis) = control(cloud.clone());
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [4; 16]).unwrap();
+    let txn = Transaction {
+        id: 1,
+        family: 0,
+        begin: 1,
+        commit: 3,
+    };
+    let row = TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Put,
+        key: bytes::Bytes::from_static(b"k"),
+        value: Some(bytes::Bytes::from_static(b"v")),
+        seq: 2,
+        expiration: None,
+        range_end: None,
+    };
+    cache.append(txn, [Ok([row])]).unwrap();
+    cache.rotate([5; 16]).unwrap();
+    let worker = cache.into_writer(memory.clone()).unwrap();
+    let source = frozen_rows();
+    let flush = remote_flush(&fixture, cloud.clone(), &deadline, &source, 3);
+    let before = store.read(&deadline).unwrap();
+
+    // Act
+    let attempt = writer.prepare_flush([6; 16], flush, &deadline);
+    let after = store.read(&deadline).unwrap();
+    let drain = writer.drain_cache(&memory, &deadline);
+
+    // Assert
+    assert!(
+        matches!(attempt, Err(MidgeError::Busy(_))),
+        "flush {attempt:?}, subsequent drain {:?}",
+        drain.as_ref().err()
+    );
+    assert_eq!(after, before);
+    assert_eq!(drain.unwrap().tip.unwrap().last_sequence, 3);
+    let retry = remote_flush(&fixture, cloud, &deadline, &source, 3);
+    writer.prepare_flush([7; 16], retry, &deadline).unwrap();
+    writer.commit_intent([7; 16], [8; 16], &deadline).unwrap();
+    let selected = store
+        .replay(&deadline, |_, _| panic!("covered row replayed"))
+        .unwrap();
+    assert_eq!(selected.publication, [8; 16]);
+    assert_eq!(writer.catalog().tables().count(), 1);
+    drop(worker);
+    assert_eq!(memory.used(), 0);
 }
 
 #[test]

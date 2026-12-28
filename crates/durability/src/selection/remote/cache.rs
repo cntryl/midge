@@ -6,7 +6,7 @@ use super::{
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
-    cache_authority::{CacheAuthority, CacheGrant},
+    cache_authority::{CacheAuthority, CacheGrant, FamilyPin},
     digest,
     local::{self, CacheJournal},
     wal::Transaction,
@@ -65,27 +65,38 @@ impl Writer<'_> {
         Ok(value)
     }
 
-    // A single unpublished family can strand all other writes sharing
-    // its segment. The caller pins admission to this family until the
-    // remote decision and private catalog update are complete.
-    pub(super) fn check_private_drop(
+    // Freezing or retiring even one private transaction would prevent
+    // publication of its whole segment. Pin the family through the remote
+    // decision, leaving later writes free to proceed above a flush cut.
+    pub(super) fn pin_private_family<'a>(
         &self,
-        cache: &CacheAuthority,
+        cache: &'a CacheAuthority,
         family: u32,
+        through: u64,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<()> {
+        check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<FamilyPin<'a>> {
+        let pin = cache.pin_family(family, through)?;
         let fs = cache.fs.as_ref();
         let root = local::read(fs, self.selected.database)?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
         validate_cache(&io, &root, &self.selected)?;
-        crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, _| {
-            if txn.family == family {
-                return Err(MidgeError::Busy(
-                    "publish the private WAL before dropping its family".into(),
-                ));
+        let mut pending = false;
+        crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, row| {
+            if txn.family == family && txn.begin <= through {
+                check(txn, &row)?;
+                pending = true;
             }
             Ok(())
-        })
+        })?;
+        // Validate the whole suffix and its ancestry before reporting a
+        // retryable conflict. A missing row or split cut is still corruption.
+        if pending {
+            return Err(MidgeError::Busy(
+                "publish the private WAL before changing its family frontier".into(),
+            ));
+        }
+        Ok(pin)
     }
 
     /// Bind one private cache to this writer's confirmed reservation.

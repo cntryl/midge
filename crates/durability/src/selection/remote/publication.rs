@@ -6,6 +6,7 @@ impl Writer<'_> {
     /// Bind a flush of the caller's complete frozen family through this cut.
     ///
     /// # Errors
+    /// Returns busy until overlapping private transactions have been uploaded.
     /// Rejects missing rows, split transactions, stale selections and failed I/O.
     pub fn prepare_flush(
         &mut self,
@@ -15,25 +16,22 @@ impl Writer<'_> {
     ) -> MidgeResult<()> {
         self.check()?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
-        let cache = self.cache.clone();
-        let pin = cache
-            .as_ref()
-            .map(|cache| cache.pin_family(flush.id().family, flush.through()))
-            .transpose()?;
         history::walk(&io, &self.selected, &self.catalog, |txn, row| {
             flush.check(&self.catalog, txn, &row)
         })?;
-        if let Some(cache) = &cache {
-            let root = crate::selection::local::read(cache.fs.as_ref(), self.selected.database)?;
-            super::cache::validate_cache(&io, &root, &self.selected)?;
-            crate::selection::history::cache_suffix(
-                cache.fs.as_ref(),
-                &root,
-                self.tip,
-                &self.catalog,
-                |txn, row| flush.check(&self.catalog, txn, &row),
-            )?;
-        }
+        let cache = self.cache.clone();
+        let pin = cache
+            .as_ref()
+            .map(|cache| {
+                self.pin_private_family(
+                    cache,
+                    flush.id().family,
+                    flush.through(),
+                    deadline,
+                    |txn, row| flush.check(&self.catalog, txn, row),
+                )
+            })
+            .transpose()?;
         self.edit_catalog(id, deadline, |catalog| flush.stage(catalog, id))?;
         if let Some(pin) = pin {
             pin.commit();

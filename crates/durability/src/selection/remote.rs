@@ -474,11 +474,8 @@ impl Writer<'_> {
         let cache = self.cache.clone();
         let _pin = cache
             .as_ref()
-            .map(|cache| cache.pin_family(id, u64::MAX))
+            .map(|cache| self.pin_private_family(cache, id, u64::MAX, deadline, |_, _| Ok(())))
             .transpose()?;
-        if let Some(cache) = &cache {
-            self.check_private_drop(cache, id, deadline)?;
-        }
         self.edit_families(publication, deadline, |catalog| catalog.drop_family(id))
     }
 
