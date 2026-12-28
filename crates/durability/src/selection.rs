@@ -22,6 +22,15 @@ const MAX_CONTROL_BYTES: u64 = 64 * 1024 * 1024;
 pub type Identity = [u8; 16];
 pub type Fingerprint = [u8; 32];
 
+/// Fresh inclusive ranges. The caller can allocate within these only while
+/// it still owns the lease. Takeover skips every unconsumed ID.
+#[derive(Debug)]
+pub struct Reservation {
+    pub selection: Fingerprint,
+    pub sequences: Option<std::ops::RangeInclusive<u64>>,
+    pub segments: Option<std::ops::RangeInclusive<u64>>,
+}
+
 pub(super) fn digest(bytes: &[u8]) -> Fingerprint {
     Sha256::digest(bytes).into()
 }
@@ -143,6 +152,30 @@ pub struct Root {
 }
 
 impl Root {
+    fn extend(&mut self, sequences: u64, segments: u64) -> MidgeResult<Reservation> {
+        fn advance(
+            limit: &mut u64,
+            count: u64,
+        ) -> MidgeResult<Option<std::ops::RangeInclusive<u64>>> {
+            if count == 0 {
+                return Ok(None);
+            }
+            let old = *limit;
+            *limit = old
+                .checked_add(count)
+                .ok_or_else(|| MidgeError::ResourceLimit("reservation exhausted".into()))?;
+            Ok(Some(old + 1..=*limit))
+        }
+        if sequences == 0 && segments == 0 {
+            return Err(MidgeError::InvalidArgument("empty reservation".into()));
+        }
+        Ok(Reservation {
+            sequences: advance(&mut self.sequence_limit, sequences)?,
+            segments: advance(&mut self.segment_limit, segments)?,
+            selection: self.identity()?,
+        })
+    }
+
     fn validate(&self) -> MidgeResult<()> {
         if self.database == [0; 16]
             || self.owner == [0; 16]

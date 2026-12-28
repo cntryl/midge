@@ -145,7 +145,7 @@ fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
 }
 
 #[test]
-fn should_skip_confirmed_cloud_reservations_and_exclude_delayed_claims_after_takeover() {
+fn should_allocate_after_the_last_confirmed_range_when_a_delayed_claim_loses_to_takeover() {
     // Arrange
     let store = SimulatedObjectStore::eager();
     let clock = SimulatedClock::new();

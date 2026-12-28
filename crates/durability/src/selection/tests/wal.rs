@@ -108,7 +108,7 @@ fn should_extend_both_limits_without_selecting_a_buffered_append() {
 }
 
 #[test]
-fn should_withhold_ids_and_fence_after_an_uncertain_reservation_sync() {
+fn should_fence_the_allocator_when_reservation_sync_is_uncertain() {
     // Arrange
     let device = CrashDevice::new();
     let mut log = journal(&device);

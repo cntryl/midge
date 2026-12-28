@@ -339,6 +339,24 @@ impl ControlStore {
 }
 
 impl Writer<'_> {
+    /// Extend the shared reservation before allocating any ID in the new range.
+    /// No WAL or metadata membership changes in this publication.
+    ///
+    /// # Errors
+    /// Refuses empty, overflowing, stale and unconfirmed reservations.
+    pub fn reserve(
+        &mut self,
+        publication: Identity,
+        sequences: u64,
+        segments: u64,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<super::Reservation> {
+        let mut candidate = self.proposal(publication)?;
+        let grant = candidate.extend(sequences, segments)?;
+        self.publish(candidate, deadline)?;
+        Ok(grant)
+    }
+
     /// Start from the exact selected history, including after a takeover.
     ///
     /// # Errors

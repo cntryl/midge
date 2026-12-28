@@ -21,6 +21,10 @@ pub struct SegmentWriter<W> {
 }
 
 impl<W: Write> SegmentWriter<W> {
+    pub(in crate::selection) fn extend_limit(&mut self, selected: &Root) {
+        self.progress.limit = selected.sequence_limit;
+    }
+
     /// Start a segment using the limits of a durable reservation.
     ///
     /// # Errors

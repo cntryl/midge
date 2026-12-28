@@ -244,6 +244,24 @@ impl Journal {
         Ok(())
     }
 
+    /// Reserve additional IDs without promoting a buffered WAL suffix.
+    ///
+    /// # Errors
+    /// A failed or uncertain publication returns no usable range.
+    pub fn reserve(
+        &mut self,
+        publication: Identity,
+        sequences: u64,
+        segments: u64,
+    ) -> MidgeResult<crate::selection::Reservation> {
+        self.ready()?;
+        let mut candidate = successor(&self.selector.selected, publication)?;
+        let grant = candidate.extend(sequences, segments)?;
+        self.selector.publish(candidate)?;
+        self.log.extend_limit(&self.selector.selected);
+        Ok(grant)
+    }
+
     /// Append one complete transaction without selecting it.
     ///
     /// # Errors
@@ -259,6 +277,11 @@ impl Journal {
         }
         if txn.begin <= self.sequence_floor {
             return Err(invalid("sequence belongs to a previous reservation"));
+        }
+        if txn.commit > self.selector.selected.sequence_limit {
+            return Err(MidgeError::Busy(
+                "extend the sequence reservation before appending".into(),
+            ));
         }
         let mut chunks = Some(chunks);
         let mut result = Err(invalid("WAL append did not run"));
@@ -312,7 +335,9 @@ impl Journal {
             .segment
             .checked_add(1)
             .filter(|&id| id <= current.segment_limit)
-            .ok_or_else(|| invalid("WAL reservation exhausted"))?;
+            .ok_or_else(|| {
+                MidgeError::Busy("extend the segment reservation before rotating".into())
+            })?;
         self.selector.fenced = true;
         let prefix = self.log.sync(durable)?;
         self.log = install(
