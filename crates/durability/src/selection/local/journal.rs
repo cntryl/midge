@@ -480,7 +480,18 @@ impl Journal {
         level: u32,
         outputs: Vec<VerifiedTable>,
     ) -> MidgeResult<()> {
-        self.edit_catalog(id, |catalog| {
+        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs)
+    }
+
+    fn prepare_compaction_at(
+        &mut self,
+        candidate: Root,
+        inputs: Vec<Identity>,
+        level: u32,
+        outputs: Vec<VerifiedTable>,
+    ) -> MidgeResult<()> {
+        let id = candidate.publication;
+        self.edit_catalog_at(candidate, |catalog| {
             catalog.stage(id, inputs, level, None, outputs)
         })
     }

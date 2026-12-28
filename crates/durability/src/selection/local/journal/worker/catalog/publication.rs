@@ -78,7 +78,8 @@ impl CatalogEdit {
     pub(super) fn allows_suffix(&self, first_sequence: u64) -> bool {
         match self {
             Self::PrepareFlush { through, .. } => *through < first_sequence,
-            Self::CommitIntent(_) => true,
+            // Replacing immutable tables leaves the flush frontier intact.
+            Self::PrepareCompaction { .. } | Self::CommitIntent(_) => true,
             _ => false,
         }
     }
@@ -140,7 +141,8 @@ impl CatalogEdit {
                 level,
                 outputs,
             } => {
-                journal.prepare_compaction(id, inputs, level, outputs)?;
+                let candidate = successor(&journal.selector.selected, id)?;
+                journal.prepare_compaction_at(candidate, inputs, level, outputs)?;
             }
             Self::CommitIntent(intent) => {
                 let candidate = successor(&journal.selector.selected, id)?;
