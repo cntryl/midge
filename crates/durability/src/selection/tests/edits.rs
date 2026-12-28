@@ -316,6 +316,32 @@ fn should_keep_restore_unopenable_when_a_selected_object_sync_fails() {
 }
 
 #[test]
+fn should_recover_all_acknowledged_rows_when_a_valid_flush_omits_a_key() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let mut hidden = row(3);
+    hidden.value = Some(bytes::Bytes::from_static(b"earlier"));
+    hidden.key = bytes::Bytes::from_static(b"missing");
+    log.append(batch(1, 2), [Ok([row(2), hidden])]).unwrap();
+    log.rotate([7; 16]).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    let output = candidate(&device, [11; 16]);
+
+    // Act
+    let result = log.prepare_flush([10; 16], 4, vec![output]);
+    drop(log);
+    device.power_loss_with(|d| d.options - 1);
+    let (catalog, rows) = recovered(&device);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+    assert!(!catalog.pending([10; 16]));
+    assert_eq!(rows, [2, 3]);
+}
+
+#[test]
 fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
     // Arrange
     let device = CrashDevice::new();
