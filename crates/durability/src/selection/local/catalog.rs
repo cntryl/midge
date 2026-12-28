@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MANIFEST: [u8; 8] = *b"MDGEMF11";
+mod publication;
 const INTENTS: [u8; 8] = *b"MDGEIN11";
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -189,6 +190,7 @@ impl Catalog {
             intents: load(fs, &root.intents, INTENTS)?,
         };
         catalog.validate(root)?;
+        catalog.check_files(fs)?;
         Ok(catalog)
     }
 
@@ -239,10 +241,7 @@ impl Catalog {
                 return Err(invalid("retired table identity"));
             }
         }
-        if !self.intents.pending.is_empty() {
-            return Err(invalid("unknown pending publication"));
-        }
-        Ok(())
+        self.validate_intents(root)
     }
 
     #[must_use]
@@ -283,6 +282,7 @@ impl Catalog {
     }
 
     pub(super) fn drop_family(&mut self, id: u32) -> MidgeResult<()> {
+        self.retire_family(id);
         if id == 0 || self.live.names.remove(&id).is_none() {
             return Err(invalid("cannot drop default or missing family"));
         }

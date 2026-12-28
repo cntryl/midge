@@ -3,6 +3,7 @@
 //! used for queries, so a path replacement cannot race the check.
 
 use super::{invalid, wire, Fingerprint, Identity};
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::{FsError, FsPath, ReadFile, ReadFs};
 use cntryl_midge_table::sst::{
@@ -29,6 +30,7 @@ pub struct VerifiedTable {
     id: TableId,
     length: u64,
     digest: Fingerprint,
+    pub(super) max_sequence: u64,
     remote: Option<remote::Version>,
 }
 
@@ -93,6 +95,7 @@ impl TableId {
             id: self,
             length,
             digest,
+            max_sequence: reader.properties()?.max_sequence,
             remote: None,
         })
     }
@@ -128,6 +131,17 @@ impl VerifiedTable {
             return Err(invalid("wrong table namespace"));
         }
         self.id.decode(&self.encode()?).map(|_| ())
+    }
+
+    pub(super) fn check_contents(&self, fs: &dyn ReadFs) -> MidgeResult<()> {
+        let file = self.id.file(fs)?;
+        let memory = ResourceBudget::new(TAIL_BYTES).into();
+        if file.len().map_err(FsError::into_midge)? != self.length
+            || fingerprint(file.as_ref(), self.length, &memory)? != self.digest
+        {
+            return Err(invalid("selected local V6 content changed"));
+        }
+        Ok(())
     }
 
     /// # Errors

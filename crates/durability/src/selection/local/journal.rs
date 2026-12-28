@@ -5,6 +5,7 @@ use super::{
     MidgeError, MidgeResult, Namespace, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
 };
 use super::{Catalog, Genesis};
+use crate::selection::table::VerifiedTable;
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
 use cntryl_midge_core::io::{
@@ -253,7 +254,7 @@ impl Journal {
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
         self.ready()?;
-        if !self.catalog.needs_replay(txn)? {
+        if self.catalog.frozen(txn.family, txn.begin) || !self.catalog.needs_replay(txn)? {
             return Err(invalid("inactive or already flushed transaction"));
         }
         if txn.begin <= self.sequence_floor {
@@ -347,8 +348,9 @@ impl Journal {
                 current.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
-                    result = encoded
-                        .store(fs, &candidate)
+                    result = catalog
+                        .sync_changes(&self.catalog, fs)
+                        .and_then(|()| encoded.store(fs, &candidate))
                         .and_then(|()| super::history::check_extent(fs, &candidate));
                 },
             )
@@ -370,6 +372,49 @@ impl Journal {
     /// Rejects the default family, absent IDs and failed publications.
     pub fn drop_family(&mut self, id: u32, publication: Identity) -> MidgeResult<()> {
         self.edit_catalog(publication, |catalog| catalog.drop_family(id))
+    }
+
+    /// Prepare the verified outputs of a complete frozen family. The caller
+    /// owns the freeze and must include all updates through the supplied cut.
+    ///
+    /// # Errors
+    /// Rejects a cut through a transaction or inconsistent output evidence.
+    pub fn prepare_flush(
+        &mut self,
+        id: Identity,
+        through: u64,
+        outputs: Vec<VerifiedTable>,
+    ) -> MidgeResult<()> {
+        let candidate = self.proposal(id)?;
+        let family = outputs
+            .first()
+            .ok_or_else(|| invalid("missing flush output"))?
+            .id()
+            .family;
+        super::history::check_boundary(self.selector.fs.as_ref(), &candidate, family, through)?;
+        self.edit_catalog(id, |catalog| {
+            catalog.stage(id, Vec::new(), 0, Some(through), outputs)
+        })
+    }
+
+    /// # Errors
+    /// Rejects missing, reserved or cross-family inputs and reused outputs.
+    pub fn prepare_compaction(
+        &mut self,
+        id: Identity,
+        inputs: Vec<Identity>,
+        level: u32,
+        outputs: Vec<VerifiedTable>,
+    ) -> MidgeResult<()> {
+        self.edit_catalog(id, |catalog| {
+            catalog.stage(id, inputs, level, None, outputs)
+        })
+    }
+
+    /// # Errors
+    /// Refuses stale completions and failed metadata or file verification.
+    pub fn commit_intent(&mut self, id: Identity, publication: Identity) -> MidgeResult<()> {
+        self.edit_catalog(publication, |catalog| catalog.settle(id))
     }
 
     /// Publish exactly the appended transactions after the WAL sync and ROOT

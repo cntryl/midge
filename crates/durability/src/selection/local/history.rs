@@ -116,6 +116,22 @@ pub(super) fn check_extent(fs: &dyn ReadFs, root: &Root) -> MidgeResult<()> {
     pages(fs, root).map(drop)
 }
 
+pub(super) fn check_boundary(
+    fs: &dyn ReadFs,
+    root: &Root,
+    family: u32,
+    through: u64,
+) -> MidgeResult<()> {
+    let chain = pages(fs, root)?;
+    walk(fs, root, &chain, |txn, _| {
+        if txn.family == family && txn.begin <= through && txn.commit > through {
+            return Err(invalid("flush splits selected transaction"));
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
     let mut pages = Vec::<Page>::new();
     let mut next = root.wal.clone();
