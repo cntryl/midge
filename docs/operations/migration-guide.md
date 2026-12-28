@@ -13,6 +13,9 @@ before upgrading an existing database.
 
 ## Unreleased development changes
 
+`cloud_async()` now waits for local WAL fsync and a durable recovery boundary.
+Allow for cache sync latency and use `cloud_strict()` for remote confirmation.
+
 Remove calls to `OpenOptionsBuilder::amortized_sync_floor` and imports of
 `AmortizedSyncFloor`. Local synchronous commits always record the exact
 synced WAL length. Complete a clean shutdown with the previous binary to

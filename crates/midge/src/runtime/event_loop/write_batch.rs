@@ -376,9 +376,7 @@ impl EventLoop {
                 "midge::runtime::strict_group_before_collect"
             );
         }
-        let limit = if coalescing_key.durability_policy
-            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
-        {
+        let limit = if self.actors.wal_actor.is_cloud_async() {
             max.min(EXPLICIT_TRANSACTION_COALESCE_TARGET)
         } else {
             max
@@ -643,10 +641,7 @@ impl EventLoop {
             );
         }
 
-        if coalescing_key.durability_policy
-            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
-            && failure.is_none()
-        {
+        if self.actors.wal_actor.is_cloud_async() && failure.is_none() {
             // A continuously queued writer must still yield at a cloud seal boundary.
             self.drain_auto_flush_memtables();
             self.maybe_flush_cloud_async_wal();

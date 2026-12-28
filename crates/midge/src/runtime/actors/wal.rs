@@ -1163,8 +1163,11 @@ impl WalActor {
     ) -> Option<DurabilityPolicy> {
         let effective_durability = durability_policy.unwrap_or(self.durability_policy);
         let compatible = if self.is_cloud_async() {
-            effective_durability == DurabilityPolicy::CloudAsync
-                && self.supports_sequenced_submission()
+            match effective_durability {
+                DurabilityPolicy::Strict => self.writer().is_some(),
+                DurabilityPolicy::CloudAsync => self.supports_sequenced_submission(),
+                _ => false,
+            }
         } else {
             matches!(
                 effective_durability,

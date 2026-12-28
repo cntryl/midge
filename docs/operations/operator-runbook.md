@@ -133,7 +133,7 @@ the native protocol to initialize. Its timestamp alone never authorizes removal.
 
 ## Cloud-specific notes
 
-`cloud_async()` acknowledges local visibility and lets cloud upload proceed in
+`cloud_async()` waits for local visibility and cache fsync. Cloud upload proceeds in
 the background. On a same-cache restart, Midge merges and replays intact local
 WAL with remote WAL before opening. This does not make `cloud_async()` durable
 against local cache loss: `cloud_strict()` waits for the required cloud upload,

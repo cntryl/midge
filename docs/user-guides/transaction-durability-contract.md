@@ -214,7 +214,7 @@ each failure:
 | `sync()` | local durable | kept | lost (local-only storage) | not applicable |
 | `buffered()` | visible | kept only if the later fsync ran | lost | not applicable |
 | `best_effort()` | visible | lost unless a later flush published it | lost unless a later flush published it | lost unless a later flush published it; in cloud mode the successor recovers only published state |
-| `cloud_async()` | visible (local durable follows; cloud durable follows asynchronously) | kept on same-cache restart from intact local WAL | kept only if the covering upload was acknowledged | not promised: a successor recovers the published cloud state; unpublished writes stay with the surviving cache and cannot override the shared catalog |
+| `cloud_async()` | visible and locally durable | kept on same-cache restart with the same writer history | kept only after remote publication | a successor recovers published state and can miss unpublished writes |
 | `cloud_strict()` | cloud durable | kept | kept | kept: the successor recovers it from the published WAL or SST state |
 
 To take local-latency commits and still get the cloud guarantee where it
@@ -316,7 +316,7 @@ for the snapshot release contract.
 | `WriteOptions::sync()` | local WAL append and local fsync complete | Yes in local mode | local-disk write survives restart assuming local storage survives | WAL replay or later SST state |
 | `WriteOptions::buffered()` | local WAL append barrier and memtable apply complete | Not yet guaranteed in local mode | local-disk write may be lost if the process crashes before the later fsync | WAL replay only if the later fsync completed |
 | `WriteOptions::best_effort()` | memtable apply complete; WAL skipped | No | write is lost unless a later `flush_cf()` publishes it | SST state only if flush completed successfully |
-| `WriteOptions::cloud_async()` | cloud-backed WAL append barrier and memtable apply complete; seal and upload continue asynchronously | Not yet guaranteed | an intact local WAL is replayed on same-cache restart; the write may be lost if local bytes do not survive and upload was not acknowledged | intact local WAL, uploaded WAL segment, or later SST state |
+| `WriteOptions::cloud_async()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
 | `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
 
 ### Reconciling a lost commit reply
@@ -388,19 +388,19 @@ Use `buffered()` when lower latency is more important than eliminating the bound
 
 `cloud_async()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
 
-For a cloud-backed transaction with writes, `commit()` returns after the local WAL append barrier and memtable apply complete. The runtime still must seal the active WAL segment, upload it, and advance the cloud durability frontier later.
+For a cloud-backed transaction with writes, `commit()` waits for local WAL
+fsync, a durable record of the synced length and memtable apply. Concurrent
+commits can share the local barrier. Publication proceeds in the background.
 
 At return:
 
 - the transaction is visible
-- the transaction is not yet guaranteed to survive local cache loss
-- the runtime still owes the cloud `seal` and `upload` work for the covering WAL segment
+- the transaction is durable in the local cache
+- the cloud frontier can still lag the transaction
 
 On a same-cache restart, cloud recovery merges intact local WAL files with the
-downloaded remote WAL set before replay. This closes the process-restart window
-without treating the local append barrier as an fsync or cloud-durability
-guarantee. If the local bytes are lost before upload acknowledgment, the write
-can still be lost.
+downloaded remote WAL set before replay. A lost cache or takeover by a
+different writer before remote publication can lose the write.
 
 Sealing a segment for upload fsyncs it before the rename, once per segment.
 A sealed local segment is therefore complete after power loss, and recovery

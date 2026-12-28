@@ -348,9 +348,13 @@ impl WalActor {
             .wal
             .frontiers
             .advance_synced_to(receipt.durable_sequence);
-        state.wal.pending_writes -= receipt.pending_writes;
+        // In cloud mode the seal thresholds cover the whole open segment.
+        // Local fsync never transfers ownership to the upload queue.
+        if !self.is_cloud_async() {
+            state.wal.pending_writes -= receipt.pending_writes;
+            self.bytes_since_sync -= receipt.bytes_since_sync;
+        }
         self.pending_sync_count -= receipt.pending_sync_count;
-        self.bytes_since_sync -= receipt.bytes_since_sync;
 
         Ok(())
     }
