@@ -1,5 +1,4 @@
-//! The opt-in amortized WAL sync floor (#904) keeps acknowledged writes and
-//! records the floor exactly wherever a segment's history is closed.
+//! An acknowledged local WAL prefix must survive restart or fail closed.
 
 use cntryl_midge::__internal::io::{
     Durability, Fs, FsPath, MockFs, OpenMode, OpenOptions as FileOptions, ReadFs,
@@ -8,19 +7,10 @@ use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock};
 use cntryl_midge::__internal::wal::frame::{decode_frame_header, WAL_FRAME_HEADER_LEN};
 use cntryl_midge::__internal::wal::segment::HEADER_LEN;
 use cntryl_midge::{
-    AmortizedSyncFloor, Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode,
-    WriteOptions,
+    Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
 };
 use std::sync::Arc;
 use std::time::Duration;
-
-/// A window far larger than the test writes, so only an exact edit moves it.
-fn wide_window() -> AmortizedSyncFloor {
-    AmortizedSyncFloor {
-        max_unrecorded_bytes: 64 * 1024 * 1024,
-        max_unrecorded_delay: Duration::from_secs(10),
-    }
-}
 
 struct Store {
     directory: tempfile::TempDir,
@@ -35,13 +25,10 @@ impl Store {
         }
     }
 
-    fn options(&self, floor: Option<AmortizedSyncFloor>) -> OpenOptions {
-        let mut builder = OpenOptions::local(self.directory.path())
+    fn options(&self) -> OpenOptions {
+        let builder = OpenOptions::local(self.directory.path())
             .background_compaction(false)
             .filesystem_for_testing(self.fs.clone());
-        if let Some(floor) = floor {
-            builder = builder.amortized_sync_floor(floor);
-        }
         builder.build().expect("options")
     }
 
@@ -103,10 +90,10 @@ fn commit_sync(engine: &Engine, key: &[u8]) {
 }
 
 #[test]
-fn should_record_exact_floor_when_shutting_down_cleanly_with_an_open_window() {
-    // Arrange: the second commit stays inside the unrecorded window.
+fn should_reject_a_truncated_acknowledged_frame_after_clean_shutdown() {
+    // Arrange
     let store = Store::new();
-    let options = store.options(Some(wide_window()));
+    let options = store.options();
     let mut engine = Engine::open(options).expect("open");
     commit_sync(&engine, b"first");
     let before = engine
@@ -120,7 +107,10 @@ fn should_record_exact_floor_when_shutting_down_cleanly_with_an_open_window() {
         .get_runtime_metrics()
         .expect("metrics")
         .wal_ledger_file_syncs;
-    assert_eq!(after, before, "the window must be open before shutdown");
+    assert!(
+        after > before,
+        "the second commit must have a durable proof"
+    );
 
     // Act
     engine.shutdown(Duration::from_secs(5)).expect("shutdown");
@@ -130,9 +120,8 @@ fn should_record_exact_floor_when_shutting_down_cleanly_with_an_open_window() {
     assert!(bytes.len() > end);
     store.shorten(end);
 
-    // Assert: shutdown recorded the exact end, so losing acknowledged bytes
-    // below it fails a strict open exactly as without the option.
-    let error = Engine::open(store.options(None))
+    // Assert: shutdown cannot weaken the acknowledged boundary.
+    let error = Engine::open(store.options())
         .err()
         .expect("strict recovery rejects acknowledged loss");
     assert!(matches!(error, MidgeError::Corruption(_)), "{error:?}");
@@ -150,15 +139,15 @@ struct Crashed {
 
 impl Crashed {
     /// Run strict commits of `keys`, then `buffered` as a buffered tail, then
-    /// kill the process. `floor` is the option the dying engine ran with.
-    fn run(floor: Option<AmortizedSyncFloor>, keys: &[&[u8]], buffered: Option<&[u8]>) -> Self {
+    /// kill the process without a clean shutdown.
+    fn run(keys: &[&[u8]], buffered: Option<&[u8]>) -> Self {
         let crashed = Self {
             named: tempfile::tempdir().expect("named directory"),
             device: CrashDevice::new(),
             clock: SimulatedClock::new(),
         };
-        let engine = Engine::open(crashed.options(&crashed.device, floor, RecoveryPolicy::Strict))
-            .expect("open");
+        let engine =
+            Engine::open(crashed.options(&crashed.device, RecoveryPolicy::Strict)).expect("open");
         for key in keys {
             commit_sync(&engine, key);
         }
@@ -178,23 +167,15 @@ impl Crashed {
         crashed
     }
 
-    fn options(
-        &self,
-        device: &CrashDevice,
-        floor: Option<AmortizedSyncFloor>,
-        policy: RecoveryPolicy,
-    ) -> OpenOptions {
+    fn options(&self, device: &CrashDevice, policy: RecoveryPolicy) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(device.fs());
-        let mut builder = OpenOptions::local(self.named.path())
+        let builder = OpenOptions::local(self.named.path())
             .background_compaction(false)
             .recovery_policy(policy)
             .lease_ttl(LEASE_TTL)
             .lease_clock_skew_tolerance(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
             .filesystem_for_testing(root);
-        if let Some(floor) = floor {
-            builder = builder.amortized_sync_floor(floor);
-        }
         builder.build().expect("open options")
     }
 
@@ -267,19 +248,18 @@ fn damage_first_frame(device: &CrashDevice) {
 }
 
 #[test]
-fn should_replay_intact_tail_above_amortized_floor_after_crash() {
-    // Arrange: acknowledged strict commits sit above the recorded floor, and
-    // a buffered tail makes the device's power-loss outcomes non-trivial.
-    let crashed = Crashed::run(Some(wide_window()), &[b"first", b"later"], Some(b"tail"));
+fn should_replay_the_synced_prefix_across_buffered_tail_power_losses() {
+    // Arrange
+    let crashed = Crashed::run(&[b"first", b"later"], Some(b"tail"));
 
     // Act
     let forks = crashed.power_losses();
 
     // Assert: whichever way power is lost, a strict open succeeds and every
-    // acknowledged write replays. The floor lags; the bytes do not.
+    // acknowledged write replays.
     assert!(!forks.is_empty());
     for fork in forks {
-        let options = crashed.options(&fork, Some(wide_window()), RecoveryPolicy::Strict);
+        let options = crashed.options(&fork, RecoveryPolicy::Strict);
         let mut reopened = Engine::open(options).expect("strict open above the floor");
         for key in [b"first".as_slice(), b"later"] {
             assert_eq!(
@@ -293,15 +273,14 @@ fn should_replay_intact_tail_above_amortized_floor_after_crash() {
 
 #[test]
 fn should_refuse_damaged_acknowledged_history_even_after_a_later_buffered_write() {
-    // Arrange: damage lands in the first acknowledged frame, which the
-    // amortized floor had not yet recorded.
-    let crashed = Crashed::run(Some(wide_window()), &[b"first", b"later"], Some(b"buffered"));
+    // Arrange: damage the first of two acknowledged commits.
+    let crashed = Crashed::run(&[b"first", b"later"], Some(b"buffered"));
     let damaged = crashed.device.fork();
     damaged.power_loss_with(|_| 0);
     damage_first_frame(&damaged);
 
     // Act
-    let result = Engine::open(crashed.options(&damaged, None, RecoveryPolicy::Strict));
+    let result = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict));
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
@@ -309,15 +288,14 @@ fn should_refuse_damaged_acknowledged_history_even_after_a_later_buffered_write(
 
 #[test]
 fn should_fail_strict_when_damaged_acknowledged_frame_is_below_the_exact_floor() {
-    // Arrange: the same crash and damage, but the dying engine recorded every
-    // strict sync exactly (the default).
-    let crashed = Crashed::run(None, &[b"first", b"later"], None);
+    // Arrange: only acknowledged frames precede the crash.
+    let crashed = Crashed::run(&[b"first", b"later"], None);
     let damaged = crashed.device.fork();
     damaged.power_loss_with(|_| 0);
     damage_first_frame(&damaged);
 
     // Act
-    let result = Engine::open(crashed.options(&damaged, None, RecoveryPolicy::Strict));
+    let result = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict));
 
     // Assert: the control. Exact floors keep detecting this loss.
     let error = result.err().expect("strict recovery rejects the damage");
@@ -325,26 +303,23 @@ fn should_fail_strict_when_damaged_acknowledged_frame_is_below_the_exact_floor()
 }
 
 #[test]
-fn should_keep_exact_floor_after_salvage_when_amortized() {
-    // Arrange: damage inside an unrecorded window, then a salvage open that
-    // keeps running under the option and commits again.
-    let crashed = Crashed::run(Some(wide_window()), &[b"first", b"later"], None);
+fn should_keep_the_exact_boundary_after_salvage() {
+    // Arrange: damage acknowledged history before the salvage open.
+    let crashed = Crashed::run(&[b"first", b"later"], None);
     let damaged = crashed.device.fork();
     damaged.power_loss_with(|_| 0);
     damage_first_frame(&damaged);
     let mut salvaged =
-        Engine::open(crashed.options(&damaged, Some(wide_window()), RecoveryPolicy::Salvage))
-            .expect("salvage open");
+        Engine::open(crashed.options(&damaged, RecoveryPolicy::Salvage)).expect("salvage open");
     commit_sync(&salvaged, b"next");
 
-    // Act: a clean shutdown closes the new window exactly.
+    // Act
     salvaged.shutdown(Duration::from_secs(5)).expect("shutdown");
     drop(salvaged);
 
     // Assert: a strict reopen finds the salvaged state and the new commit.
-    let mut reopened =
-        Engine::open(crashed.options(&damaged, Some(wide_window()), RecoveryPolicy::Strict))
-            .expect("strict reopen after salvage");
+    let mut reopened = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict))
+        .expect("strict reopen after salvage");
     assert_eq!(
         read_value(&reopened, b"next").as_deref(),
         Some(&b"acknowledged"[..])

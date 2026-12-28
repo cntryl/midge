@@ -1,7 +1,5 @@
 // Responsibilities for this WAL actor slice stay within the actor namespace.
-use super::{
-    FloorEdit, SyncCadence, TxnSequencePlan, WalActor, WalSyncReceipt, WalTransitionOperation,
-};
+use super::{TxnSequencePlan, WalActor, WalSyncReceipt, WalTransitionOperation};
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
@@ -82,7 +80,7 @@ impl WalActor {
         state: &mut RuntimeState,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
     ) -> MidgeResult<()> {
-        let receipt = self.begin_sync_io(state, group, SyncCadence::Amortizable)?;
+        let receipt = self.begin_sync_io(state, group)?;
         self.commit_sync_io(state, receipt)
     }
 
@@ -97,12 +95,10 @@ impl WalActor {
         state: &mut RuntimeState,
         ticket: &WalSyncTicket,
     ) -> MidgeResult<WalSyncReceipt> {
-        let result = self
-            .begin_sync_io(state, None, SyncCadence::Exact)
-            .map(|mut receipt| {
-                receipt.generation = Some(ticket.generation());
-                receipt
-            });
+        let result = self.begin_sync_io(state, None).map(|mut receipt| {
+            receipt.generation = Some(ticket.generation());
+            receipt
+        });
         debug_assert!(
             result.is_ok() || self.is_open() || self.is_fenced(),
             "a failed WAL sync must settle in Open or Fenced"
@@ -166,7 +162,6 @@ impl WalActor {
         &mut self,
         state: &mut RuntimeState,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-        cadence: SyncCadence,
     ) -> MidgeResult<WalSyncReceipt> {
         self.validate_sync_authority(state)?;
         self.begin_io_transition(WalTransitionOperation::Sync)?;
@@ -283,7 +278,7 @@ impl WalActor {
             }
         }
 
-        self.persist_sync_boundary(state, group, receipt.end_offset, cadence)?;
+        self.record_exact_sync_boundary(state, group, receipt.end_offset)?;
         Ok(receipt)
     }
 
@@ -302,23 +297,6 @@ impl WalActor {
             writer_epoch: self.current_epoch,
             segment_id: state.wal.open_segment(),
             generation: None,
-        }
-    }
-
-    pub(super) fn persist_sync_boundary(
-        &mut self,
-        state: &mut RuntimeState,
-        group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-        end_offset: Option<u64>,
-        cadence: SyncCadence,
-    ) -> MidgeResult<FloorEdit> {
-        match (cadence, self.sync_floor) {
-            (SyncCadence::Amortizable, Some(policy)) => {
-                self.persist_amortized_sync_boundary(state, group, end_offset, policy)
-            }
-            _ => self
-                .record_exact_floor(state, group, end_offset)
-                .map(|()| FloorEdit::Recorded),
         }
     }
 

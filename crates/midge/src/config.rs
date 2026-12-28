@@ -58,10 +58,8 @@ pub(crate) fn validate_memtable_limits(
 }
 
 mod compaction_levels;
-mod wal_sync_floor;
 mod write_backpressure;
 pub use compaction_levels::CompactionLevelConfig;
-pub use wal_sync_floor::AmortizedSyncFloor;
 pub use write_backpressure::WriteBackpressureConfig;
 
 use cntryl_midge_storage::config::CloudStorageTopology;

@@ -1,8 +1,7 @@
 //! Split strict append, physical sync completion, and loop-owned publication.
 
 use super::{
-    FloorEdit, PendingStrictIo, PendingStrictSync, PreparedTransactionAppend, SyncCadence,
-    WalActor, WalTransitionOperation,
+    PendingStrictIo, PendingStrictSync, PreparedTransactionAppend, WalActor, WalTransitionOperation,
 };
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::WalSyncTicket;
@@ -219,18 +218,14 @@ impl WalActor {
                 "a strict sync receipt must be persisted on the segment it was captured on"
             );
             let proof_started = std::time::Instant::now();
-            let proof = self.persist_sync_boundary(
+            let proof = self.record_exact_sync_boundary(
                 state,
                 pending.root.as_ref(),
                 pending.receipt.end_offset,
-                SyncCadence::Amortizable,
             );
-            // A deferred floor writes no ledger proof, so it has no latency.
-            if !matches!(proof, Ok(FloorEdit::Deferred)) {
-                self.counters.record(|metrics| {
-                    metrics.record_wal_sync_ledger_proof_latency(proof_started.elapsed());
-                });
-            }
+            self.counters.record(|metrics| {
+                metrics.record_wal_sync_ledger_proof_latency(proof_started.elapsed());
+            });
             proof?;
             Ok(receipt)
         });

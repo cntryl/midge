@@ -351,7 +351,6 @@ pub use cntryl_midge_storage::config::{
     CloudValidationReport, GcsApiStyle, GcsConfig, GcsCredentialSource, OciCredentialSource,
     OciObjectStorageConfig, S3CompatibleConfig, S3CredentialSource,
 };
-pub use config::AmortizedSyncFloor;
 pub use config::CompactionLevelConfig;
 pub use config::WriteBackpressureConfig;
 

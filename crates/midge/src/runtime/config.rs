@@ -79,9 +79,6 @@ pub struct RuntimeConfig {
     pub(crate) startup_sst_probes: usize,
     pub(crate) write_backpressure: crate::config::WriteBackpressureConfig,
     pub(crate) compaction_levels: crate::config::CompactionLevelConfig,
-    /// Opt-in amortized WAL sync floor (#904); `None` records every strict
-    /// sync's floor exactly.
-    pub(crate) wal_sync_floor: Option<crate::config::AmortizedSyncFloor>,
     pub(crate) ttl_clock: Arc<cntryl_midge_core::common::time::ObservedClock>,
     pub wal_durability_policy: DurabilityPolicy,
     pub wal_batch_config: BatchConfig,
@@ -159,7 +156,6 @@ impl Default for RuntimeConfig {
             startup_sst_probes: 32,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
-            wal_sync_floor: None,
             ttl_clock: Arc::new(cntryl_midge_core::common::time::ObservedClock::default()),
             wal_durability_policy: DurabilityPolicy::Batched,
             wal_batch_config: BatchConfig::default(),

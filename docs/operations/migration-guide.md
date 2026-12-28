@@ -11,6 +11,14 @@ compatibility and recovery tests, and keep a verified application-level
 backup before changing binaries. Use the applicable release transition below
 before upgrading an existing database.
 
+## Unreleased development changes
+
+Remove calls to `OpenOptionsBuilder::amortized_sync_floor` and imports of
+`AmortizedSyncFloor`. Local synchronous commits always record the exact
+synced WAL length. Complete a clean shutdown with the previous binary to
+persist any outstanding boundary before switching binaries. This change
+cannot retroactively identify damage in an old unrecorded interval.
+
 ## 0.11.9 to 0.11.10
 
 Stop writers and complete `engine.shutdown(timeout)` before replacing the

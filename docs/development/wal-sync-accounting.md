@@ -56,23 +56,14 @@ instruction or replace the failure accounting above.
 
 Active regressions exercise actual ledger publication, append, compaction,
 file/directory failure boundaries and a public Strict commit/reopen path.
-Behavioral execution remains pending in the implementation-first batch.
 
-Amortized ledger floors were adopted on 2026-11-18 as an opt-in, default-off
-option (`OpenOptionsBuilder::amortized_sync_floor`, local storage only) after
-measurement; the default stays exact. The default window is 256 KiB or 20 ms
-since the oldest unrecorded acknowledgement. With the option off every metric above and
-every recovery decision is unchanged. With it on, a strict group's ledger
-`SyncOpen` is deferred while fewer than `max_unrecorded_bytes` follow the
-recorded floor and the oldest deferred acknowledgement is younger than
-`max_unrecorded_delay`; the WAL fsync itself is never skipped or delayed. The
-deferred end is the completed fsync's receipt end, keyed to its segment, and is
-recorded by the byte bound, an idle timer, or any exact edit. Rotation,
-clean shutdown, ticketed barriers (DDL, batched windows, backup capture,
-pre-prune rotation) and storage verification record the floor exactly, and
-salvage is unchanged. The cost is lost-write detection inside the window:
-damage between the recorded floor and the acknowledged end is truncated as a
-torn tail instead of failing a strict open.
+Each strict group records its exact synced length before acknowledgement.
+Measure the WAL and ledger syncs separately. A buffered append arriving
+during sync must stay outside the recorded length. The optional delayed
+floor was removed because corruption in the gap could make recovery discard
+an acknowledged write as a torn tail.
+
+## Historical experiment with the removed option
 
 Measurement (single local runs, not a hosted campaign; release profile, Apple
 M5, macOS, 5 samples per row; `tier2_durability_commit_sync_local_16_writers`
