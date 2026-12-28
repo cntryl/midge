@@ -198,6 +198,36 @@ fn should_preserve_exclusive_endpoints_when_a_table_contains_only_range_deletes(
 }
 
 #[test]
+fn should_reject_a_false_restart_flag_before_publishing_a_history() {
+    // Arrange
+    let rows = (1..=17).rev().map(|seq| {
+        let mut row = point(b"k", seq, 1);
+        row.value = Some(vec![1]);
+        row
+    });
+    let mut object = table(rows, &[]);
+    let mut bytes = object.bytes.to_vec();
+    let stored = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let crc_offset = 16 + stored;
+    let flag = crc_offset - 5;
+    assert_ne!(bytes[flag] & 0x80, 0);
+    bytes[flag] &= 0x7f;
+    let checksum = crc32c::crc32c(&bytes[..crc_offset]);
+    bytes[crc_offset..crc_offset + 4].copy_from_slice(&checksum.to_le_bytes());
+    object.bytes = bytes.into();
+    let pool = ResourceBudget::new(128 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+
+    // Act
+    let result = reader.verify();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_refuse_an_incorrect_fence_even_if_the_frame_checksum_matches() {
     // Arrange
     let mut object = table([point(b"key", 1, 1)], &[]);
