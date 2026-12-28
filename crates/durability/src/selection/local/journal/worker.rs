@@ -20,6 +20,11 @@ use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod cache;
+pub(in crate::selection) use cache::CacheHandle;
+mod catalog;
+pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
+
 impl Journal {
     /// Transfer a fresh active segment to the WAL actor's worker.
     ///
@@ -37,7 +42,16 @@ impl CacheJournal {
     /// Rejects stale authority, a populated active file and thread creation failures.
     pub fn into_writer(self, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWriter>> {
         self.selected()?;
-        start_worker(Log::Cache(self), memory)
+        let authority = self
+            .authority
+            .upgrade()
+            .ok_or_else(|| MidgeError::Fenced("cloud writer closed".into()))?;
+        let writer = start_journal_worker(Log::Cache(self), memory)?;
+        authority
+            .worker
+            .set(CacheHandle::new(&writer))
+            .map_err(|_| invalid("duplicate cache worker"))?;
+        Ok(Box::new(writer))
     }
 }
 
@@ -103,12 +117,14 @@ enum Edit {
 
 enum Request {
     Stop,
+    Catalog(catalog::CatalogRequest),
     Spill {
         group: SpillGroup,
         chunks: Chunks,
         effect: PendingWriterEffect,
         response: Sender<AppendResult>,
     },
+    SealCache(cache::SealRequest),
     Edit {
         edit: Edit,
         effect: PendingWriterEffect,
@@ -247,12 +263,10 @@ impl Worker {
             end_offset: next.end,
             ..expected
         };
-        *self.progress.lock() = Progress {
-            tail: SegmentTail::default(),
-            position: next.end,
-            selected,
-            stopped: false,
-        };
+        let mut progress = self.progress.lock();
+        progress.tail = SegmentTail::default();
+        progress.position = next.end;
+        progress.selected = selected;
         Ok(selected)
     }
 
@@ -260,6 +274,7 @@ impl Worker {
         for request in requests {
             let failed = match request {
                 Request::Stop => break,
+                Request::Catalog(request) => self.catalog(request),
                 Request::Spill {
                     group,
                     chunks,
@@ -271,6 +286,7 @@ impl Worker {
                     let _ = response.send(result);
                     failed
                 }
+                Request::SealCache(request) => self.seal_cache(request),
                 Request::Edit {
                     edit,
                     effect,
@@ -330,12 +346,28 @@ struct JournalWriter {
     thread: Option<std::thread::JoinHandle<()>>,
     progress: Arc<Mutex<Progress>>,
     memory: ResourceBudget,
-    authority: RwLock<Option<WriteAuthority>>,
+    authority: Arc<RwLock<Option<WriteAuthority>>>,
+}
+
+fn enqueue(
+    requests: &Sender<Request>,
+    progress: &Mutex<Progress>,
+    request: Request,
+) -> MidgeResult<()> {
+    let progress = progress.lock();
+    if progress.stopped {
+        return Err(MidgeError::Fenced("journal worker stopped".into()));
+    }
+    requests.try_send(request).map_err(|error| match error {
+        TrySendError::Full(_) => MidgeError::WriteStall("journal worker is busy".into()),
+        TrySendError::Disconnected(_) => MidgeError::Fenced("journal worker stopped".into()),
+    })
 }
 
 impl Drop for JournalWriter {
     fn drop(&mut self) {
         // Keep the worker and its lease alive until admitted work is terminal.
+        self.progress.lock().stopped = true;
         let _ = self.requests.send(Request::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -344,6 +376,10 @@ impl Drop for JournalWriter {
 }
 
 fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWriter>> {
+    Ok(Box::new(start_journal_worker(log, memory)?))
+}
+
+fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<JournalWriter> {
     let journal = log.journal();
     journal.ready()?;
     let root = &journal.selector.selected;
@@ -373,13 +409,13 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
         .name("midge-journal".into())
         .spawn(move || worker.run(&receiver))
         .map_err(MidgeError::Io)?;
-    Ok(Box::new(JournalWriter {
+    Ok(JournalWriter {
         requests,
         thread: Some(thread),
         progress,
         memory,
-        authority: RwLock::new(None),
-    }))
+        authority: Arc::new(RwLock::new(None)),
+    })
 }
 
 impl JournalWriter {
@@ -403,18 +439,7 @@ impl JournalWriter {
     }
 
     fn enqueue(&self, request: Request) -> MidgeResult<()> {
-        let progress = self.progress.lock();
-        if progress.stopped {
-            return Err(MidgeError::Fenced("journal worker stopped".into()));
-        }
-        self.requests
-            .try_send(request)
-            .map_err(|error| match error {
-                TrySendError::Full(_) => MidgeError::WriteStall("journal worker is busy".into()),
-                TrySendError::Disconnected(_) => {
-                    MidgeError::Fenced("journal worker stopped".into())
-                }
-            })
+        enqueue(&self.requests, &self.progress, request)
     }
 
     fn append(

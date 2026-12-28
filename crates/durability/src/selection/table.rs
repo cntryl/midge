@@ -170,6 +170,12 @@ impl TableId {
 }
 
 impl VerifiedTable {
+    /// Digest committed by the selection, even if the file is now damaged.
+    #[must_use]
+    pub fn digest(&self) -> Fingerprint {
+        self.digest
+    }
+
     #[must_use]
     pub fn length(&self) -> u64 {
         self.length

@@ -5,11 +5,14 @@ use super::{
     Root, ROOT, STAGED_ROOT,
 };
 use crate::selection::{
+    table::VerifiedTable,
     wal::{RawRecord, SalvageReport},
     Identity, Prefix,
 };
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::stream::FileReader;
+use cntryl_midge_core::types::{KeyState, RangeTombstone};
+use cntryl_midge_table::sst::v6::{Properties, Reader};
 
 #[derive(Debug, Default)]
 pub struct Inspection {
@@ -76,6 +79,22 @@ fn recheck(fs: &dyn ReadFs, namespace: Namespace, root: &Root) -> MidgeResult<()
     Ok(())
 }
 
+fn verified_reader<'a>(
+    fs: &'a dyn ReadFs,
+    table: &VerifiedTable,
+    memory: &ResourceBudget,
+) -> MidgeResult<(Reader<'a>, Properties)> {
+    let reader = table.open_local(fs, memory.clone().into())?.without_cache();
+    reader.verify()?;
+    let properties = reader.properties()?;
+    if properties.max_sequence != table.max_sequence {
+        return Err(invalid(
+            "selected table sequence differs from verified contents",
+        ));
+    }
+    Ok((reader, properties))
+}
+
 /// Inspect one local FORMAT 11 selection. A missing namespace and no
 /// selector evidence leave format admission to the caller.
 ///
@@ -94,14 +113,7 @@ pub fn inspect(fs: &dyn ReadFs, memory: &ResourceBudget) -> MidgeResult<Option<I
         ..Inspection::default()
     };
     for table in catalog.selected_tables() {
-        let reader = table.open_local(fs, memory.clone().into())?.without_cache();
-        reader.verify()?;
-        let properties = reader.properties()?;
-        if properties.max_sequence != table.max_sequence {
-            return Err(invalid(
-                "selected table sequence differs from verified contents",
-            ));
-        }
+        let (_, properties) = verified_reader(fs, table, memory)?;
         report.verified_tables += 1;
         report.table_bytes = report.table_bytes.saturating_add(properties.file_bytes);
         report.data_pages += u64::from(properties.data_pages);
@@ -175,4 +187,51 @@ pub fn salvage_wal(
     })?;
     recheck(fs, namespace, &root)?;
     Ok(root)
+}
+
+/// Physical table evidence has no transaction boundaries or visibility claim.
+/// A damaged table is omitted from byte zero through its full selected length.
+pub enum TableEvidence<'a> {
+    Point { key: &'a [u8], state: KeyState },
+    Range(&'a RangeTombstone),
+    Omitted(MidgeError),
+}
+
+/// Export the manifest's live tables at the same cut as [`salvage_wal`].
+/// Exclude prepared, retired and unselected outputs. Before exporting any
+/// member of a table, check its digest, point and range pages, and metadata
+/// on the same handle. A damaged deletion can never leave a partial table.
+///
+/// # Errors
+/// Discard the stream on a selection change, invalid catalog, failed second
+/// read, storage or sink failure, or insufficient memory.
+pub fn salvage_tables(
+    fs: &dyn ReadFs,
+    expected: &Root,
+    memory: &ResourceBudget,
+    mut export: impl FnMut(&VerifiedTable, TableEvidence<'_>) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let (namespace, root) = selection(fs)?
+        .filter(|(_, root)| root == expected)
+        .ok_or_else(|| MidgeError::Fenced("selection changed before table salvage".into()))?;
+    let catalog = Catalog::read_metadata(fs, &root)?;
+    for (_, table) in catalog.tables() {
+        let reader = match verified_reader(fs, table, memory) {
+            Ok((reader, _)) => reader,
+            Err(error @ MidgeError::Corruption(_)) => {
+                export(table, TableEvidence::Omitted(error))?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        reader.visit_points(false, |key, state| {
+            export(table, TableEvidence::Point { key, state })?;
+            Ok(true)
+        })?;
+        reader.visit_ranges(false, |range| {
+            export(table, TableEvidence::Range(range))?;
+            Ok(true)
+        })?;
+    }
+    recheck(fs, namespace, &root)
 }

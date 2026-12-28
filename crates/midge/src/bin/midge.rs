@@ -21,13 +21,14 @@ const EXIT_INTERNAL: i32 = 5;
 const JSON_SCHEMA_VERSION: u32 = 1;
 const JSON_VERIFICATION_SCOPE: &str = "local_path";
 const USAGE: &str = "usage: midge verify [--json] <db-path>";
-const SALVAGE_USAGE: &str = "usage: midge salvage --json <db-path>";
+const SALVAGE_USAGE: &str = "usage: midge salvage --json [--wal-only] <db-path>";
 const HELP: &str = "midge storage diagnostics\n\n\
-Usage:\n  midge verify [--json] <db-path>\n  midge salvage --json <db-path>\n\n\
+Usage:\n  midge verify [--json] <db-path>\n  midge salvage --json [--wal-only] <db-path>\n\n\
 Verify JSON uses schema_version 1 and verification_scope local_path.\n\
-Salvage exports raw local FORMAT 11 WAL records as JSON Lines. Visibility is unknown.\n\
+Salvage exports raw local FORMAT 11 WAL and SST records as JSON Lines.\n\
+Use --wal-only to skip table export. Visibility is unknown.\n\
 Discard any export missing its final summary.\n\n\
-Exit codes:\n  0  storage is healthy or WAL export completed without omissions\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption, WAL omissions or incompatible persisted state\n  5  unexpected internal failure";
+Exit codes:\n  0  storage is healthy or export completed without omissions\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption, export omissions or incompatible persisted state\n  5  unexpected internal failure";
 
 fn main() {
     let outcome = run(std::env::args_os().skip(1));
@@ -44,7 +45,7 @@ enum OutputFormat {
 #[derive(Debug)]
 enum ParsedCommand {
     Help,
-    Salvage { path: PathBuf },
+    Salvage { path: PathBuf, wal_only: bool },
     Verify { path: PathBuf, format: OutputFormat },
 }
 
@@ -187,8 +188,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
 
     match command {
         ParsedCommand::Help => CliOutcome::help(),
-        ParsedCommand::Salvage { path } => CliOutcome {
-            exit_code: salvage::run(&path),
+        ParsedCommand::Salvage { path, wal_only } => CliOutcome {
+            exit_code: salvage::run(&path, wal_only),
             format: OutputFormat::Json,
             payload: OutcomePayload::Streamed,
         },
@@ -230,8 +231,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
 
     let usage = if salvage { SALVAGE_USAGE } else { USAGE };
     let mut path = None;
+    let mut wal_only = false;
     for arg in args.into_iter().skip(1) {
         if arg == "--json" {
+            continue;
+        }
+        if salvage && arg == "--wal-only" {
+            wal_only = true;
             continue;
         }
         if arg == "--help" || arg == "-h" {
@@ -252,7 +258,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
     }
 
     match (path, salvage, format) {
-        (Some(path), true, OutputFormat::Json) => Ok(ParsedCommand::Salvage { path }),
+        (Some(path), true, OutputFormat::Json) => Ok(ParsedCommand::Salvage { path, wal_only }),
         (Some(path), false, _) => Ok(ParsedCommand::Verify { path, format }),
         _ => Err(ParseFailure {
             message: usage.to_string(),

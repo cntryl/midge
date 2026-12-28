@@ -16,7 +16,7 @@ fn tree_bytes<T>(count: usize) -> usize {
 }
 
 impl Catalog {
-    fn edit_slots(&self) -> usize {
+    pub(in crate::selection) fn edit_slots(&self) -> usize {
         let families = self.live.next_family as usize;
         let mut tables = self
             .live

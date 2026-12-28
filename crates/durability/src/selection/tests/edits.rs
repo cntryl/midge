@@ -18,6 +18,8 @@ use cntryl_midge_table::{
     sst::v6::{Builder, Point},
 };
 
+mod worker;
+
 fn write_candidate(device: &CrashDevice, table: Identity) -> TableId {
     let id = TableId {
         database: DATABASE,
@@ -275,6 +277,54 @@ fn should_restore_exactly_the_selected_local_cut_when_buffered_bytes_survive() {
     );
     assert!(local::restore(&backup.fs(), &destination.fs(), DATABASE, [33; 16]).is_err());
     assert_eq!(recovered(&destination).1, [5]);
+}
+
+#[test]
+fn should_backup_the_pinned_cut_when_wal_and_catalog_move_before_copy() {
+    use super::cache::append_one;
+    use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT;
+
+    // Arrange
+    let source = CrashDevice::new();
+    let backup = CrashDevice::new();
+    let destination = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (writer, handle) = journal(&source)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let pinned = handle.selected(TIMEOUT).unwrap();
+
+    // Act
+    append_one(writer.as_ref(), 4);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let next = handle.selected(TIMEOUT).unwrap();
+    handle
+        .publish(
+            next.root(),
+            [30; 16],
+            local::CatalogEdit::CreateFamily("later".into()),
+            TIMEOUT,
+        )
+        .unwrap();
+    let cut = pinned.backup(&backup.fs(), [31; 16]).unwrap();
+    backup.power_loss_with(|_| 0);
+    let restored = local::restore(&backup.fs(), &destination.fs(), DATABASE, [32; 16]).unwrap();
+    destination.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(&destination);
+    let (live, current) = recovered(&source);
+
+    // Assert
+    assert_eq!(&restored, pinned.root());
+    assert_eq!(local::read_backup(&backup.fs()).unwrap(), cut);
+    assert_eq!(cut.through, 3);
+    assert_eq!(rows, [2]);
+    assert_eq!(catalog.family_id("later"), None);
+    assert_eq!(current, [2, 5]);
+    assert_eq!(live.family_id("later"), Some(1));
+    drop((writer, handle, pinned, next));
+    assert_eq!(memory.used(), 0);
 }
 
 #[test]

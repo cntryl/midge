@@ -20,10 +20,13 @@ pub use super::recovery::recover_memtables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, read_backup, restore, BackupCut};
 pub use history::{history_path, replay};
-pub use inspect::{inspect, salvage_wal, Inspection, WalEvidence};
-pub(super) use journal::CacheReservation;
+pub use inspect::{inspect, salvage_tables, salvage_wal, Inspection, TableEvidence, WalEvidence};
 use journal::Restart;
-pub use journal::{segment_path, AppendedGroup, CacheJournal, Journal};
+pub use journal::{
+    segment_path, AppendedGroup, CacheJournal, CatalogEdit, CatalogHandle, CatalogOutcome, Journal,
+    LocalSelection,
+};
+pub(super) use journal::{CacheHandle, CacheReservation};
 pub use open::open;
 pub use tables::TableFactory;
 

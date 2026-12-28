@@ -3,7 +3,8 @@
 **In development, unqualified.** Deliver the ten changes below in one coordinated PR, starting
 from `5080be907835110f1ddca55d798e17f2fc6103f7`. The
 [current formats](format-compatibility.md) and [current write guarantees](../user-guides/transaction-durability-contract.md)
-remain in force until the code changes. Timed runs and release qualification are deferred.
+remain in force until the cutover. Preliminary timings from a busy host
+are directional only. Release qualification still requires idle-host runs.
 
 Start fresh. The development build will create and open FORMAT 11 only, with SST V6
 only. No upgrade, dual reader, legacy writer, in-place conversion or automatic
@@ -39,9 +40,17 @@ retains the old files.
 Local [backup and restore](../../crates/durability/src/selection/local/cut.rs)
 copy one verified selection to an empty destination. Backup publishes a
 `CUT` marker last. Restore rechecks the copy before publishing `ROOT`.
-These are journal operations. The engine and CLI still use the existing
-backup protocol. The new read-only salvage API reports raw transactions
-and omitted extents for an active segment only.
+The WAL worker can capture a verified generation for copying while later
+writes and catalog changes continue. The copy stops at the captured offset,
+even if more records are appended to the same file. For a local `CUT`,
+`Engine::restore_backup` verifies merged family reads in a staging directory
+before publishing it. The public engine backup producer still needs wiring.
+
+Local `verify` inspects the selected history without acquiring a writer lease.
+The [salvage command](../user-guides/verification.md) exports complete WAL
+transactions and raw versions and range tombstones from selected V6 tables.
+It omits the entire extent of a damaged table and reports unknown visibility.
+Use `--wal-only` to inspect the WAL independently of the table catalog.
 
 The [cloud backup and restore](../../crates/durability/src/selection/remote/backup.rs)
 operations copy a verified cut into a separate prefix. They bind the copied
@@ -63,8 +72,10 @@ must still drain writers, upload the final segment and flush unlogged rows.
 Both journals can extend sequence and segment reservations without selecting
 buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
 can stage sealed segments independently under a confirmed reservation.
-The writer accepts only the next link. Workers can read a sealed segment
-from selected cache history under a memory budget. The
+The writer accepts only the next link. An ordered private barrier rotates
+a populated log and returns the immutable prefix to the uploader. Later
+appends can continue. A retry verifies an existing upload before selecting
+it. An idle drain consumes no segment ID. The
 [remote replay path](../../crates/durability/src/selection/history/cloud.rs)
 checks the entire chain before delivering records.
 
@@ -73,8 +84,10 @@ uses one confirmed reservation. The writer checks lease validity before
 and after each cache effect. [Same-cache recovery](../../crates/durability/src/selection/remote/cache.rs)
 requires the same owner and epoch, a proven remote ancestor and an exact
 overlap at the remote tip. It replays only the unpublished selected suffix.
-It is read-only. The runtime still needs to reconcile this suffix under
-writer authority and connect uploads, backpressure and acknowledgement waiters.
+After expiry, [writer takeover](../../crates/durability/src/selection/remote/cache/resume.rs)
+stages the uncovered suffix and conditionally selects it with the fresh
+reservation. The runtime still needs to schedule drains and renewal, extend
+the active cache reservation and connect backpressure and acknowledgement waiters.
 
 [WAL recovery](../../crates/durability/src/selection/recovery.rs) can
 materialize local, shared or same-cache rows into the engine's memtable
@@ -100,6 +113,9 @@ Resident writes and spilled transactions use the selected journal. The
 resident rows and requires explicit completion. A disconnected source
 fences the worker and releases queued requests. A strict barrier selects
 earlier buffered rows across an unlogged sequence gap.
+The worker serializes local catalog edits with WAL operations. A table
+publication may follow intervening WAL barriers if the same catalog and
+retirement anchor still apply. It rechecks coverage against the new prefix.
 Engine startup still opens the existing writer. Cloud scheduling and
 the public acknowledgement paths need their own integration.
 
@@ -141,10 +157,10 @@ The shared row codec in `cntryl-midge-table` now exposes
 admission before decoding its rows. Passing a version to the row decoder
 no longer selects or rejects a file.
 
-Remaining work includes wiring the journal and V6 into the engine, bounding
-metadata edit allocations, checking compatibility at every entry point,
-cache reconciliation, engine handoff, reader-safe reclamation, CLI inspection
-and salvage, engine backup and restore, and removal of superseded formats.
+Remaining work includes wiring the journal and V6 into engine startup and
+publication, checking compatibility at every entry point, engine handoff,
+reader-safe reclamation, cloud inspection, backup and restore integration,
+the hard-break rehearsal and removal of superseded formats.
 Keep the draft open until all ten gates are accounted for.
 
 ## Design decisions

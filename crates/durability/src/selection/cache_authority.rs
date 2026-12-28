@@ -1,14 +1,15 @@
 //! A cache worker can check cloud authority without waiting on remote I/O.
 //! Both wall-clock expiry and monotonic validity bound the same lease.
 use crate::lease::LeaseValidity;
-use crate::selection::wal::Link;
+use crate::selection::{local::CacheHandle, wal::Link, Root};
+use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, OnceLock, Weak,
 };
 use std::time::Instant;
 
@@ -19,7 +20,16 @@ pub(super) struct CacheAuthority {
     validity: LeaseValidity,
     closed: Mutex<Option<ClosedCache>>,
     pub fs: Arc<dyn Fs>,
+    pub worker: OnceLock<CacheHandle>,
     progress: Mutex<Progress>,
+}
+
+/// The immutable private selection returned by one ordered worker barrier.
+pub(super) struct CacheCut {
+    pub source: Weak<CacheAuthority>,
+    pub root: Root,
+    pub tip: Option<Link>,
+    pub next: SelectedWalPrefix,
 }
 
 #[derive(Default)]
@@ -72,6 +82,7 @@ impl CacheAuthority {
             expires: AtomicU64::new(expires),
             validity,
             closed: Mutex::new(None),
+            worker: OnceLock::new(),
             progress: Mutex::default(),
         })
     }

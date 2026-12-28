@@ -4,6 +4,7 @@ use super::{
     history, BlockingCloud, CloudStorage, ControlStore, Identity, Link, MidgeError, MidgeResult,
     OperationDeadline, Root, Writer,
 };
+use crate::selection::cache_authority::CacheCut;
 use crate::selection::{
     invalid, local,
     namespace::Namespace,
@@ -11,6 +12,7 @@ use crate::selection::{
     Prefix,
 };
 use crate::wal::encoding::TxnBatchRecord;
+use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsError, ReadFs};
 use std::sync::Arc;
@@ -31,6 +33,14 @@ pub struct StagedWal {
     previous: Option<Link>,
     prefix: Prefix,
     proof: history::UploadProof,
+}
+
+/// A remote selection and the private log position at its ordered barrier.
+/// Later appends can already be in flight on the successor.
+pub struct CacheBarrier {
+    pub selected: Root,
+    pub tip: Option<Link>,
+    pub next: SelectedWalPrefix,
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +151,76 @@ impl UploadPlan {
 }
 
 impl Writer<'_> {
+    /// Seal the queued private prefix, then publish exactly that prefix in
+    /// predecessor order. Call from the cloud coordinator outside the WAL
+    /// worker. Only a returned barrier attests to remote selection.
+    ///
+    /// # Errors
+    /// Withholds the barrier on pressure, stale authority, an unavailable
+    /// worker, incomplete history or any uncertain local or provider result.
+    pub fn drain_cache(
+        &mut self,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<CacheBarrier> {
+        let cut = self.seal_cache(deadline)?;
+        self.publish_cache(&cut, memory, deadline)
+    }
+
+    pub(in crate::selection) fn seal_cache(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<CacheCut> {
+        self.check()?;
+        let worker = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.worker.get())
+            .ok_or_else(|| MidgeError::Busy("no private WAL worker".into()))?;
+        worker.seal(deadline)
+    }
+
+    pub(in crate::selection) fn publish_cache(
+        &mut self,
+        cut: &CacheCut,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<CacheBarrier> {
+        self.check()?;
+        let cache = self
+            .cache
+            .clone()
+            .filter(|cache| cut.source.ptr_eq(&Arc::downgrade(cache)))
+            .ok_or_else(|| MidgeError::Fenced("foreign private WAL barrier".into()))?;
+        cache.check()?;
+        if self.tip != cut.tip {
+            let plan = self.upload_plan()?;
+            let fs = cache.fs.as_ref();
+            let covered = self.tip.map_or(0, |tip| tip.segment);
+            crate::selection::history::visit_prefixes(fs, &cut.root, |prefix, previous| {
+                if prefix.segment <= covered || Some(prefix) == cut.root.active {
+                    return Ok(());
+                }
+                if previous != self.tip {
+                    return Err(invalid("private barrier diverges from remote WAL"));
+                }
+                let staged =
+                    plan.stage_prefix(fs, prefix, previous, memory, deadline, Stage::Recover)?;
+                self.publish_wal(*uuid::Uuid::new_v4().as_bytes(), &staged, deadline)
+            })?;
+        }
+        if self.tip != cut.tip {
+            return Err(invalid("private barrier does not match selected WAL"));
+        }
+        self.check()?;
+        cache.check()?;
+        Ok(CacheBarrier {
+            selected: self.selected.clone(),
+            tip: self.tip,
+            next: cut.next,
+        })
+    }
+
     #[must_use]
     pub fn wal_tip(&self) -> Option<Link> {
         self.tip

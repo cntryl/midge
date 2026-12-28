@@ -1,0 +1,279 @@
+//! The WAL worker is the sole owner of both the append proof and the local
+//! selector. A catalog operation cannot select an unbarriered WAL suffix.
+use super::{
+    bounded, enqueue, invalid, start_journal_worker, with_effect, Arc, Duration, Journal, Log,
+    MidgeError, MidgeResult, Mutex, PendingWriterEffect, Progress, Request, ResourceBudget,
+    ResourceReservation, RwLock, Sender, WalWriter, Worker, WriteAuthority,
+};
+use crate::lease::LeaderStore;
+use crate::selection::{local, Catalog, Identity, Root, MAX_ROOT_BYTES};
+use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
+use cntryl_midge_core::io::Fs;
+use cntryl_midge_table::sst::v6::TAIL_BYTES;
+
+mod publication;
+pub use publication::{CatalogEdit, CatalogOutcome};
+
+/// A verified cut remains immutable across later WAL and catalog publications.
+pub struct LocalSelection {
+    pub(in crate::selection::local) fs: Arc<dyn Fs>,
+    root: Root,
+    catalog: Catalog,
+    _charge: ResourceReservation,
+}
+
+impl LocalSelection {
+    #[must_use]
+    pub fn root(&self) -> &Root {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    fn read(journal: &Journal, deadline: OperationDeadline) -> MidgeResult<Self> {
+        journal.ready()?;
+        let selected = &journal.selector.selected;
+        let payload = usize::try_from(selected.manifest.length + selected.intents.length)
+            .map_err(|_| invalid("catalog extent"))?;
+        // Reserve the decoded maps and both owned copies of the immutable
+        // root. Release temporary metadata and fingerprint buffers on return.
+        let retained = journal
+            .catalog
+            .edit_slots()
+            .saturating_add(payload)
+            .saturating_add(size_of::<Self>() + size_of::<Root>());
+        let charge = journal
+            .edit_memory
+            .reserve(retained, "selected local catalog")?;
+        let scratch = payload.max(MAX_ROOT_BYTES).max(TAIL_BYTES);
+        let _buffers = journal
+            .edit_memory
+            .reserve(scratch, "local catalog verification")?;
+        let fs = journal.selector.fs.clone();
+        let catalog = Catalog::read(fs.as_ref(), selected)?;
+        catalog.validate_root(selected)?;
+        check_selection(journal, deadline)?;
+        Ok(Self {
+            fs,
+            root: selected.clone(),
+            catalog,
+            _charge: charge,
+        })
+    }
+}
+
+/// Check the predecessor under the same epoch guard as local publication.
+/// Hashing selected files happens outside this critical section.
+fn check_selection(journal: &Journal, deadline: OperationDeadline) -> MidgeResult<()> {
+    let selector = &journal.selector;
+    let root = &selector.selected;
+    let mut observed = Err(MidgeError::Fenced("catalog epoch was not checked".into()));
+    selector
+        .lease
+        .with_writer_epoch(
+            &hex::encode(root.owner),
+            root.epoch,
+            remaining(deadline)?.min(DEFAULT_STORAGE_IO_TIMEOUT),
+            &mut || observed = local::read(selector.fs.as_ref(), root.database),
+        )
+        .map_err(|error| error.into_writer_effect_error("local catalog selection"))?;
+    if observed? != *root {
+        return Err(MidgeError::Fenced(
+            "local catalog predecessor changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn remaining(deadline: OperationDeadline) -> MidgeResult<Duration> {
+    deadline
+        .clamp_nonzero(Duration::MAX)
+        .ok_or_else(|| MidgeError::Timeout("catalog request expired".into()))
+}
+
+/// The owner of the WAL writer controls the lifetime of this handle.
+#[derive(Clone)]
+pub struct CatalogHandle {
+    requests: Sender<Request>,
+    progress: Arc<Mutex<Progress>>,
+    authority: Arc<RwLock<Option<WriteAuthority>>>,
+    memory: ResourceBudget,
+}
+
+impl Journal {
+    /// Transfer the fresh local journal to one worker for WAL and catalog operations.
+    ///
+    /// # Errors
+    /// Refuses a cloud cache, fenced writer, populated segment or failed worker startup.
+    pub fn into_writer_with_catalog(
+        mut self,
+        memory: ResourceBudget,
+    ) -> MidgeResult<(Box<dyn WalWriter>, CatalogHandle)> {
+        if self.selector.selected.remote_ancestor.is_some() {
+            return Err(invalid("local catalog requested for a cloud cache"));
+        }
+        self.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
+        let writer = start_journal_worker(Log::Local(self), memory)?;
+        let handle = CatalogHandle {
+            requests: writer.requests.clone(),
+            progress: writer.progress.clone(),
+            authority: writer.authority.clone(),
+            memory: writer.memory.clone(),
+        };
+        Ok((Box::new(writer), handle))
+    }
+}
+
+pub(super) struct Publication {
+    expected: Root,
+    id: Identity,
+    edit: CatalogEdit,
+    _charge: ResourceReservation,
+}
+
+pub(super) enum CatalogRequest {
+    Read {
+        effect: PendingWriterEffect,
+        deadline: OperationDeadline,
+        response: Sender<MidgeResult<LocalSelection>>,
+    },
+    Publish {
+        effect: PendingWriterEffect,
+        deadline: OperationDeadline,
+        publication: Box<Publication>,
+        response: Sender<MidgeResult<CatalogOutcome>>,
+    },
+}
+
+impl CatalogHandle {
+    /// Obtain the verified selection at one point in the WAL worker's queue.
+    ///
+    /// # Errors
+    /// Reports admission, budget, verification, deadline and writer authority failures.
+    pub fn selected(&self, timeout: Duration) -> MidgeResult<LocalSelection> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        self.submit(deadline, |effect, response| CatalogRequest::Read {
+            effect,
+            deadline,
+            response,
+        })
+    }
+
+    /// Submit a catalog change conditional on the selected root. A prepare
+    /// uses the publication identity as its pending intent ID. Table intents
+    /// may cross later WAL barriers if the exact catalog and epoch still match.
+    ///
+    /// # Errors
+    /// Returns a conflict for a stale root and busy for an unbarriered append.
+    /// Missing receipts after admission have an unknown publication outcome.
+    pub fn publish(
+        &self,
+        expected: &Root,
+        id: Identity,
+        edit: CatalogEdit,
+        timeout: Duration,
+    ) -> MidgeResult<CatalogOutcome> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        remaining(deadline)?;
+        expected.validate()?;
+        if expected.active.is_none() || expected.remote_ancestor.is_some() {
+            return Err(invalid("expected a local catalog root"));
+        }
+        let bytes = size_of::<Publication>().saturating_add(edit.retained_bytes());
+        let charge = self.memory.reserve(bytes, "queued catalog publication")?;
+        self.submit(deadline, |effect, response| CatalogRequest::Publish {
+            effect,
+            deadline,
+            publication: Box::new(Publication {
+                expected: expected.clone(),
+                id,
+                edit,
+                _charge: charge,
+            }),
+            response,
+        })
+    }
+
+    fn submit<T>(
+        &self,
+        deadline: OperationDeadline,
+        request: impl FnOnce(PendingWriterEffect, Sender<MidgeResult<T>>) -> CatalogRequest,
+    ) -> MidgeResult<T> {
+        let (effect, _group) =
+            PendingWriterEffect::admit(self.authority.read().clone(), None, remaining(deadline)?)?;
+        let (response, receiver) = bounded(1);
+        let request = request(effect, response);
+        let publishing = matches!(request, CatalogRequest::Publish { .. });
+        remaining(deadline)?;
+        enqueue(&self.requests, &self.progress, Request::Catalog(request))?;
+        receiver
+            .recv_timeout(deadline.remaining())
+            .map_err(|error| {
+                if publishing {
+                    MidgeError::OutcomeUnknown(format!("catalog receipt unavailable: {error}"))
+                } else if error.is_timeout() {
+                    MidgeError::Timeout("catalog selection expired".into())
+                } else {
+                    MidgeError::Fenced("catalog worker stopped".into())
+                }
+            })?
+    }
+}
+
+impl Worker {
+    fn catalog_reply<T>(&self, response: &Sender<MidgeResult<T>>, result: MidgeResult<T>) -> bool {
+        let failed = self.log.journal().selector.fenced
+            || result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.severity(),
+                    Severity::Fenced | Severity::OutcomeUnknown
+                )
+            });
+        if failed {
+            self.progress.lock().stopped = true;
+        }
+        let _ = response.send(result);
+        failed
+    }
+
+    pub(super) fn catalog(&mut self, request: CatalogRequest) -> bool {
+        match request {
+            CatalogRequest::Read {
+                effect,
+                deadline,
+                response,
+            } => {
+                let result = with_effect(effect, || {
+                    remaining(deadline)?;
+                    LocalSelection::read(self.log.journal(), deadline)
+                });
+                self.catalog_reply(&response, result)
+            }
+            CatalogRequest::Publish {
+                effect,
+                deadline,
+                publication,
+                response,
+            } => {
+                let result = with_effect(effect, || {
+                    remaining(deadline)?;
+                    if self.latest.is_some() {
+                        return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
+                    }
+                    let Log::Local(journal) = &mut self.log else {
+                        return Err(invalid("catalog edit requires a local journal"));
+                    };
+                    if !publication.matches_selection(&journal.selector.selected) {
+                        return Err(MidgeError::WriteConflict("stale catalog selection".into()));
+                    }
+                    check_selection(journal, deadline)?;
+                    publication.edit.apply(journal, publication.id, deadline)
+                });
+                self.catalog_reply(&response, result)
+            }
+        }
+    }
+}

@@ -20,6 +20,8 @@ mod worker;
 pub use cache::CacheJournal;
 pub(in crate::selection) use cache::CacheReservation;
 pub use group::AppendedGroup;
+pub(in crate::selection) use worker::CacheHandle;
+pub use worker::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
 
 #[must_use]
 pub fn segment_path(id: u64) -> FsPath {

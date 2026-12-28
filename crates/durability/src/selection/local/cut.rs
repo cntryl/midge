@@ -15,7 +15,7 @@ const MAGIC: [u8; 8] = *b"MDGEBK11";
 const CUT: &str = "CUT";
 const CHUNK: u64 = 64 * 1024;
 
-/// One offline capture. The immutable namespace binds the attempt as well
+/// One selected capture. The immutable namespace binds the attempt as well
 /// as the database, so swapping CUT between two backups cannot select one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupCut {
@@ -115,6 +115,31 @@ pub fn backup(
     attempt: Identity,
 ) -> MidgeResult<Root> {
     let root = read(source, database)?;
+    copy_cut(source, target, &root, attempt)?;
+    Ok(root)
+}
+
+impl super::LocalSelection {
+    /// Copy this worker's durable selection after releasing the write barrier.
+    /// Appends may extend the same file while copying. Only its selected bytes
+    /// are included and every referenced object is verified at the destination.
+    ///
+    /// # Errors
+    /// Refuses missing or damaged objects, a changed namespace, an occupied
+    /// destination and failed copy or durability operations.
+    pub fn backup(&self, target: &dyn Fs, attempt: Identity) -> MidgeResult<BackupCut> {
+        self.catalog().validate_root(self.root())?;
+        copy_cut(self.fs.as_ref(), target, self.root(), attempt)
+    }
+}
+
+fn copy_cut(
+    source: &dyn ReadFs,
+    target: &dyn Fs,
+    root: &Root,
+    attempt: Identity,
+) -> MidgeResult<BackupCut> {
+    let database = root.database;
     if root.remote_ancestor.is_some()
         || !Namespace::read_local(source)?.is_some_and(|n| n.matches_local(database, false))
     {
@@ -124,21 +149,18 @@ pub fn backup(
     let through = stage(
         source,
         target,
-        &root,
+        root,
         Namespace::new(database, attempt, Roles::BACKUP)?,
     )?;
-    let marker = wire::encode(
-        MAGIC,
-        &BackupCut {
-            root: root.clone(),
-            attempt,
-            through,
-            captured_at,
-            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    )?;
-    finish(target, CUT, marker)?;
-    Ok(root)
+    let cut = BackupCut {
+        root: root.clone(),
+        attempt,
+        through,
+        captured_at,
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    finish(target, CUT, wire::encode(MAGIC, &cut)?)?;
+    Ok(cut)
 }
 
 /// Validate an isolated backup before claiming a fresh local directory.

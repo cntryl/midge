@@ -1,7 +1,10 @@
 //! File ownership for a single selected family. The factory borrows the
 //! catalog throughout the merge. A worker cannot advance a frontier or
 //! replace the inputs by writing an SST.
-use super::{invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, MidgeError, MidgeResult};
+use super::{
+    invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, LocalSelection, MidgeError,
+    MidgeResult,
+};
 use crate::selection::table::{FrozenFlush, TableId, VerifiedTable};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -34,13 +37,52 @@ impl<'a> TableFactory<'a> {
         compression: CompressionPolicy,
     ) -> MidgeResult<Self> {
         journal.ready()?;
-        if !journal.catalog.is_live(family) {
+        Self::bind(
+            journal.selector.fs.clone(),
+            &journal.catalog,
+            journal.selector.selected.database,
+            family,
+            page_bytes,
+            compression,
+        )
+    }
+
+    /// Stage outputs against an immutable selection while the worker owns the journal.
+    ///
+    /// # Errors
+    /// Refuses a retired family or a catalog from a different selection.
+    pub fn from_selection(
+        selected: &'a LocalSelection,
+        family: u32,
+        page_bytes: usize,
+        compression: CompressionPolicy,
+    ) -> MidgeResult<Self> {
+        selected.catalog().validate_root(selected.root())?;
+        Self::bind(
+            selected.fs.clone(),
+            selected.catalog(),
+            selected.root().database,
+            family,
+            page_bytes,
+            compression,
+        )
+    }
+
+    fn bind(
+        fs: Arc<dyn Fs>,
+        catalog: &'a Catalog,
+        database: Identity,
+        family: u32,
+        page_bytes: usize,
+        compression: CompressionPolicy,
+    ) -> MidgeResult<Self> {
+        if !catalog.is_live(family) {
             return Err(invalid("inactive compaction family"));
         }
         Ok(Self {
-            fs: journal.selector.fs.clone(),
-            catalog: &journal.catalog,
-            database: journal.selector.selected.database,
+            fs,
+            catalog,
+            database,
             family,
             page_bytes,
             compression,

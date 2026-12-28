@@ -1,0 +1,140 @@
+use super::{
+    invalid, remaining, Arc, Identity, Journal, MidgeResult, OperationDeadline, Publication, Root,
+};
+use crate::selection::table::{TableId, VerifiedTable};
+use cntryl_midge_table::memtable::SkipListMemtable;
+
+/// Operations admitted on the writer's selected local catalog.
+pub enum CatalogEdit {
+    CreateFamily(String),
+    DropFamily(u32),
+    /// Keep the exact frozen source alive until the worker rechecks the
+    /// candidate against it and proves complete coverage of the selected WAL.
+    PrepareFlush {
+        table: TableId,
+        source: Arc<SkipListMemtable>,
+        through: u64,
+    },
+    PrepareCompaction {
+        inputs: Vec<Identity>,
+        level: u32,
+        outputs: Vec<VerifiedTable>,
+    },
+    CommitIntent(Identity),
+    RetireCovered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogOutcome {
+    Created(u32),
+    Published,
+    /// Last segment covered by the retirement anchor. No file was removed.
+    Retired(u64),
+}
+
+impl Publication {
+    // A WAL barrier or rotation must not invalidate a completed table build.
+    // The worker still constructs the successor from its *current* root and
+    // verifies flush coverage against the entire newly selected history.
+    pub(super) fn matches_selection(&self, current: &Root) -> bool {
+        let old = &self.expected;
+        if old == current {
+            return true;
+        }
+        if !matches!(
+            self.edit,
+            CatalogEdit::PrepareFlush { .. }
+                | CatalogEdit::PrepareCompaction { .. }
+                | CatalogEdit::CommitIntent(_)
+        ) || old.generation >= current.generation
+            || old.database != current.database
+            || old.owner != current.owner
+            || old.epoch != current.epoch
+            || old.manifest != current.manifest
+            || old.intents != current.intents
+            || old.retired != current.retired
+            || old.anchor_sequence != current.anchor_sequence
+            || old.anchor != current.anchor
+            || old.sequence_limit > current.sequence_limit
+            || old.segment_limit > current.segment_limit
+        {
+            return false;
+        }
+        let (Some(before), Some(after)) = (old.active, current.active) else {
+            return false;
+        };
+        if before.segment == after.segment {
+            old.wal == current.wal && (before == after || before.end < after.end)
+        } else {
+            before.segment < after.segment && old.wal != current.wal
+        }
+    }
+}
+
+impl CatalogEdit {
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::CreateFamily(name) => name.capacity(),
+            Self::PrepareCompaction {
+                inputs, outputs, ..
+            } => inputs
+                .capacity()
+                .saturating_mul(size_of::<Identity>())
+                .saturating_add(
+                    outputs
+                        .capacity()
+                        .saturating_mul(size_of::<VerifiedTable>()),
+                ),
+            // Frozen memtables retain their existing reservations.
+            _ => 0,
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        journal: &mut Journal,
+        id: Identity,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<CatalogOutcome> {
+        remaining(deadline)?;
+        match self {
+            Self::CreateFamily(name) => {
+                return journal
+                    .create_family(&name, id)
+                    .map(CatalogOutcome::Created);
+            }
+            Self::DropFamily(family) => journal.drop_family(family, id)?,
+            Self::PrepareFlush {
+                table,
+                source,
+                through,
+            } => {
+                if table.database != journal.selector.selected.database
+                    || !journal.catalog.is_live(table.family)
+                {
+                    return Err(invalid("foreign flush output"));
+                }
+                let proof = table.verify_flush(
+                    journal.selector.fs.as_ref(),
+                    &source,
+                    through,
+                    &journal.edit_memory,
+                )?;
+                remaining(deadline)?;
+                journal.prepare_flush(id, proof)?;
+            }
+            Self::PrepareCompaction {
+                inputs,
+                level,
+                outputs,
+            } => {
+                journal.prepare_compaction(id, inputs, level, outputs)?;
+            }
+            Self::CommitIntent(intent) => journal.commit_intent(intent, id)?,
+            Self::RetireCovered => {
+                return journal.retire_covered(id).map(CatalogOutcome::Retired);
+            }
+        }
+        Ok(CatalogOutcome::Published)
+    }
+}

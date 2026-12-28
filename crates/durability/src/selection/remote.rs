@@ -22,6 +22,7 @@ mod uploads;
 use super::history::cloud as history;
 use super::wal::Link;
 pub use handoff::Handoff;
+pub use uploads::CacheBarrier;
 pub use uploads::{StagedWal, UploadPlan};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;

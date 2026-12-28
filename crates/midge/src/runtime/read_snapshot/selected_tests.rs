@@ -10,6 +10,87 @@ use cntryl_midge_durability::selection::{
 };
 use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
 
+#[test]
+fn should_keep_pinned_snapshots_stable_when_refreshing_a_worker_selection() -> MidgeResult<()> {
+    use crate::runtime::snapshot_cache::SnapshotCache;
+    use local::{CatalogEdit, LocalSelection};
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
+    let (journal, initial) = local::open(fs.clone(), [1; 16], &memory, timeout)?;
+    let (_writer, handle) = journal.into_writer_with_catalog(memory.clone())?;
+    let cache = SnapshotCache::new();
+    let prepare = |source: Arc<SkipListMemtable>, through, id| -> MidgeResult<LocalSelection> {
+        let selected = handle.selected(timeout)?;
+        let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
+        let table = factory.flush(&source, through, &memory)?.id();
+        let edit = CatalogEdit::PrepareFlush {
+            table,
+            source,
+            through,
+        };
+        handle.publish(selected.root(), id, edit, timeout)?;
+        handle.selected(timeout)
+    };
+    let refresh = |selected: &LocalSelection| -> MidgeResult<()> {
+        let replay = local::recover_memtables(fs.as_ref(), initial.root.database, &memory)?;
+        let snapshot = ReadSnapshot::from_selected_local(
+            fs.clone(),
+            &replay,
+            selected.catalog(),
+            0,
+            100,
+            &memory,
+        )?;
+        let through = snapshot.selected_through();
+        cache.publish_family(0, through, Arc::new(snapshot));
+        cache.finish_publication(through);
+        Ok(())
+    };
+    let rows = Arc::new(SkipListMemtable::new());
+    rows.put_with_seq(b"k".to_vec(), b"live".to_vec(), 1, None)?;
+    let prepared = prepare(rows, 2, [10; 16])?;
+    handle.publish(
+        prepared.root(),
+        [11; 16],
+        CatalogEdit::CommitIntent([10; 16]),
+        timeout,
+    )?;
+    let deletes = Arc::new(SkipListMemtable::new());
+    deletes.delete_range_with_seq(b"a", b"z", 3)?;
+    let pending = prepare(deletes, 4, [12; 16])?;
+    refresh(&pending)?;
+    let (earlier, pinned) = cache.load_family(0).unwrap();
+
+    // Act
+    handle.publish(
+        pending.root(),
+        [13; 16],
+        CatalogEdit::CommitIntent([12; 16]),
+        timeout,
+    )?;
+    let stale = refresh(&pending);
+    let unchanged = cache.load_family(0).unwrap();
+    refresh(&handle.selected(timeout)?)?;
+    let (later, current) = cache.load_family(0).unwrap();
+
+    // Assert
+    assert!(matches!(stale, Err(MidgeError::Corruption(_))));
+    assert_eq!(unchanged.0, earlier);
+    assert!(Arc::ptr_eq(&unchanged.1, &pinned));
+    assert_eq!(earlier, 2);
+    assert_eq!(later, 4);
+    assert_eq!(pinned.pinned_sst_names().len(), 1);
+    assert_eq!(current.pinned_sst_names().len(), 2);
+    assert_eq!(pinned.get(b"k", earlier)?, Some(b"live".to_vec()));
+    assert_eq!(current.get(b"k", later)?, None);
+    assert!(current.state_scan(None, None, true, later).next().is_none());
+    Ok(())
+}
+
 fn install(
     journal: &mut Journal,
     source: &SkipListMemtable,

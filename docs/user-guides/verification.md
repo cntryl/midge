@@ -121,20 +121,27 @@ When verification completes with a health report, JSON contains the report,
 including when its `health` is `Corrupt` and the exit code is 4. When parsing
 arguments or verifying storage fails, JSON contains the error object.
 
-## Read-only FORMAT 11 WAL export
+## Read-only FORMAT 11 salvage
 
 Run `midge salvage --json <db-path>` on a stable local copy. Keep the output
 outside the database and protect it like the database itself. It contains
-raw keys and values, including expired and deleted data. The command needs
-a valid local claim, FORMAT marker, ROOT and selected WAL history index. It
-can work with a damaged table because it makes no claims about table contents.
-It never acquires a lease, repairs the store or chooses segments by filename.
+raw keys and values, including expired and deleted data. The command reads
+selected WAL segments and the live V6 tables named in the same manifest.
+It skips proposed outputs from pending intents, retired tables and unrelated
+files. It never acquires a lease, repairs the store or chooses files by name.
+
+The command requires a valid local claim, FORMAT marker, ROOT, WAL history
+index and catalog. If the catalog is unavailable, use
+`midge salvage --json --wal-only <db-path>` to export just the selected WAL.
+That mode cannot recover records that only survive in tables.
 
 Output is JSON Lines, separate from the verification report. Each `record`
-line identifies its database, segment, selected byte end and digest, family,
-transaction, sequence, operation and expiry. Keys, values and range ends are
-hexadecimal. Visibility is always unknown. A later operation, table, family
-drop or expiration can supersede any record.
+line identifies its database, selected byte end and digest, family, sequence,
+operation and expiry. Keys, values and range ends are hexadecimal. A `wal`
+source gives the segment and transaction boundaries. An `sst` source gives
+the table UUID. Physical table records retain no transaction boundaries.
+The same operation may appear in both sources. Visibility is always unknown.
+A later operation, table, family drop or expiration can supersede any record.
 
 At a broken transaction the command omits that entire transaction and the
 rest of its segment. Missing segments, damaged headers and unexplained
@@ -142,7 +149,15 @@ digest mismatches cause omission of the full selected extent. An `omitted`
 line gives the reason and byte range from `start` inclusive to `end`
 exclusive. Later segments must independently match their selected predecessor.
 
+The command checks the selected digest and verifies the entire table before
+exporting its first record. A missing or damaged table produces one `omitted`
+line for the full selected extent. This includes a table whose only damage is
+in a deletion page. A value from another file may still be hidden by a lost
+deletion.
+
 **Discard the stream unless it ends with a `summary` line.** A completed
 export exits 0 for no omissions or 4 for reported omissions. An `error`
-line or a missing summary means the pass failed. Even a complete WAL export
-can omit retired history and cannot establish a consistent database snapshot.
+line or a missing summary means the pass failed. The summary includes
+`wal_only`, a physical record count and the number of omitted extents.
+Even a complete export can omit retired history and cannot establish a
+consistent database snapshot.

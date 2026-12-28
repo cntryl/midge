@@ -12,8 +12,8 @@ use std::sync::{Arc, Weak};
 
 pub struct CacheJournal {
     pub(super) journal: Journal,
-    authority: Weak<CacheAuthority>,
-    sealed_tip: Option<Link>,
+    pub(super) authority: Weak<CacheAuthority>,
+    pub(super) sealed_tip: Option<Link>,
 }
 
 impl Drop for CacheJournal {

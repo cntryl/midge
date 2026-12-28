@@ -90,9 +90,12 @@ fn verify_unchanged(path: &Path, code: i32) -> Value {
     report
 }
 
-fn salvage_unchanged(path: &Path, code: i32) -> Vec<Value> {
+fn salvage_unchanged(path: &Path, code: i32, flags: &[&str]) -> Vec<Value> {
     let before = contents(path);
-    let output = run_verify(&["salvage", "--json", path.to_str().unwrap()]);
+    let mut args = vec!["salvage", "--json"];
+    args.extend_from_slice(flags);
+    args.push(path.to_str().unwrap());
+    let output = run_verify(&args);
     assert_eq!(before, contents(path));
     assert_eq!(output.stderr, Vec::<u8>::new());
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
@@ -101,6 +104,174 @@ fn salvage_unchanged(path: &Path, code: i32) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn should_export_all_raw_sst_records_when_the_wal_has_been_retired() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (root, table) = selected_history(path, true);
+    let fs = Arc::new(RealFs::open_existing(path).unwrap());
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let (mut journal, _) =
+        local::open(fs.clone(), [9; 16], &memory, DEFAULT_STORAGE_IO_TIMEOUT).unwrap();
+    assert_eq!(journal.retire_covered([10; 16]).unwrap(), 1);
+    drop(journal);
+    let catalog = local::Catalog::read(fs.as_ref(), &root).unwrap();
+    let (_, selected) = catalog.tables().next().unwrap();
+    fs::copy(path.join(&table), path.join("unselected.sst")).unwrap();
+
+    // Act
+    let lines = salvage_unchanged(path, 0, &[]);
+
+    // Assert
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["source"], "wal");
+    assert_eq!(lines[0]["sequence"], 6);
+    for row in &lines[1..3] {
+        assert_eq!(row["type"], "record");
+        assert_eq!(row["source"], "sst");
+        assert_eq!(row["database"], hex::encode(root.database));
+        assert_eq!(row["table"], hex::encode(selected.id().table));
+        assert_eq!(row["digest"], hex::encode(selected.digest()));
+        assert_eq!(row["selected_end"], selected.length());
+        assert_eq!(row["family"], 0);
+        assert_eq!(row["visibility"], "unknown");
+        assert!(row.get("transaction").is_none());
+    }
+    assert_eq!(lines[1]["sequence"], 2);
+    assert_eq!(lines[1]["kind"], "Put");
+    assert_eq!(lines[1]["key_hex"], hex::encode(b"key"));
+    assert_eq!(lines[1]["value_hex"], hex::encode(b"old"));
+    assert_eq!(lines[2]["sequence"], 3);
+    assert_eq!(lines[2]["kind"], "DeleteRange");
+    assert_eq!(lines[2]["key_hex"], hex::encode(b"a"));
+    assert_eq!(lines[2]["range_end_hex"], hex::encode(b"z"));
+    assert_eq!(lines[3]["records"], 3);
+    assert_eq!(lines[3]["omitted_extents"], 0);
+    assert_eq!(lines[3]["wal_only"], false);
+    assert_eq!(lines[3]["consistent_snapshot"], false);
+}
+
+#[test]
+fn should_omit_a_whole_sst_when_the_covering_range_page_is_damaged() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (root, name) = selected_history(path, true);
+    let fs = RealFs::open_existing(path).unwrap();
+    let catalog = local::Catalog::read(&fs, &root).unwrap();
+    let (_, selected) = catalog.tables().next().unwrap();
+    let reader = selected
+        .open_local(&fs, ResourceBudget::new(1024 * 1024).into())
+        .unwrap();
+    let mut range = None;
+    reader
+        .visit_index(|entry| {
+            if matches!(
+                entry.boundary,
+                cntryl_midge_table::sst::v6::Boundary::Range { .. }
+            ) {
+                range = Some(entry.handle());
+            }
+            Ok(true)
+        })
+        .unwrap();
+    drop(reader);
+    let handle = range.unwrap();
+    let file = path.join(name);
+    let mut damaged = fs::read(&file).unwrap();
+    damaged[usize::try_from(handle.offset + handle.size - 5).unwrap()] ^= 1;
+    fs::write(file, damaged).unwrap();
+
+    // Act
+    let lines = salvage_unchanged(path, 4, &[]);
+
+    // Assert
+    assert_eq!(lines.len(), 5);
+    for row in &lines[..3] {
+        assert_eq!(row["source"], "wal");
+        assert_eq!(row["visibility"], "unknown");
+    }
+    assert_eq!(lines[3]["type"], "omitted");
+    assert_eq!(lines[3]["source"], "sst");
+    assert_eq!(lines[3]["table"], hex::encode(selected.id().table));
+    assert_eq!(lines[3]["digest"], hex::encode(selected.digest()));
+    assert_eq!(lines[3]["start"], 0);
+    assert_eq!(lines[3]["end"], selected.length());
+    assert_eq!(lines[4]["records"], 3);
+    assert_eq!(lines[4]["omitted_extents"], 1);
+    assert_eq!(lines[4]["consistent_snapshot"], false);
+}
+
+#[test]
+fn should_exclude_pending_flushes_when_exporting_raw_table_records() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, name) = selected_history(path, false);
+    fs::remove_file(path.join(name)).unwrap();
+
+    // Act
+    let lines = salvage_unchanged(path, 0, &[]);
+
+    // Assert
+    assert_eq!(lines.len(), 4);
+    assert!(lines[..3].iter().all(|line| line["source"] == "wal"));
+    assert_eq!(lines[3]["records"], 3);
+    assert_eq!(lines[3]["omitted_extents"], 0);
+}
+
+#[test]
+fn should_release_table_memory_when_salvage_cannot_finish() {
+    use cntryl_midge::MidgeError;
+
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (root, _) = selected_history(path, true);
+    let fs = RealFs::open_existing(path).unwrap();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let tiny = ResourceBudget::new(1);
+    let mut deliveries = 0;
+    let before = contents(path);
+
+    // Act
+    let limited = local::salvage_tables(&fs, &root, &tiny, |_, _| panic!("unverified row"));
+    let sink = local::salvage_tables(&fs, &root, &memory, |_, _| {
+        deliveries += 1;
+        Err(MidgeError::Corruption("sink failure".into()))
+    });
+
+    // Assert
+    assert!(matches!(limited, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(tiny.used(), 0);
+    assert!(matches!(sink, Err(MidgeError::Corruption(message)) if message == "sink failure"));
+    assert_eq!(deliveries, 1);
+    assert_eq!(memory.used(), 0);
+    assert_eq!(before, contents(path));
+}
+
+#[test]
+fn should_refuse_to_mix_a_wal_export_with_tables_when_the_selected_cut_changes() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    selected_history(path, true);
+    let fs = Arc::new(RealFs::open_existing(path).unwrap());
+    let root = local::salvage_wal(fs.as_ref(), |_| Ok(())).unwrap();
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let (_journal, _) =
+        local::open(fs.clone(), [9; 16], &memory, DEFAULT_STORAGE_IO_TIMEOUT).unwrap();
+    let before = contents(path);
+
+    // Act
+    let export = local::salvage_tables(fs.as_ref(), &root, &memory, |_, _| panic!("mixed cut"));
+
+    // Assert
+    assert!(matches!(export, Err(cntryl_midge::MidgeError::Fenced(_))));
+    assert_eq!(before, contents(path));
 }
 
 #[test]
@@ -118,7 +289,7 @@ fn should_export_only_selected_raw_records_when_salvaging_format_11_wal() {
     .unwrap();
 
     // Act
-    let lines = salvage_unchanged(path, 0);
+    let lines = salvage_unchanged(path, 0, &["--wal-only"]);
 
     // Assert
     assert_eq!(lines.len(), 4);
@@ -142,6 +313,7 @@ fn should_export_only_selected_raw_records_when_salvaging_format_11_wal() {
     assert_eq!(lines[2]["digest"], hex::encode(active.digest));
     assert_eq!(lines[2]["sequence"], 6);
     assert_eq!(lines[3]["type"], "summary");
+    assert_eq!(lines[3]["wal_only"], true);
     assert_eq!(lines[3]["records"], 3);
     assert_eq!(lines[3]["omitted_extents"], 0);
     assert_eq!(lines[3]["consistent_snapshot"], false);
@@ -161,7 +333,7 @@ fn should_omit_a_whole_spilled_transaction_when_salvaging_a_torn_sealed_wal() {
     fs::write(file, &bytes[..bytes.len() - 1]).unwrap();
 
     // Act
-    let lines = salvage_unchanged(path, 4);
+    let lines = salvage_unchanged(path, 4, &["--wal-only"]);
 
     // Assert
     assert_eq!(lines.len(), 3);
@@ -188,7 +360,7 @@ fn should_omit_the_entire_active_extent_when_its_selected_digest_differs() {
     fs::write(path.join("ROOT"), root.encode().unwrap()).unwrap();
 
     // Act
-    let lines = salvage_unchanged(path, 4);
+    let lines = salvage_unchanged(path, 4, &["--wal-only"]);
 
     // Assert
     assert_eq!(lines.len(), 4);
@@ -209,7 +381,7 @@ fn should_refuse_to_export_unselected_segments_when_the_history_index_is_missing
     fs::remove_file(path.join(local::history_path(root.wal.unwrap().id).0)).unwrap();
 
     // Act
-    let lines = salvage_unchanged(path, 4);
+    let lines = salvage_unchanged(path, 4, &[]);
 
     // Assert
     assert_eq!(lines.len(), 1);
