@@ -255,22 +255,21 @@ cargo bench --locked -j 2 -p cntryl-midge-table --bench tier2_subsystem_sst_layo
 
 For each 8, 16, 32 and 64 KiB page target, the fixture writes 65,536 distinct
 16-byte keys and one additional key with 8,192 versions. Values are seeded
-100-byte payloads. The trial copies the V5 data frames byte for byte and
-rebuilds point routing with sequence-aware upper fences and Bloom filters
-in leaves targeting 32 KiB. Its reader uses the production block cache,
-restart decoder and version resolution. The fixture checks all 512 point
-probes and four snapshots against V5 before timing.
+100-byte payloads. The same row stream feeds the V5 control and V6 writer.
+The fixture verifies the V6 file and compares all 512 probes and four
+snapshots against V5 before timing.
 
 Tier 1 measures a 50% hit mix and the oldest snapshot with resident data
 and metadata. Tier 2 opens a fresh reader for a single hit, 32 dispersed
 lookups and the oldest snapshot. It disables the engine block cache and
 allows a warm OS cache. Its 32-row and 65,536-row scans use the production
-V5 cursor on an open reader to isolate page-size effects.
+V5 cursor on an open reader. The separate V6 raw scan visits 65,536 versions.
+These scan units differ and cannot establish a scan performance gate.
 
-Compare `flat` and `partitioned` at the same page size for routing effects.
-Compare page sizes within one layout for geometry effects. The metadata
-observations count unique stored bytes covering the root, footer and loaded
-partitions, including all V5 metadata for the control. The first-hit
+Compare `v5_flat` and `v6_partitioned` at each page size. Keep earlier
+point-only repacker results separate. The V5 metadata metric counts the
+stored extent beyond the last point page. V6 reports the tail request
+and additional index traffic, including repeated reads. The first-hit
 observation uses the first fixture key. The oldest-snapshot page count excludes
 the index. The experiment covers point-only files in the internal testing
 build. A format decision also requires range deletes, writer costs, verification

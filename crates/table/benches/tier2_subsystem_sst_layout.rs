@@ -10,7 +10,7 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
     let fixture = Fixture::new(page_bytes);
     ctx.parameter("page_bytes", page_bytes);
     ctx.parameter("logical_unit", "point_lookup");
-    for (partitioned, name) in [(false, "flat"), (true, "partitioned")] {
+    for (partitioned, name) in [(false, "v5_flat"), (true, "v6_partitioned")] {
         let mut probe = 0;
         ctx.benchmark(format!("{name}_first_{page_bytes}"))
             .operations_per_sample(256)
@@ -38,9 +38,23 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
     measure_scan_geometry(ctx, &fixture, page_bytes);
 }
 
-// The trial changes only point routing. Use the production scan cursor for
-// every geometry to isolate the cost of changing the data page size.
+// The V6 raw walk includes each retained version. Report it separately from
+// a V5 snapshot scan so the two different units cannot be pooled.
 fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes: usize) {
+    let v6 = fixture.v6().without_cache();
+    ctx.benchmark(format!("v6_raw_scan_{page_bytes}"))
+        .logical_unit(LogicalUnit::new("raw_point_version"))
+        .operations_per_sample(8)
+        .measure_batch(KEYS, || {
+            let mut count = 0;
+            v6.visit_points(false, |key, state| {
+                black_box((key, state));
+                count += 1;
+                Ok(count < KEYS)
+            })
+            .expect("scan V6 points");
+            assert_eq!(count, KEYS);
+        });
     let Reader::V5(reader) = fixture.open(false) else {
         unreachable!()
     };

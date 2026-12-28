@@ -22,40 +22,57 @@ fn write_metadata_heavy_sst(directory: &tempfile::TempDir) -> MidgeResult<()> {
 
 #[test]
 fn should_load_only_the_point_partitions_touched_by_lookups() -> MidgeResult<()> {
-    use super::point_layout;
-
+    use crate::sst::v6::{Builder, Point, Reader};
     // Arrange
     let directory = tempfile::tempdir()?;
     write_metadata_heavy_sst(&directory)?;
     let fs = cntryl_midge_core::io::real::test_root(directory.path());
     let source = SstFileIo::open("metadata.sst", fs.clone())?;
-    point_layout::repack(&source, "metadata.trial")?;
-    let reader = point_layout::PartitionedReader::open("metadata.trial", fs)?;
-    let on_open = reader.loaded_metadata_bytes();
+    let rows = (0..KEYS).map(|index| Point {
+        key: format!("tenant/{:04}/key/{index:08}", index / 7_000).into_bytes(),
+        value: Some(index.to_le_bytes().repeat(4)),
+        sequence: index + 1,
+        op_type: EntryType::Put,
+        expiration: None,
+    });
+    let mut out = std::fs::File::create(directory.path().join("metadata.v6"))?;
+    Builder {
+        table: [5; 16],
+        family: 1,
+        page_bytes: 4096,
+        compression: CompressionPolicy::default(),
+    }
+    .write(&mut out, rows, &[])?;
+    let file = fs
+        .open_read(&FsPath::new("metadata.v6"))
+        .map_err(FsError::into_midge)?;
+    let reader = Reader::open(file, [5; 16], 1, ResourceBudget::new(1024 * 1024).into())?;
+    let on_open = reader.read_counts().0;
 
     // Act
-    let first = reader.get(b"tenant/0000/key/00000000", u64::MAX)?;
-    let after_first = reader.loaded_metadata_bytes();
-    let last = reader.get(b"tenant/0007/key/00049999", u64::MAX)?;
+    let first = reader.get(b"tenant/0000/key/00000000", u64::MAX, 0)?;
+    let after_first = reader.read_counts().0;
+    let last = reader.get(b"tenant/0007/key/00049999", u64::MAX, 0)?;
 
     // Assert
     assert_eq!(
-        first.0,
+        first,
         source
             .get_raw_state_at_with_stats(b"tenant/0000/key/00000000", u64::MAX)?
             .0
     );
     assert_eq!(
-        last.0,
+        last,
         source
             .get_raw_state_at_with_stats(b"tenant/0007/key/00049999", u64::MAX)?
             .0
     );
     assert!(on_open < after_first);
-    assert!(after_first < reader.loaded_metadata_bytes());
-    assert!(reader.loaded_metadata_bytes() < point_layout::v5_metadata_bytes(&source)?);
+    assert_eq!(on_open, crate::sst::v6::TAIL_BYTES as u64);
+    // The final partition can already be inside the charged tail.
+    assert!(reader.read_counts().0 <= after_first + 32 * 1024);
     assert_eq!(
-        reader.get(b"tenant/0003/key/00025000a", u64::MAX)?.0,
+        reader.get(b"tenant/0003/key/00025000a", u64::MAX, 0)?,
         KeyState::Absent
     );
     Ok(())

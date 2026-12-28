@@ -1015,13 +1015,23 @@ pub(crate) use progress::SstSummaryProgress;
 mod block_index;
 mod index;
 mod io;
-#[cfg(any(test, feature = "internal-testing"))]
-#[doc(hidden)]
-pub mod point_layout;
 mod scan;
 mod state;
 
 impl SstFileIo {
+    /// On-disk control metadata used by the V5 point benchmark.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub fn point_metadata_bytes(&self) -> MidgeResult<u64> {
+        let index = self.index_entries()?;
+        let last = index.handle(
+            index
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| MidgeError::InvalidArgument("empty point table".into()))?,
+        );
+        Ok(self.file_size() - (last.offset + last.size))
+    }
+
     /// Create a new SST reader using the provided filesystem
     #[must_use]
     pub fn new(path_str: &str, fs: Arc<dyn Fs>) -> Self {
