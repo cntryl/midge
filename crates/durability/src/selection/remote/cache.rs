@@ -34,6 +34,7 @@ impl Writer<'_> {
             .filter(|id| *id <= self.selected.segment_limit)
             .ok_or_else(|| MidgeError::Busy("reserve a private segment first".into()))?;
         let authority = Arc::new(crate::selection::cache_authority::CacheAuthority::new(
+            fs.clone(),
             self.store.clock.clone(),
             self.current.epoch,
             self.current.expires,
@@ -80,7 +81,11 @@ fn ancestor(io: &BlockingCloud<'_>, current: &Root, expected: Fingerprint) -> Mi
     Err(invalid("unproven remote cache ancestor"))
 }
 
-fn validate_cache(io: &BlockingCloud<'_>, cache: &Root, remote: &Root) -> MidgeResult<()> {
+pub(super) fn validate_cache(
+    io: &BlockingCloud<'_>,
+    cache: &Root,
+    remote: &Root,
+) -> MidgeResult<()> {
     let base = ancestor(
         io,
         remote,

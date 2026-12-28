@@ -15,10 +15,30 @@ impl Writer<'_> {
     ) -> MidgeResult<()> {
         self.check()?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
+        let cache = self.cache.clone();
+        let pin = cache
+            .as_ref()
+            .map(|cache| cache.pin_flush(flush.id().family, flush.through()))
+            .transpose()?;
         history::walk(&io, &self.selected, &self.catalog, |txn, row| {
             flush.check(&self.catalog, txn, &row)
         })?;
-        self.edit_catalog(id, deadline, |catalog| flush.stage(catalog, id))
+        if let Some(cache) = &cache {
+            let root = crate::selection::local::read(cache.fs.as_ref(), self.selected.database)?;
+            super::cache::validate_cache(&io, &root, &self.selected)?;
+            crate::selection::history::cache_suffix(
+                cache.fs.as_ref(),
+                &root,
+                self.tip,
+                &self.catalog,
+                |txn, row| flush.check(&self.catalog, txn, &row),
+            )?;
+        }
+        self.edit_catalog(id, deadline, |catalog| flush.stage(catalog, id))?;
+        if let Some(pin) = pin {
+            pin.commit();
+        }
+        Ok(())
     }
 
     /// # Errors

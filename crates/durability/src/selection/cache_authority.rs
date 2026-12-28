@@ -3,7 +3,9 @@
 use crate::lease::LeaseValidity;
 use crate::selection::wal::Link;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
-use parking_lot::Mutex;
+use cntryl_midge_core::io::Fs;
+use parking_lot::{Mutex, MutexGuard};
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -16,6 +18,35 @@ pub(super) struct CacheAuthority {
     expires: AtomicU64,
     validity: LeaseValidity,
     closed: Mutex<Option<ClosedCache>>,
+    pub fs: Arc<dyn Fs>,
+    progress: Mutex<Progress>,
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub buffered: bool,
+    floors: BTreeMap<u32, u64>,
+    preparing: Option<(u32, u64)>,
+}
+
+pub(super) struct FlushPin<'a> {
+    progress: &'a Mutex<Progress>,
+}
+
+impl FlushPin<'_> {
+    pub fn commit(self) {
+        let mut progress = self.progress.lock();
+        if let Some((family, through)) = progress.preparing.take() {
+            let limit = progress.floors.entry(family).or_default();
+            *limit = (*limit).max(through);
+        }
+    }
+}
+
+impl Drop for FlushPin<'_> {
+    fn drop(&mut self) {
+        self.progress.lock().preparing = None;
+    }
 }
 
 struct ClosedCache {
@@ -24,6 +55,7 @@ struct ClosedCache {
 
 impl CacheAuthority {
     pub fn new(
+        fs: Arc<dyn Fs>,
         clock: Arc<ObservedClock>,
         epoch: u64,
         expires: u64,
@@ -34,11 +66,55 @@ impl CacheAuthority {
             .activate(epoch, until)
             .map_err(|e| MidgeError::Fenced(e.to_string()))?;
         Ok(Self {
+            fs,
             clock,
             epoch,
             expires: AtomicU64::new(expires),
             validity,
             closed: Mutex::new(None),
+            progress: Mutex::default(),
+        })
+    }
+
+    pub fn admit(
+        &self,
+        writes: impl Iterator<Item = (u32, u64)>,
+    ) -> MidgeResult<MutexGuard<'_, Progress>> {
+        self.check()?;
+        let progress = self.progress.lock();
+        for (family, begin) in writes {
+            if progress
+                .floors
+                .get(&family)
+                .is_some_and(|&cut| begin <= cut)
+                || progress
+                    .preparing
+                    .is_some_and(|(id, cut)| id == family && begin <= cut)
+            {
+                return Err(MidgeError::Busy(
+                    "transaction overlaps a cloud flush".into(),
+                ));
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Observe a stable durable prefix and exclude new writes below the
+    /// proposed cut without holding a lock over provider calls.
+    pub fn pin_flush(&self, family: u32, through: u64) -> MidgeResult<FlushPin<'_>> {
+        self.check()?;
+        let mut progress = self
+            .progress
+            .try_lock()
+            .ok_or_else(|| MidgeError::Busy("private cache has a write in progress".into()))?;
+        if progress.buffered || progress.preparing.is_some() {
+            return Err(MidgeError::Busy(
+                "finish the private cache barrier before flushing".into(),
+            ));
+        }
+        progress.preparing = Some((family, through));
+        Ok(FlushPin {
+            progress: &self.progress,
         })
     }
 

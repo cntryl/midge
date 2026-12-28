@@ -109,10 +109,18 @@ impl CacheJournal {
 
     pub(super) fn write<T>(
         &mut self,
+        writes: impl Iterator<Item = (u32, u64)>,
         operation: impl FnOnce(&mut Journal) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.check()?;
-        let result = operation(&mut self.journal)?;
+        let authority = self
+            .authority
+            .upgrade()
+            .ok_or_else(|| MidgeError::Fenced("cloud writer closed".into()))?;
+        let mut progress = authority.admit(writes)?;
+        let result = operation(&mut self.journal);
+        progress.buffered = self.journal.log.prefix().ok() != self.journal.selector.selected.active
+            || self.journal.ready().is_err();
+        let result = result?;
         self.check_completion()?;
         Ok(result)
     }
@@ -126,7 +134,9 @@ impl CacheJournal {
         txn: Transaction,
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
-        self.write(|journal| journal.append(txn, chunks))
+        self.write(std::iter::once((txn.family, txn.begin)), |journal| {
+            journal.append(txn, chunks)
+        })
     }
 
     /// Select the exact locally durable prefix.
@@ -134,7 +144,9 @@ impl CacheJournal {
     /// # Errors
     /// Withholds success on an incomplete barrier.
     pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
-        self.write(|journal| journal.sync_group(publication).map(drop))?;
+        self.write(std::iter::empty(), |journal| {
+            journal.sync_group(publication).map(drop)
+        })?;
         Ok(&self.journal.selector.selected)
     }
 
@@ -143,7 +155,7 @@ impl CacheJournal {
     /// # Errors
     /// Refuses exhausted reservations, failed barriers and stale ownership.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<Prefix> {
-        let (prefix, tip) = self.write(|journal| {
+        let (prefix, tip) = self.write(std::iter::empty(), |journal| {
             let previous = journal.log.prefix()?;
             let tip = Link {
                 segment: previous.segment,

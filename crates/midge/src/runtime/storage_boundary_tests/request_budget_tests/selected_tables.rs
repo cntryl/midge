@@ -155,10 +155,22 @@ fn should_keep_the_private_suffix_when_a_cloud_flush_omits_a_locally_durable_row
     cache.sync_group([5; 16]).unwrap();
     let before = store.read(&deadline).unwrap();
     let source = frozen_rows();
-    let flush = remote_flush(&fixture, cloud, &deadline, &source, 4);
+    let flush = remote_flush(&fixture, cloud, &deadline, &source, 8);
 
     // Act
     let result = writer.prepare_flush([6; 16], flush, &deadline);
+    cache
+        .append(
+            Transaction {
+                id: 2,
+                family: 0,
+                begin: 5,
+                commit: 7,
+            },
+            [Ok([row(6, b"retry")])],
+        )
+        .unwrap();
+    cache.sync_group([7; 16]).unwrap();
     drop(cache);
     device.power_loss_with(|d| d.options - 1);
     let memory = ResourceBudget::new(1024 * 1024);
@@ -169,8 +181,64 @@ fn should_keep_the_private_suffix_when_a_cloud_flush_omits_a_locally_durable_row
     // Assert
     assert!(result.is_err());
     assert_eq!(before, recovered.root);
+    assert_eq!(recovered.through, 7);
     assert_eq!(
         recovered.memtables[&0].get_at_seq(b"missing", 4).unwrap(),
+        Some(b"v".to_vec())
+    );
+}
+
+#[test]
+fn should_admit_new_private_rows_only_above_the_prepared_cloud_flush_cut() {
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (store, genesis) = control(cloud.clone());
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
+    let device = CrashDevice::new();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [4; 16]).unwrap();
+    let source = frozen_rows();
+    let flush = remote_flush(&fixture, cloud, &deadline, &source, 3);
+    writer.prepare_flush([5; 16], flush, &deadline).unwrap();
+    let row = |seq| TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Put,
+        key: bytes::Bytes::from_static(b"later"),
+        value: Some(bytes::Bytes::from_static(b"v")),
+        seq,
+        expiration: None,
+        range_end: None,
+    };
+    let txn = |begin| Transaction {
+        id: begin,
+        family: 0,
+        begin,
+        commit: begin + 2,
+    };
+
+    // Act
+    let stale = cache.append(txn(1), [Ok([row(2)])]);
+    cache.append(txn(4), [Ok([row(5)])]).unwrap();
+    cache.sync_group([6; 16]).unwrap();
+    writer.commit_intent([5; 16], [7; 16], &deadline).unwrap();
+    drop(cache);
+    device.power_loss_with(|d| d.options - 1);
+    let recovered = store
+        .recover_memtables(
+            Some(&device.fs()),
+            &deadline,
+            &ResourceBudget::new(1024 * 1024),
+        )
+        .unwrap();
+
+    // Assert
+    assert!(stale.is_err());
+    assert_eq!(recovered.through, 6);
+    assert_eq!(
+        recovered.memtables[&0].get_at_seq(b"later", 6).unwrap(),
         Some(b"v".to_vec())
     );
 }

@@ -55,11 +55,12 @@ impl Log {
 
     fn write<T>(
         &mut self,
+        writes: impl Iterator<Item = (u32, u64)>,
         operation: impl FnOnce(&mut Journal) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         match self {
             Self::Local(journal) => operation(journal),
-            Self::Cache(cache) => cache.write(operation),
+            Self::Cache(cache) => cache.write(writes, operation),
         }
     }
 
@@ -133,8 +134,9 @@ impl Worker {
         units: &[SequencedWalUnit],
     ) -> AppendResult {
         let group = with_effect(effect, || {
+            let writes = units.iter().map(|unit| (unit.cf_id, unit.begin_sequence));
             self.log
-                .write(|journal| journal.append_sequenced(prefix, units))
+                .write(writes, |journal| journal.append_sequenced(prefix, units))
         })
         .map_err(WalAppendError::unknown)?;
         let completion = group.completion();
@@ -157,7 +159,7 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| invalid("sync without an append"))?;
         let receipt = with_effect(effect, || {
-            self.log.write(|journal| {
+            self.log.write(std::iter::empty(), |journal| {
                 journal.sync_sequenced(group, prefix, *uuid::Uuid::new_v4().as_bytes())
             })
         })?;

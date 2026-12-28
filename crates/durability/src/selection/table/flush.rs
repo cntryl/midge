@@ -132,6 +132,10 @@ impl TableId {
 }
 
 impl FrozenFlush<'_> {
+    pub(in crate::selection) fn through(&self) -> u64 {
+        self.through
+    }
+
     #[must_use]
     pub fn id(&self) -> TableId {
         self.table.id()
