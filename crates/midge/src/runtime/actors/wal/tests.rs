@@ -1098,7 +1098,7 @@ fn selected_journal(
 }
 
 #[test]
-fn should_publish_the_strict_group_through_the_journal_worker_once() -> MidgeResult<()> {
+fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResult<()> {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
     use cntryl_midge_durability::selection::local;
@@ -1119,32 +1119,13 @@ fn should_publish_the_strict_group_through_the_journal_worker_once() -> MidgeRes
     )?;
     let memory = ResourceBudget::new(1024 * 1024);
     actor.replace_writer_for_test(journal.into_writer(memory.clone())?);
-    let prepared = prepare_put_transaction(
-        &mut actor,
-        &mut state,
-        1,
-        b"key",
-        b"value",
-        DurabilityPolicy::Strict,
-    )?;
-    let expected = prepared.sequence_plan.commit_seq;
     let before = state.wal.history.ledger_sync_counts();
-    let ticket = WalSyncTicket::for_test(1);
 
     // Act
-    let PendingStrictIo::Append(append) =
-        actor.begin_strict_group_submission(&mut state, &[prepared], &ticket)?
-    else {
-        panic!("expected a sequenced append");
-    };
-    let mut select = crossbeam::channel::Select::new();
-    append.physical.register_receipt(&mut select);
-    select.ready_timeout(timeout).unwrap();
-    let completion = append.poll().unwrap();
-    let pending = actor.finish_sequenced_group_append(&mut state, append, &ticket, completion)?;
-    let sync = pending.physical.wait_with_timeout(timeout);
-    let receipt = actor.finish_strict_group_submission(&mut state, &pending, &ticket, sync)?;
-    actor.commit_sync_transition(&mut state, receipt, &ticket)?;
+    let first = submit_selected_group(&mut actor, &mut state, 1, b"first")?;
+    let seal = seal_ticket_for_test(&actor, &state);
+    let rotated = actor.rotate(&mut state, &seal)?;
+    let second = submit_selected_group(&mut actor, &mut state, 2, b"second")?;
     drop(actor);
     device.power_loss_with(|d| d.options - 1);
     let mut keys = vec![];
@@ -1154,15 +1135,54 @@ fn should_publish_the_strict_group_through_the_journal_worker_once() -> MidgeRes
     })?;
 
     // Assert
-    assert_eq!(state.wal.frontiers.last_synced(), expected);
+    assert_eq!(rotated.max_sequence(), first);
+    assert_eq!(state.wal.open_segment(), rotated.next_segment());
+    assert_eq!(state.wal.frontiers.last_synced(), second);
     assert_eq!(
         state.wal.history.ledger_sync_counts().file_attempts,
         before.file_attempts
     );
-    assert_eq!(keys, [Bytes::from_static(b"key")]);
-    assert_eq!(root.generation, 2);
+    assert_eq!(
+        keys,
+        [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+    );
+    assert_eq!(root.generation, 4);
+    assert_eq!(root.active.unwrap().segment, rotated.next_segment());
     assert_eq!(memory.used(), 0);
     Ok(())
+}
+
+fn submit_selected_group(
+    actor: &mut WalActor,
+    state: &mut RuntimeState,
+    generation: u64,
+    key: &'static [u8],
+) -> MidgeResult<u64> {
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+    let prepared = prepare_put_transaction(
+        actor,
+        state,
+        generation,
+        key,
+        b"value",
+        DurabilityPolicy::Strict,
+    )?;
+    let expected = prepared.sequence_plan.commit_seq;
+    let ticket = WalSyncTicket::for_test(generation);
+    let PendingStrictIo::Append(append) =
+        actor.begin_strict_group_submission(state, &[prepared], &ticket)?
+    else {
+        panic!("expected a sequenced append");
+    };
+    let mut select = crossbeam::channel::Select::new();
+    append.physical.register_receipt(&mut select);
+    select.ready_timeout(timeout).unwrap();
+    let completion = append.poll().unwrap();
+    let pending = actor.finish_sequenced_group_append(state, append, &ticket, completion)?;
+    let sync = pending.physical.wait_with_timeout(timeout);
+    let receipt = actor.finish_strict_group_submission(state, &pending, &ticket, sync)?;
+    actor.commit_sync_transition(state, receipt, &ticket)?;
+    Ok(expected)
 }
 
 #[test]
