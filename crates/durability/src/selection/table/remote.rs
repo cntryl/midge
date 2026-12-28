@@ -1,0 +1,133 @@
+//! Remote binding requires a provider generation that can be pinned on every
+//! range. An opaque ETag alone supplies no immutable content proof.
+use super::{fingerprint, invalid, MidgeResult, ReadMemory, Reader, TableId, VerifiedTable};
+use cntryl_midge_core::common::{OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT};
+use cntryl_midge_core::io::Fs;
+use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
+use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
+use cntryl_midge_storage::remote_sst::RemoteSstFs;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Version {
+    generation: String,
+    etag: String,
+}
+
+impl Version {
+    pub(super) fn valid(&self) -> bool {
+        self.generation.len() <= 1024
+            && self.etag.len() <= 1024
+            && !self.generation.is_empty()
+            && self.generation.trim() == self.generation
+    }
+
+    fn from_head(head: &ObjectMetadata) -> MidgeResult<Self> {
+        let generation = head
+            .generation
+            .clone()
+            .ok_or_else(|| invalid("missing immutable table generation"))?;
+        let version = Self {
+            generation,
+            etag: head.etag.clone(),
+        };
+        if !version.valid() {
+            return Err(invalid("invalid immutable generation"));
+        }
+        Ok(version)
+    }
+}
+
+impl TableId {
+    #[must_use]
+    pub fn remote_key(self) -> String {
+        format!("sst/{}", self.name())
+    }
+}
+
+pub struct RemoteView {
+    id: TableId,
+    fs: RemoteSstFs,
+}
+
+impl RemoteView {
+    #[must_use]
+    pub fn with_block_cache(mut self, cache: Arc<RemoteBlockCache>) -> Self {
+        self.fs = self.fs.with_block_cache(cache);
+        self
+    }
+
+    /// # Errors
+    /// Refuses a changed generation, failed read or invalid V6 tail.
+    pub fn reader(&self, memory: ReadMemory) -> MidgeResult<Reader<'_>> {
+        Reader::open(
+            self.id.file(&self.fs)?,
+            self.id.table,
+            self.id.family,
+            memory,
+        )
+    }
+}
+
+impl VerifiedTable {
+    fn pin(
+        &self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(RemoteSstFs, Version)> {
+        let key = self.id.remote_key();
+        let head = BlockingCloud::new(&cloud, deadline)
+            .range_identity(&key)?
+            .ok_or_else(|| invalid("selected remote table is absent"))?;
+        let version = Version::from_head(&head)?;
+        if head.size != self.length || self.remote.as_ref().is_some_and(|v| v != &version) {
+            return Err(invalid("selected remote table version changed"));
+        }
+        Ok((
+            RemoteSstFs::for_object(local, cloud, key, head, DEFAULT_STORAGE_IO_TIMEOUT),
+            version,
+        ))
+    }
+
+    /// Verify every byte of the uploaded generation against the fully verified
+    /// candidate. Only the returned proof can open without another full read.
+    ///
+    /// # Errors
+    /// Fails on missing version evidence, broken ranges or digest mismatch.
+    pub fn bind_remote(
+        mut self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &ReadMemory,
+    ) -> MidgeResult<Self> {
+        let (fs, version) = self.pin(local, cloud, deadline)?;
+        let fs = fs.with_deadline(*deadline);
+        let file = self.id.file(&fs)?;
+        if fingerprint(file.as_ref(), self.length, memory)? != self.digest {
+            return Err(invalid("uploaded V6 bytes differ from verified content"));
+        }
+        self.remote = Some(version);
+        Ok(self)
+    }
+
+    /// Check the immutable generation using one HEAD. Reader I/O remains
+    /// conditional on that generation after the startup deadline expires.
+    ///
+    /// # Errors
+    /// Refuses missing evidence or an identity change.
+    pub fn remote_view(
+        &self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<RemoteView> {
+        if self.remote.is_none() {
+            return Err(invalid("unverified remote table"));
+        }
+        let (fs, _) = self.pin(local, cloud, deadline)?;
+        Ok(RemoteView { id: self.id, fs })
+    }
+}

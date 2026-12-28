@@ -52,7 +52,7 @@ fn should_reopen_a_verified_remote_generation_with_only_a_head_before_any_lookup
     let memory = ResourceBudget::new(1024 * 1024);
     let local = ID.verify(fs.as_ref(), memory.clone().into()).unwrap();
     let selected = local
-        .bind_remote(fs.clone(), cloud.clone(), &deadline, memory.clone().into())
+        .bind_remote(fs.clone(), cloud.clone(), &deadline, &memory.clone().into())
         .unwrap();
     let selected = ID.decode(&selected.encode().unwrap()).unwrap();
     fixture.state.lock().unwrap().requests.clear();
@@ -93,7 +93,7 @@ fn should_reject_opaque_etags_without_immutable_generation_evidence() {
         let local = ID.verify(fs.as_ref(), memory.clone().into()).unwrap();
 
         // Act
-        let result = local.bind_remote(fs, cloud, &deadline, memory.into());
+        let result = local.bind_remote(fs, cloud, &deadline, &memory.into());
 
         // Assert
         assert!(result.is_err());

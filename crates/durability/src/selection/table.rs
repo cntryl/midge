@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: [u8; 8] = *b"MDGT6F11";
 
+mod remote;
+pub use remote::RemoteView;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableId {
     pub database: Identity,
@@ -26,6 +29,7 @@ pub struct VerifiedTable {
     id: TableId,
     length: u64,
     digest: Fingerprint,
+    remote: Option<remote::Version>,
 }
 
 fn fingerprint(file: &dyn ReadFile, length: u64, memory: &ReadMemory) -> MidgeResult<Fingerprint> {
@@ -89,6 +93,7 @@ impl TableId {
             id: self,
             length,
             digest,
+            remote: None,
         })
     }
 
@@ -98,7 +103,13 @@ impl TableId {
     pub fn decode(self, bytes: &[u8]) -> MidgeResult<VerifiedTable> {
         self.validate()?;
         let selected: VerifiedTable = wire::decode(MAGIC, bytes)?;
-        if selected.id != self || selected.length < FOOTER_SIZE as u64 || selected.digest == [0; 32]
+        if selected.id != self
+            || selected.length < FOOTER_SIZE as u64
+            || selected.digest == [0; 32]
+            || selected
+                .remote
+                .as_ref()
+                .is_some_and(|version| !version.valid())
         {
             return Err(invalid("selected V6 reference"));
         }
