@@ -42,6 +42,12 @@ pub struct Namespace {
 #[derive(Debug)]
 pub struct LocalClaim(Namespace);
 
+impl LocalClaim {
+    pub(super) fn namespace(&self) -> Namespace {
+        self.0
+    }
+}
+
 impl From<LocalClaim> for Namespace {
     fn from(claim: LocalClaim) -> Self {
         claim.0

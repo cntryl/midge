@@ -1,0 +1,199 @@
+//! A journal holds the one active file created by this epoch. It never
+//! truncates or resumes another process's append handle after takeover.
+use super::{
+    invalid, read, Fs, FsError, FsLeaderStore, FsPath, Identity, LeaderStore, LocalClaim,
+    MidgeError, MidgeResult, Namespace, ReadFs, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
+};
+use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
+use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::io::{
+    open_persistent_handle,
+    stream::{FileReader, FileWriter},
+    Durability, OpenMode, OpenOptions,
+};
+use std::sync::Arc;
+
+#[must_use]
+pub fn segment_path(id: u64) -> FsPath {
+    FsPath::new(format!("WAL-{id:020}"))
+}
+
+fn durable(file: &mut FileWriter) -> MidgeResult<()> {
+    file.sync(Durability::Durable).map_err(MidgeError::Io)
+}
+
+fn create(
+    fs: &dyn Fs,
+    lease: &FsLeaderStore,
+    initial: &Root,
+) -> MidgeResult<SegmentWriter<FileWriter>> {
+    let mut result = Err(invalid("initial WAL creation did not run"));
+    lease
+        .with_writer_epoch(
+            &hex::encode(initial.owner),
+            initial.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut || {
+                result = (|| {
+                    if fs.exists(&FsPath::new(ROOT)).map_err(FsError::into_midge)? {
+                        return Err(invalid("existing local selection"));
+                    }
+                    let file = open_persistent_handle(
+                        fs,
+                        &segment_path(1),
+                        OpenOptions {
+                            mode: OpenMode::ReadWrite,
+                            create: true,
+                            create_new: true,
+                            truncate: false,
+                        },
+                    )
+                    .map_err(FsError::into_midge)?;
+                    let mut log = SegmentWriter::start(FileWriter::new(file), initial, 1, None)?;
+                    if Some(log.sync(durable)?) != initial.active {
+                        return Err(invalid("unexpected initial WAL bytes"));
+                    }
+                    fs.sync_dir(&FsPath::new("."), Durability::Durable)
+                        .map_err(FsError::into_midge)?;
+                    Ok(log)
+                })();
+            },
+        )
+        .map_err(|e| e.into_writer_effect_error("initial WAL creation"))?;
+    result
+}
+
+/// A single writer serializes appends and exact group barriers. Once a
+/// publication is uncertain this handle cannot issue further effects.
+pub struct Journal {
+    selector: Selector,
+    log: SegmentWriter<FileWriter>,
+}
+
+impl Journal {
+    /// Establish the first active WAL under the namespace claim. The caller
+    /// supplies the already-durable manifest and intent references and leaves
+    /// the active prefix unset. The first segment is reserved by bootstrap.
+    ///
+    /// # Errors
+    /// Refuses occupied stores, incompatible claims, lost leases and failed
+    /// syncs. An interrupted creation leaves all residue in place.
+    pub fn initialize(
+        fs: Arc<dyn Fs>,
+        lease: Arc<FsLeaderStore>,
+        claim: LocalClaim,
+        mut initial: Root,
+    ) -> MidgeResult<Self> {
+        let namespace = claim.namespace();
+        if initial.generation != 1
+            || initial.active.is_some()
+            || initial.wal.is_some()
+            || initial.retired != 0
+            || !namespace.matches_local(initial.database, initial.remote_ancestor.is_some())
+            || Namespace::read_local(fs.as_ref())? != Some(namespace)
+        {
+            return Err(invalid("invalid initial journal"));
+        }
+        initial.active = Some(initial_prefix(&initial)?);
+        initial.validate()?;
+        let log = create(fs.as_ref(), lease.as_ref(), &initial)?;
+        let selector = Selector::initialize(fs, lease, claim, initial)?;
+        Ok(Self { selector, log })
+    }
+
+    fn ready(&self) -> MidgeResult<()> {
+        if self.selector.fenced {
+            return Err(MidgeError::Fenced("journal publication unresolved".into()));
+        }
+        Ok(())
+    }
+
+    /// Append one complete transaction without selecting it.
+    ///
+    /// # Errors
+    /// Fails on lost ownership, invalid rows, a broken spill or failed I/O.
+    pub fn append<C: AsRef<[TxnBatchRecord]>>(
+        &mut self,
+        txn: Transaction,
+        chunks: impl IntoIterator<Item = MidgeResult<C>>,
+    ) -> MidgeResult<()> {
+        self.ready()?;
+        let mut chunks = Some(chunks);
+        let mut result = Err(invalid("WAL append did not run"));
+        let root = &self.selector.selected;
+        self.selector.fenced = true;
+        self.selector
+            .lease
+            .with_writer_epoch(
+                &hex::encode(root.owner),
+                root.epoch,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                &mut || {
+                    result = (|| {
+                        self.log.append(
+                            txn,
+                            chunks
+                                .take()
+                                .ok_or_else(|| invalid("repeated WAL append"))?,
+                        )?;
+                        self.log.flush()
+                    })();
+                },
+            )
+            .map_err(|e| e.into_writer_effect_error("journal append"))?;
+        result?;
+        self.selector.fenced = false;
+        Ok(())
+    }
+
+    /// Publish exactly the appended transactions after the WAL sync and ROOT
+    /// replacement barriers. A buffered suffix never advances this proof.
+    ///
+    /// # Errors
+    /// Returns no selection on a failed barrier, lost authority or stale root.
+    pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
+        self.ready()?;
+        let current = &self.selector.selected;
+        let mut candidate = current.clone();
+        candidate.generation = current
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("generation overflow"))?;
+        candidate.predecessor = current.identity()?;
+        candidate.publication = publication;
+        candidate.active = Some(self.log.prefix()?);
+        candidate.validate_after(current)?;
+        self.selector.fenced = true;
+        self.log.sync(durable)?;
+        self.selector.fenced = false;
+        self.selector.publish(candidate)?;
+        Ok(&self.selector.selected)
+    }
+}
+
+/// Recover the selected local active segment without acquiring writer rights.
+/// A history reference must be resolved before the active segment is trusted.
+///
+/// # Errors
+/// Fails closed on unresolved sealed history, truncation or corruption.
+pub fn replay(
+    fs: &dyn ReadFs,
+    database: Identity,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Root> {
+    let root = read(fs, database)?;
+    if root.wal.is_some() || root.retired != 0 {
+        return Err(invalid("unresolved sealed WAL history"));
+    }
+    let path = segment_path(
+        root.active
+            .ok_or_else(|| invalid("missing local prefix"))?
+            .segment,
+    );
+    let file = fs
+        .open_read(&path)
+        .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+    let mut source = FileReader::new(file).map_err(MidgeError::Io)?;
+    root.replay_active(&mut source, None, visit)?;
+    Ok(root)
+}

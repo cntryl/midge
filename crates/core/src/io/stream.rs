@@ -2,7 +2,7 @@
 //! against `Read`, `Write` and `Seek` reach storage only through the injected
 //! filesystem.
 
-use super::{File, FsError};
+use super::{Durability, File, FsError, ReadFile};
 use bytes::Bytes;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
@@ -31,7 +31,7 @@ impl<F> std::fmt::Debug for FileReader<F> {
 impl<F, T> FileReader<F>
 where
     F: Deref<Target = T>,
-    T: File + ?Sized,
+    T: ReadFile + ?Sized,
 {
     /// Read `file` from its first byte; its current length bounds the read.
     pub fn new(file: F) -> io::Result<Self> {
@@ -61,7 +61,7 @@ where
 impl<F, T> Read for FileReader<F>
 where
     F: Deref<Target = T>,
-    T: File + ?Sized,
+    T: ReadFile + ?Sized,
 {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self
@@ -115,6 +115,15 @@ pub struct FileWriter {
 }
 
 impl FileWriter {
+    /// Flush pending chunks and sync the same file handle.
+    ///
+    /// # Errors
+    /// Propagates buffered write and storage barrier failures.
+    pub fn sync(&mut self, durability: Durability) -> io::Result<()> {
+        self.write_buffer()?;
+        self.file.sync(durability).map_err(FsError::into_io)
+    }
+
     #[must_use]
     pub fn new(file: Box<dyn File>) -> Self {
         Self {

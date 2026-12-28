@@ -32,13 +32,7 @@ impl<W: Write> SegmentWriter<W> {
         previous: Option<Link>,
     ) -> MidgeResult<Self> {
         reservation.validate()?;
-        let header = Header {
-            database: reservation.database,
-            owner: reservation.owner,
-            epoch: reservation.epoch,
-            segment,
-            previous,
-        };
+        let header = Header::new(reservation, segment, previous);
         header.validate(reservation, segment, previous)?;
         let mut writer = Self {
             dst,
@@ -90,6 +84,20 @@ impl<W: Write> SegmentWriter<W> {
             return Err(invalid("unfinished WAL transaction"));
         }
         self.progress.commit(txn);
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Drain user-space buffers without a durability barrier.
+    ///
+    /// # Errors
+    /// Fences the segment on any write failure.
+    pub fn flush(&mut self) -> MidgeResult<()> {
+        if self.failed {
+            return Err(invalid("interrupted WAL append"));
+        }
+        self.failed = true;
+        self.dst.flush().map_err(MidgeError::Io)?;
         self.failed = false;
         Ok(())
     }

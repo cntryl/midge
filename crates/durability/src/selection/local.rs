@@ -9,6 +9,9 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIME
 use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
 use std::sync::Arc;
 
+mod journal;
+pub use journal::{replay, segment_path, Journal};
+
 /// Read the selected record only, without acquiring a writer lease.
 ///
 /// # Errors

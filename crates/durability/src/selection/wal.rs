@@ -62,6 +62,16 @@ struct Header {
 }
 
 impl Header {
+    fn new(root: &Root, segment: u64, previous: Option<Link>) -> Self {
+        Self {
+            database: root.database,
+            owner: root.owner,
+            epoch: root.epoch,
+            segment,
+            previous,
+        }
+    }
+
     fn encode(self) -> [u8; HEADER] {
         let mut bytes = [0; HEADER];
         let mut out = &mut bytes[..];
@@ -141,6 +151,17 @@ struct Progress {
     last: u64,
     maxima: BTreeMap<u32, u64>,
     limit: u64,
+}
+
+pub(super) fn initial_prefix(root: &Root) -> MidgeResult<Prefix> {
+    let mut bytes = Vec::new();
+    let header = Header::new(root, 1, None);
+    crate::wal::frame::append_frame(&mut bytes, &header.encode())?;
+    Ok(Prefix {
+        segment: 1,
+        end: bytes.len() as u64,
+        digest: super::digest(&bytes),
+    })
 }
 
 impl Progress {
