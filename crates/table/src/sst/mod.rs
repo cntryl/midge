@@ -44,6 +44,7 @@ pub mod read_path_metrics;
 pub mod traits;
 pub mod trie;
 pub mod types;
+pub mod v6;
 
 pub use fs::FsSstFactoryIo;
 
