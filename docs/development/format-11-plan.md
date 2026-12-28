@@ -19,8 +19,12 @@ for each durable group and waits for local durability on `cloud_async()`.
 The delayed sync proof option and the experimental SST point repacker have
 been removed.
 
+The [local opener](../../crates/durability/src/selection/local/open.rs)
+requires an empty directory or an exact FORMAT 11 marker, local namespace
+and verified selection. It recovers the selected rows before acquiring a
+lease, rechecks the root under the lease lock and reserves fresh IDs.
 The [local journal](../../crates/durability/src/selection/local/journal.rs)
-requires an acquired lease. It publishes immutable manifest and intent
+publishes immutable manifest and intent
 references with the selected WAL, rotates, replays and reserves fresh IDs
 after takeover. Its [catalog](../../crates/durability/src/selection/catalog.rs)
 tracks family incarnations and prepared outputs. A single edit can install
@@ -89,10 +93,15 @@ The actor validates the selected epoch, segment, offset and sequence
 before advancing its frontier. It uses the journal's reservation for
 allocation and refills the local limit without selecting buffered bytes.
 The private cache needs a separate remote grant to extend its range.
-An actor test injects this worker, commits on either side of a rotation,
-exhausts the first reservation and recovers both groups after power loss.
-Engine startup still opens the existing writer. Spill, cloud scheduling
-and the remaining write policies need their own integration.
+Actor tests inject this worker, commit on either side of a rotation,
+exhaust the first reservation and recover both groups after power loss.
+Resident writes and spilled transactions use the selected journal. The
+[spill handoff](../../crates/durability/src/wal/spill.rs) bounds the
+resident rows and requires explicit completion. A disconnected source
+fences the worker and releases queued requests. A strict barrier selects
+earlier buffered rows across an unlogged sequence gap.
+Engine startup still opens the existing writer. Cloud scheduling and
+the public acknowledgement paths need their own integration.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
 checks both the shared WAL and the unpublished cache suffix before
