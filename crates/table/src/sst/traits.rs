@@ -294,6 +294,11 @@ impl<T> SstReaderExt for T where T: SstStateReader {}
 
 /// Object-safe SST writer for polymorphic use
 pub trait DynSstWriter: Send {
+    /// A writer with an immutable output identity owns its filename from creation.
+    fn output_name(&self) -> Option<String> {
+        None
+    }
+
     /// Retained/encoded size used for soft compaction rollover.
     fn estimated_size_bytes(&self) -> usize;
 

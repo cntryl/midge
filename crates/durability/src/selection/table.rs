@@ -162,7 +162,17 @@ impl VerifiedTable {
         fs: &'a dyn ReadFs,
         memory: ReadMemory,
     ) -> MidgeResult<Reader<'a>> {
-        let file = self.id.file(fs)?;
+        self.open_verified(self.id.file(fs)?, memory)
+    }
+
+    pub(super) fn open_verified<'a>(
+        &self,
+        file: Box<dyn ReadFile + 'a>,
+        memory: ReadMemory,
+    ) -> MidgeResult<Reader<'a>> {
+        if self.remote.is_some() {
+            return Err(invalid("remote table supplied to local reader"));
+        }
         if file.len().map_err(FsError::into_midge)? != self.length
             || fingerprint(file.as_ref(), self.length, &memory)? != self.digest
         {

@@ -251,7 +251,7 @@ fn should_write_the_same_v6_bytes_when_sorted_rows_arrive_one_at_a_time() {
     };
     let pool = ResourceBudget::new(2 * 1024 * 1024);
     let mut bytes = vec![];
-    let mut writer = builder.stream(&mut bytes, pool.clone()).unwrap();
+    let mut writer = builder.stream(&mut bytes, &pool).unwrap();
 
     // Act
     for row in rows {
@@ -279,7 +279,7 @@ fn should_disallow_finishing_after_a_conflicting_row_or_exhausted_budget() {
         };
         let pool = ResourceBudget::new(budget);
         let mut bytes = vec![];
-        let mut writer = builder.stream(&mut bytes, pool.clone()).unwrap();
+        let mut writer = builder.stream(&mut bytes, &pool).unwrap();
 
         // Act
         let result = writer
@@ -290,7 +290,7 @@ fn should_disallow_finishing_after_a_conflicting_row_or_exhausted_budget() {
         // Assert
         assert!(result.is_err());
         assert!(finish.is_err());
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
         assert_eq!(pool.used(), 0);
     }
 }

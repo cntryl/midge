@@ -1,0 +1,138 @@
+//! File ownership for a single selected family. The factory borrows the
+//! catalog throughout the merge. A worker cannot advance a frontier or
+//! replace the inputs by writing an SST.
+use super::{invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, MidgeError, MidgeResult};
+use crate::selection::table::{TableId, VerifiedTable};
+use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::io::{open_persistent_handle, OpenOptions};
+use cntryl_midge_table::sst::traits::{DynSstWriter, SstFactory, SstReaderExt};
+use std::path::Path;
+use std::sync::Arc;
+
+mod output;
+
+pub struct TableFactory<'a> {
+    fs: Arc<dyn Fs>,
+    catalog: &'a Catalog,
+    database: Identity,
+    family: u32,
+    page_bytes: usize,
+    compression: CompressionPolicy,
+}
+
+impl<'a> TableFactory<'a> {
+    /// Pin one selected family for flush or compaction.
+    ///
+    /// # Errors
+    /// Rejects an inactive family or a fenced journal.
+    pub fn new(
+        journal: &'a Journal,
+        family: u32,
+        page_bytes: usize,
+        compression: CompressionPolicy,
+    ) -> MidgeResult<Self> {
+        journal.ready()?;
+        if !journal.catalog.is_live(family) {
+            return Err(invalid("inactive compaction family"));
+        }
+        Ok(Self {
+            fs: journal.selector.fs.clone(),
+            catalog: &journal.catalog,
+            database: journal.selector.selected.database,
+            family,
+            page_bytes,
+            compression,
+        })
+    }
+
+    fn identity(&self, path: &Path) -> MidgeResult<TableId> {
+        let name = path
+            .to_str()
+            .ok_or_else(|| invalid("invalid V6 filename"))?;
+        let suffix = name
+            .strip_suffix(".sst")
+            .and_then(|stem| stem.rsplit_once('-'))
+            .ok_or_else(|| invalid("invalid V6 filename"))?
+            .1;
+        let mut table = [0; 16];
+        hex::decode_to_slice(suffix, &mut table).map_err(|_| invalid("invalid V6 table ID"))?;
+        let id = TableId {
+            database: self.database,
+            family: self.family,
+            table,
+        };
+        if id.name() != name {
+            return Err(invalid("foreign V6 filename"));
+        }
+        Ok(id)
+    }
+
+    /// Validate the entire finished file before it can enter the intent set.
+    ///
+    /// # Errors
+    /// Rejects a foreign path, changed contents or insufficient verification memory.
+    pub fn verify_output(&self, name: &str, budget: ResourceBudget) -> MidgeResult<VerifiedTable> {
+        self.identity(Path::new(name))?
+            .verify(self.fs.as_ref(), budget.into())
+    }
+}
+
+impl SstFactory for TableFactory<'_> {
+    fn output_fs(&self) -> Arc<dyn Fs> {
+        self.fs.clone()
+    }
+
+    fn compaction_scratch_cleanup_verified(&self) -> bool {
+        // Sorted output goes directly to a unique candidate. There is no
+        // second scratch file or rename to clean up.
+        true
+    }
+
+    fn create_for_compaction(&self, budget: ResourceBudget) -> MidgeResult<Box<dyn DynSstWriter>> {
+        let id = TableId {
+            database: self.database,
+            family: self.family,
+            table: *uuid::Uuid::new_v4().as_bytes(),
+        };
+        output::create(
+            self.fs.clone(),
+            id,
+            self.page_bytes,
+            self.compression.clone(),
+            budget,
+        )
+    }
+
+    fn open_for_compaction(
+        &self,
+        path: &Path,
+        budget: ResourceBudget,
+    ) -> MidgeResult<Box<dyn SstReaderExt>> {
+        let id = self.identity(path)?;
+        let selected = self
+            .catalog
+            .tables()
+            .find_map(|(_, table)| (table.id() == id).then_some(table))
+            .ok_or_else(|| invalid("unselected compaction input"))?;
+        let file = open_persistent_handle(
+            self.fs.as_ref(),
+            &FsPath::new(id.name()),
+            OpenOptions::READ_ONLY,
+        )
+        .map_err(FsError::into_midge)?;
+        selected
+            .open_verified(file, budget.into())?
+            .into_compaction()
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
+    fn create(&self) -> MidgeResult<Box<dyn DynSstWriter>> {
+        self.create_for_compaction(ResourceBudget::new(usize::MAX))
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
+    fn open(&self, path: &Path) -> MidgeResult<Box<dyn SstReaderExt>> {
+        self.open_for_compaction(path, ResourceBudget::new(usize::MAX))
+    }
+}

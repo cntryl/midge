@@ -59,6 +59,55 @@ fn flush(
 }
 
 #[test]
+fn should_leave_the_selection_intact_when_an_input_is_replaced_before_compaction() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let mut journal = start(fs.clone())?;
+    let pool = ResourceBudget::new(8 * 1024 * 1024);
+    let name = flush(&mut journal, &pool, 5, 5)?;
+    let mut plan = CompactionPlan::new(0, 0, 1);
+    plan.add_test_source(&name);
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let before = local::read(fs.as_ref(), DB)?;
+    let path = directory.path().join(name);
+    let mut bytes = std::fs::read(&path)?;
+    bytes[32] ^= 1;
+    std::fs::write(path, bytes)?;
+
+    // Act
+    let result = execute_compaction(&plan, &factory, Path::new(""), None);
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    assert_eq!(local::read(fs.as_ref(), DB)?, before);
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_refuse_output_before_creating_a_file_when_the_pool_cannot_admit_the_writer(
+) -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let journal = start(fs.clone())?;
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let pool = ResourceBudget::new(64 * 1024);
+    let before = std::fs::read_dir(directory.path())?.count();
+
+    // Act
+    let result = factory.create_for_compaction(pool.clone());
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(std::fs::read_dir(directory.path())?.count(), before);
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_recover_the_selected_v6_compaction_when_the_source_tables_are_retired() -> MidgeResult<()>
 {
     // Arrange

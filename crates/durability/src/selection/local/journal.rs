@@ -72,8 +72,8 @@ fn create(
 /// A single writer serializes appends and exact group barriers. Once a
 /// publication is uncertain this handle cannot issue further effects.
 pub struct Journal {
-    catalog: Catalog,
-    selector: Selector,
+    pub(super) catalog: Catalog,
+    pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
     sequence_floor: u64,
 }
@@ -237,7 +237,7 @@ impl Journal {
         })
     }
 
-    fn ready(&self) -> MidgeResult<()> {
+    pub(super) fn ready(&self) -> MidgeResult<()> {
         if self.selector.fenced {
             return Err(MidgeError::Fenced("journal publication unresolved".into()));
         }

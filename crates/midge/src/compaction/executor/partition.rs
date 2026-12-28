@@ -159,12 +159,14 @@ fn finish_partition(
     }
     ensure_output_fits_local_staging(writer.as_ref(), staging.output_size_limit)?;
     ensure_compaction_not_aborted(abort_check)?;
-    let name = cntryl_midge_core::cloud_layout::compaction_file_name(
-        identity.cf_id,
-        identity.target_level,
-        identity.generation,
-        identity.ordinal,
-    );
+    let name = writer.output_name().unwrap_or_else(|| {
+        cntryl_midge_core::cloud_layout::compaction_file_name(
+            identity.cf_id,
+            identity.target_level,
+            identity.generation,
+            identity.ordinal,
+        )
+    });
     let path = output_dir.join(&name);
     let summary = writer.finish_to_path_with_summary(&path)?;
     let fs_path = cntryl_midge_table::sst::fs::fs_relative_sst_path(output_fs, &path)?;

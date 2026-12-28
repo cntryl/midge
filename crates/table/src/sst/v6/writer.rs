@@ -438,7 +438,7 @@ impl Builder {
     ///
     /// # Errors
     /// Rejects invalid configuration or unavailable memory.
-    pub fn stream<W: Write>(&self, sink: W, budget: ResourceBudget) -> MidgeResult<Stream<W>> {
+    pub fn stream<W: Write>(&self, sink: W, budget: &ResourceBudget) -> MidgeResult<Stream<W>> {
         self.start(sink, Some(budget.reserve(0, "V6 output workspace")?))
     }
 

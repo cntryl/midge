@@ -256,6 +256,10 @@ impl Catalog {
             .find_map(|(&id, current)| (name == current).then_some(id))
     }
 
+    pub(super) fn is_live(&self, family: u32) -> bool {
+        self.live.names.contains_key(&family)
+    }
+
     pub(super) fn admit_append(&self, txn: Transaction) -> MidgeResult<()> {
         if self.frozen(txn.family, txn.begin) || !self.needs_replay(txn)? {
             return Err(invalid("inactive or already flushed transaction"));

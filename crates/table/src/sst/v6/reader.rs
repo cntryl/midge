@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 mod cursor;
 mod inspect;
+mod merge;
 mod walk;
 pub use cursor::RawCursor;
 pub use inspect::{Boundary, IndexEntry, Properties};
