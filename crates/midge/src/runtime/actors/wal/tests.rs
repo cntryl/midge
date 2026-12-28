@@ -1119,7 +1119,7 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
         1,
         b"a",
         b"one",
-        DurabilityPolicy::Strict,
+        DurabilityPolicy::Batched,
     )?;
     let second = prepare_put_transaction(
         &mut actor,
@@ -1140,30 +1140,35 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
     let device = CrashDevice::new();
     let database = [1; 16];
     let (mut journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
-    let group = [
-        first.wal_batch.unit.unwrap(),
-        second.wal_batch.unit.unwrap(),
-    ];
+    let buffered = first.wal_batch.unit.unwrap();
+    let strict = second.wal_batch.unit.unwrap();
     let append = WalAppendPrefix {
         barrier_id: 10,
         writer_epoch: epoch,
         segment_id: 1,
-        first_sequence: group[0].begin_sequence,
-        last_sequence: group[1].commit_sequence,
+        first_sequence: buffered.begin_sequence,
+        last_sequence: buffered.commit_sequence,
     };
-    let admitted = journal.append_sequenced(append, &group)?;
+    journal.append_sequenced(append, &[buffered])?;
+    let strict_append = WalAppendPrefix {
+        barrier_id: 11,
+        first_sequence: strict.begin_sequence,
+        last_sequence: strict.commit_sequence,
+        ..append
+    };
+    let admitted = journal.append_sequenced(strict_append, &[strict])?;
     let barrier = WalSyncPrefix {
-        barrier_id: 10,
+        barrier_id: 1,
         writer_epoch: epoch,
         segment_id: 1,
         first_sequence: append.first_sequence,
-        last_sequence: append.last_sequence,
+        last_sequence: strict_append.last_sequence,
         end_offset: admitted.completion().end_offset,
     };
     let later = third.wal_batch.unit.unwrap();
     journal.append_sequenced(
         WalAppendPrefix {
-            barrier_id: 11,
+            barrier_id: 12,
             first_sequence: later.begin_sequence,
             last_sequence: later.commit_sequence,
             ..append
@@ -1175,7 +1180,15 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
     let wrong_ticket = journal.sync_sequenced(
         &admitted,
         WalSyncPrefix {
-            barrier_id: 11,
+            first_sequence: strict_append.first_sequence,
+            ..barrier
+        },
+        [5; 16],
+    );
+    let wrong_end = journal.sync_sequenced(
+        &admitted,
+        WalSyncPrefix {
+            end_offset: barrier.end_offset + 1,
             ..barrier
         },
         [5; 16],
@@ -1191,6 +1204,7 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
 
     // Assert
     assert!(wrong_ticket.is_err());
+    assert!(wrong_end.is_err());
     assert_eq!(receipt.prefix, barrier);
     assert_eq!(selected.active.unwrap().end, barrier.end_offset);
     assert_eq!(keys, [Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
