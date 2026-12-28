@@ -8,10 +8,12 @@ use super::{
 use crate::lease::LeaseClock;
 use crate::selection::cache_authority::{CacheAuthority, CacheGrant};
 use crate::selection::{namespace::Roles, wal::Link, Catalog, Prefix};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use std::sync::{Arc, Weak};
 
 pub struct CacheJournal {
     pub(super) journal: Journal,
+    family_charge: ResourceReservation,
     pub(super) authority: Weak<CacheAuthority>,
     pub(super) sealed_tip: Option<Link>,
 }
@@ -32,6 +34,7 @@ impl Drop for CacheJournal {
 pub(in crate::selection) struct CacheReservation<'a> {
     pub remote: &'a Root,
     pub catalog: &'a Catalog,
+    pub memory: &'a ResourceBudget,
     pub previous: Option<Link>,
     pub segment: u64,
     pub sequence_floor: u64,
@@ -100,6 +103,7 @@ impl CacheJournal {
         let CacheReservation {
             remote,
             catalog,
+            memory,
             previous,
             segment,
             sequence_floor,
@@ -136,7 +140,8 @@ impl CacheJournal {
             initial.predecessor = old.identity()?;
         }
         initial.active = Some(initial_prefix(&initial, segment, previous)?);
-        let (catalog, bodies) = catalog.cache_metadata(&mut initial)?;
+        let (mut families, family_charge) = catalog.cache_families(attempt, memory)?;
+        let bodies = families.prepare(catalog, &mut initial)?;
         let (log, selector) = if let Some((old, lease)) = resume {
             let log = create(fs.as_ref(), &lease, &initial, &bodies, Some(old))?;
             // Ordinary local successors cannot change their remote ancestor.
@@ -175,10 +180,11 @@ impl CacheJournal {
         };
         Ok(Self {
             authority,
+            family_charge,
             sealed_tip: previous,
             journal: Journal {
                 edit_memory: super::ResourceBudget::new(crate::selection::CONTROL_LIMIT),
-                catalog,
+                catalog: families,
                 selector,
                 log,
                 sequence_floor,
@@ -210,6 +216,12 @@ impl CacheJournal {
             .upgrade()
             .ok_or_else(|| MidgeError::Fenced("cloud writer closed".into()))?;
         let mut progress = authority.admit(writes)?;
+        // The private ROOT records the WAL and the catalog at cache creation.
+        // Live admission and replay follow subsequent shared family edits.
+        if let Some((families, charge)) = progress.pending_families.take() {
+            self.journal.catalog = families;
+            self.family_charge = charge;
+        }
         let result = operation(&mut self.journal);
         progress.buffered = self.journal.log.prefix().ok() != self.journal.selector.selected.active
             || self.journal.ready().is_err();

@@ -9,13 +9,19 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedClock};
 use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
 
+mod ddl;
 mod drain;
 mod reservation;
 mod resume;
 
 pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {
+    append_family(writer, 0, begin).unwrap();
+}
+
+fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> MidgeResult<()> {
     let prefix = writer.selected_prefix().unwrap();
-    let txn = batch(begin, 1);
+    let mut txn = batch(begin, 1);
+    txn.family = family;
     let mut op = WalRecord::new_cf(
         txn.family,
         WalOpKind::Insert,
@@ -46,11 +52,15 @@ pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {
             None,
         )
         .unwrap()
-        .unwrap();
+        .map_err(|failure| failure.error)?;
     let mut select = crossbeam::channel::Select::new();
     pending.register_receipt(&mut select);
     select.ready_timeout(timeout).unwrap();
-    pending.try_complete().unwrap().unwrap();
+    pending
+        .try_complete()
+        .unwrap()
+        .map_err(|failure| failure.error)?;
+    Ok(())
 }
 
 #[test]

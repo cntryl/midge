@@ -5,6 +5,7 @@ use crate::metadata::{frontiers::FlushFrontiers, FamilyFrontier};
 use crate::selection::{
     table::VerifiedTable, wal::Transaction, wire, Kind, Reference, MAX_CONTROL_BYTES,
 };
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::Durability;
 use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
@@ -209,12 +210,24 @@ impl crate::selection::local::LocalSelection {
 }
 
 impl Catalog {
-    pub(super) fn cache_metadata(&self, root: &mut Root) -> MidgeResult<(Self, Encoded)> {
-        let mut catalog = Self {
+    // Private WAL admission needs family incarnations and frontiers only.
+    // The shared selection remains the sole authority for table membership.
+    pub(super) fn cache_families(
+        &self,
+        edit: Identity,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<(Self, ResourceReservation)> {
+        let bytes = self
+            .families()
+            .fold(self.family_slots(), |total, (_, name)| {
+                total.saturating_add(name.len())
+            });
+        let charge = budget.reserve(bytes, "private WAL family catalog")?;
+        let catalog = Self {
             verified_local: None,
             live: Manifest {
-                database: root.database,
-                edit: root.publication,
+                database: self.live.database,
+                edit,
                 next_family: self.live.next_family,
                 names: self.live.names.clone(),
                 frontiers: self.live.frontiers.clone(),
@@ -222,13 +235,12 @@ impl Catalog {
                 retired: BTreeMap::new(),
             },
             intents: Intents {
-                database: root.database,
-                edit: root.publication,
+                database: self.live.database,
+                edit,
                 pending: BTreeMap::new(),
             },
         };
-        let bodies = catalog.prepare(self, root)?;
-        Ok((catalog, bodies))
+        Ok((catalog, charge))
     }
 
     fn encode(&self) -> MidgeResult<Encoded> {

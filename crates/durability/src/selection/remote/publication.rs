@@ -18,7 +18,7 @@ impl Writer<'_> {
         let cache = self.cache.clone();
         let pin = cache
             .as_ref()
-            .map(|cache| cache.pin_flush(flush.id().family, flush.through()))
+            .map(|cache| cache.pin_family(flush.id().family, flush.through()))
             .transpose()?;
         history::walk(&io, &self.selected, &self.catalog, |txn, row| {
             flush.check(&self.catalog, txn, &row)

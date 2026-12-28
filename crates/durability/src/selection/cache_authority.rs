@@ -1,8 +1,9 @@
 //! A cache worker can check cloud authority without waiting on remote I/O.
 //! Both wall-clock expiry and monotonic validity bound the same lease.
 use crate::lease::LeaseValidity;
-use crate::selection::{local::CacheHandle, wal::Link, Fingerprint, Identity, Root};
+use crate::selection::{local::CacheHandle, wal::Link, Catalog, Fingerprint, Identity, Root};
 use crate::wal::traits::SelectedWalPrefix;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
 use parking_lot::{Mutex, MutexGuard};
@@ -46,15 +47,16 @@ pub(super) struct CacheGrant {
 #[derive(Default)]
 pub(super) struct Progress {
     pub buffered: bool,
+    pub pending_families: Option<(Catalog, ResourceReservation)>,
     floors: BTreeMap<u32, u64>,
     preparing: Option<(u32, u64)>,
 }
 
-pub(super) struct FlushPin<'a> {
+pub(super) struct FamilyPin<'a> {
     progress: &'a Mutex<Progress>,
 }
 
-impl FlushPin<'_> {
+impl FamilyPin<'_> {
     pub fn commit(self) {
         let mut progress = self.progress.lock();
         if let Some((family, through)) = progress.preparing.take() {
@@ -64,7 +66,7 @@ impl FlushPin<'_> {
     }
 }
 
-impl Drop for FlushPin<'_> {
+impl Drop for FamilyPin<'_> {
     fn drop(&mut self) {
         self.progress.lock().preparing = None;
     }
@@ -102,8 +104,8 @@ impl CacheAuthority {
         &self,
         writes: impl Iterator<Item = (u32, u64)>,
     ) -> MidgeResult<MutexGuard<'_, Progress>> {
-        self.check()?;
         let progress = self.progress.lock();
+        self.check()?;
         for (family, begin) in writes {
             if progress
                 .floors
@@ -114,16 +116,22 @@ impl CacheAuthority {
                     .is_some_and(|(id, cut)| id == family && begin <= cut)
             {
                 return Err(MidgeError::Busy(
-                    "transaction overlaps a cloud flush".into(),
+                    "transaction overlaps a cloud family change".into(),
                 ));
             }
         }
         Ok(progress)
     }
 
-    /// Observe a stable durable prefix and exclude new writes below the
-    /// proposed cut without holding a lock over provider calls.
-    pub fn pin_flush(&self, family: u32, through: u64) -> MidgeResult<FlushPin<'_>> {
+    /// The next direct or queued write consumes the latest confirmed family
+    /// catalog. Multiple edits between writes need only one pending copy.
+    pub fn install_families(&self, families: (Catalog, ResourceReservation)) {
+        self.progress.lock().pending_families = Some(families);
+    }
+
+    /// Exclude writes through a proposed flush cut, or all writes to a
+    /// retiring family, without holding a lock across provider calls.
+    pub fn pin_family(&self, family: u32, through: u64) -> MidgeResult<FamilyPin<'_>> {
         self.check()?;
         let mut progress = self
             .progress
@@ -131,11 +139,11 @@ impl CacheAuthority {
             .ok_or_else(|| MidgeError::Busy("private cache has a write in progress".into()))?;
         if progress.buffered || progress.preparing.is_some() {
             return Err(MidgeError::Busy(
-                "finish the private cache barrier before flushing".into(),
+                "finish the private cache barrier before changing the family".into(),
             ));
         }
         progress.preparing = Some((family, through));
-        Ok(FlushPin {
+        Ok(FamilyPin {
             progress: &self.progress,
         })
     }

@@ -459,18 +459,27 @@ impl Writer<'_> {
             .store
             .edit_memory
             .reserve(name.len(), "FORMAT 11 family name")?;
-        self.edit_catalog(publication, deadline, |catalog| catalog.create(name))
+        self.edit_families(publication, deadline, |catalog| catalog.create(name))
     }
 
     /// # Errors
-    /// Refuses an unknown family or an unconfirmed retirement.
+    /// Refuses an unknown family, unpublished private writes or an unconfirmed retirement.
     pub fn drop_family(
         &mut self,
         id: u32,
         publication: Identity,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
-        self.edit_catalog(publication, deadline, |catalog| catalog.drop_family(id))
+        self.check()?;
+        let cache = self.cache.clone();
+        let _pin = cache
+            .as_ref()
+            .map(|cache| cache.pin_family(id, u64::MAX))
+            .transpose()?;
+        if let Some(cache) = &cache {
+            self.check_private_drop(cache, id, deadline)?;
+        }
+        self.edit_families(publication, deadline, |catalog| catalog.drop_family(id))
     }
 
     /// Extend the shared reservation before allocating any ID in the new range.

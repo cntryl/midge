@@ -6,7 +6,7 @@ use super::{
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
-    cache_authority::CacheGrant,
+    cache_authority::{CacheAuthority, CacheGrant},
     digest,
     local::{self, CacheJournal},
     wal::Transaction,
@@ -41,6 +41,53 @@ impl super::Control {
 }
 
 impl Writer<'_> {
+    // Prepare and charge the private admission view before publishing any
+    // remote object. Only a confirmed control replacement can install it.
+    pub(super) fn edit_families<T>(
+        &mut self,
+        publication: Identity,
+        deadline: &OperationDeadline,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let cache = self.cache.clone();
+        let memory = &self.store.edit_memory;
+        let (value, families) = self.edit_catalog(publication, deadline, |catalog| {
+            let value = edit(catalog)?;
+            let families = cache
+                .as_ref()
+                .map(|_| catalog.cache_families(publication, memory))
+                .transpose()?;
+            Ok((value, families))
+        })?;
+        if let (Some(cache), Some(families)) = (cache, families) {
+            cache.install_families(families);
+        }
+        Ok(value)
+    }
+
+    // A single unpublished family can strand all other writes sharing
+    // its segment. The caller pins admission to this family until the
+    // remote decision and private catalog update are complete.
+    pub(super) fn check_private_drop(
+        &self,
+        cache: &CacheAuthority,
+        family: u32,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let fs = cache.fs.as_ref();
+        let root = local::read(fs, self.selected.database)?;
+        let io = BlockingCloud::new(&self.store.cloud, deadline);
+        validate_cache(&io, &root, &self.selected)?;
+        crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, _| {
+            if txn.family == family {
+                return Err(MidgeError::Busy(
+                    "publish the private WAL before dropping its family".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// Bind one private cache to this writer's confirmed reservation.
     ///
     /// # Errors
@@ -68,7 +115,7 @@ impl Writer<'_> {
             .checked_add(1)
             .filter(|id| *id <= self.selected.segment_limit)
             .ok_or_else(|| MidgeError::Busy("reserve a private segment first".into()))?;
-        let authority = Arc::new(crate::selection::cache_authority::CacheAuthority::new(
+        let authority = Arc::new(CacheAuthority::new(
             fs.clone(),
             self.store.clock.clone(),
             self.current.epoch,
@@ -80,6 +127,7 @@ impl Writer<'_> {
             local::CacheReservation {
                 remote: &self.selected,
                 catalog: &self.catalog,
+                memory: &self.store.edit_memory,
                 previous: self.tip,
                 segment,
                 sequence_floor: self.sequence_floor,

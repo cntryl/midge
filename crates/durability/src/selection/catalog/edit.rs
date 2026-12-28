@@ -16,8 +16,13 @@ fn tree_bytes<T>(count: usize) -> usize {
 }
 
 impl Catalog {
-    pub(in crate::selection) fn edit_slots(&self) -> usize {
+    pub(super) fn family_slots(&self) -> usize {
         let families = self.live.next_family as usize;
+        tree_bytes::<(u32, String, u64, &str)>(families)
+            .saturating_add(tree_bytes::<(u32, u64)>(families))
+    }
+
+    pub(in crate::selection) fn edit_slots(&self) -> usize {
         let mut tables = self
             .live
             .tables
@@ -30,8 +35,7 @@ impl Catalog {
         }
         // Account for the candidate maps, intent vectors and the temporary
         // uniqueness sets used to validate names, inputs and outputs.
-        tree_bytes::<(u32, String, u64, &str)>(families)
-            .saturating_add(tree_bytes::<(u32, u64)>(families))
+        self.family_slots()
             .saturating_add(tree_bytes::<(Identity, Proposal, u32)>(
                 self.intents.pending.len(),
             ))
