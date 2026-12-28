@@ -1,13 +1,13 @@
 //! Local startup claims exactly one verified history. An old or damaged
 //! database must fail before the lease store creates any lock files.
 use super::{
-    invalid, read, Fs, FsLeaderStore, Genesis, Identity, Journal, MidgeError, MidgeResult,
-    Namespace, Restart, Selector,
+    invalid, read, Fs, FsLeaderStore, Genesis, Identity, Journal, LocalClaim, MidgeError,
+    MidgeResult, Namespace, Restart, Selector,
 };
-use crate::lease::{LeaderStore, LeaseClock, LeaseError};
+use crate::lease::{FileSystemLease, LeaseClock, LeaseError, LeaseGuard, PrimaryLease};
 use crate::selection::{namespace::Roles, RecoveredWal};
 use crate::wal::sequence::RESERVATION_BLOCK;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, DeadlineScope};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const SEGMENTS: u64 = 1024;
@@ -16,14 +16,71 @@ fn identity() -> Identity {
     *uuid::Uuid::new_v4().as_bytes()
 }
 
-/// Claim a new empty directory or reopen a complete local FORMAT 11 store.
-/// Return the verified pre-claim rows unless prepared edits advance the
-/// catalog, in which case replay against the resulting selection. The
-/// caller owns this lease until its workers have drained.
+/// The lease and journal share the same filesystem, holder and epoch.
+/// The engine renews the lease and holds the guard until its workers drain.
+pub struct LeasedJournal {
+    pub owner: Identity,
+    pub journal: Journal,
+    pub recovered: RecoveredWal,
+    pub lease: Arc<FileSystemLease>,
+    pub guard: LeaseGuard,
+}
+
+pub struct LeaseOptions {
+    pub ttl: Duration,
+    pub clock_skew_tolerance: Duration,
+    pub clock: LeaseClock,
+    pub storage_io_timeout: Duration,
+}
+
+/// Acquire one checked writer lease for the exact history verified at open.
+/// Failed acquisition cannot reserve a segment or replace the selection.
 ///
 /// # Errors
-/// Refuses incompatible namespaces, incomplete initialization, damaged
-/// history, budget failures and a selection change during admission.
+/// Refuses live owners, stale recovery, invalid stores and expired leases.
+pub fn open_leased(
+    fs: Arc<dyn Fs>,
+    memory: &ResourceBudget,
+    options: LeaseOptions,
+    scope: Option<&DeadlineScope>,
+) -> MidgeResult<LeasedJournal> {
+    if let Some(scope) = scope {
+        scope.check("local selection admission")?;
+    }
+    let admitted = Admission::prepare(fs.as_ref(), memory)?;
+    let owner = identity();
+    let mut lease = FileSystemLease::with_root_and_timeout(
+        fs.clone(),
+        options.ttl,
+        options.clock_skew_tolerance,
+        options.clock,
+        options.storage_io_timeout,
+    );
+    lease.configure_handoff(hex::encode(owner), None)?;
+    let lease = Arc::new(lease);
+    let guard = lease
+        .clone()
+        .acquire_checked(admitted.floor(), scope, || admitted.recheck(fs.as_ref()))?;
+    if let Some(scope) = scope {
+        scope.check("local journal activation")?;
+    }
+    let epoch = lease.epoch();
+    let (journal, recovered) = admitted.activate(fs, lease.store(), owner, epoch, memory)?;
+    lease.lease_validity().remaining(epoch)?;
+    Ok(LeasedJournal {
+        owner,
+        journal,
+        recovered,
+        lease,
+        guard,
+    })
+}
+
+/// Low-level takeover for deterministic journal fixtures without a heartbeat.
+///
+/// # Errors
+/// Refuses an invalid history, empty owner or changes during recovery.
+#[cfg(any(test, feature = "internal-testing"))]
 pub fn open(
     fs: Arc<dyn Fs>,
     owner: Identity,
@@ -38,59 +95,117 @@ pub fn open(
         LeaseClock::default(),
         timeout,
     ));
-    let Some(namespace) = Namespace::read_local(fs.as_ref())? else {
-        return initialize(fs, &lease, owner, memory);
-    };
-    let database = namespace.local_database()?;
-    let recovered = super::recover_memtables(fs.as_ref(), database, memory)?;
-    let root = &recovered.root;
-    let sequence_limit = root
-        .sequence_limit
-        .checked_add(RESERVATION_BLOCK)
-        .ok_or_else(|| invalid("sequence reservation exhausted"))?;
-    let segment_limit = root
-        .segment_limit
-        .checked_add(SEGMENTS)
-        .ok_or_else(|| invalid("segment reservation exhausted"))?;
+    let admitted = Admission::prepare(fs.as_ref(), memory)?;
     let holder = hex::encode(owner);
     let granted = lease
         .acquire_leadership_after_validation_and_publish(
             &holder,
-            |_| {
-                if Namespace::read_local(fs.as_ref())
-                    .map_err(|e| LeaseError::Indeterminate(e.to_string()))?
-                    != Some(namespace)
-                    || read(fs.as_ref(), database)
-                        .map_err(|e| LeaseError::Indeterminate(e.to_string()))?
-                        != *root
-                {
-                    return Err(LeaseError::AcquisitionFailed(
-                        "selection changed during recovery".into(),
-                    ));
-                }
-                Ok(())
-            },
+            |_| admitted.recheck(fs.as_ref()),
             |_| Ok(()),
-            root.epoch,
+            admitted.floor(),
         )
         .map_err(MidgeError::from)?;
-    let restart = Restart {
-        owner,
-        epoch: granted.epoch,
-        reservation: identity(),
-        publication: identity(),
-        sequence_limit,
-        segment_limit,
-    };
-    Selector::open(fs, lease.clone(), database)
-        .and_then(|selector| Journal::resume_selected(selector, restart, root))
-        .and_then(|journal| reconcile(journal, recovered, memory))
+    admitted
+        .activate(fs, lease.clone(), owner, granted.epoch, memory)
         .inspect_err(|_| {
             let _ = lease.release_if_owner(&holder, granted.epoch);
         })
 }
 
-pub(super) fn reconcile(
+enum Admission {
+    Create(LocalClaim),
+    Resume {
+        namespace: Namespace,
+        recovered: Box<RecoveredWal>,
+        sequence_limit: u64,
+        segment_limit: u64,
+    },
+}
+
+impl Admission {
+    fn prepare(fs: &dyn Fs, memory: &ResourceBudget) -> MidgeResult<Self> {
+        let Some(namespace) = Namespace::read_local(fs)? else {
+            let claim = Namespace::new(identity(), identity(), Roles::ALL)?.claim_local(fs)?;
+            return Ok(Self::Create(claim));
+        };
+        let recovered = super::recover_memtables(fs, namespace.local_database()?, memory)?;
+        let root = &recovered.root;
+        Ok(Self::Resume {
+            namespace,
+            sequence_limit: root
+                .sequence_limit
+                .checked_add(RESERVATION_BLOCK)
+                .ok_or_else(|| invalid("sequence reservation exhausted"))?,
+            segment_limit: root
+                .segment_limit
+                .checked_add(SEGMENTS)
+                .ok_or_else(|| invalid("segment reservation exhausted"))?,
+            recovered: Box::new(recovered),
+        })
+    }
+
+    fn floor(&self) -> u64 {
+        match self {
+            Self::Create(_) => 0,
+            Self::Resume { recovered, .. } => recovered.root.epoch,
+        }
+    }
+
+    fn recheck(&self, fs: &dyn Fs) -> Result<(), LeaseError> {
+        let uncertain = |e: MidgeError| LeaseError::Indeterminate(e.to_string());
+        let namespace = Namespace::read_local(fs).map_err(uncertain)?;
+        let same = match self {
+            Self::Create(claim) => namespace == Some(claim.namespace()),
+            Self::Resume {
+                namespace: expected,
+                recovered,
+                ..
+            } => {
+                namespace == Some(*expected)
+                    && read(fs, recovered.root.database).map_err(uncertain)? == recovered.root
+            }
+        };
+        if !same {
+            return Err(LeaseError::AcquisitionFailed(
+                "selection changed during recovery".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn activate(
+        self,
+        fs: Arc<dyn Fs>,
+        lease: Arc<FsLeaderStore>,
+        owner: Identity,
+        epoch: u64,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<(Journal, RecoveredWal)> {
+        match self {
+            Self::Create(claim) => initialize(fs, lease, claim, owner, epoch, memory),
+            Self::Resume {
+                recovered,
+                sequence_limit,
+                segment_limit,
+                ..
+            } => {
+                let restart = Restart {
+                    owner,
+                    epoch,
+                    reservation: identity(),
+                    publication: identity(),
+                    sequence_limit,
+                    segment_limit,
+                };
+                let selector = Selector::open(fs, lease, recovered.root.database)?;
+                let journal = Journal::resume_selected(selector, restart, &recovered.root)?;
+                reconcile(journal, *recovered, memory)
+            }
+        }
+    }
+}
+
+fn reconcile(
     mut journal: Journal,
     recovered: RecoveredWal,
     memory: &ResourceBudget,
@@ -123,28 +238,21 @@ pub(super) fn reconcile(
 
 fn initialize(
     fs: Arc<dyn Fs>,
-    lease: &Arc<FsLeaderStore>,
+    lease: Arc<FsLeaderStore>,
+    claim: LocalClaim,
     owner: Identity,
+    epoch: u64,
     memory: &ResourceBudget,
 ) -> MidgeResult<(Journal, RecoveredWal)> {
-    let database = identity();
-    let claim = Namespace::new(database, identity(), Roles::ALL)?.claim_local(fs.as_ref())?;
-    let holder = hex::encode(owner);
-    let epoch = lease
-        .acquire_leadership(&holder)
-        .map_err(MidgeError::from)?
-        .epoch;
     let genesis = Genesis {
-        database,
+        database: claim.namespace().local_database()?,
         owner,
         epoch,
         publication: identity(),
         sequence_limit: RESERVATION_BLOCK,
         segment_limit: SEGMENTS,
     };
-    let mut journal = Journal::initialize(fs, lease.clone(), claim, genesis).inspect_err(|_| {
-        let _ = lease.release_if_owner(&holder, epoch);
-    })?;
+    let mut journal = Journal::initialize(fs, lease, claim, genesis)?;
     journal.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
     let recovered = RecoveredWal {
         root: journal.selector.selected.clone(),

@@ -27,7 +27,9 @@ pub use journal::{
     LocalSelection,
 };
 pub(super) use journal::{CacheHandle, CacheReservation};
+#[cfg(any(test, feature = "internal-testing"))]
 pub use open::open;
+pub use open::{open_leased, LeaseOptions, LeasedJournal};
 pub use tables::TableFactory;
 
 const FORMAT: &str = "FORMAT";

@@ -8,10 +8,27 @@ use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_durability::selection::{local, RecoveredWal};
 use cntryl_midge_durability::RecoveryPolicy;
 
+#[cfg(test)]
 impl TryFrom<LocalStartup<'_>> for RuntimeState {
     type Error = MidgeError;
 
     fn try_from(startup: LocalStartup<'_>) -> MidgeResult<Self> {
+        let (journal, replay) = local::open(
+            startup.fs.clone(),
+            startup.owner,
+            startup.memory,
+            startup.timeout,
+        )?;
+        Self::try_from((startup, journal, replay))
+    }
+}
+
+impl TryFrom<(LocalStartup<'_>, local::Journal, RecoveredWal)> for RuntimeState {
+    type Error = MidgeError;
+
+    fn try_from(
+        (startup, journal, replay): (LocalStartup<'_>, local::Journal, RecoveredWal),
+    ) -> MidgeResult<Self> {
         let LocalStartup {
             db_path,
             fs,
@@ -19,9 +36,11 @@ impl TryFrom<LocalStartup<'_>> for RuntimeState {
             memory,
             timeout,
         } = startup;
-        let (journal, replay) = local::open(fs.clone(), owner, memory, timeout)?;
         let mut wal = WalState::try_from((journal, memory.clone()))?;
         let selected = Arc::new(wal.local_catalog()?.selected(timeout)?);
+        if selected.root().owner != owner || !selected.belongs_to(&fs) {
+            return Err(MidgeError::Fenced("foreign local journal".into()));
+        }
         let epoch = selected.root().epoch;
         let recovered = local_recovery(&selected, replay)?;
         wal.frontiers =

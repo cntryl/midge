@@ -222,10 +222,17 @@ impl FileSystemLease {
         Arc::clone(&self.validity)
     }
 
-    fn acquire_in_scope(
+    pub(crate) fn store(&self) -> Arc<FsLeaderStore> {
+        self.leader_store.clone()
+    }
+
+    /// Validate the admitted storage generation under the same effect lock
+    /// as the takeover check, before writing a new leader record.
+    pub(crate) fn acquire_checked(
         self: Arc<Self>,
         minimum_epoch: u64,
         scope: Option<&cntryl_midge_core::common::DeadlineScope>,
+        validate_storage: impl FnOnce() -> Result<(), LeaseError>,
     ) -> Result<LeaseGuard, LeaseError> {
         if let Some(scope) = scope {
             scope
@@ -298,7 +305,7 @@ impl FileSystemLease {
                     .min(self.ttl.saturating_sub(age)),
             )?
         } else {
-            self.acquire_record(minimum_epoch, scope)?
+            self.acquire_record(minimum_epoch, scope, validate_storage)?
         };
 
         let epoch = record.epoch;
@@ -328,13 +335,18 @@ impl FileSystemLease {
         &self,
         minimum_epoch: u64,
         scope: Option<&cntryl_midge_core::common::DeadlineScope>,
+        validate_storage: impl FnOnce() -> Result<(), LeaseError>,
     ) -> Result<LeaderRecord, LeaseError> {
+        let check = |existing: Option<&LeaderRecord>| {
+            self.validate_takeover_record(existing, true)?;
+            validate_storage()
+        };
         let Some(scope) = scope else {
             return self
                 .leader_store
                 .acquire_leadership_after_validation_and_publish(
                     &self.holder_id,
-                    |existing| self.validate_takeover_record(existing, true),
+                    check,
                     |_| Ok(()),
                     minimum_epoch,
                 )
@@ -350,7 +362,7 @@ impl FileSystemLease {
                     &self.holder_id,
                     minimum_epoch,
                     &mut acquisition,
-                    |existing| self.validate_takeover_record(existing, true),
+                    check,
                 );
             acquisition.finish(result)
         };
@@ -419,7 +431,7 @@ impl PrimaryLease for FileSystemLease {
         self: Arc<Self>,
         minimum_epoch: u64,
     ) -> Result<LeaseGuard, LeaseError> {
-        self.acquire_in_scope(minimum_epoch, None)
+        self.acquire_checked(minimum_epoch, None, || Ok(()))
     }
 
     fn try_acquire_with_minimum_epoch_within(
@@ -427,7 +439,7 @@ impl PrimaryLease for FileSystemLease {
         minimum_epoch: u64,
         scope: &cntryl_midge_core::common::DeadlineScope,
     ) -> Result<LeaseGuard, LeaseError> {
-        self.acquire_in_scope(minimum_epoch, Some(scope))
+        self.acquire_checked(minimum_epoch, Some(scope), || Ok(()))
     }
 
     fn renew(&self) -> Result<(), LeaseError> {

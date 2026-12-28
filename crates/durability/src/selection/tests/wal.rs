@@ -581,9 +581,53 @@ fn should_open_a_new_local_writer_only_after_recovering_the_selected_cut() {
     assert_eq!(rows, [2, next + 1]);
 }
 
+fn lease_options() -> local::LeaseOptions {
+    local::LeaseOptions {
+        ttl: std::time::Duration::from_secs(30),
+        clock_skew_tolerance: std::time::Duration::from_secs(1),
+        clock: LeaseClock::default(),
+        storage_io_timeout: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    }
+}
+
+#[test]
+fn should_keep_the_same_writer_until_the_verified_local_lease_is_released() {
+    use crate::lease::PrimaryLease;
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeError};
+
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let open = || local::open_leased(Arc::new(device.fs()), &memory, lease_options(), None);
+    let mut live = open().unwrap();
+    let original = live.recovered.root.clone();
+    let before = device.files();
+
+    // Act
+    let rejected = open();
+    let after = device.files();
+    live.lease.renew().unwrap();
+    live.journal.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let synced = live.journal.sync_group([9; 16]).unwrap().clone();
+    drop(live);
+    let next = open().unwrap();
+    let selected = local::read(&device.fs(), original.database).unwrap();
+
+    // Assert
+    assert!(matches!(rejected, Err(MidgeError::LeaseHeld(_))));
+    assert_eq!(before, after);
+    assert_eq!(synced.owner, original.owner);
+    assert_eq!(synced.epoch, original.epoch);
+    assert_eq!(next.recovered.through, 3);
+    assert!(selected.epoch > synced.epoch);
+    assert_eq!(next.lease.epoch(), selected.epoch);
+    assert_eq!(next.lease.holder_id(), hex::encode(selected.owner));
+    assert_ne!(selected.owner, synced.owner);
+}
+
 #[test]
 fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
-    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use std::collections::BTreeMap;
 
     // Arrange
@@ -605,12 +649,7 @@ fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
     for files in [old, mixed, unmarked, damaged] {
         let device = CrashDevice::with_files(&files);
         let names = device.names_ever();
-        let result = local::open(
-            Arc::new(device.fs()),
-            [11; 16],
-            &memory,
-            DEFAULT_STORAGE_IO_TIMEOUT,
-        );
+        let result = local::open_leased(Arc::new(device.fs()), &memory, lease_options(), None);
 
         // Assert
         assert!(result.is_err());
