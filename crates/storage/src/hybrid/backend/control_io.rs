@@ -153,11 +153,8 @@ impl HybridStorage {
         let (memory, timeout, tx, rx, request, body) = (|| -> MidgeResult<_> {
             let precondition = match expected {
                 Some(metadata) => {
-                    crate::conditional_object_identity(
-                        &metadata.etag,
-                        metadata.generation.as_deref(),
-                    )
-                    .ok_or_else(|| {
+                    crate::conditional_object_identity(&metadata.etag, metadata.gcs_generation())
+                        .ok_or_else(|| {
                         MidgeError::Corruption("control CAS has no pinned identity".into())
                     })?;
                     crate::StoragePrecondition::IfMatch(metadata.clone())

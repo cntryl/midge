@@ -448,7 +448,7 @@ impl HybridStorage {
         Self::deadline_timeout(key, "remote CAS", self.callback_timeout, deadline)
             .map_err(RemoteCasFailure::not_committed)?;
         let precondition = if let Some(expected) = expected {
-            crate::conditional_object_identity(&expected.etag, expected.generation.as_deref())
+            crate::conditional_object_identity(&expected.etag, expected.gcs_generation())
                 .ok_or_else(|| {
                     RemoteCasFailure::not_committed(cntryl_midge_core::MidgeError::InvalidArgument(
                         format!("remote CAS for '{key}' requires a non-empty identity token"),
@@ -612,7 +612,7 @@ impl HybridStorage {
         let prepared = targets
             .into_iter()
             .map(|(request_id, key, metadata)| {
-                crate::conditional_object_identity(&metadata.etag, metadata.generation.as_deref())
+                crate::conditional_object_identity(&metadata.etag, metadata.gcs_generation())
                     .ok_or_else(|| {
                         crate::StorageError::protocol(format!(
                     "cannot conditionally delete remote object '{key}' without an identity token"))
@@ -900,12 +900,13 @@ impl HybridStorage {
         metadata: &StorageObjectMetadata,
         deadline: &OperationDeadline,
     ) -> cntryl_midge_core::MidgeResult<()> {
-        crate::conditional_object_identity(&metadata.etag, metadata.generation.as_deref())
-            .ok_or_else(|| {
+        crate::conditional_object_identity(&metadata.etag, metadata.gcs_generation()).ok_or_else(
+            || {
                 cntryl_midge_core::MidgeError::Internal(format!(
                     "cannot conditionally delete remote object '{key}' without an identity token"
                 ))
-            })?;
+            },
+        )?;
         let cloud = Arc::clone(self.cloud_backend_for_key(key));
         let target_key = key.to_string();
         let timeout = Self::deadline_timeout(

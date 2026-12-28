@@ -11,16 +11,13 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Version {
-    generation: String,
+    generation: cntryl_midge_storage::ObjectGeneration,
     etag: String,
 }
 
 impl Version {
     pub(super) fn valid(&self) -> bool {
-        self.generation.len() <= 1024
-            && self.etag.len() <= 1024
-            && !self.generation.is_empty()
-            && self.generation.trim() == self.generation
+        self.generation.is_immutable() && self.etag.len() <= 1024
     }
 
     fn from_head(head: &ObjectMetadata) -> MidgeResult<Self> {

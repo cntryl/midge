@@ -1298,7 +1298,7 @@ fn missing_authority_sentinel_error() -> LeaseError {
 fn mutation_precondition_headers(metadata: &ObjectMetadata) -> Option<Vec<(String, String)>> {
     cntryl_midge_storage::cloud::object_match_precondition_headers(
         &metadata.etag,
-        metadata.generation.as_deref(),
+        metadata.gcs_generation(),
     )
 }
 

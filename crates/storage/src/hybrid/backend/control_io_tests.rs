@@ -49,7 +49,7 @@ impl crate::cloud::CloudReadCapability for InterruptedRange {
                 ));
                 let headers = crate::cloud::object_match_precondition_headers(
                     &expected.etag,
-                    expected.generation.as_deref(),
+                    expected.gcs_generation(),
                 )
                 .expect("range identity also conditions replacement");
                 let (tx, rx) = mpsc::channel();

@@ -101,7 +101,7 @@ fn providers() -> Vec<Provider> {
     let generation_identity = StorageObjectMetadata {
         size: 100,
         etag: "v1".into(),
-        generation: Some("7".into()),
+        generation: Some(crate::ObjectGeneration::Gcs("7".into())),
     };
     let xml = |body: &str| (200, "application/xml".to_string(), body.to_string());
     let json = |body: &str| (200, "application/json".to_string(), body.to_string());
@@ -389,8 +389,8 @@ fn should_accept_exact_range_response_on_every_provider() {
             ("Content-Range".to_string(), "bytes 0-4/100".to_string()),
             ("ETag".to_string(), "v1".to_string()),
         ];
-        if let Some(generation) = &provider.identity.generation {
-            headers.push(("x-goog-generation".to_string(), generation.clone()));
+        if let Some(generation) = provider.identity.gcs_generation() {
+            headers.push(("x-goog-generation".to_string(), generation.to_owned()));
         }
         (206, headers, "01234".to_string())
     };
@@ -431,8 +431,8 @@ fn should_report_protocol_error_when_range_response_names_another_slice_on_every
             ("Content-Range".to_string(), "bytes 10-14/100".to_string()),
             ("ETag".to_string(), "v1".to_string()),
         ];
-        if let Some(generation) = &provider.identity.generation {
-            headers.push(("x-goog-generation".to_string(), generation.clone()));
+        if let Some(generation) = provider.identity.gcs_generation() {
+            headers.push(("x-goog-generation".to_string(), generation.to_owned()));
         }
         (206, headers, "01234".to_string())
     };

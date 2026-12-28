@@ -21,7 +21,7 @@ struct Selected {
     digest: Fingerprint,
     length: u64,
     etag: String,
-    generation: Option<String>,
+    generation: Option<cntryl_midge_storage::ObjectGeneration>,
 }
 
 impl Selected {
@@ -33,7 +33,7 @@ impl Selected {
         if self.length == 0
             || self.length > MAX_ROOT_BYTES as u64
             || self.etag.len() > 1024
-            || self.generation.as_ref().is_some_and(|s| s.len() > 1024)
+            || self.generation.as_ref().is_some_and(|s| !s.is_immutable())
         {
             return Err(invalid("remote root reference"));
         }

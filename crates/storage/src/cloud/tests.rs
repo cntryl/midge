@@ -42,7 +42,7 @@ fn should_fail_closed_when_mock_cannot_match_generation_precondition() {
         crate::StorageObjectMetadata {
             size: 3,
             etag: "ignored-when-generation-is-present".into(),
-            generation: Some("42".into()),
+            generation: Some(crate::ObjectGeneration::Gcs("42".into())),
         },
     ));
 
@@ -660,11 +660,9 @@ fn should_reject_stale_proof_mutations_when_same_length_replacement_follows_get(
     let proof = blocking_cloud_object_proof(&storage, "object")
         .unwrap()
         .unwrap();
-    let headers = object_match_precondition_headers(
-        &proof.metadata.etag,
-        proof.metadata.generation.as_deref(),
-    )
-    .unwrap();
+    let headers =
+        object_match_precondition_headers(&proof.metadata.etag, proof.metadata.gcs_generation())
+            .unwrap();
 
     // Act
     let (tx, rx) = mpsc::channel();
@@ -704,7 +702,7 @@ fn should_reject_proof_when_response_has_missing_identity_or_incorrect_length() 
         StorageObjectMetadata {
             size: 3,
             etag: String::new(),
-            generation: Some(" ".to_string()),
+            generation: Some(crate::ObjectGeneration::Gcs(" ".to_string())),
         },
         StorageObjectMetadata {
             size: 2,

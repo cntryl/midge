@@ -369,7 +369,7 @@ fn run_provider_contract_body(label: &str, provider: &CloudProviderConfig) {
     );
     let conditional_headers = crate::cloud::object_match_precondition_headers(
         &conditional_head.etag,
-        conditional_head.generation.as_deref(),
+        conditional_head.gcs_generation(),
     )
     .expect("provider HEAD should provide a conditional identity token");
     put(
@@ -437,7 +437,7 @@ fn verify_metadata_proof_conditions(
     assert_eq!(original_proof.bytes, b"updated");
     let stale_headers = crate::cloud::object_match_precondition_headers(
         &original_proof.metadata.etag,
-        original_proof.metadata.generation.as_deref(),
+        original_proof.metadata.gcs_generation(),
     )
     .expect("GET identity supports conditions");
     put(backend, conditional_key, b"changed".to_vec(), vec![]).expect("same-length replacement");
@@ -523,7 +523,7 @@ fn should_join_azure_canonical_headers_directly_to_resource() {
 /// Precondition headers naming the current version of `key`.
 fn conditional_head_headers(backend: &CloudStorage, key: &str) -> Vec<(String, String)> {
     let metadata = head(backend, key).expect("HEAD for a conditional identity");
-    crate::cloud::object_match_precondition_headers(&metadata.etag, metadata.generation.as_deref())
+    crate::cloud::object_match_precondition_headers(&metadata.etag, metadata.gcs_generation())
         .expect("provider HEAD should provide a conditional identity token")
 }
 

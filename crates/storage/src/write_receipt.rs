@@ -22,7 +22,7 @@ impl StorageWriteReceipt {
         self.metadata.size == size
             && super::conditional_object_identity(
                 &self.metadata.etag,
-                self.metadata.generation.as_deref(),
+                self.metadata.gcs_generation(),
             )
             .is_some()
             && self.content_crc32c == checksum

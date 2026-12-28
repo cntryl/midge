@@ -153,12 +153,40 @@ mod backend_contract_tests;
 // Implementations MUST NOT modify memtables directly, only send StorageEvent.
 // Implement only coordination logic here; WAL ordering logic stays in WalActor.
 
+/// Provider-issued object identity. Only GCS accepts its generation as the
+/// mutation condition. S3 and Azure require a separate `If-Match` condition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ObjectGeneration {
+    Gcs(String),
+    S3(String),
+    Azure(String),
+}
+
+impl ObjectGeneration {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Gcs(value) | Self::S3(value) | Self::Azure(value) => value,
+        }
+    }
+
+    #[must_use]
+    pub fn is_immutable(&self) -> bool {
+        let id = self.id();
+        !id.is_empty()
+            && id.len() <= 1024
+            && id.bytes().all(|byte| byte.is_ascii_graphic())
+            && !id.eq_ignore_ascii_case("null")
+            && (!matches!(self, Self::Gcs(_)) || id.parse::<u64>().is_ok_and(|v| v > 0))
+    }
+}
+
 /// Basic object metadata used to revalidate cached cloud object proofs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageObjectMetadata {
     pub size: u64,
     pub etag: String,
-    pub generation: Option<String>,
+    pub generation: Option<ObjectGeneration>,
 }
 
 /// A mutation condition interpreted by the storage adapter, never by callers
@@ -182,7 +210,7 @@ impl StoragePrecondition {
             Self::IfAbsent => Ok(vec![("If-None-Match".into(), "*".into())]),
             Self::IfMatch(metadata) => {
                 let (name, value) =
-                    conditional_object_identity(&metadata.etag, metadata.generation.as_deref())
+                    conditional_object_identity(&metadata.etag, metadata.gcs_generation())
                         .ok_or_else(|| {
                             StorageError::precondition_failed("object identity is missing")
                         })?;
@@ -254,6 +282,15 @@ impl StorageRequest {
 }
 
 impl StorageObjectMetadata {
+    /// Only a GCS generation can be sent as `x-goog-if-generation-match`.
+    #[must_use]
+    pub fn gcs_generation(&self) -> Option<&str> {
+        match &self.generation {
+            Some(ObjectGeneration::Gcs(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Metadata for a provider that reports no object generation.
     #[must_use]
     pub fn new(size: u64, etag: String) -> Self {
@@ -271,7 +308,7 @@ impl StorageObjectMetadata {
         Self {
             size,
             etag,
-            generation: Some(generation.into()),
+            generation: Some(ObjectGeneration::Gcs(generation.into())),
         }
     }
 }
@@ -312,10 +349,11 @@ pub(crate) fn conditional_object_identity<'a>(
 impl StorageObjectMetadata {
     #[must_use]
     pub fn same_version(&self, other: &Self) -> bool {
-        let identity = conditional_object_identity(&self.etag, self.generation.as_deref());
+        let identity = conditional_object_identity(&self.etag, self.gcs_generation());
         self.size == other.size
+            && self.generation == other.generation
             && identity.is_some()
-            && identity == conditional_object_identity(&other.etag, other.generation.as_deref())
+            && identity == conditional_object_identity(&other.etag, other.gcs_generation())
     }
 
     #[must_use]
@@ -768,19 +806,42 @@ mod identity_tests {
     use super::StorageObjectMetadata;
 
     #[test]
+    fn should_keep_version_evidence_separate_from_conditional_mutation_headers() {
+        for generation in [
+            crate::ObjectGeneration::S3("version-1".into()),
+            crate::ObjectGeneration::Azure("2026-06-01T17:01:05.0000000Z".into()),
+        ] {
+            // Arrange
+            let mut metadata = StorageObjectMetadata::new(4, "tag".into());
+            metadata.generation = Some(generation);
+            let no_version = StorageObjectMetadata::new(4, "tag".into());
+
+            // Act
+            let same_version = metadata.same_version(&no_version);
+            let condition = crate::StoragePrecondition::IfMatch(metadata)
+                .headers()
+                .unwrap();
+
+            // Assert
+            assert!(!same_version);
+            assert_eq!(condition, [("If-Match".into(), "tag".into())]);
+        }
+    }
+
+    #[test]
     fn should_match_generation_when_media_and_metadata_etags_differ() {
         // Arrange
         let head = StorageObjectMetadata {
             size: 3,
             etag: "json-etag".to_string(),
-            generation: Some("42".to_string()),
+            generation: Some(crate::ObjectGeneration::Gcs("42".to_string())),
         };
         let mut get = head.clone();
         get.etag = "media-etag".to_string();
 
         // Act
         let same = head.same_version(&get);
-        get.generation = Some("43".to_string());
+        get.generation = Some(crate::ObjectGeneration::Gcs("43".to_string()));
         let replaced = head.same_version(&get);
         get.generation = None;
         let missing_generation = head.same_version(&get);

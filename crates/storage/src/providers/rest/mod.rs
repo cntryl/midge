@@ -363,11 +363,9 @@ pub(super) fn conditional_range_preconditions(
     range: &std::ops::Range<u64>,
     expected: &crate::StorageObjectMetadata,
 ) -> Result<Vec<(String, String)>, CloudError> {
-    let conditions = crate::cloud::object_match_precondition_headers(
-        &expected.etag,
-        expected.generation.as_deref(),
-    )
-    .ok_or_else(|| CloudError::Protocol("range request lacks object identity".into()))?;
+    let conditions =
+        crate::cloud::object_match_precondition_headers(&expected.etag, expected.gcs_generation())
+            .ok_or_else(|| CloudError::Protocol("range request lacks object identity".into()))?;
     if range.start >= range.end || range.end > expected.size {
         return Err(CloudError::Protocol("invalid object byte range".into()));
     }
@@ -404,8 +402,9 @@ pub(super) fn conditional_range_request(
 pub(super) fn object_metadata_from_response(
     response: &CloudResponse,
     known_size: Option<u64>,
-    provider: &str,
+    version: crate::cloud::range::VersionHeader,
 ) -> CloudOutcome<ObjectMetadata> {
+    let provider = version.provider;
     let size = match known_size {
         Some(_) => crate::cloud::executor::validate_get_response_length(response)?,
         None => response
@@ -434,7 +433,11 @@ pub(super) fn object_metadata_from_response(
         .ok_or_else(|| {
             CloudError::Protocol(format!("{provider} metadata response is missing ETag"))
         })?;
-    Ok(ObjectMetadata::new(size, etag.to_string()))
+    Ok(ObjectMetadata {
+        size,
+        etag: etag.to_owned(),
+        generation: version.read(response)?,
+    })
 }
 
 #[cfg(test)]

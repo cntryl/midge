@@ -1080,7 +1080,7 @@ impl AzureBackend {
                         object_metadata_from_response(
                             &resp,
                             Some(u64::try_from(resp.body.len()).unwrap_or(u64::MAX)),
-                            "Azure",
+                            crate::cloud::range::VersionHeader::AZURE,
                         )
                         .map(|metadata| (resp.body, metadata))
                     },
@@ -1210,8 +1210,14 @@ impl crate::cloud::CloudReadCapability for AzureBackend {
                 result,
                 |status| status == 206,
                 |resp| {
-                    crate::cloud::range::validate_range_response(&resp, start, end, &expected)
-                        .map(|()| resp.body)
+                    crate::cloud::range::validate_range_response(
+                        crate::cloud::range::VersionHeader::AZURE,
+                        &resp,
+                        start,
+                        end,
+                        &expected,
+                    )
+                    .map(|()| resp.body)
                 },
                 |resp| azure_response_error(resp, "AZURE conditional RANGE", true),
             );
@@ -1420,7 +1426,11 @@ fn azure_write_receipt(
         return Ok(None);
     };
     Ok(Some(crate::StorageWriteReceipt {
-        metadata: crate::StorageObjectMetadata::new(size, etag.into()),
+        metadata: crate::StorageObjectMetadata {
+            size,
+            etag: etag.into(),
+            generation: crate::cloud::range::VersionHeader::AZURE.read(response)?,
+        },
         content_crc32c: checksum,
     }))
 }
@@ -1548,7 +1558,13 @@ impl crate::cloud::CloudHeadCapability for AzureBackend {
             result: map_response(
                 result,
                 |status| status == 200,
-                |resp| object_metadata_from_response(&resp, None, "Azure"),
+                |resp| {
+                    object_metadata_from_response(
+                        &resp,
+                        None,
+                        crate::cloud::range::VersionHeader::AZURE,
+                    )
+                },
                 |resp| azure_response_error(resp, "Azure HEAD", false),
             ),
         };
@@ -2334,7 +2350,13 @@ mod tests {
         // Assert
         crate::providers::test_support::assert_get_metadata_length_contract(
             identity_headers,
-            |response| object_metadata_from_response(response, Some(3), "Azure"),
+            |response| {
+                object_metadata_from_response(
+                    response,
+                    Some(3),
+                    crate::cloud::range::VersionHeader::AZURE,
+                )
+            },
         );
     }
 

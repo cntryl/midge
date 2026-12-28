@@ -430,8 +430,7 @@ impl<'a> Format10AdmissionStore<'a> {
             ));
         }
         if identity
-            .generation
-            .as_deref()
+            .gcs_generation()
             .is_none_or(|value| value.trim().is_empty())
             && identity.etag.trim().is_empty()
         {
@@ -624,8 +623,7 @@ fn decode_record(
         ));
     }
     if identity
-        .generation
-        .as_deref()
+        .gcs_generation()
         .is_none_or(|value| value.trim().is_empty())
         && identity.etag.trim().is_empty()
     {

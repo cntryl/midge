@@ -130,7 +130,7 @@ fn receipt_providers() -> Vec<ReceiptProvider> {
     let generation = |etag: &str| StorageObjectMetadata {
         size: BODY.len() as u64,
         etag: etag.into(),
-        generation: Some("7".into()),
+        generation: Some(crate::ObjectGeneration::Gcs("7".into())),
     };
     vec![
         ReceiptProvider {

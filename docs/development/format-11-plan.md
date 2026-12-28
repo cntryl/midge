@@ -38,10 +38,15 @@ and omitted extents for an active segment only.
 The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
 [publication checks](../../crates/durability/src/selection/table.rs) verify
 the full file before selection. Local reopen checks the selected digest.
-Cloud reopen needs an immutable generation that the provider can enforce
-on every range. The local GCS XML fixture exercises this path. The S3 and
-Azure fixtures supply only opaque ETags and fail closed on this development
-path. Provide equivalent verifiable identity for these backends before cutover.
+Cloud reopen requires an immutable version on HEAD and on every range.
+Local HTTP fixtures exercise GCS XML generations, [S3 version IDs](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+and [Azure blob versions](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview).
+S3 and Azure reads send `If-Match` and check the returned version separately.
+Missing version IDs, the replaceable S3 null version and opaque ETags alone
+cannot qualify for V6. Verify backend support in deployment qualification.
+The low-level `StorageObjectMetadata::generation` field now carries an
+`ObjectGeneration` enum so callers cannot send an S3 or Azure version as
+a GCS precondition.
 
 The shared row codec in `cntryl-midge-table` now exposes
 `sst::encoding::encode_entry` and `sst::encoding::decode`. These replace

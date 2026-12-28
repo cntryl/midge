@@ -44,26 +44,51 @@ fn candidate(fixture: &Fixture) -> Arc<dyn Fs> {
 
 #[test]
 fn should_reopen_a_verified_remote_generation_with_only_a_head_before_any_lookup() {
-    check_reopen(Dialect::GcsXml, None, None);
+    // Arrange
+    let dialect = Dialect::GcsXml;
+    // Act
+    let startup = check_reopen(dialect, None, None);
+    // Assert
+    assert_eq!(startup, [("HEAD".into(), dialect.path(&ID.remote_key()))]);
 }
 
 #[test]
 fn should_reject_a_changed_version_even_when_size_and_etag_are_unchanged() {
-    check_reopen(Dialect::S3, Some("v1/abc+="), Some("v2/abc+="));
-    check_reopen(
-        Dialect::Azure,
-        Some("2026-06-01T17:01:05.0000000Z"),
-        Some("2026-06-01T17:01:06.0000000Z"),
-    );
+    // Arrange
+    for (dialect, first, second) in [
+        (Dialect::S3, "v1/abc+=", "v2/abc+="),
+        (
+            Dialect::Azure,
+            "2026-06-01T17:01:05.0000000Z",
+            "2026-06-01T17:01:06.0000000Z",
+        ),
+    ] {
+        // Act
+        let startup = check_reopen(dialect, Some(first), Some(second));
+        // Assert
+        assert_eq!(startup, [("HEAD".into(), dialect.path(&ID.remote_key()))]);
+    }
 }
 
 #[test]
 fn should_reject_a_missing_version_on_a_range_after_successful_selection() {
-    check_reopen(Dialect::S3, Some("version-1"), None);
-    check_reopen(Dialect::Azure, Some("2026-06-01T17:01:05.0000000Z"), None);
+    // Arrange
+    for (dialect, first) in [
+        (Dialect::S3, "version-1"),
+        (Dialect::Azure, "2026-06-01T17:01:05.0000000Z"),
+    ] {
+        // Act
+        let startup = check_reopen(dialect, Some(first), None);
+        // Assert
+        assert_eq!(startup, [("HEAD".into(), dialect.path(&ID.remote_key()))]);
+    }
 }
 
-fn check_reopen(dialect: Dialect, initial: Option<&'static str>, replacement: Option<&'static str>) {
+fn check_reopen(
+    dialect: Dialect,
+    initial: Option<&'static str>,
+    replacement: Option<&'static str>,
+) -> Vec<(String, String)> {
     // Arrange
     let fixture = Fixture::new(dialect);
     fixture.state.lock().unwrap().version_id = initial;
@@ -96,10 +121,10 @@ fn check_reopen(dialect: Dialect, initial: Option<&'static str>, replacement: Op
     }
 
     // Assert
-    assert_eq!(startup, [("HEAD".to_string(), path)]);
     assert!(matches!(first, KeyState::Value(_, 1, ..)));
     assert!(reader.get(&100_u32.to_be_bytes(), 1, 0).is_err());
     assert!(selected.remote_view(fs, cloud, &deadline).is_err());
+    startup
 }
 
 #[test]

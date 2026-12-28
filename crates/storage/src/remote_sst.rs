@@ -44,11 +44,19 @@ impl RemoteSstFile {
     /// The cache key for this pinned object version. Identity includes the
     /// provider's version so a replaced object never serves a stale range.
     fn cache_identity(&self) -> String {
+        use crate::ObjectGeneration;
+        let (provider, version) = match &self.metadata.generation {
+            Some(ObjectGeneration::S3(id)) => ("s3", id.as_str()),
+            Some(ObjectGeneration::Azure(id)) => ("azure", id.as_str()),
+            Some(ObjectGeneration::Gcs(id)) => ("gcs", id.as_str()),
+            None => ("etag", ""),
+        };
         format!(
-            "{}|{}|{}",
+            "{provider}:{}:{}{}:{}{version}",
+            self.key.len(),
             self.key,
-            self.metadata.etag,
-            self.metadata.generation.as_deref().unwrap_or("")
+            self.metadata.etag.len(),
+            self.metadata.etag
         )
     }
 }
