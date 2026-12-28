@@ -292,29 +292,19 @@ fn should_replay_intact_tail_above_amortized_floor_after_crash() {
 }
 
 #[test]
-fn should_drop_tail_when_damage_is_inside_floor_window() {
+fn should_refuse_damaged_acknowledged_history_even_after_a_later_buffered_write() {
     // Arrange: damage lands in the first acknowledged frame, which the
     // amortized floor had not yet recorded.
-    let crashed = Crashed::run(Some(wide_window()), &[b"first", b"later"], None);
+    let crashed = Crashed::run(Some(wide_window()), &[b"first", b"later"], Some(b"buffered"));
     let damaged = crashed.device.fork();
     damaged.power_loss_with(|_| 0);
     damage_first_frame(&damaged);
 
-    // Act: damage inside the window is a torn tail, truncated at the verified
-    // prefix, and with it every later frame (the documented window loss).
-    let mut reopened =
-        Engine::open(crashed.options(&damaged, Some(wide_window()), RecoveryPolicy::Strict))
-            .expect("strict open drops the damaged window");
+    // Act
+    let result = Engine::open(crashed.options(&damaged, None, RecoveryPolicy::Strict));
 
     // Assert
-    assert_eq!(read_value(&reopened, b"first"), None);
-    assert_eq!(read_value(&reopened, b"later"), None);
-    commit_sync(&reopened, b"after");
-    assert_eq!(
-        read_value(&reopened, b"after").as_deref(),
-        Some(&b"acknowledged"[..])
-    );
-    reopened.shutdown(Duration::from_secs(5)).expect("shutdown");
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
 }
 
 #[test]
