@@ -43,6 +43,53 @@ pub(super) fn journal(device: &CrashDevice) -> local::Journal {
 }
 
 #[test]
+fn should_materialize_the_verified_wal_under_one_recovery_budget() {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_table::memtable::SkipListMemtable;
+
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let mut point = row(2);
+    point.value = Some(Bytes::from_static(b"value"));
+    let mut range = row(3);
+    range.op = WalOpKind::DeleteRange;
+    range.expiration = None;
+    range.value = None;
+    range.range_end = Some(Bytes::from_static(b"z"));
+    log.append(batch(1, 2), [Ok([point, range])]).unwrap();
+    log.sync_group([9; 16]).unwrap();
+    drop(log);
+    device.power_loss_with(|d| d.options - 1);
+    let before = device.files();
+    let tight = ResourceBudget::new(SkipListMemtable::point_growth_bound(3, 5));
+    let memory = ResourceBudget::new(1024 * 1024);
+
+    // Act
+    let denied = local::recover_memtables(&device.fs(), DATABASE, &tight);
+    let recovered = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+    let table = &recovered.memtables[&0];
+
+    // Assert
+    assert!(denied.is_err());
+    assert_eq!(tight.used(), 0);
+    assert_eq!(before, device.files());
+    assert_eq!(recovered.through, 4);
+    assert!(matches!(
+        table.get_key_state_at_with_time(b"key", 2, 100).unwrap(),
+        cntryl_midge_core::types::KeyState::Value(value, 2, Some(123), _) if value == b"value"[..]
+    ));
+    assert!(matches!(
+        table.get_key_state_at_with_time(b"key", 2, 124).unwrap(),
+        cntryl_midge_core::types::KeyState::Tombstone(2)
+    ));
+    assert_eq!(table.max_covering_tombstone_seq(b"key", 4), Some(3));
+    assert!(memory.used() > 0);
+    drop(recovered);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
 fn should_leave_the_log_usable_when_a_transaction_needs_another_reservation() {
     // Arrange
     let device = CrashDevice::new();
