@@ -73,26 +73,30 @@ impl EventLoop {
         Ok(())
     }
 
-    pub(super) fn handle_local_flush(&mut self, completion: LocalFlushCompletion) -> bool {
+    pub(super) fn handle_local_flush(
+        &mut self,
+        completion: LocalFlushCompletion,
+    ) -> Option<TableId> {
         let identity = completion.identity;
         let result = completion.result.and_then(|(selected, output)| {
             self.install_selected_flush(identity, selected, output)
+                .map(|()| output)
                 .map_err(|error| {
                     MidgeError::OutcomeUnknown(format!(
                         "local flush committed but could not install its read view: {error}"
                     ))
                 })
         });
-        if let Err(error) = result {
-            if matches!(
-                error.severity(),
-                Severity::OutcomeUnknown | Severity::Fatal | Severity::Fenced
-            ) {
-                self.state.fence_metadata_until_reloaded();
-            }
-            self.fail_flush_pipeline(identity.flush_id, None, &error);
-            return false;
-        }
-        true
+        result
+            .inspect_err(|error| {
+                if matches!(
+                    error.severity(),
+                    Severity::OutcomeUnknown | Severity::Fatal | Severity::Fenced
+                ) {
+                    self.state.fence_metadata_until_reloaded();
+                }
+                self.fail_flush_pipeline(identity.flush_id, None, error);
+            })
+            .ok()
     }
 }

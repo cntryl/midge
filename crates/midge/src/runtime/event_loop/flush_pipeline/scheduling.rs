@@ -504,8 +504,12 @@ impl EventLoop {
         let release_turn = local_turn
             && (!self.pipeline.inline_flush_worker
                 || matches!(&result, FlushWorkerResult::Local(_)));
+        let mut installed_local = None;
         let should_continue = match result {
-            FlushWorkerResult::Local(completion) => self.handle_local_flush(*completion),
+            FlushWorkerResult::Local(completion) => {
+                installed_local = self.handle_local_flush(*completion);
+                installed_local.is_some()
+            }
             FlushWorkerResult::Build(completion) => self.handle_flush_build_completion(completion),
             FlushWorkerResult::Publish(completion) => {
                 self.handle_flush_publish_completion(completion)
@@ -521,6 +525,11 @@ impl EventLoop {
             return;
         }
         self.restore_publication_deferred_message();
+        // Compaction can only acquire the publication turn after the
+        // verified flush is visible and the flush owner has released it.
+        if let Some(output) = installed_local {
+            self.schedule_compaction_after_flush_publication(&output.name());
+        }
         self.schedule_next_flush_worker();
     }
 
