@@ -657,3 +657,4 @@ fn should_publish_sst_within_shared_body_upload_allowance_on_every_provider() {
 }
 
 mod catalog_memory;
+mod selected_tables;
