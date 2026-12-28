@@ -43,6 +43,100 @@ pub(super) fn journal(device: &CrashDevice) -> local::Journal {
 }
 
 #[test]
+fn should_leave_the_log_usable_when_a_transaction_needs_another_reservation() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+
+    // Act
+    let declined = log.append(batch(15, 1), [Ok([row(16)])]);
+    let after = local::read(&device.fs(), DATABASE).unwrap();
+    let barrier = log.sync_group([8; 16]);
+
+    // Assert
+    assert_eq!(before, after);
+    assert!(
+        matches!(declined, Err(super::MidgeError::Busy(_))),
+        "{declined:?}"
+    );
+    barrier.unwrap();
+    device.power_loss_with(|_| 0);
+    let mut rows = vec![];
+    local::replay(&device.fs(), DATABASE, |_, row| {
+        rows.push(row);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, [row(2)]);
+}
+
+#[test]
+fn should_extend_both_limits_without_selecting_a_buffered_append() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let old = local::read(&device.fs(), DATABASE).unwrap();
+
+    // Act
+    assert!(log.reserve([7; 16], u64::MAX, 1).is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), old);
+    let grant = log.reserve([8; 16], 16, 1).unwrap();
+    let reserved = local::replay(&device.fs(), DATABASE, |_, _| panic!("not synced")).unwrap();
+    log.append(batch(17, 1), [Ok([row(18)])]).unwrap();
+    for publication in 9..=12 {
+        log.rotate([publication; 16]).unwrap();
+    }
+    drop(log);
+    device.power_loss_with(|_| 0);
+
+    // Assert
+    assert_eq!(grant.sequences, Some(17..=32));
+    assert_eq!(grant.segments, Some(5..=5));
+    assert_eq!(reserved.active, old.active);
+    assert_eq!(reserved.identity().unwrap(), grant.selection);
+    let mut rows = vec![];
+    let final_root = local::replay(&device.fs(), DATABASE, |_, row| {
+        rows.push(row);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, [row(2), row(18)]);
+    assert_eq!(final_root.active.unwrap().segment, 5);
+}
+
+#[test]
+fn should_withhold_ids_and_fence_after_an_uncertain_reservation_sync() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    let fault = device.inject(Fault {
+        op: FaultOp::SyncDir,
+        path: String::new(),
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let failed = log.reserve([8; 16], 16, 1);
+    let retry = log.reserve([9; 16], 16, 1);
+    let used = log.append(batch(17, 1), [Ok([row(18)])]);
+    drop(log);
+    device.power_loss_with(|_| 0);
+
+    // Assert
+    assert!(device.fired(fault));
+    assert!(failed.is_err());
+    assert!(retry.is_err());
+    assert!(used.is_err());
+    let durable = local::read(&device.fs(), DATABASE).unwrap();
+    assert_eq!((durable.sequence_limit, durable.segment_limit), (32, 5));
+}
+
+#[test]
 fn should_refuse_missing_or_damaged_metadata_before_delivering_selected_wal_rows() {
     // Arrange
     let device = CrashDevice::new();

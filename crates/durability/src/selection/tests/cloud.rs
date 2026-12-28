@@ -145,6 +145,45 @@ fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
 }
 
 #[test]
+fn should_skip_confirmed_cloud_reservations_and_exclude_delayed_claims_after_takeover() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let control = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut current = control
+        .initialize([7; 16], cloud_root(), &deadline)
+        .unwrap();
+    store.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+    let first = current.reserve([8; 16], 16, 8, &deadline).unwrap();
+    let confirmed = control.read(&deadline).unwrap();
+    store.set_schedule(control_fault(Fate::Late));
+
+    // Act
+    let uncertain = current.reserve([9; 16], 64, 8, &deadline);
+    store.set_schedule(Schedule::Eager);
+    let retry = current.reserve([10; 16], 8, 8, &deadline);
+    clock.advance(Duration::from_secs(34));
+    let mut next = control.acquire([11; 16], &deadline).unwrap();
+    let second = next.reserve([12; 16], 8, 0, &deadline).unwrap();
+    let late = store.land_late_effects();
+
+    // Assert
+    assert_eq!(first.selection, confirmed.identity().unwrap());
+    assert_eq!(first.sequences, Some(17..=32));
+    assert_eq!(first.segments, Some(5..=12));
+    assert!(matches!(uncertain, Err(MidgeError::OutcomeUnknown(_))));
+    assert!(matches!(retry, Err(MidgeError::Fenced(_))));
+    assert_eq!(second.sequences, Some(33..=40));
+    assert_eq!(second.segments, None);
+    assert_eq!(late, 1);
+    assert_eq!(
+        second.selection,
+        control.read(&deadline).unwrap().identity().unwrap()
+    );
+}
+
+#[test]
 fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
     // Arrange
     let store = SimulatedObjectStore::eager();
