@@ -42,8 +42,6 @@ pub struct ReadSnapshotSources {
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Immutable indexed SST catalog for this column family.
     pub(crate) sst_view: Arc<SstReadView>,
-    /// Present only for a snapshot admitted from a FORMAT 11 selection.
-    selected: Option<selected::SelectedTables>,
     /// SST filesystem handle (rooted at `db_path`)
     pub sst_fs: Arc<dyn Fs>,
     /// SST path prefix relative to the fs root (typically "sst")
@@ -71,6 +69,7 @@ mod selected_tests;
 mod snapshot;
 
 pub(crate) use scan::SnapshotScan;
+pub(crate) use selected::SelectedTables;
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

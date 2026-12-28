@@ -276,6 +276,33 @@ fn should_fence_both_handles_when_catalog_selection_fails() {
 }
 
 #[test]
+fn should_reopen_the_durable_cut_when_a_stopped_worker_has_an_outstanding_reader() {
+    // Arrange
+    let device = CrashDevice::new();
+    let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(device.fs());
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (journal, _) = local::open(fs.clone(), WRITER, &memory, TIMEOUT).unwrap();
+    let (writer, handle) = journal.into_writer_with_catalog(memory.clone()).unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let original = handle.selected(TIMEOUT).unwrap();
+
+    // Act
+    drop(writer);
+    let (next, recovered) = local::open(fs, [12; 16], &memory, TIMEOUT).unwrap();
+    let (writer, _) = next.into_writer_with_catalog(memory).unwrap();
+
+    // Assert
+    assert!(matches!(
+        handle.selected(TIMEOUT),
+        Err(MidgeError::Fenced(_))
+    ));
+    assert_eq!(&recovered.root, original.root());
+    assert_eq!(recovered.through, 3);
+    assert!(writer.selected_prefix().unwrap().writer_epoch > original.root().epoch);
+}
+
+#[test]
 fn should_refuse_a_catalog_edit_after_another_writer_takes_the_lease() {
     // Arrange
     let device = CrashDevice::new();

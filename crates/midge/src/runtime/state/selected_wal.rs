@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 
 pub(super) struct LocalJournal {
     catalog: CatalogHandle,
+    memory: ResourceBudget,
     writer: Mutex<Option<Box<dyn WalWriter>>>,
 }
 
@@ -16,7 +17,7 @@ impl TryFrom<(Journal, ResourceBudget)> for WalState {
     type Error = MidgeError;
 
     fn try_from((journal, memory): (Journal, ResourceBudget)) -> MidgeResult<Self> {
-        let (writer, catalog) = journal.into_writer_with_catalog(memory)?;
+        let (writer, catalog) = journal.into_writer_with_catalog(memory.clone())?;
         let prefix = writer
             .selected_prefix()
             .ok_or_else(|| MidgeError::Fenced("local writer has no selection".into()))?;
@@ -24,6 +25,7 @@ impl TryFrom<(Journal, ResourceBudget)> for WalState {
             selected: Some(prefix),
             local_journal: Some(Box::new(LocalJournal {
                 catalog,
+                memory,
                 writer: Mutex::new(Some(writer)),
             })),
             ..Self::new(WalHistory::in_memory(prefix.writer_epoch))
@@ -32,6 +34,20 @@ impl TryFrom<(Journal, ResourceBudget)> for WalState {
 }
 
 impl WalState {
+    pub(crate) fn local_memory(&self) -> MidgeResult<&ResourceBudget> {
+        self.local_journal
+            .as_ref()
+            .map(|local| &local.memory)
+            .ok_or_else(|| MidgeError::Fenced("local journal budget unavailable".into()))
+    }
+
+    pub(crate) fn local_catalog(&self) -> MidgeResult<&CatalogHandle> {
+        self.local_journal
+            .as_ref()
+            .map(|local| &local.catalog)
+            .ok_or_else(|| MidgeError::Fenced("local catalog unavailable".into()))
+    }
+
     pub(super) fn check_local_epoch(&self, epoch: u64) -> MidgeResult<&LocalJournal> {
         self.local_journal
             .as_deref()

@@ -98,7 +98,6 @@ const HYBRID_STORAGE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 use super::actors::{CompactionActor, FlushActor, GcActor, ManifestActor, WalActor};
 use super::durability::DurabilityCoordinator;
 use super::read_resources::ReadResources;
-use super::read_snapshot::ReadSnapshot;
 use super::snapshot_cache::SnapshotCache;
 use super::state::RuntimeState;
 use super::{MetadataPublicationLock, ResponseRouter, RuntimeMsg, RuntimeResponse};
@@ -953,30 +952,7 @@ impl EventLoop {
     }
 
     fn publish_family_snapshot(&self, cache: &SnapshotCache, cf_id: u32) {
-        let Some(cf_state) = self.state.column_families.get(&cf_id) else {
-            return;
-        };
-        let sst_view = self.state.manifest.read_view_for(cf_id);
-        let snapshot = cache
-            .load_family(cf_id)
-            .map(|(_, snapshot)| snapshot)
-            .filter(|snapshot| {
-                snapshot.has_sources(&cf_state.memtable, &cf_state.immutable_memtables, &sst_view)
-            })
-            .unwrap_or_else(|| {
-                Arc::new(ReadSnapshot::new_with_view_resources(
-                    cf_id,
-                    cf_state.memtable.clone(),
-                    cf_state.immutable_memtables.clone(),
-                    sst_view,
-                    Arc::clone(&self.state.fs),
-                    std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
-                    self.state.is_memory_mode(),
-                    self.state.observed_time_millis(),
-                    self.authority.read_resources.clone(),
-                ))
-            });
-        cache.publish_family(cf_id, self.state.applied_sequence, snapshot);
+        cache.publish_from_state(&self.state, cf_id, self.authority.read_resources.as_ref());
     }
 
     #[cfg(test)]

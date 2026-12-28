@@ -116,7 +116,7 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
         }
-        let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.selected {
+        let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.sst_view.selected {
             let reader = tables.reader(file_meta)?;
             let before = reader.read_counts().1;
             let (state, covered) = reader.raw_state_at(key, self.snapshot_seq)?;
@@ -252,7 +252,7 @@ impl ReadSnapshot {
         // A selected V6 catalog proves membership. Merge every matching
         // source until the catalog also proves level-wide sequence order.
         let stop = |walk: &PointReadWalk| {
-            self.selected.is_none() && extent == Extent::FirstHit && walk.decided()
+            self.sst_view.selected.is_none() && extent == Extent::FirstHit && walk.decided()
         };
 
         walk.visit_memtable(&self.memtable, key)?;
@@ -271,7 +271,7 @@ impl ReadSnapshot {
         let candidates = self.sst_view.point_candidates(key);
         let mut start = 0;
         while start < candidates.len() && !stop(&walk) {
-            let end = if self.selected.is_some() {
+            let end = if self.sst_view.selected.is_some() {
                 candidates.len()
             } else {
                 point_group_end(&candidates, start)

@@ -1,8 +1,188 @@
-//! Snapshot pins, range-delete retention, and dropped-CF reclamation.
+//! Snapshot views, pins, range-delete retention, and dropped-CF reclamation.
 
-use super::{HashSet, MidgeResult, RecentDeleteRange, RuntimeState, MAX_RECENT_DELETE_RANGES};
+use super::{
+    Arc, HashMap, HashSet, MidgeError, MidgeResult, RecentDeleteRange, RuntimeState,
+    MAX_RECENT_DELETE_RANGES,
+};
+use crate::runtime::{read_snapshot::SelectedTables, sst_read_view::SstReadView};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_durability::{
+    metadata::{ColumnFamilyMeta, FileMeta, ManifestEdit},
+    selection::{local::LocalSelection, table::VerifiedTable, Catalog},
+};
+
+/// A generation is installed only after every referenced family is readable.
+/// Snapshots retain their own view Arcs when the next generation replaces it.
+pub(super) struct LocalViews {
+    selection: Arc<LocalSelection>,
+    families: HashMap<u32, Arc<SstReadView>>,
+    _projection: ResourceReservation,
+}
+
+impl LocalViews {
+    pub(super) fn view_for(&self, family: u32) -> Arc<SstReadView> {
+        // The caller has already resolved this family in the live runtime.
+        // Never consult the legacy path cache for an unknown incarnation.
+        self.families
+            .get(&family)
+            .expect("live family has a selected read view")
+            .clone()
+    }
+
+    fn check_successor(&self, next: &LocalSelection) -> MidgeResult<()> {
+        let current = self.selection.root();
+        let proposed = next.root();
+        if current.database != proposed.database
+            || current.owner != proposed.owner
+            || current.epoch != proposed.epoch
+        {
+            return Err(MidgeError::Fenced("foreign local read selection".into()));
+        }
+        if proposed.generation < current.generation
+            || (proposed.generation == current.generation && proposed != current)
+        {
+            return Err(MidgeError::WriteConflict(
+                "stale local read selection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reusable(&self, next: &LocalSelection, family: u32) -> Option<Arc<SstReadView>> {
+        let view = self.families.get(&family)?;
+        let old = self.selection.catalog();
+        let new = next.catalog();
+        let belongs = |(_, table): &(u32, &VerifiedTable)| table.id().family == family;
+        (old.family_frontier(family).ok()? == new.family_frontier(family).ok()?
+            && old
+                .tables()
+                .filter(belongs)
+                .eq(new.tables().filter(belongs)))
+        .then(|| Arc::clone(view))
+    }
+}
 
 impl RuntimeState {
+    pub(crate) fn local_selection(&self) -> MidgeResult<&Arc<LocalSelection>> {
+        self.manifest
+            .selected_views
+            .as_ref()
+            .map(|views| &views.selection)
+            .ok_or_else(|| MidgeError::Fenced("no installed local selection".into()))
+    }
+
+    /// A DDL transaction stages its next family set without touching the
+    /// visible memtables. Only the one expected family may appear or disappear.
+    fn check_view_families(
+        &self,
+        catalog: &Catalog,
+        ddl: Option<&ManifestEdit>,
+    ) -> MidgeResult<usize> {
+        let current = &self.column_families;
+        let mut count = current.len();
+        let (added, removed) = match ddl {
+            Some(ManifestEdit::CreateColumnFamily { id, name, .. })
+                if !current.contains_key(id) && catalog.family_id(name) == Some(*id) =>
+            {
+                count = count.saturating_add(1);
+                (Some(*id), None)
+            }
+            Some(ManifestEdit::DropColumnFamilyAt { id, .. }) if current.contains_key(id) => {
+                count -= 1;
+                (None, Some(*id))
+            }
+            None => (None, None),
+            Some(_) => {
+                return Err(MidgeError::WriteConflict(
+                    "unexpected local family edit".into(),
+                ))
+            }
+        };
+        if count != catalog.families().count()
+            || catalog.families().any(|(id, _)| {
+                Some(id) == removed || (Some(id) != added && !current.contains_key(&id))
+            })
+        {
+            return Err(MidgeError::WriteConflict(
+                "local family catalog changed".into(),
+            ));
+        }
+        Ok(count)
+    }
+
+    /// Pin a complete local metadata cut before retiring any immutable
+    /// memtables it covers. Ordinary writes continue to use the same views.
+    pub(crate) fn install_local_views(
+        &mut self,
+        selection: Arc<LocalSelection>,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<()> {
+        self.install_local_change(selection, budget, None)
+    }
+
+    pub(crate) fn install_local_change(
+        &mut self,
+        selection: Arc<LocalSelection>,
+        budget: &ResourceBudget,
+        ddl: Option<&ManifestEdit>,
+    ) -> MidgeResult<()> {
+        let root = selection.root();
+        if !selection.belongs_to(&self.fs) || root.epoch != self.writer_epoch {
+            return Err(MidgeError::Fenced(
+                "local read selection belongs to another writer".into(),
+            ));
+        }
+        self.wal.check_local_epoch(root.epoch)?;
+        let previous = self.manifest.selected_views.as_ref();
+        if let Some(old) = previous {
+            old.check_successor(&selection)?;
+        }
+        let catalog = selection.catalog();
+        catalog.validate_root(root)?;
+        let count = self.check_view_families(catalog, ddl)?;
+        // The runtime owns a separate projection for compaction planning.
+        // Charge the family slots, names and file metadata before cloning.
+        let tables = catalog.tables().count();
+        let slot = 3 * size_of::<(u32, Arc<SstReadView>)>() + 2 * size_of::<ColumnFamilyMeta>();
+        let bytes = count
+            .saturating_mul(slot)
+            .saturating_add(usize::try_from(root.manifest.length).unwrap_or(usize::MAX))
+            .saturating_add(tables.saturating_mul(size_of::<FileMeta>()));
+        let mut projection = budget.reserve(bytes, "local runtime manifest")?;
+        let mut projected = selection.runtime_manifest()?;
+        let mut families = HashMap::with_capacity(count);
+        let mut files = Vec::with_capacity(tables);
+        for (family, _) in catalog.families() {
+            if catalog.family_frontier(family)? > self.applied_sequence {
+                return Err(MidgeError::WriteConflict(
+                    "flush exceeds the applied cut".into(),
+                ));
+            }
+            let view = match previous.and_then(|views| views.reusable(&selection, family)) {
+                Some(view) => view,
+                None => SelectedTables::open(self.fs.as_ref(), catalog, family, 0, budget)?,
+            };
+            for file in view.files() {
+                let extra = file
+                    .name
+                    .len()
+                    .saturating_add(file.smallest_key.as_ref().map_or(0, Vec::len))
+                    .saturating_add(file.largest_key.as_ref().map_or(0, Vec::len));
+                projection.resize(projection.bytes().saturating_add(extra), "local SST bounds")?;
+                files.push(file.clone());
+            }
+            families.insert(family, view);
+        }
+        projected.files = files;
+        self.manifest.manifest = projected;
+        self.manifest.selected_views = Some(LocalViews {
+            selection,
+            families,
+            _projection: projection,
+        });
+        Ok(())
+    }
+
     /// Register a new snapshot to prevent SST garbage collection
     /// while the snapshot is active and performing range scans.
     ///

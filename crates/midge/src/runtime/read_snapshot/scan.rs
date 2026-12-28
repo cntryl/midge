@@ -239,10 +239,16 @@ impl ScanTombstone {
             .saturating_add(tombstone.end.len())
             .saturating_add(4 * std::mem::size_of::<Self>());
         let charge = snapshot
-            .read_resources
+            .sst_view
+            .selected
             .as_ref()
-            .map(|reads| reads.data_budget())
-            .or_else(|| snapshot.selected.as_ref().map(|tables| &tables.memory))
+            .map(|tables| &tables.memory)
+            .or_else(|| {
+                snapshot
+                    .read_resources
+                    .as_ref()
+                    .map(|reads| reads.data_budget())
+            })
             .map(|memory| memory.reserve(bytes, "SST scan range sweep"))
             .transpose()?;
         Ok(Self {

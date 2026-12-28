@@ -23,6 +23,7 @@ mod accounting;
 mod flush;
 mod manifest;
 mod recovery;
+mod selected_startup;
 mod selected_wal;
 mod snapshots;
 mod unlogged;
@@ -30,6 +31,15 @@ mod unlogged;
 pub(crate) use accounting::FlushPublicationAccounting;
 pub(crate) use manifest::FlushManifestPublication;
 pub(crate) use recovery::RecoveryWal;
+
+/// Local recovery owns its filesystem and derives its epoch from the claim.
+pub(crate) struct LocalStartup<'a> {
+    pub db_path: &'a std::path::Path,
+    pub fs: Arc<dyn Fs>,
+    pub owner: [u8; 16],
+    pub memory: &'a cntryl_midge_core::common::resource_budget::ResourceBudget,
+    pub timeout: Duration,
+}
 
 const MAX_RECENT_DELETE_RANGES: usize = 4096;
 #[derive(Debug, Clone)]
@@ -514,6 +524,7 @@ pub struct RecoveryStats {
 /// The manifest and its derived SST read view share one invalidation owner.
 pub struct ManifestRuntimeState {
     manifest: Manifest,
+    selected_views: Option<snapshots::LocalViews>,
     read_views: std::cell::RefCell<crate::runtime::sst_read_view::SstReadViewCache>,
 }
 
@@ -533,9 +544,14 @@ impl PreparedRuntimeManifestEdit<'_> {
 }
 
 impl ManifestRuntimeState {
+    pub(crate) fn is_selected(&self) -> bool {
+        self.selected_views.is_some()
+    }
+
     pub fn new(manifest: Manifest) -> Self {
         Self {
             manifest,
+            selected_views: None,
             read_views: std::cell::RefCell::new(
                 crate::runtime::sst_read_view::SstReadViewCache::new(),
             ),
@@ -543,6 +559,10 @@ impl ManifestRuntimeState {
     }
 
     pub(crate) fn replace(&mut self, manifest: Manifest) {
+        assert!(
+            self.selected_views.is_none(),
+            "replace selected files through the catalog"
+        );
         self.read_views.get_mut().invalidate();
         self.manifest = manifest;
     }
@@ -551,11 +571,19 @@ impl ManifestRuntimeState {
         &mut self,
         files: Vec<cntryl_midge_durability::metadata::FileMeta>,
     ) {
+        assert!(
+            self.selected_views.is_none(),
+            "replace selected files through the catalog"
+        );
         self.read_views.get_mut().invalidate();
         self.manifest.files = files;
     }
 
     pub(crate) fn add_file(&mut self, file: cntryl_midge_durability::metadata::FileMeta) {
+        assert!(
+            self.selected_views.is_none(),
+            "add selected files through the catalog"
+        );
         self.read_views.get_mut().invalidate();
         self.manifest.add_file(file);
     }
@@ -564,6 +592,10 @@ impl ManifestRuntimeState {
         &mut self,
         mut keep: impl FnMut(&cntryl_midge_durability::metadata::FileMeta) -> bool,
     ) {
+        assert!(
+            self.selected_views.is_none(),
+            "retire selected files through the catalog"
+        );
         self.read_views.get_mut().invalidate();
         self.manifest.files.retain(|file| keep(file));
     }
@@ -602,6 +634,11 @@ impl ManifestRuntimeState {
                 _ => false,
             }
         }
+        if self.is_selected() {
+            return Err(MidgeError::Fenced(
+                "selected catalog requires an ordered edit".into(),
+            ));
+        }
         let changes_files = changes_files(edit);
         let prepared = self.manifest.prepare_edit(edit)?;
         Ok(PreparedRuntimeManifestEdit {
@@ -629,10 +666,16 @@ impl ManifestRuntimeState {
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> std::sync::Arc<crate::runtime::sst_read_view::SstReadView> {
+        if let Some(views) = &self.selected_views {
+            return views.view_for(cf_id);
+        }
         self.read_views.borrow_mut().view_for(&self.manifest, cf_id)
     }
 
     pub(crate) fn take_rebuilt_live_names(&self) -> Option<std::sync::Arc<HashSet<String>>> {
+        if self.selected_views.is_some() {
+            return None;
+        }
         self.read_views
             .borrow_mut()
             .take_rebuilt_live_names(&self.manifest)

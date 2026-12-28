@@ -55,6 +55,8 @@ pub(crate) struct ReadViewWork {
 /// quarantined into that same fallback rather than relying on a false index.
 #[derive(Debug)]
 pub(crate) struct SstReadView {
+    /// The immutable reader handles and candidate index always move together.
+    pub(super) selected: Option<Box<super::read_snapshot::SelectedTables>>,
     l0: Vec<Arc<FileMeta>>,
     l0_runs: Vec<Vec<Arc<FileMeta>>>,
     levels: BTreeMap<u32, LevelReadView>,
@@ -107,6 +109,7 @@ impl SstReadView {
         let l0_runs = Self::build_l0_runs(&l0);
 
         Self {
+            selected: None,
             l0,
             l0_runs,
             levels,
@@ -119,7 +122,6 @@ impl SstReadView {
     }
 
     /// Every SST of the family, in no particular order.
-    #[cfg(feature = "otel")]
     pub(crate) fn files(&self) -> impl Iterator<Item = &FileMeta> {
         self.levels
             .values()

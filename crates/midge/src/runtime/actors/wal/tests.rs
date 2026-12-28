@@ -1360,9 +1360,9 @@ fn submit_selected_group(
 #[test]
 fn should_start_above_the_previous_reservation_when_reopening_the_selected_journal(
 ) -> MidgeResult<()> {
+    use crate::runtime::state::LocalStartup;
     use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
-    use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaseClock};
     use cntryl_midge_durability::selection::local;
 
     // Arrange
@@ -1370,11 +1370,17 @@ fn should_start_above_the_previous_reservation_when_reopening_the_selected_journ
     let temp = tempfile::tempdir()?;
     let memory = ResourceBudget::new(1024 * 1024);
     let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    state.fs = Arc::new(device.fs());
-    let (journal, initial) = local::open(state.fs.clone(), [8; 16], &memory, timeout)?;
-    state.wal = (journal, memory.clone()).try_into()?;
-    let epoch = initial.root.epoch;
+    let recover = |owner| {
+        RuntimeState::try_from(LocalStartup {
+            db_path: temp.path(),
+            fs: Arc::new(device.fs()),
+            owner,
+            memory: &memory,
+            timeout,
+        })
+    };
+    let mut state = recover([8; 16])?;
+    let epoch = state.writer_epoch;
     let open = |state: &RuntimeState, epoch| {
         WalActor::open(
             state,
@@ -1387,22 +1393,16 @@ fn should_start_above_the_previous_reservation_when_reopening_the_selected_journ
     state.begin_wal_epoch(epoch)?;
     let mut actor = open(&state, epoch)?;
     let first = submit_selected_group(&mut actor, &mut state, 1, b"first")?;
+    let cut = state.wal.local_catalog()?.selected(timeout)?.root().clone();
     drop(actor);
     drop(state);
     device.power_loss_with(|_| 0);
-    let fs: Arc<dyn Fs> = Arc::new(device.fs());
-    let lease = FsLeaderStore::new(fs.clone(), LeaseClock::default());
-    lease
-        .release_if_owner(&hex::encode([8; 16]), epoch)
-        .unwrap();
-
     // Act
-    let (resumed, recovered) = local::open(fs.clone(), [9; 16], &memory, timeout)?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    state.wal = (resumed, memory.clone()).try_into()?;
-    state.sequence = recovered.through;
+    let mut state = recover([9; 16])?;
+    let replayed = state.applied_sequence;
     let next = state.wal.selected.unwrap();
     let old_epoch = state.begin_wal_epoch(epoch);
+    let fs = std::mem::replace(&mut state.fs, Arc::new(MockFs::new()));
     let foreign = open(&state, next.writer_epoch);
     state.fs = fs;
     state.begin_wal_epoch(next.writer_epoch)?;
@@ -1411,17 +1411,18 @@ fn should_start_above_the_previous_reservation_when_reopening_the_selected_journ
     let duplicate = open(&state, next.writer_epoch);
     let second = submit_selected_group(&mut actor, &mut state, 2, b"second")?;
     drop(actor);
+    drop(state);
     device.power_loss_with(|_| 0);
-    let final_cut = local::recover_memtables(&device.fs(), initial.root.database, &memory)?;
+    let final_cut = local::recover_memtables(&device.fs(), cut.database, &memory)?;
 
     // Assert
     assert!(matches!(old_epoch, Err(MidgeError::Fenced(_))));
     assert!(matches!(foreign, Err(MidgeError::Fenced(_))));
     assert!(matches!(duplicate, Err(MidgeError::Fenced(_))));
-    assert_eq!(recovered.through, first);
-    assert_eq!(floor, recovered.root.sequence_limit);
+    assert_eq!(replayed, first);
+    assert_eq!(floor, cut.sequence_limit);
     assert!(second > floor);
-    assert!(next.segment_id > recovered.root.segment_limit);
+    assert!(next.segment_id > cut.segment_limit);
     assert_eq!(final_cut.through, second);
     let rows = &final_cut.memtables[&0];
     assert_eq!(rows.get_at_seq(b"first", first)?, Some(b"value".to_vec()));

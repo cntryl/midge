@@ -3,6 +3,7 @@
 use super::{local, remote::ControlStore, wal::Transaction, Identity, Root};
 use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::recovery::streaming::apply_record_with_memory;
+use crate::wal::recovery::RecoveryStats;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::ReadFs;
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 pub struct RecoveredWal {
     pub root: Root,
+    pub stats: RecoveryStats,
     pub memtables: HashMap<u32, Arc<SkipListMemtable>>,
     /// Highest commit represented by replayed rows. The root's reservation
     /// separately bounds the next writer's starting sequence.
@@ -24,15 +26,18 @@ pub(super) fn materialize(
     ) -> MidgeResult<Root>,
 ) -> MidgeResult<RecoveredWal> {
     let mut memtables = HashMap::new();
+    let mut stats = RecoveryStats::default();
     let mut through = 0;
     let root = replay(&mut |txn, row| {
         let record = row.into_record(Some(txn.id));
         apply_record_with_memory(&record, &mut memtables, Some(memory))?;
+        stats.record(&record);
         through = through.max(txn.commit);
         Ok(())
     })?;
     Ok(RecoveredWal {
         root,
+        stats,
         memtables,
         through,
     })

@@ -200,6 +200,11 @@ impl ManifestStore {
         &self,
         write: impl FnOnce() -> MidgeResult<T>,
     ) -> MidgeResult<T> {
+        if self.format_version == 11 {
+            return Err(MidgeError::Fenced(
+                "FORMAT 11 requires publication through the selected catalog".into(),
+            ));
+        }
         let Some(authority) = self.write_authority.read().clone() else {
             return write();
         };

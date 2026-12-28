@@ -18,6 +18,8 @@ use cntryl_midge_storage::hybrid::backend::{HybridStorage, RemoteObjectProof};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod selected;
+
 pub(crate) const REMOTE_DDL_REGISTRY_KEY: &str = "metadata/ddl.registry.json";
 const LOCAL_DDL_PREPARE_FILE: &str = "ddl.prepare.json";
 const LOCAL_DDL_PREPARE_TEMP: &str = "ddl.prepare.json.tmp";
@@ -928,6 +930,24 @@ pub(crate) fn reconcile_startup_within(
 }
 
 pub(crate) fn execute_within(
+    state: &mut RuntimeState,
+    storage: Option<&Arc<HybridStorage>>,
+    edit: &ManifestEdit,
+    authority: Option<&DdlLeaseAuthority>,
+    deadline: &cntryl_midge_core::common::OperationDeadline,
+) -> MidgeResult<()> {
+    if state.manifest.is_selected() {
+        if storage.is_some() || authority.is_some() {
+            return Err(MidgeError::Fenced(
+                "local catalog cannot accept cloud DDL authority".into(),
+            ));
+        }
+        return selected::execute(state, edit, deadline);
+    }
+    execute_registry_or_journal(state, storage, edit, authority, deadline)
+}
+
+fn execute_registry_or_journal(
     state: &mut RuntimeState,
     storage: Option<&Arc<HybridStorage>>,
     edit: &ManifestEdit,

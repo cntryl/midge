@@ -448,7 +448,7 @@ impl RecoveryStats {
         }
     }
 
-    fn record(&mut self, record: &WalRecord) {
+    pub(crate) fn record(&mut self, record: &WalRecord) {
         self.record_count += 1;
         self.bytes += record.key.len() as u64;
         if let Some(value) = &record.value {

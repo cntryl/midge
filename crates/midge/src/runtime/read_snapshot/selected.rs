@@ -1,8 +1,8 @@
-//! A recovered family is bound to one verified catalog. Its readers never
+//! A selected family is bound to one verified catalog. Its readers never
 //! consult the path-keyed cache or enumerate files outside that selection.
 use super::{
     Arc, FileMeta, Fs, KeyState, MidgeError, MidgeResult, RangeTombstone, ReadSnapshot,
-    ReadSnapshotSources, SkipListMemtable, SstFileIo, SstReadView,
+    SkipListMemtable, SstFileIo, SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{Catalog, RecoveredWal};
@@ -15,32 +15,35 @@ use std::collections::HashMap;
 
 mod cache;
 
-pub(super) struct SelectedTables {
+pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
     pub(super) memory: ReadMemory,
     through: u64,
     _index: ResourceReservation,
 }
 
+impl std::fmt::Debug for SelectedTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectedTables")
+            .field("through", &self.through)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SelectedTables {
     pub(super) fn reader(&self, file: &FileMeta) -> MidgeResult<Arc<Reader<'static>>> {
         self.readers.get(&file.name, &self.memory)
     }
-}
-
-impl ReadSnapshot {
-    /// Reconstruct the immutable view from the same root used for WAL replay.
-    /// The caller pins that cut until the selected file handles are open.
-    pub(crate) fn from_selected_local(
-        fs: Arc<dyn Fs>,
-        recovered: &RecoveredWal,
+    /// The caller has verified that the catalog belongs to the pinned root.
+    /// Building this shared view performs all potentially failing table opens.
+    pub(crate) fn open(
+        fs: &dyn Fs,
         catalog: &Catalog,
         family: u32,
-        read_time_millis: u64,
+        replayed_through: u64,
         budget: &ResourceBudget,
-    ) -> MidgeResult<Self> {
-        catalog.validate_root(&recovered.root)?;
-        let mut through = recovered.through.max(catalog.family_frontier(family)?);
+    ) -> MidgeResult<Arc<SstReadView>> {
+        let mut through = replayed_through.max(catalog.family_frontier(family)?);
         let tables = || {
             catalog
                 .tables()
@@ -53,7 +56,10 @@ impl ReadSnapshot {
             + std::mem::size_of::<FileMeta>()
             + cache::Readers::slot_bytes()
             + 16 * std::mem::size_of::<usize>();
-        let mut index = budget.reserve(count.saturating_mul(fixed), "selected SST index")?;
+        let bytes = count
+            .saturating_mul(fixed)
+            .saturating_add(size_of::<Self>() + size_of::<SstReadView>());
+        let mut index = budget.reserve(bytes, "selected SST index")?;
         let readers = Arc::new(cache::Readers::new(count));
         let idle: Arc<dyn IdleReadMemory> = readers.clone();
         let memory = ReadMemory::new(
@@ -65,7 +71,7 @@ impl ReadSnapshot {
         );
         let mut files = Vec::with_capacity(count);
         for (level, table) in tables() {
-            let pin = table.pin_local(fs.as_ref(), &memory)?;
+            let pin = table.pin_local(fs, &memory)?;
             let reader = pin.reader(memory.clone())?;
             let properties = reader.properties()?;
             let name = table.id().name();
@@ -94,39 +100,57 @@ impl ReadSnapshot {
             });
             readers.insert(name, pin, reader);
         }
+        let mut view = SstReadView::new(family, files);
+        view.selected = Some(Box::new(Self {
+            readers,
+            memory,
+            through,
+            _index: index,
+        }));
+        Ok(Arc::new(view))
+    }
+}
+
+impl ReadSnapshot {
+    /// Reconstruct the immutable view from the same root used for WAL replay.
+    /// The caller pins that cut until the selected file handles are open.
+    pub(crate) fn from_selected_local(
+        fs: Arc<dyn Fs>,
+        recovered: &RecoveredWal,
+        catalog: &Catalog,
+        family: u32,
+        read_time_millis: u64,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<Self> {
+        catalog.validate_root(&recovered.root)?;
+        let view = SelectedTables::open(fs.as_ref(), catalog, family, recovered.through, budget)?;
         let memtable = recovered
             .memtables
             .get(&family)
             .cloned()
             .unwrap_or_else(|| Arc::new(SkipListMemtable::new()));
-        Ok(Self {
+        Ok(Self::new_with_view_resources(
+            family,
+            memtable,
+            Vec::new(),
+            view,
+            fs,
+            std::path::PathBuf::new(),
+            false,
             read_time_millis,
-            sources: Arc::new(ReadSnapshotSources {
-                cf_id: family,
-                memtable,
-                immutable_memtables: Vec::new(),
-                sst_view: Arc::new(SstReadView::new(family, files)),
-                selected: Some(SelectedTables {
-                    readers,
-                    memory,
-                    through,
-                    _index: index,
-                }),
-                sst_fs: fs,
-                sst_path_prefix: std::path::PathBuf::new(),
-                memory_mode: false,
-                read_resources: None,
-                diagnostics: Arc::default(),
-            }),
-        })
+            None,
+        ))
     }
 
     pub(crate) fn selected_through(&self) -> u64 {
-        self.selected.as_ref().map_or(0, |tables| tables.through)
+        self.sst_view
+            .selected
+            .as_ref()
+            .map_or(0, |tables| tables.through)
     }
 
     pub(super) fn scan_reader(&self, file: &FileMeta) -> MidgeResult<ScanReader> {
-        match &self.selected {
+        match &self.sst_view.selected {
             Some(tables) => tables.reader(file).map(ScanReader::Selected),
             None => self.scan_sst_reader(file).map(ScanReader::File),
         }

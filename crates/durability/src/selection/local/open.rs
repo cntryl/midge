@@ -117,6 +117,7 @@ fn initialize(
     journal.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
     let recovered = RecoveredWal {
         root: journal.selector.selected.clone(),
+        stats: crate::wal::recovery::RecoveryStats::default(),
         memtables: HashMap::new(),
         through: 0,
     };

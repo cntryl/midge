@@ -83,11 +83,11 @@ struct RecoveryWalInput {
     fence: Option<crate::runtime::wal_history::WalHistoryFence>,
 }
 
-struct RecoveredStartup {
-    opened_in_salvage_mode: bool,
-    manifest: Manifest,
-    intent_log: Vec<IntentLogEntry>,
-    wal: WalRecoveryState,
+pub(super) struct RecoveredStartup {
+    pub(super) opened_in_salvage_mode: bool,
+    pub(super) manifest: Manifest,
+    pub(super) intent_log: Vec<IntentLogEntry>,
+    pub(super) wal: WalRecoveryState,
 }
 
 impl RuntimeState {
@@ -255,12 +255,7 @@ impl RuntimeState {
     ) -> MidgeResult<Self> {
         let RecoveryWalInput { wal, fence } = wal_input;
         let persistence = RuntimePersistence::from_memory_mode(memory_mode);
-        let RecoveredStartup {
-            opened_in_salvage_mode,
-            manifest,
-            intent_log,
-            wal: wal_recovery,
-        } = Self::load_startup_recovery(
+        let startup = Self::load_startup_recovery(
             db_path,
             persistence,
             recovery_policy,
@@ -269,6 +264,34 @@ impl RuntimeState {
             &fs,
             scope,
         )?;
+        Self::assemble_recovery(
+            db_path,
+            persistence,
+            recovery_policy,
+            startup,
+            fs,
+            format_version,
+            scope,
+        )
+    }
+
+    pub(super) fn assemble_recovery(
+        db_path: &std::path::Path,
+        persistence: RuntimePersistence,
+        recovery_policy: cntryl_midge_durability::RecoveryPolicy,
+        startup: RecoveredStartup,
+        fs: Arc<dyn Fs>,
+        format_version: u32,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        #[cfg(not(test))]
+        let _ = db_path;
+        let RecoveredStartup {
+            opened_in_salvage_mode,
+            manifest,
+            intent_log,
+            wal: wal_recovery,
+        } = startup;
         let recovered_memtable_bytes = Self::recovered_memtable_bytes(&wal_recovery);
         let recovered_compaction_output_generation =
             Self::manifest_compaction_output_generation_floor(&manifest)

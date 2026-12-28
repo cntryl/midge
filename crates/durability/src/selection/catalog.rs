@@ -178,6 +178,36 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
     wire::decode_bounded(magic, &bytes, LIMIT)
 }
 
+impl crate::selection::local::LocalSelection {
+    /// Project the live family identities and all reserved IDs into the
+    /// runtime's in-memory index. The reader supplies file bounds from its
+    /// pinned handles. This projection is never a source for persistence.
+    ///
+    /// # Errors
+    /// Rejects a catalog that does not belong to this selection.
+    pub fn runtime_manifest(&self) -> MidgeResult<crate::metadata::Manifest> {
+        let catalog = self.catalog();
+        catalog.validate_root(self.root())?;
+        let families = catalog
+            .families()
+            .filter(|&(id, _)| id != 0)
+            .map(|(id, name)| crate::metadata::ColumnFamilyMeta {
+                id,
+                name: name.to_owned(),
+                created_at: 0,
+                deleted_at: None,
+                drop_sequence: None,
+                dropped_sst_names: Vec::new(),
+                reclaimed: false,
+            })
+            .collect();
+        Ok(crate::metadata::Manifest::selected_families(
+            catalog.live.frontiers.clone(),
+            families,
+        ))
+    }
+}
+
 impl Catalog {
     pub(super) fn cache_metadata(&self, root: &mut Root) -> MidgeResult<(Self, Encoded)> {
         let mut catalog = Self {

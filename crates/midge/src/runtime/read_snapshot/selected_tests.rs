@@ -1,19 +1,188 @@
 use super::{Arc, Fs, MidgeError, MidgeResult, ReadSnapshot, SkipListMemtable};
+use crate::runtime::{snapshot_cache::SnapshotCache, state::LocalStartup, RuntimeState};
 use cntryl_midge_core::{
     codec::CompressionPolicy,
     common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT},
     io::{FsError, RealFs},
 };
 use cntryl_midge_durability::selection::{
-    local::{self, Catalog, Journal, TableFactory},
+    local::{self, Catalog, CatalogEdit, Journal, TableFactory},
     wal::Transaction,
 };
 use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
 
+fn local_runtime(
+    directory: &tempfile::TempDir,
+    memory: &ResourceBudget,
+) -> MidgeResult<RuntimeState> {
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    RuntimeState::try_from(LocalStartup {
+        db_path: directory.path(),
+        fs,
+        owner: [1; 16],
+        memory,
+        timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+    })
+}
+
+#[test]
+fn should_reuse_live_readers_when_a_frozen_memtable_is_flushed() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
+    let mut state = local_runtime(&directory, &memory)?;
+    let handle = state.wal.local_catalog()?.clone();
+    let cache = SnapshotCache::new();
+    let publish = |state: &RuntimeState| {
+        cache.publish_from_state(state, 0, None);
+        cache.finish_publication(state.applied_sequence);
+        cache.load_family(0).unwrap()
+    };
+    let frozen = state.column_families[&0].memtable.clone();
+    frozen.put_with_seq(b"a".to_vec(), b"old".to_vec(), 1, None)?;
+    frozen.put_with_seq(b"d".to_vec(), b"retained".to_vec(), 2, None)?;
+    state.applied_sequence = 2;
+    let (earlier, pinned) = publish(&state);
+    frozen.delete_range_with_seq(b"a", b"c", 3)?;
+    let family = state.get_cf_mut(0).unwrap();
+    family.immutable_memtables.push(frozen.clone());
+    family.memtable = Arc::new(SkipListMemtable::new());
+    family
+        .memtable
+        .put_with_seq(b"b".to_vec(), b"live".to_vec(), 5, None)?;
+    state.applied_sequence = 6;
+    let (_, freezing) = publish(&state);
+    let selected = handle.selected(timeout)?;
+    let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
+    let table = factory.flush(&frozen, 4, &memory)?.id();
+    let edit = CatalogEdit::PrepareFlush {
+        table,
+        source: frozen,
+        through: 4,
+    };
+    handle.publish(selected.root(), [10; 16], edit, timeout)?;
+    let pending = Arc::new(handle.selected(timeout)?);
+    state.install_local_views(pending.clone(), &memory)?;
+    let (_, preparing) = publish(&state);
+
+    // Act
+    handle.publish(
+        pending.root(),
+        [11; 16],
+        CatalogEdit::CommitIntent([10; 16]),
+        timeout,
+    )?;
+    let committed = Arc::new(handle.selected(timeout)?);
+    let pressure = memory.reserve(memory.limit() - memory.used(), "test pressure")?;
+    let denied = state.install_local_views(committed.clone(), &memory);
+    drop(pressure);
+    let (_, unchanged) = publish(&state);
+    state.install_local_views(committed, &memory)?;
+    state.get_cf_mut(0).unwrap().immutable_memtables.clear();
+    let (through, current) = publish(&state);
+    let regressed = state.install_local_views(pending, &memory);
+    state.column_families[&0]
+        .memtable
+        .put_with_seq(b"d".to_vec(), b"new".to_vec(), 7, None)?;
+    state.applied_sequence = 8;
+    let (latest, updated) = publish(&state);
+
+    // Assert
+    assert!(Arc::ptr_eq(&freezing, &preparing));
+    assert!(matches!(denied, Err(MidgeError::ResourceLimit(_))));
+    assert!(Arc::ptr_eq(&preparing, &unchanged));
+    assert!(matches!(regressed, Err(MidgeError::WriteConflict(_))));
+    assert_eq!(state.manifest.files[0].name, table.name());
+    assert_eq!(pinned.get(b"a", earlier)?, Some(b"old".to_vec()));
+    assert_eq!(freezing.get(b"a", through)?, None);
+    assert_eq!(freezing.get(b"d", through)?, Some(b"retained".to_vec()));
+    assert_eq!(current.get(b"b", through)?, Some(b"live".to_vec()));
+    assert_eq!(current.get(b"d", through)?, Some(b"retained".to_vec()));
+    assert_eq!(current.get(b"a", through)?, None);
+    assert_eq!(current.pinned_sst_names().len(), 1);
+    assert!(Arc::ptr_eq(&current, &updated));
+    assert_eq!(updated.get(b"d", latest)?, Some(b"new".to_vec()));
+    assert_eq!(
+        updated.range_scan(b"d", b"z", through)?,
+        [(b"d".to_vec(), b"retained".to_vec())]
+    );
+    let keys = updated
+        .state_scan(None, None, true, latest)
+        .map(|row| row.map(|(key, _)| key.to_vec()))
+        .collect::<MidgeResult<Vec<_>>>()?;
+    assert_eq!(keys, [b"d".to_vec(), b"b".to_vec()]);
+    Ok(())
+}
+
+#[test]
+fn should_preserve_family_views_when_a_selected_handle_fails_verification() -> MidgeResult<()> {
+    use crate::runtime::state::ColumnFamilyState;
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
+    let mut state = local_runtime(&directory, &memory)?;
+    let handle = state.wal.local_catalog()?.clone();
+    let default = state.manifest.read_view_for(0);
+    let initial = handle.selected(timeout)?;
+    let create = CatalogEdit::CreateFamily("events".into());
+    handle.publish(initial.root(), [10; 16], create, timeout)?;
+    let created = Arc::new(handle.selected(timeout)?);
+    let mismatch = state.install_local_views(created.clone(), &memory);
+    state
+        .column_families
+        .insert(1, ColumnFamilyState::new(1, "events".into()));
+    state.install_local_views(created.clone(), &memory)?;
+    let before = state.manifest.read_view_for(1);
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"a".to_vec(), b"row".to_vec(), 1, None)?;
+    let factory = TableFactory::from_selection(&created, 1, 4096, CompressionPolicy::None)?;
+    let table = factory.flush(&source, 2, &memory)?.id();
+    let prepare = CatalogEdit::PrepareFlush {
+        table,
+        source,
+        through: 2,
+    };
+    handle.publish(created.root(), [11; 16], prepare, timeout)?;
+    let pending = handle.selected(timeout)?;
+    let commit = CatalogEdit::CommitIntent([11; 16]);
+    handle.publish(pending.root(), [12; 16], commit, timeout)?;
+    let selected = Arc::new(handle.selected(timeout)?);
+    let path = directory.path().join(table.name());
+    let original = std::fs::read(&path)?;
+    let mut damaged = original.clone();
+    damaged[16] ^= 1;
+
+    // Act
+    let future = state.install_local_views(selected.clone(), &memory);
+    state.applied_sequence = 2;
+    std::fs::write(&path, damaged)?;
+    let failed = state.install_local_views(selected.clone(), &memory);
+    let retained = state.manifest.read_view_for(1);
+    let old_inventory = state.manifest.files.len();
+    std::fs::write(&path, original)?;
+    state.install_local_views(selected, &memory)?;
+    let cache = SnapshotCache::new();
+    cache.publish_from_state(&state, 1, None);
+    let (through, snapshot) = cache.load_family(1).unwrap();
+
+    // Assert
+    assert!(matches!(mismatch, Err(MidgeError::WriteConflict(_))));
+    assert!(matches!(future, Err(MidgeError::WriteConflict(_))));
+    assert!(matches!(failed, Err(MidgeError::Corruption(_))));
+    assert!(Arc::ptr_eq(&before, &retained));
+    assert_eq!(old_inventory, 0);
+    assert!(Arc::ptr_eq(&default, &state.manifest.read_view_for(0)));
+    assert!(!Arc::ptr_eq(&before, &state.manifest.read_view_for(1)));
+    assert_eq!(snapshot.get(b"a", through)?, Some(b"row".to_vec()));
+    Ok(())
+}
+
 #[test]
 fn should_keep_pinned_snapshots_stable_when_refreshing_a_worker_selection() -> MidgeResult<()> {
-    use crate::runtime::snapshot_cache::SnapshotCache;
-    use local::{CatalogEdit, LocalSelection};
+    use local::LocalSelection;
 
     // Arrange
     let directory = tempfile::tempdir()?;

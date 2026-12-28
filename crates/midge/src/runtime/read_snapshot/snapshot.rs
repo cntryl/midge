@@ -87,7 +87,6 @@ impl ReadSnapshot {
                 memtable,
                 immutable_memtables,
                 sst_view,
-                selected: None,
                 sst_fs,
                 sst_path_prefix,
                 memory_mode,
@@ -307,7 +306,7 @@ impl ReadSnapshot {
                 {
                     continue;
                 }
-                let reader = match &self.selected {
+                let reader = match &self.sst_view.selected {
                     Some(tables) => {
                         super::selected::ScanReader::Selected(tables.reader(&file_meta)?)
                     }
@@ -349,6 +348,18 @@ impl ReadSnapshot {
         // Treat empty bounds as unbounded
         let start_opt = if start.is_empty() { None } else { Some(start) };
         let end_opt = if end.is_empty() { None } else { Some(end) };
+
+        if self.sst_view.selected.is_some() {
+            return Arc::new(self.clone())
+                .state_scan(
+                    start_opt.map(<[u8]>::to_vec),
+                    end_opt.map(<[u8]>::to_vec),
+                    false,
+                    seq,
+                )
+                .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
+                .collect();
+        }
 
         for (key, state) in self.memtable.range_raw_state_at(start_opt, end_opt, seq) {
             Self::merge_state(&mut states, key, state)?;
