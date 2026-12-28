@@ -128,3 +128,55 @@ fn should_invalidate_partial_writer_when_a_spilled_member_changes_family() {
     assert!(writer.prefix().is_err());
     assert!(writer.append(batch(4, 1), [Ok([row(5)])]).is_err());
 }
+
+#[test]
+fn should_keep_the_prior_selected_prefix_when_the_next_barrier_fails() {
+    // Arrange
+    let mut root = first();
+    let mut bytes = Vec::new();
+    let mut writer = SegmentWriter::start(&mut bytes, &root, 1, None).unwrap();
+    writer.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    root.active = Some(writer.sync(|_| Ok(())).unwrap());
+    writer.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+
+    // Act
+    let failed = writer.sync(|_| Err(crate::selection::invalid("sync failure")));
+
+    // Assert
+    assert!(failed.is_err());
+    assert!(writer.seal().is_err());
+    let summary = root
+        .replay_active(&mut Cursor::new(bytes), None, |_, row| {
+            assert_eq!(row.seq, 2);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(summary.link.last_sequence, 3);
+}
+
+#[test]
+fn should_reject_a_sibling_segment_when_the_expected_predecessor_differs() {
+    // Arrange
+    let mut root = first();
+    let mut writer = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    writer.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let (_, _, sealed) = writer.seal().unwrap();
+    let mut link = sealed.link;
+    let mut next = SegmentWriter::start(Vec::new(), &root, 3, Some(link)).unwrap();
+    next.append(batch(6, 1), [Ok([row(7)])]).unwrap();
+    let (bytes, prefix, expected) = next.seal().unwrap();
+    root.active = Some(prefix);
+
+    // Act
+    let mut source = Cursor::new(bytes);
+    let replay = root
+        .replay_active(&mut source, Some(link), |_, _| Ok(()))
+        .unwrap();
+    link.digest[0] ^= 1;
+    let sibling = root.replay_active(&mut source, Some(link), |_, _| panic!("wrong chain"));
+
+    // Assert
+    assert_eq!(replay, expected);
+    assert!(sibling.is_err());
+    assert!(SegmentWriter::start(Vec::new(), &root, 5, Some(link)).is_err());
+}
