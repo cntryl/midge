@@ -1,0 +1,93 @@
+use super::cloud::{cloud_root, control};
+use super::wal::{batch, row};
+use super::*;
+use crate::selection::wal::{Link, SegmentWriter};
+use cntryl_midge_core::common::OperationDeadline;
+use cntryl_midge_core::simulation::clock::SimulatedClock;
+use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
+
+fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>, Prefix, Link) {
+    let mut log = SegmentWriter::start(Vec::new(), root, id, previous).unwrap();
+    log.append(batch(begin, 1), [Ok([row(begin + 1)])]).unwrap();
+    let (bytes, prefix, summary) = log.seal().unwrap();
+    (bytes, prefix, summary.link)
+}
+
+#[test]
+fn should_wait_for_the_missing_predecessor_when_uploads_finish_in_reverse_order() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let (a, first, link) = segment(&root, 1, None, 1);
+    let (b, second, tip) = segment(&root, 2, Some(link), 5);
+    let plan = writer.upload_plan().unwrap();
+    let last = plan.stage(&b, second, Some(link), &deadline).unwrap();
+
+    // Act
+    let gap = writer.publish_wal([8; 16], &last, &deadline);
+    let unselected = source.read(&deadline).unwrap();
+    let head = plan.stage(&a, first, None, &deadline).unwrap();
+    writer.publish_wal([9; 16], &head, &deadline).unwrap();
+    writer.publish_wal([10; 16], &last, &deadline).unwrap();
+    let duplicate = writer.publish_wal([11; 16], &last, &deadline);
+    writer.release(&deadline).unwrap();
+    let fresh = control(&store, &clock);
+    let mut rows = vec![];
+    let selected = fresh
+        .replay(&deadline, |_, row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert!(gap.is_err());
+    assert_eq!(unselected, root);
+    assert!(duplicate.is_err());
+    assert_eq!(rows, [row(2), row(6)]);
+    assert_eq!(selected.publication, [10; 16]);
+    let successor = fresh.acquire([12; 16], &deadline).unwrap();
+    assert_eq!(successor.wal_tip(), Some(tip));
+    assert!(successor.upload_plan().is_err());
+}
+
+#[test]
+fn should_refuse_a_changed_sealed_segment_before_delivering_any_rows_or_acquiring_the_lease() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let plan = writer.upload_plan().unwrap();
+    let (a, first, link) = segment(&root, 1, None, 1);
+    let (b, second, _) = segment(&root, 2, Some(link), 5);
+    let head = plan.stage(&a, first, None, &deadline).unwrap();
+    let last = plan.stage(&b, second, Some(link), &deadline).unwrap();
+    writer.publish_wal([8; 16], &head, &deadline).unwrap();
+    writer.publish_wal([9; 16], &last, &deadline).unwrap();
+    writer.release(&deadline).unwrap();
+    let mut image = store.image();
+    let body = image
+        .objects
+        .values_mut()
+        .find(|bytes| **bytes == b)
+        .unwrap();
+    *body.last_mut().unwrap() ^= 1;
+    let damaged = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+    let fresh = control(&damaged, &clock);
+
+    // Act
+    let replay = fresh.replay(&deadline, |_, _| panic!("partial remote history"));
+    let takeover = fresh.acquire([12; 16], &deadline);
+
+    // Assert
+    assert!(replay.is_err());
+    assert!(takeover.is_err());
+    assert_eq!(damaged.image().objects, image.objects);
+}

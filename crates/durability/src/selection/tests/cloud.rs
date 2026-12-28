@@ -8,7 +8,7 @@ use cntryl_midge_storage::object_store::{
 };
 use std::time::Duration;
 
-fn cloud_root() -> Genesis {
+pub(super) fn cloud_root() -> Genesis {
     Genesis {
         database: DATABASE,
         owner: WRITER,
@@ -28,7 +28,7 @@ fn control_fault(fate: Fate) -> Schedule {
     }
 }
 
-fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> ControlStore {
+pub(super) fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> ControlStore {
     let cloud = Arc::new(CloudStorage::new(
         Arc::new(store.process()),
         "db".to_owned(),
