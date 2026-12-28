@@ -14,6 +14,90 @@ fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>
 }
 
 #[test]
+fn should_restore_the_selected_cloud_cut_after_the_source_advances() {
+    // Arrange
+    let clock = SimulatedClock::new();
+    let source_store = SimulatedObjectStore::eager();
+    let backup_store = SimulatedObjectStore::eager();
+    let target_store = SimulatedObjectStore::eager();
+    let source = control(&source_store, &clock);
+    let backup = control(&backup_store, &clock);
+    let target = control(&target_store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let pool = cntryl_midge_core::common::resource_budget::ResourceBudget::new(4 * 1024 * 1024);
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let (a, first, link) = segment(&root, 1, None, 1);
+    let (b, second, _) = segment(&root, 2, Some(link), 5);
+    let plan = writer.upload_plan().unwrap();
+    let head = plan.stage(&a, first, None, &deadline).unwrap();
+    let tail = plan.stage(&b, second, Some(link), &deadline).unwrap();
+    writer.publish_wal([8; 16], &head, &deadline).unwrap();
+    writer.create_family("events", [9; 16], &deadline).unwrap();
+    let cut = source.backup(&backup, [10; 16], &pool, &deadline).unwrap();
+    writer.publish_wal([11; 16], &tail, &deadline).unwrap();
+    writer.drop_family(1, [12; 16], &deadline).unwrap();
+
+    // Act
+    let restored = backup.restore(&target, [13; 16], &pool, &deadline).unwrap();
+    let fresh = control(&target_store, &clock);
+    let mut rows = vec![];
+    let selected = fresh
+        .replay(&deadline, |_, record| {
+            rows.push(record);
+            Ok(())
+        })
+        .unwrap();
+    let successor = fresh.acquire([14; 16], &deadline).unwrap();
+
+    // Assert
+    assert!(backup.acquire([15; 16], &deadline).is_err());
+    assert_eq!(restored, selected);
+    assert_eq!(selected.predecessor, cut.identity().unwrap());
+    assert_eq!(rows, [row(2)]);
+    assert_eq!(successor.wal_tip(), Some(link));
+    assert_eq!(successor.catalog().family_id("events"), Some(1));
+    assert!(successor.upload_plan().is_err());
+    assert!(!target_store
+        .image()
+        .objects
+        .values()
+        .any(|bytes| *bytes == b));
+    assert_eq!(pool.used(), 0);
+    let before = target_store.image();
+    assert!(backup.restore(&target, [16; 16], &pool, &deadline).is_err());
+    assert_eq!(before.objects, target_store.image().objects);
+}
+
+#[test]
+fn should_reject_cloud_restore_before_target_claim_when_the_backup_is_damaged() {
+    // Arrange
+    let clock = SimulatedClock::new();
+    let source_store = SimulatedObjectStore::eager();
+    let backup_store = SimulatedObjectStore::eager();
+    let target_store = SimulatedObjectStore::eager();
+    let source = control(&source_store, &clock);
+    let backup = control(&backup_store, &clock);
+    let target = control(&target_store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let pool = cntryl_midge_core::common::resource_budget::ResourceBudget::new(4 * 1024 * 1024);
+    source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let cut = source.backup(&backup, [8; 16], &pool, &deadline).unwrap();
+    let path = format!("db/{}", local::metadata_path(&cut.manifest).unwrap().0);
+    let mut image = backup_store.image();
+    image.objects.remove(&path).unwrap();
+    let broken = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+
+    // Act
+    let result = control(&broken, &clock).restore(&target, [9; 16], &pool, &deadline);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(target_store.keys(), [] as [String; 0]);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_keep_the_live_suffix_when_a_dropped_family_covers_only_the_first_segment() {
     // Arrange
     let store = SimulatedObjectStore::eager();
