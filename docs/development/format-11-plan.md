@@ -35,6 +35,13 @@ These are journal operations. The engine and CLI still use the existing
 backup protocol. The new read-only salvage API reports raw transactions
 and omitted extents for an active segment only.
 
+The [cloud backup and restore](../../crates/durability/src/selection/remote/backup.rs)
+operations copy a verified cut into a separate prefix. They bind the copied
+manifest, intents, sealed WAL and tables to destination object versions and
+publish the released control record last. The backup role permits restore
+and rejects writer acquisition. Copies charge a resident object and transfer
+buffers to the supplied budget. Only remote selections are included.
+
 The [cloud control store](../../crates/durability/src/selection/remote.rs)
 checks the same manifest and intent model, including on takeover. Family
 changes and ID reservations return only after conditional publication.
@@ -46,11 +53,24 @@ The engine must still drain the incumbent and reconcile its private cache.
 Both journals can extend sequence and segment reservations without selecting
 buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
 can stage sealed segments independently under a confirmed reservation.
-The writer accepts only the next link. The [remote replay path](../../crates/durability/src/selection/history/cloud.rs)
-checks the entire chain before delivering records. The upload API currently
-accepts a resident segment. Its caller must budget the segment and upload
-buffers. The runtime still needs to connect staged uploads, backpressure,
-cache recovery and acknowledgement waiters to these operations.
+The writer accepts only the next link. Workers can read a sealed segment
+from selected cache history under a memory budget. The
+[remote replay path](../../crates/durability/src/selection/history/cloud.rs)
+checks the entire chain before delivering records.
+
+The [private cache](../../crates/durability/src/selection/local/journal/cache.rs)
+uses one confirmed reservation. The writer checks lease validity before
+and after each cache effect. [Same-cache recovery](../../crates/durability/src/selection/remote/cache.rs)
+requires the same owner and epoch, a proven remote ancestor and an exact
+overlap at the remote tip. It replays only the unpublished selected suffix.
+It is read-only. The runtime still needs to reconcile this suffix under
+writer authority and connect uploads, backpressure and acknowledgement waiters.
+
+The [journal group adapter](../../crates/durability/src/selection/local/journal/group.rs)
+accepts the engine's prepared transactions. A strict barrier can cover
+earlier buffered groups and select an exact offset even when later bytes
+reach storage. Append IDs and sync generations are independent. The WAL
+actor still needs a worker that owns this journal.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
 prepares flushes and compactions with verified V6 outputs. A local GCS XML
@@ -72,6 +92,12 @@ The low-level `StorageObjectMetadata::generation` field now carries an
 `ObjectGeneration` enum so callers cannot send an S3 or Azure version as
 a GCS precondition.
 
+The [local table factory](../../crates/durability/src/selection/local/tables.rs)
+opens selected V6 inputs for the engine merge executor and streams the
+outputs through the same encoder used by the buffered builder. The
+[compaction tests](../../crates/midge/src/compaction/v6_tests.rs) cover
+reopen, expiry, range deletion, input damage and memory pressure.
+
 The shared row codec in `cntryl-midge-table` now exposes
 `sst::encoding::encode_entry` and `sst::encoding::decode`. These replace
 `encode_v5` and `decode_with_format`. Validate the table format at file
@@ -81,7 +107,7 @@ no longer selects or rejects a file.
 Remaining work includes wiring the journal and V6 into the engine, bounding
 metadata edit allocations, checking compatibility at every entry point,
 cache reconciliation, engine handoff, reader-safe reclamation, CLI inspection
-and salvage, engine and cloud restore, and removal of superseded formats.
+and salvage, engine backup and restore, and removal of superseded formats.
 Keep the draft open until all ten gates are accounted for.
 
 ## Design decisions
