@@ -75,6 +75,52 @@ fn control(cloud: Arc<CloudStorage>) -> (ControlStore, Genesis) {
 }
 
 #[test]
+fn should_rebind_selected_v6_tables_when_restoring_to_a_new_cloud_namespace() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let backup = Fixture::new(Dialect::GcsXml);
+    let restored = Fixture::new(Dialect::GcsXml);
+    let cloud = |fixture: &Fixture| Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (source, genesis) = control(cloud(&fixture));
+    let (archive, _) = control(cloud(&backup));
+    let (target, _) = control(cloud(&restored));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let memory = ResourceBudget::new(4 * 1024 * 1024);
+    let mut writer = source.initialize([3; 16], genesis, &deadline).unwrap();
+    let table = remote_output(&fixture, cloud(&fixture), &deadline, 5);
+    let key = table.id().remote_key();
+    let path = fixture.dialect.path(&key);
+    writer
+        .prepare_flush([6; 16], 3, vec![table], &deadline)
+        .unwrap();
+    writer.commit_intent([6; 16], [7; 16], &deadline).unwrap();
+    source
+        .backup(&archive, [8; 16], &memory, &deadline)
+        .unwrap();
+    fixture.state.lock().unwrap().objects.remove(&path);
+
+    // Act
+    archive
+        .restore(&target, [9; 16], &memory, &deadline)
+        .unwrap();
+    let next = target.acquire([10; 16], &deadline).unwrap();
+    let (_, table) = next.catalog().tables().next().unwrap();
+    let cache = Arc::new(RealFs::new(restored.directory.path()).unwrap());
+    let view = table
+        .remote_view(cache, cloud(&restored), &deadline)
+        .unwrap();
+    let reader = view.reader(memory.clone().into()).unwrap();
+    let state = reader.get(b"k", 3, 0).unwrap();
+
+    // Assert
+    assert!(matches!(state, KeyState::Value(v, 2, ..) if v.as_ref() == b"v"));
+    assert!(archive.acquire([11; 16], &deadline).is_err());
+    assert_eq!(restored.object(&key).0, backup.object(&key).0);
+    drop(reader);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
 fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transaction() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);

@@ -157,6 +157,39 @@ pub(in crate::selection) fn check_extent(io: &BlockingCloud<'_>, root: &Root) ->
     load_pages(root, |reference| read_page(io, root, reference)).map(drop)
 }
 
+pub(in crate::selection) fn copy_to(
+    copy: &objects::CopyObjects<'_>,
+    root: &mut Root,
+) -> MidgeResult<()> {
+    let pages = load_pages(root, |reference| read_page(&copy.source, root, reference))?;
+    root.wal = None;
+    for mut page in pages {
+        for entry in &mut page.entries {
+            let link = entry.summary.link;
+            let prefix = Prefix {
+                segment: link.segment,
+                digest: link.digest,
+                end: entry.end,
+            };
+            let from = identity(&copy.source, prefix)?;
+            if entry.version.as_ref() != Some(&objects::version(&from)?) {
+                return Err(invalid("backup WAL version changed"));
+            }
+            copy.body(&key(prefix), from, prefix.digest)?;
+            entry.version = Some(objects::version(&identity(&copy.target, prefix)?)?);
+        }
+        page.previous = root.wal.take();
+        let bytes = super::wire::encode(MAGIC, &page)?;
+        root.wal = Some(objects::store(
+            &copy.target,
+            Kind::WalHistory,
+            page.id,
+            &bytes,
+        )?);
+    }
+    Ok(())
+}
+
 pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,

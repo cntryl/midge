@@ -19,6 +19,24 @@ impl Encoded {
 }
 
 impl Catalog {
+    pub(in crate::selection) fn copy_to(
+        &mut self,
+        copy: &crate::selection::objects::CopyObjects<'_>,
+        root: &mut Root,
+    ) -> MidgeResult<()> {
+        for placement in self.live.tables.values_mut() {
+            placement.table.copy_to(copy)?;
+        }
+        for intent in self.intents.pending.values_mut() {
+            for output in &mut intent.outputs {
+                output.copy_to(copy)?;
+            }
+        }
+        self.live.edit = root.publication;
+        self.intents.edit = root.publication;
+        self.encode()?.stage_cloud(&copy.target, root, self)
+    }
+
     pub(in crate::selection) fn read_cloud(
         io: &BlockingCloud<'_>,
         root: &Root,

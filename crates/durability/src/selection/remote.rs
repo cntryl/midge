@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod backup;
 mod handoff;
 mod publication;
 mod uploads;
@@ -211,6 +212,13 @@ impl ControlStore {
         {
             return Err(invalid("foreign control namespace"));
         }
+        self.read_selection(deadline)
+    }
+
+    fn read_selection(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         let io = BlockingCloud::new(&self.cloud, deadline);
         let (control, version) = self.load(&io)?;
         let root = control.selected.read(&io, self.database)?;

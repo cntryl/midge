@@ -2,9 +2,40 @@
 use super::{
     catalog::metadata_path, digest, invalid, wire, Identity, Kind, Reference, CONTROL_LIMIT,
 };
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use serde::{de::DeserializeOwned, Serialize};
+
+/// Provider identities belong to a single namespace. Copy from a pinned
+/// version and verify its content before binding the destination version.
+pub(super) struct CopyObjects<'a> {
+    pub source: BlockingCloud<'a>,
+    pub target: BlockingCloud<'a>,
+    pub memory: &'a ResourceBudget,
+}
+
+impl CopyObjects<'_> {
+    pub fn body(
+        &self,
+        key: &str,
+        head: ObjectMetadata,
+        expected: super::Fingerprint,
+    ) -> MidgeResult<()> {
+        let length = usize::try_from(head.size).map_err(|_| invalid("cloud copy extent"))?;
+        let _copy = self
+            .memory
+            .reserve(length.saturating_mul(3), "cloud backup object")?;
+        let bytes = self
+            .source
+            .get_identity_range(key, head)?
+            .ok_or_else(|| invalid("backup source disappeared"))?;
+        if bytes.len() != length || digest(&bytes) != expected {
+            return Err(invalid("changed backup object"));
+        }
+        self.target.put_immutable_terminal(key, &bytes)
+    }
+}
 
 pub(super) fn version(head: &ObjectMetadata) -> MidgeResult<String> {
     let identity = (&head.etag, &head.generation);

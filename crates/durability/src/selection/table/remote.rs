@@ -7,6 +7,7 @@ use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,39 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
+    pub(in crate::selection) fn copy_to(
+        &mut self,
+        copy: &crate::selection::objects::CopyObjects<'_>,
+    ) -> MidgeResult<()> {
+        let (head, _) = self.identity(&copy.source)?;
+        let key = self.id.remote_key();
+        copy.body(&key, head, self.digest)?;
+        self.remote = None;
+        let (head, version) = self.identity(&copy.target)?;
+        let mut hash = sha2::Sha256::new();
+        let mut start = 0;
+        let _window = copy
+            .memory
+            .reserve(64 * 1024, "V6 copied table verification")?;
+        while start < self.length {
+            let end = start.saturating_add(64 * 1024).min(self.length);
+            let bytes = copy
+                .target
+                .get_identity_slice(&key, start..end, head.clone())?
+                .ok_or_else(|| invalid("missing copied table"))?;
+            if bytes.len() as u64 != end - start {
+                return Err(invalid("short copied table"));
+            }
+            hash.update(&bytes);
+            start = end;
+        }
+        if hash.finalize()[..] != self.digest {
+            return Err(invalid("copied table digest mismatch"));
+        }
+        self.remote = Some(version);
+        Ok(())
+    }
+
     fn identity(&self, io: &BlockingCloud<'_>) -> MidgeResult<(ObjectMetadata, Version)> {
         let head = io
             .range_identity(&self.id.remote_key())?
