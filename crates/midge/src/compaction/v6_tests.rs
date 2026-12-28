@@ -233,6 +233,138 @@ fn should_recover_the_selected_v6_compaction_when_the_source_tables_are_retired(
     Ok(())
 }
 
+fn assert_v6_range_fragments(
+    fs: &dyn Fs,
+    catalog: &Catalog,
+    budget: &ResourceBudget,
+) -> MidgeResult<()> {
+    let mut fragments = Vec::new();
+    for (_, output) in catalog.tables() {
+        let reader = output.open_local(fs, budget.clone().into())?;
+        let previous = fragments.len();
+        reader.visit_ranges(false, |range| {
+            fragments.push(range.clone());
+            Ok(true)
+        })?;
+        assert!(fragments.len() <= previous + 1);
+    }
+    fragments.sort_by(|a, b| a.start.cmp(&b.start));
+    assert!(fragments.len() >= 3);
+    assert_eq!(fragments.first().unwrap().start, b"k08");
+    assert_eq!(fragments.last().unwrap().end, b"k88");
+    assert!(fragments
+        .iter()
+        .all(|range| range.seq == 5 && range.start < range.end));
+    assert!(fragments
+        .windows(2)
+        .all(|pair| pair[0].end == pair[1].start));
+    Ok(())
+}
+
+#[test]
+fn should_preserve_v6_snapshot_visibility_when_a_range_crosses_multiple_output_cuts(
+) -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let mut journal = start(fs.clone())?;
+    let setup = ResourceBudget::new(8 * 1024 * 1024);
+    let source = SkipListMemtable::new();
+    for index in 0_u8..96 {
+        let key = format!("k{index:02}").into_bytes();
+        if (8..88).contains(&index) && index % 4 == 1 {
+            // Interleave newer live points through the deleted span.
+            source.put_with_seq(key, vec![index; 32], 6, None)?;
+        } else {
+            source.put_with_seq(key.clone(), b"older".to_vec(), 1, None)?;
+            source.put_with_seq(key, vec![index; 32], 3, None)?;
+        }
+    }
+    source.delete_range_with_seq(b"k08", b"k88", 5)?;
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let frozen = factory.flush(&source, 6, &setup)?;
+    let input = frozen.id();
+    journal.prepare_flush([20; 16], frozen)?;
+    journal.commit_intent([20; 16], [21; 16])?;
+    let before = Catalog::read(fs.as_ref(), &local::read(fs.as_ref(), DB)?)?;
+    let (_, table) = before.tables().next().unwrap();
+    let original = table.open_local(fs.as_ref(), setup.clone().into())?;
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let mut plan = CompactionPlan::new(0, 0, 1)
+        .with_output_seq(6)
+        .with_snapshot_horizon(Some(3))
+        .with_tombstone_gc_eligibility(true, true);
+    plan.compaction_memory_limit = 1024 * 1024;
+    plan.target_sst_size = 1024;
+    plan.add_test_source(input.name());
+    let budget = ResourceBudget::new(plan.compaction_memory_limit);
+
+    // Act
+    let names = execute_compaction_at_target(
+        &plan,
+        CompactionResources {
+            target_sst_size: plan.target_sst_size,
+            source_fan_in: LeveledCompactionConfig::default().max_compaction_input_files,
+            budget: budget.clone(),
+            grandparent_overlap_rolls: None,
+        },
+        &factory,
+        Path::new(""),
+        None,
+        None,
+        CompactionStaging::default(),
+    )?;
+    let peak = budget.peak();
+    let outputs = names
+        .iter()
+        .map(|name| factory.verify_output(name, budget.clone()))
+        .collect::<MidgeResult<Vec<_>>>()?;
+    journal.prepare_compaction([22; 16], vec![input.table], 1, outputs)?;
+    journal.commit_intent([22; 16], [23; 16])?;
+    drop(journal);
+    let recovered = local::recover_memtables(fs.as_ref(), DB, &budget)?;
+    let catalog = Catalog::read(fs.as_ref(), &recovered.root)?;
+    let view = crate::runtime::ReadSnapshot::from_selected_local(
+        fs.clone(),
+        &recovered,
+        &catalog,
+        0,
+        0,
+        &budget,
+    )?;
+
+    // Assert
+    assert!(peak > 0 && peak <= budget.limit());
+    assert!(catalog.retired(input.table));
+    assert_eq!(view.pinned_sst_names().len(), names.len());
+    assert_v6_range_fragments(fs.as_ref(), &catalog, &budget)?;
+    for sequence in [3, 5, 6] {
+        let mut expected = Vec::new();
+        for index in 0..96 {
+            let key = format!("k{index:02}").into_bytes();
+            let value = match original.get(&key, sequence, 0)? {
+                KeyState::Value(bytes, ..) => Some(bytes.to_vec()),
+                KeyState::Absent | KeyState::Tombstone(_) => None,
+            };
+            assert_eq!(
+                view.get(&key, sequence)?,
+                value,
+                "k{index:02} at {sequence}"
+            );
+            if let Some(value) = value {
+                expected.push((key, value));
+            }
+        }
+        assert_eq!(view.range_scan(b"", b"", sequence)?, expected);
+    }
+    drop(view);
+    drop(recovered);
+    drop(original);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(setup.used(), 0);
+    Ok(())
+}
+
 #[test]
 fn should_compact_twenty_thousand_v6_ranges_with_one_mib() -> MidgeResult<()> {
     // Arrange: the input is larger than the entire compaction pool. Leave
