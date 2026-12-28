@@ -244,13 +244,14 @@ benchmark deadline fail the run.
 
 The [SST V6 design proposal](sst-v6-design.md) records the layout, measurements and open decisions.
 
-Run both targets on the same machine. Repeat each command in three fresh
-processes and keep the timestamped reports in `crates/table/target/stress/`.
+Run all three targets on the same machine. Repeat each command in three fresh
+processes and keep the timestamped reports in each crate's `target/stress/`.
 Treat noisy rows as inconclusive.
 
 ```bash
 cargo bench --locked -j 2 -p cntryl-midge-table --bench tier1_hotpath_sst_layout -- --profile default --samples 7 --warmup-samples 2 --micro-sample-duration-ms 120 --no-progress
 cargo bench --locked -j 2 -p cntryl-midge-table --bench tier2_subsystem_sst_layout -- --profile default --samples 7 --warmup-samples 2 --no-progress
+cargo bench --locked -j 2 -p cntryl-midge --bench tier2_subsystem_sst_verified_open -- --profile default --samples 7 --warmup-samples 2 --no-progress
 ```
 
 For each 8, 16, 32 and 64 KiB page target, the
@@ -266,9 +267,20 @@ check eviction, reopen and memory release without timing the workload.
 Tier 1 measures a 50% hit mix and the oldest snapshot with resident data
 and metadata. Tier 2 opens a fresh reader for a single hit, 32 dispersed
 lookups and the oldest snapshot. It disables the engine block cache and
-allows a warm OS cache. Its 32-row and 65,536-row scans use the production
-V5 cursor on an open reader. The separate V6 raw scan visits 65,536 versions.
-These scan units differ and cannot establish a scan performance gate.
+allows a warm OS cache. The snapshot scans compare open V5 and V6 readers
+in both directions. Each emits one state per visible point key, including
+tombstones. Both apply the same range coverage at the same snapshot and clock.
+The harness checks exact equality before timing the 32-state short scan,
+the 65,539-state full scan and the three-state historical scan. The separate
+V6 raw walk visits 65,536 physical versions and uses its own unit.
+
+The verified-open benchmark uses one selected V6 file per page size. It
+verifies the publication before timing, then opens a fresh handle and reads
+the same key in each sample. Compare `v6_direct_first` with
+`v6_verified_first` to measure the cost of the selected local open, including
+the full-file digest. The V5 direct reader is a routing control. The V6
+metadata and decoded-byte observations count reader traffic after selection.
+The file size reports the additional bytes hashed on each verified open.
 
 Compare `v5_flat` and `v6_partitioned` at each page size. Keep earlier
 point-only repacker results separate. The V5 metadata metric counts the

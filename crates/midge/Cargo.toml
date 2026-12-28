@@ -153,6 +153,10 @@ name = "tier2_subsystem_read_amplification"
 harness = false
 
 [[bench]]
+name = "tier2_subsystem_sst_verified_open"
+harness = false
+
+[[bench]]
 name = "tier2_subsystem_event_loop"
 harness = false
 

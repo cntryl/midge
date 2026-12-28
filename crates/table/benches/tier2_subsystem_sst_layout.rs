@@ -2,6 +2,10 @@
 //! Compare first access and a batch of dispersed keys on a freshly opened SST.
 mod sst_layout;
 
+use bytes::Bytes;
+use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::types::{KeyState, RangeTombstone};
+use cntryl_midge_table::memtable::max_covering_seq;
 use cntryl_stress::{black_box, stress, stress_main, LogicalUnit, StressContext};
 use sst_layout::{key, Fixture, Reader, KEYS};
 use std::sync::Arc;
@@ -38,8 +42,7 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
     measure_scan_geometry(ctx, &fixture, page_bytes);
 }
 
-// The V6 raw walk includes each retained version. Report it separately from
-// a V5 snapshot scan so the two different units cannot be pooled.
+// Raw compaction work has a different unit from a snapshot scan.
 fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes: usize) {
     let v6 = fixture.v6().without_cache();
     ctx.benchmark(format!("v6_raw_scan_{page_bytes}"))
@@ -55,32 +58,106 @@ fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes:
             .expect("scan V6 points");
             assert_eq!(count, KEYS);
         });
-    let Reader::V5(reader) = fixture.open(false) else {
+    let Reader::V5(v5) = fixture.open(false) else {
         unreachable!()
     };
-    let reader = Arc::new(reader);
-    for (name, rows, repeats) in [("short", 32, 512), ("full", KEYS, 8)] {
-        let start = if rows == KEYS { 0 } else { KEYS / 2 };
-        let end = key((start + rows) * 2);
-        ctx.benchmark(format!("v5_{name}_scan_{page_bytes}"))
-            .logical_unit(LogicalUnit::new("scan_row"))
-            .operations_per_sample(repeats)
-            .measure_batch(rows, || {
-                let scan = reader.state_scan(
-                    Some(key(start * 2).to_vec()),
-                    Some(end.to_vec()),
-                    false,
-                    u64::MAX,
-                    0,
+    let v5 = Arc::new(v5);
+    let mut ranges = Vec::new();
+    v6.visit_ranges(false, |range| {
+        ranges.push(range.clone());
+        Ok(true)
+    })
+    .expect("load V6 range events");
+    assert_eq!(ranges, v5.range_tombstones_ref());
+    let cases = [
+        (
+            "short",
+            Some(key(KEYS)),
+            Some(key(KEYS + 64)),
+            u64::MAX,
+            32,
+            512,
+        ),
+        ("full", None, None, u64::MAX, KEYS + 3, 8),
+        ("history", Some(fixture.history), None, 9, 3, 8),
+    ];
+    for (name, start, end, snapshot, rows, repeats) in cases {
+        for reverse in [false, true] {
+            let direction = if reverse { "reverse" } else { "forward" };
+            let control = || {
+                let scan = v5.state_scan(
+                    start.map(Vec::from),
+                    end.map(Vec::from),
+                    reverse,
+                    snapshot,
+                    20,
                 );
-                let mut count = 0;
-                for item in scan {
-                    black_box(item.expect("read scan row"));
-                    count += 1;
-                }
-                assert_eq!(count, rows);
-            });
+                visible_states(scan, v5.range_tombstones_ref(), snapshot)
+            };
+            let trial = || {
+                let scan = v6
+                    .state_scan(
+                        start.map(Vec::from),
+                        end.map(Vec::from),
+                        reverse,
+                        snapshot,
+                        20,
+                    )
+                    .expect("open V6 snapshot scan");
+                visible_states(scan, &ranges, snapshot)
+            };
+            assert!(
+                control().eq(trial()),
+                "{name} {direction} snapshot mismatch"
+            );
+            assert_eq!(control().count() as u64, rows);
+            let scenario = format!("{name}_{direction}_scan_{page_bytes}");
+            measure_scan(ctx, &format!("v5_{scenario}"), rows, repeats, control);
+            measure_scan(ctx, &format!("v6_{scenario}"), rows, repeats, trial);
+        }
     }
+}
+
+// Both point cursors leave range deletes to the merge. Include that work
+// for both, and count a tombstone as one state just like a value.
+fn visible_states<'a>(
+    scan: impl Iterator<Item = MidgeResult<(Bytes, KeyState)>> + 'a,
+    ranges: &'a [RangeTombstone],
+    snapshot: u64,
+) -> impl Iterator<Item = (Bytes, KeyState)> + 'a {
+    scan.map(move |row| {
+        let (key, mut state) = row.expect("read scan row");
+        let sequence = match &state {
+            KeyState::Value(_, seq, ..) | KeyState::Tombstone(seq) => *seq,
+            KeyState::Absent => unreachable!("a scan only emits visible states"),
+        };
+        if let Some(cover) = max_covering_seq(ranges, &key, snapshot) {
+            if cover >= sequence {
+                state = KeyState::Tombstone(cover);
+            }
+        }
+        (key, state)
+    })
+}
+
+fn measure_scan<I: Iterator<Item = (Bytes, KeyState)>>(
+    ctx: &mut StressContext,
+    name: &str,
+    rows: u64,
+    repeats: u64,
+    scan: impl Fn() -> I,
+) {
+    ctx.benchmark(name)
+        .logical_unit(LogicalUnit::new("scan_row"))
+        .operations_per_sample(repeats)
+        .measure_batch(rows, || {
+            let mut count = 0;
+            for row in scan() {
+                black_box(row);
+                count += 1;
+            }
+            assert_eq!(count, rows);
+        });
 }
 
 #[stress(tier = 2, metadata(component = "sst_layout", scenario = "reader_8k"))]

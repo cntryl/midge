@@ -13,13 +13,13 @@ use tempfile::TempDir;
 pub const KEYS: u64 = 65_536;
 const VERSIONS: u64 = 8_192;
 const VALUE_LEN: usize = 100;
-const V5: &str = "control.sst";
-const V6: &str = "partitioned-v6.sst";
-const TABLE: [u8; 16] = [6; 16];
+pub const V5: &str = "control.sst";
+pub const V6: &str = "partitioned-v6.sst";
+pub const TABLE: [u8; 16] = [6; 16];
 
 pub struct Fixture {
-    directory: TempDir,
-    fs: Arc<dyn Fs>,
+    pub directory: TempDir,
+    pub fs: Arc<dyn Fs>,
     pub probes: Vec<[u8; 16]>,
     pub history: [u8; 16],
 }
