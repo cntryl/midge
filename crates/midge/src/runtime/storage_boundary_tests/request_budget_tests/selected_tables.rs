@@ -53,15 +53,10 @@ fn stage_table(fixture: &Fixture, id: TableId, rows: impl Iterator<Item = Point>
     Arc::new(RealFs::new(fixture.directory.path()).unwrap())
 }
 
-#[test]
-fn should_retain_the_selected_cloud_table_after_compaction_and_wal_retirement() {
-    // Arrange
-    let fixture = Fixture::new(Dialect::GcsXml);
-    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+fn control(cloud: Arc<CloudStorage>) -> (ControlStore, Genesis) {
     let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
     let store = ControlStore::new(
-        cloud.clone(),
+        cloud,
         ID.database,
         Arc::new(clock),
         Duration::from_secs(60),
@@ -76,6 +71,69 @@ fn should_retain_the_selected_cloud_table_after_compaction_and_wal_retirement() 
         sequence_limit: 16,
         segment_limit: 8,
     };
+    (store, genesis)
+}
+
+#[test]
+fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transaction() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let (store, genesis) = control(cloud.clone());
+    let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
+    let root = store.read(&deadline).unwrap();
+    let mut segment = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let txn = Transaction {
+        id: 3,
+        family: 0,
+        begin: 3,
+        commit: 5,
+    };
+    let row = TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Insert,
+        key: bytes::Bytes::from_static(b"new"),
+        value: Some(bytes::Bytes::from_static(b"data")),
+        seq: 4,
+        expiration: None,
+        range_end: None,
+    };
+    segment.append(txn, [Ok([row])]).unwrap();
+    let (bytes, prefix, _) = segment.seal().unwrap();
+    let staged = writer
+        .upload_plan()
+        .unwrap()
+        .stage(&bytes, prefix, None, &deadline)
+        .unwrap();
+    let table = remote_output(&fixture, cloud, &deadline, 5);
+    writer
+        .prepare_flush([6; 16], 4, vec![table], &deadline)
+        .unwrap();
+
+    // Act
+    let pending = writer.publish_wal([7; 16], &staged, &deadline);
+    writer.commit_intent([6; 16], [8; 16], &deadline).unwrap();
+    let installed = writer.publish_wal([9; 16], &staged, &deadline);
+
+    // Assert
+    assert!(
+        pending.is_err(),
+        "accepted a transaction spanning a frozen cut"
+    );
+    assert!(installed.is_err());
+    let selected = store.read(&deadline).unwrap();
+    assert_eq!(selected.publication, [8; 16]);
+    assert_eq!(selected.wal, None);
+}
+
+#[test]
+fn should_retain_the_selected_cloud_table_after_compaction_and_wal_retirement() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let (store, genesis) = control(cloud.clone());
     let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
     let root = store.read(&deadline).unwrap();
     let mut segment = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
