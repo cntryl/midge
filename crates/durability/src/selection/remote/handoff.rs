@@ -11,7 +11,7 @@ pub struct Handoff<'a> {
     owner: Identity,
     control: Control,
     version: ObjectMetadata,
-    selected: Root,
+    selected: super::Snapshot,
     valid_until: Instant,
 }
 
@@ -90,7 +90,7 @@ impl<'a> Handoff<'a> {
 
     #[must_use]
     pub fn selected(&self) -> &Root {
-        &self.selected
+        &self.selected.root
     }
 
     /// # Errors

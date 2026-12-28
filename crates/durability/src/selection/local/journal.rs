@@ -22,7 +22,7 @@ fn durable(file: &mut FileWriter) -> MidgeResult<()> {
     file.sync(Durability::Durable).map_err(MidgeError::Io)
 }
 
-pub(super) fn new_file(fs: &dyn Fs, path: &FsPath) -> MidgeResult<Box<dyn File>> {
+pub(in crate::selection) fn new_file(fs: &dyn Fs, path: &FsPath) -> MidgeResult<Box<dyn File>> {
     open_persistent_handle(
         fs,
         path,

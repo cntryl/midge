@@ -22,7 +22,7 @@ been removed.
 The [local journal](../../crates/durability/src/selection/local/journal.rs)
 requires an acquired lease. It publishes immutable manifest and intent
 references with the selected WAL, rotates, replays and reserves fresh IDs
-after takeover. Its [catalog](../../crates/durability/src/selection/local/catalog.rs)
+after takeover. Its [catalog](../../crates/durability/src/selection/catalog.rs)
 tracks family incarnations and prepared outputs. A single edit can install
 verified tables, retire inputs and complete an intent. The caller must still
 prove that each output covers the intended frozen rows. Retirement advances
@@ -34,6 +34,14 @@ copy one verified selection to an empty destination. Backup publishes a
 These are journal operations. The engine and CLI still use the existing
 backup protocol. The new read-only salvage API reports raw transactions
 and omitted extents for an active segment only.
+
+The [cloud control store](../../crates/durability/src/selection/remote.rs)
+checks the same manifest and intent model, including on takeover. Family
+changes and ID reservations return only after conditional publication.
+A handoff consumes the incumbent and names one target and one final cut.
+The target checks that offer and conditionally accepts it. A unique attempt
+ID distinguishes identical competing requests even if a reply is lost.
+The engine must still drain the incumbent and reconcile its private cache.
 
 The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
 [publication checks](../../crates/durability/src/selection/table.rs) verify
@@ -56,7 +64,7 @@ no longer selects or rejects a file.
 
 Remaining work includes wiring the journal and V6 into the engine, bounding
 metadata edit allocations, checking compatibility at every entry point,
-cloud reconciliation and handoff, reader-safe reclamation, CLI inspection
+cloud WAL recovery, cache reconciliation, engine handoff, reader-safe reclamation, CLI inspection
 and salvage, engine and cloud restore, and removal of superseded formats.
 Keep the draft open until all ten gates are accounted for.
 

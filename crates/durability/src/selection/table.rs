@@ -131,8 +131,8 @@ impl VerifiedTable {
         self.id
     }
 
-    pub(super) fn validate_local(&self, database: Identity) -> MidgeResult<()> {
-        if self.id.database != database || self.remote.is_some() {
+    pub(super) fn validate_for(&self, root: &super::Root) -> MidgeResult<()> {
+        if self.id.database != root.database || self.remote.is_some() != root.active.is_none() {
             return Err(invalid("wrong table namespace"));
         }
         self.id.decode(&self.encode()?).map(|_| ())

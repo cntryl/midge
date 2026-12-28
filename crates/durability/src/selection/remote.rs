@@ -3,7 +3,7 @@
 //! single writer handle and runs these blocking calls outside the event loop.
 
 use super::namespace::{Namespace, Roles};
-use super::{digest, invalid, wire, Fingerprint, Identity, Root, MAX_ROOT_BYTES};
+use super::{digest, invalid, wire, Catalog, Fingerprint, Genesis, Identity, Root, MAX_ROOT_BYTES};
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use cntryl_midge_core::common::time::{Clock, ObservedClock};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
@@ -118,11 +118,17 @@ pub struct ControlStore {
     skew: u64,
 }
 
+struct Snapshot {
+    root: Root,
+    catalog: Catalog,
+}
+
 pub struct Writer<'a> {
     store: &'a ControlStore,
     current: Control,
     version: ObjectMetadata,
     selected: Root,
+    catalog: Catalog,
     valid_until: Instant,
     fenced: bool,
 }
@@ -190,7 +196,7 @@ impl ControlStore {
     fn recover(
         &self,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<(Control, ObjectMetadata, Root)> {
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         if !Namespace::read_cloud(&self.cloud, "", deadline)?
             .is_some_and(|ns| ns.controls(self.database))
         {
@@ -204,13 +210,14 @@ impl ControlStore {
         {
             return Err(invalid("root writer exceeds selected ownership"));
         }
-        Ok((control, version, root))
+        let catalog = Catalog::read_cloud(&io, &root)?;
+        Ok((control, version, Snapshot { root, catalog }))
     }
 
     /// # Errors
     /// Refuses missing, mismatched or unverified control and root versions.
     pub fn read(&self, deadline: &OperationDeadline) -> MidgeResult<Root> {
-        self.recover(deadline).map(|(_, _, root)| root)
+        self.recover(deadline).map(|(_, _, snapshot)| snapshot.root)
     }
 
     fn compare(
@@ -240,19 +247,25 @@ impl ControlStore {
     pub fn initialize(
         &self,
         attempt: Identity,
-        root: Root,
+        genesis: Genesis,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer<'_>> {
-        root.validate()?;
-        if root.database != self.database || root.generation != 1 || root.active.is_some() {
+        if genesis.database != self.database
+            || genesis.epoch == 0
+            || genesis.owner == [0; 16]
+            || genesis.publication == [0; 16]
+        {
             return Err(invalid("initial shared root"));
         }
+        let (mut root, catalog, bodies) = genesis.prepare()?;
         Namespace::new(self.database, attempt, Roles::CONTROL)?.claim_cloud(
             &self.cloud,
             "",
             deadline,
         )?;
-        let selected = Selected::stage(&BlockingCloud::new(&self.cloud, deadline), &root)?;
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        bodies.stage_cloud(&io, &mut root, &catalog)?;
+        let selected = Selected::stage(&io, &root)?;
         let control = Control {
             database: self.database,
             revision: 1,
@@ -263,7 +276,12 @@ impl ControlStore {
             expires: self.expiration()?,
             selected,
         };
-        self.install(control, root, &StoragePrecondition::IfAbsent, deadline)
+        self.install(
+            control,
+            Snapshot { root, catalog },
+            &StoragePrecondition::IfAbsent,
+            deadline,
+        )
     }
 
     /// # Errors
@@ -273,14 +291,14 @@ impl ControlStore {
         owner: Identity,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer<'_>> {
-        let (old, version, root) = self.recover(deadline)?;
+        let (old, version, snapshot) = self.recover(deadline)?;
         if owner == [0; 16] {
             return Err(invalid("empty writer identity"));
         }
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
             return Err(MidgeError::Busy("control lease is still live".into()));
         }
-        self.claim(owner, &old, version, root, deadline)
+        self.claim(owner, &old, version, snapshot, deadline)
     }
 
     fn claim(
@@ -288,7 +306,7 @@ impl ControlStore {
         owner: Identity,
         old: &Control,
         version: ObjectMetadata,
-        root: Root,
+        snapshot: Snapshot,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer<'_>> {
         let control = Control {
@@ -303,7 +321,7 @@ impl ControlStore {
         };
         self.install(
             control,
-            root,
+            snapshot,
             &StoragePrecondition::IfMatch(version),
             deadline,
         )
@@ -312,7 +330,7 @@ impl ControlStore {
     fn install(
         &self,
         current: Control,
-        selected: Root,
+        snapshot: Snapshot,
         condition: &StoragePrecondition,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer<'_>> {
@@ -322,7 +340,8 @@ impl ControlStore {
             store: self,
             current,
             version,
-            selected,
+            selected: snapshot.root,
+            catalog: snapshot.catalog,
             valid_until,
             fenced: false,
         };
@@ -339,6 +358,49 @@ impl ControlStore {
 }
 
 impl Writer<'_> {
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    fn edit_catalog<T>(
+        &mut self,
+        publication: Identity,
+        deadline: &OperationDeadline,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let mut candidate = self.proposal(publication)?;
+        let mut catalog = self.catalog.clone();
+        let value = edit(&mut catalog)?;
+        let io = BlockingCloud::new(&self.store.cloud, deadline);
+        catalog.stage_cloud_edit(&io, &self.catalog, &mut candidate)?;
+        self.publish_verified(candidate, deadline)?;
+        self.catalog = catalog;
+        Ok(value)
+    }
+
+    /// # Errors
+    /// Withholds the new family ID until the catalog is selected remotely.
+    pub fn create_family(
+        &mut self,
+        name: &str,
+        publication: Identity,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<u32> {
+        self.edit_catalog(publication, deadline, |catalog| catalog.create(name))
+    }
+
+    /// # Errors
+    /// Refuses an unknown family or an unconfirmed retirement.
+    pub fn drop_family(
+        &mut self,
+        id: u32,
+        publication: Identity,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        self.edit_catalog(publication, deadline, |catalog| catalog.drop_family(id))
+    }
+
     /// Extend the shared reservation before allocating any ID in the new range.
     /// No WAL or metadata membership changes in this publication.
     ///
@@ -441,9 +503,20 @@ impl Writer<'_> {
     }
 
     /// # Errors
-    /// Rejects stale edits and fences unresolved selections. Referenced stream
-    /// objects must have completed upload and verification before this call.
+    /// Rejects stale edits and fences unresolved selections. Changes to
+    /// membership require the corresponding verified publication operation.
     pub fn publish(&mut self, root: Root, deadline: &OperationDeadline) -> MidgeResult<()> {
+        if root.manifest != self.selected.manifest
+            || root.intents != self.selected.intents
+            || root.wal != self.selected.wal
+            || root.retired != self.selected.retired
+        {
+            return Err(invalid("unverified shared history change"));
+        }
+        self.publish_verified(root, deadline)
+    }
+
+    fn publish_verified(&mut self, root: Root, deadline: &OperationDeadline) -> MidgeResult<()> {
         self.check()?;
         root.validate_after(&self.selected)?;
         if root.owner != self.current.owner || root.epoch != self.current.epoch {

@@ -1,16 +1,19 @@
-//! Local catalog snapshots are immutable. A single selector names both the
+//! Catalog snapshots are immutable. A single selector names both the
 //! manifest and the pending publication set. Only a complete pair can replay.
-use super::{invalid, journal::new_file, Fs, FsError, FsPath, Identity, MidgeResult, ReadFs, Root};
+use super::{invalid, local::new_file, Identity, Root};
 use crate::metadata::{frontiers::FlushFrontiers, FamilyFrontier};
 use crate::selection::{
     table::VerifiedTable, wal::Transaction, wire, Kind, Reference, MAX_CONTROL_BYTES,
 };
+use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::Durability;
+use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MANIFEST: [u8; 8] = *b"MDGEMF11";
+mod cloud;
 mod publication;
+const MANIFEST: [u8; 8] = *b"MDGEMF11";
 const INTENTS: [u8; 8] = *b"MDGEIN11";
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -228,7 +231,7 @@ impl Catalog {
             return Err(invalid("unreserved family"));
         }
         for (id, placement) in &live.tables {
-            placement.table.validate_local(root.database)?;
+            placement.table.validate_for(root)?;
             if placement.table.id().table != *id
                 || live.retired.contains_key(id)
                 || !live.names.contains_key(&placement.table.id().family)
@@ -237,7 +240,7 @@ impl Catalog {
             }
         }
         for (id, table) in &live.retired {
-            table.validate_local(root.database)?;
+            table.validate_for(root)?;
             if table.id().table != *id {
                 return Err(invalid("retired table identity"));
             }
@@ -303,15 +306,19 @@ impl Catalog {
         Ok(())
     }
 
+    fn encode_edit(&mut self, previous: &Self, candidate: &Root) -> MidgeResult<Encoded> {
+        self.live.frontiers.dominates(&previous.live.frontiers)?;
+        self.live.edit = candidate.publication;
+        self.intents.edit = candidate.publication;
+        self.encode()
+    }
+
     pub(super) fn prepare(
         &mut self,
         previous: &Self,
         candidate: &mut Root,
     ) -> MidgeResult<Encoded> {
-        self.live.frontiers.dominates(&previous.live.frontiers)?;
-        self.live.edit = candidate.publication;
-        self.intents.edit = candidate.publication;
-        let encoded = self.encode()?;
+        let encoded = self.encode_edit(previous, candidate)?;
         (candidate.manifest, candidate.intents) = encoded.references(candidate.publication);
         candidate.validate()?;
         self.validate(candidate)?;

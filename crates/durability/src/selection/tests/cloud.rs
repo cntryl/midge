@@ -8,12 +8,15 @@ use cntryl_midge_storage::object_store::{
 };
 use std::time::Duration;
 
-fn cloud_root() -> Root {
-    let mut root = first();
-    root.active = None;
-    root.manifest.version = Some("manifest-v1".into());
-    root.intents.version = Some("intents-v1".into());
-    root
+fn cloud_root() -> Genesis {
+    Genesis {
+        database: DATABASE,
+        owner: WRITER,
+        epoch: 1,
+        publication: [3; 16],
+        sequence_limit: 16,
+        segment_limit: 4,
+    }
 }
 
 fn control_fault(fate: Fate) -> Schedule {
@@ -175,10 +178,8 @@ fn should_refuse_a_handoff_for_an_earlier_selection_without_mutating_control() {
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
-    let earlier = cloud_root();
-    let mut writer = source
-        .initialize([7; 16], earlier.clone(), &deadline)
-        .unwrap();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let earlier = source.read(&deadline).unwrap();
     let last = writer.proposal([8; 16]).unwrap();
     writer.publish(last.clone(), &deadline).unwrap();
     let before = store.image();
@@ -201,10 +202,8 @@ fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
     let source = control(&store, &clock);
     let target = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
-    let initial = cloud_root();
-    let writer = source
-        .initialize([7; 16], initial.clone(), &deadline)
-        .unwrap();
+    let writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let initial = source.read(&deadline).unwrap();
     writer.offer_handoff([9; 16], &initial, &deadline).unwrap();
     let delayed = target.pending_handoff([9; 16], &deadline).unwrap();
     let stale = target.pending_handoff([9; 16], &deadline).unwrap();
@@ -277,8 +276,8 @@ fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
     let writer = control(&store, &clock);
     let replacement = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
-    let root = cloud_root();
-    let mut current = writer.initialize([7; 16], root.clone(), &deadline).unwrap();
+    let mut current = writer.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = writer.read(&deadline).unwrap();
     let candidate = Root {
         active: None,
         ..next(&root)
@@ -321,8 +320,8 @@ fn should_resolve_a_lost_reply_only_from_the_exact_selected_publication() {
     let clock = SimulatedClock::new();
     let writer = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
-    let root = cloud_root();
-    let mut current = writer.initialize([7; 16], root.clone(), &deadline).unwrap();
+    let mut current = writer.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = writer.read(&deadline).unwrap();
     let candidate = Root {
         active: None,
         ..next(&root)

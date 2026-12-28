@@ -68,20 +68,32 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
+    fn identity(&self, io: &BlockingCloud<'_>) -> MidgeResult<(ObjectMetadata, Version)> {
+        let head = io
+            .range_identity(&self.id.remote_key())?
+            .ok_or_else(|| invalid("selected remote table is absent"))?;
+        let version = Version::from_head(&head)?;
+        if head.size != self.length || self.remote.as_ref().is_some_and(|v| v != &version) {
+            return Err(invalid("selected remote table version changed"));
+        }
+        Ok((head, version))
+    }
+
+    pub(in crate::selection) fn check_remote(&self, io: &BlockingCloud<'_>) -> MidgeResult<()> {
+        if self.remote.is_none() {
+            return Err(invalid("unverified remote table"));
+        }
+        self.identity(io).map(|_| ())
+    }
+
     fn pin(
         &self,
         local: Arc<dyn Fs>,
         cloud: Arc<CloudStorage>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(RemoteSstFs, Version)> {
+        let (head, version) = self.identity(&BlockingCloud::new(&cloud, deadline))?;
         let key = self.id.remote_key();
-        let head = BlockingCloud::new(&cloud, deadline)
-            .range_identity(&key)?
-            .ok_or_else(|| invalid("selected remote table is absent"))?;
-        let version = Version::from_head(&head)?;
-        if head.size != self.length || self.remote.as_ref().is_some_and(|v| v != &version) {
-            return Err(invalid("selected remote table version changed"));
-        }
         Ok((
             RemoteSstFs::for_object(local, cloud, key, head, DEFAULT_STORAGE_IO_TIMEOUT),
             version,

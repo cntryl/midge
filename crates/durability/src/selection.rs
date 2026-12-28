@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
+mod catalog;
+pub use catalog::{Catalog, Genesis};
 pub mod local;
 pub mod namespace;
 pub mod remote;

@@ -8,16 +8,14 @@ use super::{
 use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
 
 impl Catalog {
-    pub(in crate::selection::local) fn selected_tables(
-        &self,
-    ) -> impl Iterator<Item = &VerifiedTable> {
+    pub(in crate::selection) fn selected_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
         self.live
             .tables
             .values()
             .map(|p| &p.table)
             .chain(self.intents.pending.values().flat_map(|p| &p.outputs))
     }
-    pub(in crate::selection::local) fn frozen(&self, family: u32, begin: u64) -> bool {
+    pub(in crate::selection) fn frozen(&self, family: u32, begin: u64) -> bool {
         self.intents
             .pending
             .values()
@@ -72,7 +70,7 @@ impl Catalog {
                 }
             }
             for output in &edit.outputs {
-                output.validate_local(root.database)?;
+                output.validate_for(root)?;
                 let table = output.id().table;
                 if output.id().family != edit.family
                     || output.max_sequence > edit.through.unwrap_or(through_sequence)
@@ -94,7 +92,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(in crate::selection::local) fn sync_changes(
+    pub(in crate::selection) fn sync_changes(
         &self,
         previous: &Self,
         fs: &dyn Fs,
@@ -130,7 +128,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(in crate::selection::local) fn stage(
+    pub(in crate::selection) fn stage(
         &mut self,
         id: Identity,
         inputs: Vec<Identity>,
@@ -159,7 +157,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(in crate::selection::local) fn settle(&mut self, id: Identity) -> MidgeResult<()> {
+    pub(in crate::selection) fn settle(&mut self, id: Identity) -> MidgeResult<()> {
         let edit = self
             .intents
             .pending

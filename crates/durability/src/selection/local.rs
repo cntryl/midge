@@ -9,7 +9,8 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIME
 use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
 use std::sync::Arc;
 
-mod catalog;
+use super::catalog;
+pub(super) use journal::new_file;
 mod cut;
 mod history;
 mod journal;
