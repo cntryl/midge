@@ -24,6 +24,12 @@ The [local opener](../../crates/durability/src/selection/local/open.rs)
 requires an empty directory or an exact FORMAT 11 marker, local namespace
 and verified selection. It recovers the selected rows before acquiring a
 lease, rechecks the root under the lease lock and reserves fresh IDs.
+The checked opener uses a single filesystem lease for the holder, epoch,
+validity window and journal. A live incumbent can renew and append after
+a refused second open. On takeover, any verified prepared edits are
+completed before replay is returned to the runtime. Replay is filtered
+again at the installed family frontiers. This keeps unlogged rows in a
+prepared flush and excludes WAL rows that the new table already covers.
 The [local journal](../../crates/durability/src/selection/local/journal.rs)
 publishes immutable manifest and intent
 references with the selected WAL, rotates, replays and reserves fresh IDs
@@ -44,7 +50,11 @@ The WAL worker can capture a verified generation for copying while later
 writes and catalog changes continue. The copy stops at the captured offset,
 even if more records are appended to the same file. For a local `CUT`,
 `Engine::restore_backup` verifies merged family reads in a staging directory
-before publishing it. The public engine backup producer still needs wiring.
+before publishing it. On a selected local runtime, the backup barrier now
+syncs the journal and captures the applied frontier. A skipped reservation
+does not count as a committed transaction. An ordinary online inspection
+verifies the exact selected root without forcing a sync of buffered writes.
+These operations still need qualification through public engine startup.
 
 Local `verify` inspects the selected history without acquiring a writer lease.
 The [salvage command](../user-guides/verification.md) exports complete WAL
@@ -109,7 +119,9 @@ The private cache needs a separate remote grant to extend its range.
 The WAL actor accepts the recovered local worker once, after checking its
 filesystem, prefix and epoch. It rejects a missing worker in a selected
 state. The first strict barrier after takeover starts above the previous
-reservation even when this process has never synced. Actor tests commit
+reservation even when this process has never synced. The local coordinator
+starts selected barriers at one so a first strict transaction needs no
+prior backup or periodic sync. Actor tests commit
 on either side of a rotation, exhaust the first reservation and recover
 both groups after power loss.
 Resident writes and spilled transactions use the selected journal. The
@@ -120,7 +132,13 @@ earlier buffered rows across an unlogged sequence gap.
 The worker serializes local catalog edits with WAL operations. A table
 publication may follow intervening WAL barriers if the same catalog and
 retirement anchor still apply. It rechecks coverage against the new prefix.
-Engine startup still opens the existing writer. Cloud scheduling and
+The [local runtime](../../crates/midge/src/runtime/state/selected_startup.rs)
+installs verified, pinned read views for all live families. Family changes
+and [flushes](../../crates/midge/src/runtime/event_loop/flush_pipeline/selected.rs)
+publish through that worker. A committed output has to be readable before
+the frozen table can retire. A failed readback keeps the old snapshot and
+fences further publication until restart. Public engine startup still
+opens the existing writer. Compaction publication, cloud scheduling and
 the public acknowledgement paths need their own integration.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
