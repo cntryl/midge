@@ -1070,6 +1070,7 @@ fn should_not_force_sync_immediately() -> MidgeResult<()> {
 fn selected_journal(
     fs: Arc<dyn Fs>,
     database: [u8; 16],
+    sequence_limit: u64,
 ) -> MidgeResult<(cntryl_midge_durability::selection::local::Journal, u64)> {
     use cntryl_midge_durability::lease::{fs_leader_store::FsLeaderStore, LeaderStore, LeaseClock};
     use cntryl_midge_durability::selection::{
@@ -1090,7 +1091,7 @@ fn selected_journal(
             owner,
             epoch,
             publication: [4; 16],
-            sequence_limit: 32,
+            sequence_limit,
             segment_limit: 4,
         },
     )?;
@@ -1108,7 +1109,7 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let device = CrashDevice::new();
     let database = [1; 16];
-    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
+    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 3)?;
     let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
     let mut actor = WalActor::open(
         &state,
@@ -1146,7 +1147,8 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
         keys,
         [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
     );
-    assert_eq!(root.generation, 4);
+    assert_eq!(root.generation, 5);
+    assert!(root.sequence_limit >= second);
     assert_eq!(root.active.unwrap().segment, rotated.next_segment());
     assert_eq!(memory.used(), 0);
     Ok(())
@@ -1210,7 +1212,7 @@ fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> 
     let later = prepare(3, b"c", DurabilityPolicy::Batched)?;
     let device = CrashDevice::new();
     let database = [1; 16];
-    let (mut journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
+    let (mut journal, epoch) = selected_journal(Arc::new(device.fs()), database, 32)?;
     let append = WalAppendPrefix {
         barrier_id: 10,
         writer_epoch: epoch,

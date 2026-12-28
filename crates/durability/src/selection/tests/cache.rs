@@ -50,6 +50,29 @@ fn append_one(writer: &dyn WalWriter, begin: u64) {
 }
 
 #[test]
+fn should_extend_the_local_worker_reservation_without_selecting_a_buffered_append() {
+    // Arrange
+    let device = CrashDevice::new();
+    let journal = super::wal::journal(&device);
+    let worker = journal.into_writer(ResourceBudget::new(1024 * 1024)).unwrap();
+    let before = worker.selected_prefix().unwrap();
+    append_one(worker.as_ref(), 1);
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+
+    // Act
+    let extended = worker.reserve_sequences(32, timeout).unwrap().unwrap();
+    device.power_loss_with(|d| d.options - 1);
+    let root = local::replay(&device.fs(), DATABASE, |_, _| panic!("buffered row selected")).unwrap();
+
+    // Assert
+    assert_eq!(extended.sequence_limit, 32);
+    assert_eq!(extended.through, before.through);
+    assert_eq!(extended.end_offset, before.end_offset);
+    assert_eq!(root.sequence_limit, 32);
+    assert_eq!(root.active.unwrap().end, before.end_offset);
+}
+
+#[test]
 fn should_refuse_handoff_when_the_private_cache_has_unpublished_durable_rows() {
     // Arrange
     let cloud = SimulatedObjectStore::eager();
