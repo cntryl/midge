@@ -818,21 +818,23 @@ mod tests {
 
     #[test]
     fn should_reject_well_formed_unknown_footer_version() {
-        // Arrange
-        let mut encoded =
-            Footer::new(BlockHandle::new(11, 101), BlockHandle::new(112, 202)).encode();
-        encoded[64..68].copy_from_slice(&6_u32.to_le_bytes());
-        let checksum = crc32c::crc32c(&encoded[..SST_FOOTER_CHECKSUM_OFFSET]);
-        encoded[SST_FOOTER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        for incompatible in [4_u32, 6] {
+            // Arrange
+            let mut encoded =
+                Footer::new(BlockHandle::new(11, 101), BlockHandle::new(112, 202)).encode();
+            encoded[64..68].copy_from_slice(&incompatible.to_le_bytes());
+            let checksum = crc32c::crc32c(&encoded[..SST_FOOTER_CHECKSUM_OFFSET]);
+            encoded[SST_FOOTER_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
 
-        // Act
-        let result = Footer::decode(&encoded);
+            // Act
+            let result = Footer::decode(&encoded);
 
-        // Assert
-        assert!(matches!(
-            result,
-            Err(cntryl_midge_core::common::MidgeError::CompatibilityError(_))
-        ));
+            // Assert
+            assert!(matches!(
+                result,
+                Err(cntryl_midge_core::common::MidgeError::CompatibilityError(_))
+            ));
+        }
     }
 
     #[test]
