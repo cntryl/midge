@@ -88,22 +88,36 @@ fn scan(
     )
 }
 
+pub(in crate::selection) struct UploadProof {
+    pub summary: Summary,
+    pub version: String,
+    // Replay verifies strict sequence ordering across the segment. The first
+    // transaction in each family is the only one needed to check a lower bound.
+    pub first: std::collections::BTreeMap<u32, Transaction>,
+}
+
 pub(in crate::selection) fn verify_upload(
     io: &BlockingCloud<'_>,
     root: &Root,
     prefix: Prefix,
     previous: Option<Link>,
     floor: u64,
-) -> MidgeResult<(Summary, String)> {
+) -> MidgeResult<UploadProof> {
     let head = identity(io, prefix)?;
     let version = objects::version(&head)?;
+    let mut first = std::collections::BTreeMap::new();
     let summary = scan(io, root, prefix, previous, head, |txn, _| {
         if txn.begin <= floor {
             return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
         }
+        first.entry(txn.family).or_insert(txn);
         Ok(())
     })?;
-    Ok((summary, version))
+    Ok(UploadProof {
+        summary,
+        version,
+        first,
+    })
 }
 
 pub(in crate::selection) fn extend(

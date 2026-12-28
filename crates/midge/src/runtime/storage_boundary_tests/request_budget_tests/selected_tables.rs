@@ -128,7 +128,7 @@ fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transactio
 }
 
 #[test]
-fn should_retain_the_selected_cloud_table_after_compaction_and_wal_retirement() {
+fn should_read_the_compacted_cloud_table_when_the_wal_has_retired() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));

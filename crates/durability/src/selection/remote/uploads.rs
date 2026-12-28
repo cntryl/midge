@@ -6,7 +6,7 @@ use super::{
 };
 use crate::selection::{
     invalid,
-    wal::{self, Summary, Transaction},
+    wal::{self, Transaction},
     Prefix,
 };
 use crate::wal::encoding::TxnBatchRecord;
@@ -27,8 +27,7 @@ pub struct StagedWal {
     epoch: u64,
     previous: Option<Link>,
     prefix: Prefix,
-    summary: Summary,
-    version: String,
+    proof: history::UploadProof,
 }
 
 impl UploadPlan {
@@ -55,8 +54,7 @@ impl UploadPlan {
         wal::check_writer(root, prefix.segment, previous, bytes)?;
         let io = BlockingCloud::new(&self.cloud, deadline);
         io.put_immutable_terminal(&history::key(prefix), bytes)?;
-        let (summary, version) =
-            history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
+        let proof = history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
         Ok(StagedWal {
             cloud: self.cloud.clone(),
             database: root.database,
@@ -64,8 +62,7 @@ impl UploadPlan {
             owner: root.owner,
             prefix,
             previous,
-            summary,
-            version,
+            proof,
         })
     }
 }
@@ -114,25 +111,22 @@ impl Writer<'_> {
         {
             return Err(MidgeError::Fenced("foreign WAL upload".into()));
         }
-        if staged.previous != self.tip
-            || staged
-                .summary
-                .maxima
-                .keys()
-                .any(|id| !self.catalog.admits(*id))
-        {
-            return Err(invalid("unselected predecessor or inactive WAL family"));
+        if staged.previous != self.tip {
+            return Err(invalid("unselected WAL predecessor"));
+        }
+        for &txn in staged.proof.first.values() {
+            self.catalog.admit_append(txn)?;
         }
         let io = BlockingCloud::new(&self.store.cloud, deadline);
         history::extend(
             &io,
             &mut candidate,
             staged.prefix,
-            staged.summary.clone(),
-            staged.version.clone(),
+            staged.proof.summary.clone(),
+            staged.proof.version.clone(),
         )?;
         self.publish_verified(candidate, deadline)?;
-        self.tip = Some(staged.summary.link);
+        self.tip = Some(staged.proof.summary.link);
         Ok(())
     }
 }

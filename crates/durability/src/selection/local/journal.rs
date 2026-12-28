@@ -272,9 +272,7 @@ impl Journal {
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
         self.ready()?;
-        if self.catalog.frozen(txn.family, txn.begin) || !self.catalog.needs_replay(txn)? {
-            return Err(invalid("inactive or already flushed transaction"));
-        }
+        self.catalog.admit_append(txn)?;
         if txn.begin <= self.sequence_floor {
             return Err(invalid("sequence belongs to a previous reservation"));
         }
