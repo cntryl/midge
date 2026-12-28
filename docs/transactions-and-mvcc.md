@@ -66,11 +66,13 @@ All ops in a commit become visible atomically. There is no partial visibility.
 
 ### Commit behavior
 
-`commit` is synchronous. The caller blocks until the runtime has accepted, sequenced, and applied the transaction according to the selected durability policy. Durability depends on `WriteOptions`:
+A read-only commit validates the options for the storage mode and releases the snapshot without waiting for storage. `commit_with_sequence` returns the snapshot's start sequence. Incompatible options return `MidgeError::InvalidArgument` and release the snapshot.
+
+For read-write transactions, the caller blocks until the runtime completes the work required by the selected durability policy.
 
 | `WriteOptions` | WAL behavior |
 |---|---|
-| `sync()` | A write commit appends an independent `TxnBatch` WAL frame and establishes a covering local fsync before returning. A fully empty or assertion-only commit appends no frame but still establishes an explicit local fsync barrier, which also covers prior buffered commits. Concurrent non-overlapping strict write commits may share the physical fsync. |
+| `sync()` | A write commit appends an independent `TxnBatch` WAL frame and establishes a covering local fsync before returning. An empty read-write or assertion-only commit appends no frame but still establishes an explicit local fsync barrier, which also covers prior buffered commits. Concurrent non-overlapping strict write commits may share the physical fsync. |
 | `buffered()` | WAL write, no fsync. Crash between write and fsync loses data. |
 | `best_effort()` | WAL skipped entirely. Data lives only in the memtable until flush. |
 | `cloud_strict()` | Uses the cloud durability path and waits for the cloud durability frontier before returning. A fully empty commit with no assertions validates cloud-mode compatibility without sealing. An assertion-only commit performs its server-side validation and requests coverage of the current runtime sequence without allocating a new one. It returns immediately when that sequence is already cloud-durable; otherwise it seals a pending covering WAL segment when needed or joins its in-flight upload and waits. |
