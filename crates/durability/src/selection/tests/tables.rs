@@ -100,7 +100,7 @@ fn should_bound_provider_reads_when_querying_a_cold_selected_table_with_either_c
 }
 
 #[test]
-fn should_reject_a_new_object_version_between_the_tail_and_the_first_data_page() {
+fn should_reject_a_new_object_version_when_the_tail_is_already_pinned() {
     for cached in [false, true] {
         // Arrange
         let store = SimulatedObjectStore::eager();

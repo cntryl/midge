@@ -6,7 +6,7 @@ use cntryl_midge_core::types::KeyState;
 use layout::{key, Fixture, KEYS};
 
 #[test]
-fn should_preserve_probe_results_after_eviction_and_reopen_with_the_layout_fixture() {
+fn should_preserve_probe_results_when_reopening_the_layout_after_eviction() {
     for page in [8, 16, 32, 64] {
         check_eviction(page * 1024);
     }

@@ -335,12 +335,7 @@ impl<'a> BlockingCloud<'a> {
         self.put(key, data, headers)
     }
 
-    fn put(
-        &self,
-        key: &str,
-        data: Vec<u8>,
-        mut headers: Vec<(String, String)>,
-    ) -> MidgeResult<()> {
+    fn put(&self, key: &str, data: Vec<u8>, mut headers: Vec<(String, String)>) -> MidgeResult<()> {
         let deadline = self.begin("put", key)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let timeout = self.remaining(&deadline, "put", key)?;
