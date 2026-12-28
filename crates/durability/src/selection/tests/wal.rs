@@ -516,6 +516,98 @@ fn resume(
 }
 
 #[test]
+fn should_open_a_new_local_writer_only_after_recovering_the_selected_cut() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (mut journal, initial) = local::open(
+        Arc::new(device.fs()),
+        WRITER,
+        &memory,
+        DEFAULT_STORAGE_IO_TIMEOUT,
+    )
+    .unwrap();
+    journal.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let cut = journal.sync_group([7; 16]).unwrap().clone();
+    journal.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    drop(journal);
+    device.power_loss_with(|d| d.options - 1);
+    let lease = FsLeaderStore::new(Arc::new(device.fs()), LeaseClock::default());
+    lease
+        .release_if_owner(&hex::encode(WRITER), cut.epoch)
+        .unwrap();
+
+    // Act
+    let (mut resumed, recovered) = local::open(
+        Arc::new(device.fs()),
+        [9; 16],
+        &memory,
+        DEFAULT_STORAGE_IO_TIMEOUT,
+    )
+    .unwrap();
+    let stale = resumed.append(batch(4, 1), [Ok([row(5)])]);
+    let next = cut.sequence_limit + 1;
+    resumed
+        .append(batch(next, 1), [Ok([row(next + 1)])])
+        .unwrap();
+    let active = resumed.sync_group([10; 16]).unwrap().clone();
+    drop(resumed);
+    device.power_loss_with(|d| d.options - 1);
+    let mut rows = vec![];
+    local::replay(&device.fs(), cut.database, |_, row| {
+        rows.push(row.seq);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    assert!(initial.memtables.is_empty());
+    assert_eq!(recovered.root, cut);
+    assert_eq!(recovered.through, 3);
+    assert!(stale.is_err());
+    assert!(active.epoch > cut.epoch);
+    assert!(active.active.unwrap().segment > cut.segment_limit);
+    assert_eq!(rows, [2, next + 1]);
+}
+
+#[test]
+fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+    use std::collections::BTreeMap;
+
+    // Arrange
+    let initial = CrashDevice::new();
+    let mut log = journal(&initial);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.sync_group([9; 16]).unwrap();
+    drop(log);
+    let mut damaged = initial.files();
+    damaged.get_mut(&local::segment_path(1).0).unwrap().pop();
+    let old = BTreeMap::from([("FORMAT".to_string(), b"midge-format-version=10\n".to_vec())]);
+    let memory = ResourceBudget::new(1024 * 1024);
+
+    // Act
+    for files in [old, damaged] {
+        let device = CrashDevice::with_files(&files);
+        let names = device.names_ever();
+        let result = local::open(
+            Arc::new(device.fs()),
+            [11; 16],
+            &memory,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+        );
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(device.files(), files);
+        assert_eq!(device.names_ever(), names);
+        assert_eq!(memory.used(), 0);
+    }
+}
+
+#[test]
 fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash() {
     // Arrange
     let device = CrashDevice::new();
