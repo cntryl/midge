@@ -1099,6 +1099,81 @@ fn selected_journal(
 }
 
 #[test]
+fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeResult<()> {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::selection::local;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let device = CrashDevice::new();
+    let database = [1; 16];
+    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database, 32)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Strict,
+        BatchConfig::default(),
+        epoch,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let budget = ResourceBudget::new(512 * 1024);
+    actor.replace_writer_for_test(journal.into_writer(budget.clone())?);
+    let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
+    let mut writes = crate::runtime::transaction_spill::TransactionWriteSet::new(
+        pool,
+        &cntryl_midge_core::io::real::test_root(temp.path()),
+        false,
+        1,
+    );
+    for key in [b"first".as_slice(), b"second".as_slice()] {
+        writes.push(crate::runtime::TransactionOp::Put {
+            cf_id: 0,
+            key: Bytes::copy_from_slice(key),
+            value: Bytes::from_static(b"spilled-value"),
+            ttl_seconds: None,
+            insert_only: false,
+        })?;
+    }
+    let source = writes.take_source();
+    let ledger = state.wal.history.ledger_sync_counts();
+
+    // Act
+    let (commit, count, deferred) = actor.append_spilled_transaction(
+        &mut state,
+        &source,
+        &SpilledTransactionAppendParams {
+            request_id: 1,
+            assertions: vec![],
+            durability_policy: Some(DurabilityPolicy::Strict),
+            start_sequence: 0,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    )?;
+    drop(actor);
+    device.power_loss_with(|d| d.options - 1);
+    let recovered = local::recover_memtables(&device.fs(), database, &budget)?;
+
+    // Assert
+    assert_eq!(count, 2);
+    assert!(!deferred);
+    assert_eq!(recovered.through, commit);
+    assert_eq!(
+        state.wal.history.ledger_sync_counts().file_attempts,
+        ledger.file_attempts
+    );
+    for key in [b"first".as_slice(), b"second".as_slice()] {
+        assert_eq!(
+            recovered.memtables[&0].get_at_seq(key, commit)?,
+            Some(b"spilled-value".to_vec())
+        );
+    }
+    drop(recovered);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResult<()> {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
