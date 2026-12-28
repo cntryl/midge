@@ -33,7 +33,6 @@ impl BloomTestResult {
     }
 
     /// Returns true if the key is definitely not present
-    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn definitely_not_present(self) -> bool {
         matches!(self, BloomTestResult::DefinitelyNotPresent)
