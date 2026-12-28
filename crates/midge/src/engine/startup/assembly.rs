@@ -6,9 +6,148 @@ use super::{
 };
 use crate::config::Storage;
 use crate::engine::ingest;
-use crate::runtime::Runtime;
+use crate::runtime::{
+    memory::EngineMemory, state::LocalStartup, Runtime, RuntimeState, StartupAdmission,
+};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
+use cntryl_midge_durability::selection::local;
 use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(test)]
+mod selected_tests;
+
+/// Runtime startup owns the recovered state and its writer until both pass
+/// the same lease checks and transfer to the engine.
+struct RecoveredEngine {
+    recovered: RuntimeRecoveryMaterialization,
+    memory: EngineMemory,
+    storage_path: StartupStoragePath,
+    startup_lease: StartupLease,
+    cache: Option<crate::engine::handoff::PrivateCache>,
+}
+
+impl RecoveredEngine {
+    fn start(
+        self,
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+        start: Instant,
+    ) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
+        let Self {
+            recovered,
+            memory,
+            storage_path,
+            startup_lease,
+            cache,
+        } = self;
+        startup_lease.ensure_healthy("before runtime creation")?;
+        let started = super::timing::measure("runtime_start", || {
+            StartedRuntime::start(opts, recovered, memory, scope)
+        })?;
+        check_scope(scope, "runtime preparation")?;
+        let admission = started.admission.clone();
+        let engine = FacadeAssembly::assemble(opts, storage_path, startup_lease, started, cache)?;
+        if admission.is_none() {
+            tracing::info!(
+                db_path = %engine.db_path.display(),
+                open_ms = start.elapsed().as_secs_f64() * 1000.0,
+                "engine open completed"
+            );
+        }
+        Ok((engine, admission))
+    }
+}
+
+/// A checked local claim supplies both the journal and the runtime lease.
+/// The optional admission gate belongs to the existing timed startup worker.
+pub(super) struct SelectedLocalStartup<'a> {
+    pub opts: &'a OpenOptions,
+    pub scope: Option<&'a DeadlineScope>,
+    pub start: Instant,
+}
+
+impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
+    type Error = MidgeError;
+
+    fn try_from(startup: SelectedLocalStartup<'_>) -> MidgeResult<Self> {
+        let SelectedLocalStartup { opts, scope, start } = startup;
+        check_scope(scope, "local startup entry")?;
+        let memory = EngineMemory::new(opts);
+        let storage_path = StartupStoragePath::resolve_selected_local(opts, scope)?;
+        let timeout = opts.storage_io_timeout();
+        let options = local::LeaseOptions {
+            ttl: opts.lease_ttl(),
+            clock_skew_tolerance: opts.lease_clock_skew_tolerance(),
+            clock: opts.lease_clock(),
+            storage_io_timeout: timeout,
+        };
+        let local::LeasedJournal {
+            owner,
+            journal,
+            recovered,
+            lease,
+            guard,
+        } = local::open_leased(
+            storage_path.root.clone(),
+            memory.recovery_memtables(),
+            options,
+            scope,
+        )?;
+        let validity = lease.lease_validity();
+        let mut startup_lease = StartupLease::start_acquired(
+            lease,
+            guard,
+            Some(validity),
+            opts.lease_loss_hook(),
+            scope,
+            timeout,
+        )?;
+        startup_lease.cleanup_observer = opts.startup_observer();
+        if let Some(observer) = &startup_lease.cleanup_observer {
+            observer.observe(crate::runtime::StartupEvent::LeaseAcquired {
+                epoch: startup_lease.writer_epoch,
+            });
+        }
+        check_scope(scope, "local journal acquisition")?;
+        let startup = LocalStartup {
+            db_path: &storage_path.db_path,
+            fs: storage_path.root.clone(),
+            owner,
+            memory: &memory.wal,
+            timeout: scope.map_or(timeout, |scope| scope.clamp(timeout)),
+        };
+        let state = RuntimeState::try_from((startup, journal, recovered))?;
+        if state.writer_epoch != startup_lease.writer_epoch {
+            return Err(MidgeError::Fenced(
+                "local lease and WAL epochs differ".into(),
+            ));
+        }
+        let runtime_config = RuntimeStorageMaterialization::local_runtime_config(
+            opts,
+            &startup_lease,
+            opts.cloud_runtime_policy(),
+            &memory,
+            scope,
+        );
+        let recovered = RuntimeRecoveryMaterialization {
+            recovered_sequence: state.applied_sequence,
+            recovered_cf_metas: state.manifest.column_families.clone(),
+            state,
+            runtime_config,
+            cloud_wal_recovery_memory: None,
+        };
+        check_scope(scope, "local recovery completion")?;
+        RecoveredEngine {
+            recovered,
+            memory,
+            storage_path,
+            startup_lease,
+            cache: None,
+        }
+        .start(opts, scope, start)
+    }
+}
 
 impl StartedRuntime {
     fn start(
@@ -24,7 +163,10 @@ impl StartedRuntime {
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
         recovered.state.limits.range_tombstone_flush_threshold = memory.reader_metadata_limit();
-        memory.account_recovered_tables(&recovered.state)?;
+        // Selected WAL replay already charged each memtable as it grew.
+        if !recovered.state.manifest.is_selected() {
+            memory.account_recovered_tables(&recovered.state)?;
+        }
         recovered.state.memory = Some(memory.clone());
         if let Some(storage) = &recovered.runtime_config.hybrid_storage {
             storage.finish_startup_maintenance_memory(memory.compaction.clone());
@@ -294,21 +436,14 @@ impl EngineStartup {
         cntryl_midge_core::telemetry::spans::record_result(&recovery_span, &recovered);
         let recovered = recovered?;
         check_scope(scope, "replay and repair")?;
-        startup_lease.ensure_healthy("before runtime creation")?;
-        let started = super::timing::measure("runtime_start", || {
-            StartedRuntime::start(opts, recovered, memory, scope)
-        })?;
-        check_scope(scope, "runtime preparation")?;
-        let admission = started.admission.clone();
-        let engine = FacadeAssembly::assemble(opts, storage_path, startup_lease, started, cache)?;
-        if admission.is_none() {
-            tracing::info!(
-                db_path = %engine.db_path.display(),
-                open_ms = start.elapsed().as_secs_f64() * 1000.0,
-                "engine open completed"
-            );
+        RecoveredEngine {
+            recovered,
+            memory,
+            storage_path,
+            startup_lease,
+            cache,
         }
-        Ok((engine, admission))
+        .start(opts, scope, start)
     }
 
     pub(super) fn trace_open(opts: &OpenOptions) {

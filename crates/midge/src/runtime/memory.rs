@@ -90,13 +90,18 @@ impl EngineMemory {
         self.reads.limit() / 16
     }
 
+    pub(crate) fn recovery_memtables(&self) -> &ResourceBudget {
+        &self.memtables
+    }
+
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {
         for family in state.column_families.values() {
             for table in std::iter::once(&family.memtable).chain(&family.immutable_memtables) {
                 let bytes = table.size_bytes();
                 if bytes != 0 {
                     table.retain_applied_memory(
-                        self.memtables.reserve(bytes, "recovered memtable")?,
+                        self.recovery_memtables()
+                            .reserve(bytes, "recovered memtable")?,
                     );
                 }
             }

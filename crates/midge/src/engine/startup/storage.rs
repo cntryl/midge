@@ -686,6 +686,26 @@ impl StartupLease {
             "primary lease acquired - this instance is now the exclusive writer"
         );
 
+        Self::start_acquired(
+            lease,
+            lease_guard,
+            lease_validity,
+            lease_loss_hook,
+            scope,
+            per_io_timeout,
+        )
+    }
+
+    /// The guard is transferred once. Startup and the running engine renew
+    /// the same lease that authorized the journal's active segment.
+    pub(super) fn start_acquired(
+        lease: Arc<dyn cntryl_midge_durability::lease::PrimaryLease>,
+        lease_guard: cntryl_midge_durability::lease::LeaseGuard,
+        lease_validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
+        lease_loss_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+        scope: Option<&DeadlineScope>,
+        per_io_timeout: std::time::Duration,
+    ) -> MidgeResult<Self> {
         let writer_epoch = lease.epoch();
         let leader_store = lease.get_leader_store().map(|store| {
             scope.map_or_else(
@@ -1406,19 +1426,18 @@ impl RuntimeStorageMaterialization {
         )
     }
 
-    fn materialize_local(
+    pub(super) fn local_runtime_config(
         opts: &OpenOptions,
-        storage_path: &StartupStoragePath,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
         memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<Self> {
+    ) -> crate::runtime::RuntimeConfig {
         let batch_config = opts.wal_batch_config().unwrap_or_default();
 
         let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
         metadata_publication_lock.configure_capture_memory(memory.compaction.clone());
-        let runtime_config = crate::runtime::RuntimeConfig {
+        crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
             ttl_clock: opts.ttl_clock(),
@@ -1449,7 +1468,19 @@ impl RuntimeStorageMaterialization {
             leader_holder_id: Some(startup_lease.lease.holder_id()),
             metadata_publication_lock,
             ..Default::default()
-        };
+        }
+    }
+
+    fn materialize_local(
+        opts: &OpenOptions,
+        storage_path: &StartupStoragePath,
+        startup_lease: &StartupLease,
+        cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
+        memory: &crate::runtime::memory::EngineMemory,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        let runtime_config =
+            Self::local_runtime_config(opts, startup_lease, cloud_runtime_policy, memory, scope);
 
         let wal_fence = if storage_path.memory_mode {
             None

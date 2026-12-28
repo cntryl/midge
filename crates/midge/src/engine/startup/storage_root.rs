@@ -8,7 +8,7 @@ use super::super::OpenOptions;
 use super::super::IN_MEMORY_OPEN_COUNTER;
 use super::StartupStoragePath;
 use crate::config::Storage;
-use cntryl_midge_core::common::{DeadlineScope, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::selection::namespace::Namespace;
 use cntryl_midge_storage::cloud::CloudStorage;
@@ -27,6 +27,47 @@ impl StartupStoragePath {
     pub(super) fn resolve_scoped(
         opts: &OpenOptions,
         scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        Self::resolve_with_probe(opts, scope, |fs, path| {
+            cntryl_midge_durability::metadata::format::probe_format_marker(fs, path).map(drop)
+        })
+    }
+
+    /// A new local selection can claim only an empty directory. Probe an
+    /// existing root before syncing any host directory. `open_leased` checks
+    /// the complete selected history again before acquiring authority.
+    pub(super) fn resolve_selected_local(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        if !matches!(opts.storage(), Storage::Local { .. })
+            || opts.prepared.is_some()
+            || opts.handoff.is_some()
+        {
+            return Err(MidgeError::InvalidArgument(
+                "local selection requires an independent local database".into(),
+            ));
+        }
+        Self::resolve_with_probe(opts, scope, |fs, path| {
+            if Namespace::read_local(fs)?.is_none()
+                && !fs
+                    .list_dir(&FsPath::new("."))
+                    .map_err(FsError::into_midge)?
+                    .is_empty()
+            {
+                return Err(MidgeError::CompatibilityError(format!(
+                    "occupied local directory without a FORMAT 11 namespace at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_with_probe(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+        probe: impl Fn(&dyn Fs, &Path) -> MidgeResult<()>,
     ) -> MidgeResult<Self> {
         probe_cloud_claims(opts, scope)?;
         let (db_path, memory_mode) = match opts.storage() {
@@ -53,10 +94,7 @@ impl StartupStoragePath {
         };
         let root: Arc<dyn Fs> = if let Some(injected) = opts.injected_filesystem() {
             if !memory_mode {
-                cntryl_midge_durability::metadata::format::probe_format_marker(
-                    injected.as_ref(),
-                    &db_path,
-                )?;
+                probe(injected.as_ref(), &db_path)?;
             }
             injected
         } else if memory_mode {
@@ -66,10 +104,7 @@ impl StartupStoragePath {
             // Never use host addressing for an injected filesystem.
             if db_path.is_dir() {
                 let existing = existing_host_root(&db_path)?;
-                cntryl_midge_durability::metadata::format::probe_format_marker(
-                    existing.as_ref(),
-                    &db_path,
-                )?;
+                probe(existing.as_ref(), &db_path)?;
             }
             cntryl_midge_core::io::durable_dir::create_path_durably(&db_path)?;
             Arc::new(

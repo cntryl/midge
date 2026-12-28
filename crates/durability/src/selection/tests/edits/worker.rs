@@ -265,6 +265,7 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
         level: 1,
         outputs: vec![output.clone()],
     };
+    append_one(writer.as_ref(), 4);
     handle
         .publish(live.root(), [12; 16], edit, TIMEOUT)
         .unwrap();
@@ -275,9 +276,15 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
         .publish(compacting.root(), [13; 16], commit, TIMEOUT)
         .unwrap();
     let compacted = handle.selected(TIMEOUT).unwrap();
+    assert_eq!(compacting.root().active, live.root().active);
+    assert_eq!(compacted.root().active, live.root().active);
+    assert_eq!(writer.selected_prefix(), Some(prefix));
+    assert!(recovered(&device).1.is_empty());
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let synced = handle.selected(TIMEOUT).unwrap();
     let retired = handle
         .publish(
-            compacted.root(),
+            synced.root(),
             [14; 16],
             CatalogEdit::RetireCovered,
             TIMEOUT,
@@ -285,13 +292,13 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
         .unwrap();
 
     // Assert
-    assert_eq!(writer.selected_prefix(), Some(prefix));
+    assert_eq!(writer.selected_prefix().unwrap().through, 6);
     assert_eq!(retired, CatalogOutcome::Retired(1));
     drop(writer);
     device.power_loss_with(|_| 0);
     assert_eq!(local::read(&device.fs(), DATABASE).unwrap().retired, 1);
     let (catalog, rows) = recovered(&device);
-    assert_eq!(rows, [] as [u64; 0]);
+    assert_eq!(rows, [5]);
     assert!(catalog.retired(table.table));
     assert_eq!(catalog.tables().collect::<Vec<_>>(), [(1, &output)]);
     let fs = device.fs();
