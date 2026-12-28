@@ -199,6 +199,19 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
+    /// Seal a fully selected segment and return the selected successor.
+    /// A timeout leaves the outcome unknown. The caller must fence the writer.
+    ///
+    /// # Errors
+    /// Refuses a stale prefix, unsynced appends or failed rotation.
+    fn rotate_selected(
+        &self,
+        _expected: SelectedWalPrefix,
+        _timeout: Duration,
+    ) -> Option<MidgeResult<SelectedWalPrefix>> {
+        None
+    }
+
     fn supports_sequenced_submission(&self) -> bool {
         false
     }

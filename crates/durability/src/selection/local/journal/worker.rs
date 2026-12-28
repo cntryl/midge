@@ -55,22 +55,36 @@ impl Log {
 
     fn write<T>(
         &mut self,
-        effect: PendingWriterEffect,
         operation: impl FnOnce(&mut Journal) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        // The journal itself acquires the filesystem effect lock. Validate
-        // the request grant outside it to avoid recursively taking that lock.
-        let active = effect.activate()?;
-        active.run(|| ()).map_err(|e| e.error)?;
-        let result = match self {
+        match self {
             Self::Local(journal) => operation(journal),
             Self::Cache(cache) => cache.write(operation),
-        }?;
-        active
-            .run(|| ())
-            .map_err(|e| MidgeError::OutcomeUnknown(e.error.to_string()))?;
-        Ok(result)
+        }
     }
+
+    fn rotate(&mut self) -> MidgeResult<()> {
+        let publication = *uuid::Uuid::new_v4().as_bytes();
+        match self {
+            Self::Local(journal) => journal.rotate(publication).map(drop),
+            Self::Cache(cache) => cache.rotate(publication).map(drop),
+        }
+    }
+}
+
+fn with_effect<T>(
+    effect: PendingWriterEffect,
+    operation: impl FnOnce() -> MidgeResult<T>,
+) -> MidgeResult<T> {
+    // The journal acquires the filesystem effect lock. Validate the grant
+    // outside that lock to avoid taking it recursively.
+    let active = effect.activate()?;
+    active.run(|| ()).map_err(|e| e.error)?;
+    let result = operation()?;
+    active
+        .run(|| ())
+        .map_err(|e| MidgeError::OutcomeUnknown(e.error.to_string()))?;
+    Ok(result)
 }
 
 struct Progress {
@@ -81,6 +95,11 @@ struct Progress {
 
 enum Request {
     Stop,
+    Rotate {
+        expected: SelectedWalPrefix,
+        effect: PendingWriterEffect,
+        response: Sender<MidgeResult<SelectedWalPrefix>>,
+    },
     Append {
         prefix: WalAppendPrefix,
         units: Vec<SequencedWalUnit>,
@@ -108,10 +127,11 @@ impl Worker {
         prefix: WalAppendPrefix,
         units: &[SequencedWalUnit],
     ) -> AppendResult {
-        let group = self
-            .log
-            .write(effect, |journal| journal.append_sequenced(prefix, units))
-            .map_err(WalAppendError::unknown)?;
+        let group = with_effect(effect, || {
+            self.log
+                .write(|journal| journal.append_sequenced(prefix, units))
+        })
+        .map_err(WalAppendError::unknown)?;
         let completion = group.completion();
         let mut progress = self.progress.lock();
         for unit in units {
@@ -131,8 +151,10 @@ impl Worker {
             .latest
             .as_ref()
             .ok_or_else(|| invalid("sync without an append"))?;
-        let receipt = self.log.write(effect, |journal| {
-            journal.sync_sequenced(group, prefix, *uuid::Uuid::new_v4().as_bytes())
+        let receipt = with_effect(effect, || {
+            self.log.write(|journal| {
+                journal.sync_sequenced(group, prefix, *uuid::Uuid::new_v4().as_bytes())
+            })
         })?;
         self.progress.lock().selected = SelectedWalPrefix {
             writer_epoch: prefix.writer_epoch,
@@ -144,10 +166,49 @@ impl Worker {
         Ok(receipt)
     }
 
+    fn rotate(
+        &mut self,
+        expected: SelectedWalPrefix,
+        effect: PendingWriterEffect,
+    ) -> MidgeResult<SelectedWalPrefix> {
+        if self.latest.is_some() || self.progress.lock().selected != expected {
+            return Err(invalid("rotation requires the current durable prefix"));
+        }
+        with_effect(effect, || self.log.rotate())?;
+        let next = self
+            .log
+            .journal()
+            .selector
+            .selected
+            .active
+            .ok_or_else(|| invalid("missing rotated WAL"))?;
+        let selected = SelectedWalPrefix {
+            segment_id: next.segment,
+            end_offset: next.end,
+            ..expected
+        };
+        *self.progress.lock() = Progress {
+            tail: SegmentTail::default(),
+            position: next.end,
+            selected,
+        };
+        Ok(selected)
+    }
+
     fn run(mut self, requests: Receiver<Request>) {
         for request in requests {
             let failed = match request {
                 Request::Stop => break,
+                Request::Rotate {
+                    expected,
+                    effect,
+                    response,
+                } => {
+                    let result = self.rotate(expected, effect);
+                    let failed = result.is_err();
+                    let _ = response.send(result);
+                    failed
+                }
                 Request::Append {
                     prefix,
                     units,
@@ -236,6 +297,31 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
 }
 
 impl JournalWriter {
+    fn rotate(
+        &self,
+        expected: SelectedWalPrefix,
+        timeout: Duration,
+    ) -> MidgeResult<SelectedWalPrefix> {
+        let started = std::time::Instant::now();
+        let (effect, _root) =
+            PendingWriterEffect::admit(self.authority.read().clone(), None, timeout)?;
+        let (response, receiver) = bounded(1);
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(MidgeError::Timeout(
+                "journal rotation admission expired".into(),
+            ));
+        }
+        self.enqueue(Request::Rotate {
+            expected,
+            effect,
+            response,
+        })?;
+        receiver.recv_timeout(remaining).map_err(|err| {
+            MidgeError::OutcomeUnknown(format!("journal rotation receipt unavailable: {err}"))
+        })?
+    }
+
     fn enqueue(&self, request: Request) -> MidgeResult<()> {
         self.requests
             .try_send(request)
@@ -356,6 +442,14 @@ impl WalWriter for JournalWriter {
 
     fn selected_prefix(&self) -> Option<SelectedWalPrefix> {
         Some(self.progress.lock().selected)
+    }
+
+    fn rotate_selected(
+        &self,
+        expected: SelectedWalPrefix,
+        timeout: Duration,
+    ) -> Option<MidgeResult<SelectedWalPrefix>> {
+        Some(self.rotate(expected, timeout))
     }
 
     fn sync_with_timeout(&self, timeout: Duration) -> MidgeResult<()> {
