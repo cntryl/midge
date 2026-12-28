@@ -309,6 +309,24 @@ impl SstFileIo {
         snapshot_seq: u64,
         best_state: &mut KeyState,
     ) -> MidgeResult<(u64, bool)> {
+        Self::merge_point_run(
+            block_data,
+            key,
+            snapshot_seq,
+            best_state,
+            self.data_budget.as_ref(),
+            self.format_version,
+        )
+    }
+
+    pub(crate) fn merge_point_run(
+        block_data: &Bytes,
+        key: &[u8],
+        snapshot_seq: u64,
+        best_state: &mut KeyState,
+        budget: Option<&ReadMemory>,
+        row_format: u32,
+    ) -> MidgeResult<(u64, bool)> {
         let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
         let (restart, probes) = layout.seek_interval(key)?;
         let mut decoder = BlockEntryDecoder::at_restart(block_data, restart)?;
@@ -326,12 +344,7 @@ impl SstFileIo {
                 }
                 interval = next_interval;
             }
-            let Some(entry) = decoder.next(
-                block_data,
-                self.format_version,
-                self.data_budget.as_ref(),
-                "point decoder key",
-            )?
+            let Some(entry) = decoder.next(block_data, row_format, budget, "point decoder key")?
             else {
                 return Ok((entries_decoded, false));
             };

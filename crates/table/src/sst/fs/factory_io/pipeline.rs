@@ -62,7 +62,7 @@ impl std::ops::Deref for BlockIndexEntries {
 }
 
 /// Mutable state shared by both writer entry paths before blocks are emitted.
-pub(super) struct BlockPipeline {
+pub(crate) struct BlockPipeline {
     pub(super) block_index_entries: BlockIndexEntries,
     key_profiler: KeyStructureProfiler,
     pub(super) current_block: Vec<u8>,
@@ -82,7 +82,7 @@ pub(super) struct BlockPipeline {
 }
 
 impl BlockPipeline {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             block_index_entries: BlockIndexEntries::default(),
             key_profiler: KeyStructureProfiler::new(),
@@ -242,6 +242,19 @@ impl BlockPipeline {
         compression_policy: &CompressionPolicy,
         entry_reservation: S::EntryReservation,
     ) -> MidgeResult<()> {
+        self.append_row(entry, block_size, |pipeline, _| {
+            pipeline.flush_current_block(sink, compression_policy)
+        })?;
+        sink.retain_entry(entry_reservation);
+        Ok(())
+    }
+
+    pub(crate) fn append_row(
+        &mut self,
+        entry: PendingEntry,
+        block_size: usize,
+        flush: impl FnOnce(&mut Self, bool) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
         if let Some(last_key) = &self.last_key {
             match entry.key.cmp(last_key) {
                 std::cmp::Ordering::Less => {
@@ -280,7 +293,9 @@ impl BlockPipeline {
                 .saturating_add((self.restart_offsets.len() + usize::from(restart) + 1) * 4)
                 > target_block_size
         {
-            self.flush_current_block(sink, compression_policy)?;
+            let duplicate = self.last_key.as_deref() == Some(entry.key.as_slice())
+                && self.last_sequence == entry.sequence;
+            flush(self, duplicate)?;
             self.previous_key.clear();
             continued = false;
             prepared = FsSstWriter::prepare_pending_entry(&self.previous_key, &entry)?;
@@ -326,7 +341,29 @@ impl BlockPipeline {
         }
         self.last_sequence = entry.sequence;
         self.last_key = Some(entry.key);
-        sink.retain_entry(entry_reservation);
+        Ok(())
+    }
+
+    pub(crate) fn drain_page(
+        &mut self,
+        emit: impl FnOnce(&[u8], &[Vec<u8>], u64) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        if self.current_block.is_empty() {
+            return Ok(());
+        }
+        crate::sst::data_block::append_restart_directory(
+            &mut self.current_block,
+            &self.restart_offsets,
+        )?;
+        emit(
+            &self.current_block,
+            &self.current_block_keys,
+            self.last_sequence,
+        )?;
+        self.current_first_key = None;
+        self.current_block_keys.clear();
+        self.current_block.clear();
+        self.restart_offsets.clear();
         Ok(())
     }
 

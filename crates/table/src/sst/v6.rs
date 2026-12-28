@@ -11,6 +11,14 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::Arc;
 
+mod directory;
+mod reader;
+mod writer;
+
+pub use super::fs::factory_io::PendingEntry as Point;
+pub use reader::Reader;
+pub use writer::Builder;
+
 pub const FRAME_OVERHEAD: usize = 20;
 pub const FOOTER_SIZE: usize = 96;
 pub const TAIL_BYTES: usize = 64 * 1024;
@@ -85,7 +93,17 @@ pub fn encode_frame(
 pub struct Page {
     pub ordinal: u32,
     data: Bytes,
+}
+
+struct Decoded {
+    data: Bytes,
     _charge: ResourceReservation,
+}
+
+impl AsRef<[u8]> for Decoded {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 impl Page {
@@ -137,9 +155,11 @@ pub fn decode_frame(
         return Err(invalid("incomplete codec output"));
     }
     Ok(Arc::new(Page {
-        data,
+        data: Bytes::from_owner(Decoded {
+            data,
+            _charge: charge,
+        }),
         ordinal: actual,
-        _charge: charge,
     }))
 }
 

@@ -221,13 +221,14 @@ pub(super) struct FsSstWriter {
 }
 
 #[derive(Debug, Clone)]
-struct PendingEntry {
-    key: Vec<u8>,
-    value: Option<Vec<u8>>,
-    sequence: u64,
-    op_type: EntryType,
-    expiration: Option<u64>,
+pub struct PendingEntry {
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+    pub sequence: u64,
+    pub op_type: EntryType,
+    pub expiration: Option<u64>,
 }
+pub(crate) use pipeline::BlockPipeline;
 
 struct StreamingState {
     sink: sink::ScratchBlockSink,

@@ -240,7 +240,7 @@ fn varint_len(mut value: u32) -> usize {
     len
 }
 
-fn put_varint(mut value: u32, out: &mut Vec<u8>) {
+pub(crate) fn put_varint(mut value: u32, out: &mut Vec<u8>) {
     while value >= 0x80 {
         out.push((value.to_le_bytes()[0] & 0x7f) | 0x80);
         value >>= 7;
@@ -248,7 +248,7 @@ fn put_varint(mut value: u32, out: &mut Vec<u8>) {
     out.push(value.to_le_bytes()[0]);
 }
 
-fn take_varint(data: &[u8], cursor: &mut usize) -> MidgeResult<u32> {
+pub(crate) fn take_varint(data: &[u8], cursor: &mut usize) -> MidgeResult<u32> {
     let mut result = 0_u32;
     for index in 0..5 {
         let byte = take(data, cursor, 1)?[0];
@@ -266,7 +266,7 @@ fn take_varint(data: &[u8], cursor: &mut usize) -> MidgeResult<u32> {
     Err(MidgeError::Corruption("unterminated SST varint".into()))
 }
 
-fn take<'a>(data: &'a [u8], cursor: &mut usize, length: usize) -> MidgeResult<&'a [u8]> {
+pub(crate) fn take<'a>(data: &'a [u8], cursor: &mut usize, length: usize) -> MidgeResult<&'a [u8]> {
     let end = cursor
         .checked_add(length)
         .ok_or_else(|| MidgeError::Corruption("SST entry extent overflow".into()))?;

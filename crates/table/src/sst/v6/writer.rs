@@ -1,0 +1,367 @@
+use super::directory::{self, Child, Fence, MAX_DEPTH, PARTITION};
+use super::{
+    encode_frame, invalid, BlockHandle, BufMut, CompressionPolicy, Footer, Kind, MidgeError,
+    MidgeResult, Point, FOOTER_SIZE,
+};
+use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
+use crate::sst::fs::factory_io::BlockPipeline;
+use crate::sst::types::{encode_range_tombstones, validate_range_tombstone_size};
+use cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE;
+use cntryl_midge_core::types::{EntryType, RangeTombstone};
+use std::io::Write;
+
+pub struct Builder {
+    pub table: [u8; 16],
+    pub family: u32,
+    pub page_bytes: usize,
+    pub compression: CompressionPolicy,
+}
+
+struct Output<'a, W> {
+    sink: &'a mut W,
+    offset: u64,
+    ordinal: u32,
+    config: &'a Builder,
+}
+
+impl<W: Write> Output<'_, W> {
+    fn frame(&mut self, kind: Kind, data: &[u8]) -> MidgeResult<Child> {
+        let bytes = encode_frame(kind, self.ordinal, data, &self.config.compression)?;
+        let child = Child {
+            handle: BlockHandle::new(self.offset, bytes.len() as u64),
+            ordinal: self.ordinal,
+        };
+        self.offset = self
+            .offset
+            .checked_add(child.handle.size)
+            .ok_or_else(|| invalid("table size overflow"))?;
+        self.ordinal = self
+            .ordinal
+            .checked_add(1)
+            .ok_or_else(|| invalid("ordinal overflow"))?;
+        self.sink.write_all(&bytes).map_err(MidgeError::Io)?;
+        Ok(child)
+    }
+
+    fn points(
+        &mut self,
+        points: impl IntoIterator<Item = Point>,
+        stats: &mut Stats,
+    ) -> MidgeResult<Level> {
+        let mut rows = points.into_iter().peekable();
+        let mut blocks = BlockPipeline::new();
+        let mut level = Level::default();
+        while let Some(row) = rows.next() {
+            crate::sst::encoding::validate_entry_size(
+                row.key.len(),
+                row.value.as_ref().map_or(0, Vec::len),
+            )?;
+            if (row.op_type == EntryType::Delete) != row.value.is_none() {
+                return Err(invalid("point kind disagrees with value"));
+            }
+            if let Some(next) = rows.peek() {
+                if next.key == row.key
+                    && next.sequence == row.sequence
+                    && (next.value != row.value || next.expiration != row.expiration)
+                {
+                    return Err(invalid("conflicting equal-sequence versions"));
+                }
+            }
+            stats.observe(&row.key, &row.key, row.sequence);
+            stats.points += 1;
+            if let Some(expiry) = row.expiration {
+                stats.expiry = Some(stats.expiry.map_or(expiry, |old| old.min(expiry)));
+            }
+            blocks.append_row(row, self.config.page_bytes, |block, continues| {
+                self.point_page(block, &mut level, continues)
+            })?;
+        }
+        self.point_page(&mut blocks, &mut level, false)?;
+        Ok(level)
+    }
+
+    fn point_page(
+        &mut self,
+        block: &mut BlockPipeline,
+        level: &mut Level,
+        continues: bool,
+    ) -> MidgeResult<()> {
+        block.drain_page(|data, keys, sequence| {
+            let distinct = keys.chunk_by(|a, b| a == b);
+            let mut filter = BloomWriter::for_data_block(distinct.clone().count());
+            for group in distinct {
+                filter.insert(&group[0]);
+            }
+            let upper = keys
+                .last()
+                .ok_or_else(|| invalid("empty point block"))?
+                .clone();
+            let fence = Fence::Point {
+                upper,
+                sequence,
+                bloom: filter.serialize(),
+                continues,
+            };
+            level.push(fence, self.frame(Kind::Points, data)?)
+        })
+    }
+
+    fn ranges(&mut self, ranges: &[RangeTombstone], stats: &mut Stats) -> MidgeResult<Level> {
+        let mut level = Level::default();
+        let mut start = 0;
+        let mut used = 4;
+        for (i, row) in ranges.iter().enumerate() {
+            validate_range_tombstone_size(row.start.len(), row.end.len())?;
+            if row.start >= row.end || (i > 0 && row.start < ranges[i - 1].start) {
+                return Err(invalid(
+                    "range tombstones must be sorted nonempty intervals",
+                ));
+            }
+            let bytes = 16 + row.start.len() + row.end.len();
+            if i > start && used + bytes > self.config.page_bytes {
+                self.range_page(&ranges[start..i], &mut level)?;
+                start = i;
+                used = 4;
+            }
+            used += bytes;
+            stats.ranges += 1;
+            stats.observe(&row.start, &row.end, row.seq);
+        }
+        if start < ranges.len() {
+            self.range_page(&ranges[start..], &mut level)?;
+        }
+        Ok(level)
+    }
+
+    fn range_page(&mut self, rows: &[RangeTombstone], level: &mut Level) -> MidgeResult<()> {
+        let first = &rows[0];
+        let (mut end, mut min, mut max) = (&first.end, first.seq, first.seq);
+        for row in &rows[1..] {
+            end = end.max(&row.end);
+            min = min.min(row.seq);
+            max = max.max(row.seq);
+        }
+        let fence = Fence::Range {
+            start: first.start.clone(),
+            end: end.clone(),
+            min,
+            max,
+        };
+        level.push(
+            fence,
+            self.frame(Kind::Ranges, &encode_range_tombstones(rows))?,
+        )
+    }
+
+    fn partition(&mut self, mut level: Level, kind: Kind) -> MidgeResult<Option<Vec<u8>>> {
+        if level.rows.is_empty() {
+            return Ok(None);
+        }
+        for depth in 0..=MAX_DEPTH {
+            if level.bytes <= PARTITION || level.rows.len() == 1 {
+                return directory::encode(depth, &level.rows).map(Some);
+            }
+            let mut parent = Level::default();
+            let mut start = 0;
+            for (i, (fence, _)) in level.rows.iter().enumerate() {
+                if i > start && level.offsets[i] - level.offsets[start] + fence.weight() > PARTITION
+                {
+                    self.partition_page(&level.rows[start..i], depth, kind, &mut parent)?;
+                    start = i;
+                }
+            }
+            self.partition_page(&level.rows[start..], depth, kind, &mut parent)?;
+            if depth == MAX_DEPTH {
+                break;
+            }
+            if parent.rows.len() == level.rows.len() && parent.bytes >= level.bytes {
+                return directory::encode(depth + 1, &parent.rows).map(Some);
+            }
+            level = parent;
+        }
+        Err(MidgeError::ResourceLimit(
+            "V6 directory depth exceeded".into(),
+        ))
+    }
+
+    fn partition_page(
+        &mut self,
+        rows: &[(Fence, Child)],
+        depth: u32,
+        kind: Kind,
+        parent: &mut Level,
+    ) -> MidgeResult<()> {
+        let fence = match &rows[0].0 {
+            Fence::Point { .. } => {
+                let Fence::Point {
+                    upper, sequence, ..
+                } = &rows[rows.len() - 1].0
+                else {
+                    return Err(invalid("mixed directory"));
+                };
+                Fence::Point {
+                    upper: upper.clone(),
+                    sequence: *sequence,
+                    bloom: vec![],
+                    continues: false,
+                }
+            }
+            Fence::Range {
+                start,
+                end,
+                min,
+                max,
+            } => {
+                let (mut end, mut min, mut max) = (end, *min, *max);
+                for (fence, _) in &rows[1..] {
+                    let Fence::Range {
+                        end: high,
+                        min: lo,
+                        max: hi,
+                        ..
+                    } = fence
+                    else {
+                        return Err(invalid("mixed directory"));
+                    };
+                    end = end.max(high);
+                    min = min.min(*lo);
+                    max = max.max(*hi);
+                }
+                Fence::Range {
+                    start: start.clone(),
+                    end: end.clone(),
+                    min,
+                    max,
+                }
+            }
+        };
+        parent.push(fence, self.frame(kind, &directory::encode(depth, rows)?)?)
+    }
+}
+
+#[derive(Default)]
+struct Level {
+    rows: Vec<(Fence, Child)>,
+    offsets: Vec<usize>,
+    bytes: usize,
+}
+
+impl Level {
+    fn push(&mut self, fence: Fence, child: Child) -> MidgeResult<()> {
+        self.offsets.push(self.bytes);
+        self.bytes = self.bytes.saturating_add(fence.weight());
+        if self.bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
+            return Err(MidgeError::ResourceLimit(
+                "V6 index scratch exceeds bound".into(),
+            ));
+        }
+        self.rows.push((fence, child));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    points: u64,
+    ranges: u64,
+    lower: Option<Vec<u8>>,
+    upper: Vec<u8>,
+    min: u64,
+    max: u64,
+    expiry: Option<u64>,
+}
+
+impl Stats {
+    fn observe(&mut self, low: &[u8], high: &[u8], seq: u64) {
+        if self.lower.is_none() {
+            self.min = seq;
+        }
+        self.min = self.min.min(seq);
+        self.max = self.max.max(seq);
+        if self.lower.as_deref().is_none_or(|old| old > low) {
+            self.lower = Some(low.to_vec());
+        }
+        if high > self.upper.as_slice() {
+            self.upper = high.to_vec();
+        }
+    }
+
+    fn encode(&self, family: u32, pages: u32) -> MidgeResult<Vec<u8>> {
+        let mut out = Vec::new();
+        out.put_u32_le(family);
+        out.put_u32_le(pages);
+        for value in [
+            self.points,
+            self.ranges,
+            self.min,
+            self.max,
+            self.expiry.unwrap_or(0),
+        ] {
+            out.put_u64_le(value);
+        }
+        out.put_u8(u8::from(self.expiry.is_some()));
+        directory::put_key(
+            &mut out,
+            self.lower
+                .as_deref()
+                .ok_or_else(|| invalid("empty table"))?,
+        )?;
+        directory::put_key(&mut out, &self.upper)?;
+        Ok(out)
+    }
+}
+
+impl Builder {
+    /// Write sorted rows to an empty sink without seeking. The caller must
+    /// discard the entire candidate if any page or final verification fails.
+    ///
+    /// # Errors
+    /// Returns ordering, size, encoding and output errors.
+    pub fn write(
+        &self,
+        sink: &mut impl Write,
+        points: impl IntoIterator<Item = Point>,
+        ranges: &[RangeTombstone],
+    ) -> MidgeResult<Footer> {
+        if !(4096..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&self.page_bytes) || self.table == [0; 16]
+        {
+            return Err(MidgeError::InvalidArgument(
+                "invalid V6 page target or table identity".into(),
+            ));
+        }
+        let mut output = Output {
+            sink,
+            offset: 0,
+            ordinal: 0,
+            config: self,
+        };
+        let mut stats = Stats::default();
+        let point_level = output.points(points, &mut stats)?;
+        let range_level = output.ranges(ranges, &mut stats)?;
+        let properties = stats.encode(self.family, output.ordinal)?;
+        let point_root = output.partition(point_level, Kind::PointIndex)?;
+        let range_root = output.partition(range_level, Kind::RangeIndex)?;
+        let points = point_root
+            .map(|data| output.frame(Kind::PointIndex, &data).map(|c| c.handle))
+            .transpose()?;
+        let ranges = range_root
+            .map(|data| output.frame(Kind::RangeIndex, &data).map(|c| c.handle))
+            .transpose()?;
+        let properties = output.frame(Kind::Properties, &properties)?.handle;
+        let footer = Footer {
+            points,
+            ranges,
+            properties,
+            table: self.table,
+            length: output
+                .offset
+                .checked_add(FOOTER_SIZE as u64)
+                .ok_or_else(|| invalid("file size overflow"))?,
+        };
+        output
+            .sink
+            .write_all(&footer.encode()?)
+            .map_err(MidgeError::Io)?;
+        Ok(footer)
+    }
+}
