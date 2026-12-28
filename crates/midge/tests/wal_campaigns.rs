@@ -296,6 +296,29 @@ fn should_not_resurrect_flushed_delete_when_power_loss_drops_its_wal_record() {
 }
 
 #[test]
+fn should_recover_async_cloud_acknowledgement_from_the_same_cache_after_power_loss() {
+    let _campaign_guard = campaign_test_guard();
+    // Arrange
+    let mut campaign = Campaign::new(Config::cloud(Mode::ProviderCloud), 0);
+    campaign.recover(Stop::Clean).expect("first open");
+    assert!(campaign
+        .write(0, 1, false, Durability::Buffered)
+        .expect("cloud_async commit"));
+
+    // Act
+    campaign.lose_power_with(|_| 0);
+    campaign
+        .recover(Stop::PowerLoss)
+        .expect("recover with original cache");
+
+    // Assert
+    assert!(
+        campaign.served(&(DEFAULT.to_string(), vec![1])),
+        "lost cloud_async success"
+    );
+}
+
+#[test]
 fn should_find_no_violation_when_provider_writes_survive_takeovers() {
     let _campaign_guard = campaign_test_guard();
     // Arrange: a power loss can cut a rotation between creating its segment

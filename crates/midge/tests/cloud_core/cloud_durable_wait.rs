@@ -75,6 +75,43 @@ fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
 }
 
 #[test]
+fn should_fsync_resident_and_spilled_async_writes_before_remote_publication() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let options = provider_builder(cache.path(), &store, &clock)
+        .transaction_memory_pool_size(8 * 1024)
+        .build()
+        .expect("provider options");
+    let engine = Engine::open(options).expect("open");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    store.set_schedule(late_wal_uploads());
+
+    for bytes in [1, 8 * 1024] {
+        // Act
+        let mut tx = engine
+            .begin_tx(cf_id, TransactionMode::ReadWrite)
+            .expect("begin");
+        for index in 0..4 {
+            tx.put(vec![index], vec![b'x'; bytes], None).expect("put");
+        }
+        let sequence = tx
+            .commit_with_sequence(WriteOptions::cloud_async())
+            .expect("commit");
+        let metrics = engine.metrics().get_runtime_metrics().expect("metrics");
+
+        // Assert
+        assert!(metrics.wal_last_synced_seq >= sequence);
+        assert!(metrics.wal_local_durable_seq >= sequence);
+        assert!(engine.cloud_durable_sequence().unwrap() < sequence);
+        assert_eq!(read_one(&engine, cf_id, &[3]).unwrap().len(), bytes);
+    }
+    store.set_schedule(Schedule::Eager);
+    drop(engine);
+}
+
+#[test]
 fn should_cover_commit_sequence_given_cloud_async_write_when_its_upload_lands() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
