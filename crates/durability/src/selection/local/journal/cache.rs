@@ -3,6 +3,7 @@
 use super::{
     create, initial_prefix, Fs, FsLeaderStore, Identity, Journal, LeaderStore, MidgeError,
     MidgeResult, Namespace, Root, Selector, Transaction, TxnBatchRecord,
+    DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use crate::lease::LeaseClock;
 use crate::selection::cache_authority::CacheAuthority;
@@ -65,7 +66,11 @@ impl CacheJournal {
         let (catalog, bodies) = catalog.cache_metadata(&mut initial)?;
         let claim =
             Namespace::new(remote.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
-        let lease = Arc::new(FsLeaderStore::new(fs.clone(), LeaseClock::default()));
+        let lease = Arc::new(FsLeaderStore::with_timeout(
+            fs.clone(),
+            LeaseClock::default(),
+            DEFAULT_STORAGE_IO_TIMEOUT,
+        ));
         let local = lease
             .acquire_leadership_with_minimum_epoch(&hex::encode(initial.owner), initial.epoch - 1)
             .map_err(|e| e.into_writer_effect_error("cache lease acquisition"))?;
