@@ -20,11 +20,20 @@ The delayed sync proof option and the experimental SST point repacker have
 been removed.
 
 The [local journal](../../crates/durability/src/selection/local/journal.rs)
-can select a group, rotate, replay and reserve fresh IDs after takeover on an
-injected filesystem. It requires an already acquired lease and assumes its
-manifest and intent references have been made durable. WAL replay alone
-does not reconstruct a database. Its read-only salvage API reports raw
-transactions and omitted extents for an active segment only.
+requires an acquired lease. It publishes immutable manifest and intent
+references with the selected WAL, rotates, replays and reserves fresh IDs
+after takeover. Its [catalog](../../crates/durability/src/selection/local/catalog.rs)
+tracks family incarnations and prepared outputs. A single edit can install
+verified tables, retire inputs and complete an intent. The caller must still
+prove that each output covers the intended frozen rows. Retirement advances
+the anchor across a contiguous covered prefix and retains the old files.
+
+Local [backup and restore](../../crates/durability/src/selection/local/cut.rs)
+copy one verified selection to an empty destination. Backup publishes a
+`CUT` marker last. Restore rechecks the copy before publishing `ROOT`.
+These are journal operations. The engine and CLI still use the existing
+backup protocol. The new read-only salvage API reports raw transactions
+and omitted extents for an active segment only.
 
 The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
 [publication checks](../../crates/durability/src/selection/table.rs) verify
@@ -40,11 +49,11 @@ The shared row codec in `cntryl-midge-table` now exposes
 admission before decoding its rows. Passing a version to the row decoder
 no longer selects or rejects a file.
 
-The remaining integration work includes immutable manifest and intent edits,
-family and retirement proofs, wire-level compatibility checks at every entry
-point, cloud reconciliation and handoff, V6 engine reads and writes, CLI
-inspection and salvage, backup and restore, and retirement of the superseded
-implementations. Keep the draft open until all ten gates are accounted for.
+Remaining work includes wiring the journal and V6 into the engine, bounding
+metadata edit allocations, checking compatibility at every entry point,
+cloud reconciliation and handoff, reader-safe reclamation, CLI inspection
+and salvage, engine and cloud restore, and removal of superseded formats.
+Keep the draft open until all ten gates are accounted for.
 
 ## Design decisions
 
