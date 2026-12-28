@@ -21,7 +21,7 @@ impl Writer<'_> {
     /// Rejects stale owners, exhausted ranges and an already claimed cache.
     pub fn start_cache(&mut self, fs: Arc<dyn Fs>, attempt: Identity) -> MidgeResult<CacheJournal> {
         self.upload_plan()?;
-        if self.cache_started {
+        if self.cache.is_some() {
             return Err(MidgeError::Fenced(
                 "a cache already owns this reservation".into(),
             ));
@@ -33,16 +33,26 @@ impl Writer<'_> {
             .checked_add(1)
             .filter(|id| *id <= self.selected.segment_limit)
             .ok_or_else(|| MidgeError::Busy("reserve a private segment first".into()))?;
-        self.cache_started = true;
-        CacheJournal::create(
+        let authority = Arc::new(crate::selection::cache_authority::CacheAuthority::new(
+            self.store.clock.clone(),
+            self.current.epoch,
+            self.current.expires,
+            self.valid_until,
+        )?);
+        let journal = CacheJournal::create(
             fs,
-            &self.selected,
-            &self.catalog,
+            local::CacheReservation {
+                remote: &self.selected,
+                catalog: &self.catalog,
+                previous: self.tip,
+                segment,
+                sequence_floor: self.sequence_floor,
+            },
             attempt,
-            self.tip,
-            segment,
-            self.sequence_floor,
-        )
+            Arc::downgrade(&authority),
+        )?;
+        self.cache = Some(authority);
+        Ok(journal)
     }
 }
 

@@ -120,7 +120,7 @@ impl Control {
 pub struct ControlStore {
     cloud: Arc<CloudStorage>,
     database: Identity,
-    clock: ObservedClock,
+    clock: Arc<ObservedClock>,
     ttl: u64,
     skew: u64,
 }
@@ -140,7 +140,7 @@ pub struct Writer<'a> {
     tip: Option<Link>,
     sequence_floor: u64,
     segment_floor: u64,
-    cache_started: bool,
+    cache: Option<Arc<super::cache_authority::CacheAuthority>>,
     valid_until: Instant,
     fenced: bool,
 }
@@ -167,7 +167,7 @@ impl ControlStore {
         Ok(Self {
             cloud,
             database,
-            clock: ObservedClock::new(clock),
+            clock: Arc::new(ObservedClock::new(clock)),
             ttl,
             skew,
         })
@@ -366,7 +366,7 @@ impl ControlStore {
             current,
             version,
             tip: snapshot.tip,
-            cache_started: false,
+            cache: None,
             sequence_floor: if takeover {
                 snapshot.root.sequence_limit
             } else {
@@ -498,7 +498,19 @@ impl Writer<'_> {
         self.check()?;
         self.fenced = true;
         let condition = StoragePrecondition::IfMatch(self.version.clone());
-        let version = self.store.compare(&candidate, &condition, deadline)?;
+        let version = self
+            .store
+            .compare(&candidate, &condition, deadline)
+            .inspect_err(|_| {
+                if let Some(cache) = &self.cache {
+                    cache.fence();
+                }
+            })?;
+        if candidate.expires == 0 || candidate.handoff.is_some() {
+            if let Some(cache) = &self.cache {
+                cache.fence();
+            }
+        }
         if candidate.expires == 0 {
             return Ok(());
         }
@@ -511,6 +523,9 @@ impl Writer<'_> {
         }
         if candidate.expires > self.current.expires {
             self.valid_until = self.store.valid_until(candidate.expires)?;
+            if let Some(cache) = &self.cache {
+                cache.renew(candidate.expires, self.valid_until)?;
+            }
         }
         self.current = candidate;
         self.version = version;

@@ -17,6 +17,7 @@ mod tables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, restore};
 pub use history::{history_path, replay};
+pub(super) use journal::CacheReservation;
 pub use journal::{segment_path, AppendedGroup, CacheJournal, Journal, Restart};
 pub use tables::TableFactory;
 

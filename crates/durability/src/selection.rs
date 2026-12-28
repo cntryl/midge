@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
+mod cache_authority;
 mod catalog;
 mod history;
 pub use catalog::{Catalog, Genesis};

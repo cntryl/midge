@@ -5,21 +5,38 @@ use super::{
     MidgeResult, Namespace, Root, Selector, Transaction, TxnBatchRecord,
 };
 use crate::lease::LeaseClock;
+use crate::selection::cache_authority::CacheAuthority;
 use crate::selection::{namespace::Roles, wal::Link, Catalog, Prefix};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-pub struct CacheJournal(Journal);
+pub struct CacheJournal {
+    journal: Journal,
+    authority: Weak<CacheAuthority>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::selection) struct CacheReservation<'a> {
+    pub remote: &'a Root,
+    pub catalog: &'a Catalog,
+    pub previous: Option<Link>,
+    pub segment: u64,
+    pub sequence_floor: u64,
+}
 
 impl CacheJournal {
     pub(in crate::selection) fn create(
         fs: Arc<dyn Fs>,
-        remote: &Root,
-        catalog: &Catalog,
+        reservation: CacheReservation<'_>,
         attempt: Identity,
-        previous: Option<Link>,
-        segment: u64,
-        sequence_floor: u64,
+        authority: Weak<CacheAuthority>,
     ) -> MidgeResult<Self> {
+        let CacheReservation {
+            remote,
+            catalog,
+            previous,
+            segment,
+            sequence_floor,
+        } = reservation;
         let mut initial = Root {
             generation: 1,
             predecessor: [0; 32],
@@ -46,12 +63,28 @@ impl CacheJournal {
         }
         let log = create(fs.as_ref(), &lease, &initial, &bodies)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
-        Ok(Self(Journal {
-            catalog,
-            selector,
-            log,
-            sequence_floor,
-        }))
+        Ok(Self {
+            authority,
+            journal: Journal {
+                catalog,
+                selector,
+                log,
+                sequence_floor,
+            },
+        })
+    }
+
+    fn check(&self) -> MidgeResult<()> {
+        self.authority
+            .upgrade()
+            .ok_or_else(|| MidgeError::Fenced("cloud writer closed".into()))?
+            .check()
+    }
+
+    fn check_completion(&self) -> MidgeResult<()> {
+        self.check().map_err(|e| {
+            MidgeError::OutcomeUnknown(format!("cloud ownership changed during private write: {e}"))
+        })
     }
 
     /// Append a transaction under the reserved remote range.
@@ -63,7 +96,9 @@ impl CacheJournal {
         txn: Transaction,
         chunks: impl IntoIterator<Item = MidgeResult<C>>,
     ) -> MidgeResult<()> {
-        self.0.append(txn, chunks)
+        self.check()?;
+        self.journal.append(txn, chunks)?;
+        self.check_completion()
     }
 
     /// Select the exact locally durable prefix.
@@ -71,7 +106,10 @@ impl CacheJournal {
     /// # Errors
     /// Withholds success on an incomplete barrier.
     pub fn sync_group(&mut self, publication: Identity) -> MidgeResult<&Root> {
-        self.0.sync_group(publication)
+        self.check()?;
+        self.journal.sync_group(publication)?;
+        self.check_completion()?;
+        Ok(&self.journal.selector.selected)
     }
 
     /// Select the sealed segment and start a new one under the same reservation.
@@ -79,8 +117,10 @@ impl CacheJournal {
     /// # Errors
     /// Refuses exhausted reservations, failed barriers and stale ownership.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<Prefix> {
-        let previous = self.0.log.prefix()?;
-        self.0.rotate(publication)?;
+        self.check()?;
+        let previous = self.journal.log.prefix()?;
+        self.journal.rotate(publication)?;
+        self.check_completion()?;
         Ok(previous)
     }
 
@@ -89,7 +129,8 @@ impl CacheJournal {
     /// # Errors
     /// Fails if the cache has lost authority.
     pub fn selected(&self) -> MidgeResult<&Root> {
-        self.0.ready()?;
-        Ok(&self.0.selector.selected)
+        self.check()?;
+        self.journal.ready()?;
+        Ok(&self.journal.selector.selected)
     }
 }
