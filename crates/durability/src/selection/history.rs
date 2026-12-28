@@ -260,10 +260,14 @@ pub(super) struct Checkpoint {
 
 pub(super) fn checkpoint(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Option<Checkpoint>> {
     let catalog = super::Catalog::read(fs, root)?;
-    let mut suffix = pages(fs, root)?;
+    let suffix = pages(fs, root)?;
     walk(fs, root, &suffix, |txn, _| {
         catalog.needs_replay(txn).map(|_| ())
     })?;
+    covered(&catalog, suffix)
+}
+
+fn covered(catalog: &super::Catalog, mut suffix: Vec<Page>) -> MidgeResult<Option<Checkpoint>> {
     let mut anchor = None;
     for page in &mut suffix {
         let mut count = 0;
@@ -284,7 +288,11 @@ pub(super) fn checkpoint(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Option<Che
 }
 
 impl Checkpoint {
-    pub(super) fn stage(mut self, fs: &dyn Fs, candidate: &mut Root) -> MidgeResult<()> {
+    fn rewrite(
+        mut self,
+        candidate: &mut Root,
+        mut store: impl FnMut(Identity, Vec<u8>) -> MidgeResult<Reference>,
+    ) -> MidgeResult<()> {
         candidate.retired = self.anchor.segment;
         candidate.anchor = self.anchor.digest;
         candidate.anchor_sequence = self.anchor.last_sequence;
@@ -295,8 +303,13 @@ impl Checkpoint {
             let seed = [candidate.publication, page.id].concat();
             page.id
                 .copy_from_slice(&crate::selection::digest(&seed)[..16]);
-            candidate.wal = Some(store_page(fs, page.id, wire::encode(MAGIC, page)?)?);
+            candidate.wal = Some(store(page.id, wire::encode(MAGIC, page)?)?);
         }
+        Ok(())
+    }
+
+    pub(super) fn stage(self, fs: &dyn Fs, candidate: &mut Root) -> MidgeResult<()> {
+        self.rewrite(candidate, |id, bytes| store_page(fs, id, bytes))?;
         fs.sync_dir(&FsPath::new("."), Durability::Durable)
             .map_err(FsError::into_midge)?;
         check_extent(fs, candidate)

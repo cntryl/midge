@@ -43,6 +43,15 @@ The target checks that offer and conditionally accepts it. A unique attempt
 ID distinguishes identical competing requests even if a reply is lost.
 The engine must still drain the incumbent and reconcile its private cache.
 
+Both journals can extend sequence and segment reservations without selecting
+buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
+can stage sealed segments independently under a confirmed reservation.
+The writer accepts only the next link. The [remote replay path](../../crates/durability/src/selection/history/cloud.rs)
+checks the entire chain before delivering records. The upload API currently
+accepts a resident segment and charges for upload buffers belong to its
+caller. The runtime still needs to connect staged uploads, backpressure,
+cache recovery and acknowledgement waiters to these operations.
+
 The [V6 reader](../../crates/table/src/sst/v6/reader.rs) and
 [publication checks](../../crates/durability/src/selection/table.rs) verify
 the full file before selection. Local reopen checks the selected digest.
@@ -64,7 +73,7 @@ no longer selects or rejects a file.
 
 Remaining work includes wiring the journal and V6 into the engine, bounding
 metadata edit allocations, checking compatibility at every entry point,
-cloud WAL recovery, cache reconciliation, engine handoff, reader-safe reclamation, CLI inspection
+cache reconciliation, engine handoff, reader-safe reclamation, CLI inspection
 and salvage, engine and cloud restore, and removal of superseded formats.
 Keep the draft open until all ten gates are accounted for.
 
@@ -137,8 +146,9 @@ cannot select a generation.
 ### Cloud publication
 
 Use the existing `midge_primary_lease.json` key with a new, incompatible bounded
-envelope. It holds ownership, expiry, a monotonically changing control revision
-and the selected root reference. Never delete it on release. Renewals change
+envelope. It holds ownership, expiry, a monotonically changing control revision,
+a unique attempt ID, an optional handoff target and the selected root reference.
+Never delete it on release. Renewals change
 the revision without inventing a new data generation. Claim, renew, transfer,
 release and publish all compare against its exact provider version.
 

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod handoff;
+mod publication;
 mod uploads;
 use super::history::cloud as history;
 use super::wal::Link;
@@ -398,6 +399,9 @@ impl Writer<'_> {
         let mut catalog = self.catalog.clone();
         let value = edit(&mut catalog)?;
         let io = BlockingCloud::new(&self.store.cloud, deadline);
+        for table in catalog.selected_tables() {
+            table.check_remote(&io)?;
+        }
         catalog.stage_cloud_edit(&io, &self.catalog, &mut candidate)?;
         history::check_extent(&io, &candidate)?;
         self.publish_verified(candidate, deadline)?;

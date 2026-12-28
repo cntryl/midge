@@ -143,13 +143,40 @@ pub(in crate::selection) fn check_extent(io: &BlockingCloud<'_>, root: &Root) ->
     load_pages(root, |reference| read_page(io, root, reference)).map(drop)
 }
 
+pub(in crate::selection) fn retire(
+    io: &BlockingCloud<'_>,
+    candidate: &mut Root,
+    catalog: &Catalog,
+) -> MidgeResult<bool> {
+    let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
+    verify_pages(io, candidate, catalog, &pages, |_, _| Ok(()))?;
+    let Some(checkpoint) = super::covered(catalog, pages)? else {
+        return Ok(false);
+    };
+    checkpoint.rewrite(candidate, |id, bytes| {
+        objects::store(io, Kind::WalHistory, id, &bytes)
+    })?;
+    check_extent(io, candidate)?;
+    Ok(true)
+}
+
 pub(in crate::selection) fn walk(
     io: &BlockingCloud<'_>,
     root: &Root,
     catalog: &Catalog,
-    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
+    verify_pages(io, root, catalog, &pages, visit)
+}
+
+fn verify_pages(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    catalog: &Catalog,
+    pages: &[Page],
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Option<Link>> {
     let mut previous = (root.retired != 0).then_some(Link {
         segment: root.retired,
         digest: root.anchor,
