@@ -174,7 +174,8 @@ impl CatalogHandle {
     /// may cross later WAL barriers if the exact catalog and epoch still match.
     ///
     /// # Errors
-    /// Returns a conflict for a stale root and busy for an unbarriered append.
+    /// Returns a conflict for a stale root and busy if the edit requires
+    /// a barrier for an outstanding append.
     /// Missing receipts after admission have an unknown publication outcome.
     pub fn publish(
         &self,
@@ -267,7 +268,9 @@ impl Worker {
             } => {
                 let result = with_effect(effect, || {
                     remaining(deadline)?;
-                    if self.latest.is_some() {
+                    if self.buffered.as_ref().is_some_and(|pending| {
+                        !publication.edit.allows_suffix(pending.first_sequence)
+                    }) {
                         return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
                     }
                     let Log::Local(journal) = &mut self.log else {

@@ -145,13 +145,29 @@ enum Request {
     },
 }
 
+struct BufferedAppends {
+    first_sequence: u64,
+    latest: AppendedGroup,
+}
+
 struct Worker {
     log: Log,
-    latest: Option<AppendedGroup>,
+    buffered: Option<BufferedAppends>,
     progress: Arc<Mutex<Progress>>,
 }
 
 impl Worker {
+    fn record_append(&mut self, group: AppendedGroup) {
+        let first_sequence = self.buffered.as_ref().map_or_else(
+            || group.completion().prefix.first_sequence,
+            |pending| pending.first_sequence,
+        );
+        self.buffered = Some(BufferedAppends {
+            first_sequence,
+            latest: group,
+        });
+    }
+
     fn append_spill(
         &mut self,
         effect: PendingWriterEffect,
@@ -171,7 +187,8 @@ impl Worker {
             .tail
             .count(spill.prefix.last_sequence, spill.family);
         progress.position = completion.end_offset;
-        self.latest = Some(group);
+        drop(progress);
+        self.record_append(group);
         Ok(completion)
     }
 
@@ -193,7 +210,8 @@ impl Worker {
             progress.tail.count(unit.commit_sequence, unit.cf_id);
         }
         progress.position = completion.end_offset;
-        self.latest = Some(group);
+        drop(progress);
+        self.record_append(group);
         Ok(completion)
     }
 
@@ -202,13 +220,13 @@ impl Worker {
         effect: PendingWriterEffect,
         prefix: WalSyncPrefix,
     ) -> MidgeResult<WalSyncCompletion> {
-        let group = self
-            .latest
+        let buffered = self
+            .buffered
             .as_ref()
             .ok_or_else(|| invalid("sync without an append"))?;
         let receipt = with_effect(effect, || {
             self.log.write(std::iter::empty(), |journal| {
-                journal.sync_sequenced(group, prefix, *uuid::Uuid::new_v4().as_bytes())
+                journal.sync_sequenced(&buffered.latest, prefix, *uuid::Uuid::new_v4().as_bytes())
             })
         })?;
         self.progress.lock().selected = SelectedWalPrefix {
@@ -218,7 +236,7 @@ impl Worker {
             through: prefix.last_sequence,
             sequence_limit: self.log.journal().selector.selected.sequence_limit,
         };
-        self.latest = None;
+        self.buffered = None;
         Ok(receipt)
     }
 
@@ -248,7 +266,7 @@ impl Worker {
         expected: SelectedWalPrefix,
         effect: PendingWriterEffect,
     ) -> MidgeResult<SelectedWalPrefix> {
-        if self.latest.is_some() || self.progress.lock().selected != expected {
+        if self.buffered.is_some() || self.progress.lock().selected != expected {
             return Err(invalid("rotation requires the current durable prefix"));
         }
         with_effect(effect, || self.log.rotate())?;
@@ -403,7 +421,7 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
     }));
     let worker = Worker {
         log,
-        latest: None,
+        buffered: None,
         progress: progress.clone(),
     };
     let (requests, receiver) = bounded(1);
@@ -513,7 +531,13 @@ impl JournalWriter {
 
 impl WalWriter for JournalWriter {
     fn set_write_authority(&self, authority: Option<WriteAuthority>) {
-        *self.authority.write() = authority;
+        // The journal owns the filesystem effect for every append and ROOT
+        // replacement. Forward the caller's checks before and after the job
+        // without holding a second group while the journal takes that lock.
+        // A queued ticket can otherwise outlive its creator and block itself.
+        *self.authority.write() = authority.map(|guard| {
+            Arc::new(move |check: &mut dyn FnMut()| guard.run(check)) as WriteAuthority
+        });
     }
 
     fn supports_sequenced_submission(&self) -> bool {

@@ -127,7 +127,7 @@ impl Worker {
             through: cache.journal.selected_through,
             sequence_limit: root.sequence_limit,
         };
-        self.latest = None;
+        self.buffered = None;
         let mut progress = self.progress.lock();
         progress.tail = SegmentTail::default();
         progress.position = active.end;

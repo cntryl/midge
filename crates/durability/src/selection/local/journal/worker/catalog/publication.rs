@@ -1,6 +1,7 @@
 use super::{
     invalid, remaining, Arc, Identity, Journal, MidgeResult, OperationDeadline, Publication, Root,
 };
+use crate::selection::local::journal::successor;
 use crate::selection::table::{TableId, VerifiedTable};
 use cntryl_midge_table::memtable::SkipListMemtable;
 
@@ -72,6 +73,16 @@ impl Publication {
 }
 
 impl CatalogEdit {
+    // Flush verification must cover every transaction through its cut.
+    // Prepared intents already exclude overlapping appends at admission.
+    pub(super) fn allows_suffix(&self, first_sequence: u64) -> bool {
+        match self {
+            Self::PrepareFlush { through, .. } => *through < first_sequence,
+            Self::CommitIntent(_) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
             Self::CreateFamily(name) => name.capacity(),
@@ -121,7 +132,8 @@ impl CatalogEdit {
                     &journal.edit_memory,
                 )?;
                 remaining(deadline)?;
-                journal.prepare_flush(id, proof)?;
+                let candidate = successor(&journal.selector.selected, id)?;
+                journal.prepare_flush_at(candidate, proof)?;
             }
             Self::PrepareCompaction {
                 inputs,
@@ -130,7 +142,10 @@ impl CatalogEdit {
             } => {
                 journal.prepare_compaction(id, inputs, level, outputs)?;
             }
-            Self::CommitIntent(intent) => journal.commit_intent(intent, id)?,
+            Self::CommitIntent(intent) => {
+                let candidate = successor(&journal.selector.selected, id)?;
+                journal.edit_catalog_at(candidate, |catalog| catalog.settle(intent))?;
+            }
             Self::RetireCovered => {
                 return journal.retire_covered(id).map(CatalogOutcome::Retired);
             }

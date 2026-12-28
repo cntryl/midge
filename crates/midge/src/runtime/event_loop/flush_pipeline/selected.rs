@@ -15,19 +15,23 @@ impl EventLoop {
         flush: &ImmutableFlush,
     ) -> MidgeResult<()> {
         self.validate_flush_completion(identity)?;
-        let installed = self.state.local_selection()?;
         if self.actors.cloud_coordinator.hybrid_storage.is_some()
-            || !installed.belongs_to(&self.state.fs)
+            || !self.state.local_selection()?.belongs_to(&self.state.fs)
             || identity.sequence > self.state.applied_sequence
         {
             return Err(MidgeError::Fenced("invalid local flush authority".into()));
+        }
+        // Select earlier buffered rows through the normal coordinator so the
+        // catalog can prove the frozen source. Later appends stay independent.
+        if self.state.wal.pending_writes != 0 {
+            self.sync_current_wal()?;
         }
         let task = LocalFlushTask {
             identity,
             memtable: flush.memtable.clone(),
             catalog: self.state.wal.local_catalog()?.clone(),
             memory: self.state.wal.local_memory()?.clone(),
-            installed: Arc::clone(installed),
+            installed: Arc::clone(self.state.local_selection()?),
             page_bytes: 32 * 1024,
             compression: self.pipeline.compression.clone(),
             timeout: self.pipeline.storage_io_timeout,

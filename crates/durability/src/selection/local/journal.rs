@@ -395,7 +395,15 @@ impl Journal {
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        let mut candidate = self.proposal(publication)?;
+        self.edit_catalog_at(self.proposal(publication)?, edit)
+    }
+
+    fn edit_catalog_at<T>(
+        &mut self,
+        mut candidate: Root,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        self.ready()?;
         let (mut catalog, value, _staging) =
             self.catalog
                 .edit(&self.selector.selected, &self.edit_memory, edit)?;
@@ -403,8 +411,11 @@ impl Journal {
         let selector = &mut self.selector;
         let current = &selector.selected;
         candidate.validate_after(current)?;
+        let advances_wal = candidate.active != current.active;
         selector.fenced = true;
-        self.log.sync(durable)?;
+        if advances_wal {
+            self.log.sync(durable)?;
+        }
         let mut result = Err(invalid("metadata staging did not run"));
         let fs = selector.fs.as_ref();
         selector
@@ -424,7 +435,9 @@ impl Journal {
         result?;
         selector.fenced = false;
         selector.publish(candidate)?;
-        self.selected_through = self.log.last_sequence().max(self.sequence_floor);
+        if advances_wal {
+            self.selected_through = self.log.last_sequence().max(self.sequence_floor);
+        }
         self.catalog = catalog;
         Ok(value)
     }
@@ -449,9 +462,13 @@ impl Journal {
     /// # Errors
     /// Rejects incomplete WAL coverage, split transactions and inconsistent output.
     pub fn prepare_flush(&mut self, id: Identity, flush: FrozenFlush<'_>) -> MidgeResult<()> {
-        let candidate = self.proposal(id)?;
+        self.prepare_flush_at(self.proposal(id)?, flush)
+    }
+
+    fn prepare_flush_at(&mut self, candidate: Root, flush: FrozenFlush<'_>) -> MidgeResult<()> {
         super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
-        self.edit_catalog(id, |catalog| flush.stage(catalog, id))
+        let id = candidate.publication;
+        self.edit_catalog_at(candidate, |catalog| flush.stage(catalog, id))
     }
 
     /// # Errors

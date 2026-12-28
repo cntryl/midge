@@ -155,6 +155,68 @@ fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() 
 }
 
 #[test]
+fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let (writer, handle) = journal(&device)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let original = handle.selected(TIMEOUT).unwrap();
+    let prefix = writer.selected_prefix().unwrap();
+    let replay = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+    let source = replay.memtables[&0].clone();
+    let factory =
+        TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
+    let table = factory
+        .flush(&source, replay.through, &memory)
+        .unwrap()
+        .id();
+    let flush = |through| CatalogEdit::PrepareFlush {
+        table,
+        source: source.clone(),
+        through,
+    };
+
+    // Act
+    append_one(writer.as_ref(), 4);
+    append_one(writer.as_ref(), 7);
+    let overlap = handle.publish(original.root(), [9; 16], flush(6), TIMEOUT);
+    handle
+        .publish(original.root(), [10; 16], flush(3), TIMEOUT)
+        .unwrap();
+    let pending = handle.selected(TIMEOUT).unwrap();
+    append_one(writer.as_ref(), 10);
+    handle
+        .publish(
+            pending.root(),
+            [11; 16],
+            CatalogEdit::CommitIntent([10; 16]),
+            TIMEOUT,
+        )
+        .unwrap();
+    let committed = handle.selected(TIMEOUT).unwrap();
+    let (installed, before) = recovered(&device);
+    let durable = writer.selected_prefix();
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    drop(writer);
+    device.power_loss_with(|_| 0);
+    let (_, after) = recovered(&device);
+
+    // Assert
+    assert!(matches!(overlap, Err(MidgeError::Busy(_))));
+    assert_eq!(installed.family_frontier(0).unwrap(), 3);
+    assert_eq!(installed.tables().next().unwrap().1.id(), table);
+    assert_eq!(durable, Some(prefix));
+    assert_eq!(pending.root().active, original.root().active);
+    assert_eq!(committed.root().active, original.root().active);
+    assert_eq!(before.len(), 0);
+    assert_eq!(after, [5, 8, 11]);
+}
+
+#[test]
 fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() {
     // Arrange
     let device = CrashDevice::new();
@@ -300,6 +362,50 @@ fn should_reopen_the_durable_cut_when_a_stopped_worker_has_an_outstanding_reader
     assert_eq!(&recovered.root, original.root());
     assert_eq!(recovered.through, 3);
     assert!(writer.selected_prefix().unwrap().writer_epoch > original.root().epoch);
+}
+
+#[test]
+fn should_withhold_the_sync_receipt_when_the_lease_is_lost_either_side_of_root() {
+    // Arrange
+    for after_selection in [false, true] {
+        let device = CrashDevice::new();
+        let memory = ResourceBudget::new(1024 * 1024);
+        let (writer, handle) = journal(&device).into_writer_with_catalog(memory).unwrap();
+        let fs = Arc::new(device.fs());
+        let before = local::read(fs.as_ref(), DATABASE).unwrap();
+        append_one(writer.as_ref(), 1);
+        let lease = FsLeaderStore::new(fs.clone(), LeaseClock::default());
+        let epoch = before.epoch;
+        let generation = before.generation;
+        writer.set_write_authority(Some(Arc::new(move |check: &mut dyn FnMut()| {
+            if !after_selection || local::read(fs.as_ref(), DATABASE)?.generation != generation {
+                lease.release_if_owner(&hex::encode(WRITER), epoch)?;
+                return Err(MidgeError::Fenced("lease released during sync".into()));
+            }
+            check();
+            Ok(())
+        })));
+
+        // Act
+        let result = writer.sync_with_timeout(TIMEOUT);
+        let later = handle.selected(TIMEOUT);
+        drop(writer);
+        device.power_loss_with(|_| 0);
+        let (_, rows) = recovered(&device);
+        let persisted = local::read(&device.fs(), DATABASE).unwrap();
+
+        // Assert
+        assert!(matches!(later, Err(MidgeError::Fenced(_))));
+        if after_selection {
+            assert!(matches!(result, Err(MidgeError::OutcomeUnknown(_))));
+            assert_eq!(rows, [2]);
+            assert_eq!(persisted.generation, before.generation + 1);
+        } else {
+            assert!(matches!(result, Err(MidgeError::Fenced(_))));
+            assert_eq!(rows.len(), 0);
+            assert_eq!(persisted, before);
+        }
+    }
 }
 
 #[test]
