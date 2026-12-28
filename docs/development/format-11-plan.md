@@ -24,9 +24,13 @@ requires an acquired lease. It publishes immutable manifest and intent
 references with the selected WAL, rotates, replays and reserves fresh IDs
 after takeover. Its [catalog](../../crates/durability/src/selection/catalog.rs)
 tracks family incarnations and prepared outputs. A single edit can install
-verified tables, retire inputs and complete an intent. The caller must still
-prove that each output covers the intended frozen rows. Retirement advances
-the anchor across a contiguous covered prefix and retains the old files.
+verified tables, retire inputs and complete an intent. Flush preparation
+requires a [verified frozen output](../../crates/durability/src/selection/table/flush.rs).
+The V6 verification walk matches all point versions, expiry and range
+tombstones against the frozen source. The journal checks that source
+against the selected WAL and rechecks it before staging an intent.
+Retirement advances the anchor across a contiguous covered prefix and
+retains the old files.
 
 Local [backup and restore](../../crates/durability/src/selection/local/cut.rs)
 copy one verified selection to an empty destination. Backup publishes a
@@ -91,7 +95,10 @@ Engine startup still opens the existing writer. Spill, cloud scheduling
 and the remaining write policies need their own integration.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
-prepares flushes and compactions with verified V6 outputs. A local GCS XML
+checks both the shared WAL and the unpublished cache suffix before
+preparing a flush. The cache excludes new writes at or below the proposed
+family cut while the control update is in flight. A failed preparation
+releases that cut. A local GCS XML
 test reads the surviving table after compaction, WAL retirement and writer
 replacement. A separate test stages a transaction before a conflicting flush
 and delivers it late. Publication checks the first transaction per family
@@ -114,7 +121,10 @@ The [local table factory](../../crates/durability/src/selection/local/tables.rs)
 opens selected V6 inputs for the engine merge executor and streams the
 outputs through the same encoder used by the buffered builder. The
 [compaction tests](../../crates/midge/src/compaction/v6_tests.rs) cover
-reopen, expiry, range deletion, input damage and memory pressure.
+reopen, expiry, range deletion, input damage and memory pressure. A
+crash test materializes a transaction, flushes the resulting memtable,
+retires its WAL and reopens both historical values and the range deletion
+from the selected table.
 
 The shared row codec in `cntryl-midge-table` now exposes
 `sst::encoding::encode_entry` and `sst::encoding::decode`. These replace
