@@ -1,5 +1,6 @@
 use super::*;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
+mod tables;
 
 fn footer() -> Footer {
     Footer {
