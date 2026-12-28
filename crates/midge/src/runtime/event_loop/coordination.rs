@@ -495,6 +495,15 @@ pub(crate) enum ManifestPublicationOwner {
     },
 }
 
+/// A completion may retain its original local turn or acquire a new one
+/// after detached I/O. It must never take a different publication's turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicationTurn {
+    Acquired,
+    AlreadyOwned,
+    Deferred,
+}
+
 /// Serializes manifest-authority changes and retains deferred messages in FIFO order.
 #[derive(Default)]
 pub(crate) struct ManifestPublicationGate {
@@ -523,6 +532,16 @@ impl ManifestPublicationGate {
         }
         self.owner = Some(owner);
         true
+    }
+
+    pub(super) fn resume(&mut self, owner: &ManifestPublicationOwner) -> PublicationTurn {
+        if self.is_owned_by(owner) {
+            PublicationTurn::AlreadyOwned
+        } else if self.try_acquire(owner.clone()) {
+            PublicationTurn::Acquired
+        } else {
+            PublicationTurn::Deferred
+        }
     }
 
     /// Release only the current owner's token. A stale completion cannot

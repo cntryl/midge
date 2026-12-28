@@ -3,6 +3,7 @@ use super::{
     FlushWorkerResult, ImmutableFlush, ImmutableFlushPhase, Origin,
 };
 use crate::runtime::actors::flush::FlushActor;
+use crate::runtime::event_loop::coordination::PublicationTurn;
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_table::memtable::size_bound::flush_staging_bytes;
 
@@ -448,8 +449,8 @@ impl EventLoop {
             flush_id: identity.flush_id,
         };
         let local_turn = !matches!(&result, FlushWorkerResult::Build(_));
-        let acquired_here = local_turn && !self.publication.publication_gate.is_owned_by(&owner);
-        if acquired_here && !self.publication.publication_gate.try_acquire(owner.clone()) {
+        let turn = local_turn.then(|| self.publication.publication_gate.resume(&owner));
+        if turn == Some(PublicationTurn::Deferred) {
             // One terminal result per admitted physical phase; its pipeline
             // retains capacity until this exact callback can take a local turn.
             if !self
@@ -474,7 +475,7 @@ impl EventLoop {
             // a physical task. An existing owner always requires its terminal
             // proof, including under Inline mode; production has no bypass.
             if !fixture {
-                if acquired_here {
+                if turn == Some(PublicationTurn::Acquired) {
                     self.publication.publication_gate.release(&owner);
                 }
                 tracing::debug!(

@@ -16,6 +16,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(flush_memory_limit: usize) -> MidgeResult<Self> {
+        Self::with_mode(
+            flush_memory_limit,
+            crate::runtime::event_loop::FlushWorkerMode::Inline,
+        )
+    }
+
+    fn with_mode(
+        flush_memory_limit: usize,
+        mode: crate::runtime::event_loop::FlushWorkerMode,
+    ) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
         let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
         let config = crate::runtime::RuntimeConfig {
@@ -28,7 +38,7 @@ impl Fixture {
             false,
             Arc::new(crate::runtime::ResponseRouter::new()),
             config,
-            crate::runtime::event_loop::FlushWorkerMode::Inline,
+            mode,
         )?;
         Ok(Self {
             event_loop,
@@ -269,7 +279,11 @@ fn successful_publish(fixture: &mut Fixture) -> FlushPublicationDelta {
 fn should_credit_installed_sst_once_when_actual_mirror_receipt_is_replayed() -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange: a real actor writes, publishes and mirrors this local row.
-        let mut fixture = Fixture::new(8 * 1024 * 1024)?;
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        let mut fixture = Fixture::with_mode(
+            8 * 1024 * 1024,
+            crate::runtime::event_loop::FlushWorkerMode::Background(tx),
+        )?;
         let before = fixture.snapshot();
         let flush_id = fixture.freeze()?;
         fixture.event_loop.schedule_next_flush_worker();
@@ -304,11 +318,32 @@ fn should_credit_installed_sst_once_when_actual_mirror_receipt_is_replayed() -> 
             .handle_flush_worker_result(FlushWorkerResult::Mirror(mirror));
         fixture.verify_installed(&delta)?;
         let installed = fixture.snapshot();
+        let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune;
+        assert!(fixture
+            .event_loop
+            .publication
+            .publication_gate
+            .try_acquire(owner.clone()));
         fixture
             .event_loop
             .handle_flush_worker_result(FlushWorkerResult::Mirror(replay));
 
         // Assert: actual immutable removal credits bytes and timing only once.
+        assert!(fixture
+            .event_loop
+            .publication
+            .publication_gate
+            .is_owned_by(&owner));
+        assert!(fixture
+            .event_loop
+            .pipeline
+            .deferred_flush_results
+            .is_empty());
+        assert!(fixture
+            .event_loop
+            .publication
+            .publication_gate
+            .release(&owner));
         assert!(fixture
             .event_loop
             .state
