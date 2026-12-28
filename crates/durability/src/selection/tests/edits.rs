@@ -156,6 +156,70 @@ fn should_keep_compaction_inputs_live_until_the_replacement_is_durable() {
 }
 
 #[test]
+fn should_recover_the_linked_suffix_when_only_a_covered_wal_prefix_is_retired() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = pending(&device);
+    log.rotate([12; 16]).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    assert_eq!(log.retire_covered([13; 16]).unwrap(), 0);
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+    log.commit_intent([10; 16], [14; 16]).unwrap();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    log.rotate([15; 16]).unwrap();
+
+    // Act
+    let retired = log.retire_covered([16; 16]).unwrap();
+    drop(log);
+    device.power_loss_with(|_| 0);
+    let mut files = device.files();
+    let removed = files.remove(&local::segment_path(1).0);
+    let suffix = CrashDevice::with_files(&files);
+
+    // Assert
+    assert_eq!(retired, 1);
+    assert!(
+        removed.is_some(),
+        "selection cannot unlink reader-pinned files"
+    );
+    let root = local::read(&suffix.fs(), DATABASE).unwrap();
+    assert_eq!(root.retired, 1);
+    assert_eq!(root.anchor_sequence, 3);
+    assert_eq!(recovered(&suffix).1, [5]);
+    files.remove(&local::segment_path(2).0);
+    let missing = CrashDevice::with_files(&files);
+    assert!(local::replay(&missing.fs(), DATABASE, |_, _| panic!("broken chain")).is_err());
+}
+
+#[test]
+fn should_retain_a_whole_segment_when_only_one_family_is_flushed() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = pending(&device);
+    let other = log.create_family("unflushed", [12; 16]).unwrap();
+    let mut txn = batch(4, 1);
+    txn.family = other;
+    let mut retained = row(5);
+    retained.cf_id = other;
+    log.append(txn, [Ok([retained])]).unwrap();
+    log.rotate([13; 16]).unwrap();
+    log.commit_intent([10; 16], [14; 16]).unwrap();
+
+    // Act
+    let held = log.retire_covered([15; 16]).unwrap();
+    let rows = recovered(&device).1;
+    log.drop_family(other, [16; 16]).unwrap();
+    let retired = log.retire_covered([17; 16]).unwrap();
+
+    // Assert
+    assert_eq!(held, 0);
+    assert_eq!(rows, [5]);
+    assert_eq!(retired, 1);
+    assert!(local::read(&device.fs(), DATABASE).unwrap().wal.is_none());
+    assert!(recovered(&device).1.is_empty());
+}
+
+#[test]
 fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
     // Arrange
     let device = CrashDevice::new();
