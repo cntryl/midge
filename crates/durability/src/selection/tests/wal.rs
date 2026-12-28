@@ -1,0 +1,130 @@
+use super::first;
+use crate::selection::wal::{SegmentWriter, Transaction};
+use crate::selection::{digest, Root};
+use crate::wal::{encoding::TxnBatchRecord, types::WalOpKind};
+use bytes::Bytes;
+use std::io::Cursor;
+
+fn row(seq: u64) -> TxnBatchRecord {
+    TxnBatchRecord {
+        cf_id: 4,
+        op: WalOpKind::Insert,
+        key: Bytes::from_static(b"key"),
+        value: Some(Bytes::new()),
+        seq,
+        expiration: Some(123),
+        range_end: None,
+    }
+}
+
+fn batch(begin: u64, count: u64) -> Transaction {
+    Transaction {
+        id: 100 + begin,
+        family: 4,
+        begin,
+        commit: begin + count + 1,
+    }
+}
+
+fn segment() -> (Root, Vec<u8>, usize) {
+    let mut root = first();
+    let mut bytes = Vec::new();
+    let mut writer = SegmentWriter::start(&mut bytes, &root, 1, None).unwrap();
+    writer.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let first_end = writer.prefix().unwrap().end;
+    writer
+        .append(batch(8, 3), [Ok([row(9)]), Ok([row(10)]), Ok([row(11)])])
+        .unwrap();
+    root.active = Some(writer.prefix().unwrap());
+    (root, bytes, usize::try_from(first_end).unwrap())
+}
+
+#[test]
+fn should_recover_only_complete_selected_commits_when_rotation_leaves_an_unselected_tail() {
+    // Arrange
+    let (root, mut bytes, _) = segment();
+    bytes.extend_from_within(..);
+    let mut recovered = Vec::new();
+
+    // Act
+    let summary = root
+        .replay_active(&mut Cursor::new(bytes), None, |txn, record| {
+            recovered.push((txn.commit, record));
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(
+        recovered,
+        [(3, row(2)), (12, row(9)), (12, row(10)), (12, row(11))]
+    );
+    assert_eq!(summary.maxima[&4], 12);
+    assert_eq!(summary.link.last_sequence, 12);
+    assert_eq!(summary.link.digest, root.active.unwrap().digest);
+}
+
+fn refuses(root: &Root, bytes: &[u8]) {
+    let result = root.replay_active(&mut Cursor::new(bytes), None, |_, _| {
+        panic!("partial replay")
+    });
+    assert!(result.is_err());
+}
+
+#[test]
+fn should_refuse_every_short_selected_prefix_before_applying_the_first_row() {
+    // Arrange
+    let (mut root, bytes, _) = segment();
+
+    // Act / Assert
+    for end in 0..bytes.len() {
+        refuses(&root, &bytes[..end]);
+    }
+    root.sequence_limit = 11;
+    refuses(&root, &bytes);
+    root.sequence_limit = 12;
+    root.database[0] ^= 1;
+    refuses(&root, &bytes);
+}
+
+fn frame_end(bytes: &[u8], start: usize) -> usize {
+    start + 8 + u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as usize
+}
+
+#[test]
+fn should_reject_reordered_duplicate_and_unfinished_spills_even_with_a_matching_prefix_digest() {
+    // Arrange
+    let (mut root, bytes, a) = segment();
+    let b = frame_end(&bytes, a);
+    let c = frame_end(&bytes, b);
+
+    // Act
+    for broken in [
+        [&bytes[..a], &bytes[b..c], &bytes[a..b], &bytes[c..]].concat(),
+        [&bytes[..b], &bytes[a..b], &bytes[c..]].concat(),
+        bytes[..c].to_vec(),
+    ] {
+        let prefix = root.active.as_mut().unwrap();
+        prefix.digest = digest(&broken);
+        prefix.end = broken.len() as u64;
+
+        // Assert
+        refuses(&root, &broken);
+    }
+}
+
+#[test]
+fn should_invalidate_partial_writer_when_a_spilled_member_changes_family() {
+    // Arrange
+    let root = first();
+    let mut writer = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let other = TxnBatchRecord { cf_id: 5, ..row(3) };
+
+    // Act
+    let result = writer.append(batch(1, 2), [Ok([row(2)]), Ok([other])]);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(writer.prefix().is_err());
+    assert!(writer.append(batch(4, 1), [Ok([row(5)])]).is_err());
+}
