@@ -38,6 +38,9 @@ mod l0_pressure;
 #[path = "fault_injection/commit_timeout.rs"]
 mod commit_timeout;
 
+#[path = "fault_injection/commit_receipt.rs"]
+mod commit_receipt;
+
 #[path = "fault_injection/cloud_wait_timeout.rs"]
 mod cloud_wait_timeout;
 
