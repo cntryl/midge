@@ -11,6 +11,7 @@ const DATABASE: [u8; 16] = [1; 16];
 const WRITER: [u8; 16] = [2; 16];
 
 mod cloud;
+mod edits;
 mod tables;
 mod wal;
 

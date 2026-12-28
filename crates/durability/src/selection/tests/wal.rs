@@ -10,7 +10,7 @@ use bytes::Bytes;
 use std::io::Cursor;
 use std::sync::Arc;
 
-fn row(seq: u64) -> TxnBatchRecord {
+pub(super) fn row(seq: u64) -> TxnBatchRecord {
     TxnBatchRecord {
         cf_id: 0,
         op: WalOpKind::Insert,
@@ -22,7 +22,7 @@ fn row(seq: u64) -> TxnBatchRecord {
     }
 }
 
-fn journal(device: &CrashDevice) -> local::Journal {
+pub(super) fn journal(device: &CrashDevice) -> local::Journal {
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let owner = Namespace::new(DATABASE, [6; 16], Roles::ALL).unwrap();
     let claim = owner.claim_local(fs.as_ref()).unwrap();
@@ -199,7 +199,7 @@ fn should_fence_without_advancing_the_root_when_the_group_wal_sync_fails() {
     }
 }
 
-fn batch(begin: u64, count: u64) -> Transaction {
+pub(super) fn batch(begin: u64, count: u64) -> Transaction {
     Transaction {
         id: 100 + begin,
         family: 0,

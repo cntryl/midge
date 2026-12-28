@@ -1,0 +1,172 @@
+use super::{
+    wal::{batch, journal, row},
+    CrashDevice, Fault, FaultEffect, FaultError, FaultOp, DATABASE,
+};
+use crate::selection::{
+    local,
+    table::{TableId, VerifiedTable},
+};
+use cntryl_midge_core::{
+    codec::CompressionPolicy,
+    common::resource_budget::ResourceBudget,
+    io::{Fs, FsPath, OpenMode, OpenOptions},
+    types::EntryType,
+};
+use cntryl_midge_table::sst::v6::{Builder, Point};
+
+fn candidate(device: &CrashDevice, nonce: u8) -> VerifiedTable {
+    let id = TableId {
+        database: DATABASE,
+        table: [nonce; 16],
+        family: 0,
+    };
+    let mut bytes = Vec::new();
+    Builder {
+        table: id.table,
+        family: 0,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    }
+    .write(
+        &mut bytes,
+        [Point {
+            key: b"key".to_vec(),
+            value: Some(vec![]),
+            sequence: 2,
+            op_type: EntryType::Put,
+            expiration: Some(123),
+        }],
+        &[],
+    )
+    .unwrap();
+    let fs = device.fs();
+    let mut file = fs
+        .open(
+            &FsPath::new(id.name()),
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )
+        .unwrap();
+    file.write_at(0, bytes.into()).unwrap();
+    id.verify(&fs, ResourceBudget::new(512 * 1024).into())
+        .unwrap()
+}
+
+fn pending(device: &CrashDevice) -> local::Journal {
+    let mut log = journal(device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.prepare_flush([10; 16], 3, vec![candidate(device, 11)])
+        .unwrap();
+    log
+}
+
+fn recovered(device: &CrashDevice) -> (local::Catalog, Vec<u64>) {
+    let mut rows = Vec::new();
+    let root = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record.seq);
+        Ok(())
+    })
+    .unwrap();
+    (local::Catalog::read(&device.fs(), &root).unwrap(), rows)
+}
+
+#[test]
+fn should_keep_wal_rows_until_the_output_and_frontier_are_selected_together() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = pending(&device);
+    let (old, old_rows) = recovered(&device);
+
+    // Act
+    log.commit_intent([10; 16], [12; 16]).unwrap();
+    drop(log);
+    device.power_loss_with(|_| 0);
+    let (selected, rows) = recovered(&device);
+
+    // Assert
+    assert!(old.pending([10; 16]));
+    assert_eq!(old.tables().count(), 0);
+    assert_eq!(old_rows, [2]);
+    assert!(!selected.pending([10; 16]));
+    assert!(rows.is_empty());
+    let (level, proof) = selected.tables().next().unwrap();
+    assert_eq!(level, 0);
+    let mut files = device.files();
+    files.get_mut(&proof.id().name()).unwrap()[20] ^= 1;
+    let damaged = CrashDevice::with_files(&files);
+    assert!(local::replay(&damaged.fs(), DATABASE, |_, _| panic!("unsafe replay")).is_err());
+}
+
+#[test]
+fn should_preserve_the_pending_flush_when_selection_fails_after_metadata_sync() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = pending(&device);
+    let fault = device.inject(Fault {
+        op: FaultOp::Rename,
+        path: "ROOT.tmp".into(),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let result = log.commit_intent([10; 16], [12; 16]);
+    device.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(&device);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(device.fired(fault));
+    assert_eq!(rows, [2]);
+    assert!(catalog.pending([10; 16]));
+    assert_eq!(catalog.tables().count(), 0);
+}
+
+#[test]
+fn should_keep_compaction_inputs_live_until_the_replacement_is_durable() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = pending(&device);
+    log.commit_intent([10; 16], [12; 16]).unwrap();
+    let output = candidate(&device, 13);
+    log.prepare_compaction([14; 16], vec![[11; 16]], 1, vec![output.clone()])
+        .unwrap();
+    let (before, _) = recovered(&device);
+
+    // Act
+    log.commit_intent([14; 16], [15; 16]).unwrap();
+    assert!(log.commit_intent([14; 16], [16; 16]).is_err());
+    drop(log);
+    device.power_loss_with(|_| 0);
+    let (after, rows) = recovered(&device);
+
+    // Assert
+    assert_eq!(before.tables().next().unwrap().1.id().table, [11; 16]);
+    assert_eq!(after.tables().collect::<Vec<_>>(), [(1, &output)]);
+    assert!(after.retired([11; 16]));
+    assert!(rows.is_empty());
+    assert!(device
+        .files()
+        .contains_key(&before.tables().next().unwrap().1.id().name()));
+}
+
+#[test]
+fn should_reject_a_flush_whose_frontier_splits_a_transaction() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let before = log.sync_group([8; 16]).unwrap().clone();
+
+    // Act
+    let result = log.prepare_flush([10; 16], 2, vec![candidate(&device, 11)]);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+}
