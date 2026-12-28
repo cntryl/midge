@@ -20,7 +20,6 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
 use cntryl_midge_table::memtable::SingleSourceRows;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,7 +51,6 @@ pub enum TransactionMode {
 pub struct Transaction {
     runtime_handle: RuntimeHandle,
     coordinator: Arc<IngestCoordinator>,
-    sequence_publisher: Arc<AtomicU64>,
     /// Column family this transaction is bound to
     cf_id: ColumnFamilyId,
     /// Transaction mode (`ReadOnly` or `ReadWrite`)
@@ -157,6 +155,25 @@ impl CommitTiming {
     }
 }
 
+/// A local strict write already has its fsync at application. A transaction
+/// that only asserts values needs an explicit barrier after validation.
+enum CommitAction {
+    ReleaseSnapshot,
+    SyncEmpty,
+    Submit {
+        policy: cntryl_midge_durability::wal::DurabilityPolicy,
+        confirmation: Confirmation,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Confirmation {
+    AtApplication,
+    SyncAssertions,
+    CoverAssertions,
+    CoverWrite,
+}
+
 /// The durability a commit asked for, for latency attribution and spans.
 fn durability_kind(
     opts: crate::engine::api::WriteOptions,
@@ -182,7 +199,6 @@ fn duration_as_nanos(duration: Duration) -> u64 {
 pub(crate) struct TransactionInit {
     pub(crate) runtime_handle: RuntimeHandle,
     pub(crate) coordinator: Arc<IngestCoordinator>,
-    pub(crate) sequence_publisher: Arc<AtomicU64>,
     pub(crate) id: u64,
     pub(crate) cf_id: ColumnFamilyId,
     pub(crate) mode: TransactionMode,
@@ -424,7 +440,6 @@ impl Transaction {
         Self {
             runtime_handle,
             coordinator: init.coordinator,
-            sequence_publisher: init.sequence_publisher,
             cf_id: init.cf_id,
             mode: init.mode,
             conflict_policy: ConflictPolicy::LastWriteWins,
@@ -705,91 +720,98 @@ impl Transaction {
         let commit_started = Instant::now();
 
         self.validate_assertions()?;
-        let policy = effective_wal_durability_policy(self.cloud_mode, opts);
-
-        if self.is_read_only() {
-            let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
-            self.unregister_snapshot();
-            CommitTiming::record_unregister(&mut timing, unregister_started_at);
-            CommitTiming::finish(timing, policy.is_ok());
-            return policy.map(|_| self.start_sequence);
-        }
-
-        let had_writes = self.has_writes();
-        let key_assertions = self.take_key_assertions();
-
-        if !had_writes && key_assertions.is_empty() {
-            let durability_started_at = CommitTiming::phase_start(timing.as_ref());
-            let sync_result =
-                policy.and_then(|_| if opts.is_sync() { self.sync() } else { Ok(()) });
-            CommitTiming::record_durability(&mut timing, durability_started_at);
-            let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
-            self.unregister_snapshot();
-            CommitTiming::record_unregister(&mut timing, unregister_started_at);
-            CommitTiming::finish(timing, sync_result.is_ok());
-            self.record_commit_latency(opts, commit_started);
-            return sync_result.map(|()| self.start_sequence);
-        }
-
-        let conflict_policy = match self.conflict_policy() {
-            ConflictPolicy::LastWriteWins => crate::runtime::ConflictPolicy::LastWriteWins,
-            ConflictPolicy::AbortOnWriteConflict => {
-                crate::runtime::ConflictPolicy::AbortOnWriteConflict
+        let action = self.commit_action(opts);
+        let record_latency = !self.is_read_only()
+            && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty()));
+        let result = match action {
+            Ok(CommitAction::ReleaseSnapshot) => Ok(self.start_sequence),
+            Ok(CommitAction::SyncEmpty) => {
+                let started = CommitTiming::phase_start(timing.as_ref());
+                let result = self.sync().map(|()| self.start_sequence);
+                CommitTiming::record_durability(&mut timing, started);
+                result
             }
-        };
-
-        let durability_policy = Some(policy?);
-        self.track_unlogged_submission(had_writes, opts);
-        let submit_started_at = CommitTiming::phase_start(timing.as_ref());
-        // An assertion-only commit (no writes) still carries a non-empty
-        // `key_assertions` here, and is validated server-side — at the same
-        // pre-sequence-allocation serialization point as write-conflict
-        // detection — without ever allocating a sequence, appending to the
-        // WAL, or touching a memtable.
-        let commit_result = self.submit_prepared_intents(
-            key_assertions,
-            durability_policy,
-            conflict_policy,
-            timing.is_some(),
-        );
-        CommitTiming::record_submit(&mut timing, submit_started_at);
-
-        let result = match commit_result {
-            Ok(sequence) => {
-                #[cfg(test)]
-                crate::engine::tests::snapshot_publication::pause_caller();
-                self.sequence_publisher.store(sequence, Ordering::SeqCst);
-                let durability_started_at = CommitTiming::phase_start(timing.as_ref());
-                let result = self
-                    .finalize_write_durability(sequence, opts, had_writes)
-                    .map_err(|error| {
-                        if had_writes {
-                            post_apply_durability_error(error, sequence)
-                        } else {
-                            error
-                        }
-                    });
-                CommitTiming::record_durability(&mut timing, durability_started_at);
-                result.map(|()| sequence)
-            }
-            Err(error) => {
-                if matches!(error, MidgeError::WriteStall(_)) {
-                    self.runtime_handle
-                        .diagnostics
-                        .record_write_admission_rejection(
-                            crate::diagnostics::WriteAdmissionRejection::Commit,
-                        );
-                }
-                Err(error)
-            }
+            Ok(CommitAction::Submit {
+                policy,
+                confirmation,
+            }) => self.submit_and_confirm(policy, confirmation, &mut timing),
+            Err(error) => Err(error),
         };
 
         let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
         self.unregister_snapshot();
         CommitTiming::record_unregister(&mut timing, unregister_started_at);
         CommitTiming::finish(timing, result.is_ok());
-        self.record_commit_latency(opts, commit_started);
+        if record_latency {
+            self.record_commit_latency(opts, commit_started);
+        }
         result
+    }
+
+    fn commit_action(&self, opts: crate::WriteOptions) -> MidgeResult<CommitAction> {
+        let policy = effective_wal_durability_policy(self.cloud_mode, opts)?;
+        if self.is_read_only() {
+            return Ok(CommitAction::ReleaseSnapshot);
+        }
+        if !self.has_writes() && self.assertions.is_empty() {
+            return Ok(if opts.is_sync() {
+                CommitAction::SyncEmpty
+            } else {
+                CommitAction::ReleaseSnapshot
+            });
+        }
+        let confirmation = match (self.has_writes(), opts.policy()) {
+            (true, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverWrite,
+            (false, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverAssertions,
+            (false, crate::DurabilityPolicy::Sync) => Confirmation::SyncAssertions,
+            _ => Confirmation::AtApplication,
+        };
+        Ok(CommitAction::Submit {
+            policy,
+            confirmation,
+        })
+    }
+
+    fn submit_and_confirm(
+        &mut self,
+        policy: cntryl_midge_durability::wal::DurabilityPolicy,
+        confirmation: Confirmation,
+        timing: &mut Option<CommitTiming>,
+    ) -> MidgeResult<u64> {
+        let conflict_policy = match self.conflict_policy() {
+            ConflictPolicy::LastWriteWins => crate::runtime::ConflictPolicy::LastWriteWins,
+            ConflictPolicy::AbortOnWriteConflict => {
+                crate::runtime::ConflictPolicy::AbortOnWriteConflict
+            }
+        };
+        let key_assertions = self.take_key_assertions();
+        if self.has_writes() && policy == cntryl_midge_durability::wal::DurabilityPolicy::BestEffort
+        {
+            self.track_unlogged_submission();
+        }
+        let started = CommitTiming::phase_start(timing.as_ref());
+        let submitted = self.submit_prepared_intents(
+            key_assertions,
+            Some(policy),
+            conflict_policy,
+            timing.is_some(),
+        );
+        CommitTiming::record_submit(timing, started);
+        if matches!(submitted, Err(MidgeError::WriteStall(_))) {
+            self.runtime_handle
+                .diagnostics
+                .record_write_admission_rejection(
+                    crate::diagnostics::WriteAdmissionRejection::Commit,
+                );
+        }
+        let sequence = submitted?;
+        #[cfg(test)]
+        crate::engine::tests::snapshot_publication::pause_caller();
+
+        let started = CommitTiming::phase_start(timing.as_ref());
+        let result = self.confirm_application(sequence, confirmation);
+        CommitTiming::record_durability(timing, started);
+        result.map(|()| sequence)
     }
 
     fn submit_prepared_intents(
@@ -835,23 +857,21 @@ impl Transaction {
         }
     }
 
-    fn track_unlogged_submission(&self, had_writes: bool, opts: crate::WriteOptions) {
-        if had_writes && opts.is_best_effort() {
-            if let Some(tracking) = self.runtime_handle.lifecycle.handoff.get() {
-                // Mark before submission, so an ambiguous response cannot hide an applied write.
-                let mut dirty = tracking
-                    .unlogged_families
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !dirty.contains(&self.cf_id)
-                    && self
-                        .runtime_handle
-                        .snapshot_cache
-                        .family_catalog()
-                        .contains_key(&self.cf_id)
-                {
-                    dirty.insert(self.cf_id);
-                }
+    fn track_unlogged_submission(&self) {
+        if let Some(tracking) = self.runtime_handle.lifecycle.handoff.get() {
+            // Mark before submission, so an ambiguous response cannot hide an applied write.
+            let mut dirty = tracking
+                .unlogged_families
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !dirty.contains(&self.cf_id)
+                && self
+                    .runtime_handle
+                    .snapshot_cache
+                    .family_catalog()
+                    .contains_key(&self.cf_id)
+            {
+                dirty.insert(self.cf_id);
             }
         }
     }
@@ -925,67 +945,44 @@ impl Transaction {
     }
 
     fn sync(&self) -> MidgeResult<()> {
-        let response = self
-            .runtime_handle
-            .send_and_wait(crate::runtime::RuntimeMsg::WalSync {
-                request_id: crate::runtime::next_request_id()?,
-            })?;
+        self.wait_for_barrier(crate::runtime::RuntimeMsg::WalSync {
+            request_id: crate::runtime::next_request_id()?,
+        })
+    }
 
-        match response {
-            crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
-            crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
-            _ => Err(MidgeError::Internal(
-                "Unexpected response to sync".to_string(),
-            )),
+    fn confirm_application(&self, sequence: u64, confirmation: Confirmation) -> MidgeResult<()> {
+        match confirmation {
+            Confirmation::AtApplication => Ok(()),
+            Confirmation::SyncAssertions => self.sync(),
+            Confirmation::CoverAssertions => {
+                self.wait_for_barrier(crate::runtime::RuntimeMsg::WaitCloudDurable {
+                    request_id: crate::runtime::next_request_id()?,
+                    sequence,
+                    asserted_family: Some(self.cf_id),
+                })
+            }
+            Confirmation::CoverWrite => {
+                // Even a failure to allocate a request ID here follows application.
+                let result = crate::runtime::next_request_id().and_then(|request_id| {
+                    self.wait_for_barrier(crate::runtime::RuntimeMsg::SealWalForCloud {
+                        request_id,
+                        sequence,
+                        wait_for_ack: true,
+                    })
+                });
+                result.map_err(|error| post_apply_durability_error(error, sequence))
+            }
         }
     }
 
-    fn finalize_write_durability(
-        &self,
-        sequence: u64,
-        opts: crate::engine::api::WriteOptions,
-        had_writes: bool,
-    ) -> MidgeResult<()> {
-        if self.cloud_mode {
-            if opts.is_sync() || opts.is_cloud_strict() {
-                let request_id = crate::runtime::next_request_id()?;
-                // A commit without writes has no WAL record of its own. What it
-                // asserted may come from commits that skipped the WAL.
-                let message = if opts.is_cloud_strict() && !had_writes {
-                    crate::runtime::RuntimeMsg::WaitCloudDurable {
-                        request_id,
-                        sequence,
-                        asserted_family: Some(self.cf_id),
-                    }
-                } else {
-                    crate::runtime::RuntimeMsg::SealWalForCloud {
-                        request_id,
-                        sequence,
-                        wait_for_ack: opts.is_cloud_strict(),
-                    }
-                };
-
-                return match self.runtime_handle.send_and_wait(message)? {
-                    crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
-                    crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
-                    _ => Err(MidgeError::Internal(
-                        "Unexpected response to a cloud durability request".to_string(),
-                    )),
-                };
-            }
-
-            return Ok(());
+    fn wait_for_barrier(&self, message: crate::runtime::RuntimeMsg) -> MidgeResult<()> {
+        match self.runtime_handle.send_and_wait(message)? {
+            crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
+            crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
+            _ => Err(MidgeError::Internal(
+                "Unexpected response to a commit durability barrier".to_string(),
+            )),
         }
-
-        if !had_writes && opts.is_sync() {
-            return self.sync();
-        }
-
-        // A local synchronous commit with writes is already fsynced by the WAL
-        // actor before it acknowledges `submit_ops`. Issuing `WalSync` here
-        // would add a second physical durability barrier. Assertion-only
-        // commits have no WAL append, so they take the explicit barrier above.
-        Ok(())
     }
 
     /// Get a value within this transaction (read-your-own-writes semantics)

@@ -88,6 +88,56 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
 }
 
 #[test]
+fn should_report_unknown_outcome_when_shutdown_blocks_cloud_confirmation_after_apply(
+) -> MidgeResult<()> {
+    for spilled in [false, true] {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let mut options =
+            OpenOptions::cloud_simulated(directory.path(), "confirmation", "database")
+                .background_compaction(false);
+        if spilled {
+            options = options.transaction_memory_pool_size(8 * 1024);
+        }
+        let options = options.build()?;
+        let mut engine = Engine::open(options.clone())?;
+        let value = vec![7; 16 * 1024];
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        tx.put(b"k".to_vec(), value.clone(), None)?;
+        let has_run = std::fs::read_dir(directory.path().join("txn")).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
+            })
+        });
+        assert_eq!(has_run, spilled);
+
+        // Act: close submission after the applied value is visible but before
+        // the caller can request its cloud barrier.
+        let result = while_paused(
+            || tx.commit_with_sequence(WriteOptions::cloud_strict()),
+            || {
+                let reader = engine.begin_tx(0, TransactionMode::ReadOnly).expect("read");
+                assert_eq!(reader.get(b"k").unwrap().as_deref(), Some(value.as_slice()));
+                drop(reader);
+                engine.runtime_handle.lifecycle.begin_shutdown();
+            },
+        );
+
+        // Assert
+        assert!(
+            matches!(&result, Err(MidgeError::OutcomeUnknown(message))
+            if message.contains("applied")),
+            "{result:?}"
+        );
+        engine.shutdown(Duration::from_secs(10))?;
+        let reopened = Engine::open(options)?;
+        let reader = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+        assert_eq!(reader.get(b"k")?.as_deref(), Some(value.as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;

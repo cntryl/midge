@@ -19,6 +19,7 @@ impl StartedRuntime {
     ) -> MidgeResult<Self> {
         let recovered_sequence = recovered.recovered_sequence;
         let recovered_cf_metas = recovered.recovered_cf_metas;
+        let max_replayable_txn_bytes = recovered.runtime_config.max_replayable_txn_bytes;
         let (runtime_inst, _) = Runtime::new();
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
         recovered.state.limits.memtable_flush_threshold = opts.runtime_memtable_flush_threshold();
@@ -47,6 +48,7 @@ impl StartedRuntime {
 
         Ok(Self {
             memory,
+            max_replayable_txn_bytes,
             #[cfg(feature = "internal-testing")]
             metadata_accounting,
             runtime,
@@ -133,19 +135,14 @@ impl FacadeAssembly {
         };
 
         let hybrid_storage = started.runtime_handle.storage_budget.clone();
-        // Only cloud recovery bounds the replay memory of one transaction.
-        let batch_replay_limit = matches!(
-            opts.storage(),
-            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
-        )
-        .then(|| super::streaming_recovery::StartupWalReplay::writer_max_txn_bytes(opts));
+        // The facade and WAL writer enforce the same limit selected at recovery.
         let transaction_memory_pool = Arc::new(
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
                 started.memory.transactions.clone(),
                 started.memory.transaction_spill.clone(),
                 opts.local_storage_budget_bytes(),
             )
-            .with_batch_replay_limit(batch_replay_limit),
+            .with_batch_replay_limit(started.max_replayable_txn_bytes),
         );
         #[cfg(feature = "otel")]
         Self::attach_otel(opts, &started.runtime_handle, &transaction_memory_pool);
@@ -174,9 +171,6 @@ impl FacadeAssembly {
             } else {
                 root_host_directory
             },
-            sequence: Arc::new(std::sync::atomic::AtomicU64::new(
-                started.recovered_sequence,
-            )),
             next_snapshot_id: std::sync::atomic::AtomicU64::new(1),
             lease_state: LeaseState::new(lease, lease_guard, lease_heartbeat, hybrid_storage),
             ingest_coordinators,

@@ -593,11 +593,7 @@ impl SubstitutedWal {
         config
             .recovered_cloud_wal_segments
             .retain(|id, _| *id < first);
-        config
-            .recovered_cloud_wal_segment_epochs
-            .retain(|id, _| *id < first);
         config.recovered_local_wal_segments.clear();
-        config.recovered_local_wal_segment_epochs.clear();
         Ok(())
     }
 }

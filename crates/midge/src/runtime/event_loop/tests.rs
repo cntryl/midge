@@ -729,37 +729,6 @@ fn should_fail_every_held_request_when_shutdown_drain_restores_deferred_work() {
 }
 
 #[test]
-fn should_retain_writer_epochs_in_recovered_cloud_wal_runtime_config() {
-    // Arrange
-    let config = crate::runtime::RuntimeConfig {
-        recovered_cloud_wal_segments: [(1, 60)].into_iter().collect(),
-        recovered_cloud_wal_segment_epochs: [(1, 7)].into_iter().collect(),
-        recovered_local_wal_segments: [(2, 100)].into_iter().collect(),
-        recovered_local_wal_segment_epochs: [(2, 8)].into_iter().collect(),
-        ..crate::runtime::RuntimeConfig::default()
-    };
-
-    // Act
-    let recovered = RecoveredCloudWalConfig::from(&config);
-
-    // Assert
-    assert_eq!(
-        recovered.remote_segments.get(&1),
-        Some(&crate::runtime::RecoveredCloudWalSegment {
-            max_sequence: 60,
-            writer_epoch: 7,
-        })
-    );
-    assert_eq!(
-        recovered.local_segments.get(&2),
-        Some(&crate::runtime::RecoveredCloudWalSegment {
-            max_sequence: 100,
-            writer_epoch: 8,
-        })
-    );
-}
-
-#[test]
 fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_acknowledged(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     use cntryl_midge_durability::wal::cloud_catalog::{WalPublicationCatalog, OBJECT_KEY};
@@ -814,9 +783,7 @@ fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_ackn
         hybrid_storage: Some(Arc::clone(&hybrid_storage)),
         recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
         recovered_cloud_wal_segments: [(1, 1)].into_iter().collect(),
-        recovered_cloud_wal_segment_epochs: [(1, 1)].into_iter().collect(),
         recovered_local_wal_segments: [(2, 3)].into_iter().collect(),
-        recovered_local_wal_segment_epochs: [(2, 1)].into_iter().collect(),
         writer_epoch: 2,
         ..crate::runtime::RuntimeConfig::default()
     };
@@ -2784,7 +2751,6 @@ fn should_remove_validated_local_copy_when_remote_recovery_segment_is_initially_
         hybrid_storage: Some(hybrid_storage),
         recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
         recovered_cloud_wal_segments: std::collections::BTreeMap::from([(1, 1)]),
-        recovered_cloud_wal_segment_epochs: [(1, 1)].into_iter().collect(),
         writer_epoch: 1,
         ..crate::runtime::RuntimeConfig::default()
     };

@@ -35,13 +35,16 @@ compaction
 
 ### Commit flow
 
-1. `Transaction::commit` sends the transaction into the runtime.
-2. The WAL actor allocates sequence numbers and appends WAL records unless the caller chose `WriteOptions::best_effort()`.
-3. After the local visibility barrier succeeds, the same operations are applied to the active memtable.
-4. The runtime either:
-   - waits for local fsync for `sync()`
-   - returns after WAL append for `buffered()`
-   - skips the WAL and returns after memtable apply for `best_effort()`
+1. `Transaction::commit` validates the options and selects the action for the transaction shape. A read-only transaction releases its snapshot. An empty read-write transaction takes an explicit local barrier only for `sync()`.
+2. Resident and spilled submissions share the same preflight and response handling. Caller-side slowdown is advisory. The event loop checks writer authority and admission before work enters the WAL. A drained request rechecks authority before it joins a batch.
+3. The WAL actor allocates sequences and appends records for writes, except for `best_effort()`. The event loop applies the writes, publishes the affected family snapshots and releases the applied sequence before replying.
+4. A local `sync()` write has its fsync by application. A `cloud_strict()` write then requests a seal and waits for acknowledgement. An assertion-only transaction performs runtime validation and takes the requested covering barrier without a new WAL record.
+
+The event loop visits family and cloud pressure sources once per probe. A
+write hint can stop at the first blocker. A diagnostic probe collects all
+causes. An unanswered probe conservatively rejects the new submission.
+The applied sequence in `SnapshotCache` supplies the acquisition floor.
+The registry protects that floor until the reader registers its pin.
 
 ### What the caller sees
 
@@ -162,6 +165,12 @@ If Midge crashes between those steps, recovery uses the intent log to decide whe
 
 That is why a failed flush must not expose an orphan SST as committed durable state.
 
+Flush and compaction completions can resume the same manifest publication
+turn or reacquire a free turn after detached I/O. They defer behind another
+owner. The flush actor checks the exact immutable identity and worker phase.
+Compaction verifies the token and phase against its pending slot, which
+retains the gate owner. A stale receipt cannot settle another publication.
+
 ## Compaction Publication
 
 Compaction also separates output creation from publication:
@@ -193,6 +202,13 @@ to the replacement set, recovery completes cleanup instead of retrying the
 repair.
 
 ## Recovery Sequence
+
+Cloud startup prepares the simulator or provider stores, reconciles format
+and fences the DDL and WAL authorities. A shared handoff then bootstraps
+metadata, plans WAL recovery and configures replay. The WAL writer and
+transaction memory pool use the same transaction limit. Upload obligations
+carry segment IDs and maximum sequences. The catalog proves remote identity
+and the validated local header supplies the original writer epoch for upload.
 
 At open, Midge reconstructs trusted state in this order:
 
