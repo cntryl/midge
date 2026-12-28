@@ -72,6 +72,17 @@ does not promise a hard takeover deadline for unfenceable I/O.
 - uncommitted writes from other transactions are never visible
 - later commits from other transactions do not change the snapshot already held by the reader
 
+Both commit methods validate `WriteOptions` against the storage mode, even
+when the reader performed no reads. An incompatible option now returns
+`MidgeError::InvalidArgument` where earlier versions accepted it. The commit
+releases the snapshot on success or error.
+
+With valid options, `commit_with_sequence()` returns the sequence captured at
+`begin_tx()`. A read-only commit allocates no sequence, writes no WAL record
+and returns without a sync, seal or upload wait. This includes local `sync()`
+and cloud-backed `cloud_strict()`. To confirm cloud coverage of the snapshot,
+pass the returned sequence to `Engine::wait_cloud_durable`.
+
 ### Read-write transactions
 
 `ReadWrite` transactions also read from a snapshot captured at `begin_tx()`, plus their own uncommitted writes.
@@ -287,7 +298,11 @@ diagnostic counters. Their deltas include unrelated requests and both successful
 and failed late responses, so they cannot establish whether one specific timed-out
 commit applied.
 
-`WriteOptions::sync()` and `WriteOptions::buffered()` are local-only. `WriteOptions::cloud_async()` and `WriteOptions::cloud_strict()` are cloud-only. Non-cloud storage rejects the cloud-only modes, and cloud-backed storage rejects the local-only modes.
+`WriteOptions::sync()` and `WriteOptions::buffered()` are valid for memory and local storage. `WriteOptions::cloud_async()` and `WriteOptions::cloud_strict()` are valid for cloud-backed storage. All modes accept `best_effort()`.
+
+The table describes transactions with writes. An empty read-write commit with
+`sync()` still establishes a local fsync barrier. See [read-only transactions](#read-only-transactions)
+for the snapshot release contract.
 
 | Write option | `commit()` returns after | Local durability at return | Crash outcome | Recovery source on restart |
 |---|---|---|---|---|
@@ -301,7 +316,7 @@ commit applied.
 
 `sync()` is valid only for local or in-memory storage. Cloud-backed storage rejects it with `MidgeError::InvalidArgument`.
 
-`commit()` returns only after the transaction's independent WAL frame has been
+For a transaction with writes, `commit()` returns only after the independent WAL frame has been
 appended and a local fsync covering that frame has completed. Independent
 concurrent `sync()` transactions may share one physical fsync; every caller is
 acknowledged only after that shared durability barrier succeeds.

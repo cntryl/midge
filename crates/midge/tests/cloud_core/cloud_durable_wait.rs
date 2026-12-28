@@ -135,6 +135,50 @@ fn should_report_not_covered_given_late_wal_uploads_when_wait_times_out() {
 }
 
 #[test]
+fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload() {
+    // Arrange
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    store.set_schedule(late_wal_uploads());
+    let sequence = commit_one(&engine, cf_id, b"k", b"v");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.late_requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "WAL upload never started"
+        );
+        assert!(!engine
+            .wait_cloud_durable(sequence, Duration::from_millis(100))
+            .expect("wait for upload attempt"));
+    }
+    let reader = engine
+        .begin_tx(cf_id, TransactionMode::ReadOnly)
+        .expect("begin");
+    assert_eq!(
+        reader.get(b"k").unwrap(),
+        Some(bytes::Bytes::from_static(b"v"))
+    );
+
+    // Act
+    let snapshot = reader.commit_with_sequence(WriteOptions::cloud_strict());
+
+    // Assert
+    assert_eq!(snapshot.expect("read-only commit"), sequence);
+    let metrics = engine.metrics().get_runtime_metrics().expect("metrics");
+    assert_eq!(metrics.active_snapshots, 0);
+    assert!(metrics.wal_cloud_durable_seq < sequence);
+    store.set_schedule(Schedule::Eager);
+    assert!(store.land_late_effects() > 0);
+    assert!(engine
+        .wait_cloud_durable(sequence, Duration::from_secs(10))
+        .expect("wait for coverage"));
+    engine.shutdown(Duration::from_secs(10)).expect("shutdown");
+}
+
+#[test]
 fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_opens() {
     // Arrange: the write is visible and locally durable, its upload is hung,
     // and `wait_cloud_durable` has said it is not covered.

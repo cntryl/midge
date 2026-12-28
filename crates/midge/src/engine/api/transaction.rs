@@ -615,8 +615,14 @@ impl Transaction {
 
     /// Commit this transaction with the provided durability options.
     ///
+    /// A read-only commit validates the options against the storage mode and
+    /// releases its snapshot without syncing the WAL or waiting for cloud
+    /// durability. This also applies to `sync()` and `cloud_strict()` where valid.
+    ///
     /// # Errors
     ///
+    /// Returns `MidgeError::InvalidArgument` for options incompatible with the
+    /// storage mode, including on a read-only commit.
     /// Returns an error when commit coordination, WAL durability, or cloud durability
     /// confirmation fails.
     ///
@@ -638,6 +644,11 @@ impl Transaction {
 
     /// Commit and return the sequence the caller can wait on for cloud
     /// durability through [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable).
+    ///
+    /// A read-only commit validates the options, releases its snapshot and
+    /// returns the captured sequence without waiting for storage. Use
+    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) separately
+    /// to confirm cloud coverage of that sequence.
     ///
     /// For a commit with writes this is the sequence the write was assigned.
     /// A commit without writes allocates no sequence and returns the
@@ -694,13 +705,14 @@ impl Transaction {
         let commit_started = Instant::now();
 
         self.validate_assertions()?;
+        let policy = effective_wal_durability_policy(self.cloud_mode, opts);
 
         if self.is_read_only() {
             let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
             self.unregister_snapshot();
             CommitTiming::record_unregister(&mut timing, unregister_started_at);
-            CommitTiming::finish(timing, true);
-            return Ok(self.start_sequence);
+            CommitTiming::finish(timing, policy.is_ok());
+            return policy.map(|_| self.start_sequence);
         }
 
         let had_writes = self.has_writes();
@@ -708,8 +720,8 @@ impl Transaction {
 
         if !had_writes && key_assertions.is_empty() {
             let durability_started_at = CommitTiming::phase_start(timing.as_ref());
-            let sync_result = effective_wal_durability_policy(self.cloud_mode, opts)
-                .and_then(|_| if opts.is_sync() { self.sync() } else { Ok(()) });
+            let sync_result =
+                policy.and_then(|_| if opts.is_sync() { self.sync() } else { Ok(()) });
             CommitTiming::record_durability(&mut timing, durability_started_at);
             let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
             self.unregister_snapshot();
@@ -726,7 +738,7 @@ impl Transaction {
             }
         };
 
-        let durability_policy = Some(effective_wal_durability_policy(self.cloud_mode, opts)?);
+        let durability_policy = Some(policy?);
         self.track_unlogged_submission(had_writes, opts);
         let submit_started_at = CommitTiming::phase_start(timing.as_ref());
         // An assertion-only commit (no writes) still carries a non-empty

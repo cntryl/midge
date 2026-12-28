@@ -186,6 +186,95 @@ mod transaction_basic {
     }
 
     #[test]
+    fn should_reject_cloud_strict_when_committing_an_empty_local_read_only_transaction() {
+        // Arrange
+        let engine = open_with_mode(&opts_for_mode("local"), "local");
+        let cf = engine.create_column_family("test").expect("create cf");
+        let metrics = || engine.metrics().get_runtime_metrics().expect("metrics");
+
+        for mode in [
+            cntryl_midge::TransactionMode::ReadWrite,
+            cntryl_midge::TransactionMode::ReadOnly,
+        ] {
+            let tx = engine.begin_tx(cf.id(), mode).expect("begin");
+            assert_eq!(metrics().active_snapshots, 1);
+
+            // Act
+            let result = tx.commit(WriteOptions::cloud_strict());
+
+            // Assert
+            assert_eq!(metrics().active_snapshots, 0);
+            assert!(
+                matches!(result, Err(MidgeError::InvalidArgument(_))),
+                "{mode:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_enforce_storage_policy_when_committing_read_only() {
+        for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
+            // Arrange
+            let engine = open_with_mode(&opts, mode);
+            let cf = engine.create_column_family("test").expect("create cf");
+            let mut writer = engine
+                .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
+                .expect("begin write");
+            writer.put(b"k".to_vec(), b"v".to_vec(), None).expect("put");
+            let sequence = writer
+                .commit_with_sequence(sync_write_options(mode))
+                .expect("seed");
+            let metrics = || engine.metrics().get_runtime_metrics().expect("metrics");
+            let before = metrics();
+            let cloud = mode == "cloud";
+            let cases = [
+                (WriteOptions::buffered(), !cloud),
+                (WriteOptions::sync(), !cloud),
+                (WriteOptions::best_effort(), true),
+                (WriteOptions::cloud_async(), cloud),
+                (WriteOptions::cloud_strict(), cloud),
+            ];
+
+            for (options, valid) in cases {
+                for read in [false, true] {
+                    for with_sequence in [false, true] {
+                        let tx = engine
+                            .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
+                            .expect("begin read");
+                        if read {
+                            assert_eq!(tx.get(b"k").unwrap(), Some(Bytes::from_static(b"v")));
+                        }
+                        assert_eq!(metrics().active_snapshots, 1);
+
+                        // Act
+                        let result = if with_sequence {
+                            tx.commit_with_sequence(options).map(Some)
+                        } else {
+                            tx.commit(options).map(|()| None)
+                        };
+
+                        // Assert
+                        assert_eq!(metrics().active_snapshots, 0);
+                        if valid {
+                            assert_eq!(result.unwrap(), with_sequence.then_some(sequence));
+                        } else {
+                            assert!(
+                                matches!(result, Err(MidgeError::InvalidArgument(_))),
+                                "{mode} {options:?}: {result:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            let after = metrics();
+            assert_eq!(after.current_sequence, before.current_sequence);
+            assert_eq!(after.wal_append_count, before.wal_append_count);
+            assert_eq!(after.wal_fsync_count, before.wal_fsync_count);
+            assert_eq!(after.wal_current_segment_id, before.wal_current_segment_id);
+        });
+    }
+
+    #[test]
     fn should_succeed_given_empty_cloud_strict_cloud_transaction_when_committed() {
         // Arrange
         let opts = opts_for_mode("cloud");
@@ -385,7 +474,9 @@ mod transaction_basic {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key1".to_vec(), b"v1".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            let sequence = tx
+                .commit_with_sequence(buffered_write_options(mode))
+                .unwrap();
 
             // Act - start transaction (captures snapshot)
             let txn = engine
@@ -410,8 +501,11 @@ mod transaction_basic {
                 Some(Bytes::from_static(b"v2"))
             );
 
-            // Drop transaction
-            drop(txn);
+            assert_eq!(
+                txn.commit_with_sequence(buffered_write_options(mode))
+                    .unwrap(),
+                sequence
+            );
         });
     }
 
