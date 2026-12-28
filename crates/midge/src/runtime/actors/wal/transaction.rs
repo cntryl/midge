@@ -645,20 +645,7 @@ impl WalActor {
                     "transaction operation count exceeds sequence space".into(),
                 )
             })?;
-        if let Some(prefix) = self
-            .writer()
-            .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix)
-        {
-            if prefix.writer_epoch != self.current_epoch
-                || state.wal.selected.is_some_and(|active| active != prefix)
-                || state.sequence < prefix.through
-            {
-                return Err(MidgeError::Fenced(
-                    "journal allocation authority changed".into(),
-                ));
-            }
-            state.wal.selected = Some(prefix);
-        }
+        self.ensure_sequence_reservation(state, count)?;
         let range = state.allocate_sequences(count)?;
         let txn_id = match state.next_txn_id() {
             Ok(txn_id) => txn_id,
@@ -675,6 +662,46 @@ impl WalActor {
             first_op_seq: begin_seq + 1,
             commit_seq: *range.end(),
         })
+    }
+
+    fn ensure_sequence_reservation(&self, state: &mut RuntimeState, count: u64) -> MidgeResult<()> {
+        use cntryl_midge_durability::wal::sequence::{allocate, Allocation, RESERVATION_BLOCK};
+        let Some(writer) = self.writer() else {
+            return Ok(());
+        };
+        let Some(prefix) = writer.selected_prefix() else {
+            return Ok(());
+        };
+        if prefix.writer_epoch != self.current_epoch
+            || state.wal.selected.is_some_and(|active| active != prefix)
+            || state.sequence < prefix.through
+        {
+            return Err(MidgeError::Fenced(
+                "journal allocation authority changed".into(),
+            ));
+        }
+        state.wal.selected = Some(prefix);
+        if let Some(Allocation::NeedsReservation { through }) =
+            allocate(state.sequence, prefix.sequence_limit, count)
+        {
+            let limit = through.saturating_add(RESERVATION_BLOCK).min(u64::MAX - 1);
+            let confirmed = writer
+                .reserve_sequences(limit, self.storage_io_timeout)
+                .ok_or_else(|| MidgeError::Busy("journal reservation unavailable".into()))??;
+            if confirmed.sequence_limit < through
+                || confirmed
+                    != (cntryl_midge_durability::wal::traits::SelectedWalPrefix {
+                        sequence_limit: confirmed.sequence_limit,
+                        ..prefix
+                    })
+            {
+                return Err(MidgeError::Fenced(
+                    "journal reservation receipt mismatch".into(),
+                ));
+            }
+            state.wal.selected = Some(confirmed);
+        }
+        Ok(())
     }
 
     fn build_transaction_wal_batch(

@@ -201,6 +201,19 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
+    /// Extend a local journal's confirmed sequence reservation. This edit
+    /// preserves the selected prefix even when more bytes have been appended.
+    ///
+    /// # Errors
+    /// Refuses unconfirmed authority, unavailable reservations and failed edits.
+    fn reserve_sequences(
+        &self,
+        _through: u64,
+        _timeout: Duration,
+    ) -> Option<MidgeResult<SelectedWalPrefix>> {
+        None
+    }
+
     /// Seal a fully selected segment and return the selected successor.
     /// A timeout leaves the outcome unknown. The caller must fence the writer.
     ///

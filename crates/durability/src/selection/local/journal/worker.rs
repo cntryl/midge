@@ -93,10 +93,15 @@ struct Progress {
     selected: SelectedWalPrefix,
 }
 
+enum Edit {
+    Reserve(u64),
+    Rotate(SelectedWalPrefix),
+}
+
 enum Request {
     Stop,
-    Rotate {
-        expected: SelectedWalPrefix,
+    Edit {
+        edit: Edit,
         effect: PendingWriterEffect,
         response: Sender<MidgeResult<SelectedWalPrefix>>,
     },
@@ -167,6 +172,27 @@ impl Worker {
         Ok(receipt)
     }
 
+    fn reserve(
+        &mut self,
+        through: u64,
+        effect: PendingWriterEffect,
+    ) -> MidgeResult<SelectedWalPrefix> {
+        let Log::Local(journal) = &mut self.log else {
+            return Err(MidgeError::Busy(
+                "reserve cloud IDs before extending the cache".into(),
+            ));
+        };
+        let old = journal.selector.selected.sequence_limit;
+        if through > old {
+            with_effect(effect, || {
+                journal.reserve(*uuid::Uuid::new_v4().as_bytes(), through - old, 0)
+            })?;
+        }
+        let mut progress = self.progress.lock();
+        progress.selected.sequence_limit = journal.selector.selected.sequence_limit;
+        Ok(progress.selected)
+    }
+
     fn rotate(
         &mut self,
         expected: SelectedWalPrefix,
@@ -200,13 +226,18 @@ impl Worker {
         for request in requests {
             let failed = match request {
                 Request::Stop => break,
-                Request::Rotate {
-                    expected,
+                Request::Edit {
+                    edit,
                     effect,
                     response,
                 } => {
-                    let result = self.rotate(expected, effect);
-                    let failed = result.is_err();
+                    let result = match edit {
+                        Edit::Reserve(through) => self.reserve(through, effect),
+                        Edit::Rotate(expected) => self.rotate(expected, effect),
+                    };
+                    let failed = result
+                        .as_ref()
+                        .is_err_and(|err| !matches!(err, MidgeError::Busy(_)));
                     let _ = response.send(result);
                     failed
                 }
@@ -299,28 +330,22 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
 }
 
 impl JournalWriter {
-    fn rotate(
-        &self,
-        expected: SelectedWalPrefix,
-        timeout: Duration,
-    ) -> MidgeResult<SelectedWalPrefix> {
+    fn edit(&self, edit: Edit, timeout: Duration) -> MidgeResult<SelectedWalPrefix> {
         let started = std::time::Instant::now();
         let (effect, _root) =
             PendingWriterEffect::admit(self.authority.read().clone(), None, timeout)?;
         let (response, receiver) = bounded(1);
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(MidgeError::Timeout(
-                "journal rotation admission expired".into(),
-            ));
+            return Err(MidgeError::Timeout("journal edit admission expired".into()));
         }
-        self.enqueue(Request::Rotate {
-            expected,
+        self.enqueue(Request::Edit {
+            edit,
             effect,
             response,
         })?;
         receiver.recv_timeout(remaining).map_err(|err| {
-            MidgeError::OutcomeUnknown(format!("journal rotation receipt unavailable: {err}"))
+            MidgeError::OutcomeUnknown(format!("journal edit receipt unavailable: {err}"))
         })?
     }
 
@@ -446,12 +471,20 @@ impl WalWriter for JournalWriter {
         Some(self.progress.lock().selected)
     }
 
+    fn reserve_sequences(
+        &self,
+        through: u64,
+        timeout: Duration,
+    ) -> Option<MidgeResult<SelectedWalPrefix>> {
+        Some(self.edit(Edit::Reserve(through), timeout))
+    }
+
     fn rotate_selected(
         &self,
         expected: SelectedWalPrefix,
         timeout: Duration,
     ) -> Option<MidgeResult<SelectedWalPrefix>> {
-        Some(self.rotate(expected, timeout))
+        Some(self.edit(Edit::Rotate(expected), timeout))
     }
 
     fn sync_with_timeout(&self, timeout: Duration) -> MidgeResult<()> {
