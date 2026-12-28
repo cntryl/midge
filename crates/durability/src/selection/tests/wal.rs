@@ -185,6 +185,83 @@ fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
     assert_eq!(recovered, before);
 }
 
+fn takeover(device: &CrashDevice, nonce: u8) -> local::Restart {
+    let root = local::read(&device.fs(), DATABASE).unwrap();
+    let lease = FsLeaderStore::new(Arc::new(device.fs()), LeaseClock::default());
+    lease
+        .release_if_owner(&hex::encode(root.owner), root.epoch)
+        .unwrap();
+    let owner = [nonce; 16];
+    let epoch = lease
+        .acquire_leadership_with_minimum_epoch(&hex::encode(owner), root.epoch + 1)
+        .unwrap()
+        .epoch;
+    local::Restart {
+        owner,
+        epoch,
+        reservation: [nonce + 1; 16],
+        publication: [nonce + 2; 16],
+        sequence_limit: root.sequence_limit + 16,
+        segment_limit: root.segment_limit + 4,
+    }
+}
+
+fn resume(
+    device: &CrashDevice,
+    restart: local::Restart,
+) -> cntryl_midge_core::MidgeResult<local::Journal> {
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let lease = Arc::new(FsLeaderStore::new(Arc::clone(&fs), LeaseClock::default()));
+    local::Journal::resume(fs, lease, DATABASE, restart)
+}
+
+#[test]
+fn should_skip_every_previous_reservation_when_restarting_after_a_second_crash() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.sync_group([7; 16]).unwrap();
+    log.append(batch(6, 1), [Ok([row(7)])]).unwrap();
+    drop(log);
+    device.power_loss_with(|d| d.options - 1);
+    let restart = takeover(&device, 10);
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(5).0,
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+
+    // Act
+    assert!(resume(&device, restart).is_err());
+    assert!(device.fired(fault));
+    device.power_loss_with(|d| d.options - 1);
+    let reservation = local::read(&device.fs(), DATABASE).unwrap();
+    let mut successor = resume(&device, takeover(&device, 20)).unwrap();
+    assert!(successor.append(batch(18, 1), [Ok([row(19)])]).is_err());
+    successor.append(batch(33, 1), [Ok([row(34)])]).unwrap();
+    let landed = successor.sync_group([30; 16]).unwrap().clone();
+    drop(successor);
+    device.power_loss_with(|_| 0);
+
+    // Assert
+    assert_eq!(
+        (reservation.sequence_limit, reservation.segment_limit),
+        (32, 8)
+    );
+    assert_eq!(landed.active.unwrap().segment, 9);
+    let mut rows = Vec::new();
+    let recovered = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(landed, recovered);
+    assert_eq!(rows, [row(2), row(34)]);
+}
+
 fn segment() -> (Root, Vec<u8>, usize) {
     let mut root = first();
     let mut bytes = Vec::new();
