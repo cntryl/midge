@@ -144,6 +144,10 @@ pub(super) struct RangeRecord<'a> {
 }
 
 impl Directory {
+    pub fn decoded_len(&self) -> usize {
+        16 + self.records.len() + self.filters.len() + self.offsets.len()
+    }
+
     pub fn key_bound(&self) -> usize {
         self.records.len()
     }

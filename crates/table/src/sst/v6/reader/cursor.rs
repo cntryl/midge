@@ -1,8 +1,8 @@
 //! Raw merges and snapshot scans pin one validated path through the point
 //! index. A single scratch buffer reconstructs the compressed leaf fences.
 use super::{
-    invalid, BlockHandle, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page,
-    Reader, ResourceReservation,
+    invalid, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, Reader,
+    ResourceReservation,
 };
 use crate::sst::fs::reader_io::{
     next_snapshot_state, BlockEntryCursor, RawRows, ScanEntry, ScanIntervalScratch,
@@ -12,7 +12,7 @@ use crate::sst::v6::directory::MAX_DEPTH;
 use std::sync::Arc;
 
 struct Branch {
-    directory: Directory,
+    directory: Arc<Directory>,
     next: usize,
 }
 
@@ -34,7 +34,7 @@ impl PointPath {
         reverse: bool,
     ) -> MidgeResult<Self> {
         let capacity = MAX_DEPTH as usize + 1;
-        let bytes = std::mem::size_of::<Branch>() * capacity
+        let bytes = (std::mem::size_of::<Branch>() + std::mem::size_of::<Directory>()) * capacity
             + start.as_ref().map_or(0, Vec::capacity)
             + end.as_ref().map_or(0, Vec::capacity);
         let bounds = reader
@@ -52,24 +52,13 @@ impl PointPath {
         };
         if let Some(handle) = reader.footer.points {
             if !matches!((&cursor.start, &cursor.end), (Some(a), Some(b)) if a >= b) {
-                cursor.push(reader, handle, None, None)?;
+                cursor.push(reader.root_directory(handle, Kind::PointIndex)?)?;
             }
         }
         Ok(cursor)
     }
 
-    fn push(
-        &mut self,
-        reader: &Reader<'_>,
-        handle: BlockHandle,
-        ordinal: Option<u32>,
-        depth: Option<u32>,
-    ) -> MidgeResult<()> {
-        let page = reader.frame(handle, Kind::PointIndex, ordinal)?;
-        let directory = Directory::parse(&page, handle.offset, true)?;
-        if depth.is_some_and(|expected| directory.depth != expected) {
-            return Err(invalid("wrong point depth"));
-        }
+    fn push(&mut self, directory: Arc<Directory>) -> MidgeResult<()> {
         if directory.key_bound() > self.fence.capacity() {
             self.fence_charge
                 .resize(directory.key_bound(), "V6 point cursor fence")?;
@@ -113,7 +102,12 @@ impl PointPath {
             if depth == 0 {
                 return Ok(Some(child));
             }
-            self.push(reader, child.handle, Some(child.ordinal), Some(depth - 1))?;
+            let page = reader.read_child(child, Kind::PointIndex)?;
+            let directory = Directory::parse(&page, child.handle.offset, true)?;
+            if directory.depth + 1 != depth {
+                return Err(invalid("wrong point depth"));
+            }
+            self.push(Arc::new(directory))?;
         }
         Ok(None)
     }
@@ -138,9 +132,10 @@ impl<'a> Reader<'a> {
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> MidgeResult<RawCursor<'a>> {
-        let points = PointPath::new(&self, start, end, false)?;
+        let reader = self.without_cache();
+        let points = PointPath::new(&reader, start, end, false)?;
         Ok(RawCursor {
-            reader: self.without_cache(),
+            reader,
             points,
             block: None,
             rows: RawRows::default(),
@@ -173,7 +168,7 @@ impl RawCursor<'_> {
             let Some(child) = self.points.next_leaf(&self.reader)? else {
                 return Ok(None);
             };
-            self.block = Some(self.reader.child(child, Kind::Points)?);
+            self.block = Some(self.reader.read_child(child, Kind::Points)?);
         }
     }
 }
@@ -271,7 +266,7 @@ impl SnapshotCursor<'_> {
             let Some(child) = self.points.next_leaf(self.reader)? else {
                 return Ok(None);
             };
-            let page = self.reader.child(child, Kind::Points)?;
+            let page = self.reader.read_child(child, Kind::Points)?;
             self.entries = Some(BlockEntryCursor::new(
                 page.data.clone(),
                 self.points.reverse,

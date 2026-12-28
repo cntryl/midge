@@ -10,6 +10,7 @@ use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -25,13 +26,34 @@ pub use inspect::{Boundary, IndexEntry, Properties};
 pub struct Reader<'a> {
     family: u32,
     file: Box<dyn ReadFile + 'a>,
-    cache: Option<BlockCache>,
+    cache: Option<ReaderCache>,
     reads: ReadCounts,
     memory: ReadMemory,
     footer: Footer,
     tail: Bytes,
     tail_start: u64,
     _tail_charge: ResourceReservation,
+}
+
+struct ReaderCache {
+    pages: BlockCache,
+    roots: Mutex<Roots>,
+}
+
+#[derive(Default)]
+struct Roots {
+    points: Option<Arc<Directory>>,
+    ranges: Option<Arc<Directory>>,
+}
+
+impl Roots {
+    fn slot(&mut self, kind: Kind) -> MidgeResult<&mut Option<Arc<Directory>>> {
+        match kind {
+            Kind::PointIndex => Ok(&mut self.points),
+            Kind::RangeIndex => Ok(&mut self.ranges),
+            _ => Err(invalid("non-directory root")),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,7 +100,10 @@ impl<'a> Reader<'a> {
         let reader = Self {
             family,
             file,
-            cache: Some(BlockCache::new(capacity as u64, 1, CachePolicyType::Lru)),
+            cache: Some(ReaderCache {
+                pages: BlockCache::new(capacity as u64, 1, CachePolicyType::Lru),
+                roots: Mutex::new(Roots::default()),
+            }),
             reads: ReadCounts::default(),
             memory,
             footer,
@@ -140,6 +165,19 @@ impl<'a> Reader<'a> {
         kind: Kind,
         ordinal: Option<u32>,
     ) -> MidgeResult<Arc<Page>> {
+        let result = self.read_frame(handle, kind, ordinal);
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
+            return self.read_frame(handle, kind, ordinal);
+        }
+        result
+    }
+
+    fn read_frame(
+        &self,
+        handle: BlockHandle,
+        kind: Kind,
+        ordinal: Option<u32>,
+    ) -> MidgeResult<Arc<Page>> {
         let end = checked_end(handle, self.footer.length - FOOTER_SIZE as u64)?;
         if handle.offset >= self.tail_start {
             let relative =
@@ -156,7 +194,58 @@ impl<'a> Reader<'a> {
         if bytes.len() != extent {
             return Err(invalid("short page read"));
         }
+        if matches!(kind, Kind::PointIndex | Kind::RangeIndex) {
+            self.reads
+                .index_bytes
+                .fetch_add(handle.size, Ordering::Relaxed);
+        }
         decode_frame(&bytes, kind, ordinal, &self.memory)
+    }
+
+    fn root_directory(&self, handle: BlockHandle, kind: Kind) -> MidgeResult<Arc<Directory>> {
+        let Some(cache) = &self.cache else {
+            return self.read_root(handle, kind);
+        };
+        if let Some(root) = cache.roots.lock().slot(kind)?.as_ref() {
+            return Ok(Arc::clone(root));
+        }
+        // Do not hold the cache lock over I/O or memory admission. Both can
+        // trigger eviction. The validated directory retains the page charge.
+        let root = self.read_root(handle, kind)?;
+        // The block cache uses one third of the share. Limit the two roots
+        // together to another third, leaving space for active reads.
+        if root.decoded_len() > self.memory.share().limit() / 6 {
+            return Ok(root);
+        }
+        let mut roots = cache.roots.lock();
+        Ok(Arc::clone(roots.slot(kind)?.get_or_insert(root)))
+    }
+
+    fn read_root(&self, handle: BlockHandle, kind: Kind) -> MidgeResult<Arc<Directory>> {
+        let page = self.frame(handle, kind, None)?;
+        Ok(Arc::new(Directory::parse(
+            &page,
+            handle.offset,
+            kind == Kind::PointIndex,
+        )?))
+    }
+
+    fn evict_cache(&self) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let roots = std::mem::take(&mut *cache.roots.lock());
+        let mut removed = roots.points.is_some() || roots.ranges.is_some();
+        // Bound this pass even if other readers keep adding pages.
+        let mut remaining = cache.pages.size_bytes();
+        while remaining > 0 {
+            let Some(bytes) = cache.pages.evict_one() else {
+                break;
+            };
+            removed = true;
+            remaining = remaining.saturating_sub(bytes.max(1) as u64);
+        }
+        removed
     }
 
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
@@ -164,25 +253,26 @@ impl<'a> Reader<'a> {
         // includes its kind, ordinal and full extent within that table.
         let identity = (u64::from(child.ordinal) << 32) | ((kind as u64) << 28) | child.handle.size;
         let key = CacheKey::for_data(identity, child.handle.offset);
-        if let Some(hit) = self.cache.as_ref().and_then(|cache| cache.get(&key)) {
+        if let Some(hit) = self.cache.as_ref().and_then(|cache| cache.pages.get(&key)) {
             return Ok(Arc::new(Page {
                 ordinal: child.ordinal,
                 data: hit.data,
             }));
         }
+        let page = self.read_child(child, kind)?;
+        if let Some(cache) = &self.cache {
+            cache.pages.put(key, &page.data);
+        }
+        Ok(page)
+    }
+
+    fn read_child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
         let page = self.frame(child.handle, kind, Some(child.ordinal))?;
         if matches!(kind, Kind::Points | Kind::Ranges) {
             self.reads.data_pages.fetch_add(1, Ordering::Relaxed);
             self.reads
                 .decoded_bytes
                 .fetch_add(page.data.len() as u64, Ordering::Relaxed);
-        } else if child.handle.offset < self.tail_start {
-            self.reads
-                .index_bytes
-                .fetch_add(child.handle.size, Ordering::Relaxed);
-        }
-        if let Some(cache) = &self.cache {
-            cache.put(key, &page.data);
         }
         Ok(page)
     }
@@ -211,36 +301,34 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Returns any read, budget, integrity or equal-sequence conflict error.
     pub fn get(&self, key: &[u8], snapshot: u64, now: u64) -> MidgeResult<KeyState> {
-        let result = self.lookup(key, snapshot, now);
-        if matches!(result, Err(MidgeError::ResourceLimit(_))) {
-            if let Some(cache) = &self.cache {
-                if cache.evict_one().is_some() {
-                    // Bound this pass even if concurrent readers keep
-                    // populating the cache. Pinned values retain their charge.
-                    let mut remaining = cache.size_bytes();
-                    while remaining > 0 {
-                        let Some(bytes) = cache.evict_one() else {
-                            break;
-                        };
-                        remaining = remaining.saturating_sub(bytes.max(1) as u64);
-                    }
-                    return self.lookup(key, snapshot, now);
-                }
-            }
+        let result = self.lookup(key, snapshot, now, true);
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
+            return self.lookup(key, snapshot, now, false);
         }
         result
     }
 
-    fn lookup(&self, key: &[u8], snapshot: u64, now: u64) -> MidgeResult<KeyState> {
+    fn lookup(
+        &self,
+        key: &[u8],
+        snapshot: u64,
+        now: u64,
+        cache_roots: bool,
+    ) -> MidgeResult<KeyState> {
+        let directory = |handle, kind| {
+            if cache_roots {
+                self.root_directory(handle, kind)
+            } else {
+                self.read_root(handle, kind)
+            }
+        };
         let mut best = KeyState::Absent;
         if let Some(handle) = self.footer.points {
-            let root = self.frame(handle, Kind::PointIndex, None)?;
-            let dir = Directory::parse(&root, handle.offset, true)?;
+            let dir = directory(handle, Kind::PointIndex)?;
             self.point(&dir, key, snapshot, &mut best)?;
         }
         if let Some(handle) = self.footer.ranges {
-            let root = self.frame(handle, Kind::RangeIndex, None)?;
-            let dir = Directory::parse(&root, handle.offset, false)?;
+            let dir = directory(handle, Kind::RangeIndex)?;
             self.covering(&dir, key, snapshot, &mut best)?;
         }
         match best {
