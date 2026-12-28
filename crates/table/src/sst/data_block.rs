@@ -76,11 +76,7 @@ impl<'a> DataBlockLayout<'a> {
 
     fn restart_key(&self, index: usize) -> MidgeResult<&'a [u8]> {
         let (offset, _) = self.restart(index)?;
-        let (entry, end) = crate::sst::encoding::decode_with_format(
-            &self.block[..self.data_end],
-            offset,
-            crate::sst::types::SST_FORMAT_V5,
-        )?;
+        let (entry, end) = crate::sst::encoding::decode(&self.block[..self.data_end], offset)?;
         if entry.shared_len != 0 || end > self.interval_end(index)? {
             return Err(corrupt("restart is not a complete independent entry"));
         }

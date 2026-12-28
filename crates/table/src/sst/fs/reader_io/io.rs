@@ -72,7 +72,7 @@ impl SstFileIo {
             }
             Self::validate_block_handle(handle, self.block_region_end, "data")?;
             let block = self.read_block(&handle)?;
-            let decoded = self.decode_scan_block(&block)?;
+            let decoded = Self::decode_scan_block(&block)?;
             for index in 0..decoded.len() {
                 if deadline.is_some_and(cntryl_midge_core::common::OperationDeadline::is_expired) {
                     return Err(MidgeError::Timeout(
@@ -313,7 +313,6 @@ impl SstFileIo {
         )?;
         let metadata = SstMetadata::decode(&metadata_block.bytes)?;
         drop(metadata_block);
-        self.format_version = metadata.format_version;
         self.index_kind = metadata.index_kind;
         self.smallest_key = metadata
             .key_range

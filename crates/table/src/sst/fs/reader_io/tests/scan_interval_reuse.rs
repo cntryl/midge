@@ -52,7 +52,6 @@ fn mixed_length_keys(count: usize) -> Vec<Vec<u8>> {
 fn walk_cursor(block: &Bytes, reverse: bool) -> MidgeResult<usize> {
     let mut cursor = BlockEntryCursor::new(
         block.clone(),
-        SST_FORMAT_V5,
         reverse,
         None,
         super::state::ScanIntervalScratch::default(),
@@ -208,16 +207,11 @@ fn walk_carried(
     budget: &ResourceBudget,
     scratch: super::state::ScanIntervalScratch,
 ) -> (usize, MidgeResult<()>, super::state::ScanIntervalScratch) {
-    let mut cursor = match BlockEntryCursor::new(
-        block.clone(),
-        SST_FORMAT_V5,
-        false,
-        Some(budget.clone().into()),
-        scratch,
-    ) {
-        Ok(cursor) => cursor,
-        Err(error) => return (0, Err(error), super::state::ScanIntervalScratch::default()),
-    };
+    let mut cursor =
+        match BlockEntryCursor::new(block.clone(), false, Some(budget.clone().into()), scratch) {
+            Ok(cursor) => cursor,
+            Err(error) => return (0, Err(error), super::state::ScanIntervalScratch::default()),
+        };
     let mut rows = 0;
     loop {
         match cursor.next() {
@@ -311,7 +305,7 @@ fn reverse_keys(
     block: &Bytes,
     scratch: super::state::ScanIntervalScratch,
 ) -> MidgeResult<(Vec<Vec<u8>>, super::state::ScanIntervalScratch)> {
-    let mut cursor = BlockEntryCursor::new(block.clone(), SST_FORMAT_V5, true, None, scratch)?;
+    let mut cursor = BlockEntryCursor::new(block.clone(), true, None, scratch)?;
     let mut keys = Vec::new();
     while let Some(entry) = cursor.next()? {
         keys.push(entry.key.to_vec());

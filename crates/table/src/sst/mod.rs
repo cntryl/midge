@@ -25,7 +25,7 @@
 //!
 //! ## Module Overview
 //!
-//! - **encoding**: TLV-based entry encoding for SST files
+//! - **encoding**: shared restart-compressed row encoding
 //! - **types**: SST file format types (blocks, footers, handles)
 //! - **traits**: Reader/Writer/Factory contracts for SST implementations
 //! - **`read_memory`**: Where a read finds memory when its own share is full

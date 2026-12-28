@@ -98,7 +98,7 @@ impl crate::sst::SstStateReader for SstFileIo {
         };
         for handle in span.map(|block| index.handle(block)) {
             let block_data = self.read_cached_data_block(&handle)?;
-            let decoded = self.decode_scan_block(&block_data)?;
+            let decoded = Self::decode_scan_block(&block_data)?;
             for index in 0..decoded.len() {
                 let entry = decoded.entry(index);
                 if start.is_some_and(|bound| entry.key.as_ref() < bound)
@@ -189,7 +189,7 @@ impl crate::sst::SstStateReader for SstFileIo {
 
         for handle in span.map(|block| index.handle(block)) {
             let block_data = self.read_cached_data_block(&handle)?;
-            let decoded = self.decode_scan_block(&block_data)?;
+            let decoded = Self::decode_scan_block(&block_data)?;
             for index in 0..decoded.len() {
                 let entry = decoded.entry(index);
                 if start.is_some_and(|bound| entry.key.as_ref() < bound)

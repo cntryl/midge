@@ -1,4 +1,4 @@
-//! V5 SST entries: canonical unsigned varint lengths, fixed sequence and one
+//! SST entries use canonical unsigned varint lengths, a fixed sequence and one
 //! flags byte. Expiration occupies eight bytes only when present. The data
 //! block's restart trailer is defined in `data_block`.
 
@@ -43,7 +43,7 @@ pub struct EntryView<'a> {
 /// Encode one non-expiring entry for internal fixtures.
 ///
 /// # Panics
-/// Panics if either byte slice exceeds the V5 u32 extent.
+/// Panics if either byte slice exceeds the row u32 extent.
 pub fn encode(
     key_delta: &[u8],
     shared_len: u16,
@@ -51,15 +51,15 @@ pub fn encode(
     seq: u64,
     entry_type: EntryType,
 ) -> Vec<u8> {
-    encode_v5(key_delta, shared_len, value, seq, entry_type, None)
-        .expect("SST entry fits V5 fields")
+    encode_entry(key_delta, shared_len, value, seq, entry_type, None)
+        .expect("SST entry fits row fields")
 }
 
 /// Encode one entry; restart entries use shared length zero.
 ///
 /// # Errors
 /// Returns a resource limit error for an unrepresentable length or extent.
-pub fn encode_v5(
+pub fn encode_entry(
     key_delta: &[u8],
     shared_len: u16,
     value: Option<&[u8]>,
@@ -67,7 +67,7 @@ pub fn encode_v5(
     entry_type: EntryType,
     expiration: Option<u64>,
 ) -> MidgeResult<Vec<u8>> {
-    let entry = prepare_v5(
+    let entry = prepare_entry(
         key_delta, shared_len, value, sequence, entry_type, expiration,
     )?;
     let mut encoded = Vec::new();
@@ -77,7 +77,7 @@ pub fn encode_v5(
 
 /// Validated entry fields and their exact length for the writer's block-cut decision.
 #[derive(Debug)]
-pub(crate) struct PreparedV5Entry<'a> {
+pub(crate) struct PreparedEntry<'a> {
     key_delta: &'a [u8],
     value: &'a [u8],
     shared_len: u32,
@@ -89,7 +89,7 @@ pub(crate) struct PreparedV5Entry<'a> {
     encoded_len: usize,
 }
 
-impl PreparedV5Entry<'_> {
+impl PreparedEntry<'_> {
     pub(crate) fn encoded_len(&self) -> usize {
         self.encoded_len
     }
@@ -109,14 +109,14 @@ impl PreparedV5Entry<'_> {
     }
 }
 
-pub(crate) fn prepare_v5<'a>(
+pub(crate) fn prepare_entry<'a>(
     key_delta: &'a [u8],
     shared_len: u16,
     value: Option<&'a [u8]>,
     sequence: u64,
     entry_type: EntryType,
     expiration: Option<u64>,
-) -> MidgeResult<PreparedV5Entry<'a>> {
+) -> MidgeResult<PreparedEntry<'a>> {
     let value = value.unwrap_or_default();
     let (key_len, value_len) = checked_lengths(key_delta.len(), value.len())?;
     let shared_len = u32::from(shared_len);
@@ -138,7 +138,7 @@ pub(crate) fn prepare_v5<'a>(
         } else {
             0
         };
-    Ok(PreparedV5Entry {
+    Ok(PreparedEntry {
         key_delta,
         value,
         shared_len,
@@ -151,30 +151,11 @@ pub(crate) fn prepare_v5<'a>(
     })
 }
 
-#[cfg(any(test, feature = "internal-testing"))]
-/// Decode one current-format entry.
+/// Decode one row from a file whose format was checked at admission.
 ///
 /// # Errors
 /// Returns an error for an invalid extent, varint, type or flags.
 pub fn decode(data: &[u8], offset: usize) -> MidgeResult<(EntryView<'_>, usize)> {
-    decode_with_format(data, offset, crate::sst::types::SST_FORMAT_V5)
-}
-
-/// Decode one entry without allocation. V4 is an intentional pre-1.0 break.
-///
-/// # Errors
-/// Returns compatibility errors for unsupported formats/types, and corruption
-/// for malformed lengths, flags or truncated extents.
-pub fn decode_with_format(
-    data: &[u8],
-    offset: usize,
-    format_version: u32,
-) -> MidgeResult<(EntryView<'_>, usize)> {
-    if format_version != crate::sst::types::SST_FORMAT_V5 {
-        return Err(MidgeError::CompatibilityError(format!(
-            "unsupported SST entry format version {format_version}; this build requires V5"
-        )));
-    }
     let mut cursor = offset;
     let shared_len = u16::try_from(take_varint(data, &mut cursor)?)
         .map_err(|_| MidgeError::Corruption("SST shared prefix exceeds u16".into()))?;
@@ -287,7 +268,7 @@ mod tests {
         for expiration in [None, Some(0), Some(u64::MAX)] {
             for key_len in [0, 3, 65_536] {
                 let key = vec![b'k'; key_len];
-                let encoded = encode_v5(
+                let encoded = encode_entry(
                     &key,
                     42,
                     Some(b"value"),
@@ -312,7 +293,7 @@ mod tests {
     #[test]
     fn should_reject_malformed_compact_entry_headers() {
         // Arrange
-        let canonical = encode_v5(b"k", 0, Some(b"v"), 1, EntryType::Put, None).unwrap();
+        let canonical = encode_entry(b"k", 0, Some(b"v"), 1, EntryType::Put, None).unwrap();
         let mut flags = canonical.clone();
         flags[11] = 0x40;
         let mut expiration = canonical.clone();
@@ -328,10 +309,6 @@ mod tests {
             assert!(decode(data, 0).is_err());
         }
         assert!(decode(&canonical, usize::MAX).is_err());
-        assert!(matches!(
-            decode_with_format(&canonical, 0, 4),
-            Err(MidgeError::CompatibilityError(_))
-        ));
     }
 
     #[test]
@@ -340,7 +317,7 @@ mod tests {
         let key = b"k";
         let value = b"v";
         // Act
-        let encoded = encode_v5(key, 0, Some(value), 1, EntryType::Put, None).unwrap();
+        let encoded = encode_entry(key, 0, Some(value), 1, EntryType::Put, None).unwrap();
         // Assert: three lengths, sequence and flags = twelve bytes (V4:26).
         assert_eq!(encoded.len(), 12 + 2);
         assert!(validate_entry_size(usize::MAX, 1).is_err());

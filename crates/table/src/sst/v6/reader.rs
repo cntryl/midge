@@ -6,7 +6,7 @@ use super::{
 use crate::sst::bloom::reader::BloomView;
 use crate::sst::cache::{BlockCache, CacheKey, CachePolicyType};
 use crate::sst::fs::SstFileIo;
-use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound, SST_FORMAT_V5};
+use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
@@ -279,14 +279,12 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
                 let page = self.child(record.child, Kind::Points)?;
-                // V6 retains the restart and row grammar of V5.
                 let (_, done) = SstFileIo::merge_point_run(
                     &page.data,
                     key,
                     snapshot,
                     best,
                     Some(&self.memory),
-                    SST_FORMAT_V5,
                 )?;
                 if done || !record.continues {
                     return Ok(true);

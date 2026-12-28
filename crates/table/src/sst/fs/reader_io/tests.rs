@@ -535,7 +535,7 @@ fn should_get_state_at_read_only_candidate_block_when_key_present() -> MidgeResu
     let target_block_idx = 1;
     let target_handle = index.handle(target_block_idx);
     let target_block = reader.read_block(&target_handle)?;
-    let entries = reader.decode_scan_block(&target_block)?;
+    let entries = SstFileIo::decode_scan_block(&target_block)?;
     assert!(
         entries.len() >= 2,
         "target block should contain multiple keys"
@@ -569,7 +569,7 @@ fn should_get_state_at_read_only_candidate_block_when_key_missing() -> MidgeResu
     let target_block_idx = 1;
     let target_handle = index.handle(target_block_idx);
     let target_block = reader.read_block(&target_handle)?;
-    let entries = reader.decode_scan_block(&target_block)?;
+    let entries = SstFileIo::decode_scan_block(&target_block)?;
     assert!(
         entries.len() >= 2,
         "target block should contain multiple keys"
@@ -856,7 +856,7 @@ fn should_use_trie_accelerator_when_structured_key_is_present() -> MidgeResult<(
     let target_block_idx = 1;
     let target_handle = index.handle(target_block_idx);
     let target_block = reader.read_block(&target_handle)?;
-    let entries = reader.decode_scan_block(&target_block)?;
+    let entries = SstFileIo::decode_scan_block(&target_block)?;
     let target_key = entries.entry(1).key;
 
     counting_fs.clear_reads();

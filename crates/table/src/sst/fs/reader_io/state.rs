@@ -93,25 +93,23 @@ impl SstFileIo {
     /// Decode a data block for a lazy scan. Every reconstructed key is appended
     /// to one arena and the entries index into it, so handing a key to the
     /// scan is a slice of the shared arena rather than a copy per key (#945).
-    pub(super) fn decode_scan_block(&self, block_data: &Bytes) -> MidgeResult<DecodedScanBlock> {
+    pub(super) fn decode_scan_block(block_data: &Bytes) -> MidgeResult<DecodedScanBlock> {
         let mut scratch = ScanIntervalScratch {
             decoder: BlockEntryDecoder::at_restart(block_data, 0)?,
             ..ScanIntervalScratch::default()
         };
-        Self::decode_scan_extent(block_data, self.format_version, None, None, &mut scratch)
+        Self::decode_scan_extent(block_data, None, None, &mut scratch)
     }
 
     /// Decode one restart interval of the block `scratch` is attached to.
     pub(super) fn decode_scan_interval(
         block_data: &Bytes,
-        format_version: u32,
         restart: usize,
         budget: Option<&ReadMemory>,
         scratch: &mut ScanIntervalScratch,
     ) -> MidgeResult<DecodedScanBlock> {
         let stop = scratch.decoder.seek_restart(block_data, restart)?;
-        let decoded =
-            Self::decode_scan_extent(block_data, format_version, Some(stop), budget, scratch)?;
+        let decoded = Self::decode_scan_extent(block_data, Some(stop), budget, scratch)?;
         // Every interval of a valid block starts with an entry; an empty one
         // means its restart offsets repeat or run backwards.
         if decoded.len() == 0 {
@@ -122,7 +120,6 @@ impl SstFileIo {
 
     fn decode_scan_extent(
         block_data: &Bytes,
-        format_version: u32,
         stop: Option<usize>,
         budget: Option<&ReadMemory>,
         scratch: &mut ScanIntervalScratch,
@@ -146,8 +143,7 @@ impl SstFileIo {
         let decoder = &mut scratch.decoder;
 
         while stop.is_none_or(|stop| decoder.offset < stop) {
-            let Some(entry) = decoder.next(&block, format_version, budget, "range decoder key")?
-            else {
+            let Some(entry) = decoder.next(&block, budget, "range decoder key")? else {
                 break;
             };
             let value = match (entry.value_offset, entry.value) {
@@ -315,7 +311,6 @@ impl SstFileIo {
             snapshot_seq,
             best_state,
             self.data_budget.as_ref(),
-            self.format_version,
         )
     }
 
@@ -325,7 +320,6 @@ impl SstFileIo {
         snapshot_seq: u64,
         best_state: &mut KeyState,
         budget: Option<&ReadMemory>,
-        row_format: u32,
     ) -> MidgeResult<(u64, bool)> {
         let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
         let (restart, probes) = layout.seek_interval(key)?;
@@ -344,8 +338,7 @@ impl SstFileIo {
                 }
                 interval = next_interval;
             }
-            let Some(entry) = decoder.next(block_data, row_format, budget, "point decoder key")?
-            else {
+            let Some(entry) = decoder.next(block_data, budget, "point decoder key")? else {
                 return Ok((entries_decoded, false));
             };
             entries_decoded += 1;

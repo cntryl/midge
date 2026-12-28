@@ -13,7 +13,7 @@ use crate::sst::cache::{BlockCache, CacheFill};
 use crate::sst::index::tuner::IndexKind;
 use crate::sst::read_memory::ReadMemory;
 use crate::sst::trie::TrieReader;
-use crate::sst::types::{BlockHandle, Footer, SST_FORMAT_V5};
+use crate::sst::types::{BlockHandle, Footer};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{File, Fs, FsError, FsPath, OpenMode, OpenOptions};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
@@ -43,10 +43,7 @@ pub fn validate_data_block(data: &[u8]) -> MidgeResult<()> {
     let layout = crate::sst::data_block::DataBlockLayout::parse(data)?;
     let block = Bytes::copy_from_slice(data);
     let mut decoder = BlockEntryDecoder::default();
-    while decoder
-        .next(&block, SST_FORMAT_V5, None, "fuzz data key")?
-        .is_some()
-    {}
+    while decoder.next(&block, None, "fuzz data key")?.is_some() {}
     for key in [
         b"".as_slice(),
         &data[..data.len().min(32)],
@@ -57,7 +54,6 @@ pub fn validate_data_block(data: &[u8]) -> MidgeResult<()> {
     for reverse in [false, true] {
         let mut cursor = BlockEntryCursor::new(
             block.clone(),
-            SST_FORMAT_V5,
             reverse,
             None,
             state::ScanIntervalScratch::default(),
@@ -130,7 +126,6 @@ pub struct SstFileIo {
     /// Immutable index publication. The common lookup path loads this
     /// atomically without taking a reader-wide mutex.
     index_entries: ArcSwapOption<IndexLease>,
-    format_version: u32,
     index_kind: IndexKind,
     smallest_key: Option<Vec<u8>>,
     largest_key: Option<Vec<u8>>,
@@ -167,7 +162,6 @@ pub struct DecoderFixtureBlocks {
 struct BlockEntryCursor {
     encoded: Bytes,
     data_budget: Option<ReadMemory>,
-    format_version: u32,
     block: Option<state::DecodedScanBlock>,
     /// Entries handed out so far, counted from the walk's starting end.
     taken: usize,
@@ -180,7 +174,6 @@ struct BlockEntryCursor {
 impl BlockEntryCursor {
     fn new(
         encoded: Bytes,
-        format_version: u32,
         reverse: bool,
         data_budget: Option<ReadMemory>,
         mut scratch: state::ScanIntervalScratch,
@@ -189,7 +182,6 @@ impl BlockEntryCursor {
         Ok(Self {
             encoded,
             data_budget,
-            format_version,
             block: None,
             taken: 0,
             reverse,
@@ -221,7 +213,6 @@ impl BlockEntryCursor {
             }
             self.block = Some(SstFileIo::decode_scan_interval(
                 &self.encoded,
-                self.format_version,
                 self.next_interval,
                 self.data_budget.as_ref(),
                 &mut self.scratch,
@@ -255,7 +246,6 @@ pub(crate) fn visit_point_page(
 ) -> MidgeResult<bool> {
     let mut cursor = BlockEntryCursor::new(
         bytes,
-        SST_FORMAT_V5,
         reverse,
         Some(memory),
         state::ScanIntervalScratch::default(),
@@ -370,7 +360,6 @@ impl BlockEntryDecoder {
     fn next<'a>(
         &mut self,
         block: &'a Bytes,
-        format_version: u32,
         budget: Option<&ReadMemory>,
         resource: &'static str,
     ) -> MidgeResult<Option<crate::sst::encoding::EntryView<'a>>> {
@@ -405,11 +394,7 @@ impl BlockEntryDecoder {
         } else if self.entries_in_interval == crate::sst::data_block::RESTART_INTERVAL {
             return Err(MidgeError::Corruption("missing SST restart entry".into()));
         }
-        let (entry, next_offset) = crate::sst::encoding::decode_with_format(
-            &block[..data_end],
-            self.offset,
-            format_version,
-        )?;
+        let (entry, next_offset) = crate::sst::encoding::decode(&block[..data_end], self.offset)?;
         if let Some(continued) = restart {
             if entry.shared_len != 0
                 || (!self.skip_initial_continuation
@@ -668,12 +653,7 @@ impl SstRawVersionScan {
             let block = self.block.as_ref().expect("raw cursor loaded a block");
             let entry = self
                 .decoder
-                .next(
-                    block,
-                    self.reader.format_version,
-                    self.budget.as_ref(),
-                    "raw cursor decoder key",
-                )?
+                .next(block, self.budget.as_ref(), "raw cursor decoder key")?
                 .ok_or_else(|| MidgeError::Corruption("raw cursor lost its block entry".into()))?;
             let key_len = self.decoder.key().len();
             let value_len = entry.value.map_or(0, <[u8]>::len);
@@ -881,7 +861,6 @@ impl SstStateScan {
         )?;
         self.block_entries = Some(BlockEntryCursor::new(
             block,
-            self.reader.format_version,
             self.reverse,
             self.reader.data_budget.clone(),
             scratch,
@@ -1052,7 +1031,6 @@ impl SstFileIo {
                 crate::sst::read_path_metrics::DetachedSstReadObserver::default(),
             ),
             index_entries: ArcSwapOption::empty(),
-            format_version: SST_FORMAT_V5,
             index_kind: IndexKind::Sparse,
             smallest_key: None,
             largest_key: None,
@@ -1108,7 +1086,7 @@ impl SstFileIo {
             )
         })?;
         let range_tombstones = self.read_block(&range_handle)?;
-        if self.decode_scan_block(&data)?.len() == 0 {
+        if Self::decode_scan_block(&data)?.len() == 0 {
             return Err(cntryl_midge_core::common::MidgeError::Internal(
                 "SST decoder fixture data block is empty".to_string(),
             ));

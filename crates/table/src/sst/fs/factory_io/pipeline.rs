@@ -529,11 +529,11 @@ impl FsSstWriter {
     pub(super) fn prepare_pending_entry<'a>(
         previous_key: &[u8],
         entry: &'a PendingEntry,
-    ) -> MidgeResult<crate::sst::encoding::PreparedV5Entry<'a>> {
+    ) -> MidgeResult<crate::sst::encoding::PreparedEntry<'a>> {
         let entry_type = Self::writable_entry_type(entry.op_type)?;
         let shared_len = Self::shared_prefix_len(previous_key, &entry.key);
         let key_delta = &entry.key[shared_len as usize..];
-        crate::sst::encoding::prepare_v5(
+        crate::sst::encoding::prepare_entry(
             key_delta,
             shared_len,
             entry.value.as_deref(),

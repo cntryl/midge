@@ -108,11 +108,11 @@ fn should_reject_an_entry_that_crosses_a_restart_offset() -> MidgeResult<()> {
     // Act
     for sequence in 1..16 {
         let entry = decoder
-            .next(&block, SST_FORMAT_V5, None, "test decoder key")?
+            .next(&block, None, "test decoder key")?
             .expect("entry before the malformed restart");
         assert_eq!(entry.sequence, sequence);
     }
-    let result = decoder.next(&block, SST_FORMAT_V5, None, "test decoder key");
+    let result = decoder.next(&block, None, "test decoder key");
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
@@ -250,7 +250,7 @@ fn should_reject_invalid_restart_directories_before_entry_decoding() -> MidgeRes
     // Act: full decoding visits and validates every boundary.
     for bytes in malformed {
         // Assert: a malformed directory cannot produce decoded rows.
-        assert!(reader.decode_scan_block(&Bytes::from(bytes)).is_err());
+        assert!(SstFileIo::decode_scan_block(&Bytes::from(bytes)).is_err());
     }
     Ok(())
 }
