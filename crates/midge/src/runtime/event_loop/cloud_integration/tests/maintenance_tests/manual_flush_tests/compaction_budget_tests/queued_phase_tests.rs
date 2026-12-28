@@ -120,6 +120,72 @@ fn receive_live_success(
     completion
 }
 
+#[test]
+fn should_ignore_an_old_output_receipt_when_the_same_phase_has_been_resubmitted() -> MidgeResult<()>
+{
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange: DDL prevents accepting the first real output proof.
+        let mut fixture = BudgetFixture::new()?;
+        let (started, response) = fixture.start_manual();
+        fixture.complete_actual_compute();
+        let phase = CompactionPublishPhase::OutputDurable;
+        let original = receive_live_success(&mut fixture, phase, started);
+        let duplicate = CompactionPublishCompletion {
+            token: original.token.clone(),
+            phase,
+            result: Ok(()),
+        };
+        fixture.el.authority.fencing.ddl_authority_ambiguous = true;
+        CompactionCoordinator::handle_publication_completion(&mut fixture.el, original);
+        fixture.el.authority.fencing.ddl_authority_ambiguous = false;
+        fixture.retry_phase_in(Duration::ZERO);
+        CompactionCoordinator::retry_pending_publication(&mut fixture.el);
+        crate::runtime::event_loop::tests::admit_deferred_publication(&mut fixture.el);
+        let current = receive_live_success(&mut fixture, phase, started);
+        let inputs = input_names(&fixture);
+        let before = fixture
+            .el
+            .actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .unwrap()
+            .budget_snapshot()
+            .usage;
+
+        // Act: deliver the first successful proof again ahead of its replacement.
+        CompactionCoordinator::handle_publication_completion(&mut fixture.el, duplicate);
+
+        // Assert: only the replacement may select the outputs or release the inputs.
+        assert!(inputs
+            .iter()
+            .all(|name| fixture.el.state.manifest_has_file(name)));
+        assert!(fixture.el.actors.compaction_publish_actor.is_inflight());
+        let after = fixture
+            .el
+            .actors
+            .cloud_coordinator
+            .hybrid_storage
+            .as_ref()
+            .unwrap()
+            .budget_snapshot()
+            .usage;
+        assert_eq!(before.reservations, after.reservations);
+        assert_eq!(
+            before.compaction_staging_reserved_bytes,
+            after.compaction_staging_reserved_bytes
+        );
+        CompactionCoordinator::handle_publication_completion(&mut fixture.el, current);
+        let evidence = capture_queued_evidence(&mut fixture, &response, Vec::new())?;
+        assert!(evidence.no_phase && !evidence.has_intent);
+        assert_eq!(evidence.reservations, 0);
+        assert_eq!(evidence.staging_reserved, 0);
+        assert_eq!(names(&evidence.committed?.files), evidence.local_files);
+        assert_one_exact_fixture_row(evidence.rows);
+        Ok(())
+    })
+}
+
 fn delayed_success_case(phase: CompactionPublishPhase) -> MidgeResult<QueuedEvidence> {
     cntryl_midge_core::failpoints::with_read_gate(|| delayed_success_case_inner(phase))
 }
