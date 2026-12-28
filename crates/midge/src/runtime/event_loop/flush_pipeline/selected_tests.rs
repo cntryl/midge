@@ -108,8 +108,7 @@ fn should_replace_replayed_rows_with_a_verified_table_when_flushing_after_takeov
 }
 
 #[test]
-fn should_fence_and_keep_the_frozen_rows_when_installing_a_committed_flush_fails() -> MidgeResult<()>
-{
+fn should_fence_the_frozen_rows_when_installing_a_committed_flush_fails() -> MidgeResult<()> {
     // Arrange
     let device = CrashDevice::new();
     let memory = ResourceBudget::new(8 * 1024 * 1024);

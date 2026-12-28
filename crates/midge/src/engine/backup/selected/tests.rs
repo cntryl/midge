@@ -131,7 +131,7 @@ fn should_verify_flushed_v6_pages_at_the_same_cut_as_offline_inspection() -> Mid
 }
 
 #[test]
-fn should_reject_a_foreign_root_and_release_the_online_barrier() -> MidgeResult<()> {
+fn should_release_the_online_barrier_when_rejecting_a_foreign_root() -> MidgeResult<()> {
     // Arrange
     let source = tempfile::tempdir()?;
     let fs = crate::engine::startup::existing_host_root(source.path())?;
@@ -185,7 +185,7 @@ fn should_report_damaged_selected_wal_online_without_repair() -> MidgeResult<()>
 }
 
 #[test]
-fn should_refuse_an_expired_inspection_and_a_superseded_cut() -> MidgeResult<()> {
+fn should_refuse_inspection_when_the_deadline_has_expired() -> MidgeResult<()> {
     // Arrange
     let source = tempfile::tempdir()?;
     let fs = crate::engine::startup::existing_host_root(source.path())?;
@@ -201,6 +201,25 @@ fn should_refuse_an_expired_inspection_and_a_superseded_cut() -> MidgeResult<()>
         &memory,
         OperationDeadline::from_budget(std::time::Duration::ZERO),
     );
+
+    // Assert
+    assert!(matches!(expired, Err(MidgeError::Timeout(_))));
+    Ok(())
+}
+
+#[test]
+fn should_refuse_inspection_when_a_write_has_superseded_the_cut() -> MidgeResult<()> {
+    // Arrange
+    let source = tempfile::tempdir()?;
+    let fs = crate::engine::startup::existing_host_root(source.path())?;
+    let (_runtime, handle) = reopened(source.path(), &fs)?;
+    let mut barrier =
+        VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let selection = barrier.take_local_backup().unwrap();
+    barrier.release()?;
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+
+    // Act
     write(&handle, b"after", DurabilityPolicy::Strict)?;
     let stale = selection.inspect(
         &memory,
@@ -208,7 +227,6 @@ fn should_refuse_an_expired_inspection_and_a_superseded_cut() -> MidgeResult<()>
     );
 
     // Assert
-    assert!(matches!(expired, Err(MidgeError::Timeout(_))));
     assert!(matches!(stale, Err(MidgeError::Fenced(_))));
     Ok(())
 }

@@ -144,59 +144,56 @@ fn should_charge_the_pending_family_view_until_the_direct_cache_adopts_it() {
     assert_eq!(rows, [(family, 2)]);
 }
 
-fn check_lost_drop_reply(queued: bool, fate: Fate) {
-    // Arrange
-    let cloud = SimulatedObjectStore::eager();
-    let clock = SimulatedClock::new();
-    let store = control(&cloud, &clock);
-    let deadline = OperationDeadline::unbounded();
-    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
-    let device = CrashDevice::new();
-    let family = writer.create_family("events", [8; 16], &deadline).unwrap();
-    let mut direct = Some(writer.start_cache(Arc::new(device.fs()), [9; 16]).unwrap());
-    let worker = queued.then(|| {
-        direct
-            .take()
-            .unwrap()
-            .into_writer(ResourceBudget::new(1024 * 1024))
-            .unwrap()
-    });
-    let before = device.files();
-    cloud.set_schedule(control_fault(fate));
-
-    // Act
-    let retirement = writer.drop_family(family, [10; 16], &deadline);
-    let write = if let Some(worker) = &worker {
-        append_family(worker.as_ref(), family, 1)
-    } else {
-        let mut txn = batch(1, 1);
-        txn.family = family;
-        let mut record = row(2);
-        record.cf_id = family;
-        direct.as_mut().unwrap().append(txn, [Ok([record])])
-    };
-    cloud.set_schedule(Schedule::Eager);
-    let applied = cloud.land_late_effects();
-    let root = store.read(&deadline).unwrap();
-
-    // Assert
-    if fate == Fate::Late {
-        assert!(matches!(retirement, Err(MidgeError::OutcomeUnknown(_))));
-        assert!(matches!(write, Err(MidgeError::Fenced(_))));
-        assert_eq!(applied, 1);
-    } else {
-        retirement.unwrap();
-        assert!(matches!(write, Err(MidgeError::Corruption(_))));
-        assert_eq!(applied, 0);
-    }
-    assert_eq!(device.files(), before);
-    assert_eq!(root.manifest.id, [10; 16]);
-}
-
 #[test]
 fn should_refuse_old_family_writes_when_a_drop_reply_is_lost() {
     for queued in [false, true] {
-        check_lost_drop_reply(queued, Fate::Late);
-        check_lost_drop_reply(queued, Fate::FailAfter(Failure::Timeout));
+        for fate in [Fate::Late, Fate::FailAfter(Failure::Timeout)] {
+            // Arrange
+            let cloud = SimulatedObjectStore::eager();
+            let clock = SimulatedClock::new();
+            let store = control(&cloud, &clock);
+            let deadline = OperationDeadline::unbounded();
+            let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+            let device = CrashDevice::new();
+            let family = writer.create_family("events", [8; 16], &deadline).unwrap();
+            let mut direct = Some(writer.start_cache(Arc::new(device.fs()), [9; 16]).unwrap());
+            let worker = queued.then(|| {
+                direct
+                    .take()
+                    .unwrap()
+                    .into_writer(ResourceBudget::new(1024 * 1024))
+                    .unwrap()
+            });
+            let before = device.files();
+            cloud.set_schedule(control_fault(fate));
+
+            // Act
+            let retirement = writer.drop_family(family, [10; 16], &deadline);
+            let write = if let Some(worker) = &worker {
+                append_family(worker.as_ref(), family, 1)
+            } else {
+                let mut txn = batch(1, 1);
+                txn.family = family;
+                let mut record = row(2);
+                record.cf_id = family;
+                direct.as_mut().unwrap().append(txn, [Ok([record])])
+            };
+            cloud.set_schedule(Schedule::Eager);
+            let applied = cloud.land_late_effects();
+            let root = store.read(&deadline).unwrap();
+
+            // Assert
+            if fate == Fate::Late {
+                assert!(matches!(retirement, Err(MidgeError::OutcomeUnknown(_))));
+                assert!(matches!(write, Err(MidgeError::Fenced(_))));
+                assert_eq!(applied, 1);
+            } else {
+                retirement.unwrap();
+                assert!(matches!(write, Err(MidgeError::Corruption(_))));
+                assert_eq!(applied, 0);
+            }
+            assert_eq!(device.files(), before);
+            assert_eq!(root.manifest.id, [10; 16]);
+        }
     }
 }

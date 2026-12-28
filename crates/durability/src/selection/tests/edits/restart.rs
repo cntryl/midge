@@ -18,7 +18,7 @@ fn lose_writer(device: &CrashDevice, writer: local::Journal) -> Root {
 }
 
 #[test]
-fn should_restore_unlogged_rows_and_only_replay_the_suffix_after_a_prepared_flush() {
+fn should_recover_the_exact_history_when_reopening_a_prepared_flush() {
     // Arrange
     let device = CrashDevice::new();
     let memory = ResourceBudget::new(2 * 1024 * 1024);
@@ -128,7 +128,7 @@ fn should_retire_but_retain_the_inputs_when_reopening_a_prepared_compaction() {
 }
 
 #[test]
-fn should_keep_the_pending_flush_and_burn_ids_when_recovery_publication_fails() {
+fn should_preserve_a_retryable_flush_when_recovery_publication_fails() {
     // Arrange
     let device = CrashDevice::new();
     let memory = ResourceBudget::new(2 * 1024 * 1024);
