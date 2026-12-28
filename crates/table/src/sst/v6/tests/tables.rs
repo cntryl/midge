@@ -200,6 +200,33 @@ fn should_stream_raw_versions_in_both_directions_when_a_scan_crosses_partitions(
 }
 
 #[test]
+fn should_reuse_verified_pages_until_eviction_when_read_memory_is_bounded() {
+    // Arrange
+    let object = table((0..4096_u32).map(|i| point(&i.to_be_bytes(), 4, 42)), &[]);
+    let pool = ResourceBudget::new(224 * 1024);
+    let reader = Reader::open(&object, [1; 16], 4, pool.clone().into()).unwrap();
+    let key = 12_u32.to_be_bytes();
+    let value = reader.get(&key, 4, 0).unwrap();
+    let first = object.requests.load(Ordering::Relaxed);
+
+    // Act
+    assert_eq!(reader.get(&key, 4, 0).unwrap(), value);
+    let second = object.requests.load(Ordering::Relaxed);
+    for i in (0..4096_u32).step_by(47) {
+        assert_eq!(reader.get(&i.to_be_bytes(), 4, 0).unwrap(), value);
+    }
+    let before = object.requests.load(Ordering::Relaxed);
+    let reloaded = reader.get(&key, 4, 0).unwrap();
+
+    // Assert
+    assert_eq!(first, second, "reloaded a hot partition or page");
+    assert!(object.requests.load(Ordering::Relaxed) > before);
+    assert_eq!(reloaded, value);
+    drop((reader, reloaded, value));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_stop_reading_when_a_reverse_consumer_cancels() {
     // Arrange
     let object = table((0..4096_u32).map(|i| point(&i.to_be_bytes(), 4, 42)), &[]);
