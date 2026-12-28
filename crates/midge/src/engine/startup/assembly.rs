@@ -117,7 +117,7 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             memory: &memory.wal,
             timeout: scope.map_or(timeout, |scope| scope.clamp(timeout)),
         };
-        let state = RuntimeState::try_from((startup, journal, recovered))?;
+        let state = RuntimeState::from_local_journal(startup, journal, recovered, Some(&memory))?;
         if state.writer_epoch != startup_lease.writer_epoch {
             return Err(MidgeError::Fenced(
                 "local lease and WAL epochs differ".into(),

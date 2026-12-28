@@ -4,7 +4,9 @@ use super::{
     recovery::RecoveredStartup, Arc, ColumnFamilyState, HashMap, LocalStartup, MidgeError,
     MidgeResult, RuntimePersistence, RuntimeState, WalRecoveryState, WalState,
 };
+use crate::runtime::memory::EngineMemory;
 use crate::runtime::wal_history::WalHistory;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::{local, RecoveredWal};
 use cntryl_midge_durability::RecoveryPolicy;
 
@@ -19,15 +21,16 @@ impl TryFrom<LocalStartup<'_>> for RuntimeState {
             startup.memory,
             startup.timeout,
         )?;
-        Self::try_from((startup, journal, replay))
+        Self::from_local_journal(startup, journal, replay, None)
     }
 }
 
-impl TryFrom<(LocalStartup<'_>, local::Journal, RecoveredWal)> for RuntimeState {
-    type Error = MidgeError;
-
-    fn try_from(
-        (startup, journal, replay): (LocalStartup<'_>, local::Journal, RecoveredWal),
+impl RuntimeState {
+    pub(crate) fn from_local_journal(
+        startup: LocalStartup<'_>,
+        journal: local::Journal,
+        replay: RecoveredWal,
+        pools: Option<&EngineMemory>,
     ) -> MidgeResult<Self> {
         let LocalStartup {
             db_path,
@@ -56,9 +59,19 @@ impl TryFrom<(LocalStartup<'_>, local::Journal, RecoveredWal)> for RuntimeState 
         )?;
         state.wal = wal;
         state.writer_epoch = epoch;
-        let budget = state.wal.local_memory()?.clone();
+        state.memory = pools.cloned();
+        let budget = state.local_view_budget()?;
         state.install_local_views(selected, &budget)?;
         Ok(state)
+    }
+
+    /// Metadata shared by the whole runtime uses foreground space. Only
+    /// standalone journal fixtures have a single pool for all operations.
+    pub(crate) fn local_view_budget(&self) -> MidgeResult<ResourceBudget> {
+        match &self.memory {
+            Some(pools) => Ok(pools.foreground.clone()),
+            None => self.wal.local_memory().cloned(),
+        }
     }
 }
 

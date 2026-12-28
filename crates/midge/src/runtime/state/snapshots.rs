@@ -160,7 +160,14 @@ impl RuntimeState {
             }
             let view = match previous.and_then(|views| views.reusable(&selection, family)) {
                 Some(view) => view,
-                None => SelectedTables::open(self.fs.as_ref(), catalog, family, 0, budget)?,
+                None => SelectedTables::open(
+                    self.fs.as_ref(),
+                    catalog,
+                    family,
+                    0,
+                    budget,
+                    self.memory.as_ref(),
+                )?,
             };
             for file in view.files() {
                 let extra = file

@@ -95,7 +95,7 @@ fn reflect(
             "local DDL receipt no longer selected".into(),
         ));
     }
-    let memory = state.wal.local_memory()?.clone();
+    let memory = state.local_view_budget()?;
     state.install_local_change(selection, &memory, Some(edit))?;
     apply_family_visibility(state, edit);
     Ok(())

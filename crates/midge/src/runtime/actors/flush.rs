@@ -700,7 +700,7 @@ impl FlushActor {
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
         match task {
-            FlushWorkerTask::Local(task) => task.run(finished, completion_tx),
+            FlushWorkerTask::Local(task) => task.run(finished, completion_tx, budget),
             FlushWorkerTask::Build(mut task) => {
                 let started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

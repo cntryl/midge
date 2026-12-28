@@ -22,7 +22,6 @@ pub(crate) struct LocalFlushTask {
     pub identity: FlushIdentity,
     pub memtable: Arc<SkipListMemtable>,
     pub catalog: CatalogHandle,
-    pub memory: ResourceBudget,
     pub installed: Arc<LocalSelection>,
     pub page_bytes: usize,
     pub compression: CompressionPolicy,
@@ -49,15 +48,21 @@ impl Submission {
         Ok(Self { task, fs, deadline })
     }
 
-    pub(super) fn run(self, finished: &AtomicBool, output: &Sender<FlushWorkerResult>) {
+    pub(super) fn run(
+        self,
+        finished: &AtomicBool,
+        output: &Sender<FlushWorkerResult>,
+        budget: &ResourceBudget,
+    ) {
         let identity = self.task.identity;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute()))
-            .unwrap_or_else(|panic| {
-                tracing::error!(?panic, "local flush worker panicked");
-                Err(MidgeError::OutcomeUnknown(
-                    "interrupted local flush publication".into(),
-                ))
-            });
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(budget)))
+                .unwrap_or_else(|panic| {
+                    tracing::error!(?panic, "local flush worker panicked");
+                    Err(MidgeError::OutcomeUnknown(
+                        "interrupted local flush publication".into(),
+                    ))
+                });
         drop(self);
         finished.store(true, Ordering::Release);
         let _ = output.send(FlushWorkerResult::Local(Box::new(LocalFlushCompletion {
@@ -84,7 +89,7 @@ impl Submission {
         Ok(current)
     }
 
-    fn execute(&self) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
+    fn execute(&self, budget: &ResourceBudget) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
         let task = &self.task;
         let current = self.selected()?;
         let expected = task.installed.root();
@@ -105,7 +110,7 @@ impl Submission {
             task.page_bytes,
             task.compression.clone(),
         )?;
-        let table = factory.flush(&task.memtable, through, &task.memory)?.id();
+        let table = factory.flush(&task.memtable, through, budget)?.id();
         let intent = *uuid::Uuid::new_v4().as_bytes();
         let edit = CatalogEdit::PrepareFlush {
             table,

@@ -42,6 +42,7 @@ impl SelectedTables {
         family: u32,
         replayed_through: u64,
         budget: &ResourceBudget,
+        pools: Option<&crate::runtime::memory::EngineMemory>,
     ) -> MidgeResult<Arc<SstReadView>> {
         let mut through = replayed_through.max(catalog.family_frontier(family)?);
         let tables = || {
@@ -62,11 +63,12 @@ impl SelectedTables {
         let mut index = budget.reserve(bytes, "selected SST index")?;
         let readers = Arc::new(cache::Readers::new(count));
         let idle: Arc<dyn IdleReadMemory> = readers.clone();
+        let reads = pools.map_or(budget, |pools| &pools.reads);
         let memory = ReadMemory::new(
             ReadShare::Metadata,
-            budget.clone(),
-            budget.clone(),
-            None,
+            reads.clone(),
+            reads.clone(),
+            pools.map(|pools| pools.read_overflow.clone()),
             Arc::downgrade(&idle),
         );
         let mut files = Vec::with_capacity(count);
@@ -82,7 +84,8 @@ impl SelectedTables {
                 .saturating_add(properties.upper.len())
                 .saturating_add(name.capacity())
                 .saturating_add(name.len().saturating_mul(2));
-            index.merge(memory.reserve(bytes, "selected SST bounds")?)?;
+            // Index entries live with the view, independent of evictable reader pages.
+            index.resize(index.bytes().saturating_add(bytes), "selected SST bounds")?;
             through = through.max(properties.max_sequence);
             files.push(FileMeta {
                 name: name.clone(),
@@ -123,7 +126,14 @@ impl ReadSnapshot {
         budget: &ResourceBudget,
     ) -> MidgeResult<Self> {
         catalog.validate_root(&recovered.root)?;
-        let view = SelectedTables::open(fs.as_ref(), catalog, family, recovered.through, budget)?;
+        let view = SelectedTables::open(
+            fs.as_ref(),
+            catalog,
+            family,
+            recovered.through,
+            budget,
+            None,
+        )?;
         let memtable = recovered
             .memtables
             .get(&family)

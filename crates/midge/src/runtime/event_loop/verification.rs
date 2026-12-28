@@ -225,7 +225,7 @@ impl EventLoop {
             let capture = crate::runtime::protocol::LocalCapture {
                 catalog: state.wal.local_catalog()?.clone(),
                 prefix,
-                memory: state.wal.local_memory()?.clone(),
+                memory: state.local_view_budget()?,
             };
             // The allocator skips unused reservations on restart. Its high
             // water mark can exceed every commit in the selected history.

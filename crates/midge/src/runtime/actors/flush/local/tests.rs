@@ -16,7 +16,7 @@ fn should_retain_the_selected_cut_when_the_flush_worker_has_no_build_memory() ->
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let memory = ResourceBudget::new(4 * 1024 * 1024);
     let (journal, _) = local::open(fs.clone(), [1; 16], &memory, TIMEOUT)?;
-    let (_writer, catalog) = journal.into_writer_with_catalog(memory.clone())?;
+    let (_writer, catalog) = journal.into_writer_with_catalog(memory)?;
     let installed = Arc::new(catalog.selected(TIMEOUT)?);
     let before = installed.root().clone();
     let identity = FlushIdentity {
@@ -36,7 +36,6 @@ fn should_retain_the_selected_cut_when_the_flush_worker_has_no_build_memory() ->
         identity,
         memtable,
         catalog: catalog.clone(),
-        memory,
         installed,
         page_bytes: 4096,
         compression: CompressionPolicy::None,
@@ -66,7 +65,7 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let memory = ResourceBudget::new(4 * 1024 * 1024);
     let (journal, replay) = local::open(fs.clone(), [1; 16], &memory, TIMEOUT)?;
-    let (writer, catalog) = journal.into_writer_with_catalog(memory.clone())?;
+    let (writer, catalog) = journal.into_writer_with_catalog(memory)?;
     let installed = Arc::new(catalog.selected(TIMEOUT)?);
     let identity = FlushIdentity {
         flush_id: 1,
@@ -91,7 +90,6 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
         identity,
         memtable,
         catalog,
-        memory,
         installed,
         page_bytes: 4096,
         compression: CompressionPolicy::None,

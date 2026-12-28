@@ -30,7 +30,6 @@ impl EventLoop {
             identity,
             memtable: flush.memtable.clone(),
             catalog: self.state.wal.local_catalog()?.clone(),
-            memory: self.state.wal.local_memory()?.clone(),
             installed: Arc::clone(self.state.local_selection()?),
             page_bytes: 32 * 1024,
             compression: self.pipeline.compression.clone(),
@@ -68,7 +67,7 @@ impl EventLoop {
             .ok_or_else(|| MidgeError::Fenced("unselected flush output".into()))?
             .1
             .length();
-        let budget = self.state.wal.local_memory()?.clone();
+        let budget = self.state.local_view_budget()?;
         self.state.install_local_views(selected, &budget)?;
         self.settle_installed_flush(identity, &output.name(), bytes, None, false);
         Ok(())

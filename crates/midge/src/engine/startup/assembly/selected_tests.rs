@@ -362,3 +362,45 @@ fn should_require_a_flush_for_unlogged_rows_when_a_later_sync_advances_the_wal()
     reopened.shutdown(TIMEOUT)?;
     verify_layout(&source)
 }
+
+#[test]
+fn should_account_for_selected_readers_when_flushing_under_a_shared_limit() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let limit = 8 * 1024 * 1024;
+    let options = OpenOptions::local(directory.path())
+        .memory_budget(crate::MemoryBudget::Bytes(limit))
+        .background_compaction(false)
+        .build()?;
+    let mut engine = open(&options)?;
+    let family = engine.get_column_family("default").unwrap();
+    commit(&engine, b"value")?;
+
+    // Act
+    engine.flush_cf(&family)?;
+    let flushed = engine
+        .metrics()
+        .get_runtime_metrics()?
+        .memory_budget
+        .unwrap();
+    engine.shutdown(TIMEOUT)?;
+    let mut reopened = open(&options)?;
+    let reader = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+    let row = reader.get(b"key")?;
+    let restored = reopened
+        .metrics()
+        .get_runtime_metrics()?
+        .memory_budget
+        .unwrap();
+
+    // Assert
+    assert_eq!(row.as_deref(), Some(b"value".as_slice()));
+    for snapshot in [flushed, restored] {
+        assert!(snapshot.read_bytes > 0, "{snapshot:?}");
+        assert_eq!(snapshot.flush_bytes, 0);
+        assert_eq!(snapshot.limit_bytes, limit);
+        assert!(snapshot.peak_bytes <= limit);
+    }
+    drop(reader);
+    reopened.shutdown(TIMEOUT)
+}
