@@ -1369,6 +1369,29 @@ mod compatibility_fixtures {
     }
 
     #[test]
+    fn should_refuse_a_torn_simulated_cloud_claim_before_any_startup_write() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = root.join("cloud_store");
+        fs::create_dir(&store).unwrap();
+        let claim = store.join("NAMESPACE");
+        fs::write(&claim, b"partial").unwrap();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "fixture")
+            .build()
+            .unwrap();
+
+        // Act
+        let result = Engine::open(options);
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(store).unwrap().count(), 1);
+        assert_eq!(fs::read(claim).unwrap(), b"partial");
+    }
+
+    #[test]
     fn should_reject_incompatible_roots_before_any_writer_effect() {
         use cntryl_midge::__internal::simulation::CrashDevice;
         use std::collections::BTreeMap;

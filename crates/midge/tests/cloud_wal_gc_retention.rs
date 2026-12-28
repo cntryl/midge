@@ -218,6 +218,10 @@ fn should_reject_unsupported_layout_when_opening_historical_pre_fix_gc_history()
     );
     let original = catalog(root, false);
     assert_eq!(original.entries().len(), 4);
+    let lease_path = root.join("cloud_store/midge_primary_lease.json");
+    let lease = std::fs::read(&lease_path).unwrap();
+    let entries = std::fs::read_dir(root).unwrap().count();
+
     // Act
     let Err(error) = Engine::open(options(root)) else {
         panic!("historical layout must not be silently migrated");
@@ -225,10 +229,11 @@ fn should_reject_unsupported_layout_when_opening_historical_pre_fix_gc_history()
 
     // Assert
     assert!(
-        matches!(error, cntryl_midge::MidgeError::LeaseIndeterminate(message)
-            if message.contains("legacy cloud lease layout is unsupported")
-                && message.contains("FORMAT 9"))
+        matches!(error, cntryl_midge::MidgeError::CompatibilityError(message)
+            if message.contains("unsupported on-disk format version 8"))
     );
+    assert_eq!(std::fs::read(&lease_path).unwrap(), lease);
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), entries);
     assert_eq!(catalog(root, false).entries(), original.entries());
 }
 
