@@ -13,7 +13,9 @@ use cntryl_midge_core::types::KeyState;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod inspect;
 mod walk;
+pub use inspect::{Boundary, IndexEntry, Properties};
 
 /// One immutable handle backs the tail and all later reads. A remote caller
 /// must open this handle against the exact version selected by the manifest.
@@ -82,14 +84,13 @@ impl<'a> Reader<'a> {
             _tail_charge: charge,
         };
         reader.reads.index_bytes.store(extent, Ordering::Relaxed);
-        let properties = reader.frame(footer.properties, Kind::Properties, None)?;
-        reader.validate_properties(&properties, family)?;
+        reader.properties()?;
         Ok(reader)
     }
 
-    fn validate_properties(&self, page: &Page, family: u32) -> MidgeResult<()> {
+    fn parse_properties(&self, page: &Page) -> MidgeResult<Properties> {
         let mut bytes = page.data();
-        if bytes.len() < 49 || bytes.get_u32_le() != family {
+        if bytes.len() < 49 || bytes.get_u32_le() != self.family {
             return Err(invalid("properties or column family"));
         }
         let pages = bytes.get_u32_le();
@@ -115,7 +116,19 @@ impl<'a> Reader<'a> {
         if low > high || pos != bytes.len() {
             return Err(invalid("property bounds"));
         }
-        Ok(())
+        Ok(Properties {
+            table: self.footer.table,
+            family: self.family,
+            file_bytes: self.footer.length,
+            data_pages: pages,
+            points,
+            ranges,
+            min_sequence: min,
+            max_sequence: max,
+            earliest_expiry: (present == 1).then_some(expiry),
+            lower: page.data.slice_ref(low),
+            upper: page.data.slice_ref(high),
+        })
     }
 
     fn frame(
