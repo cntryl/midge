@@ -1098,6 +1098,74 @@ fn selected_journal(
 }
 
 #[test]
+fn should_publish_the_strict_group_through_the_journal_worker_once() -> MidgeResult<()> {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_durability::selection::local;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let device = CrashDevice::new();
+    let database = [1; 16];
+    let (journal, epoch) = selected_journal(Arc::new(device.fs()), database)?;
+    let timeout = cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Strict,
+        BatchConfig::default(),
+        epoch,
+        timeout,
+    )?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    actor.replace_writer_for_test(journal.into_writer(memory.clone())?);
+    let prepared = prepare_put_transaction(
+        &mut actor,
+        &mut state,
+        1,
+        b"key",
+        b"value",
+        DurabilityPolicy::Strict,
+    )?;
+    let expected = prepared.sequence_plan.commit_seq;
+    let before = state.wal.history.ledger_sync_counts();
+    let ticket = WalSyncTicket::for_test(1);
+
+    // Act
+    let PendingStrictIo::Append(append) =
+        actor.begin_strict_group_submission(&mut state, &[prepared], &ticket)?
+    else {
+        panic!("expected a sequenced append");
+    };
+    let mut select = crossbeam::channel::Select::new();
+    append.physical.register_receipt(&mut select);
+    select.ready_timeout(timeout).unwrap();
+    let completion = append.poll().unwrap();
+    let pending = actor.finish_sequenced_group_append(&mut state, append, &ticket, completion)?;
+    let sync = pending.physical.wait_with_timeout(timeout);
+    let receipt = actor.finish_strict_group_submission(&mut state, &pending, &ticket, sync)?;
+    actor.commit_sync_transition(&mut state, receipt, &ticket)?;
+    drop(actor);
+    device.power_loss_with(|d| d.options - 1);
+    let mut keys = vec![];
+    let root = local::replay(&device.fs(), database, |_, record| {
+        keys.push(record.key);
+        Ok(())
+    })?;
+
+    // Assert
+    assert_eq!(state.wal.frontiers.last_synced(), expected);
+    assert_eq!(
+        state.wal.history.ledger_sync_counts().file_attempts,
+        before.file_attempts
+    );
+    assert_eq!(keys, [Bytes::from_static(b"key")]);
+    assert_eq!(root.generation, 2);
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> MidgeResult<()> {
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
     use cntryl_midge_durability::selection::local;
