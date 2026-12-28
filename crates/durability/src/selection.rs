@@ -8,6 +8,7 @@ use std::io::Read;
 
 pub mod local;
 pub mod namespace;
+pub mod remote;
 mod wire;
 
 const ROOT: &str = "ROOT";

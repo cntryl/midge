@@ -77,8 +77,11 @@ fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
         Err(MidgeError::Fenced(_))
     ));
     next_owner.renew(&deadline).unwrap();
+    let mut successor = next_owner.proposal([6; 16]).unwrap();
+    successor.sequence_limit += 10;
+    next_owner.publish(successor.clone(), &deadline).unwrap();
     next_owner.release(&deadline).unwrap();
-    assert_eq!(replacement.read(&deadline).unwrap(), root);
+    assert_eq!(replacement.read(&deadline).unwrap(), successor);
     assert!(store.object("db/midge_primary_lease.json").is_some());
 }
 
@@ -105,9 +108,36 @@ fn should_resolve_a_lost_reply_only_from_the_exact_selected_publication() {
     result.unwrap();
     assert_eq!(selected, candidate);
     store.set_schedule(Schedule::Eager);
-    assert!(current.publish(next(&root), &deadline).is_err());
+    let stale = Root {
+        active: None,
+        ..next(&root)
+    };
+    assert!(current.publish(stale, &deadline).is_err());
     current.renew(&deadline).unwrap();
     assert_eq!(writer.read(&deadline).unwrap(), candidate);
+}
+
+#[test]
+fn should_refuse_changed_selected_bytes_even_when_an_older_remote_root_survives() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let writer = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut current = writer.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let candidate = current.proposal([9; 16]).unwrap();
+    let path = format!("db/roots/{}", hex::encode(candidate.identity().unwrap()));
+    current.publish(candidate, &deadline).unwrap();
+    let mut image = store.image();
+    image.objects.get_mut(&path).unwrap()[12] ^= 1;
+    let restarted = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+
+    // Act
+    let result = control(&restarted, &clock).read(&deadline);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(restarted.image().objects, image.objects);
 }
 
 #[test]

@@ -155,6 +155,10 @@ impl Namespace {
         Ok(LocalClaim(self))
     }
 
+    pub(super) fn controls(self, database: super::Identity) -> bool {
+        self.database == database && self.roles.0 & Roles::CONTROL.0 != 0
+    }
+
     pub(super) fn matches_local(self, database: super::Identity, cache: bool) -> bool {
         self.database == database && self.roles == if cache { Roles::CACHE } else { Roles::ALL }
     }

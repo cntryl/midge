@@ -32,8 +32,7 @@
 //!   sends nothing; other processes keep their views, and the dead one's
 //!   late effects can still land (#835).
 //!
-//! Listing returns every key in one page; real providers page at about a
-//! thousand keys.
+//! Bounded listings use the last returned object key as a continuation.
 
 use crate::cloud::{CloudBackend, CloudCallback, CloudError, CloudEvent, ObjectMetadata};
 use serde::{Deserialize, Serialize};
@@ -245,6 +244,8 @@ enum Effect {
     },
     List {
         prefix: String,
+        after: Option<String>,
+        limit: usize,
     },
     RangeRead {
         key: String,
@@ -282,11 +283,19 @@ impl Effect {
                     .map(|bytes| metadata(bytes))
                     .ok_or_else(|| CloudError::NotFound(key.clone())),
             },
-            Self::List { prefix } => CloudEvent::List {
+            Self::List {
+                prefix,
+                after,
+                limit,
+            } => CloudEvent::List {
                 prefix: prefix.clone(),
                 result: Ok(objects
                     .keys()
-                    .filter(|key| key.starts_with(prefix.as_str()))
+                    .filter(|key| {
+                        key.starts_with(prefix.as_str())
+                            && after.as_ref().is_none_or(|end| *key > end)
+                    })
+                    .take(*limit)
                     .cloned()
                     .collect()),
             },
@@ -685,9 +694,12 @@ impl SimulatedObjectStore {
     }
 
     fn submit(&self, operation: Operation, key: &str, effect: Effect, callback: &CloudCallback) {
+        let _ = callback.send(self.execute(operation, key, effect));
+    }
+
+    fn execute(&self, operation: Operation, key: &str, effect: Effect) -> CloudEvent {
         if !self.alive.load(Ordering::SeqCst) {
-            let _ = callback.send(failed(effect.land(&mut Objects::new()), Failure::Transport));
-            return;
+            return failed(effect.land(&mut Objects::new()), Failure::Transport);
         }
         let mut state = self.lock();
         let stable = stable_key(key);
@@ -732,7 +744,7 @@ impl SimulatedObjectStore {
             }
         };
         drop(state);
-        let _ = callback.send(answer);
+        answer
     }
 }
 
@@ -835,12 +847,46 @@ impl crate::cloud::CloudDeleteCapability for SimulatedObjectStore {
 }
 
 impl crate::cloud::CloudListCapability for SimulatedObjectStore {
+    fn list_page(
+        &self,
+        prefix: &str,
+        page: crate::cloud::CloudListPageRequest,
+        options: crate::cloud::CloudRequestOptions,
+        callback: crate::cloud::CloudListPageCallback,
+    ) {
+        let result = (|| {
+            page.validate(prefix)?;
+            if options.timeout().is_some_and(|timeout| timeout.is_zero()) {
+                return Err(CloudError::Timeout(
+                    "simulated LIST deadline exhausted".into(),
+                ));
+            }
+            let effect = Effect::List {
+                prefix: prefix.to_owned(),
+                after: page.continuation.clone(),
+                limit: page.max_keys + 1,
+            };
+            let CloudEvent::List { result, .. } = self.execute(Operation::List, prefix, effect)
+            else {
+                unreachable!("list effect always returns a listing")
+            };
+            let mut keys = result?;
+            let more = keys.len() > page.max_keys;
+            keys.truncate(page.max_keys);
+            let next = more.then(|| keys.last().cloned()).flatten();
+            page.accept(prefix, keys, next).map(Some)
+        })();
+        let _ = callback.send(result);
+    }
+
     fn submit_list(&self, prefix: &str, callback: CloudCallback) {
         self.submit(
             Operation::List,
             prefix,
             Effect::List {
                 prefix: prefix.to_string(),
+                after: None,
+                limit: usize::MAX,
             },
             &callback,
         );

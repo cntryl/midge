@@ -1,0 +1,419 @@
+//! One conditional object fences shared publication and ownership. A staged
+//! root is inert until its exact version is selected. The coordinator owns a
+//! single writer handle and runs these blocking calls outside the event loop.
+
+use super::namespace::{Namespace, Roles};
+use super::{digest, invalid, wire, Fingerprint, Identity, Root, MAX_ROOT_BYTES};
+use cntryl_midge_core::cloud_layout::CloudObjectLayout;
+use cntryl_midge_core::common::time::{Clock, ObservedClock};
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
+use cntryl_midge_storage::StoragePrecondition;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
+const MAGIC: [u8; 8] = *b"MDGECL11";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Selected {
+    digest: Fingerprint,
+    length: u64,
+    etag: String,
+    generation: Option<String>,
+}
+
+impl Selected {
+    fn key(hash: Fingerprint) -> String {
+        format!("roots/{}", hex::encode(hash))
+    }
+
+    fn read(&self, io: &BlockingCloud<'_>, database: Identity) -> MidgeResult<Root> {
+        if self.length == 0
+            || self.length > MAX_ROOT_BYTES as u64
+            || self.etag.len() > 1024
+            || self.generation.as_ref().is_some_and(|s| s.len() > 1024)
+        {
+            return Err(invalid("remote root reference"));
+        }
+        let identity = ObjectMetadata {
+            size: self.length,
+            etag: self.etag.clone(),
+            generation: self.generation.clone(),
+        };
+        StoragePrecondition::IfMatch(identity.clone())
+            .headers()
+            .map_err(|_| invalid("missing root version"))?;
+        let bytes = io
+            .get_identity_range(&Self::key(self.digest), identity)?
+            .ok_or_else(|| invalid("selected remote root disappeared"))?;
+        if self.length != bytes.len() as u64 || self.digest != digest(&bytes) {
+            return Err(invalid("selected remote root changed"));
+        }
+        let root = Root::decode(&bytes, database)?;
+        if root.active.is_some() {
+            return Err(invalid("private WAL in shared root"));
+        }
+        Ok(root)
+    }
+
+    fn stage(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<Self> {
+        let bytes = root.encode()?;
+        let hash = digest(&bytes);
+        let key = Self::key(hash);
+        io.put_immutable_terminal(&key, &bytes)?;
+        let proof = io
+            .range_identity(&key)?
+            .ok_or_else(|| invalid("staged root disappeared"))?;
+        let selected = Self {
+            digest: hash,
+            length: proof.size,
+            etag: proof.etag,
+            generation: proof.generation,
+        };
+        if selected.read(io, root.database)? != *root {
+            return Err(invalid("staged root differs from candidate"));
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Control {
+    database: Identity,
+    revision: u64,
+    epoch: u64,
+    owner: Identity,
+    expires: u64,
+    selected: Selected,
+}
+
+impl Control {
+    fn successor(&self) -> MidgeResult<Self> {
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("control revision exhausted"))?;
+        Ok(Self {
+            revision,
+            ..self.clone()
+        })
+    }
+}
+
+pub struct ControlStore {
+    cloud: Arc<CloudStorage>,
+    database: Identity,
+    clock: ObservedClock,
+    ttl: u64,
+    skew: u64,
+}
+
+pub struct Writer<'a> {
+    store: &'a ControlStore,
+    current: Control,
+    version: ObjectMetadata,
+    selected: Root,
+    valid_until: Instant,
+    fenced: bool,
+}
+
+impl ControlStore {
+    /// # Errors
+    /// Rejects empty identities and unusable lease intervals.
+    pub fn new(
+        cloud: Arc<CloudStorage>,
+        database: Identity,
+        clock: Arc<dyn Clock>,
+        ttl: Duration,
+        skew: Duration,
+    ) -> MidgeResult<Self> {
+        let millis =
+            |d: Duration| u64::try_from(d.as_millis()).map_err(|_| invalid("lease duration"));
+        let ttl = millis(ttl)?;
+        let skew = millis(skew)?;
+        if database == [0; 16] || ttl <= skew {
+            return Err(MidgeError::InvalidArgument(
+                "invalid control identity or lease interval".into(),
+            ));
+        }
+        Ok(Self {
+            cloud,
+            database,
+            clock: ObservedClock::new(clock),
+            ttl,
+            skew,
+        })
+    }
+
+    fn expiration(&self) -> MidgeResult<u64> {
+        self.clock
+            .now_millis()
+            .checked_add(self.ttl)
+            .ok_or_else(|| invalid("lease timestamp overflow"))
+    }
+
+    fn load(&self, io: &BlockingCloud<'_>) -> MidgeResult<(Control, ObjectMetadata)> {
+        let version = io
+            .range_identity(CONTROL)?
+            .ok_or_else(|| invalid("missing control"))?;
+        if version.size == 0 || version.size > MAX_ROOT_BYTES as u64 {
+            return Err(invalid("control extent"));
+        }
+        let bytes = io
+            .get_identity_range(CONTROL, version.clone())?
+            .ok_or_else(|| invalid("control disappeared"))?;
+        let control: Control = wire::decode(MAGIC, &bytes)?;
+        if control.database != self.database
+            || control.epoch == 0
+            || control.revision == 0
+            || (control.expires == 0) != (control.owner == [0; 16])
+        {
+            return Err(invalid("control identity or epoch"));
+        }
+        Ok((control, version))
+    }
+
+    fn recover(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Control, ObjectMetadata, Root)> {
+        if !Namespace::read_cloud(&self.cloud, "", deadline)?
+            .is_some_and(|ns| ns.controls(self.database))
+        {
+            return Err(invalid("foreign control namespace"));
+        }
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        let (control, version) = self.load(&io)?;
+        let root = control.selected.read(&io, self.database)?;
+        if root.epoch > control.epoch
+            || (root.epoch == control.epoch && control.expires != 0 && root.owner != control.owner)
+        {
+            return Err(invalid("root writer exceeds selected ownership"));
+        }
+        Ok((control, version, root))
+    }
+
+    /// # Errors
+    /// Refuses missing, mismatched or unverified control and root versions.
+    pub fn read(&self, deadline: &OperationDeadline) -> MidgeResult<Root> {
+        self.recover(deadline).map(|(_, _, root)| root)
+    }
+
+    fn compare(
+        &self,
+        proposed: &Control,
+        condition: &StoragePrecondition,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<ObjectMetadata> {
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        let bytes = wire::encode(MAGIC, proposed)?;
+        let reply = io.put_with_precondition(CONTROL, bytes, condition);
+        // A failed reply may follow an applied mutation. The predecessor
+        // still being visible does not exclude a delayed request.
+        match self.load(&io) {
+            Ok((actual, version)) if actual == *proposed => Ok(version),
+            _ => Err(MidgeError::OutcomeUnknown(format!(
+                "cannot confirm control revision {} after conditional publication: {reply:?}",
+                proposed.revision
+            ))),
+        }
+    }
+
+    /// Create a fresh shared control in a dedicated namespace.
+    ///
+    /// # Errors
+    /// Refuses existing history, invalid initial roots or ambiguous writes.
+    pub fn initialize(
+        &self,
+        attempt: Identity,
+        root: Root,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Writer<'_>> {
+        root.validate()?;
+        if root.database != self.database || root.generation != 1 || root.active.is_some() {
+            return Err(invalid("initial shared root"));
+        }
+        Namespace::new(self.database, attempt, Roles::CONTROL)?.claim_cloud(
+            &self.cloud,
+            "",
+            deadline,
+        )?;
+        let selected = Selected::stage(&BlockingCloud::new(&self.cloud, deadline), &root)?;
+        let control = Control {
+            database: self.database,
+            revision: 1,
+            epoch: root.epoch,
+            owner: root.owner,
+            expires: self.expiration()?,
+            selected,
+        };
+        self.install(control, root, &StoragePrecondition::IfAbsent, deadline)
+    }
+
+    /// # Errors
+    /// Refuses live ownership, history damage, revision races and epoch overflow.
+    pub fn acquire(
+        &self,
+        owner: Identity,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Writer<'_>> {
+        let (old, version, root) = self.recover(deadline)?;
+        if owner == [0; 16] {
+            return Err(invalid("empty writer identity"));
+        }
+        if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
+            return Err(MidgeError::Busy("control lease is still live".into()));
+        }
+        let control = Control {
+            owner,
+            expires: self.expiration()?,
+            epoch: old
+                .epoch
+                .checked_add(1)
+                .ok_or(MidgeError::LeaseEpochExhausted)?,
+            ..old.successor()?
+        };
+        self.install(
+            control,
+            root,
+            &StoragePrecondition::IfMatch(version),
+            deadline,
+        )
+    }
+
+    fn install(
+        &self,
+        current: Control,
+        selected: Root,
+        condition: &StoragePrecondition,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Writer<'_>> {
+        let valid_until = self.valid_until(current.expires)?;
+        let version = self.compare(&current, condition, deadline)?;
+        let writer = Writer {
+            store: self,
+            current,
+            version,
+            selected,
+            valid_until,
+            fenced: false,
+        };
+        writer.check()?;
+        Ok(writer)
+    }
+
+    fn valid_until(&self, expires: u64) -> MidgeResult<Instant> {
+        let left = expires.saturating_sub(self.clock.now_millis());
+        Instant::now()
+            .checked_add(Duration::from_millis(left))
+            .ok_or_else(|| invalid("invalid control expiry"))
+    }
+}
+
+impl Writer<'_> {
+    /// Start from the exact selected history, including after a takeover.
+    ///
+    /// # Errors
+    /// Refuses expired ownership, exhausted generations and reused publication IDs.
+    pub fn proposal(&self, publication: Identity) -> MidgeResult<Root> {
+        self.check()?;
+        let root = Root {
+            publication,
+            epoch: self.current.epoch,
+            owner: self.current.owner,
+            generation: self
+                .selected
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("selection generation exhausted"))?,
+            predecessor: self.current.selected.digest,
+            ..self.selected.clone()
+        };
+        root.validate_after(&self.selected)?;
+        Ok(root)
+    }
+
+    fn check(&self) -> MidgeResult<()> {
+        if self.fenced
+            || self.store.clock.now_millis() >= self.current.expires
+            || Instant::now() >= self.valid_until
+        {
+            return Err(MidgeError::Fenced(
+                "cloud writer expired or unresolved".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, candidate: Control, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.check()?;
+        self.fenced = true;
+        let condition = StoragePrecondition::IfMatch(self.version.clone());
+        let version = self.store.compare(&candidate, &condition, deadline)?;
+        if candidate.expires == 0 {
+            return Ok(());
+        }
+        if self.store.clock.now_millis() >= self.current.expires
+            || Instant::now() >= self.valid_until
+        {
+            return Err(MidgeError::OutcomeUnknown(
+                "writer expired during control replacement".into(),
+            ));
+        }
+        if candidate.expires > self.current.expires {
+            self.valid_until = self.store.valid_until(candidate.expires)?;
+        }
+        self.current = candidate;
+        self.version = version;
+        self.fenced = false;
+        Ok(())
+    }
+
+    /// # Errors
+    /// A stale or unresolved renewal fences this handle.
+    pub fn renew(&mut self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.apply(
+            Control {
+                expires: self.store.expiration()?,
+                ..self.current.successor()?
+            },
+            deadline,
+        )
+    }
+
+    /// # Errors
+    /// Release preserves the selected root even if ownership is uncertain.
+    pub fn release(mut self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.apply(
+            Control {
+                expires: 0,
+                owner: [0; 16],
+                ..self.current.successor()?
+            },
+            deadline,
+        )
+    }
+
+    /// # Errors
+    /// Rejects stale edits and fences unresolved selections. Referenced stream
+    /// objects must have completed upload and verification before this call.
+    pub fn publish(&mut self, root: Root, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.check()?;
+        root.validate_after(&self.selected)?;
+        if root.owner != self.current.owner || root.epoch != self.current.epoch {
+            return Err(MidgeError::Fenced("wrong cloud writer".into()));
+        }
+        let selected = Selected::stage(&BlockingCloud::new(&self.store.cloud, deadline), &root)?;
+        self.apply(
+            Control {
+                selected,
+                ..self.current.successor()?
+            },
+            deadline,
+        )?;
+        self.selected = root;
+        Ok(())
+    }
+}

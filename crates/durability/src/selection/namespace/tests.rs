@@ -58,7 +58,7 @@ fn should_resume_only_the_original_claim_when_directory_sync_is_uncertain() {
 }
 
 #[test]
-fn should_preserve_a_torn_claim_and_refuse_reinitialization() {
+fn should_preserve_a_torn_claim_when_creation_is_retried() {
     // Arrange
     let device = CrashDevice::new();
     let fault = device.inject(Fault {

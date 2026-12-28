@@ -51,7 +51,7 @@ fn next(root: &Root) -> Root {
 }
 
 #[test]
-fn should_refuse_every_torn_or_damaged_root_and_wrong_database() {
+fn should_refuse_an_invalid_root_when_loading_a_database() {
     // Arrange
     let root = first();
     let encoded = root.encode().unwrap();
@@ -75,7 +75,7 @@ fn should_refuse_every_torn_or_damaged_root_and_wrong_database() {
 }
 
 #[test]
-fn should_reject_rebound_objects_and_regressed_reservations() {
+fn should_reject_invalid_successors_when_advancing_a_root() {
     // Arrange
     let root = first();
     let good = next(&root);
@@ -121,7 +121,7 @@ fn initialized(device: &CrashDevice) -> (local::Selector, Root) {
 }
 
 #[test]
-fn should_recover_the_selected_root_after_success_and_ignore_all_other_candidates() {
+fn should_require_the_selected_root_when_recovering_after_success() {
     // Arrange
     let device = CrashDevice::new();
     let (mut selector, first) = initialized(&device);
@@ -145,7 +145,7 @@ fn should_recover_the_selected_root_after_success_and_ignore_all_other_candidate
 }
 
 #[test]
-fn should_fence_unresolved_publication_and_recover_only_a_complete_root() {
+fn should_fence_publication_when_a_root_replacement_fails() {
     for (op, path) in [
         (FaultOp::Write, STAGED_ROOT),
         (FaultOp::Sync, STAGED_ROOT),
