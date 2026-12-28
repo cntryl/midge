@@ -12,6 +12,10 @@ impl Catalog {
         self.intents.pending.len()
     }
 
+    pub(in crate::selection) fn next_pending(&self) -> Option<Identity> {
+        self.intents.pending.keys().next().copied()
+    }
+
     pub(in crate::selection) fn retained_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
         self.selected_tables().chain(self.live.retired.values())
     }

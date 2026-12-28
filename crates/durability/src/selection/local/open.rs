@@ -17,8 +17,9 @@ fn identity() -> Identity {
 }
 
 /// Claim a new empty directory or reopen a complete local FORMAT 11 store.
-/// The returned rows belong to the verified cut preceding the fresh writer's
-/// reservation. The caller owns this lease until its workers have drained.
+/// Return the verified pre-claim rows unless prepared edits advance the
+/// catalog, in which case replay against the resulting selection. The
+/// caller owns this lease until its workers have drained.
 ///
 /// # Errors
 /// Refuses incompatible namespaces, incomplete initialization, damaged
@@ -81,12 +82,42 @@ pub fn open(
         sequence_limit,
         segment_limit,
     };
-    let mut journal = Selector::open(fs, lease.clone(), database)
+    Selector::open(fs, lease.clone(), database)
         .and_then(|selector| Journal::resume_selected(selector, restart, root))
+        .and_then(|journal| reconcile(journal, recovered, memory))
         .inspect_err(|_| {
             let _ = lease.release_if_owner(&holder, granted.epoch);
-        })?;
+        })
+}
+
+pub(super) fn reconcile(
+    mut journal: Journal,
+    recovered: RecoveredWal,
+    memory: &ResourceBudget,
+) -> MidgeResult<(Journal, RecoveredWal)> {
     journal.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
+    if journal.catalog.pending_count() == 0 {
+        return Ok((journal, recovered));
+    }
+
+    // A selected prepare has already verified its immutable outputs. A
+    // flush may be the only copy of unlogged rows. Finish each edit under
+    // the new lease, retaining inputs and the remaining intents on failure.
+    drop(recovered);
+    while let Some(intent) = journal.catalog.next_pending() {
+        journal.commit_intent(intent, identity())?;
+    }
+
+    // The old memtables can include rows covered by the new frontiers.
+    // Rebuild only the remaining suffix under the same recovery budget.
+    let selected = &journal.selector.selected;
+    let recovered =
+        super::recover_memtables(journal.selector.fs.as_ref(), selected.database, memory)?;
+    if recovered.root != *selected {
+        return Err(MidgeError::Fenced(
+            "selection changed during intent recovery".into(),
+        ));
+    }
     Ok((journal, recovered))
 }
 
