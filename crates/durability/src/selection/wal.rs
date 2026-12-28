@@ -14,20 +14,21 @@ use std::collections::BTreeMap;
 mod reader;
 mod records;
 mod writer;
+pub(super) use reader::scan;
 pub use reader::{RawRecord, SalvageReport};
 pub use writer::SegmentWriter;
 
 const MAGIC: &[u8; 8] = b"MDGEWL11";
 const HEADER: usize = 104;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Link {
     pub segment: u64,
     pub last_sequence: u64,
     pub digest: Fingerprint,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Summary {
     pub link: Link,
     pub maxima: BTreeMap<u32, u64>,
@@ -131,7 +132,10 @@ impl Header {
             || segment <= root.retired
             || segment > root.segment_limit
             || self.previous != previous
-            || previous.is_none() && (root.retired != 0 || root.wal.is_some())
+            || previous.is_none()
+                && (root.retired != 0
+                    || root.wal.is_some()
+                        && root.active.is_some_and(|prefix| prefix.segment == segment))
             || previous.is_some_and(|p| {
                 p.segment == 0
                     || p.segment >= segment
@@ -147,6 +151,7 @@ impl Header {
     }
 }
 
+#[derive(Clone)]
 struct Progress {
     last: u64,
     maxima: BTreeMap<u32, u64>,

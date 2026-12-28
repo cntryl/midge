@@ -1,0 +1,184 @@
+//! Immutable WAL history. Each rotation replaces only the bounded head page
+//! or links a new head. A reader resolves at most fourteen pages beside the
+//! manifest and intent references. Listings play no part in recovery.
+
+use super::{
+    invalid, read, segment_path, Fs, FsError, FsPath, Identity, MidgeError, MidgeResult, ReadFs,
+    Root,
+};
+use crate::selection::{
+    wal::{self, Link, Summary, Transaction},
+    wire, Kind, Prefix, Reference, MAX_CONTROL_BYTES, MAX_ROOT_BYTES,
+};
+use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::io::{stream::FileReader, Durability};
+use serde::{Deserialize, Serialize};
+
+const MAGIC: [u8; 8] = *b"MDGEWH11";
+const MAX_PAGES: u8 = 14;
+
+#[must_use]
+pub fn history_path(id: Identity) -> FsPath {
+    FsPath::new(format!("HISTORY-{}", hex::encode(id)))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    end: u64,
+    summary: Summary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Page {
+    database: Identity,
+    id: Identity,
+    depth: u8,
+    previous: Option<Reference>,
+    entries: Vec<Sealed>,
+}
+
+impl Page {
+    fn read(fs: &dyn ReadFs, root: &Root, reference: &Reference) -> MidgeResult<Self> {
+        reference.validate(Kind::WalHistory, false)?;
+        let path = history_path(reference.id);
+        let file = fs
+            .open_read(&path)
+            .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+        if reference.length > MAX_ROOT_BYTES as u64
+            || file.len().map_err(FsError::into_midge)? != reference.length
+        {
+            return Err(invalid("WAL history extent"));
+        }
+        let bytes = file
+            .read_at(0, reference.length)
+            .map_err(FsError::into_midge)?;
+        reference.verify(&bytes, None)?;
+        let page: Self = wire::decode(MAGIC, &bytes)?;
+        if page.database != root.database
+            || page.id != reference.id
+            || page.entries.is_empty()
+            || !(1..=MAX_PAGES).contains(&page.depth)
+            || (page.depth == 1) != page.previous.is_none()
+        {
+            return Err(invalid("WAL history page identity or depth"));
+        }
+        Ok(page)
+    }
+
+    fn append(mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
+        self.entries.push(entry);
+        if let Ok(bytes) = wire::encode(MAGIC, &self) {
+            return Ok(bytes);
+        }
+        if self.entries.len() == 1 || self.depth == MAX_PAGES {
+            return Err(invalid("WAL history requires a checkpoint"));
+        }
+        self.depth += 1;
+        self.previous = old;
+        let newest = self.entries.pop().ok_or_else(|| invalid("empty history"))?;
+        self.entries = vec![newest];
+        wire::encode(MAGIC, &self)
+    }
+}
+
+pub(super) fn extend(
+    fs: &dyn Fs,
+    root: &Root,
+    id: Identity,
+    end: u64,
+    summary: Summary,
+) -> MidgeResult<Reference> {
+    let mut page = match &root.wal {
+        Some(reference) => Page::read(fs, root, reference)?,
+        None => Page {
+            database: root.database,
+            id,
+            depth: 1,
+            previous: None,
+            entries: Vec::new(),
+        },
+    };
+    page.id = id;
+    let bytes = page.append(Sealed { end, summary }, root.wal.clone())?;
+    let reference = Reference::from_bytes(Kind::WalHistory, id, &bytes, None);
+    let mut file = super::journal::new_file(fs, &history_path(id))?;
+    file.write_at(0, bytes.into())
+        .map_err(FsError::into_midge)?;
+    file.sync(Durability::Durable)
+        .map_err(FsError::into_midge)?;
+    let mut candidate = root.clone();
+    candidate.wal = Some(reference.clone());
+    pages(fs, &candidate)?;
+    Ok(reference)
+}
+
+fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
+    let mut pages = Vec::<Page>::new();
+    let mut next = root.wal.clone();
+    let mut extent = root.manifest.length + root.intents.length;
+    while let Some(reference) = next {
+        if reference.length > MAX_CONTROL_BYTES - extent || pages.len() >= usize::from(MAX_PAGES) {
+            return Err(invalid("WAL history exceeds recovery budget"));
+        }
+        extent += reference.length;
+        let page = Page::read(fs, root, &reference)?;
+        if pages
+            .last()
+            .is_some_and(|newer| newer.depth != page.depth + 1)
+        {
+            return Err(invalid("broken WAL history links"));
+        }
+        next = page.previous.clone();
+        pages.push(page);
+    }
+    pages.reverse();
+    Ok(pages)
+}
+
+fn walk(
+    fs: &dyn ReadFs,
+    root: &Root,
+    pages: &[Page],
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    let mut previous: Option<Link> = None;
+    let mut scan = |prefix: Prefix| {
+        let path = segment_path(prefix.segment);
+        let file = fs
+            .open_read(&path)
+            .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+        let mut source = FileReader::new(file).map_err(MidgeError::Io)?;
+        let result = wal::scan(&mut source, root, prefix, previous, &mut visit)?;
+        previous = Some(result.link);
+        Ok::<_, MidgeError>(result)
+    };
+    for entry in pages.iter().flat_map(|page| &page.entries) {
+        let link = entry.summary.link;
+        let prefix = Prefix {
+            segment: link.segment,
+            digest: link.digest,
+            end: entry.end,
+        };
+        if scan(prefix)? != entry.summary {
+            return Err(invalid("sealed WAL summary or family maxima"));
+        }
+    }
+    scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
+}
+
+/// Verify every sealed segment and the active prefix before replaying the
+/// first row. Callers discard staged recovery if the second pass fails.
+///
+/// # Errors
+/// Fails closed on broken references, gaps, incorrect maxima or corruption.
+pub fn replay(
+    fs: &dyn ReadFs,
+    database: Identity,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Root> {
+    let root = read(fs, database)?;
+    let chain = pages(fs, &root)?;
+    walk(fs, &root, &chain, |_, _| Ok(()))?;
+    walk(fs, &root, &chain, visit)?;
+    Ok(root)
+}

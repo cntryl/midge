@@ -131,6 +131,10 @@ impl<W: Write> SegmentWriter<W> {
         Ok(prefix)
     }
 
+    pub(in crate::selection) fn summary(&self) -> MidgeResult<Summary> {
+        Ok(self.progress.clone().summary(self.prefix()?))
+    }
+
     /// Consume the writer at a transaction boundary and return the underlying
     /// sink, immutable extent and family evidence for the history entry.
     ///

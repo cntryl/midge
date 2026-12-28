@@ -95,7 +95,7 @@ fn open<'a, R: Read + Seek>(
     Ok(frames)
 }
 
-fn scan<R: Read + Seek>(
+pub(in crate::selection) fn scan<R: Read + Seek>(
     source: &mut R,
     root: &Root,
     prefix: Prefix,
