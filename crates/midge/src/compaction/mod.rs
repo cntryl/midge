@@ -12,6 +12,8 @@ mod grandparent_tests;
 mod reader_metadata_tests;
 #[cfg(test)]
 mod ttl_gc_tests;
+#[cfg(test)]
+mod v6_tests;
 
 pub(crate) use config::{
     OpenCompactionConfig, DEFAULT_COMPACTION_MEMORY_LIMIT, DEFAULT_TARGET_SST_SIZE,
