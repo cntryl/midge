@@ -180,3 +180,54 @@ fn should_reject_a_sibling_segment_when_the_expected_predecessor_differs() {
     assert!(sibling.is_err());
     assert!(SegmentWriter::start(Vec::new(), &root, 5, Some(link)).is_err());
 }
+
+#[test]
+fn should_export_only_verified_raw_transactions_when_the_selected_commit_is_torn() {
+    // Arrange
+    let (root, mut bytes, boundary) = segment();
+    bytes.pop();
+    let selected = root.active.unwrap();
+    refuses(&root, &bytes);
+    let mut exports = Vec::new();
+
+    // Act
+    let report = root
+        .salvage_active(&mut Cursor::new(&bytes), None, |raw| {
+            exports.push(raw);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(report.omitted, boundary as u64..selected.end);
+    assert!(report.damage.is_some());
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].selected, selected);
+    assert_eq!(exports[0].database, root.database);
+    assert_eq!(exports[0].transaction, batch(1, 1));
+    assert_eq!(exports[0].record, row(2));
+    refuses(&root, &bytes);
+}
+
+#[test]
+fn should_stop_before_the_first_bad_transaction_without_resynchronizing_or_claiming_visibility() {
+    // Arrange
+    let (root, mut bytes, boundary) = segment();
+    let first = frame_end(&bytes, 0);
+    bytes[boundary - 1] ^= 1;
+
+    // Act
+    let report = root
+        .salvage_active(&mut Cursor::new(&bytes), None, |_| {
+            panic!("untrusted suffix")
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(report.omitted, first as u64..root.active.unwrap().end);
+    assert!(report.damage.is_some());
+    bytes[8] ^= 1;
+    assert!(root
+        .salvage_active(&mut Cursor::new(&bytes), None, |_| panic!("wrong header"))
+        .is_err());
+}
