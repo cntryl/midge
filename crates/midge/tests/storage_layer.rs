@@ -1320,6 +1320,62 @@ mod compatibility_fixtures {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compatibility")
     }
 
+    #[test]
+    fn should_reject_incompatible_roots_before_any_writer_effect() {
+        use cntryl_midge::__internal::simulation::CrashDevice;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        for (path, contents) in [
+            ("FORMAT", &b"midge-format-version=8\n"[..]),
+            ("FORMAT", b"midge-format-version=999\n"),
+            ("FORMAT", b"midge-format-version=09\n"),
+            ("manifest.json", b"old metadata"),
+            ("wal/00000000000000000001.wal", b"old WAL"),
+            ("sst/old.sst", b"old SST"),
+        ] {
+            // Arrange
+            let files = BTreeMap::from([(path.to_string(), contents.to_vec())]);
+            let device = CrashDevice::with_files(&files);
+            let names = device.names_ever();
+            let parent = tempfile::tempdir().unwrap();
+            let host = parent.path().join("absent");
+
+            // Act
+            let result = Engine::open(
+                OpenOptions::local(&host)
+                    .filesystem_for_testing(Arc::new(device.fs()))
+                    .build()
+                    .unwrap(),
+            );
+
+            // Assert: even a temporary lease that is cleaned up is a mutation.
+            assert!(
+                matches!(result, Err(MidgeError::CompatibilityError(_))),
+                "{path}"
+            );
+            assert_eq!(device.names_ever(), names, "{path}");
+            assert_eq!(device.files(), files, "{path}");
+            assert!(!host.exists());
+        }
+    }
+
+    #[test]
+    fn should_leave_host_directory_untouched_when_an_unsupported_marker_is_present() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("FORMAT");
+        let bytes = b"midge-format-version=8\n";
+        fs::write(&marker, bytes).unwrap();
+
+        // Act
+        let result = Engine::open(OpenOptions::local(directory.path()).build().unwrap());
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(marker).unwrap(), bytes);
+    }
+
     fn copy_fixture_dir(name: &str) -> tempfile::TempDir {
         let source = fixtures_root().join(name);
         assert!(
