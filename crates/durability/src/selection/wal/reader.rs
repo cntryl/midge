@@ -10,6 +10,25 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek};
 
+/// Independently checked WAL evidence. A raw operation says nothing about
+/// current visibility, later overwrites, expiry, or a subsequent family drop.
+#[derive(Debug)]
+pub struct RawRecord {
+    pub database: super::Identity,
+    pub selected: Prefix,
+    pub transaction: Transaction,
+    pub record: TxnBatchRecord,
+}
+
+/// A damaged suffix is omitted from its first transaction boundary. A digest
+/// mismatch alone cannot locate a bad byte, even with valid transaction frames.
+#[derive(Debug)]
+#[must_use]
+pub struct SalvageReport {
+    pub omitted: std::ops::Range<u64>,
+    pub damage: Option<MidgeError>,
+}
+
 struct Frames<'a, R> {
     source: &'a mut R,
     remaining: u64,
@@ -42,6 +61,38 @@ impl<R: Read> Frames<'_, R> {
         verify_frame_crc(&payload, crc)?;
         Ok(Bytes::from(payload))
     }
+
+    fn transaction(
+        &mut self,
+        progress: &mut Progress,
+        mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        let first = self.next(WAL_MAX_RECORD_LEN)?;
+        let txn = Chunks::transaction(&first)?;
+        let mut chunks = Chunks::new(txn, progress.admit(txn)?);
+        chunks.decode(first, &mut visit)?;
+        while !chunks.complete() {
+            chunks.decode(self.next(WAL_MAX_RECORD_LEN)?, &mut visit)?;
+        }
+        progress.commit(txn);
+        Ok(())
+    }
+}
+
+fn open<'a, R: Read + Seek>(
+    source: &'a mut R,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+) -> MidgeResult<Frames<'a, R>> {
+    source.rewind().map_err(MidgeError::Io)?;
+    let mut frames = Frames {
+        source,
+        remaining: prefix.end,
+        hash: Sha256::new(),
+    };
+    Header::decode(&frames.next(HEADER)?)?.validate(root, prefix.segment, previous)?;
+    Ok(frames)
 }
 
 fn scan<R: Read + Seek>(
@@ -51,23 +102,10 @@ fn scan<R: Read + Seek>(
     previous: Option<Link>,
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
-    source.rewind().map_err(MidgeError::Io)?;
-    let mut frames = Frames {
-        source,
-        remaining: prefix.end,
-        hash: Sha256::new(),
-    };
-    Header::decode(&frames.next(HEADER)?)?.validate(root, prefix.segment, previous)?;
+    let mut frames = open(source, root, prefix, previous)?;
     let mut progress = Progress::new(previous, root.sequence_limit);
     while frames.remaining > 0 {
-        let first = frames.next(WAL_MAX_RECORD_LEN)?;
-        let txn = Chunks::transaction(&first)?;
-        let mut chunks = Chunks::new(txn, progress.admit(txn)?);
-        chunks.decode(first, &mut visit)?;
-        while !chunks.complete() {
-            chunks.decode(frames.next(WAL_MAX_RECORD_LEN)?, &mut visit)?;
-        }
-        progress.commit(txn);
+        frames.transaction(&mut progress, &mut visit)?;
     }
     if frames.hash.finalize()[..] != prefix.digest {
         return Err(invalid("WAL selection digest mismatch"));
@@ -76,6 +114,61 @@ fn scan<R: Read + Seek>(
 }
 
 impl Root {
+    /// Export complete raw transactions from a pinned, read-only view. Stop at
+    /// the first broken transaction. Do not search for a later synchronizing
+    /// marker or interpret any operation as a live row. Discard the export if
+    /// the input changes or the second pass fails.
+    ///
+    /// # Errors
+    /// Fails on an invalid selection or header, I/O errors or export failures.
+    pub fn salvage_active(
+        &self,
+        source: &mut (impl Read + Seek),
+        previous: Option<Link>,
+        mut export: impl FnMut(RawRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<SalvageReport> {
+        self.validate()?;
+        let selected = self.active.ok_or_else(|| invalid("no active WAL"))?;
+        let mut frames = open(source, self, selected, previous)?;
+        let mut progress = Progress::new(previous, self.sequence_limit);
+        let (verified, damage) = loop {
+            let end = selected.end - frames.remaining;
+            let before = frames.hash.clone();
+            if frames.remaining == 0 {
+                let digest = before.finalize().into();
+                let damage =
+                    (selected.digest != digest).then(|| invalid("WAL selection digest mismatch"));
+                break (Prefix { digest, ..selected }, damage);
+            }
+            match frames.transaction(&mut progress, |_, _| Ok(())) {
+                Ok(()) => {}
+                Err(error @ MidgeError::Corruption(_)) => {
+                    break (
+                        Prefix {
+                            end,
+                            digest: before.finalize().into(),
+                            ..selected
+                        },
+                        Some(error),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        scan(source, self, verified, previous, |transaction, record| {
+            export(RawRecord {
+                database: self.database,
+                selected,
+                transaction,
+                record,
+            })
+        })?;
+        Ok(SalvageReport {
+            omitted: verified.end..selected.end,
+            damage,
+        })
+    }
+
     /// Verify the entire selected prefix before replaying it from the same
     /// pinned file. The caller holds the immutable read view across both passes
     /// and discards staged recovery state on any error.

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 mod reader;
 mod records;
 mod writer;
+pub use reader::{RawRecord, SalvageReport};
 pub use writer::SegmentWriter;
 
 const MAGIC: &[u8; 8] = b"MDGEWL11";
