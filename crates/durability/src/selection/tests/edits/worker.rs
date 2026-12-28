@@ -279,16 +279,11 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     assert_eq!(compacting.root().active, live.root().active);
     assert_eq!(compacted.root().active, live.root().active);
     assert_eq!(writer.selected_prefix(), Some(prefix));
-    assert!(recovered(&device).1.is_empty());
+    assert_eq!(recovered(&device).1, [] as [u64; 0]);
     writer.sync_with_timeout(TIMEOUT).unwrap();
     let synced = handle.selected(TIMEOUT).unwrap();
     let retired = handle
-        .publish(
-            synced.root(),
-            [14; 16],
-            CatalogEdit::RetireCovered,
-            TIMEOUT,
-        )
+        .publish(synced.root(), [14; 16], CatalogEdit::RetireCovered, TIMEOUT)
         .unwrap();
 
     // Assert

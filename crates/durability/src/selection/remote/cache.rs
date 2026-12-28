@@ -2,14 +2,14 @@
 //! same ancestor and the exact last overlapping segment, including its digest.
 use super::{
     history, invalid, BlockingCloud, Catalog, ControlStore, Identity, MidgeError, MidgeResult,
-    Namespace, OperationDeadline, Root, Selected, Writer, MAX_ROOT_BYTES,
+    Namespace, OperationDeadline, Root, Selected, Snapshot, Writer, MAX_ROOT_BYTES,
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
     cache_authority::{CacheAuthority, CacheGrant, FamilyPin},
     digest,
     local::{self, CacheJournal},
-    wal::Transaction,
+    wal::{initial_prefix, Transaction},
     Fingerprint,
 };
 use crate::wal::encoding::TxnBatchRecord;
@@ -22,16 +22,25 @@ mod resume;
 const MAX_ANCESTORS: u64 = 1024;
 
 impl super::Control {
-    fn check_cache(&self, cache: &Root, tip: Option<super::Link>) -> MidgeResult<()> {
+    fn check_cache(&self, cache: &Root, snapshot: &Snapshot) -> MidgeResult<()> {
+        let active = cache.active.ok_or_else(|| invalid("missing private WAL"))?;
         let owner = self.epoch == cache.epoch && self.owner == cache.owner;
+        // Release clears the control owner. Only the same epoch's empty
+        // successor to the exact shared tip can still prove a clean drain.
+        // Another claim advances the control epoch even without a root edit.
+        let released = self.expires == 0
+            && self.epoch == cache.epoch
+            && snapshot.root.epoch == cache.epoch
+            && snapshot.root.owner == cache.owner
+            && active == initial_prefix(cache, active.segment, snapshot.tip)?;
         // A takeover revision can only attest to the old cache if the
         // entire selected private prefix is now the exact shared tip.
         let interrupted = self.epoch > cache.epoch
             && self.recovering_cache == Some(cache.identity()?)
-            && cache.active.zip(tip).is_some_and(|(prefix, link)| {
-                prefix.segment == link.segment && prefix.digest == link.digest
-            });
-        if self.handoff.is_some() || !(owner || interrupted) {
+            && snapshot
+                .tip
+                .is_some_and(|link| active.segment == link.segment && active.digest == link.digest);
+        if self.handoff.is_some() || !(owner || released || interrupted) {
             return Err(MidgeError::Fenced(
                 "private cache belongs to a different writer".into(),
             ));
@@ -336,7 +345,7 @@ impl ControlStore {
         }
         let cache = local::read(fs, self.database)?;
         let (control, version, snapshot) = self.recover(deadline)?;
-        control.check_cache(&cache, snapshot.tip)?;
+        control.check_cache(&cache, &snapshot)?;
         let io = BlockingCloud::new(&self.cloud, deadline);
         validate_cache(&io, &cache, &snapshot.root)?;
         Catalog::read(fs, &cache)?;

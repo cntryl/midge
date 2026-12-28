@@ -87,8 +87,8 @@ impl Takeover<'_> {
 }
 
 impl ControlStore {
-    /// Resume a selected private cache after its previous lease and skew
-    /// allowance have elapsed. Recovery uploads each uncovered WAL prefix
+    /// Resume a drained cache after clean release, or a selected private
+    /// suffix after lease expiry and skew. Recovery uploads each uncovered WAL prefix
     /// before the replacement writer can accept new work. Retain all files
     /// from the old cut, including any bytes beyond its selected active end.
     ///
@@ -110,8 +110,8 @@ impl ControlStore {
             .ok_or_else(|| invalid("foreign private cache"))?;
         let cache = local::read(fs.as_ref(), self.database)?;
         let (old, version, mut snapshot) = self.recover(deadline)?;
-        old.check_cache(&cache, snapshot.tip)?;
-        if self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
+        old.check_cache(&cache, &snapshot)?;
+        if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
             return Err(MidgeError::Busy("control lease is still live".into()));
         }
         let io = BlockingCloud::new(&self.cloud, deadline);
