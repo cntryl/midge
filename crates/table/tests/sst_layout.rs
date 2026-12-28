@@ -3,7 +3,88 @@ mod layout;
 
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::types::KeyState;
-use layout::{key, Fixture, KEYS};
+use layout::{key, Fixture, Reader, KEYS};
+use std::sync::Arc;
+
+#[test]
+fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs() {
+    // Arrange
+    let fixture = Fixture::new(8 * 1024);
+    let Reader::V5(control) = fixture.open(false) else {
+        unreachable!()
+    };
+    let control = Arc::new(control);
+    let pool = ResourceBudget::new(384 * 1024);
+    let reader = fixture.with_budget(pool.clone()).without_cache();
+    let before = pool.used();
+    let history = fixture.history.to_vec();
+    let covered = key(KEYS * 2 + 1).to_vec();
+    let expires = key(KEYS * 2 + 2).to_vec();
+    let cases = [
+        (None, None, u64::MAX, 20),
+        (Some(history.clone()), None, 9, 20),
+        (Some(history.clone()), Some(covered.clone()), 1, 0),
+        (Some(covered), Some(expires), 8, 19),
+        (Some(history.clone()), Some(history), 9, 20),
+        (None, None, 0, 0),
+    ];
+    for (start, end, snapshot, now) in cases {
+        for reverse in [false, true] {
+            // Act
+            let expected = control.state_scan(start.clone(), end.clone(), reverse, snapshot, now);
+            let actual = reader
+                .state_scan(start.clone(), end.clone(), reverse, snapshot, now)
+                .unwrap();
+
+            // Assert
+            let mut actual = actual;
+            for row in expected {
+                assert_eq!(actual.next().unwrap().unwrap(), row.unwrap());
+            }
+            assert!(actual.next().is_none());
+            drop(actual);
+            assert_eq!(pool.used(), before);
+        }
+    }
+}
+
+#[test]
+fn should_seek_and_release_the_path_when_a_snapshot_scan_is_cancelled() {
+    // Arrange
+    let fixture = Fixture::new(8 * 1024);
+    let pool = ResourceBudget::new(384 * 1024);
+    let reader = fixture.with_budget(pool.clone()).without_cache();
+    let before = pool.used();
+    let first = key(KEYS);
+    let after = key(KEYS + 64);
+
+    for reverse in [false, true] {
+        // Act
+        let pages = reader.read_counts().1;
+        let mut scan = reader
+            .state_scan(
+                Some(first.to_vec()),
+                Some(after.to_vec()),
+                reverse,
+                u64::MAX,
+                0,
+            )
+            .unwrap();
+        let (found, state) = scan.next().unwrap().unwrap();
+        drop(scan);
+
+        // Assert
+        let expected = if reverse { key(KEYS + 62) } else { first };
+        assert_eq!(&found[..], &expected);
+        assert!(matches!(state, KeyState::Value(..)));
+        assert!(reader.read_counts().1 - pages <= 2);
+        assert!(pool.used() > before, "a returned value pins its page");
+        drop((found, state));
+        assert_eq!(pool.used(), before);
+    }
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+}
 
 #[test]
 fn should_preserve_probe_results_when_reopening_the_layout_after_eviction() {
