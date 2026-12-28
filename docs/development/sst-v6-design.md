@@ -4,7 +4,7 @@
 
 Use the last format break to bound the cost of opening large SSTs and reading small values. Keep one immutable object per SST, one sequential writer and independently checksummed data pages. Put a compact root at the end of the file. Partition the point index and Bloom filters together. Give range deletions their own ordered index. Preserve V5 entry semantics inside the pages.
 
-Use 32 KiB decoded pages as the general-purpose starting point. Keep 8, 16 and 64 KiB options and combine adjacent pages for roughly 64 KiB initial sequential reads. Freeze the page encoding independently of those tuning choices. The [point comparison](#measured-point-layout) supports the routing design and narrows the page-size choice. A production format decision still needs full writer, range, cloud and recovery evidence.
+Use 32 KiB decoded pages as the general-purpose starting point. Keep 8, 16 and 64 KiB options and combine adjacent pages for roughly 64 KiB initial sequential reads. Freeze the page encoding independently of those tuning choices. The [point comparison](#measured-point-layout) supports the routing design and narrows the page-size choice. The [FORMAT 11 plan](format-11-plan.md) selects V6 alone for development. Release still needs full writer, range, cloud and recovery evidence.
 
 The primary inputs are Midge's short point reads, historical snapshots, short ordered scans, compaction, cold cloud reads and bounded recovery. The goal is fewer bytes fetched, decoded and retained per useful result at a given request count.
 
@@ -72,7 +72,7 @@ Total overhead is 20 bytes. V5 uses a 4-byte length and 5-byte trailer. The extr
 | 90 | 2 | Footer size, 96 |
 | 92 | 4 | CRC32C over bytes 0 through 91 |
 
-The last 16 bytes locate a V6 or later footer. Select the decoder using the manifest's recorded table format and cross-check the matching footer. For V5 use its original 84-byte footer. Validate magic, size, version and checksum before consuming handles. Unknown required features fail with a compatibility error. Broken checksums, duplicate required blocks, overlaps and invalid offsets fail as corruption.
+The last 16 bytes identify the V6 footer. Require V6 in the manifest and cross-check the matching footer. Validate magic, size, version and checksum before consuming handles. Unsupported layouts and unknown required features fail with a compatibility error. Broken checksums, duplicate required blocks, overlaps and invalid offsets fail as corruption.
 
 Properties carry the family ID, complete binary bounds, point and range counts, minimum and maximum sequence, earliest expiration, codec and page statistics. Bind the table ID, exact length and content identity to the published manifest entry. Preserve the provider version pin and the existing verification path. A table ID alone does not prove content identity.
 
@@ -148,18 +148,15 @@ These are per-SST targets. Track HEAD operations separately. Exceptional long ke
 
 ## Compatibility and failure policy
 
-Use a new database format gate for any V6 writer. The existing FORMAT 9 and 10 contracts require SST V5. An older binary must refuse the database before it can modify recovery state, including during provider-backed startup. A newer reader can support both table layouts in the new database format so that normal compaction replaces V5 tables over time. Persist each table's format and exact identity with the manifest edit. Never infer format from a filename or retry a rejected V6 block as V5.
+FORMAT 9 and 10 require SST V5. FORMAT 11 requires SST V6. Create FORMAT 11 in a fresh directory and empty cloud namespaces. Reject incompatible stores before mutation. Never infer format from a filename or retry a rejected block with another decoder.
 
-1. Ship the reader and verification support first. Keep new writes on V5 until an explicit migration chooses the new database format.
-2. Capture a verified rollback point. Test the new reader on the published historical fixtures. Acquire writer authority and install the format gate before any V6 object is eligible for publication. Use a durable selector and a resumable cloud transition with a writer fence.
-3. Publish V6 outputs through the existing flush and compaction intent protocol. A failed migration keeps the last proven state. A metadata-only move preserves the original table format and bytes.
-4. After the gate changes, rollback uses the verified pre-upgrade backup or logical export and import. Reconcile later writes at the application boundary. Do not attempt an old-binary open on the upgraded store.
+Bind each table's UUID, family, format, exact length and digest to the intent and manifest. Publish verified flush and compaction outputs through the fenced root. A metadata-only move preserves the table identity and bytes. Keep old deployments isolated for rollback and reconcile post-cutover writes as described in the [hard-break rehearsal](format-11-plan.md#9-hard-break-rehearsal).
 
 Verification must walk every referenced frame exactly once, validate extents and ordinal ordering, compare fences and summaries against the underlying records, and check filter membership for all stored keys. Detect unreferenced frames, aliasing, overlapping handles, truncated tails, decompression bombs, invalid restart chains and cross-file references. A published SST with incomplete proof stays unavailable. A bad compaction output can never authorize retiring its source.
 
-## Decision before freezing the format
+## Release evidence
 
-Run the same generated logical rows and API histories under V5 and V6. Hold compression policy, key distribution, SST output targets, cache budget, provider configuration, storage medium and concurrency constant. Include a V5 control with a smaller page size so the experiment can distinguish the value of partitioning from the value of smaller pages.
+Run the same generated logical rows and API histories on the pinned pre-break V5 revision and the V6 candidate. Hold compression policy, key distribution, SST output targets, cache budget, provider configuration, storage medium and concurrency constant. Include V5 controls at 32 and 64 KiB to separate routing from page size.
 
 | Workload | Measure |
 |---|---|
@@ -168,26 +165,16 @@ Run the same generated logical rows and API histories under V5 and V6. Hold comp
 | Short forward and reverse scans, full scans, TTL and overlapping range deletes | Time to first result, throughput, excess bytes and maximum live memory |
 | Flush and compaction with short and long keys, small and large values | Output bytes, peak scratch and resident memory, CPU, write throughput and stall time |
 | Fresh local open, cold provider restart, cached remote reopen | Provider HEADs and range requests, transferred bytes, readiness time and peak memory |
-| Mixed-format upgrade, crash, restore and rollback | Exact logical state, selected generation, durable frontiers and refusal by older binaries |
+| Fresh creation, crash, restore and rollback rehearsal | Exact logical state, selected generation, durable frontiers and refusal in both binary directions |
 
-Suggested gates for the first evaluation:
+Apply the [release gates](format-11-plan.md#merge-and-release-evidence) to these checks.
 
 - Zero differences against the ordered MVCC reference across point reads, ordered scans, compaction and reopen. Exercise empty keys, binary prefixes, all-ones keys, exact range endpoints, repeated sequence numbers, expiry equal to the read clock, range-only tables and maximum-size entries.
 - Demonstrate that a normal large-table point lookup needs bounded metadata independent of total table size. With optional accelerators disabled and a tight shared metadata budget, either return the same result or report typed pressure without publishing partial state.
 - Preserve one tail read on ordinary small tables. Target no more than one additional leaf on ordinary large-table point reads. Compare cold cloud p99 and request cost even when byte totals improve.
-- Target at least 50% less decoded data on uniform small-value misses that reach a data page and on cold point hits. Require a repeatable improvement in the target workload and no material regression in scan throughput, flush throughput or p99 latency. Use a proposed 5% regression budget, with repeated paired runs and noisy cases marked inconclusive.
+- Measure the 50% data-page decoding target for ordinary cold hits against 64 KiB V5. Report misses reaching a page separately. Require repeatable point gains at equal page size. Apply the 5% regression budget to comparable scan throughput, flush throughput and p99 latency. Mark noisy cases inconclusive.
 - Exercise every frame with truncation, bit flips, wrong type, duplicate ordinals, offset overflow, too-large decoded length, invalid fences and unsupported flags. Run the existing decoder fuzz targets with real writer-generated fixtures. Verify failed publication and crash recovery on both local and simulated cloud storage.
-- Approve the breaking change only when V6 beats the best tuned V5 control and the migration rehearsal succeeds. A smaller V5 block already captures part of the opportunity without changing persisted bytes.
-
-## Suggested implementation order
-
-1. Characterize existing read amplification with the current public engine and table fixtures. Record where the reader opens an SST, where it spends bytes and how often it borrows metadata.
-2. Implement the V6 envelope and strict dual readers against golden bytes. Keep version selection explicit.
-3. Add bounded point partitions, then the ordered range index. Prove lookup, reverse scans, verification and compaction against the same reference model.
-4. Add streaming write accounting and test the maximum-key and maximum-value cases. Exercise publication failure without deleting authoritative inputs.
-5. Compare candidate geometries and complete the migration and rollback gates before committing to a write format.
-
-The highest-value decision is the partitioned routing contract. Changing the default data-page size, compression level or Bloom budget can remain a tuning decision after the layout is stable.
+- Require the hard-break rehearsal before release. Keep page size, compression level and Bloom budget tunable after the layout is stable.
 
 ## Measured point layout
 
