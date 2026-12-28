@@ -33,6 +33,12 @@ pub struct StagedWal {
     proof: history::UploadProof,
 }
 
+#[derive(Clone, Copy)]
+enum Stage {
+    New,
+    Recover,
+}
+
 impl UploadPlan {
     /// Stage a sealed cache segment independently of the writer. Selection
     /// supplies the exact extent, digest and predecessor, even during rotation.
@@ -59,14 +65,26 @@ impl UploadPlan {
             return Err(invalid("cache belongs to another writer"));
         }
         let (prefix, previous) = crate::selection::history::sealed_segment(fs, &cache, segment)?;
+        self.stage_prefix(fs, prefix, previous, memory, deadline, Stage::New)
+    }
+
+    fn stage_prefix(
+        &self,
+        fs: &dyn ReadFs,
+        prefix: Prefix,
+        previous: Option<Link>,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+        mode: Stage,
+    ) -> MidgeResult<StagedWal> {
         let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
         let _resident = memory.reserve(bytes.saturating_mul(3), "cached WAL upload")?;
-        let path = local::segment_path(segment);
+        let path = local::segment_path(prefix.segment);
         let file = fs
             .open_read(&path)
             .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
         let body = file.read_at(0, prefix.end).map_err(FsError::into_midge)?;
-        self.stage(&body, prefix, previous, deadline)
+        self.stage_body(&body, prefix, previous, deadline, mode)
     }
 
     /// Upload a complete segment and verify it in bounded ranges. The caller
@@ -81,6 +99,17 @@ impl UploadPlan {
         previous: Option<Link>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<StagedWal> {
+        self.stage_body(bytes, prefix, previous, deadline, Stage::New)
+    }
+
+    fn stage_body(
+        &self,
+        bytes: &[u8],
+        prefix: Prefix,
+        previous: Option<Link>,
+        deadline: &OperationDeadline,
+        mode: Stage,
+    ) -> MidgeResult<StagedWal> {
         let root = &self.reservation;
         if prefix.segment <= self.segment_floor
             || prefix.segment > root.segment_limit
@@ -91,7 +120,13 @@ impl UploadPlan {
         }
         wal::check_writer(root, prefix.segment, previous, bytes)?;
         let io = BlockingCloud::new(&self.cloud, deadline);
-        io.put_immutable_terminal(&history::key(prefix), bytes)?;
+        let key = history::key(prefix);
+        // A previous worker may already have uploaded a segment that never
+        // reached selection. Presence only avoids another create. Both paths
+        // require the same pinned read, digest, transaction and link checks.
+        if matches!(mode, Stage::New) || io.range_identity(&key)?.is_none() {
+            io.put_immutable_terminal(&key, bytes)?;
+        }
         let proof = history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
         Ok(StagedWal {
             cloud: self.cloud.clone(),
@@ -170,6 +205,51 @@ impl Writer<'_> {
 }
 
 impl ControlStore {
+    /// Extend a private candidate only. The new owner and every recovered
+    /// segment become visible together, through one conditional replacement.
+    pub(super) fn stage_suffix(
+        &self,
+        fs: &dyn ReadFs,
+        cache: &Root,
+        snapshot: &mut super::Snapshot,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let plan = UploadPlan {
+            cloud: self.cloud.clone(),
+            reservation: cache.clone(),
+            sequence_floor: cache.anchor_sequence,
+            segment_floor: cache.retired,
+        };
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        crate::selection::history::unpublished_prefixes(fs, cache, snapshot.tip, |prefix| {
+            let staged =
+                plan.stage_prefix(fs, prefix, snapshot.tip, memory, deadline, Stage::Recover)?;
+            let link = staged.proof.summary.link;
+            // Each intermediate history head has a distinct immutable name.
+            snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
+            history::extend(
+                &io,
+                &mut snapshot.root,
+                prefix,
+                staged.proof.summary,
+                staged.proof.version,
+            )?;
+            snapshot.tip = Some(link);
+            Ok(())
+        })?;
+        let active = cache
+            .active
+            .ok_or_else(|| invalid("missing active cache segment"))?;
+        if !snapshot
+            .tip
+            .is_some_and(|link| link.segment == active.segment && link.digest == active.digest)
+        {
+            return Err(invalid("incomplete cache recovery"));
+        }
+        Ok(())
+    }
+
     /// Verify all selected objects before emitting the first record. A caller
     /// discards its in-progress recovery if the second pass fails.
     ///

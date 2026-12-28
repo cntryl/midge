@@ -106,6 +106,7 @@ impl ControlStore {
             epoch,
             owner: [0; 16],
             handoff: None,
+            recovering_cache: None,
             expires: 0,
             selected,
         };

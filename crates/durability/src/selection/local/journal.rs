@@ -49,6 +49,7 @@ fn create(
     lease: &FsLeaderStore,
     initial: &Root,
     records: &super::catalog::Encoded,
+    predecessor: Option<&Root>,
 ) -> MidgeResult<SegmentWriter<FileWriter>> {
     let mut result = Err(invalid("initial WAL creation did not run"));
     lease
@@ -58,8 +59,12 @@ fn create(
             DEFAULT_STORAGE_IO_TIMEOUT,
             &mut || {
                 result = (|| {
-                    if fs.exists(&FsPath::new(ROOT)).map_err(FsError::into_midge)? {
-                        return Err(invalid("existing local selection"));
+                    let unchanged = match predecessor {
+                        Some(old) => read(fs, initial.database)? == *old,
+                        None => !fs.exists(&FsPath::new(ROOT)).map_err(FsError::into_midge)?,
+                    };
+                    if !unchanged {
+                        return Err(invalid("unexpected local selection"));
                     }
                     records.store(fs, initial)?;
                     let prefix = initial
@@ -195,7 +200,7 @@ impl Journal {
         let (mut initial, catalog, records) = genesis.prepare()?;
         initial.active = Some(initial_prefix(&initial, 1, None)?);
         initial.validate()?;
-        let log = create(fs.as_ref(), lease.as_ref(), &initial, &records)?;
+        let log = create(fs.as_ref(), lease.as_ref(), &initial, &records, None)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),

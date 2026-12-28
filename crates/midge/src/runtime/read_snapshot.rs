@@ -13,7 +13,6 @@ use cntryl_midge_core::types::EntryType;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use cntryl_midge_durability::metadata::FileMeta;
 use cntryl_midge_table::memtable::SkipListMemtable;
-use cntryl_midge_table::sst::fs::reader_io::SstStateScan;
 use cntryl_midge_table::sst::fs::SstFileIo;
 use cntryl_midge_table::sst::traits::SstStateReader;
 #[cfg(test)]
@@ -43,6 +42,8 @@ pub struct ReadSnapshotSources {
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Immutable indexed SST catalog for this column family.
     pub(crate) sst_view: Arc<SstReadView>,
+    /// Present only for a snapshot admitted from a FORMAT 11 selection.
+    selected: Option<selected::SelectedTables>,
     /// SST filesystem handle (rooted at `db_path`)
     pub sst_fs: Arc<dyn Fs>,
     /// SST path prefix relative to the fs root (typically "sst")
@@ -64,6 +65,9 @@ impl std::ops::Deref for ReadSnapshot {
 mod merge;
 pub(crate) mod point_read;
 mod scan;
+mod selected;
+#[cfg(test)]
+mod selected_tests;
 mod snapshot;
 
 pub(crate) use scan::SnapshotScan;

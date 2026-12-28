@@ -87,6 +87,7 @@ impl ReadSnapshot {
                 memtable,
                 immutable_memtables,
                 sst_view,
+                selected: None,
                 sst_fs,
                 sst_path_prefix,
                 memory_mode,
@@ -306,9 +307,14 @@ impl ReadSnapshot {
                 {
                     continue;
                 }
-                let reader = self.sst_reader(&file_meta)?;
+                let reader = match &self.selected {
+                    Some(tables) => {
+                        super::selected::ScanReader::Selected(tables.reader(&file_meta)?)
+                    }
+                    None => super::selected::ScanReader::File(self.sst_reader(&file_meta)?),
+                };
                 if let Some(seq) =
-                    reader.newer_overlapping_range_tombstone_seq(start_opt, end_opt, threshold)
+                    reader.newer_overlapping_range_tombstone_seq(start_opt, end_opt, threshold)?
                 {
                     return Ok(Some(seq));
                 }
@@ -318,7 +324,7 @@ impl ReadSnapshot {
                     false,
                     u64::MAX,
                     CacheFill::Normal,
-                ) {
+                )? {
                     let (_, state) = entry?;
                     if let Some(seq) = Self::state_sequence(&state).filter(|seq| *seq > threshold) {
                         return Ok(Some(seq));

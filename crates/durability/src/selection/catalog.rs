@@ -80,6 +80,9 @@ struct Proposal {
 pub struct Catalog {
     live: Manifest,
     intents: Intents,
+    // Set only by read() after checking both references and their tables.
+    // Never carry a proof for an older cut into an edited candidate.
+    verified_local: Option<std::sync::Arc<Root>>,
 }
 
 pub(super) struct Encoded {
@@ -116,6 +119,7 @@ impl Genesis {
         let database = self.database;
         let edit = self.publication;
         let catalog = Catalog {
+            verified_local: None,
             live: Manifest {
                 database,
                 edit,
@@ -161,9 +165,7 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
     magic: [u8; 8],
 ) -> MidgeResult<T> {
     let path = metadata_path(reference)?;
-    let file = fs
-        .open_read(&path)
-        .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+    let file = super::local::required_file(fs, &path)?;
     if reference.length > MAX_CONTROL_BYTES
         || file.len().map_err(FsError::into_midge)? != reference.length
     {
@@ -179,6 +181,7 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
 impl Catalog {
     pub(super) fn cache_metadata(&self, root: &mut Root) -> MidgeResult<(Self, Encoded)> {
         let mut catalog = Self {
+            verified_local: None,
             live: Manifest {
                 database: root.database,
                 edit: root.publication,
@@ -207,16 +210,27 @@ impl Catalog {
     /// # Errors
     /// Rejects a missing, foreign, malformed or inconsistent selected pair.
     pub fn read(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Self> {
+        let mut catalog = Self::read_metadata(fs, root)?;
+        catalog.check_files(fs)?;
+        if root.remote_ancestor.is_none() {
+            catalog.verified_local = Some(std::sync::Arc::new(root.clone()));
+        }
+        Ok(catalog)
+    }
+
+    // Inspection verifies each selected table on the exact handle used to
+    // decode it. Avoid reading every table a second time just for its hash.
+    pub(super) fn read_metadata(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Self> {
         root.validate()?;
         if root.active.is_none() {
             return Err(invalid("remote catalog supplied for local read"));
         }
         let catalog = Self {
+            verified_local: None,
             live: load(fs, &root.manifest, MANIFEST)?,
             intents: load(fs, &root.intents, INTENTS)?,
         };
         catalog.validate(root)?;
-        catalog.check_files(fs)?;
         Ok(catalog)
     }
 
@@ -276,6 +290,25 @@ impl Catalog {
             .names
             .iter()
             .find_map(|(&id, current)| (name == current).then_some(id))
+    }
+
+    /// Live family incarnations in identifier order.
+    pub fn families(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.live
+            .names
+            .iter()
+            .map(|(&id, name)| (id, name.as_str()))
+    }
+
+    /// Verify that the local selector names these exact immutable bodies.
+    ///
+    /// # Errors
+    /// Refuses remote or mismatched manifest and intent references.
+    pub fn validate_root(&self, root: &Root) -> MidgeResult<()> {
+        if self.verified_local.as_deref() != Some(root) {
+            return Err(invalid("different local catalog selection"));
+        }
+        Ok(())
     }
 
     /// Return the inclusive sequence covered by this live family's tables.

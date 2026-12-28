@@ -17,7 +17,7 @@ pub struct RecoveredWal {
     pub through: u64,
 }
 
-fn materialize(
+pub(super) fn materialize(
     memory: &ResourceBudget,
     replay: impl FnOnce(
         &mut dyn FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,

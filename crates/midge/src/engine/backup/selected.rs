@@ -1,0 +1,116 @@
+//! Host publication of an isolated FORMAT 11 backup cut. No lease is taken
+//! on the source or the unpublished restore directory.
+use super::{
+    hash_file, paths, sync_directory, BackupManifest, BackupObject, BackupStorageKind, MidgeError,
+    MidgeResult, OpenOptions, Path, Storage,
+};
+use crate::runtime::ReadSnapshot;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, time::unix_time_millis};
+use cntryl_midge_durability::selection::local::{self, BackupCut};
+use cntryl_midge_table::sst::cache::CacheFill;
+use std::sync::Arc;
+
+fn inventory(artifact: &Path) -> MidgeResult<Vec<BackupObject>> {
+    let mut objects = Vec::new();
+    for entry in std::fs::read_dir(artifact)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(MidgeError::Corruption(
+                "selected backup contains a non-file object".into(),
+            ));
+        }
+        let path = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| MidgeError::Corruption("invalid selected backup object name".into()))?;
+        let (size_bytes, crc32c) = hash_file(&entry.path())?;
+        objects.push(BackupObject {
+            path,
+            size_bytes,
+            crc32c,
+        });
+    }
+    objects.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(objects)
+}
+
+fn verify_restored(path: &Path, cut: &BackupCut, memory: &ResourceBudget) -> MidgeResult<()> {
+    let fs = crate::engine::startup::existing_host_root(path)?;
+    let recovered = local::recover_memtables(fs.as_ref(), cut.root.database, memory)?;
+    if recovered.root != cut.root {
+        return Err(MidgeError::Corruption("restored selection changed".into()));
+    }
+    let catalog = local::Catalog::read(fs.as_ref(), &cut.root)?;
+    let now = unix_time_millis();
+    for (family, _) in catalog.families() {
+        let snapshot = Arc::new(ReadSnapshot::from_selected_local(
+            fs.clone(),
+            &recovered,
+            &catalog,
+            family,
+            now,
+            memory,
+        )?);
+        let through = snapshot.selected_through();
+        if through > cut.through {
+            return Err(MidgeError::Corruption(
+                "restored family exceeds backup frontier".into(),
+            ));
+        }
+        // Exercise the merged view, including range deletions and duplicate
+        // versions, before any reader can open the restored directory.
+        let mut rows =
+            snapshot.state_scan_with_cache_fill(None, None, false, through, CacheFill::Bypass);
+        rows.try_for_each(|row| row.map(drop))?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore(artifact: &Path, options: &OpenOptions) -> MidgeResult<BackupManifest> {
+    let Storage::Local { path } = options.storage() else {
+        return Err(MidgeError::NotSupported(
+            "a local FORMAT 11 cut requires a local destination".into(),
+        ));
+    };
+    let source = crate::engine::startup::existing_host_root(artifact)?;
+    let objects = inventory(artifact)?;
+    let cut = local::read_backup(source.as_ref())?;
+    let target = paths::prepare_target(artifact, path)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| MidgeError::InvalidArgument("restore target requires a parent".into()))?;
+    let stage = tempfile::Builder::new()
+        .prefix(".midge-restore-")
+        .suffix(".tmp")
+        .tempdir_in(parent)?;
+    let destination = crate::engine::startup::existing_host_root(stage.path())?;
+    let root = local::restore(
+        source.as_ref(),
+        destination.as_ref(),
+        cut.root.database,
+        *uuid::Uuid::new_v4().as_bytes(),
+    )?;
+    drop(destination);
+    if root != cut.root
+        || local::read_backup(source.as_ref())? != cut
+        || inventory(artifact)? != objects
+    {
+        return Err(MidgeError::Corruption(
+            "backup changed during restore".into(),
+        ));
+    }
+    verify_restored(stage.path(), &cut, &options.engine_memory_pool())?;
+    cntryl_midge_core::failpoints::fail_point!("midge::backup::before_restore_publish");
+    paths::publish(stage.path(), &target)?;
+    sync_directory(parent)?;
+    Ok(BackupManifest {
+        backup_version: 2,
+        backup_id: uuid::Uuid::from_bytes(cut.attempt).to_string(),
+        captured_at: cut.captured_at,
+        durability_frontier: cut.through,
+        database_format_version: 11,
+        engine_version: cut.engine_version,
+        storage_kind: BackupStorageKind::Local,
+        objects,
+    })
+}

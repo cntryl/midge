@@ -278,6 +278,29 @@ fn should_restore_exactly_the_selected_local_cut_when_buffered_bytes_survive() {
 }
 
 #[test]
+fn should_reject_a_cut_swapped_between_two_backups_of_the_same_generation() {
+    // Arrange
+    let source = CrashDevice::new();
+    let _journal = pending(&source);
+    let first = CrashDevice::new();
+    let second = CrashDevice::new();
+    local::backup(&source.fs(), &first.fs(), DATABASE, [31; 16]).unwrap();
+    local::backup(&source.fs(), &second.fs(), DATABASE, [32; 16]).unwrap();
+    let mut mixed = first.files();
+    mixed.insert("CUT".into(), second.files()["CUT"].clone());
+    let artifact = CrashDevice::with_files(&mixed);
+    let target = CrashDevice::new();
+
+    // Act
+    let result = local::restore(&artifact.fs(), &target.fs(), DATABASE, [33; 16]);
+
+    // Assert
+    assert!(result.is_err());
+    assert_eq!(target.files().len(), 0);
+    assert_eq!(artifact.files(), mixed);
+}
+
+#[test]
 fn should_leave_the_destination_untouched_when_a_backup_is_incomplete_or_foreign() {
     // Arrange
     let source = CrashDevice::new();

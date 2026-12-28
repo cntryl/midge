@@ -58,6 +58,7 @@ impl Catalog {
         let copying = self.edit_slots().saturating_add(payload.saturating_mul(2));
         let mut charge = memory.reserve(copying, "FORMAT 11 catalog candidate")?;
         let mut candidate = self.clone();
+        candidate.verified_local = None;
         let result = apply(&mut candidate)?;
 
         // Measure the actual proposed pair without materializing a buffer.

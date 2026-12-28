@@ -12,13 +12,15 @@ use std::sync::Arc;
 use super::{catalog, history};
 pub(super) use journal::new_file;
 mod cut;
+mod inspect;
 mod journal;
 mod open;
 mod tables;
 pub use super::recovery::recover_memtables;
 pub use catalog::{metadata_path, Catalog, Genesis};
-pub use cut::{backup, restore};
+pub use cut::{backup, read_backup, restore, BackupCut};
 pub use history::{history_path, replay};
+pub use inspect::{inspect, salvage_wal, Inspection, WalEvidence};
 pub(super) use journal::CacheReservation;
 use journal::Restart;
 pub use journal::{segment_path, AppendedGroup, CacheJournal, Journal};
@@ -27,6 +29,18 @@ pub use tables::TableFactory;
 
 const FORMAT: &str = "FORMAT";
 const MARKER: &[u8] = b"midge-format-version=11\n";
+
+// The selected cut promises this object exists. Its absence is damaged
+// persisted state, while an inaccessible file keeps its storage error.
+pub(super) fn required_file<'a>(
+    fs: &'a dyn ReadFs,
+    path: &FsPath,
+) -> MidgeResult<Box<dyn cntryl_midge_core::io::ReadFile + 'a>> {
+    fs.open_read(path).map_err(|error| match error {
+        FsError::NotFound(_) => invalid(&format!("missing selected object {}", path.0)),
+        other => other.into_midge(),
+    })
+}
 
 fn write_marker(fs: &dyn Fs) -> MidgeResult<()> {
     let mut file = new_file(fs, &FsPath::new(FORMAT))?;
@@ -37,9 +51,7 @@ fn write_marker(fs: &dyn Fs) -> MidgeResult<()> {
 }
 
 fn check_marker(fs: &dyn ReadFs) -> MidgeResult<()> {
-    let file = fs
-        .open_read(&FsPath::new(FORMAT))
-        .map_err(|e| e.into_midge_for_existing_file(FORMAT))?;
+    let file = required_file(fs, &FsPath::new(FORMAT))?;
     let length = MARKER.len() as u64;
     if file.len().map_err(FsError::into_midge)? != length
         || file
@@ -59,9 +71,7 @@ fn check_marker(fs: &dyn ReadFs) -> MidgeResult<()> {
 /// Missing, damaged or oversized state is fatal. Never inspect staged roots.
 pub fn read(fs: &dyn ReadFs, database: Identity) -> MidgeResult<Root> {
     check_marker(fs)?;
-    let file = fs
-        .open_read(&FsPath::new(ROOT))
-        .map_err(|e| e.into_midge_for_existing_file(ROOT))?;
+    let file = required_file(fs, &FsPath::new(ROOT))?;
     let len = file.len().map_err(FsError::into_midge)?;
     if len > MAX_ROOT_BYTES as u64 {
         return Err(invalid("oversized ROOT"));

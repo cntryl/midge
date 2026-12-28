@@ -48,9 +48,7 @@ impl Page {
     fn read(fs: &dyn ReadFs, root: &Root, reference: &Reference) -> MidgeResult<Self> {
         reference.validate(Kind::WalHistory, false)?;
         let path = history_path(reference.id);
-        let file = fs
-            .open_read(&path)
-            .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+        let file = super::local::required_file(fs, &path)?;
         if reference.length > MAX_ROOT_BYTES as u64
             || file.len().map_err(FsError::into_midge)? != reference.length
         {
@@ -230,6 +228,37 @@ pub(super) fn sealed_segment(
     Err(invalid("segment is absent from sealed history"))
 }
 
+// A salvage pass can still check the next segment's header against its
+// selected predecessor if a previous segment is missing or damaged.
+pub(super) fn visit_prefixes(
+    fs: &dyn ReadFs,
+    root: &Root,
+    mut visit: impl FnMut(Prefix, Option<Link>) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let active = root.active.ok_or_else(|| invalid("missing active WAL"))?;
+    let mut previous = anchor(root);
+    for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
+        let link = entry.summary.link;
+        if entry.end == 0
+            || link.digest == [0; 32]
+            || link.segment <= previous.map_or(0, |p| p.segment)
+            || link.segment >= active.segment
+            || link.last_sequence < previous.map_or(0, |p| p.last_sequence)
+            || link.last_sequence > root.sequence_limit
+        {
+            return Err(invalid("invalid selected WAL link"));
+        }
+        let prefix = Prefix {
+            segment: link.segment,
+            digest: link.digest,
+            end: entry.end,
+        };
+        visit(prefix, previous)?;
+        previous = Some(link);
+    }
+    visit(active, previous)
+}
+
 fn walk(
     fs: &dyn ReadFs,
     root: &Root,
@@ -248,9 +277,7 @@ fn walk_segments(
     let mut previous = anchor(root);
     let mut scan = |prefix: Prefix| {
         let path = segment_path(prefix.segment);
-        let file = fs
-            .open_read(&path)
-            .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+        let file = super::local::required_file(fs, &path)?;
         let mut source = FileReader::new(file).map_err(MidgeError::Io)?;
         let result = wal::scan(&mut source, root, prefix, previous, |txn, row| {
             visit(prefix.segment, txn, row)
@@ -299,14 +326,53 @@ pub(super) fn cache_suffix(
     Ok(())
 }
 
+/// Called after proving exact overlap, with the previous writer fenced by
+/// expiry. Freeze only the selected byte extent of the last active file.
+pub(super) fn unpublished_prefixes(
+    fs: &dyn ReadFs,
+    root: &Root,
+    remote_tip: Option<Link>,
+    mut visit: impl FnMut(Prefix) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    let covered = remote_tip.map_or(0, |link| link.segment);
+    for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
+        let link = entry.summary.link;
+        if link.segment > covered {
+            visit(Prefix {
+                segment: link.segment,
+                end: entry.end,
+                digest: link.digest,
+            })?;
+        }
+    }
+    let active = root.active.ok_or_else(|| invalid("missing private WAL"))?;
+    if active.segment > covered {
+        visit(active)?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify(
     fs: &dyn ReadFs,
     root: &Root,
     catalog: &super::Catalog,
 ) -> MidgeResult<Summary> {
+    verify_with(fs, root, catalog, |_, _| {})
+}
+
+// Count all selected operations, including rows covered by a later flush.
+// The caller discards its counters on any failure of the complete walk.
+pub(super) fn verify_with(
+    fs: &dyn ReadFs,
+    root: &Root,
+    catalog: &super::Catalog,
+    mut observe: impl FnMut(Transaction, TxnBatchRecord),
+) -> MidgeResult<Summary> {
     let chain = pages(fs, root)?;
-    walk(fs, root, &chain, |txn, _| {
-        catalog.needs_replay(txn).map(|_| ())
+    walk(fs, root, &chain, |txn, row| {
+        catalog.needs_replay(txn)?;
+        observe(txn, row);
+        Ok(())
     })
 }
 

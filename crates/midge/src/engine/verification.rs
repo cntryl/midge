@@ -351,6 +351,26 @@ pub(super) fn verify_storage_path(
     runtime_health: Option<EngineHealth>,
 ) -> MidgeResult<StorageVerificationReport> {
     let root = super::startup::existing_host_root(db_path)?;
+    // Decode one V6 table at a time. Leave space for stored and decoded
+    // frames, the active directory path and the restart cursor.
+    let memory = cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+        4 * cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE,
+    );
+    if let Some(cut) = cntryl_midge_durability::selection::local::inspect(root.as_ref(), &memory)? {
+        return Ok(StorageVerificationReport {
+            manifest_epoch: cut.generation,
+            manifest_files_verified: cut.live_tables,
+            sst_files_verified: cut.verified_tables,
+            bytes_verified: cut.table_bytes.saturating_add(cut.wal_bytes),
+            data_blocks_verified: cut.data_pages,
+            wal_boundary: cut.wal_boundary,
+            wal_recovery_records_replayed: cut.wal_records,
+            wal_recovery_bytes_replayed: cut.wal_bytes,
+            intent_entries_loaded: cut.pending_intents,
+            authoritative: true,
+            health: verification_health(runtime_health, cut.pending_intents, cut.orphan_tables),
+        });
+    }
     let report = verify_storage_root(&root, db_path, runtime_health, None, None)?;
     // A missing WAL replays nothing, as an empty one does (#1340).
     super::startup::lost_wal::verify(&root, db_path)?;
@@ -420,20 +440,11 @@ fn verify_storage_root(
         &manifest,
         |_| ensure_verification_deadline(deadline),
     )?;
-    let health = match runtime_health {
-        Some(EngineHealth::Healthy) | None => {
-            crate::runtime::storage_residue::classify_engine_health(
-                crate::runtime::storage_residue::HealthInputs {
-                    opened_in_salvage_mode: false,
-                    write_stalled: false,
-                    persistence_anomaly_detected: false,
-                    pending_intents: intents.len(),
-                    orphan_ssts: residue.unaccounted_sst_count(&manifest),
-                },
-            )
-        }
-        Some(other) => other,
-    };
+    let health = verification_health(
+        runtime_health,
+        intents.len(),
+        residue.unaccounted_sst_count(&manifest),
+    );
 
     Ok(StorageVerificationReport {
         manifest_epoch,
@@ -448,6 +459,27 @@ fn verify_storage_root(
         authoritative: true,
         health,
     })
+}
+
+fn verification_health(
+    runtime_health: Option<EngineHealth>,
+    pending_intents: usize,
+    orphan_ssts: usize,
+) -> EngineHealth {
+    match runtime_health {
+        Some(EngineHealth::Healthy) | None => {
+            crate::runtime::storage_residue::classify_engine_health(
+                crate::runtime::storage_residue::HealthInputs {
+                    opened_in_salvage_mode: false,
+                    write_stalled: false,
+                    persistence_anomaly_detected: false,
+                    pending_intents,
+                    orphan_ssts,
+                },
+            )
+        }
+        Some(other) => other,
+    }
 }
 
 pub(super) struct VerificationBarrierGuard {

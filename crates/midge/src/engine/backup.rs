@@ -14,6 +14,7 @@ use std::time::Duration;
 use time::UtcDateTime;
 
 mod paths;
+mod selected;
 
 const BACKUP_VERSION: u32 = 1;
 const BACKUP_MANIFEST: &str = "backup.json";
@@ -235,6 +236,11 @@ impl Engine {
             ));
         }
         let artifact = fs::canonicalize(artifact.as_ref())?;
+        // A selected backup has its own immutable ownership record and a
+        // terminal CUT. Never fall through to a JSON inventory on damage.
+        if artifact.join("NAMESPACE").try_exists()? || artifact.join("CUT").try_exists()? {
+            return selected::restore(&artifact, &options);
+        }
         let manifest = validate_backup(&artifact)?;
         if manifest.database_format_version
             > cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION + 1

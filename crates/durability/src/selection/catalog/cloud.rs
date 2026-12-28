@@ -46,6 +46,7 @@ impl Catalog {
             return Err(invalid("private metadata in shared selection"));
         }
         let catalog = Self {
+            verified_local: None,
             live: load(io, &root.manifest, MANIFEST)?,
             intents: load(io, &root.intents, INTENTS)?,
         };

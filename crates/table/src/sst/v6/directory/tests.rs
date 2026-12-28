@@ -1,0 +1,104 @@
+use super::*;
+use cntryl_midge_core::common::MidgeError;
+
+fn point_directory(depth: u32, fences: &[(Vec<u8>, u64)]) -> Directory {
+    let rows = fences
+        .iter()
+        .enumerate()
+        .map(|(index, (upper, sequence))| {
+            let ordinal = u32::try_from(index).unwrap();
+            (
+                Fence::Point {
+                    upper: upper.clone(),
+                    sequence: *sequence,
+                    bloom: Vec::new(),
+                    continues: fences.get(index + 1) == Some(&fences[index]),
+                },
+                Child {
+                    handle: BlockHandle::new(u64::from(ordinal) * 32, 32),
+                    ordinal,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let page = Page {
+        data: encode(depth, &rows).unwrap().into(),
+        ordinal: u32::try_from(rows.len()).unwrap(),
+    };
+    Directory::parse(&page, u64::from(page.ordinal) * 32, true).unwrap()
+}
+
+#[test]
+fn should_match_linear_seek_when_versions_span_multiple_restart_intervals() {
+    // Arrange
+    let mut fences = Vec::new();
+    for suffix in 0_u8..48 {
+        let mut key = vec![0xaa; 132];
+        key.push(suffix * 2);
+        let versions = if suffix == 13 { 41 } else { 1 };
+        for sequence in (1..=versions).rev() {
+            fences.push((key.clone(), sequence));
+            if suffix == 13 && sequence == 39 {
+                // Extend an identical internal fence across a restart.
+                fences.push((key.clone(), sequence));
+            }
+        }
+    }
+    for depth in [0, 1] {
+        let directory = point_directory(depth, &fences);
+        let mut scratch = Vec::with_capacity(directory.key_bound());
+        let mut targets = vec![Vec::new(), vec![0xaa; 132], vec![0xff]];
+        for suffix in 0_u8..96 {
+            let mut target = vec![0xaa; 132];
+            target.push(suffix);
+            targets.push(target);
+        }
+        for target in &targets {
+            for snapshot in 0..=42 {
+                // Act
+                let found = directory.seek(target, snapshot, &mut scratch).unwrap();
+                let hit = directory
+                    .seek_point(target, snapshot, &mut scratch)
+                    .unwrap();
+
+                // Assert
+                let expected = fences
+                    .iter()
+                    .position(|(key, seq)| key > target || (key == target && *seq <= snapshot))
+                    .unwrap_or(fences.len());
+                assert_eq!(found, expected, "depth={depth}, snapshot={snapshot}");
+                if expected == fences.len() {
+                    assert!(hit.is_none());
+                } else {
+                    let (index, row) = hit.unwrap();
+                    assert_eq!(index, expected);
+                    assert_eq!(scratch, fences[found].0);
+                    assert_eq!(row.sequence, fences[found].1);
+                    assert_eq!(row.child.ordinal as usize, found);
+                    if let Some((next, sequence)) = fences.get(found + 1) {
+                        let row = directory.next_point(found + 1, &mut scratch).unwrap();
+                        assert_eq!(&scratch, next);
+                        assert_eq!(row.sequence, *sequence);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn should_reject_a_shared_restart_when_the_search_scratch_holds_a_matching_prefix() {
+    // Arrange
+    let fences = (0..32).map(|i| (vec![b'a', i], 1)).collect::<Vec<_>>();
+    let mut directory = point_directory(0, &fences);
+    let mut records = directory.records.to_vec();
+    records[directory.offset(RESTART_INTERVAL)] = 1;
+    directory.records = records.into();
+    let mut scratch = vec![b'a', 15];
+
+    // Act
+    let result = directory.seek(&[b'a', 16], u64::MAX, &mut scratch);
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+}

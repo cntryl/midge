@@ -9,6 +9,8 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::{common::OperationDeadline, simulation::clock::SimulatedClock};
 use cntryl_midge_storage::object_store::{Failure, Fate, Schedule, SimulatedObjectStore};
 
+mod resume;
+
 fn append_one(writer: &dyn WalWriter, begin: u64) {
     let prefix = writer.selected_prefix().unwrap();
     let txn = batch(begin, 1);

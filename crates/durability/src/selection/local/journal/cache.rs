@@ -43,6 +43,7 @@ impl CacheJournal {
         reservation: CacheReservation<'_>,
         attempt: Identity,
         authority: Weak<CacheAuthority>,
+        resume: Option<(&Root, Arc<FsLeaderStore>)>,
     ) -> MidgeResult<Self> {
         let CacheReservation {
             remote,
@@ -62,25 +63,64 @@ impl CacheJournal {
             anchor_sequence: previous.map_or(0, |link| link.last_sequence),
             ..remote.clone()
         };
+        if let Some((old, _)) = &resume {
+            let active = old
+                .active
+                .ok_or_else(|| super::invalid("missing cache WAL"))?;
+            if old.database != initial.database
+                || old.remote_ancestor.is_none()
+                || old.epoch >= initial.epoch
+                || old.sequence_limit > sequence_floor
+                || old.segment_limit >= segment
+                || initial.retired != active.segment
+                || initial.anchor != active.digest
+            {
+                return Err(super::invalid("unproven cache replacement"));
+            }
+            initial.generation = old
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| super::invalid("cache generation exhausted"))?;
+            initial.predecessor = old.identity()?;
+        }
         initial.active = Some(initial_prefix(&initial, segment, previous)?);
         let (catalog, bodies) = catalog.cache_metadata(&mut initial)?;
-        let claim =
-            Namespace::new(remote.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
-        let lease = Arc::new(FsLeaderStore::with_timeout(
-            fs.clone(),
-            LeaseClock::default(),
-            DEFAULT_STORAGE_IO_TIMEOUT,
-        ));
-        let local = lease
-            .acquire_leadership_with_minimum_epoch(&hex::encode(initial.owner), initial.epoch - 1)
-            .map_err(|e| e.into_writer_effect_error("cache lease acquisition"))?;
-        if local.epoch != initial.epoch {
-            return Err(MidgeError::Fenced(
-                "cache epoch differs from control".into(),
+        let (log, selector) = if let Some((old, lease)) = resume {
+            let log = create(fs.as_ref(), &lease, &initial, &bodies, Some(old))?;
+            // Ordinary local successors cannot change their remote ancestor.
+            // Here the new remote grant already selects the entire old WAL.
+            super::super::replace(&fs, &lease, Some(old), &initial)?;
+            (
+                log,
+                Selector {
+                    fs,
+                    lease,
+                    selected: initial,
+                    fenced: false,
+                },
+            )
+        } else {
+            let claim =
+                Namespace::new(remote.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
+            let lease = Arc::new(FsLeaderStore::with_timeout(
+                fs.clone(),
+                LeaseClock::default(),
+                DEFAULT_STORAGE_IO_TIMEOUT,
             ));
-        }
-        let log = create(fs.as_ref(), &lease, &initial, &bodies)?;
-        let selector = Selector::initialize(fs, lease, claim, initial)?;
+            let local = lease
+                .acquire_leadership_with_minimum_epoch(
+                    &hex::encode(initial.owner),
+                    initial.epoch - 1,
+                )
+                .map_err(|e| e.into_writer_effect_error("cache lease acquisition"))?;
+            if local.epoch != initial.epoch {
+                return Err(MidgeError::Fenced(
+                    "cache epoch differs from control".into(),
+                ));
+            }
+            let log = create(fs.as_ref(), &lease, &initial, &bodies, None)?;
+            (log, Selector::initialize(fs, lease, claim, initial)?)
+        };
         Ok(Self {
             authority,
             sealed_tip: previous,

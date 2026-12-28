@@ -284,6 +284,23 @@ impl<'a> Reader<'a> {
         self
     }
 
+    /// Estimate what dropping an idle reader can release. Returned values
+    /// may still pin individual pages, so admission must retry the budget.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let Some(cache) = &self.cache else {
+            return self.tail.len();
+        };
+        let pages = usize::try_from(cache.pages.size_bytes()).unwrap_or(usize::MAX);
+        let roots = cache.roots.lock();
+        [roots.points.as_ref(), roots.ranges.as_ref()]
+            .into_iter()
+            .flatten()
+            .fold(self.tail.len().saturating_add(pages), |bytes, root| {
+                bytes.saturating_add(root.decoded_len())
+            })
+    }
+
     /// Read traffic for the tail plus external partition loads, data page
     /// decodes and decoded data bytes. Cache hits incur none of these costs.
     #[must_use]
@@ -301,9 +318,28 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Returns any read, budget, integrity or equal-sequence conflict error.
     pub fn get(&self, key: &[u8], snapshot: u64, now: u64) -> MidgeResult<KeyState> {
-        let result = self.lookup(key, snapshot, now, true);
+        let (state, cover) = self.raw_state_at(key, snapshot)?;
+        if let Some(seq) = cover {
+            return Ok(KeyState::Tombstone(seq));
+        }
+        match state {
+            KeyState::Value(_, seq, Some(expiry), _) if expiry <= now => {
+                Ok(KeyState::Tombstone(seq))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Return the winning point before expiration and any covering range
+    /// at least as new. A merge must resolve equal point versions across
+    /// all sources before applying the range delete or evaluating TTL.
+    ///
+    /// # Errors
+    /// Propagates read, budget, integrity and equal-sequence conflicts.
+    pub fn raw_state_at(&self, key: &[u8], snapshot: u64) -> MidgeResult<(KeyState, Option<u64>)> {
+        let result = self.lookup(key, snapshot, true);
         if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
-            return self.lookup(key, snapshot, now, false);
+            return self.lookup(key, snapshot, false);
         }
         result
     }
@@ -312,9 +348,8 @@ impl<'a> Reader<'a> {
         &self,
         key: &[u8],
         snapshot: u64,
-        now: u64,
         cache_roots: bool,
-    ) -> MidgeResult<KeyState> {
+    ) -> MidgeResult<(KeyState, Option<u64>)> {
         let directory = |handle, kind| {
             if cache_roots {
                 self.root_directory(handle, kind)
@@ -327,16 +362,12 @@ impl<'a> Reader<'a> {
             let dir = directory(handle, Kind::PointIndex)?;
             self.point(&dir, key, snapshot, &mut best)?;
         }
+        let mut cover = None;
         if let Some(handle) = self.footer.ranges {
             let dir = directory(handle, Kind::RangeIndex)?;
-            self.covering(&dir, key, snapshot, &mut best)?;
+            self.covering(&dir, key, snapshot, sequence(&best), &mut cover)?;
         }
-        match best {
-            KeyState::Value(_, seq, Some(expiry), _) if expiry <= now => {
-                Ok(KeyState::Tombstone(seq))
-            }
-            other => Ok(other),
-        }
+        Ok((best, cover))
     }
 
     fn point(
@@ -348,9 +379,10 @@ impl<'a> Reader<'a> {
     ) -> MidgeResult<bool> {
         let _scratch = self.memory.reserve(dir.key_bound(), "V6 point fence")?;
         let mut upper = Vec::with_capacity(dir.key_bound());
-        let start = dir.seek(key, snapshot, &mut upper)?;
-        for index in start..dir.count {
-            let record = dir.point(index, &mut upper)?;
+        let Some((mut index, mut record)) = dir.seek_point(key, snapshot, &mut upper)? else {
+            return Ok(false);
+        };
+        loop {
             if dir.depth != 0 {
                 let page = self.child(record.child, Kind::PointIndex)?;
                 let child = Directory::parse(&page, record.child.handle.offset, true)?;
@@ -383,8 +415,12 @@ impl<'a> Reader<'a> {
             if upper != key || sequence(best) > record.sequence {
                 return Ok(true);
             }
+            index += 1;
+            if index == dir.count {
+                return Ok(false);
+            }
+            record = dir.next_point(index, &mut upper)?;
         }
-        Ok(false)
     }
 
     fn covering(
@@ -392,14 +428,18 @@ impl<'a> Reader<'a> {
         dir: &Directory,
         key: &[u8],
         snapshot: u64,
-        best: &mut KeyState,
+        point_sequence: u64,
+        cover: &mut Option<u64>,
     ) -> MidgeResult<()> {
         for index in 0..dir.count {
             let record = dir.range(index)?;
             if record.start > key {
                 break;
             }
-            if record.end <= key || record.min > snapshot || record.max < sequence(best) {
+            if record.end <= key
+                || record.min > snapshot
+                || record.max < cover.unwrap_or(point_sequence)
+            {
                 continue;
             }
             if dir.depth == 0 {
@@ -410,9 +450,9 @@ impl<'a> Reader<'a> {
                 for range in decode_range_tombstones(page.data())? {
                     if range.visible_at(snapshot)
                         && range.covers(key)
-                        && range.seq >= sequence(best)
+                        && range.seq >= cover.unwrap_or(point_sequence)
                     {
-                        *best = KeyState::Tombstone(range.seq);
+                        *cover = Some(range.seq);
                     }
                 }
             } else {
@@ -421,7 +461,7 @@ impl<'a> Reader<'a> {
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("range tree depth"));
                 }
-                self.covering(&child, key, snapshot, best)?;
+                self.covering(&child, key, snapshot, point_sequence, cover)?;
             }
         }
         Ok(())

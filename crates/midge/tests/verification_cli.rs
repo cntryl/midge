@@ -5,6 +5,9 @@ use std::process::{Command, Output};
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[path = "verification_cli/format_11.rs"]
+mod format_11;
+
 fn fixture_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }

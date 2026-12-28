@@ -8,6 +8,14 @@ use super::{
 use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
 
 impl Catalog {
+    pub(in crate::selection) fn pending_count(&self) -> usize {
+        self.intents.pending.len()
+    }
+
+    pub(in crate::selection) fn retained_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
+        self.selected_tables().chain(self.live.retired.values())
+    }
+
     pub(in crate::selection) fn selected_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
         self.live
             .tables

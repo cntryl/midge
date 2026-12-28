@@ -3,6 +3,9 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[path = "midge/salvage.rs"]
+mod salvage;
+
 // The binary owns the process allocator; the library installs none. See
 // `docs/operations/performance-tuning.md`.
 #[cfg(feature = "alloc-mimalloc")]
@@ -18,10 +21,13 @@ const EXIT_INTERNAL: i32 = 5;
 const JSON_SCHEMA_VERSION: u32 = 1;
 const JSON_VERIFICATION_SCOPE: &str = "local_path";
 const USAGE: &str = "usage: midge verify [--json] <db-path>";
+const SALVAGE_USAGE: &str = "usage: midge salvage --json <db-path>";
 const HELP: &str = "midge storage diagnostics\n\n\
-Usage:\n  midge verify [--json] <db-path>\n\n\
-JSON output: schema_version 1, verification_scope local_path\n\n\
-Exit codes:\n  0  storage is healthy\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption or incompatible persisted state\n  5  unexpected internal failure";
+Usage:\n  midge verify [--json] <db-path>\n  midge salvage --json <db-path>\n\n\
+Verify JSON uses schema_version 1 and verification_scope local_path.\n\
+Salvage exports raw local FORMAT 11 WAL records as JSON Lines. Visibility is unknown.\n\
+Discard any export missing its final summary.\n\n\
+Exit codes:\n  0  storage is healthy or WAL export completed without omissions\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption, WAL omissions or incompatible persisted state\n  5  unexpected internal failure";
 
 fn main() {
     let outcome = run(std::env::args_os().skip(1));
@@ -38,6 +44,7 @@ enum OutputFormat {
 #[derive(Debug)]
 enum ParsedCommand {
     Help,
+    Salvage { path: PathBuf },
     Verify { path: PathBuf, format: OutputFormat },
 }
 
@@ -76,6 +83,7 @@ struct JsonReportOutput<'a> {
 #[derive(Debug)]
 enum OutcomePayload {
     Help,
+    Streamed,
     Report(StorageVerificationReport),
     Error(ErrorOutput),
 }
@@ -126,6 +134,7 @@ impl CliOutcome {
     fn render(&self) {
         match (&self.payload, self.format) {
             (OutcomePayload::Help, _) => println!("{HELP}"),
+            (OutcomePayload::Streamed, _) => {}
             (OutcomePayload::Report(report), OutputFormat::Json) => {
                 let output = JsonReportOutput {
                     schema_version: JSON_SCHEMA_VERSION,
@@ -178,6 +187,11 @@ fn run(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
 
     match command {
         ParsedCommand::Help => CliOutcome::help(),
+        ParsedCommand::Salvage { path } => CliOutcome {
+            exit_code: salvage::run(&path),
+            format: OutputFormat::Json,
+            payload: OutcomePayload::Streamed,
+        },
         ParsedCommand::Verify { path, format } => {
             if let Err(message) = validate_storage_path(&path) {
                 return CliOutcome::error(EXIT_STORAGE, format, ErrorKind::Storage, message);
@@ -206,13 +220,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
     if command == "--help" || command == "-h" {
         return Ok(ParsedCommand::Help);
     }
-    if command != "verify" {
+    let salvage = command == "salvage";
+    if command != "verify" && !salvage {
         return Err(ParseFailure {
             message: format!("unknown command '{}'; {USAGE}", command.to_string_lossy()),
             format,
         });
     }
 
+    let usage = if salvage { SALVAGE_USAGE } else { USAGE };
     let mut path = None;
     for arg in args.into_iter().skip(1) {
         if arg == "--json" {
@@ -223,23 +239,26 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
         }
         if arg.to_string_lossy().starts_with("--") {
             return Err(ParseFailure {
-                message: format!("unknown flag '{}'; {USAGE}", arg.to_string_lossy()),
+                message: format!("unknown flag '{}'; {usage}", arg.to_string_lossy()),
                 format,
             });
         }
         if path.replace(PathBuf::from(arg)).is_some() {
             return Err(ParseFailure {
-                message: USAGE.to_string(),
+                message: usage.to_string(),
                 format,
             });
         }
     }
 
-    path.map(|path| ParsedCommand::Verify { path, format })
-        .ok_or_else(|| ParseFailure {
-            message: USAGE.to_string(),
+    match (path, salvage, format) {
+        (Some(path), true, OutputFormat::Json) => Ok(ParsedCommand::Salvage { path }),
+        (Some(path), false, _) => Ok(ParsedCommand::Verify { path, format }),
+        _ => Err(ParseFailure {
+            message: usage.to_string(),
             format,
-        })
+        }),
+    }
 }
 
 fn validate_storage_path(path: &Path) -> Result<(), String> {
@@ -303,12 +322,11 @@ fn validate_optional_readable_file(path: &Path) -> Result<(), String> {
 /// variant is classified in exactly one place. Backpressure reports as
 /// `EXIT_DEGRADED`; an unknown write outcome reports as storage because it
 /// needs reconciliation and does not prove corruption.
-fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> CliOutcome {
-    let message = error.to_string();
+fn classify_error(error: &MidgeError) -> (i32, ErrorKind) {
     if matches!(error, MidgeError::NotFound | MidgeError::InvalidPath) {
-        return CliOutcome::error(EXIT_STORAGE, format, ErrorKind::Storage, message);
+        return (EXIT_STORAGE, ErrorKind::Storage);
     }
-    let (exit_code, kind) = match error.severity() {
+    match error.severity() {
         Severity::Caller => (EXIT_USAGE, ErrorKind::Usage),
         // A lost lease is an authority change, and transient faults are
         // environmental; both are storage-domain conditions.
@@ -318,8 +336,12 @@ fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> C
         Severity::Backpressure => (EXIT_DEGRADED, ErrorKind::Storage),
         Severity::Defect => (EXIT_INTERNAL, ErrorKind::Internal),
         Severity::Fatal => (EXIT_CORRUPTION, ErrorKind::Corruption),
-    };
-    CliOutcome::error(exit_code, format, kind, message)
+    }
+}
+
+fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> CliOutcome {
+    let (exit_code, kind) = classify_error(error);
+    CliOutcome::error(exit_code, format, kind, error.to_string())
 }
 
 /// Stable public process contract for successful verification reports.

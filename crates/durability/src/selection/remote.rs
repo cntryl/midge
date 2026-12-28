@@ -100,6 +100,9 @@ struct Control {
     epoch: u64,
     owner: Identity,
     handoff: Option<Identity>,
+    // The exact old private ROOT whose entire suffix this revision selected.
+    // Only the takeover revision can bridge an interrupted local replacement.
+    recovering_cache: Option<Fingerprint>,
     expires: u64,
     selected: Selected,
 }
@@ -113,6 +116,7 @@ impl Control {
         Ok(Self {
             revision,
             attempt: *uuid::Uuid::new_v4().as_bytes(),
+            recovering_cache: None,
             ..self.clone()
         })
     }
@@ -207,6 +211,12 @@ impl ControlStore {
             || control.revision == 0
             || control.attempt == [0; 16]
             || (control.expires == 0) != (control.owner == [0; 16])
+            || control.recovering_cache.is_some_and(|root| {
+                root == [0; 32]
+                    || control.expires == 0
+                    || control.handoff.is_some()
+                    || control.epoch < 2
+            })
             || control.handoff.is_some_and(|target| {
                 control.expires == 0 || target == [0; 16] || target == control.owner
             })
@@ -236,6 +246,7 @@ impl ControlStore {
         let (control, version) = self.load(&io)?;
         let root = control.selected.read(&io, self.database)?;
         if root.epoch > control.epoch
+            || (control.recovering_cache.is_some() && root.epoch != control.epoch)
             || (root.epoch == control.epoch && control.expires != 0 && root.owner != control.owner)
         {
             return Err(invalid("root writer exceeds selected ownership"));
@@ -304,6 +315,7 @@ impl ControlStore {
             epoch: root.epoch,
             owner: root.owner,
             handoff: None,
+            recovering_cache: None,
             expires: self.expiration()?,
             selected,
         };

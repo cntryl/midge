@@ -5,7 +5,6 @@ use super::{invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, MidgeError
 use crate::selection::table::{FrozenFlush, TableId, VerifiedTable};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_core::io::{open_persistent_handle, OpenOptions};
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
 use cntryl_midge_table::sst::v6::Reader;
@@ -113,13 +112,10 @@ impl<'a> TableFactory<'a> {
             .tables()
             .find_map(|(_, table)| (table.id() == id).then_some(table))
             .ok_or_else(|| invalid("unselected compaction input"))?;
-        let file = open_persistent_handle(
-            self.fs.as_ref(),
-            &FsPath::new(id.name()),
-            OpenOptions::READ_ONLY,
-        )
-        .map_err(FsError::into_midge)?;
-        selected.open_verified(file, budget.into())
+        let memory = budget.into();
+        selected
+            .pin_local(self.fs.as_ref(), &memory)?
+            .reader(memory)
     }
 }
 

@@ -5,13 +5,16 @@
 use super::{invalid, wire, Fingerprint, Identity};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
-use cntryl_midge_core::io::{FsError, FsPath, ReadFile, ReadFs};
+use cntryl_midge_core::io::{
+    open_persistent_handle, Fs, FsError, FsPath, FsResult, OpenOptions, ReadFile, ReadFs,
+};
 use cntryl_midge_table::sst::{
     read_memory::ReadMemory,
     v6::{Reader, FOOTER_SIZE, TAIL_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const MAGIC: [u8; 8] = *b"MDGT6F11";
 
@@ -34,6 +37,43 @@ pub struct VerifiedTable {
     digest: Fingerprint,
     pub(super) max_sequence: u64,
     remote: Option<remote::Version>,
+}
+
+/// An immutable local file pinned by a verified selection. Reader eviction
+/// may release the tail and pages without losing the exact file we hashed.
+#[derive(Clone)]
+pub struct PinnedTable {
+    file: Arc<dyn ReadFile>,
+    id: TableId,
+}
+
+impl ReadFile for PinnedTable {
+    fn read_at(&self, offset: u64, len: u64) -> FsResult<bytes::Bytes> {
+        self.file.read_at(offset, len)
+    }
+
+    fn len(&self) -> FsResult<u64> {
+        self.file.len()
+    }
+
+    fn has_read_ahead(&self) -> bool {
+        self.file.has_read_ahead()
+    }
+}
+
+impl PinnedTable {
+    /// Open a bounded reader over this exact handle, even after a rename.
+    ///
+    /// # Errors
+    /// Rejects changed identities, malformed pages and insufficient memory.
+    pub fn reader(&self, memory: ReadMemory) -> MidgeResult<Reader<'static>> {
+        Reader::open(
+            Box::new(self.clone()),
+            self.id.table,
+            self.id.family,
+            memory,
+        )
+    }
 }
 
 fn fingerprint(file: &dyn ReadFile, length: u64, memory: &ReadMemory) -> MidgeResult<Fingerprint> {
@@ -73,9 +113,7 @@ impl TableId {
     }
 
     fn file(self, fs: &dyn ReadFs) -> MidgeResult<Box<dyn ReadFile + '_>> {
-        let name = self.name();
-        fs.open_read(&FsPath::new(&name))
-            .map_err(|e| e.into_midge_for_existing_file(&name))
+        super::local::required_file(fs, &FsPath::new(self.name()))
     }
 
     /// Verify every data page, filter, fence and property before turning the
@@ -173,22 +211,40 @@ impl VerifiedTable {
         fs: &'a dyn ReadFs,
         memory: ReadMemory,
     ) -> MidgeResult<Reader<'a>> {
-        self.open_verified(self.id.file(fs)?, memory)
+        let file = self.id.file(fs)?;
+        self.check_handle(file.as_ref(), &memory)?;
+        Reader::open(file, self.id.table, self.id.family, memory)
     }
 
-    pub(super) fn open_verified<'a>(
-        &self,
-        file: Box<dyn ReadFile + 'a>,
-        memory: ReadMemory,
-    ) -> MidgeResult<Reader<'a>> {
+    /// Pin the verified file for a snapshot or compaction that outlives the
+    /// borrow of its filesystem. All reads use the same handle we hash here.
+    ///
+    /// # Errors
+    /// Rejects missing or changed tables and filesystems without owned handles.
+    pub fn pin_local(&self, fs: &dyn Fs, memory: &ReadMemory) -> MidgeResult<PinnedTable> {
+        let name = self.id.name();
+        let file = open_persistent_handle(fs, &FsPath::new(&name), OpenOptions::READ_ONLY)
+            .map_err(|error| match error {
+                FsError::NotFound(_) => invalid("missing selected V6 table"),
+                other => other.into_midge(),
+            })?;
+        self.check_handle(file.as_ref(), memory)?;
+        let file: Box<dyn ReadFile> = file;
+        Ok(PinnedTable {
+            file: Arc::from(file),
+            id: self.id,
+        })
+    }
+
+    fn check_handle(&self, file: &dyn ReadFile, memory: &ReadMemory) -> MidgeResult<()> {
         if self.remote.is_some() {
             return Err(invalid("remote table supplied to local reader"));
         }
         if file.len().map_err(FsError::into_midge)? != self.length
-            || fingerprint(file.as_ref(), self.length, &memory)? != self.digest
+            || fingerprint(file, self.length, memory)? != self.digest
         {
             return Err(invalid("local table differs from selected content"));
         }
-        Reader::open(file, self.id.table, self.id.family, memory)
+        Ok(())
     }
 }

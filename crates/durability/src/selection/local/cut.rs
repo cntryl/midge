@@ -6,11 +6,25 @@ use super::{
     Identity, MidgeResult, Namespace, ReadFs, Root, MAX_ROOT_BYTES, ROOT,
 };
 use crate::selection::{namespace::Roles, wire};
+use cntryl_midge_core::common::time::calendar::{parse_rfc3339, rfc3339};
 use cntryl_midge_core::io::Durability;
+use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 const MAGIC: [u8; 8] = *b"MDGEBK11";
 const CUT: &str = "CUT";
 const CHUNK: u64 = 64 * 1024;
+
+/// One offline capture. The immutable namespace binds the attempt as well
+/// as the database, so swapping CUT between two backups cannot select one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCut {
+    pub root: Root,
+    pub attempt: Identity,
+    pub through: u64,
+    pub captured_at: String,
+    pub engine_version: String,
+}
 
 fn copy(source: &dyn ReadFs, target: &dyn Fs, path: &FsPath, length: u64) -> MidgeResult<()> {
     let input = source
@@ -34,14 +48,17 @@ fn copy(source: &dyn ReadFs, target: &dyn Fs, path: &FsPath, length: u64) -> Mid
         .map_err(FsError::into_midge)
 }
 
-fn inspect(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Catalog> {
+fn inspect(fs: &dyn ReadFs, root: &Root) -> MidgeResult<(Catalog, u64)> {
     let catalog = Catalog::read(fs, root)?;
-    history::verify(fs, root, &catalog)?;
-    Ok(catalog)
+    let mut through = history::verify(fs, root, &catalog)?.link.last_sequence;
+    for (family, _) in catalog.families() {
+        through = through.max(catalog.family_frontier(family)?);
+    }
+    Ok((catalog, through))
 }
 
-fn stage(source: &dyn ReadFs, target: &dyn Fs, root: &Root, claim: Namespace) -> MidgeResult<()> {
-    let catalog = inspect(source, root)?;
+fn stage(source: &dyn ReadFs, target: &dyn Fs, root: &Root, claim: Namespace) -> MidgeResult<u64> {
+    let (catalog, through) = inspect(source, root)?;
     let dir = FsPath::new(".");
     if !target
         .list_dir(&dir)
@@ -68,8 +85,10 @@ fn stage(source: &dyn ReadFs, target: &dyn Fs, root: &Root, claim: Namespace) ->
     target
         .sync_dir(&dir, Durability::Durable)
         .map_err(FsError::into_midge)?;
-    inspect(target, root)?;
-    Ok(())
+    if inspect(target, root)?.1 != through {
+        return Err(invalid("changed backup frontier"));
+    }
+    Ok(through)
 }
 
 fn finish(target: &dyn Fs, name: &str, bytes: Vec<u8>) -> MidgeResult<()> {
@@ -101,12 +120,22 @@ pub fn backup(
     {
         return Err(invalid("invalid local backup source"));
     }
-    let marker = wire::encode(MAGIC, &root)?;
-    stage(
+    let captured_at = rfc3339(UtcDateTime::now());
+    let through = stage(
         source,
         target,
         &root,
         Namespace::new(database, attempt, Roles::BACKUP)?,
+    )?;
+    let marker = wire::encode(
+        MAGIC,
+        &BackupCut {
+            root: root.clone(),
+            attempt,
+            through,
+            captured_at,
+            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
     )?;
     finish(target, CUT, marker)?;
     Ok(root)
@@ -125,10 +154,31 @@ pub fn restore(
     database: Identity,
     attempt: Identity,
 ) -> MidgeResult<Root> {
-    if !Namespace::read_local(source)?.is_some_and(|n| n.matches_backup(database))
-        || source
-            .exists(&FsPath::new(ROOT))
-            .map_err(FsError::into_midge)?
+    let cut = read_backup(source)?;
+    if cut.root.database != database {
+        return Err(invalid("foreign backup database"));
+    }
+    let root = cut.root;
+    let encoded = root.encode()?;
+    stage(
+        source,
+        target,
+        &root,
+        Namespace::new(database, attempt, Roles::ALL)?,
+    )?;
+    super::write_marker(target)?;
+    finish(target, ROOT, encoded)?;
+    Ok(root)
+}
+
+/// Read and verify the complete cut before creating any restore paths.
+///
+/// # Errors
+/// Refuses foreign claims, active stores, corrupt contents and extra files.
+pub fn read_backup(source: &dyn ReadFs) -> MidgeResult<BackupCut> {
+    if source
+        .exists(&FsPath::new(ROOT))
+        .map_err(FsError::into_midge)?
     {
         return Err(invalid("foreign backup namespace"));
     }
@@ -143,24 +193,38 @@ pub fn restore(
     if bytes.len() as u64 != size {
         return Err(invalid("short backup cut"));
     }
-    let root: Root = wire::decode(MAGIC, &bytes)?;
-    if root.database != database || root.remote_ancestor.is_some() || root.active.is_none() {
+    let cut: BackupCut = wire::decode(MAGIC, &bytes)?;
+    let root = &cut.root;
+    let expected = Namespace::new(root.database, cut.attempt, Roles::BACKUP)?;
+    if Namespace::read_local(source)? != Some(expected)
+        || root.remote_ancestor.is_some()
+        || root.active.is_none()
+        || parse_rfc3339(&cut.captured_at).is_none()
+        || cut.engine_version.is_empty()
+    {
         return Err(invalid("foreign or remote selection"));
     }
-    let encoded = root.encode()?;
-    history::inventory(source, &root, |path, length| {
+    let (catalog, through) = inspect(source, root)?;
+    if through != cut.through {
+        return Err(invalid("backup frontier differs from selected history"));
+    }
+    // Namespace, CUT, manifest and intents, plus selected SSTs and WAL.
+    // Every required name is checked independently of directory enumeration.
+    let mut count = 4 + catalog.selected_tables().count();
+    history::inventory(source, root, |path, length| {
         if source.metadata(&path).map_err(FsError::into_midge)?.len != length {
             return Err(invalid("wrong backup extent"));
         }
+        count += 1;
         Ok(())
     })?;
-    stage(
-        source,
-        target,
-        &root,
-        Namespace::new(database, attempt, Roles::ALL)?,
-    )?;
-    super::write_marker(target)?;
-    finish(target, ROOT, encoded)?;
-    Ok(root)
+    if source
+        .list_dir(&FsPath::new("."))
+        .map_err(FsError::into_midge)?
+        .len()
+        != count
+    {
+        return Err(invalid("unexpected backup contents"));
+    }
+    Ok(cut)
 }

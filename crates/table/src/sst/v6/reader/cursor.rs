@@ -202,13 +202,29 @@ impl Iterator for RawCursor<'_> {
     }
 }
 
-/// A point-state scan borrows the table and keeps only the current index
-/// path, a restart interval and the first entry of the following key.
+enum ScanReader<'a> {
+    Borrowed(&'a Reader<'a>),
+    Pinned(Arc<Reader<'a>>),
+}
+
+impl<'a> std::ops::Deref for ScanReader<'a> {
+    type Target = Reader<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(reader) => reader,
+            Self::Pinned(reader) => reader,
+        }
+    }
+}
+
+/// A point-state scan keeps only the current index path, a restart
+/// interval and the first entry of the following key.
 pub struct SnapshotCursor<'a> {
-    reader: &'a Reader<'a>,
+    reader: ScanReader<'a>,
     points: PointPath,
     snapshot: u64,
-    now: u64,
+    now: Option<u64>,
     entries: Option<BlockEntryCursor>,
     pending: Option<ScanEntry>,
     failed: Option<MidgeError>,
@@ -231,10 +247,35 @@ impl Reader<'_> {
         now: u64,
     ) -> MidgeResult<SnapshotCursor<'_>> {
         Ok(SnapshotCursor {
-            reader: self,
+            reader: ScanReader::Borrowed(self),
             points: PointPath::new(self, start, end, reverse)?,
             snapshot,
-            now,
+            now: Some(now),
+            entries: None,
+            pending: None,
+            failed: None,
+        })
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// Pin the table for a lazy engine merge. The caller applies range
+    /// tombstones and TTL after resolving versions from every source.
+    ///
+    /// # Errors
+    /// Rejects invalid index pages, failed reads and insufficient memory.
+    pub fn raw_state_scan(
+        self: &Arc<Self>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        reverse: bool,
+        snapshot: u64,
+    ) -> MidgeResult<SnapshotCursor<'a>> {
+        Ok(SnapshotCursor {
+            reader: ScanReader::Pinned(Arc::clone(self)),
+            points: PointPath::new(self, start, end, reverse)?,
+            snapshot,
+            now: None,
             entries: None,
             pending: None,
             failed: None,
@@ -272,7 +313,7 @@ impl SnapshotCursor<'_> {
                 .entries
                 .take()
                 .map_or_else(ScanIntervalScratch::default, BlockEntryCursor::into_scratch);
-            let Some(child) = self.points.next_leaf(self.reader)? else {
+            let Some(child) = self.points.next_leaf(&self.reader)? else {
                 return Ok(None);
             };
             let page = self.reader.read_child(child, Kind::Points)?;
@@ -294,9 +335,8 @@ impl Iterator for SnapshotCursor<'_> {
             return Some(Err(error.replay()));
         }
         let mut pending = self.pending.take();
-        let result = next_snapshot_state(&mut pending, self.snapshot, Some(self.now), || {
-            self.next_entry()
-        });
+        let result =
+            next_snapshot_state(&mut pending, self.snapshot, self.now, || self.next_entry());
         match result {
             Ok(row) => {
                 self.pending = pending;

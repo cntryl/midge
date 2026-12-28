@@ -116,15 +116,29 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
         }
-        let reader = snapshot.sst_reader(file_meta)?;
-        let (state, read_stats) = reader.get_raw_state_at_with_stats(key, self.snapshot_seq)?;
-        if read_stats.sst_touched {
+        let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.selected {
+            let reader = tables.reader(file_meta)?;
+            let before = reader.read_counts().1;
+            let (state, covered) = reader.raw_state_at(key, self.snapshot_seq)?;
+            (
+                state,
+                covered,
+                true,
+                reader.read_counts().1.saturating_sub(before),
+            )
+        } else {
+            let reader = snapshot.sst_reader(file_meta)?;
+            let (state, traffic) = reader.get_raw_state_at_with_stats(key, self.snapshot_seq)?;
+            let covered = reader.max_covering_tombstone_seq(key, self.snapshot_seq);
+            (state, covered, traffic.sst_touched, traffic.blocks_read)
+        };
+        if touched {
             self.ssts_touched = self.ssts_touched.saturating_add(1);
             if file_meta.level == 0 {
                 self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
             }
         }
-        self.blocks_read = self.blocks_read.saturating_add(read_stats.blocks_read);
+        self.blocks_read = self.blocks_read.saturating_add(blocks);
         ReadSnapshot::merge_best_state(&mut self.best_state, state)?;
 
         if self.observe == Observe::Reads {
@@ -133,9 +147,7 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_range_tombstone_scan();
         }
-        self.covering_tombstone_seq = self
-            .covering_tombstone_seq
-            .max(reader.max_covering_tombstone_seq(key, self.snapshot_seq));
+        self.covering_tombstone_seq = self.covering_tombstone_seq.max(covered);
         Ok(())
     }
 
@@ -237,7 +249,11 @@ impl ReadSnapshot {
         extent: Extent,
     ) -> MidgeResult<PointReadWalk> {
         let mut walk = PointReadWalk::new(snapshot_seq, observe);
-        let stop = |walk: &PointReadWalk| extent == Extent::FirstHit && walk.decided();
+        // A selected V6 catalog proves membership. Merge every matching
+        // source until the catalog also proves level-wide sequence order.
+        let stop = |walk: &PointReadWalk| {
+            self.selected.is_none() && extent == Extent::FirstHit && walk.decided()
+        };
 
         walk.visit_memtable(&self.memtable, key)?;
         for imm in self.immutable_memtables.iter().rev() {
@@ -255,7 +271,11 @@ impl ReadSnapshot {
         let candidates = self.sst_view.point_candidates(key);
         let mut start = 0;
         while start < candidates.len() && !stop(&walk) {
-            let end = point_group_end(&candidates, start);
+            let end = if self.selected.is_some() {
+                candidates.len()
+            } else {
+                point_group_end(&candidates, start)
+            };
             for file_meta in &candidates[start..end] {
                 walk.visit_sst(self, file_meta, key)?;
             }

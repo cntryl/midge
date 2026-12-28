@@ -4,6 +4,7 @@ use super::{
     history, invalid, BlockingCloud, Catalog, ControlStore, Identity, MidgeError, MidgeResult,
     Namespace, OperationDeadline, Root, Selected, Writer, MAX_ROOT_BYTES,
 };
+use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
     digest,
     local::{self, CacheJournal},
@@ -14,12 +15,42 @@ use crate::wal::encoding::TxnBatchRecord;
 use cntryl_midge_core::io::{Fs, ReadFs};
 use std::sync::Arc;
 
+mod resume;
+
+impl super::Control {
+    fn check_cache(&self, cache: &Root, tip: Option<super::Link>) -> MidgeResult<()> {
+        let owner = self.epoch == cache.epoch && self.owner == cache.owner;
+        // A takeover revision can only attest to the old cache if the
+        // entire selected private prefix is now the exact shared tip.
+        let interrupted = self.epoch > cache.epoch
+            && self.recovering_cache == Some(cache.identity()?)
+            && cache.active.zip(tip).is_some_and(|(prefix, link)| {
+                prefix.segment == link.segment && prefix.digest == link.digest
+            });
+        if self.handoff.is_some() || !(owner || interrupted) {
+            return Err(MidgeError::Fenced(
+                "private cache belongs to a different writer".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Writer<'_> {
     /// Bind one private cache to this writer's confirmed reservation.
     ///
     /// # Errors
     /// Rejects stale owners, exhausted ranges and an already claimed cache.
     pub fn start_cache(&mut self, fs: Arc<dyn Fs>, attempt: Identity) -> MidgeResult<CacheJournal> {
+        self.bind_cache(fs, attempt, None)
+    }
+
+    fn bind_cache(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        attempt: Identity,
+        resume: Option<(&Root, Arc<FsLeaderStore>)>,
+    ) -> MidgeResult<CacheJournal> {
         self.upload_plan()?;
         if self.cache.is_some() {
             return Err(MidgeError::Fenced(
@@ -51,17 +82,32 @@ impl Writer<'_> {
             },
             attempt,
             Arc::downgrade(&authority),
+            resume,
         )?;
         self.cache = Some(authority);
         Ok(journal)
     }
 }
 
-fn ancestor(io: &BlockingCloud<'_>, current: &Root, expected: Fingerprint) -> MidgeResult<Root> {
+fn ancestor(
+    io: &BlockingCloud<'_>,
+    current: &Root,
+    expected: Fingerprint,
+    lease: Option<&LeaderRecord>,
+) -> MidgeResult<Root> {
     let mut root = current.clone();
+    let mut proven = lease.is_none();
     // Bound the number of historical references checked on a damaged cache.
     for _ in 0..=1024 {
+        // A crash after local lease acquisition but before ROOT replacement
+        // can leave the lease at an intermediate, already selected epoch.
+        proven |= lease.is_some_and(|record| {
+            record.epoch == root.epoch && record.holder_id == hex::encode(root.owner)
+        });
         if root.identity()? == expected {
+            if !proven {
+                return Err(MidgeError::Fenced("unrelated private cache lease".into()));
+            }
             return Ok(root);
         }
         if root.generation == 1 {
@@ -86,12 +132,22 @@ pub(super) fn validate_cache(
     cache: &Root,
     remote: &Root,
 ) -> MidgeResult<()> {
+    validate_claim(io, cache, remote, None)
+}
+
+fn validate_claim(
+    io: &BlockingCloud<'_>,
+    cache: &Root,
+    remote: &Root,
+    lease: Option<&LeaderRecord>,
+) -> MidgeResult<()> {
     let base = ancestor(
         io,
         remote,
         cache
             .remote_ancestor
             .ok_or_else(|| invalid("missing cache ancestor"))?,
+        lease,
     )?;
     if base.owner != cache.owner
         || base.epoch != cache.epoch
@@ -126,12 +182,7 @@ impl ControlStore {
         }
         let cache = local::read(fs, self.database)?;
         let (control, version, snapshot) = self.recover(deadline)?;
-        if control.epoch != cache.epoch || control.owner != cache.owner || control.handoff.is_some()
-        {
-            return Err(MidgeError::Fenced(
-                "private cache belongs to a different writer".into(),
-            ));
-        }
+        control.check_cache(&cache, snapshot.tip)?;
         let io = BlockingCloud::new(&self.cloud, deadline);
         validate_cache(&io, &cache, &snapshot.root)?;
         Catalog::read(fs, &cache)?;

@@ -135,10 +135,20 @@ impl Root {
         &self,
         source: &mut (impl Read + Seek),
         previous: Option<Link>,
-        mut export: impl FnMut(RawRecord) -> MidgeResult<()>,
+        export: impl FnMut(RawRecord) -> MidgeResult<()>,
     ) -> MidgeResult<SalvageReport> {
         self.validate()?;
         let selected = self.active.ok_or_else(|| invalid("no active WAL"))?;
+        self.salvage_prefix(source, selected, previous, export)
+    }
+
+    pub(in crate::selection) fn salvage_prefix(
+        &self,
+        source: &mut (impl Read + Seek),
+        selected: Prefix,
+        previous: Option<Link>,
+        mut export: impl FnMut(RawRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<SalvageReport> {
         source.rewind().map_err(MidgeError::Io)?;
         let mut frames = open(source, self, selected, previous)?;
         let mut progress = Progress::new(previous, self.sequence_limit);
@@ -146,10 +156,15 @@ impl Root {
             let end = selected.end - frames.remaining;
             let before = frames.hash.clone();
             if frames.remaining == 0 {
-                let digest = before.finalize().into();
-                let damage =
-                    (selected.digest != digest).then(|| invalid("WAL selection digest mismatch"));
-                break (Prefix { digest, ..selected }, damage);
+                if before.finalize()[..] != selected.digest {
+                    // All transaction frames pass individually, so there is
+                    // no trustworthy boundary before the unexpected bytes.
+                    return Ok(SalvageReport {
+                        omitted: 0..selected.end,
+                        damage: Some(invalid("WAL selection digest mismatch")),
+                    });
+                }
+                break (selected, None);
             }
             match frames.transaction(&mut progress, |_, _| Ok(())) {
                 Ok(()) => {}

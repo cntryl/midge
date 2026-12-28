@@ -6,6 +6,9 @@ use super::{checked_end, invalid, size, BlockHandle, Buf, BufMut, Bytes, MidgeRe
 use crate::sst::data_block::RESTART_INTERVAL;
 use crate::sst::encoding::{put_varint, take, take_varint};
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const MAX_DEPTH: u32 = 4;
 pub(super) const PARTITION: usize = 32 * 1024;
 
@@ -233,32 +236,36 @@ impl Directory {
         })
     }
 
-    pub fn point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
-        upper.clear();
-        let first = if self.depth == 0 {
-            index - index % RESTART_INTERVAL
+    fn point_fence(&self, index: usize) -> MidgeResult<(usize, &[u8], &[u8])> {
+        let row = self.row(index);
+        let mut pos = 0;
+        let shared = if self.depth == 0 {
+            take_varint(row, &mut pos)? as usize
         } else {
-            index
+            0
         };
-        let mut fields = &[][..];
-        for i in first..=index {
-            let row = self.row(i);
-            let mut pos = 0;
-            let shared = if self.depth == 0 {
-                take_varint(row, &mut pos)? as usize
-            } else {
-                0
-            };
-            if shared > upper.len() {
-                return Err(invalid("invalid shared fence"));
-            }
-            upper.truncate(shared);
-            upper.extend_from_slice(key(row, &mut pos)?);
-            fields = &row[pos..];
-            if fields.len() != if self.depth == 0 { 37 } else { 28 } {
-                return Err(invalid("point record extent"));
-            }
+        if shared != 0 && index.is_multiple_of(RESTART_INTERVAL) {
+            return Err(invalid("shared restart fence"));
         }
+        let suffix = key(row, &mut pos)?;
+        let fields = &row[pos..];
+        if fields.len() != if self.depth == 0 { 37 } else { 28 } {
+            return Err(invalid("point record extent"));
+        }
+        Ok((shared, suffix, fields))
+    }
+
+    fn extend_fence(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<&[u8]> {
+        let (shared, suffix, fields) = self.point_fence(index)?;
+        if shared > upper.len() {
+            return Err(invalid("invalid shared fence"));
+        }
+        upper.truncate(shared);
+        upper.extend_from_slice(suffix);
+        Ok(fields)
+    }
+
+    fn point_record(&self, mut fields: &[u8]) -> MidgeResult<PointRecord<'_>> {
         let sequence = fields.get_u64_le();
         let child = self.child(&mut fields)?;
         let (bloom, continues) = if self.depth == 0 {
@@ -280,17 +287,72 @@ impl Directory {
         })
     }
 
+    pub fn point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
+        upper.clear();
+        if self.depth == 0 {
+            for i in index - index % RESTART_INTERVAL..index {
+                self.extend_fence(i, upper)?;
+            }
+        }
+        self.next_point(index, upper)
+    }
+
+    /// `upper` must hold the preceding fence unless this row is independent.
+    pub fn next_point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
+        self.point_record(self.extend_fence(index, upper)?)
+    }
+
     pub fn seek(&self, target: &[u8], snapshot: u64, scratch: &mut Vec<u8>) -> MidgeResult<usize> {
-        let (mut lo, mut hi) = (0, self.count);
+        Ok(self
+            .seek_point(target, snapshot, scratch)?
+            .map_or(self.count, |(i, _)| i))
+    }
+
+    /// Find the first (key ascending, sequence descending) fence at or
+    /// beyond the target. Search independent fences in place, then decode
+    /// at most one intervening interval. Leave the winning key in scratch.
+    pub fn seek_point(
+        &self,
+        target: &[u8],
+        snapshot: u64,
+        scratch: &mut Vec<u8>,
+    ) -> MidgeResult<Option<(usize, PointRecord<'_>)>> {
+        let before = |key: &[u8], sequence: u64| {
+            key.cmp(target)
+                .then_with(|| snapshot.cmp(&sequence))
+                .is_lt()
+        };
+        let stride = if self.depth == 0 { RESTART_INTERVAL } else { 1 };
+        let (mut lo, mut hi) = (0, self.count.div_ceil(stride));
+        let mut previous = None;
+        let mut candidate = None;
         while lo < hi {
             let mid = usize::midpoint(lo, hi);
-            let row = self.point(mid, scratch)?;
-            if scratch.as_slice() < target || (scratch == target && row.sequence > snapshot) {
+            let index = mid * stride;
+            let (_, key, fields) = self.point_fence(index)?;
+            let row = self.point_record(fields)?;
+            if before(key, row.sequence) {
+                previous = Some((index, key));
                 lo = mid + 1;
             } else {
+                candidate = Some((index, key, row));
                 hi = mid;
             }
         }
-        Ok(lo)
+        if let Some((start, key)) = previous.filter(|_| self.depth == 0) {
+            scratch.clear();
+            scratch.extend_from_slice(key);
+            for index in start + 1..(start + stride).min(self.count) {
+                let row = self.next_point(index, scratch)?;
+                if !before(scratch, row.sequence) {
+                    return Ok(Some((index, row)));
+                }
+            }
+        }
+        Ok(candidate.map(|(index, key, row)| {
+            scratch.clear();
+            scratch.extend_from_slice(key);
+            (index, row)
+        }))
     }
 }
