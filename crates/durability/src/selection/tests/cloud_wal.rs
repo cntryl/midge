@@ -14,6 +14,50 @@ fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>
 }
 
 #[test]
+fn should_keep_the_live_suffix_when_a_dropped_family_covers_only_the_first_segment() {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let family = writer.create_family("events", [8; 16], &deadline).unwrap();
+    let root = source.read(&deadline).unwrap();
+    let mut log = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let mut txn = batch(1, 1);
+    txn.family = family;
+    let mut first = row(2);
+    first.cf_id = family;
+    log.append(txn, [Ok([first])]).unwrap();
+    let (a, prefix, summary) = log.seal().unwrap();
+    let (b, last, _) = segment(&root, 2, Some(summary.link), 5);
+    let plan = writer.upload_plan().unwrap();
+    let head = plan.stage(&a, prefix, None, &deadline).unwrap();
+    let tail = plan.stage(&b, last, Some(summary.link), &deadline).unwrap();
+    writer.publish_wal([9; 16], &head, &deadline).unwrap();
+    writer.publish_wal([10; 16], &tail, &deadline).unwrap();
+
+    // Act
+    writer.drop_family(family, [11; 16], &deadline).unwrap();
+    let retired = writer.retire_covered([12; 16], &deadline).unwrap();
+    let fresh = control(&store, &clock);
+    let mut rows = vec![];
+    let selected = fresh
+        .replay(&deadline, |_, record| {
+            rows.push(record);
+            Ok(())
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(retired, 1);
+    assert_eq!(selected.anchor, prefix.digest);
+    assert_eq!(selected.anchor_sequence, 3);
+    assert_eq!(rows, [row(6)]);
+    assert!(store.image().objects.values().any(|body| *body == a));
+}
+
+#[test]
 fn should_replay_a_transaction_across_multiple_bounded_cloud_ranges() {
     // Arrange
     let store = SimulatedObjectStore::eager();

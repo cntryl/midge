@@ -176,6 +176,27 @@ fn respond(state: &mut State, request: Request) -> Response {
         .requests
         .push((request.method.clone(), request.path.clone()));
     let dialect = state.dialect;
+    if matches!(dialect, Dialect::GcsXml)
+        && request.method == "GET"
+        && request
+            .path
+            .split('?')
+            .next()
+            .is_some_and(|p| p.trim_end_matches('/') == "/bucket")
+    {
+        let mut body = String::from("<ListBucketResult>");
+        for key in state
+            .objects
+            .keys()
+            .filter_map(|path| path.strip_prefix("/bucket/"))
+        {
+            body.push_str("<Contents><Key>");
+            body.push_str(key);
+            body.push_str("</Key></Contents>");
+        }
+        body.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
+        return Response::new(200, body.into_bytes());
+    }
     let existing = state.objects.get(&request.path);
     if dialect.precondition_fails(&request, existing.map(|(_, version)| *version)) {
         return dialect.precondition_failed();

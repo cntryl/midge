@@ -4,6 +4,13 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{Fs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_durability::selection::table::TableId;
+use cntryl_midge_durability::selection::{
+    remote::ControlStore,
+    table::VerifiedTable,
+    wal::{SegmentWriter, Transaction},
+    Genesis,
+};
+use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
 use cntryl_midge_table::sst::v6::{Builder, Point};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +22,6 @@ const ID: TableId = TableId {
 };
 
 fn candidate(fixture: &Fixture) -> Arc<dyn Fs> {
-    let mut bytes = Vec::new();
     let rows = (0..256_u32).map(|n| Point {
         key: n.to_be_bytes().to_vec(),
         value: Some(vec![1; 1024]),
@@ -23,16 +29,21 @@ fn candidate(fixture: &Fixture) -> Arc<dyn Fs> {
         sequence: 1,
         expiration: None,
     });
+    stage_table(fixture, ID, rows)
+}
+
+fn stage_table(fixture: &Fixture, id: TableId, rows: impl Iterator<Item = Point>) -> Arc<dyn Fs> {
+    let mut bytes = Vec::new();
     Builder {
-        table: ID.table,
-        family: ID.family,
+        table: id.table,
+        family: id.family,
         page_bytes: 4096,
         compression: CompressionPolicy::None,
     }
     .write(&mut bytes, rows, &[])
     .unwrap();
-    let path = fixture.dialect.path(&ID.remote_key());
-    std::fs::write(fixture.directory.path().join(ID.name()), &bytes).unwrap();
+    let path = fixture.dialect.path(&id.remote_key());
+    std::fs::write(fixture.directory.path().join(id.name()), &bytes).unwrap();
     fixture
         .state
         .lock()
@@ -40,6 +51,126 @@ fn candidate(fixture: &Fixture) -> Arc<dyn Fs> {
         .objects
         .insert(path, (bytes, 1));
     Arc::new(RealFs::new(fixture.directory.path()).unwrap())
+}
+
+#[test]
+fn should_retain_the_selected_cloud_table_after_compaction_and_wal_retirement() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    let store = ControlStore::new(
+        cloud.clone(),
+        ID.database,
+        Arc::new(clock),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let genesis = Genesis {
+        database: ID.database,
+        owner: [1; 16],
+        epoch: 1,
+        publication: [2; 16],
+        sequence_limit: 16,
+        segment_limit: 8,
+    };
+    let mut writer = store.initialize([3; 16], genesis, &deadline).unwrap();
+    let root = store.read(&deadline).unwrap();
+    let mut segment = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let txn = Transaction {
+        id: 1,
+        family: 0,
+        begin: 1,
+        commit: 3,
+    };
+    let row = TxnBatchRecord {
+        cf_id: 0,
+        op: WalOpKind::Insert,
+        key: bytes::Bytes::from_static(b"k"),
+        value: Some(bytes::Bytes::from_static(b"v")),
+        seq: 2,
+        expiration: None,
+        range_end: None,
+    };
+    segment.append(txn, [Ok([row])]).unwrap();
+    let (bytes, prefix, _) = segment.seal().unwrap();
+    let staged = writer
+        .upload_plan()
+        .unwrap()
+        .stage(&bytes, prefix, None, &deadline)
+        .unwrap();
+    writer.publish_wal([4; 16], &staged, &deadline).unwrap();
+    let output = remote_output(&fixture, cloud.clone(), &deadline, 5);
+
+    // Act
+    assert!(writer
+        .prepare_flush([6; 16], 2, vec![output.clone()], &deadline)
+        .is_err());
+    writer
+        .prepare_flush([7; 16], 3, vec![output], &deadline)
+        .unwrap();
+    assert_eq!(writer.retire_covered([8; 16], &deadline).unwrap(), 0);
+    writer.commit_intent([7; 16], [9; 16], &deadline).unwrap();
+    let next = remote_output(&fixture, cloud.clone(), &deadline, 10);
+    writer
+        .prepare_compaction([11; 16], vec![[5; 16]], 1, vec![next], &deadline)
+        .unwrap();
+    writer.commit_intent([11; 16], [12; 16], &deadline).unwrap();
+    let retired = writer.retire_covered([13; 16], &deadline).unwrap();
+    writer.release(&deadline).unwrap();
+    let selected = store
+        .replay(&deadline, |_, _| panic!("covered WAL replay"))
+        .unwrap();
+    let next = store.acquire([14; 16], &deadline).unwrap();
+
+    // Assert
+    assert_eq!(retired, 1);
+    assert_eq!(selected.anchor, prefix.digest);
+    assert!(selected.wal.is_none());
+    assert!(next.catalog().retired([5; 16]));
+    assert!(!next.catalog().pending([11; 16]));
+    let tables = next.catalog().tables().collect::<Vec<_>>();
+    assert_eq!(tables.len(), 1);
+    let (level, table) = tables[0];
+    assert_eq!(level, 1);
+    assert_eq!(table.id().table, [10; 16]);
+    let local = Arc::new(RealFs::new(fixture.directory.path()).unwrap());
+    let view = table.remote_view(local, cloud, &deadline).unwrap();
+    let reader = view
+        .reader(ResourceBudget::new(1024 * 1024).into())
+        .unwrap();
+    assert!(
+        matches!(reader.get(b"k", 3, 0).unwrap(), KeyState::Value(v, 2, ..) if v.as_ref() == b"v")
+    );
+}
+
+fn remote_output(
+    fixture: &Fixture,
+    cloud: Arc<CloudStorage>,
+    deadline: &OperationDeadline,
+    id: u8,
+) -> VerifiedTable {
+    let table = TableId {
+        database: ID.database,
+        family: 0,
+        table: [id; 16],
+    };
+    let row = Point {
+        key: b"k".to_vec(),
+        value: Some(b"v".to_vec()),
+        op_type: EntryType::Put,
+        sequence: 2,
+        expiration: None,
+    };
+    let local = stage_table(fixture, table, std::iter::once(row));
+    let memory = ResourceBudget::new(1024 * 1024);
+    table
+        .verify(local.as_ref(), memory.clone().into())
+        .unwrap()
+        .bind_remote(local, cloud, deadline, &memory.into())
+        .unwrap()
 }
 
 #[test]
