@@ -69,8 +69,14 @@ writer authority and connect uploads, backpressure and acknowledgement waiters.
 The [journal group adapter](../../crates/durability/src/selection/local/journal/group.rs)
 accepts the engine's prepared transactions. A strict barrier can cover
 earlier buffered groups and select an exact offset even when later bytes
-reach storage. Append IDs and sync generations are independent. The WAL
-actor still needs a worker that owns this journal.
+reach storage. Append IDs and sync generations are independent. The
+[journal worker](../../crates/durability/src/selection/local/journal/worker.rs)
+owns the active log and handles the WAL actor's sequenced submissions.
+The actor validates the selected epoch, segment, offset and sequence
+before advancing its frontier. The journal provides the durable proof.
+An actor test injects this worker and recovers the strict group after
+power loss. Engine startup still opens the existing writer. Rotation,
+spill and the remaining write policies need their own integration.
 
 The [cloud publication path](../../crates/durability/src/selection/remote/publication.rs)
 prepares flushes and compactions with verified V6 outputs. A local GCS XML
