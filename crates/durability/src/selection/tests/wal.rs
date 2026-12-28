@@ -112,6 +112,79 @@ fn batch(begin: u64, count: u64) -> Transaction {
     }
 }
 
+#[test]
+fn should_replay_a_rotated_chain_once_and_reject_damage_before_delivering_any_rows() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.rotate([7; 16]).unwrap();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    log.rotate([8; 16]).unwrap();
+    log.append(batch(8, 1), [Ok([row(9)])]).unwrap();
+    let last = log.sync_group([9; 16]).unwrap().clone();
+    drop(log);
+    device.power_loss_with(|_| 0);
+
+    // Act
+    let mut rows = Vec::new();
+    let root = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    assert_eq!(last, root);
+    assert_eq!(rows, [row(2), row(5), row(9)]);
+    let history = local::history_path(root.wal.as_ref().unwrap().id);
+    for path in [
+        local::segment_path(1),
+        local::segment_path(2),
+        local::segment_path(3),
+        history,
+    ] {
+        let mut files = device.files();
+        files.get_mut(&path.0).unwrap().pop();
+        let bad = CrashDevice::with_files(&files);
+        assert!(local::replay(&bad.fs(), DATABASE, |_, _| panic!("incomplete chain")).is_err());
+    }
+}
+
+#[test]
+fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let before = log.sync_group([7; 16]).unwrap().clone();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(2).0,
+        nth: 1,
+        effect: FaultEffect::After,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let result = log.rotate([8; 16]);
+
+    // Assert
+    assert!(result.is_err());
+    assert!(device.fired(fault));
+    assert!(log.sync_group([9; 16]).is_err());
+    device.power_loss_with(|d| d.options - 1);
+    let mut rows = Vec::new();
+    let recovered = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, [row(2)]);
+    assert_eq!(recovered, before);
+}
+
 fn segment() -> (Root, Vec<u8>, usize) {
     let mut root = first();
     let mut bytes = Vec::new();
