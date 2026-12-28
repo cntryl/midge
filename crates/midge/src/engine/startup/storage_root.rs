@@ -145,8 +145,11 @@ fn probe_cloud_claims(opts: &OpenOptions, scope: Option<&DeadlineScope>) -> Midg
                     None,
                     timeout,
                 )?;
-                if let Some(existing) = store.open_existing()? {
-                    probe(&CloudStorage::from_object_store(existing, timeout))?;
+                if let Some(directory) = store.cache_root_exclusion() {
+                    if let Some(scope) = scope {
+                        scope.check("simulated cloud namespace admission")?;
+                    }
+                    Namespace::refuse_claimed_local(root.as_ref(), directory)?;
                 }
             }
         }

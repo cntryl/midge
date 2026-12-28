@@ -60,6 +60,21 @@ fn incompatible() -> MidgeError {
 }
 
 impl Namespace {
+    /// Check a filesystem-backed object store without opening a writable
+    /// backend. A partial claim is sufficient to refuse startup.
+    ///
+    /// # Errors
+    /// Propagates I/O failures and refuses an existing claim.
+    pub fn refuse_claimed_local(fs: &dyn ReadFs, directory: &str) -> MidgeResult<()> {
+        if fs
+            .exists(&FsPath::new(format!("{directory}/{NAMESPACE}")))
+            .map_err(FsError::into_midge)?
+        {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
     /// Check for an exclusive claim before this build attempts to bootstrap
     /// a different format. A torn claim still reserves the prefix.
     ///
