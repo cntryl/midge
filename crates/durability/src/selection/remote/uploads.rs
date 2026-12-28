@@ -5,11 +5,14 @@ use super::{
     OperationDeadline, Root, Writer,
 };
 use crate::selection::{
-    invalid,
+    invalid, local,
+    namespace::Namespace,
     wal::{self, Transaction},
     Prefix,
 };
 use crate::wal::encoding::TxnBatchRecord;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::io::{FsError, ReadFs};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -31,6 +34,41 @@ pub struct StagedWal {
 }
 
 impl UploadPlan {
+    /// Stage a sealed cache segment independently of the writer. Selection
+    /// supplies the exact extent, digest and predecessor, even during rotation.
+    ///
+    /// # Errors
+    /// Rejects an active or foreign segment, memory pressure, damage and
+    /// provider failures. Only the live writer can publish the result.
+    pub fn stage_cached(
+        &self,
+        fs: &dyn ReadFs,
+        segment: u64,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<StagedWal> {
+        let database = self.reservation.database;
+        if !Namespace::read_local(fs)?.is_some_and(|ns| ns.matches_local(database, true)) {
+            return Err(invalid("foreign upload cache"));
+        }
+        let cache = local::read(fs, database)?;
+        if cache.epoch != self.reservation.epoch
+            || cache.owner != self.reservation.owner
+            || cache.remote_ancestor.is_none()
+        {
+            return Err(invalid("cache belongs to another writer"));
+        }
+        let (prefix, previous) = crate::selection::history::sealed_segment(fs, &cache, segment)?;
+        let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
+        let _resident = memory.reserve(bytes.saturating_mul(3), "cached WAL upload")?;
+        let path = local::segment_path(segment);
+        let file = fs
+            .open_read(&path)
+            .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
+        let body = file.read_at(0, prefix.end).map_err(FsError::into_midge)?;
+        self.stage(&body, prefix, previous, deadline)
+    }
+
     /// Upload a complete segment and verify it in bounded ranges. The caller
     /// owns admission for the resident segment and provider upload buffers.
     ///

@@ -215,6 +215,27 @@ pub(super) fn anchor(root: &Root) -> Option<Link> {
     })
 }
 
+pub(super) fn sealed_segment(
+    fs: &dyn ReadFs,
+    root: &Root,
+    segment: u64,
+) -> MidgeResult<(Prefix, Option<Link>)> {
+    let mut previous = anchor(root);
+    for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
+        let link = entry.summary.link;
+        if link.segment == segment {
+            let prefix = Prefix {
+                segment,
+                end: entry.end,
+                digest: link.digest,
+            };
+            return Ok((prefix, previous));
+        }
+        previous = Some(link);
+    }
+    Err(invalid("segment is absent from sealed history"))
+}
+
 fn walk(
     fs: &dyn ReadFs,
     root: &Root,
