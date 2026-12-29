@@ -17,9 +17,9 @@ fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>
 fn should_restore_the_selected_cloud_cut_after_the_source_advances() {
     // Arrange
     let clock = SimulatedClock::new();
-    let source_store = SimulatedObjectStore::eager();
-    let backup_store = SimulatedObjectStore::eager();
-    let target_store = SimulatedObjectStore::eager();
+    let source_store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let backup_store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let target_store = SimulatedObjectStore::versioned(Schedule::Eager);
     let source = control(&source_store, &clock);
     let backup = control(&backup_store, &clock);
     let target = control(&target_store, &clock);
@@ -81,9 +81,9 @@ fn should_restore_the_selected_cloud_cut_after_the_source_advances() {
 fn should_reject_cloud_restore_before_target_claim_when_the_backup_is_damaged() {
     // Arrange
     let clock = SimulatedClock::new();
-    let source_store = SimulatedObjectStore::eager();
-    let backup_store = SimulatedObjectStore::eager();
-    let target_store = SimulatedObjectStore::eager();
+    let source_store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let backup_store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let target_store = SimulatedObjectStore::versioned(Schedule::Eager);
     let source = control(&source_store, &clock);
     let backup = control(&backup_store, &clock);
     let target = control(&target_store, &clock);
@@ -108,7 +108,7 @@ fn should_reject_cloud_restore_before_target_claim_when_the_backup_is_damaged() 
 #[test]
 fn should_keep_the_live_suffix_when_a_dropped_family_covers_only_the_first_segment() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -152,7 +152,7 @@ fn should_keep_the_live_suffix_when_a_dropped_family_covers_only_the_first_segme
 #[test]
 fn should_replay_a_transaction_across_multiple_bounded_cloud_ranges() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -196,7 +196,7 @@ fn should_replay_a_transaction_across_multiple_bounded_cloud_ranges() {
 #[test]
 fn should_exclude_a_late_upload_from_the_next_writer_epoch() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -236,7 +236,7 @@ fn should_exclude_a_late_upload_from_the_next_writer_epoch() {
 #[test]
 fn should_wait_for_the_missing_predecessor_when_uploads_finish_in_reverse_order() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -278,7 +278,7 @@ fn should_wait_for_the_missing_predecessor_when_uploads_finish_in_reverse_order(
 #[test]
 fn should_refuse_a_changed_sealed_segment_before_delivering_any_rows_or_acquiring_the_lease() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();

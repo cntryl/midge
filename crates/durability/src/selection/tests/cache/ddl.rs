@@ -4,7 +4,7 @@ use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 #[test]
 fn should_replay_writes_to_a_family_created_after_the_cache_worker_started() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -47,7 +47,7 @@ fn should_replay_writes_to_a_family_created_after_the_cache_worker_started() {
 #[test]
 fn should_refuse_a_family_drop_before_publishing_its_private_segment() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -98,7 +98,7 @@ fn should_refuse_a_family_drop_before_publishing_its_private_segment() {
 #[test]
 fn should_charge_the_pending_family_view_until_the_direct_cache_adopts_it() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let memory = ResourceBudget::new(1024 * 1024);
     let store = control(&cloud, &clock).with_catalog_budget(&memory);
@@ -149,7 +149,7 @@ fn should_refuse_old_family_writes_when_a_drop_reply_is_lost() {
     for queued in [false, true] {
         for fate in [Fate::Late, Fate::FailAfter(Failure::Timeout)] {
             // Arrange
-            let cloud = SimulatedObjectStore::eager();
+            let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
             let clock = SimulatedClock::new();
             let store = control(&cloud, &clock);
             let deadline = OperationDeadline::unbounded();

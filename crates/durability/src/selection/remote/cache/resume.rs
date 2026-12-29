@@ -377,7 +377,7 @@ impl ControlStore {
             CacheSource::Existing(_, cache) => old.check_cache(cache, snapshot)?,
         }
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
-            return Err(MidgeError::Busy("control lease is still live".into()));
+            return Err(MidgeError::LeaseHeld("control lease is still live".into()));
         }
         Ok(())
     }

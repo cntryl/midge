@@ -33,7 +33,7 @@ fn should_preserve_missing_cache_parents_when_the_selected_cloud_root_is_damaged
 
     // Arrange
     let directory = tempfile::tempdir()?;
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let seed = split_options(&directory.path().join("seed"), &objects, &clock)?;
     Engine::open(seed)?.shutdown(TIMEOUT)?;
@@ -123,6 +123,60 @@ fn should_recover_a_split_cloud_selection_when_opening_with_only_options() -> Mi
 }
 
 #[test]
+fn should_open_after_versioning_is_enabled_when_it_was_refused_without() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let clock = SimulatedClock::new();
+    let unversioned = SimulatedObjectStore::eager();
+
+    // Act
+    let refused = Engine::open(split_options(directory.path(), &unversioned, &clock)?);
+    let residue = unversioned.image().objects;
+    let versioned = SimulatedObjectStore::versioned(Schedule::Eager);
+    let mut engine = Engine::open(split_options(directory.path(), &versioned, &clock)?)?;
+    commit(&engine, 0)?;
+    engine.flush_cf(&engine.get_column_family("default").expect("default family"))?;
+
+    // Assert
+    let error = refused.err().expect("an unversioned bucket cannot open");
+    assert!(matches!(error, MidgeError::NotSupported(_)), "{error:?}");
+    assert!(residue.is_empty(), "{:?}", residue.keys());
+    engine.shutdown(TIMEOUT)
+}
+
+/// The lease is renewed on the thread that edits the catalog, so an edit must
+/// not ask the provider about tables it does not change.
+#[test]
+fn should_not_probe_live_tables_when_a_cloud_catalog_edit_leaves_them_alone() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let opts = split_options(directory.path(), &objects, &SimulatedClock::new())?;
+    let mut engine = Engine::open(opts)?;
+    let default = engine.get_column_family("default").expect("default family");
+    for _ in 0..4 {
+        commit(&engine, 0)?;
+        engine.flush_cf(&default)?;
+    }
+    let table_requests = || {
+        objects
+            .trace()
+            .iter()
+            .filter(|(request, _)| request.key.contains("sst/"))
+            .count()
+    };
+    let before = table_requests();
+
+    // Act
+    engine.create_column_family("orders")?;
+
+    // Assert
+    assert!(before >= 4, "control: table requests are visible");
+    assert_eq!(table_requests(), before);
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
 fn should_reopen_a_private_cache_created_on_empty_split_stores() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;
@@ -195,7 +249,7 @@ fn should_preserve_a_missing_cache_path_when_a_data_prefix_contains_residue() ->
     // Arrange
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("missing");
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let opts = split_options(&path, &objects, &SimulatedClock::new())?;
     let tables = CloudStorage::new(Arc::new(objects.process()), "tables".into());
     BlockingCloud::new(&tables, &OperationDeadline::from_budget(TIMEOUT)).put_with_headers(
@@ -223,7 +277,7 @@ fn should_preserve_an_empty_topology_when_the_private_cache_is_incompatible() ->
     // Arrange
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let old = path.join("FORMAT");
     fs::write(&old, b"midge-format-version=10\n")?;
 

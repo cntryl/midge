@@ -28,7 +28,7 @@ fn release_cache(
 fn should_continue_above_the_shared_wal_reservation_when_opening_a_fresh_cache() -> MidgeResult<()>
 {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -80,7 +80,7 @@ fn should_continue_above_the_shared_wal_reservation_when_opening_a_fresh_cache()
 #[test]
 fn should_refuse_nonempty_caches_or_live_grants_before_fresh_takeover() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -95,7 +95,7 @@ fn should_refuse_nonempty_caches_or_live_grants_before_fresh_takeover() -> Midge
 
     // Act
     let denied = store.start_fresh_cache(Arc::new(fresh.fs()), [9; 16], &memory, &deadline);
-    assert!(matches!(denied, Err(MidgeError::Busy(_))));
+    assert!(matches!(denied, Err(MidgeError::LeaseHeld(_))));
     assert!(fresh.files().is_empty());
     cache.append(batch(1, 1), [Ok([row(2)])])?;
     cache.sync_group([10; 16])?;
@@ -125,7 +125,7 @@ fn should_refuse_nonempty_caches_or_live_grants_before_fresh_takeover() -> Midge
 #[test]
 fn should_keep_the_winning_cache_when_an_earlier_fresh_claim_lands_late() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -166,7 +166,7 @@ fn should_keep_the_winning_cache_when_an_earlier_fresh_claim_lands_late() -> Mid
 #[test]
 fn should_keep_the_shared_cut_when_fresh_cache_root_installation_fails() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -207,7 +207,7 @@ fn should_keep_the_shared_cut_when_fresh_cache_root_installation_fails() -> Midg
 #[test]
 fn should_resume_the_same_drained_cache_immediately_after_release() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -261,7 +261,7 @@ fn should_resume_the_same_drained_cache_immediately_after_release() {
 #[test]
 fn should_refuse_the_pre_drain_copy_when_only_the_active_wal_matches_the_released_tip() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     let memory = ResourceBudget::new(1024 * 1024);
@@ -286,7 +286,7 @@ fn should_refuse_an_unpublished_suffix_under_a_cleanly_released_reservation() {
     for sealed in [false, true] {
         // Arrange
         let clock = SimulatedClock::new();
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let store = control(&cloud, &clock);
         let deadline = OperationDeadline::unbounded();
         let memory = ResourceBudget::new(1024 * 1024);
@@ -297,7 +297,7 @@ fn should_refuse_an_unpublished_suffix_under_a_cleanly_released_reservation() {
 
         // The other image has the same reservation and owner. Even an empty
         // active segment cannot prove that its sealed predecessor was drained.
-        let other = SimulatedObjectStore::eager();
+        let other = SimulatedObjectStore::versioned(Schedule::Eager);
         let fork = control(&other, &clock);
         let mut writer = fork.initialize([7; 16], cloud_root(), &deadline).unwrap();
         assert_eq!(
@@ -338,7 +338,7 @@ fn should_refuse_an_unpublished_suffix_under_a_cleanly_released_reservation() {
 fn should_refuse_the_old_drained_cache_after_an_intervening_owner_releases_control() {
     for change_root in [false, true] {
         // Arrange
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let store = control(&cloud, &SimulatedClock::new());
         let deadline = OperationDeadline::unbounded();
         let memory = ResourceBudget::new(1024 * 1024);

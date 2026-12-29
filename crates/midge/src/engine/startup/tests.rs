@@ -16,7 +16,7 @@ fn should_log_only_the_endpoint_origin_when_it_carries_credentials() {
 
 #[test]
 fn should_reject_unowned_cache_contents_before_bootstrapping_a_provider() -> MidgeResult<()> {
-    use cntryl_midge_storage::simulation::SimulatedObjectStore;
+    use cntryl_midge_storage::simulation::{Schedule, SimulatedObjectStore};
     for name in [
         "manifest.snapshot.json",
         "wal/LEDGER",
@@ -28,7 +28,7 @@ fn should_reject_unowned_cache_contents_before_bootstrapping_a_provider() -> Mid
         let path = dir.path().join(name);
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, b"unclaimed")?;
-        let objects = SimulatedObjectStore::eager();
+        let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let options = OpenOptions::cloud_simulated(dir.path(), "shared", "")
             .object_store_for_testing(Arc::new(objects.process()))
             .build()?;
@@ -496,7 +496,7 @@ fn should_retry_creation_when_the_first_namespace_write_never_lands() -> MidgeRe
 
     // Arrange
     let root = tempfile::tempdir()?;
-    let objects = SimulatedObjectStore::new(Schedule::Seeded {
+    let objects = SimulatedObjectStore::versioned(Schedule::Seeded {
         seed: 1,
         fates: vec![Fate::FailBefore(Failure::Server)],
         scope: vec!["NAMESPACE".into()],

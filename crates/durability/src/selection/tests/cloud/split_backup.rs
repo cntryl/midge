@@ -17,9 +17,9 @@ struct Split {
 impl Split {
     fn new() -> Self {
         Self {
-            control: SimulatedObjectStore::eager(),
-            wal: SimulatedObjectStore::eager(),
-            sst: SimulatedObjectStore::eager(),
+            control: SimulatedObjectStore::versioned(Schedule::Eager),
+            wal: SimulatedObjectStore::versioned(Schedule::Eager),
+            sst: SimulatedObjectStore::versioned(Schedule::Eager),
         }
     }
 

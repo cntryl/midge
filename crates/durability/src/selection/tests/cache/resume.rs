@@ -6,7 +6,7 @@ const EXPIRED: Duration = Duration::from_secs(34);
 #[test]
 fn should_resume_the_exact_private_suffix_when_remote_publication_lost_its_reply() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -88,7 +88,7 @@ fn should_resume_the_exact_private_suffix_when_remote_publication_lost_its_reply
 #[test]
 fn should_reconcile_the_selected_suffix_when_restarting_after_a_failed_cache_root_rename() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -152,7 +152,7 @@ fn should_reconcile_the_selected_suffix_when_restarting_after_a_failed_cache_roo
 #[test]
 fn should_fence_a_cloud_renewal_when_the_private_cache_lock_is_lost() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -175,7 +175,7 @@ fn should_fence_a_cloud_renewal_when_the_private_cache_lock_is_lost() {
 #[test]
 fn should_exclude_a_second_cache_owner_even_after_the_remote_grant_expires() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -210,7 +210,7 @@ fn should_exclude_a_second_cache_owner_even_after_the_remote_grant_expires() {
 #[test]
 fn should_leave_both_selections_untouched_when_the_cache_cannot_be_claimed() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -241,7 +241,7 @@ fn should_leave_both_selections_untouched_when_the_cache_cannot_be_claimed() {
     let stale = store.resume_cache(Arc::new(device.fs()), [12; 16], &memory, &deadline);
 
     // Assert
-    assert!(matches!(busy, Err(MidgeError::Busy(_))));
+    assert!(matches!(busy, Err(MidgeError::LeaseHeld(_))));
     assert!(matches!(limited, Err(MidgeError::ResourceLimit(_))));
     assert!(matches!(stale, Err(MidgeError::Fenced(_))));
     assert_eq!(before, device.files());
@@ -253,7 +253,7 @@ fn should_leave_both_selections_untouched_when_the_cache_cannot_be_claimed() {
 #[test]
 fn should_reject_a_staged_wal_with_the_right_length_but_a_different_transaction() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -298,7 +298,7 @@ fn should_reject_a_staged_wal_with_the_right_length_but_a_different_transaction(
 #[test]
 fn should_refuse_a_foreign_local_lease_before_staging_a_cache_takeover() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -336,7 +336,7 @@ fn should_refuse_a_foreign_local_lease_before_staging_a_cache_takeover() {
 #[test]
 fn should_fence_a_late_cache_claim_when_an_unrelated_writer_wins() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();

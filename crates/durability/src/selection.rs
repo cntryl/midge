@@ -48,6 +48,14 @@ fn invalid(reason: &str) -> MidgeError {
     MidgeError::Corruption(format!("invalid FORMAT 11 selection: {reason}"))
 }
 
+/// A table is selected by an object version that can never name other bytes.
+fn unversioned() -> MidgeError {
+    MidgeError::NotSupported(
+        "cloud table storage returned no immutable object version; enable object versioning on its bucket or container"
+            .into(),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Manifest,

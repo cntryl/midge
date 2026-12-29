@@ -4,7 +4,7 @@ use cntryl_midge_core::io::{FsPath, ReadFs};
 use cntryl_midge_core::simulation::crash_fs::CrashDevice;
 use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_storage::cloud::{CloudStorage, CloudWriteCapability};
-use cntryl_midge_storage::object_store::{Operation, SimulatedObjectStore};
+use cntryl_midge_storage::object_store::{Operation, Schedule, SimulatedObjectStore};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
 use cntryl_midge_table::sst::v6::{Builder, Point, Reader};
@@ -113,7 +113,7 @@ fn should_bound_provider_reads_when_querying_a_cold_selected_table_with_either_c
     for cached in [false, true] {
         for (rows, negative_limit) in [(8, 1), (2048, 2)] {
             // Arrange
-            let store = SimulatedObjectStore::eager();
+            let store = SimulatedObjectStore::versioned(Schedule::Eager);
             upload(&store, table(rows, 5));
             let fs = remote(&store, cached);
             let memory = ResourceBudget::new(512 * 1024);
@@ -158,7 +158,7 @@ fn should_bound_provider_reads_when_querying_a_cold_selected_table_with_either_c
 fn should_reject_a_new_object_version_when_the_tail_is_already_pinned() {
     for cached in [false, true] {
         // Arrange
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let original = table(2048, 5);
         let replacement = table(2048, 6);
         assert_eq!(original.len(), replacement.len());

@@ -5,7 +5,7 @@ use std::time::Duration;
 #[test]
 fn should_preserve_the_exact_selected_prefix_when_extending_a_busy_cache() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -89,7 +89,7 @@ fn should_preserve_the_exact_selected_prefix_when_extending_a_busy_cache() {
 #[test]
 fn should_leave_the_grant_usable_when_a_cache_request_expires_before_admission() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -123,7 +123,7 @@ fn should_leave_the_grant_usable_when_a_cache_request_expires_before_admission()
 #[test]
 fn should_withhold_extended_ids_when_the_control_reply_is_unresolved() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -172,7 +172,7 @@ fn should_recover_the_durable_cache_when_local_grant_publication_fails_after_rem
         (FaultOp::SyncDir, "", FaultEffect::After),
     ] {
         // Arrange
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let store = control(&cloud, &clock);
         let deadline = OperationDeadline::unbounded();
@@ -229,7 +229,7 @@ fn should_recover_the_durable_cache_when_local_grant_publication_fails_after_rem
 #[test]
 fn should_refuse_to_advance_the_anchor_when_the_remote_segment_has_a_different_digest() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -269,7 +269,7 @@ fn should_refuse_to_advance_the_anchor_when_the_remote_segment_has_a_different_d
 #[test]
 fn should_recover_the_private_suffix_when_remote_publications_exceed_the_ancestor_window() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();

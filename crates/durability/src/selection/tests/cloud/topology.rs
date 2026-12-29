@@ -12,7 +12,7 @@ struct Stores {
 
 impl Stores {
     fn new() -> Self {
-        let backing = std::array::from_fn(|_| SimulatedObjectStore::eager());
+        let backing = std::array::from_fn(|_| SimulatedObjectStore::versioned(Schedule::Eager));
         let cloud = std::array::from_fn(|index| {
             Arc::new(CloudStorage::new(
                 Arc::new(backing[index].process()),
@@ -92,6 +92,32 @@ fn should_claim_the_exact_roles_for_each_cloud_store_colocation_shape() -> Midge
 }
 
 #[test]
+fn should_leave_every_store_vacant_when_table_storage_has_no_object_versions() {
+    for mapping in [[2, 2, 2], [0, 1, 2]] {
+        // Arrange
+        let stores = Stores::new();
+        stores.backing[2].suspend_versioning();
+        let source = stores.control(mapping, &SimulatedClock::new());
+
+        // Act
+        let refused = source.initialize([7; 16], cloud_root(), &OperationDeadline::unbounded());
+
+        // Assert
+        let error = refused.err().expect("tables need immutable versions");
+        assert!(
+            matches!(&error, MidgeError::NotSupported(reason) if reason.contains("enable object versioning")),
+            "{error:?}"
+        );
+        for (index, store) in stores.backing.iter().enumerate() {
+            assert!(
+                store.image().objects.is_empty(),
+                "mapping {mapping:?}, store {index}"
+            );
+        }
+    }
+}
+
+#[test]
 fn should_refuse_split_bootstrap_on_residue_without_mutating_other_stores() -> MidgeResult<()> {
     // Arrange
     let stores = Stores::new();
@@ -165,7 +191,7 @@ fn should_refuse_a_second_control_even_when_the_creation_attempt_is_reused() -> 
     let stores = Stores::new();
     let clock = SimulatedClock::new();
     let first = stores.control([0, 1, 2], &clock);
-    let other = SimulatedObjectStore::eager();
+    let other = SimulatedObjectStore::versioned(Schedule::Eager);
     let second = ControlStore::with_stores(
         RemoteStores::new(
             Arc::new(CloudStorage::new(Arc::new(other.process()), "db".into())),
@@ -201,12 +227,12 @@ fn should_refuse_a_second_control_even_when_the_creation_attempt_is_reused() -> 
 #[test]
 fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResult<()> {
     // Arrange
-    let wal_backing = SimulatedObjectStore::eager();
+    let wal_backing = SimulatedObjectStore::versioned(Schedule::Eager);
     let shared_wal = Arc::new(CloudStorage::new(
         Arc::new(wal_backing.process()),
         "db".into(),
     ));
-    let shared_sst_backing = SimulatedObjectStore::eager();
+    let shared_sst_backing = SimulatedObjectStore::versioned(Schedule::Eager);
     let shared_sst = Arc::new(CloudStorage::new(
         Arc::new(shared_sst_backing.process()),
         "db".into(),
@@ -225,8 +251,8 @@ fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResul
         )
         .unwrap()
     };
-    let first = make(&SimulatedObjectStore::eager());
-    let second = make(&SimulatedObjectStore::eager());
+    let first = make(&SimulatedObjectStore::versioned(Schedule::Eager));
+    let second = make(&SimulatedObjectStore::versioned(Schedule::Eager));
     let start = Barrier::new(2);
     let deadline = OperationDeadline::unbounded();
 

@@ -49,7 +49,7 @@ fn replace_wal_claim(
 #[test]
 fn should_refuse_an_upload_when_the_wal_namespace_changes_after_planning() -> MidgeResult<()> {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = split(&objects, &SimulatedClock::new())?;
     let deadline = OperationDeadline::unbounded();
     let writer = store.initialize([7; 16], cloud_root(), &deadline)?;
@@ -73,7 +73,7 @@ fn should_refuse_an_upload_when_the_wal_namespace_changes_after_planning() -> Mi
 #[test]
 fn should_reject_a_staged_receipt_when_the_wal_namespace_changes() -> MidgeResult<()> {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = split(&objects, &SimulatedClock::new())?;
     let deadline = OperationDeadline::unbounded();
     let memory = ResourceBudget::new(1024 * 1024);
@@ -107,7 +107,7 @@ fn should_reject_a_staged_receipt_when_the_wal_namespace_changes() -> MidgeResul
 fn should_leave_the_live_suffix_untouched_when_the_wal_claim_changes_before_retirement(
 ) -> MidgeResult<()> {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = split(&objects, &SimulatedClock::new())?;
     let deadline = OperationDeadline::unbounded();
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
@@ -145,7 +145,7 @@ fn should_leave_the_live_suffix_untouched_when_the_wal_claim_changes_before_reti
 fn should_replay_the_private_suffix_once_when_the_shared_wal_uses_another_prefix() -> MidgeResult<()>
 {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = split(&objects, &clock)?;
     let device = CrashDevice::new();
@@ -200,7 +200,7 @@ fn should_replay_the_private_suffix_once_when_the_shared_wal_uses_another_prefix
 #[test]
 fn should_recheck_the_split_wal_namespace_when_inspecting_a_live_cache() -> MidgeResult<()> {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = split(&objects, &SimulatedClock::new())?;
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let memory = ResourceBudget::new(1024 * 1024);
@@ -247,7 +247,7 @@ fn should_recheck_the_split_wal_namespace_when_inspecting_a_live_cache() -> Midg
 #[test]
 fn should_finish_an_inspection_when_the_owner_renews_its_lease() -> MidgeResult<()> {
     // Arrange: a one second lease renews after about half a second.
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let cloud = prefix(&objects, "db");
     let store = ControlStore::with_stores(
         RemoteStores::new(cloud.clone(), cloud.clone(), cloud),

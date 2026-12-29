@@ -60,8 +60,8 @@ credentials, permissions and live Azure acceptance need separate evidence.
 
 The recommended deployment uses one bucket or container and one database
 prefix. Midge keeps WAL, SST, metadata, and lease keys beneath that prefix.
-Keep versioning disabled by default. To use AWS Backup for S3, follow the
-[S3 versioning and lifecycle guidance](#s3-versioning-and-lifecycle).
+Object versioning is required on S3-compatible and Azure table storage; see
+[object versioning and lifecycle rules](#object-versioning-and-lifecycle-rules).
 Use a multi-location topology only when separate IAM, ownership, or lifecycle
 boundaries are operationally valuable.
 
@@ -172,10 +172,23 @@ require changing this durability timing.
 ## Object versioning and lifecycle rules
 
 Provider lifecycle policy is bucket/container provisioning, not a Midge data
-plane operation. Midge does not query, warn about, or reject provider
-versioning state. Prefer versioning disabled. If operators enable versioning,
-Midge exposes stable suffixes through `CloudObjectLayout` so provisioning can
-bound cleanup of noncurrent versions. Disable GCS soft delete and Azure
+plane operation. Object versioning is not optional, because Midge selects each
+SST by a version that can never name other bytes:
+
+| Provider | Version Midge records | Required setting |
+| --- | --- | --- |
+| S3 and compatible | Version ID | Enable bucket versioning before the first open. |
+| Azure Blob | Blob version ID | Enable blob versioning before the first open. |
+| GCS | Object generation | None. Every object has a generation. |
+
+The first open of a database fails with `NotSupported` if table storage returns
+no immutable version. It leaves the prefix empty, so the same open succeeds
+once versioning is enabled. Do not suspend versioning later: flushes then fail
+with the same error, and the WAL grows until writes stall.
+
+Versioning keeps every overwritten and deleted object until a lifecycle rule
+removes it. Midge exposes stable suffixes through `CloudObjectLayout` so
+provisioning can bound cleanup of noncurrent versions. Disable GCS soft delete and Azure
 Blob soft delete for the Midge location; otherwise deleted objects continue to
 consume storage until the provider retention period expires. GCS enables soft
 delete with a seven-day retention period on new buckets by default, unless an
@@ -189,7 +202,7 @@ supported by `CloudProviderConfig::aws_s3`.
 
 ### S3 versioning and lifecycle
 
-AWS Backup requires bucket versioning. For first-time enablement on an existing
+Midge and AWS Backup both require bucket versioning. For first-time enablement on an existing
 bucket, stop its writers so Midge lease renewals and background deletes pause.
 Allow [15 minutes for propagation][aws-enable-versioning] before resuming
 writes or deletes. Use the [backup and restore guide](../user-guides/backup-and-restore.md#aws-backup-for-s3)
@@ -247,7 +260,7 @@ Manual real-cloud integration testing validates Sqrzl fidelity and
 deployment-specific assumptions. When it exposes a provider difference, that
 behavior should be reproduced in Sqrzl and retained as a Midge regression test.
 Live cloud credentials are deliberately not required for ordinary repository CI.
-Before enabling versioning in production, test the selected lifecycle rules,
+Before production use, test the selected lifecycle rules,
 writer takeover, WAL pruning, and compaction in a versioned test bucket.
 
 A Sqrzl pass is evidence for the protocol paths and failure scenarios it models;

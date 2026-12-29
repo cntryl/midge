@@ -6,7 +6,7 @@ use cntryl_midge_table::memtable::SkipListMemtable;
 #[test]
 fn should_exclude_every_buffered_transaction_begin_when_pinning_a_flush() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let edits = ResourceBudget::new(1024 * 1024);
     let store = control(&cloud, &SimulatedClock::new()).with_catalog_budget(&edits);
     let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
@@ -68,7 +68,7 @@ fn should_refuse_a_cloud_flush_before_upload_when_the_sst_namespace_changes() ->
     use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
 
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let prefix = |name: &str| Arc::new(CloudStorage::new(Arc::new(cloud.process()), name.into()));
     let shared = prefix("db");
     let tables = prefix("tables");
@@ -121,7 +121,7 @@ fn should_refuse_a_cloud_flush_before_upload_when_the_sst_namespace_changes() ->
 #[test]
 fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
@@ -160,7 +160,8 @@ fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -
     let held = flush.reserve(flush.limit(), "hold flush pool")?;
     let denied = handle.publish(task(fs.clone()), &flush, &deadline);
     drop(held);
-    // The simulator returns an ETag but no immutable generation.
+    // The next table object gets an ETag but no immutable generation.
+    cloud.suspend_versioning();
     let unbound = handle.publish(task(fs.clone()), &flush, &deadline);
     drop(worker);
     owner.release(&deadline)?;
@@ -174,8 +175,8 @@ fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -
     // Assert
     assert!(matches!(foreign, Err(MidgeError::Fenced(_))));
     assert!(matches!(denied, Err(MidgeError::ResourceLimit(_))));
-    assert!(matches!(unbound, Err(MidgeError::Corruption(message))
-        if message.contains("missing immutable table generation")));
+    assert!(matches!(unbound, Err(MidgeError::NotSupported(message))
+        if message.contains("enable object versioning")));
     assert!(matches!(stopped, Err(MidgeError::Fenced(_))));
     assert_eq!(
         cloud

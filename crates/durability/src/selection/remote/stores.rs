@@ -1,7 +1,7 @@
 //! Physical cloud stores for one selected database.
 use super::{
-    invalid, Arc, BlockingCloud, CloudStorage, ControlStore, Identity, MidgeResult, Namespace,
-    OperationDeadline, Roles,
+    invalid, unversioned, Arc, BlockingCloud, CloudStorage, ControlStore, Identity, MidgeResult,
+    Namespace, OperationDeadline, Roles,
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 
@@ -124,7 +124,26 @@ impl ControlStore {
         }
     }
 
+    /// # Errors
+    /// Refuses occupied prefixes and table storage without object versions.
     pub(super) fn claim_namespaces(
+        &self,
+        purpose: Purpose,
+        attempt: Identity,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        self.create_namespaces(purpose, attempt, deadline)?;
+        if Namespace::is_versioned(&self.stores.sst, deadline)? {
+            return Ok(());
+        }
+        // Nothing else exists yet. Leave the prefixes vacant for a retry.
+        for (cloud, roles) in self.stores.prefixes(purpose) {
+            Namespace::new(self.database, attempt, roles)?.withdraw_cloud(cloud, deadline)?;
+        }
+        Err(unversioned())
+    }
+
+    fn create_namespaces(
         &self,
         purpose: Purpose,
         attempt: Identity,

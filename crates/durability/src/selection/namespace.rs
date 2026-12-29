@@ -258,6 +258,37 @@ impl Namespace {
         Ok(())
     }
 
+    /// Whether the provider gave this claim an immutable version. Tables on
+    /// the same prefix are selected by theirs.
+    pub(super) fn is_versioned(
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<bool> {
+        Ok(BlockingCloud::new(cloud, deadline)
+            .range_identity(NAMESPACE)?
+            .ok_or_else(incompatible)?
+            .generation
+            .is_some_and(|generation| generation.is_immutable()))
+    }
+
+    /// Take back a claim that never held a database, so that the same prefix
+    /// can be used once its configuration is fixed. The attempt in the marker
+    /// is random, so its `ETag` cannot name another claim.
+    pub(super) fn withdraw_cloud(
+        self,
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let io = BlockingCloud::new(cloud, deadline);
+        let Some(metadata) = io.head_optional(NAMESPACE)? else {
+            return Ok(());
+        };
+        if Self::read_cloud(cloud, "", deadline)? != Some(self) {
+            return Ok(());
+        }
+        io.delete_matching(NAMESPACE, metadata)
+    }
+
     /// Return true for a retry of our own claim, false for a vacant prefix.
     pub(super) fn preflight_cloud(
         self,

@@ -248,7 +248,7 @@ fn verify_expired_owned_compaction(boundary: &'static str) {
         "{shutdown_elapsed:?}"
     );
     assert!(
-        matches!(&contender_error, Some(MidgeError::Busy(reason)) if reason == "control lease is still live"),
+        matches!(contender_error, Some(MidgeError::LeaseHeld(_))),
         "{contender_error:?}"
     );
     final_shutdown.expect("released publisher must join before writer fencing releases");

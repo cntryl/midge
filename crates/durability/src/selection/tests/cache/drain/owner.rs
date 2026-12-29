@@ -37,7 +37,7 @@ fn drained_owner(store: &ControlStore, deadline: OperationDeadline) -> MidgeResu
 fn should_fence_snapshot_admission_when_the_control_owner_stops_before_the_wal_worker(
 ) -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::from_budget(TIMEOUT);
@@ -68,7 +68,7 @@ fn should_fence_snapshot_admission_when_the_control_owner_stops_before_the_wal_w
 #[test]
 fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::from_budget(TIMEOUT);
@@ -188,7 +188,7 @@ fn should_refuse_a_handoff_when_the_captured_positions_disagree() -> MidgeResult
     ];
     for mismatch in mismatches {
         // Arrange
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let store = control(&cloud, &SimulatedClock::new());
         let deadline = OperationDeadline::from_budget(TIMEOUT);
         let DrainedOwner {
@@ -215,7 +215,7 @@ fn should_refuse_a_handoff_when_the_captured_positions_disagree() -> MidgeResult
 fn should_reject_an_earlier_catalog_after_an_ordered_family_edit_before_handoff() -> MidgeResult<()>
 {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let DrainedOwner {
@@ -251,7 +251,7 @@ fn should_reject_an_earlier_catalog_after_an_ordered_family_edit_before_handoff(
 fn should_refuse_a_handoff_when_the_private_worker_is_open_or_undrained() -> MidgeResult<()> {
     for unselected in [false, true] {
         // Arrange
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let store = control(&cloud, &SimulatedClock::new());
         let deadline = OperationDeadline::from_budget(TIMEOUT);
         let DrainedOwner {
@@ -279,7 +279,7 @@ fn should_refuse_a_handoff_when_the_private_worker_is_open_or_undrained() -> Mid
 #[test]
 fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let DrainedOwner {
@@ -314,7 +314,7 @@ fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() ->
 #[test]
 fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
@@ -359,7 +359,7 @@ fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> Mid
 #[test]
 fn should_complete_an_admitted_seal_when_its_waiter_disconnects() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
@@ -401,7 +401,7 @@ fn should_complete_an_admitted_seal_when_its_waiter_disconnects() -> MidgeResult
 #[test]
 fn should_refuse_control_release_when_private_writes_have_no_remote_receipt() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;

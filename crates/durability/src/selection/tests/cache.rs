@@ -95,7 +95,7 @@ fn should_extend_the_local_worker_reservation_without_selecting_a_buffered_appen
 #[test]
 fn should_refuse_handoff_when_the_private_cache_has_unpublished_durable_rows() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -128,7 +128,7 @@ fn should_refuse_handoff_when_the_private_cache_has_unpublished_durable_rows() {
 fn should_refuse_release_when_the_cache_is_live_or_its_sealed_tip_is_missing_remotely() {
     for closed in [false, true] {
         // Arrange
-        let cloud = SimulatedObjectStore::eager();
+        let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let store = control(&cloud, &clock);
         let deadline = OperationDeadline::unbounded();
@@ -163,7 +163,7 @@ fn should_refuse_release_when_the_cache_is_live_or_its_sealed_tip_is_missing_rem
 #[test]
 fn should_transfer_the_published_tip_when_the_private_cache_is_closed() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -209,7 +209,7 @@ fn should_transfer_the_published_tip_when_the_private_cache_is_closed() {
 #[test]
 fn should_fence_the_cache_worker_when_ownership_changes_before_sync() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -281,7 +281,7 @@ fn should_keep_the_original_selection_when_the_worker_loses_the_fsync_reply() {
 #[test]
 fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -343,7 +343,7 @@ fn should_recover_only_the_unpublished_cache_suffix_when_a_remote_reply_is_lost(
 #[test]
 fn should_reject_an_active_or_unbudgeted_cache_upload_before_remote_publication() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -395,7 +395,7 @@ fn should_reject_an_active_or_unbudgeted_cache_upload_before_remote_publication(
 #[test]
 fn should_withhold_a_local_acknowledgement_when_cloud_ownership_expires() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -420,7 +420,7 @@ fn should_withhold_a_local_acknowledgement_when_cloud_ownership_expires() {
 #[test]
 fn should_leave_a_private_cache_untouched_when_another_writer_owns_the_control_record() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -446,7 +446,7 @@ fn should_leave_a_private_cache_untouched_when_another_writer_owns_the_control_r
 #[test]
 fn should_refuse_a_divergent_cache_before_emitting_a_remote_row() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();

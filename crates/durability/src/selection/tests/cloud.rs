@@ -50,7 +50,7 @@ pub(super) fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> C
 #[test]
 fn should_claim_all_three_roles_when_one_prefix_holds_the_shared_database() -> MidgeResult<()> {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let source = control(&store, &SimulatedClock::new());
     let cloud = CloudStorage::new(Arc::new(store.process()), "db".to_owned());
     let deadline = OperationDeadline::unbounded();
@@ -69,7 +69,7 @@ fn should_claim_all_three_roles_when_one_prefix_holds_the_shared_database() -> M
 #[test]
 fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> MidgeResult<()> {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -82,7 +82,7 @@ fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> 
         Roles::CONTROL | Roles::WAL,
         Roles::CONTROL | Roles::SST,
     ] {
-        let misplaced = SimulatedObjectStore::eager();
+        let misplaced = SimulatedObjectStore::versioned(Schedule::Eager);
         let cloud = CloudStorage::new(Arc::new(misplaced.process()), "db".to_owned());
         Namespace::new(DATABASE, [7; 16], roles)?.claim_cloud(&cloud, "", &deadline)?;
         image.objects.extend(misplaced.image().objects);
@@ -105,7 +105,7 @@ fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> 
 fn should_leave_no_staged_control_objects_after_a_creation_claim_changes() -> MidgeResult<()> {
     for catalog_edit in [false, true] {
         // Arrange
-        let objects = SimulatedObjectStore::eager();
+        let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let source = control(&objects, &SimulatedClock::new());
         let deadline = OperationDeadline::unbounded();
         let mut writer = source.initialize([7; 16], cloud_root(), &deadline)?;
@@ -134,7 +134,7 @@ fn should_leave_no_staged_control_objects_after_a_creation_claim_changes() -> Mi
 #[test]
 fn should_refuse_renewal_after_the_creation_claim_is_replaced() -> MidgeResult<()> {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let source = control(&objects, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     let mut writer = source.initialize([7; 16], cloud_root(), &deadline)?;
@@ -154,7 +154,7 @@ fn should_refuse_renewal_after_the_creation_claim_is_replaced() -> MidgeResult<(
 fn should_refuse_takeover_with_a_foreign_creation_attempt_for_the_same_database() -> MidgeResult<()>
 {
     // Arrange
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let source = control(&objects, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     source
@@ -191,7 +191,7 @@ fn should_preserve_shared_control_when_catalog_memory_is_busy() {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
 
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let memory = ResourceBudget::new(1024 * 1024);
     let source = control(&store, &clock).with_catalog_budget(&memory);
@@ -221,7 +221,7 @@ fn should_preserve_shared_control_when_catalog_memory_is_busy() {
 #[test]
 fn should_recover_the_selected_family_incarnation_when_a_drop_reply_is_lost() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -250,7 +250,7 @@ fn should_recover_the_selected_family_incarnation_when_a_drop_reply_is_lost() {
 fn should_refuse_acquisition_before_mutation_when_a_selected_catalog_body_is_damaged() {
     for kind in [Kind::Manifest, Kind::Intents] {
         // Arrange
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let source = control(&store, &clock);
         let deadline = OperationDeadline::unbounded();
@@ -283,7 +283,7 @@ fn should_refuse_acquisition_before_mutation_when_a_selected_catalog_body_is_dam
 #[test]
 fn should_refuse_to_select_unverified_catalog_references_in_a_raw_proposal() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -307,7 +307,7 @@ fn should_refuse_to_select_unverified_catalog_references_in_a_raw_proposal() {
 #[test]
 fn should_grant_the_final_cut_to_one_replacement_even_when_acceptance_loses_its_reply() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let incumbent = control(&store, &clock);
     let replacement = control(&store, &clock);
@@ -349,7 +349,7 @@ fn should_grant_the_final_cut_to_one_replacement_even_when_acceptance_loses_its_
 #[test]
 fn should_refuse_a_handoff_for_an_earlier_selection_without_mutating_control() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -372,7 +372,7 @@ fn should_refuse_a_handoff_for_an_earlier_selection_without_mutating_control() {
 #[test]
 fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let source = control(&store, &clock);
     let target = control(&store, &clock);
@@ -407,7 +407,7 @@ fn should_fence_a_delayed_handoff_acceptance_after_takeover() {
 #[test]
 fn should_allocate_after_the_last_confirmed_range_when_a_delayed_claim_loses_to_takeover() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let control = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -446,7 +446,7 @@ fn should_allocate_after_the_last_confirmed_range_when_a_delayed_claim_loses_to_
 #[test]
 fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let writer = control(&store, &clock);
     let replacement = control(&store, &clock);
@@ -491,7 +491,7 @@ fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
 #[test]
 fn should_resolve_a_lost_reply_only_from_the_exact_selected_publication() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let writer = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -523,7 +523,7 @@ fn should_resolve_a_lost_reply_only_from_the_exact_selected_publication() {
 #[test]
 fn should_refuse_changed_selected_bytes_even_when_an_older_remote_root_survives() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let writer = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -546,7 +546,7 @@ fn should_refuse_changed_selected_bytes_even_when_an_older_remote_root_survives(
 #[test]
 fn should_refuse_to_recreate_a_missing_cloud_control_over_existing_objects() {
     // Arrange
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let writer = control(&store, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -571,7 +571,7 @@ fn should_expire_only_the_proposed_lease_when_an_acquisition_reply_is_lost() {
     // Arrange: the write is applied, but the deadline ends before readback.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     clock.advance(Duration::from_mins(5));
     let source = control(&store, &clock);
@@ -593,5 +593,5 @@ fn should_expire_only_the_proposed_lease_when_an_acquisition_reply_is_lost() {
     // Assert: a retry needs no wait, and a confirmed lease stays protected.
     assert!(matches!(lost, Err(MidgeError::OutcomeUnknown(_))));
     assert!(successor.is_ok(), "{:?}", successor.err());
-    assert!(matches!(held, Err(MidgeError::Busy(_))));
+    assert!(matches!(held, Err(MidgeError::LeaseHeld(_))));
 }

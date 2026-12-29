@@ -21,7 +21,7 @@ fn wal_puts(cloud: &SimulatedObjectStore) -> usize {
 fn should_preserve_the_exact_handoff_offer_when_the_replacement_cache_is_occupied(
 ) -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -70,7 +70,7 @@ fn should_refuse_an_expired_handoff_after_the_private_namespace_claim() -> Midge
     }
 
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let device = CrashDevice::new();
     let store = remote::ControlStore::new(
         Arc::new(CloudStorage::new(Arc::new(cloud.process()), "db".into())),
@@ -106,7 +106,7 @@ fn should_refuse_an_expired_handoff_after_the_private_namespace_claim() -> Midge
 #[test]
 fn should_never_reacquire_a_released_grant_with_a_stale_handoff() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -121,7 +121,7 @@ fn should_never_reacquire_a_released_grant_with_a_stale_handoff() -> MidgeResult
     let unused = CrashDevice::new();
     let fs: Arc<dyn Fs> = Arc::new(unused.fs());
     let ordinary = store.start_fresh_cache(fs.clone(), [9; 16], &memory, &deadline);
-    assert!(matches!(ordinary, Err(MidgeError::Busy(_))));
+    assert!(matches!(ordinary, Err(MidgeError::LeaseHeld(_))));
 
     // Act
     cloud.set_schedule(control_fault(Fate::Late));
@@ -152,7 +152,7 @@ fn should_never_reacquire_a_released_grant_with_a_stale_handoff() -> MidgeResult
 #[test]
 fn should_replay_the_offered_wal_before_granting_a_new_cache_on_handoff() -> MidgeResult<()> {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -212,7 +212,7 @@ fn should_replay_the_offered_wal_before_granting_a_new_cache_on_handoff() -> Mid
 #[test]
 fn should_transfer_the_exact_logged_cut_when_handoff_follows_a_cache_drain() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -284,7 +284,7 @@ fn should_transfer_the_exact_logged_cut_when_handoff_follows_a_cache_drain() {
 #[test]
 fn should_reuse_a_verified_cache_upload_when_its_reply_was_lost() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -333,7 +333,7 @@ fn should_reuse_a_verified_cache_upload_when_its_reply_was_lost() {
 #[test]
 fn should_withhold_a_strict_barrier_when_its_delayed_selection_loses_to_takeover() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -376,7 +376,7 @@ fn should_withhold_a_strict_barrier_when_its_delayed_selection_loses_to_takeover
 #[test]
 fn should_keep_the_sealed_tip_private_when_the_upload_cannot_be_admitted() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();

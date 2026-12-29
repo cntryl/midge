@@ -82,7 +82,8 @@ before relying on the backup.
 
 ### Choose a recovery window
 
-Enable versioning on the source bucket and follow the
+The source bucket already has versioning enabled, because Midge requires it.
+Follow the
 [S3 lifecycle guidance](../operations/cloud-setup.md#s3-versioning-and-lifecycle).
 S3 noncurrent-version retention controls how long earlier object versions stay
 in the source bucket. The backup plan independently controls how long

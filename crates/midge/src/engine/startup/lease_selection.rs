@@ -47,7 +47,9 @@ mod tests {
         // Arrange
         let directory = tempfile::tempdir().unwrap();
         let fs = cntryl_midge_core::io::real::test_root(directory.path());
-        let objects = cntryl_midge_storage::simulation::SimulatedObjectStore::eager();
+        let objects = cntryl_midge_storage::simulation::SimulatedObjectStore::versioned(
+            cntryl_midge_storage::simulation::Schedule::Eager,
+        );
         let opts = crate::OpenOptions::cloud_simulated(directory.path(), "leases", "db")
             .object_store_for_testing(Arc::new(objects.process()))
             .build()

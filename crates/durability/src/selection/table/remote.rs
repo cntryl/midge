@@ -46,7 +46,7 @@ impl Version {
         let generation = head
             .generation
             .clone()
-            .ok_or_else(|| invalid("missing immutable table generation"))?;
+            .ok_or_else(crate::selection::unversioned)?;
         let version = Self {
             generation,
             etag: head.etag.clone(),
@@ -54,7 +54,7 @@ impl Version {
             readers: None,
         };
         if !version.valid() {
-            return Err(invalid("invalid immutable generation"));
+            return Err(crate::selection::unversioned());
         }
         Ok(version)
     }
@@ -315,7 +315,13 @@ impl VerifiedTable {
     }
 
     fn check_head(&self, head: &ObjectMetadata) -> MidgeResult<Version> {
-        let version = Version::from_head(head)?;
+        let version = match Version::from_head(head) {
+            // Its recorded version is gone, whatever the bucket does now.
+            Err(_) if self.remote.is_some() => {
+                return Err(invalid("selected remote table version changed"))
+            }
+            version => version?,
+        };
         if head.size != self.length || self.remote.as_ref().is_some_and(|v| v != &version) {
             return Err(invalid("selected remote table version changed"));
         }

@@ -731,7 +731,7 @@ mod upload_links {
         let (trace, dispatch) = TraceHost::new();
         let _host = tracing::dispatcher::set_default(&dispatch);
         let directory = tempfile::tempdir()?;
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let engine = Engine::open(options_on(directory.path(), &store).build()?)?;
         store.set_schedule(refuse_writes_under("wal/"));
         commit_async(&engine, b"first")?;
@@ -770,7 +770,7 @@ mod upload_links {
         let (trace, dispatch) = TraceHost::new();
         let _host = tracing::dispatcher::set_default(&dispatch);
         let directory = tempfile::tempdir()?;
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let engine = Engine::open(options_on(directory.path(), &store).build()?)?;
         store.set_schedule(refuse_writes_under("wal/"));
         let segments = RETAINED_COMMITS / LINKS_PER_SEGMENT + 1;
@@ -1000,7 +1000,7 @@ mod upload_links {
         // subscriber sees their spans from the upload workers.
         let trace = traces();
         let directory = tempfile::tempdir()?;
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let options = || {
             options_on(directory.path(), &store)

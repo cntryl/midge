@@ -364,7 +364,7 @@ fn put_count(store: &SimulatedObjectStore) -> u64 {
 
 fn execute_case(mode: CommitMode, writers: usize) -> LagSample {
     let cache = tempfile::tempdir().expect("local cache directory");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let engine = Arc::new(open_engine(mode, &store, &cache));
     execute_open_engine(
         mode,

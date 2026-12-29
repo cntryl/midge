@@ -23,7 +23,7 @@ fn start_worker(
 #[test]
 fn should_report_a_barrier_only_after_selecting_every_predecessor_of_the_exact_cut() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     let memory = ResourceBudget::new(1024 * 1024);
@@ -88,7 +88,7 @@ fn should_report_a_barrier_only_after_selecting_every_predecessor_of_the_exact_c
 #[test]
 fn should_preserve_the_newer_private_prefix_when_a_delayed_upload_outlives_renewal() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -169,7 +169,7 @@ fn should_preserve_the_newer_private_prefix_when_a_delayed_upload_outlives_renew
 #[test]
 fn should_fence_a_delayed_upload_when_another_epoch_owns_the_cache() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let store = control(&cloud, &clock);
     let deadline = OperationDeadline::unbounded();
@@ -218,7 +218,7 @@ fn should_withhold_the_barrier_when_a_staged_object_changes_before_selection() {
     use cntryl_midge_storage::cloud::CloudWriteCapability;
 
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     let memory = ResourceBudget::new(1024 * 1024);
@@ -257,7 +257,7 @@ fn should_withhold_the_barrier_when_a_staged_object_changes_before_selection() {
 #[test]
 fn should_retry_the_same_cut_when_upload_admission_runs_out_of_memory() {
     // Arrange
-    let cloud = SimulatedObjectStore::eager();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
     let store = control(&cloud, &SimulatedClock::new());
     let deadline = OperationDeadline::unbounded();
     let memory = ResourceBudget::new(1024 * 1024);

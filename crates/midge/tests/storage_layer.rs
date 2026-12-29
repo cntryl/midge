@@ -1253,7 +1253,7 @@ mod compatibility_fixtures {
 
         for prefix in ["control", "wal", "sst"] {
             // Arrange
-            let empty = SimulatedObjectStore::eager();
+            let empty = SimulatedObjectStore::versioned(Schedule::Eager);
             let mut image = empty.image();
             image.objects.insert(
                 format!("{prefix}/NAMESPACE"),

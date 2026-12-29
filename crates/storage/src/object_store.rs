@@ -236,6 +236,8 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 struct Generations {
     last: u64,
     live: BTreeMap<String, u64>,
+    #[serde(default)]
+    suspended: bool,
 }
 
 #[derive(Default)]
@@ -284,7 +286,11 @@ impl Objects {
                 .last
                 .checked_add(1)
                 .ok_or_else(|| CloudError::Protocol("generation exhausted".into()))?;
-            generations.live.insert(key.to_owned(), generations.last);
+            if generations.suspended {
+                generations.live.remove(key);
+            } else {
+                generations.live.insert(key.to_owned(), generations.last);
+            }
         }
         self.bytes.insert(key.to_owned(), bytes.to_vec());
         Ok(())
@@ -656,6 +662,14 @@ impl SimulatedObjectStore {
         let store = Self::new(schedule);
         store.lock().objects.generations = Some(Generations::default());
         store
+    }
+
+    /// Objects written from now on have no immutable generation, as in a
+    /// bucket whose versioning is suspended. Earlier ones keep theirs.
+    pub fn suspend_versioning(&self) {
+        if let Some(generations) = &mut self.lock().objects.generations {
+            generations.suspended = true;
+        }
     }
 
     /// A store holding what `image` captured, deciding later fates by

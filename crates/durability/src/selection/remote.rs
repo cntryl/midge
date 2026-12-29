@@ -4,7 +4,10 @@
 
 use super::checkpoints::TransactionBounds;
 use super::namespace::{Namespace, Roles};
-use super::{digest, invalid, wire, Catalog, Fingerprint, Genesis, Identity, Root, MAX_ROOT_BYTES};
+use super::{
+    digest, invalid, unversioned, wire, Catalog, Fingerprint, Genesis, Identity, Root,
+    MAX_ROOT_BYTES,
+};
 use crate::wal::recovery::streaming::StreamingReplayLimits;
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -513,7 +516,7 @@ impl ControlStore {
             return Err(invalid("empty writer identity"));
         }
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
-            return Err(MidgeError::Busy("control lease is still live".into()));
+            return Err(MidgeError::LeaseHeld("control lease is still live".into()));
         }
         self.claim(owner, &old, version, snapshot, deadline)
     }
@@ -685,9 +688,20 @@ impl Writer {
                     edit(catalog)
                 })?;
         let io = self.store.io(deadline);
-        for table in catalog.selected_tables() {
-            table.check_remote(&io.sst)?;
-        }
+        // This thread also renews the lease, so its provider work must not grow
+        // with the inventory. A table the current catalog selects was checked
+        // when it entered, and its recorded generation is immutable.
+        let selected: std::collections::HashMap<_, _> = self
+            .catalog
+            .selected_tables()
+            .map(|table| (table.id().table, table))
+            .collect();
+        super::table::VerifiedTable::check_inventory(
+            &io.sst,
+            catalog
+                .selected_tables()
+                .filter(|table| selected.get(&table.id().table) != Some(table)),
+        )?;
         self.check_staging(deadline)?;
         let versions = catalog
             .stage_cloud_edit(&io.control, &self.catalog, &mut candidate)
