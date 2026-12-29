@@ -1,7 +1,7 @@
 //! Recover selected cloud history and reserve fresh IDs in one control CAS.
 //! A surviving cache must also prove its ancestry and complete private suffix.
 //! Only that path can bridge an interrupted replacement of its old ROOT.
-use super::super::{Control, Snapshot, StoragePrecondition};
+use super::super::{Control, Handoff, Snapshot, StoragePrecondition};
 use super::{
     history, invalid, local, validate_claim, BlockingCloud, CacheJournal, Catalog, ControlStore,
     Fs, FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace, OperationDeadline, Root,
@@ -16,6 +16,32 @@ use cntryl_midge_core::common::{
 };
 use cntryl_midge_core::io::{FsError, FsPath};
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+enum CacheSource<'a> {
+    Fresh(Option<&'a Handoff<'a>>),
+    Existing(Namespace, &'a Root),
+}
+
+// The control epoch can advance without publishing a new data generation.
+// Allocate the next writer above that epoch and the previous root's ID ranges.
+fn cache_successor(previous: &Root, owner: Identity, epoch: u64) -> MidgeResult<Root> {
+    let mut next = Root {
+        owner,
+        epoch: epoch
+            .checked_add(1)
+            .ok_or(MidgeError::LeaseEpochExhausted)?,
+        generation: previous
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("selection generation exhausted"))?,
+        predecessor: previous.identity()?,
+        publication: *uuid::Uuid::new_v4().as_bytes(),
+        ..previous.clone()
+    };
+    next.extend(RESERVATION_BLOCK, 1024)?;
+    Ok(next)
+}
 
 struct Takeover<'a> {
     fs: Arc<dyn Fs>,
@@ -157,6 +183,17 @@ impl ControlStore {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
+        self.open_fresh_cache(fs, owner, memory, deadline, None)
+    }
+
+    pub(in crate::selection::remote) fn open_fresh_cache(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+        offer: Option<&Handoff<'_>>,
+    ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
         if !fs
             .list_dir(&FsPath::new("."))
             .map_err(FsError::into_midge)?
@@ -166,7 +203,7 @@ impl ControlStore {
                 "fresh cloud recovery requires an empty cache".into(),
             ));
         }
-        self.open_cache(fs, owner, memory, deadline, None)
+        self.open_cache(fs, owner, memory, deadline, CacheSource::Fresh(offer))
     }
 
     /// Resume a drained cache after clean release, or a selected private
@@ -188,7 +225,13 @@ impl ControlStore {
             .filter(|ns| ns.matches_local(self.database, true))
             .ok_or_else(|| invalid("foreign private cache"))?;
         let cache = local::read(fs.as_ref(), self.database)?;
-        self.open_cache(fs, owner, memory, deadline, Some((namespace, &cache)))
+        self.open_cache(
+            fs,
+            owner,
+            memory,
+            deadline,
+            CacheSource::Existing(namespace, &cache),
+        )
     }
 
     fn open_cache(
@@ -197,16 +240,26 @@ impl ControlStore {
         owner: Identity,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
-        existing: Option<(Namespace, &Root)>,
+        source: CacheSource<'_>,
     ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
         if owner == [0; 16] {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
         let (old, version, mut snapshot) = self.recover(deadline)?;
-        if let Some((_, cache)) = existing {
-            old.check_cache(cache, &snapshot)?;
-        }
-        if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
+        let (existing, offer) = match source {
+            CacheSource::Fresh(offer) => (None, offer),
+            CacheSource::Existing(namespace, cache) => {
+                old.check_cache(cache, &snapshot)?;
+                (Some((namespace, cache)), None)
+            }
+        };
+        if let Some(offer) = offer {
+            // A directed offer pins the precise provider revision. Never
+            // switch to an ordinary takeover if it has changed or expired.
+            offer.verify(owner, &old, &version, &snapshot)?;
+        } else if old.expires != 0
+            && self.clock.now_millis() <= old.expires.saturating_add(self.skew)
+        {
             return Err(MidgeError::Busy("control lease is still live".into()));
         }
         let io = BlockingCloud::new(&self.cloud, deadline);
@@ -216,19 +269,8 @@ impl ControlStore {
             })
             .transpose()?;
 
-        let previous = snapshot.root.clone();
-        snapshot.root.owner = owner;
-        snapshot.root.epoch = old
-            .epoch
-            .checked_add(1)
-            .ok_or(MidgeError::LeaseEpochExhausted)?;
-        snapshot.root.generation = previous
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("selection generation exhausted"))?;
-        snapshot.root.predecessor = previous.identity()?;
-        snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
-        snapshot.root.extend(RESERVATION_BLOCK, 1024)?;
+        let previous = snapshot.root;
+        snapshot.root = cache_successor(&previous, owner, old.epoch)?;
         if let Some(prior) = &takeover {
             self.stage_suffix(fs.as_ref(), prior.cache, &mut snapshot, memory, deadline)?;
         }
@@ -254,6 +296,9 @@ impl ControlStore {
             ..old.successor()?
         };
         let publish = || {
+            if let Some(offer) = offer {
+                offer.check()?;
+            }
             self.install(
                 proposal,
                 snapshot,
@@ -267,6 +312,9 @@ impl ControlStore {
         } else {
             // Recheck emptiness and exclude another creator before changing
             // cloud ownership. Only this attempt may finish the local claim.
+            if let Some(offer) = offer {
+                offer.check()?;
+            }
             Namespace::new(self.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
             publish()?
         };

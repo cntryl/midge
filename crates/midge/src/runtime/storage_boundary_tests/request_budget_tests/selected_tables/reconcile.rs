@@ -219,6 +219,72 @@ fn should_retain_both_selections_when_a_prepared_cloud_output_loses_its_proof() 
 }
 
 #[test]
+fn should_require_the_prepared_unlogged_output_before_accepting_a_handoff() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (store, genesis) = super::control(cloud.clone());
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
+    let mut writer = store.initialize([3; 16], genesis, &deadline)?;
+    let source = frozen_rows();
+    let output = super::remote_flush(&fixture, cloud, &deadline, &source, 3);
+    let key = output.id().remote_key();
+    writer.prepare_flush([4; 16], output, &deadline)?;
+    let prepared = store.read(&deadline)?;
+    writer.offer_handoff([6; 16], &prepared, &deadline)?;
+    let control = fixture.object(CloudObjectLayout::LEASE_OBJECT_KEY);
+    let offer = store.pending_handoff([6; 16], &deadline)?;
+    let path = fixture.dialect.path(&key);
+    let original = fixture.object(&key);
+    let mut damaged = original.clone();
+    damaged.0[0] ^= 1;
+    let fresh = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+
+    // Act
+    // The provider still claims the pinned generation. Only a full content
+    // check can reject this altered copy of the sole unlogged row.
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(path.clone(), damaged);
+    let rejected =
+        offer.accept_fresh_cache(Arc::new(fresh.fs()), memory.recovery_memtables(), &deadline);
+    assert!(matches!(rejected, Err(MidgeError::Corruption(_))));
+    assert!(fresh.files().is_empty());
+    assert_eq!(fixture.object(CloudObjectLayout::LEASE_OBJECT_KEY), control);
+    fixture.state.lock().unwrap().objects.insert(path, original);
+    let (writer, cache, replay) = store
+        .pending_handoff([6; 16], &deadline)?
+        .accept_fresh_cache(Arc::new(fresh.fs()), memory.recovery_memtables(), &deadline)?;
+    let selected = writer.read_selection()?;
+
+    // Assert
+    assert_eq!(selected.root(), &replay.root);
+    assert_eq!(replay.root.predecessor, prepared.identity()?);
+    assert_eq!(
+        cache.selected()?.remote_ancestor,
+        Some(replay.root.identity()?)
+    );
+    assert!(!selected.has_pending_intents());
+    assert_eq!(selected.catalog().family_frontier(0)?, 3);
+    assert!(replay.memtables.is_empty());
+    let snapshot = ReadSnapshot::try_from(CloudSnapshot {
+        fs: Arc::new(fresh.fs()),
+        selected: &selected,
+        recovered: &replay,
+        family: 0,
+        read_time_millis: 0,
+        memory: &memory,
+        deadline: &deadline,
+    })?;
+    assert_eq!(snapshot.get(b"k", 3)?, Some(b"v".to_vec()));
+    Ok(())
+}
+
+#[test]
 fn should_settle_only_shared_history_when_restarting_with_a_fresh_cache() -> MidgeResult<()> {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);

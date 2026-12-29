@@ -1,17 +1,20 @@
 //! Planned handoff travels on the same versioned control as publication.
 //! A pending offer grants no authority. Acceptance must replace that exact
-//! revision and preserve its selected root.
+//! revision. Fresh-cache acceptance reserves directly above the offered root.
 use super::{
     Control, ControlStore, Identity, Instant, MidgeError, MidgeResult, ObjectMetadata,
-    OperationDeadline, Root, Writer,
+    OperationDeadline, Root, Snapshot, Writer,
 };
+use crate::selection::{local::CacheJournal, RecoveredWal};
+use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::Fs};
+use std::sync::Arc;
 
 pub struct Handoff<'a> {
     store: &'a ControlStore,
     owner: Identity,
     control: Control,
     version: ObjectMetadata,
-    selected: super::Snapshot,
+    selected: Snapshot,
     valid_until: Instant,
 }
 
@@ -74,7 +77,7 @@ impl ControlStore {
 }
 
 impl Handoff<'_> {
-    fn check(&self) -> MidgeResult<()> {
+    pub(super) fn check(&self) -> MidgeResult<()> {
         if self
             .store
             .clock
@@ -91,6 +94,43 @@ impl Handoff<'_> {
     #[must_use]
     pub fn selected(&self) -> &Root {
         &self.selected.root
+    }
+
+    pub(super) fn verify(
+        &self,
+        owner: Identity,
+        current: &Control,
+        version: &ObjectMetadata,
+        snapshot: &Snapshot,
+    ) -> MidgeResult<()> {
+        self.check()?;
+        if self.owner != owner
+            || self.control != *current
+            || self.version != *version
+            || self.selected.root != snapshot.root
+        {
+            return Err(MidgeError::Fenced("handoff offer changed".into()));
+        }
+        Ok(())
+    }
+
+    /// Accept this exact offer into an empty cache. Settle proven outputs,
+    /// replay shared history and reserve above both offered limits in one
+    /// conditional ownership change.
+    ///
+    /// # Errors
+    /// Refuses a changed or expired offer, occupied cache or unverified history.
+    /// A failed publication may leave an incomplete local namespace. An
+    /// uncertain response never grants a writer.
+    pub fn accept_fresh_cache(
+        self,
+        fs: Arc<dyn Fs>,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
+        self.check()?;
+        self.store
+            .open_fresh_cache(fs, self.owner, memory, deadline, Some(&self))
     }
 
     /// # Errors
