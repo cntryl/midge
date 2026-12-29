@@ -30,7 +30,7 @@ pub use handoff::Handoff;
 pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
-    CloudFlushHandle, FamilyChange, FamilyEdit, PrivateSeal,
+    CloudFlushHandle, CloudReadLease, FamilyChange, FamilyEdit, PrivateSeal,
 };
 pub use reads::CloudSelection;
 #[cfg(test)]

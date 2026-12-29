@@ -17,21 +17,37 @@ const WRITE_STALL_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 /// snapshot pins cannot retain files against a successor in another process.
 #[derive(Clone)]
 pub(super) struct CloudReadAuthority {
+    selected: Option<cntryl_midge_durability::selection::remote::CloudReadLease>,
     healthy: Option<Arc<std::sync::atomic::AtomicBool>>,
     validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
     epoch: u64,
 }
 
 impl CloudReadAuthority {
-    pub(super) fn from_config(config: &super::RuntimeConfig) -> Option<Self> {
-        config.hybrid_storage.as_ref().map(|_| Self {
+    pub(super) fn from_runtime(
+        state: &super::RuntimeState,
+        config: &super::RuntimeConfig,
+    ) -> MidgeResult<Option<Self>> {
+        let selected = state
+            .wal
+            .cloud_owner()
+            .map(|owner| owner.read_lease(&state.fs, config.writer_epoch))
+            .transpose()?;
+        if selected.is_none() && config.hybrid_storage.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            selected,
             healthy: config.lease_healthy.clone(),
             validity: config.lease_validity.clone(),
             epoch: config.writer_epoch,
-        })
+        }))
     }
 
     fn check(&self) -> MidgeResult<()> {
+        if let Some(lease) = &self.selected {
+            lease.check()?;
+        }
         if self
             .healthy
             .as_ref()

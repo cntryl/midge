@@ -157,7 +157,7 @@ impl Runtime {
             pending_cloud_uploads: Arc::clone(&pending_cloud_uploads),
             storage_budget: config.hybrid_storage.clone(),
             sst_read_fs: config.sst_read_fs.clone(),
-            read_authority: super::handle::CloudReadAuthority::from_config(&config),
+            read_authority: super::handle::CloudReadAuthority::from_runtime(&state, &config)?,
             lifecycle,
             runtime_response_timeout,
         };

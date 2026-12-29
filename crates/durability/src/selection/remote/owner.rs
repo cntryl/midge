@@ -67,6 +67,20 @@ pub struct CacheOwner {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// A read can observe the live grant without keeping the control worker
+/// alive, issuing a renewal or acquiring a second writer lease.
+#[derive(Clone)]
+pub struct CloudReadLease(Weak<Mailbox>);
+
+impl CloudReadLease {
+    /// # Errors
+    /// Refuses a stopped owner and an expired or fenced cache grant.
+    pub fn check(&self) -> MidgeResult<()> {
+        let owner = self.0.upgrade().ok_or_else(stopped)?;
+        owner.authority.upgrade().ok_or_else(stopped)?.check()
+    }
+}
+
 struct Mailbox {
     authority: Weak<CacheAuthority>,
     epoch: u64,
@@ -85,6 +99,16 @@ impl Drop for CacheOwner {
 }
 
 impl CacheOwner {
+    /// Bind snapshot admission to the same cache and epoch as the writer.
+    ///
+    /// # Errors
+    /// Rejects an unavailable, stale or mismatched private WAL worker.
+    pub fn read_lease(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<CloudReadLease> {
+        let owner = self.mailbox.as_ref().ok_or_else(stopped)?;
+        owner.check(fs, epoch)?;
+        Ok(CloudReadLease(Arc::downgrade(owner)))
+    }
+
     /// # Errors
     /// Rejects stale ownership or a private writer for another filesystem.
     pub fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {

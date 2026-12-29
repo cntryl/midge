@@ -34,6 +34,38 @@ fn drained_owner(store: &ControlStore, deadline: OperationDeadline) -> MidgeResu
 }
 
 #[test]
+fn should_fence_snapshot_admission_when_the_control_owner_stops_before_the_wal_worker(
+) -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let cache = writer.start_cache(fs.clone(), [8; 16])?;
+    let worker = cache.into_writer(memory.clone())?;
+    let epoch = worker.selected_prefix().unwrap().writer_epoch;
+    let owner = writer.into_cache_owner(memory, TIMEOUT)?;
+    let lease = owner.read_lease(&fs, epoch)?;
+    lease.check()?;
+
+    // Act
+    let stale = owner.read_lease(&fs, epoch + 1);
+    let foreign: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let wrong_cache = owner.read_lease(&foreign, epoch);
+    drop(owner);
+
+    // Assert
+    assert!(matches!(stale, Err(MidgeError::Fenced(_))));
+    assert!(matches!(wrong_cache, Err(MidgeError::Fenced(_))));
+    assert!(matches!(lease.check(), Err(MidgeError::Fenced(_))));
+    drop(worker);
+    Ok(())
+}
+
+#[test]
 fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResult<()> {
     // Arrange
     let cloud = SimulatedObjectStore::eager();

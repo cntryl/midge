@@ -15,6 +15,7 @@ fn live_handle() -> (
         .unwrap();
     let healthy = Arc::new(AtomicBool::new(true));
     handle.read_authority = Some(CloudReadAuthority {
+        selected: None,
         healthy: Some(Arc::clone(&healthy)),
         validity: Some(Arc::clone(&validity)),
         epoch: 7,
