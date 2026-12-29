@@ -14,6 +14,7 @@ mod cache;
 mod cloud;
 mod cloud_wal;
 mod edits;
+mod table_publication;
 mod tables;
 mod wal;
 
