@@ -3,12 +3,12 @@ use super::*;
 
 #[test]
 fn should_reuse_unchanged_cloud_pins_when_installing_a_flush() -> MidgeResult<()> {
-    check_post_publication_pins(Publication::Flush)
+    check_post_publication_pins(&Publication::Flush)
 }
 
 #[test]
 fn should_reuse_unchanged_cloud_pins_when_installing_a_compaction() -> MidgeResult<()> {
-    check_post_publication_pins(Publication::Compaction)
+    check_post_publication_pins(&Publication::Compaction)
 }
 
 enum Publication {
@@ -16,7 +16,7 @@ enum Publication {
     Compaction,
 }
 
-fn check_post_publication_pins(publication: Publication) -> MidgeResult<()> {
+fn check_post_publication_pins(publication: &Publication) -> MidgeResult<()> {
     // Arrange: put two remote tables beyond L0 to keep them unchanged in
     // both a subsequent flush and a rewrite of overlapping L0 inputs.
     let fixture = Fixture::new(Dialect::GcsXml);

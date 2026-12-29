@@ -30,7 +30,7 @@ fn uploaded_tables(proxy: &Proxy) -> Vec<String> {
         })
         .map(|event| event.path)
         .collect();
-    assert!(!objects.is_empty());
+    assert_ne!(objects.as_slice(), &[] as &[String]);
     objects
 }
 
@@ -136,7 +136,7 @@ fn should_fence_predecessor_reads_when_retired_remote_snapshot_files_are_removed
         .into_iter()
         .map(|path| {
             let bytes = signed_s3_request("GET", &path, &[]).unwrap();
-            assert!(!bytes.is_empty());
+            assert_ne!(bytes.as_slice(), &[] as &[u8]);
             (path, bytes)
         })
         .collect();
