@@ -597,3 +597,43 @@ fn should_checkpoint_the_shared_tail_when_recovery_has_its_own_allowance() -> Mi
     drop(read);
     fresh.shutdown(TIMEOUT)
 }
+
+/// Holds a prepared runtime until its timed caller has given up.
+#[derive(Debug)]
+struct OutlastCaller(std::time::Duration);
+
+impl crate::runtime::StartupObserver for OutlastCaller {
+    fn observe(&self, event: crate::runtime::StartupEvent) {
+        if event == crate::runtime::StartupEvent::RuntimePrepared {
+            std::thread::sleep(self.0);
+        }
+    }
+}
+
+#[test]
+fn should_reopen_without_waiting_for_the_lease_when_a_prepared_open_times_out() -> MidgeResult<()> {
+    // Arrange: the simulated clock stands still, so no lease can expire.
+    let restart = CloudRestart::new();
+    let directory = tempfile::tempdir()?;
+    let budget = std::time::Duration::from_secs(1);
+    let options = restart
+        .options(directory.path())
+        .open_timeout(budget)
+        .startup_observer_for_testing(Arc::new(OutlastCaller(2 * budget)))
+        .build()?;
+
+    // Act: the abandoned startup worker cleans up after its caller returns.
+    let timed_out = Engine::open(options);
+    let limit = std::time::Instant::now() + 10 * budget;
+    let reopened = loop {
+        let result = Engine::open(restart.options(directory.path()).build()?);
+        if result.is_ok() || std::time::Instant::now() > limit {
+            break result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    // Assert
+    assert!(matches!(timed_out, Err(MidgeError::Timeout(_))));
+    reopened?.shutdown(10 * budget)
+}

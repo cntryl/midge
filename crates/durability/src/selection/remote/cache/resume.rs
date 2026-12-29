@@ -450,12 +450,13 @@ impl ControlStore {
             if let Some(offer) = offer {
                 offer.check()?;
             }
-            self.install(
-                proposal,
-                snapshot,
-                &StoragePrecondition::IfMatch(version),
-                deadline,
-            )
+            let condition = StoragePrecondition::IfMatch(version);
+            // An incumbent resolves the outcome of its own directed handoff.
+            if offer.is_some() {
+                self.install(proposal, snapshot, &condition, deadline)
+            } else {
+                self.install_new(proposal, snapshot, &condition, deadline)
+            }
         };
         let (mut writer, lock, claim) = if let Some(prior) = takeover {
             cntryl_midge_core::failpoints::fail_point!("midge::startup::before_cache_takeover");

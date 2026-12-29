@@ -6,6 +6,7 @@ use super::{
     Storage,
 };
 use crate::engine::{handoff::recovery::CloudStores, startup::existing_host_root};
+use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_core::io::{durable_dir, subdirectory, Durability, FsError, FsPath};
 use cntryl_midge_durability::{
     selection::{
@@ -93,8 +94,19 @@ pub(super) fn acquire(
     if let Some(genesis) = genesis {
         require_empty(fs.as_ref())?;
         let mut writer = store.initialize(id(), genesis, deadline)?;
-        let cache = writer.start_cache(fs, id())?;
-        let replay = store.recover_memtables(None, deadline, budget.memory)?;
+        let recovered = writer.start_cache(fs, id()).and_then(|cache| {
+            let replay = store.recover_memtables(None, deadline, budget.memory)?;
+            Ok((cache, replay))
+        });
+        let (cache, replay) = match recovered {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                // No runtime exists yet, so a retry need not wait for this grant.
+                let limit = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+                let _ = writer.release(&limit);
+                return Err(error);
+            }
+        };
         return Ok((writer, cache, CacheReplay::Resident(replay)).into());
     }
     store

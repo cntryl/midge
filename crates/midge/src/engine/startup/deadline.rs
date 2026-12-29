@@ -180,7 +180,7 @@ fn cleanup_prepared(mut prepared: PreparedEngine, observer: Option<&Arc<dyn Star
     let cleanup = prepared.engine.lease_state.release_owned_synchronously();
     if let Some(observer) = observer {
         observer.observe(StartupEvent::CleanupFinished {
-            successful: cleanup.is_ok(),
+            successful: cleanup.is_ok() && prepared.admission.lease_released(),
         });
     }
 }

@@ -17,11 +17,7 @@ pub(super) fn release_failed(state: &mut RuntimeState, opts: &OpenOptions) {
     let cleanup = state.wal.take_cloud_owner().and_then(|owner| {
         owner.release(&OperationDeadline::from_budget(opts.storage_io_timeout()))
     });
-    if let Some(observer) = opts.startup_observer() {
-        observer.observe(super::StartupEvent::CleanupFinished {
-            successful: cleanup.is_ok(),
-        });
-    }
+    super::report_cleanup(opts, cleanup.is_ok());
 }
 
 pub(super) fn publish(

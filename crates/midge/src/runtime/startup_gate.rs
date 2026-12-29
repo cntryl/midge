@@ -24,6 +24,7 @@ struct Inner {
     lease_validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
     writer_epoch: u64,
     observer: Option<Arc<dyn StartupObserver>>,
+    released: Arc<std::sync::OnceLock<bool>>,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl StartupAdmission {
             lease_validity: config.lease_validity.clone(),
             writer_epoch: config.writer_epoch,
             observer: config.startup_observer.clone(),
+            released: config.aborted_release.clone(),
         }))
     }
 
@@ -135,6 +137,11 @@ impl StartupAdmission {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             phase = next;
         }
+    }
+
+    /// False only if an aborted runtime could not give up its cloud lease.
+    pub(crate) fn lease_released(&self) -> bool {
+        self.0.released.get() != Some(&false)
     }
 
     pub(super) fn aborted(&self) {

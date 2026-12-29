@@ -564,3 +564,34 @@ fn should_refuse_to_recreate_a_missing_cloud_control_over_existing_objects() {
     assert!(second.is_err());
     assert_eq!(restarted.image().objects, image.objects);
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_expire_only_the_proposed_lease_when_an_acquisition_reply_is_lost() {
+    // Arrange: the write is applied, but the deadline ends before readback.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    clock.advance(Duration::from_mins(5));
+    let source = control(&store, &clock);
+    let budget = Duration::from_millis(300);
+    fail::cfg_callback("midge::selection::after_control_put", move || {
+        std::thread::sleep(budget);
+    })
+    .unwrap();
+
+    // Act
+    let bounded = OperationDeadline::from_budget(budget);
+    let lost = source.initialize([7; 16], cloud_root(), &bounded);
+    fail::remove("midge::selection::after_control_put");
+    let deadline = OperationDeadline::unbounded();
+    let successor = source.acquire([11; 16], &deadline);
+    let held = source.acquire([12; 16], &deadline);
+    scenario.teardown();
+
+    // Assert: a retry needs no wait, and a confirmed lease stays protected.
+    assert!(matches!(lost, Err(MidgeError::OutcomeUnknown(_))));
+    assert!(successor.is_ok(), "{:?}", successor.err());
+    assert!(matches!(held, Err(MidgeError::Busy(_))));
+}

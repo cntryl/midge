@@ -311,6 +311,25 @@ impl EventLoop {
         HandleOutcome::Break
     }
 
+    /// Give up the lease of a runtime that never accepted a write. Recovery
+    /// already shared every private row, or closing the WAL refuses.
+    pub(crate) fn release_unadmitted_cloud(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<cntryl_midge_core::common::MidgeResult<()>> {
+        self.state.wal.cloud_owner()?;
+        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
+        let result = self
+            .actors
+            .wal_actor
+            .close_private_wal(&self.state)
+            .and_then(|()| self.state.wal.take_cloud_owner()?.release(&deadline));
+        if let Err(error) = &result {
+            tracing::warn!(%error, "cloud lease of an aborted open stays until it expires");
+        }
+        Some(result)
+    }
+
     fn release_selected_cloud(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,

@@ -78,6 +78,37 @@ impl TryFrom<ConfiguredCloudStartup<'_>> for (Engine, Option<StartupAdmission>) 
     }
 }
 
+fn report_cleanup(opts: &OpenOptions, successful: bool) {
+    if let Some(observer) = opts.startup_observer() {
+        observer.observe(StartupEvent::CleanupFinished { successful });
+    }
+}
+
+/// Announce a new grant, or release it if its caller has already given up.
+fn admit_grant(
+    acquired: admission::Acquired,
+    cache_guard: cntryl_midge_durability::lease::LeaseGuard,
+    opts: &OpenOptions,
+    scope: Option<&DeadlineScope>,
+) -> MidgeResult<(
+    admission::Acquired,
+    cntryl_midge_durability::lease::LeaseGuard,
+)> {
+    if let Some(observer) = opts.startup_observer() {
+        observer.observe(StartupEvent::LeaseAcquired {
+            epoch: acquired.replay.root.epoch,
+        });
+    }
+    let Err(error) = check_scope(scope, "cloud cache recovery") else {
+        return Ok((acquired, cache_guard));
+    };
+    let deadline = OperationDeadline::from_budget(opts.storage_io_timeout());
+    let cleanup = acquired.writer.release(&deadline);
+    drop((acquired.cache, cache_guard));
+    report_cleanup(opts, cleanup.is_ok());
+    Err(error)
+}
+
 fn validate_options(opts: &OpenOptions) -> MidgeResult<()> {
     if opts.assigned_writer.is_some() != opts.handoff_point.is_some()
         || (opts.assigned_writer.is_some() && opts.handoff.is_none())
@@ -211,7 +242,8 @@ impl SelectedCloudStartup<'_> {
             Err(error) => {
                 // No user writes were admitted. Allow a retry with enough
                 // space without waiting for the new control lease to expire.
-                let _ = acquired.writer.release(deadline);
+                let limit = OperationDeadline::from_budget(self.opts.storage_io_timeout());
+                let _ = acquired.writer.release(&limit);
                 Err(error)
             }
         }
@@ -228,7 +260,11 @@ impl SelectedCloudStartup<'_> {
         let local_cache_path = cache_path(opts)?;
         let memory = EngineMemory::new(opts);
         let timeout = opts.storage_io_timeout();
-        let store = self.store.clone().with_catalog_budget(&memory.compaction);
+        let store = self
+            .store
+            .clone()
+            .with_catalog_budget(&memory.compaction)
+            .with_acquisition_scope(scope);
         let limits = StartupWalReplay::limits(opts);
         let recovery = CloudRecoveryMemory::new(opts, limits);
         let decode = genesis
@@ -244,6 +280,7 @@ impl SelectedCloudStartup<'_> {
         };
         let (acquired, cache_guard, local_storage) =
             self.acquire_cache(&store, genesis, budget, &deadline)?;
+        let (acquired, cache_guard) = admit_grant(acquired, cache_guard, opts, scope)?;
         let fs = self.fs;
         let admission::Acquired {
             writer,
@@ -252,10 +289,6 @@ impl SelectedCloudStartup<'_> {
             checkpoints,
         } = acquired;
         let epoch = replay.root.epoch;
-        if let Some(observer) = opts.startup_observer() {
-            observer.observe(StartupEvent::LeaseAcquired { epoch });
-        }
-        check_scope(scope, "cloud cache recovery")?;
         let writer =
             with_read_cache(writer, &fs, opts).with_lease_loss_hook(opts.lease_loss_hook());
         if opts.assigned_writer.is_some() {
@@ -304,6 +337,7 @@ impl SelectedCloudStartup<'_> {
             memory_mode: false,
             root: fs,
         };
+        let released = recovered.runtime_config.aborted_release.clone();
         RecoveredEngine {
             recovered,
             memory,
@@ -313,5 +347,11 @@ impl SelectedCloudStartup<'_> {
             },
         }
         .start(opts, scope, self.start)
+        .inspect_err(|_| {
+            // The runtime and the private cache lock are gone by now.
+            if let Some(&successful) = released.get() {
+                report_cleanup(opts, successful);
+            }
+        })
     }
 }

@@ -9,7 +9,9 @@ use crate::wal::recovery::streaming::StreamingReplayLimits;
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::time::{Clock, ObservedClock};
-use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::{
+    DeadlineScope, MidgeError, MidgeResult, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT,
+};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::StoragePrecondition;
 use serde::{Deserialize, Serialize};
@@ -169,6 +171,7 @@ pub struct ControlStore {
     clock: Arc<ObservedClock>,
     ttl: u64,
     skew: u64,
+    acquisition: Option<DeadlineScope>,
 }
 
 struct Snapshot {
@@ -272,7 +275,15 @@ impl ControlStore {
             clock: Arc::new(ObservedClock::new(clock)),
             ttl,
             skew,
+            acquisition: None,
         })
+    }
+
+    /// Report an unresolved lease write to a caller that stops waiting.
+    #[must_use]
+    pub fn with_acquisition_scope(mut self, scope: Option<&DeadlineScope>) -> Self {
+        self.acquisition = scope.cloned();
+        self
     }
 
     /// Share the caller's pool across catalog edits, including staging and
@@ -482,7 +493,7 @@ impl ControlStore {
             expires: self.expiration()?,
             selected,
         };
-        self.install(
+        self.install_new(
             control,
             Snapshot {
                 root,
@@ -531,6 +542,53 @@ impl ControlStore {
             &StoragePrecondition::IfMatch(version),
             deadline,
         )
+    }
+
+    /// Acquire a grant that no other process waits for.
+    fn install_new(
+        &self,
+        proposal: Control,
+        snapshot: Snapshot,
+        condition: &StoragePrecondition,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Writer> {
+        if let Some(scope) = &self.acquisition {
+            scope.begin_ambiguous_mutation("cloud lease acquisition")?;
+        }
+        let proposed = proposal.clone();
+        let result = self.install(proposal, snapshot, condition, deadline);
+        if matches!(result, Err(MidgeError::OutcomeUnknown(_))) {
+            self.abandon(&proposed);
+        } else if let Some(scope) = &self.acquisition {
+            scope.resolve_ambiguous_mutation();
+        }
+        result
+    }
+
+    /// Expire a grant whose reply was lost, so a retry need not wait for it.
+    /// Only a readback of this exact attempt permits the change. The record
+    /// otherwise looks like a crashed owner and keeps its recovery evidence.
+    fn abandon(&self, proposed: &Control) {
+        let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+        let io = self.io(&deadline).control;
+        let result = self.load(&io).and_then(|(actual, version)| {
+            if actual != *proposed {
+                return Ok(());
+            }
+            let expired = Control {
+                expires: 1,
+                recovering_cache: proposed.recovering_cache,
+                ..proposed.successor()?
+            };
+            io.put_with_precondition(
+                CONTROL,
+                wire::encode(MAGIC, &expired)?,
+                &StoragePrecondition::IfMatch(version),
+            )
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "uncertain cloud lease stays until it expires");
+        }
     }
 
     fn install(

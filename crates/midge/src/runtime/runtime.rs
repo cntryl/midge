@@ -316,6 +316,13 @@ impl WorkerStartup {
             init_tx,
             admission,
         } = self;
+        let released = config.aborted_release.clone();
+        let timeout = config.storage_io_timeout;
+        let release = |event_loop: &mut EventLoop| {
+            if let Some(result) = event_loop.release_unadmitted_cloud(timeout) {
+                let _ = released.set(result.is_ok());
+            }
+        };
         match EventLoop::new_with_observed_frontiers(
             state,
             trace_enabled,
@@ -340,10 +347,12 @@ impl WorkerStartup {
                                 &router_for_thread,
                             );
                         } else {
+                            release(&mut event_loop);
                             admission.aborted();
                         }
                     }
                     Err(error) => {
+                        release(&mut event_loop);
                         let _ = init_tx.send(Err(error));
                         admission.aborted();
                     }

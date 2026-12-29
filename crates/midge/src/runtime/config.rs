@@ -82,6 +82,8 @@ pub struct RuntimeConfig {
     pub wal_durability_policy: DurabilityPolicy,
     pub wal_batch_config: BatchConfig,
     pub storage_io_timeout: Duration,
+    /// Whether an unadmitted runtime released its cloud lease.
+    pub(crate) aborted_release: Arc<std::sync::OnceLock<bool>>,
     pub(crate) runtime_response_timeout: Duration,
     /// Maximum time shutdown waits for `CloudAsync` uploads to drain before it
     /// reports an incomplete durability outcome. Production callers keep the
@@ -154,6 +156,7 @@ impl Default for RuntimeConfig {
             wal_durability_policy: DurabilityPolicy::Batched,
             wal_batch_config: BatchConfig::default(),
             storage_io_timeout: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+            aborted_release: Arc::default(),
             runtime_response_timeout: crate::config::DEFAULT_RUNTIME_RESPONSE_TIMEOUT,
             shutdown_cloud_drain_timeout: crate::config::DEFAULT_CLOUD_SHUTDOWN_DRAIN_TIMEOUT,
             cloud_runtime_policy: CloudRuntimePolicy::default(),
