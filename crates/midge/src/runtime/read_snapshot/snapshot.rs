@@ -2,13 +2,11 @@ use super::point_read::{Extent, Observe};
 #[cfg(test)]
 use super::BTreeMap;
 use super::{
-    Arc, FileMeta, Fs, MidgeResult, RangeCandidates, ReadResources, ReadSnapshot, SkipListMemtable,
-    SnapshotScan, SstFileIo, SstReadView,
+    Arc, MidgeResult, RangeCandidates, ReadSnapshot, SkipListMemtable, SnapshotScan, SstReadView,
 };
 #[cfg(test)]
-use super::{KeyState, SstStateReader};
+use super::{FileMeta, Fs, KeyState};
 use cntryl_midge_table::sst::cache::CacheFill;
-use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
 impl ReadSnapshot {
     #[allow(clippy::too_many_arguments)]
@@ -17,16 +15,11 @@ impl ReadSnapshot {
         memtable: Arc<SkipListMemtable>,
         immutable_memtables: Vec<Arc<SkipListMemtable>>,
         sst_view: Arc<SstReadView>,
-        sst_fs: Arc<dyn Fs>,
-        sst_path_prefix: std::path::PathBuf,
         memory_mode: bool,
         read_time_millis: u64,
-        read_resources: Option<Arc<ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     ) -> Self {
-        let diagnostics = read_resources.as_ref().map_or_else(
-            || Arc::new(crate::diagnostics::RuntimeDiagnostics::default()),
-            |resources| resources.diagnostics(),
-        );
+        let diagnostics = diagnostics.unwrap_or_default();
         #[cfg(any(test, feature = "internal-testing"))]
         diagnostics.record_read_snapshot_build();
         Self {
@@ -36,10 +29,7 @@ impl ReadSnapshot {
                 memtable,
                 immutable_memtables,
                 sst_view,
-                sst_fs,
-                sst_path_prefix,
                 memory_mode,
-                read_resources,
                 diagnostics,
             }),
         }
@@ -105,39 +95,6 @@ impl ReadSnapshot {
         cache_fill: CacheFill,
     ) -> SnapshotScan {
         SnapshotScan::new(Arc::clone(self), start, end, reverse, sequence, cache_fill)
-    }
-
-    pub(super) fn sst_reader(
-        &self,
-        file_meta: &FileMeta,
-    ) -> cntryl_midge_core::common::MidgeResult<Arc<SstFileIo>> {
-        if let Some(resources) = &self.read_resources {
-            return resources.reader_for(file_meta);
-        }
-
-        let path_str =
-            super::super::read_resources::sst_read_path(&self.sst_path_prefix, &file_meta.name);
-        self.diagnostics.sst_metrics().record_reader_cache_miss();
-        Ok(Arc::new(
-            cntryl_midge_table::sst::fs::SstFileIo::open(&path_str, Arc::clone(&self.sst_fs))?
-                .with_read_path_diagnostics(self.diagnostics.clone()),
-        ))
-    }
-
-    pub(super) fn scan_sst_reader(
-        &self,
-        file_meta: &FileMeta,
-    ) -> cntryl_midge_core::common::MidgeResult<Arc<SstFileIo>> {
-        if let Some(resources) = &self.read_resources {
-            return resources.reader_for_scan(file_meta);
-        }
-        let path_str =
-            super::super::read_resources::sst_read_path(&self.sst_path_prefix, &file_meta.name);
-        self.diagnostics.sst_metrics().record_reader_cache_miss();
-        Ok(Arc::new(
-            cntryl_midge_table::sst::fs::SstFileIo::open(&path_str, Arc::clone(&self.sst_fs))?
-                .with_read_path_diagnostics(self.diagnostics.clone()),
-        ))
     }
 
     pub(crate) fn pinned_sst_names(&self) -> Arc<std::collections::HashSet<String>> {
@@ -255,24 +212,21 @@ impl ReadSnapshot {
                 {
                     continue;
                 }
-                let reader = match &self.sst_view.selected {
-                    Some(tables) => super::selected::ScanReader::Selected(
-                        tables.reader(&file_meta, &self.diagnostics)?,
-                    ),
-                    None => super::selected::ScanReader::File(self.sst_reader(&file_meta)?),
-                };
+                let reader = self.scan_reader(&file_meta)?;
                 if let Some(seq) =
-                    reader.newer_overlapping_range_tombstone_seq(start_opt, end_opt, threshold)?
+                    Self::newer_range_tombstone_seq(&reader, start_opt, end_opt, threshold)?
                 {
                     return Ok(Some(seq));
                 }
-                for entry in reader.raw_state_scan(
-                    start_opt.map(<[u8]>::to_vec),
-                    end_opt.map(<[u8]>::to_vec),
-                    false,
-                    u64::MAX,
-                    CacheFill::Normal,
-                )? {
+                for entry in reader
+                    .raw_state_scan(
+                        start_opt.map(<[u8]>::to_vec),
+                        end_opt.map(<[u8]>::to_vec),
+                        false,
+                        u64::MAX,
+                    )?
+                    .with_cache_fill(CacheFill::Normal)
+                {
                     let (_, state) = entry?;
                     if let Some(seq) = Self::state_sequence(&state).filter(|seq| *seq > threshold) {
                         return Ok(Some(seq));
@@ -333,34 +287,8 @@ impl ReadSnapshot {
             );
         }
 
-        if !self.memory_mode {
-            let RangeCandidates { l0, levels } = self.sst_view.range_candidates(start_opt, end_opt);
-            let files = l0.into_iter().flatten().chain(
-                levels
-                    .into_iter()
-                    .flat_map(|level| level.ordered.into_iter().chain(level.fallback)),
-            );
-            for file_meta in files {
-                file_meta.record_read();
-                let reader = self.sst_reader(&file_meta)?;
-                self.diagnostics
-                    .sst_metrics()
-                    .record_candidate_sst_file_checked();
-                let entries = reader.scan_range_raw_state(start_opt, end_opt)?;
-                for (key, state) in entries {
-                    if Self::is_visible_state(&state, seq) {
-                        Self::merge_state(&mut states, key.to_vec(), state)?;
-                    }
-                }
-
-                range_tombstones.extend(reader.range_tombstones().into_iter().filter(
-                    |tombstone| {
-                        self.diagnostics.sst_metrics().record_range_tombstone_scan();
-                        (seq == u64::MAX || tombstone.seq <= seq)
-                            && Self::range_tombstone_overlaps_query(tombstone, start_opt, end_opt)
-                    },
-                ));
-            }
+        if !self.memory_mode && self.sst_view.file_count() != 0 {
+            return Err(Self::unselected_tables());
         }
 
         Ok(states

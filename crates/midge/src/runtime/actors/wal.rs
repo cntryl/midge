@@ -344,9 +344,8 @@ pub struct WalActor {
     /// Operational counters of the owning engine; shared with every writer.
     counters: cntryl_midge_core::telemetry::CounterSink,
     storage_budget: Option<cntryl_midge_storage::LocalStorageBudget>,
-    /// The event loop's read resources (reader and block caches), shared by
-    /// transaction validation so its SST reads reuse cached readers (#492).
-    read_resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+    /// Where transaction validation reports its SST reads.
+    read_diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     /// Buffered writes pending sync
     pending_sync_count: usize,
     /// Durability policy (determines sync behavior)
@@ -757,7 +756,7 @@ impl WalActor {
             io,
             counters,
             storage_budget: None,
-            read_resources: None,
+            read_diagnostics: None,
             pending_sync_count: 0,
             durability_policy,
             bytes_since_sync: 0,
@@ -815,13 +814,11 @@ impl WalActor {
         self.storage_budget.as_ref()
     }
 
-    /// Lets transaction validation read through the event loop's reader and
-    /// block caches instead of opening SSTs per validated op (#492).
-    pub(crate) fn set_read_resources(
+    pub(crate) fn set_read_diagnostics(
         &mut self,
-        resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     ) {
-        self.read_resources = resources;
+        self.read_diagnostics = diagnostics;
     }
 
     fn admit_wal_records(&self, state: &RuntimeState, records: &[WalRecord]) -> MidgeResult<u64> {

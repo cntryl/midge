@@ -4,7 +4,7 @@ use super::{
     MidgeResult, Point, FOOTER_SIZE,
 };
 use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
-use crate::sst::fs::factory_io::BlockPipeline;
+use crate::sst::page::PageBuilder;
 use crate::sst::types::{encode_range_tombstones, validate_range_tombstone_size};
 use cntryl_midge_core::codec::{CompressionAlgo, MAX_DECOMPRESSED_BLOCK_SIZE};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -79,7 +79,7 @@ impl<W: Write> Output<W> {
 
     fn point_page(
         &mut self,
-        block: &mut BlockPipeline,
+        block: &mut PageBuilder,
         level: &mut Level,
         continues: bool,
     ) -> MidgeResult<()> {
@@ -358,7 +358,7 @@ impl Stats {
 pub struct Stream<W> {
     output: Output<W>,
     stats: Stats,
-    blocks: BlockPipeline,
+    blocks: PageBuilder,
     level: Level,
     pending: Option<(Point, usize)>,
     failed: bool,
@@ -603,7 +603,7 @@ impl Builder {
                 charge,
             },
             stats: Stats::default(),
-            blocks: BlockPipeline::new(),
+            blocks: PageBuilder::new(),
             level: Level::default(),
             pending: None,
             failed: false,

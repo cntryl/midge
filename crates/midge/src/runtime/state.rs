@@ -502,15 +502,6 @@ impl ManifestRuntimeState {
         }
         self.read_views.borrow_mut().view_for(&self.manifest, cf_id)
     }
-
-    pub(crate) fn take_rebuilt_live_names(&self) -> Option<std::sync::Arc<HashSet<String>>> {
-        if self.selected_views.is_some() {
-            return None;
-        }
-        self.read_views
-            .borrow_mut()
-            .take_rebuilt_live_names(&self.manifest)
-    }
 }
 
 impl std::ops::Deref for ManifestRuntimeState {

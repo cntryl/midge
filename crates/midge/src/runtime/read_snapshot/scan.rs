@@ -1,4 +1,4 @@
-use super::selected::{ScanReader, TableScan};
+use super::selected::TableScan;
 use super::{
     Arc, FileMeta, KeyState, LevelRangeCandidates, MidgeError, MidgeResult, RangeCandidates,
     RangeCoverSweep, RangeTombstone, ReadSnapshot,
@@ -7,6 +7,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_table::memtable::SkipListMemtable;
 use cntryl_midge_table::sst::cache::CacheFill;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+use cntryl_midge_table::sst::v6::Reader;
 
 #[cfg(test)]
 #[path = "l0_scan_tests.rs"]
@@ -114,19 +115,18 @@ impl SstLevelStateIterator {
                 self.end.clone(),
                 self.reverse,
                 self.sequence,
-                self.cache_fill,
             ) {
-                Ok(scan) => Some(scan),
+                Ok(scan) => Some(Box::new(scan.with_cache_fill(self.cache_fill))),
                 Err(error) => return Some(Err(error)),
             };
         }
     }
 
-    fn collect_tombstones(&mut self, reader: &ScanReader) -> MidgeResult<()> {
+    fn collect_tombstones(&mut self, reader: &Reader<'static>) -> MidgeResult<()> {
         if !self.collect_tombstones {
             return Ok(());
         }
-        reader.visit_ranges(|tombstone| {
+        reader.visit_ranges(false, |tombstone| {
             self.snapshot
                 .diagnostics
                 .sst_metrics()
@@ -242,14 +242,7 @@ impl ScanTombstone {
             .sst_view
             .selected
             .as_ref()
-            .map(|tables| &tables.memory)
-            .or_else(|| {
-                snapshot
-                    .read_resources
-                    .as_ref()
-                    .map(|reads| reads.data_budget())
-            })
-            .map(|memory| memory.reserve(bytes, "SST scan range sweep"))
+            .map(|tables| tables.memory.reserve(bytes, "SST scan range sweep"))
             .transpose()?;
         Ok(Self {
             range: tombstone.clone(),
@@ -332,9 +325,9 @@ impl SnapshotScan {
         file_meta: &FileMeta,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-    ) -> MidgeResult<ScanReader> {
+    ) -> MidgeResult<Arc<Reader<'static>>> {
         let reader = self.snapshot.scan_reader(file_meta)?;
-        reader.visit_ranges(|tombstone| {
+        reader.visit_ranges(false, |tombstone| {
             self.snapshot
                 .diagnostics
                 .sst_metrics()
@@ -379,13 +372,16 @@ impl SnapshotScan {
             let reader = self.append_reader_tombstones(&file_meta, start, end)?;
             self.sources
                 .push(SnapshotStateSource::new(SnapshotStateIterator::Sst(
-                    reader.raw_state_scan(
-                        self.start.clone(),
-                        self.end.clone(),
-                        self.reverse,
-                        self.sequence,
-                        self.cache_fill,
-                    )?,
+                    Box::new(
+                        reader
+                            .raw_state_scan(
+                                self.start.clone(),
+                                self.end.clone(),
+                                self.reverse,
+                                self.sequence,
+                            )?
+                            .with_cache_fill(self.cache_fill),
+                    ),
                 )));
         }
         Ok(())

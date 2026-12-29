@@ -438,11 +438,23 @@ pub trait DynSstWriter: Send {
     fn finish_bytes(self: Box<Self>) -> MidgeResult<Vec<u8>>;
 }
 
+/// Logical contents of one finished SST.
+/// Stable summary of the physical contents of a single SST file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstFileSummary {
+    pub earliest_expiration_millis: Option<u64>,
+    pub size_bytes: u64,
+    pub smallest_key: Vec<u8>,
+    pub largest_key: Vec<u8>,
+    pub smallest_seq: u64,
+    pub largest_seq: u64,
+}
+
 /// Identity and logical bounds of a successfully finalized encoded SST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedSst {
     /// Empty SSTs have no logical key or sequence bounds.
-    pub summary: Option<crate::sst::fs::SstFileSummary>,
+    pub summary: Option<SstFileSummary>,
     pub size_bytes: u64,
     pub content_crc32c: u32,
     pub point_count: u64,
@@ -451,11 +463,6 @@ pub struct FinalizedSst {
 
 /// Factory trait for creating SST writers and readers
 pub trait SstFactory: Send + Sync {
-    /// Independent scratch ownership for one background worker, retaining the
-    /// same filesystem, compression and shared I/O admission configuration.
-    fn fork_for_worker(&self) -> Option<std::sync::Arc<dyn SstFactory>> {
-        None
-    }
     /// The most file metadata one compaction output should give its readers.
     /// `None` leaves the output to the size target alone.
     fn reader_metadata_limit(&self) -> Option<usize> {

@@ -72,7 +72,7 @@ impl WalActor {
                 let overlay = super::StagedWriteOverlay::default();
                 let mut snapshots = super::transaction_state::ValidationSnapshots::with_proof(
                     state,
-                    self.read_resources.clone(),
+                    self.read_diagnostics.clone(),
                     &overlay,
                     proof,
                 );
@@ -184,7 +184,7 @@ impl WalActor {
         Self::ensure_family_accepts_writes(state, cf_id)?;
         Self::validate_transaction_preconditions(
             state,
-            self.read_resources.clone(),
+            self.read_diagnostics.clone(),
             TransactionValidation {
                 ops: &ops,
                 assertions: &assertions,
@@ -503,7 +503,7 @@ impl WalActor {
 
     fn validate_transaction_preconditions(
         state: &RuntimeState,
-        resources: Option<std::sync::Arc<crate::runtime::read_resources::ReadResources>>,
+        counters: Option<std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>>,
         validation: TransactionValidation<'_>,
         overlay: &super::StagedWriteOverlay,
         proof: Option<&super::CommitValidationProof>,
@@ -516,7 +516,7 @@ impl WalActor {
         } = validation;
         // One snapshot per family serves conflict checks and assertions.
         let mut snapshots = super::transaction_state::ValidationSnapshots::with_proof(
-            state, resources, overlay, proof,
+            state, counters, overlay, proof,
         );
         if matches!(
             conflict_policy,

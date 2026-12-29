@@ -15,7 +15,20 @@ mod directory;
 mod reader;
 mod writer;
 
-pub use super::fs::factory_io::PendingEntry as Point;
+pub use super::page::PendingEntry as Point;
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use super::rows::validate_data_block;
+/// Decoder entry points for the fuzz targets.
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use fuzzing::{validate_filter, validate_index, validate_table};
+#[cfg(feature = "internal-testing")]
+mod fuzzing;
+/// The in-page point search, for benchmarks that count its decode work.
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use fuzzing::point_in_page;
 pub use reader::{Boundary, IndexEntry, Properties, RawCursor, Reader, SnapshotCursor};
 pub use writer::{Builder, Stream};
 

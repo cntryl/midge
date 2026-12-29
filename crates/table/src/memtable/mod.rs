@@ -184,7 +184,9 @@ impl SkipListMemtable {
         Self {
             skiplist: Arc::new(skiplist),
             size_bytes: std::sync::atomic::AtomicUsize::new(0),
-            encoded_size_bound: std::sync::atomic::AtomicUsize::new(size_bound::FIXED_SST_BYTES),
+            encoded_size_bound: std::sync::atomic::AtomicUsize::new(
+                crate::memtable::size_bound::FIXED_SST_BYTES,
+            ),
             range_tombstone_count: std::sync::atomic::AtomicUsize::new(0),
             range_tombstones: RwLock::new(Vec::new()),
             range_tombstone_index: ArcSwapOption::empty(),
@@ -602,7 +604,7 @@ impl SkipListMemtable {
         seq: u64,
         expiration: Option<u64>,
     ) -> MidgeResult<()> {
-        let encoded_delta = size_bound::point_bytes(key.len(), value.len());
+        let encoded_delta = crate::memtable::size_bound::point_bytes(key.len(), value.len());
         if !self
             .skiplist
             .upsert_exp(key, Some(value), seq, expiration, OpType::Put)
@@ -632,7 +634,7 @@ impl SkipListMemtable {
     ///
     /// Returns an error when the underlying memtable cannot record the tombstone.
     pub fn delete_bytes_with_seq(&self, key: Bytes, seq: u64) -> MidgeResult<()> {
-        let encoded_delta = size_bound::point_bytes(key.len(), 0);
+        let encoded_delta = crate::memtable::size_bound::point_bytes(key.len(), 0);
         if !self.skiplist.delete(key, seq) {
             return Err(MidgeError::Corruption(format!(
                 "duplicate memtable key/sequence pair at sequence {seq}"
@@ -677,7 +679,10 @@ impl SkipListMemtable {
         self.range_tombstone_count
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(range_tombstones);
-        self.add_encoded_size_bound(size_bound::range_bytes(start_key.len(), end_key.len()));
+        self.add_encoded_size_bound(crate::memtable::size_bound::range_bytes(
+            start_key.len(),
+            end_key.len(),
+        ));
         // Keep the estimate bounded by the tombstone itself. The range marker,
         // rather than one point tombstone per currently resident key, is the
         // durable representation.
@@ -926,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn should_match_flush_writer_bound_when_memtable_contains_versions_and_range_tombstones() {
+    fn should_sum_retained_versions_and_ranges_when_bounding_the_flush_output() {
         // Arrange
         let memtable = SkipListMemtable::new();
         memtable
@@ -943,29 +948,28 @@ mod tests {
             .expect("range tombstone");
         let before_duplicate = memtable.encoded_size_upper_bound();
         let duplicate = memtable.put_with_seq(b"key".to_vec(), vec![b'c'; 16], 10, None);
-        let factory =
-            crate::sst::FsSstFactoryIo::new(Arc::new(cntryl_midge_core::io::MockFs::new()), 4096);
-        let mut writer = crate::sst::SstFactory::create(&factory).expect("writer");
-
         // Act
-        for (key, value, sequence, expiration, op) in memtable.iter_all_with_meta() {
-            writer
-                .add_with_meta(&key, value.as_deref(), sequence, op, expiration)
-                .expect("writer point");
-        }
-        for range in memtable.range_tombstones() {
-            writer
-                .add_range_tombstone(&range.start, &range.end, range.seq)
-                .expect("writer range");
-        }
+        let expected = memtable
+            .iter_all_with_meta()
+            .into_iter()
+            .map(|(key, value, ..)| {
+                crate::memtable::size_bound::point_bytes(
+                    key.len(),
+                    value.map_or(0, |value| value.len()),
+                )
+            })
+            .chain(memtable.range_tombstones().iter().map(|range| {
+                crate::memtable::size_bound::range_bytes(range.start.len(), range.end.len())
+            }))
+            .fold(
+                crate::memtable::size_bound::FIXED_SST_BYTES,
+                usize::saturating_add,
+            );
 
         // Assert
         assert!(duplicate.is_err());
         assert_eq!(memtable.encoded_size_upper_bound(), before_duplicate);
-        assert_eq!(
-            Some(memtable.encoded_size_upper_bound()),
-            writer.encoded_size_upper_bound()
-        );
+        assert_eq!(memtable.encoded_size_upper_bound(), expected);
     }
 
     #[test]

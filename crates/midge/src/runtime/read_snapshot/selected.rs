@@ -1,8 +1,8 @@
 //! A selected family is bound to one verified catalog. Its readers never
 //! consult the path-keyed cache or enumerate files outside that selection.
 use super::{
-    Arc, FileMeta, Fs, KeyState, MidgeError, MidgeResult, RangeTombstone, ReadSnapshot,
-    SkipListMemtable, SstFileIo, SstReadView,
+    Arc, FileMeta, Fs, KeyState, MidgeError, MidgeResult, ReadSnapshot, SkipListMemtable,
+    SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{
@@ -11,7 +11,6 @@ use cntryl_midge_durability::selection::{
     Catalog, RecoveredWal,
 };
 use cntryl_midge_table::sst::{
-    cache::CacheFill,
     read_memory::{IdleReadMemory, ReadMemory, ReadShare},
     v6::Reader,
 };
@@ -401,7 +400,6 @@ impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
         let view =
             SelectedTables::open_cloud(&fs, selected, family, recovered.through, memory, deadline)?;
         Ok(Self::from_recovered_view(
-            fs,
             recovered,
             family,
             read_time_millis,
@@ -413,6 +411,8 @@ impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
 impl ReadSnapshot {
     /// Reconstruct the immutable view from the same root used for WAL replay.
     /// The caller pins that cut until the selected file handles are open.
+    // Callers hand over their handle; the view keeps only the opened files.
+    #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn from_selected_local(
         fs: Arc<dyn Fs>,
         recovered: &RecoveredWal,
@@ -432,7 +432,6 @@ impl ReadSnapshot {
             None,
         )?;
         Ok(Self::from_recovered_view(
-            fs,
             recovered,
             family,
             read_time_millis,
@@ -441,7 +440,6 @@ impl ReadSnapshot {
     }
 
     fn from_recovered_view(
-        fs: Arc<dyn Fs>,
         recovered: &RecoveredWal,
         family: u32,
         read_time_millis: u64,
@@ -457,8 +455,6 @@ impl ReadSnapshot {
             memtable,
             Vec::new(),
             view,
-            fs,
-            std::path::PathBuf::new(),
             false,
             read_time_millis,
             None,
@@ -472,79 +468,38 @@ impl ReadSnapshot {
             .map_or(0, |tables| tables.through)
     }
 
-    pub(super) fn scan_reader(&self, file: &FileMeta) -> MidgeResult<ScanReader> {
-        match &self.sst_view.selected {
-            Some(tables) => tables
-                .reader(file, &self.diagnostics)
-                .map(ScanReader::Selected),
-            None => self.scan_sst_reader(file).map(ScanReader::File),
-        }
+    /// Every persistent view is built from a selected catalog, so a view that
+    /// names files without one is never read by path.
+    pub(super) fn selected_tables(&self) -> MidgeResult<&SelectedTables> {
+        self.sst_view
+            .selected
+            .as_deref()
+            .ok_or_else(Self::unselected_tables)
     }
-}
 
-pub(super) type TableScan = Box<dyn Iterator<Item = MidgeResult<(bytes::Bytes, KeyState)>> + Send>;
+    pub(super) fn unselected_tables() -> MidgeError {
+        MidgeError::Fenced("SST view has no selected tables".into())
+    }
 
-pub(super) enum ScanReader {
-    File(Arc<SstFileIo>),
-    Selected(Arc<Reader<'static>>),
-}
+    pub(super) fn scan_reader(&self, file: &FileMeta) -> MidgeResult<Arc<Reader<'static>>> {
+        self.selected_tables()?.reader(file, &self.diagnostics)
+    }
 
-impl ScanReader {
-    pub(super) fn newer_overlapping_range_tombstone_seq(
-        &self,
+    pub(super) fn newer_range_tombstone_seq(
+        reader: &Reader<'_>,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         threshold: u64,
     ) -> MidgeResult<Option<u64>> {
-        if let Self::File(reader) = self {
-            return Ok(reader.newer_overlapping_range_tombstone_seq(start, end, threshold));
-        }
         let mut found = None;
-        self.visit_ranges(|range| {
-            if range.seq > threshold
-                && ReadSnapshot::range_tombstone_overlaps_query(range, start, end)
-            {
+        reader.visit_ranges(false, |range| {
+            if range.seq > threshold && Self::range_tombstone_overlaps_query(range, start, end) {
                 found = Some(range.seq);
             }
             Ok(found.is_none())
         })?;
         Ok(found)
     }
-
-    pub(super) fn visit_ranges(
-        &self,
-        mut visit: impl FnMut(&RangeTombstone) -> MidgeResult<bool>,
-    ) -> MidgeResult<()> {
-        match self {
-            Self::Selected(reader) => reader.visit_ranges(false, visit),
-            Self::File(reader) => {
-                for range in reader.range_tombstones_ref() {
-                    if !visit(range)? {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub(super) fn raw_state_scan(
-        &self,
-        start: Option<Vec<u8>>,
-        end: Option<Vec<u8>>,
-        reverse: bool,
-        sequence: u64,
-        cache_fill: CacheFill,
-    ) -> MidgeResult<TableScan> {
-        match self {
-            Self::File(reader) => Ok(Box::new(
-                reader.raw_state_scan(start, end, reverse, sequence, cache_fill),
-            )),
-            Self::Selected(reader) => Ok(Box::new(
-                reader
-                    .raw_state_scan(start, end, reverse, sequence)?
-                    .with_cache_fill(cache_fill),
-            )),
-        }
-    }
 }
+
+pub(super) type TableScan = Box<dyn Iterator<Item = MidgeResult<(bytes::Bytes, KeyState)>> + Send>;

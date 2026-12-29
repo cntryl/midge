@@ -168,49 +168,14 @@ pub mod __internal {
         };
     }
     pub mod sst {
-        /// Read-only SST point reader exposing exact decoder work to benchmarks.
-        #[doc(hidden)]
-        pub struct PointLookupReaderForBenchmarks(cntryl_midge_table::sst::fs::SstFileIo);
-
-        impl PointLookupReaderForBenchmarks {
-            /// Open one immutable SST using its database root and manifest name.
-            ///
-            /// # Errors
-            /// Returns an error if the root or SST cannot be opened or validated.
-            pub fn open(
-                database_root: &std::path::Path,
-                sst_name: &str,
-            ) -> crate::MidgeResult<Self> {
-                let fs = std::sync::Arc::new(
-                    cntryl_midge_core::io::RealFs::open_existing(database_root)
-                        .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-                );
-                let reader =
-                    cntryl_midge_table::sst::fs::SstFileIo::open(&format!("sst/{sst_name}"), fs)?;
-                Ok(Self(reader))
-            }
-
-            /// Return the exact number of encoded entries decoded by one point lookup.
-            ///
-            /// # Errors
-            /// Returns a decoder or filesystem error from the production SST reader.
-            pub fn entries_decoded(
-                &self,
-                key: &[u8],
-                snapshot_seq: u64,
-            ) -> crate::MidgeResult<u64> {
-                let (_, stats) = self.0.get_raw_state_at_with_stats(key, snapshot_seq)?;
-                Ok(stats.entries_decoded)
-            }
-        }
-
+        /// Decoder entry points for the fuzz targets.
         pub mod decoder {
-            pub use cntryl_midge_table::sst::fs::reader_io::{
-                validate_data_block, validate_index_block,
+            pub use cntryl_midge_table::sst::v6::{
+                validate_data_block, validate_filter, validate_index, validate_table,
             };
         }
         pub mod bloom {
-            pub use cntryl_midge_table::sst::bloom::{BlockBloomFilter, BloomReader, BloomWriter};
+            pub use cntryl_midge_table::sst::bloom::{BloomReader, BloomWriter};
             pub mod writer {
                 pub use cntryl_midge_table::sst::bloom::writer::BloomFilterOps;
             }
@@ -221,11 +186,8 @@ pub mod __internal {
         pub mod encoding {
             pub use cntryl_midge_table::sst::encoding::{decode, encode};
         }
-        pub mod trie {
-            pub use cntryl_midge_table::sst::trie::{TrieBuilder, TrieReader};
-        }
         pub mod types {
-            pub use cntryl_midge_table::sst::types::{decode_range_tombstones, Footer};
+            pub use cntryl_midge_table::sst::types::decode_range_tombstones;
         }
     }
     /// Cloud-boundary types exposed only to this crate's compile-contract and

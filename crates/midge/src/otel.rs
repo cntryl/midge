@@ -258,7 +258,6 @@ fn register_memory(meter: &Meter, diagnostics: &Arc<RuntimeDiagnostics>) {
                 let pools = diagnostics.memory_pools();
                 let readings = [
                     ("memtable", Some(pools.memtable())),
-                    ("block_cache", pools.block_cache()),
                     ("write_buffer", pools.write_buffer()),
                 ];
                 for (pool, reading) in readings {

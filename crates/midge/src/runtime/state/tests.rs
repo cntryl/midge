@@ -97,7 +97,6 @@ fn should_rebuild_manifest_read_view_when_files_change_through_owner() {
     let mut owner = ManifestRuntimeState::new(Manifest::default());
     let initial = owner.read_view_for(0);
     assert!(initial.pinned_sst_names().is_empty());
-    assert!(owner.take_rebuilt_live_names().is_some());
 
     // Act
     owner.add_file(cntryl_midge_durability::metadata::FileMeta {
@@ -106,15 +105,10 @@ fn should_rebuild_manifest_read_view_when_files_change_through_owner() {
         ..cntryl_midge_durability::metadata::FileMeta::default()
     });
     let updated = owner.read_view_for(0);
-    let rebuilt_live_names = owner.take_rebuilt_live_names();
 
     // Assert
     assert!(!Arc::ptr_eq(&initial, &updated));
     assert!(updated.pinned_sst_names().contains("new.sst"));
-    assert!(rebuilt_live_names
-        .expect("changed manifest must rebuild")
-        .contains("new.sst"));
-    assert!(owner.take_rebuilt_live_names().is_none());
 }
 
 #[test]
@@ -122,7 +116,6 @@ fn should_reuse_manifest_read_view_when_only_sequence_metadata_changes() {
     // Arrange
     let mut owner = ManifestRuntimeState::new(Manifest::default());
     let initial = owner.read_view_for(0);
-    assert!(owner.take_rebuilt_live_names().is_some());
 
     // Act
     owner
@@ -135,7 +128,6 @@ fn should_reuse_manifest_read_view_when_only_sequence_metadata_changes() {
 
     // Assert
     assert!(Arc::ptr_eq(&initial, &after_sequence));
-    assert!(owner.take_rebuilt_live_names().is_none());
     assert_eq!(live_frontier(&owner, 0), 0);
     assert_eq!(owner.next_sst_seqs.get(&0), Some(&10));
 }
@@ -145,7 +137,6 @@ fn should_rebuild_one_read_view_after_manifest_file_batch() {
     // Arrange
     let mut owner = ManifestRuntimeState::new(Manifest::default());
     let initial = owner.read_view_for(0);
-    assert!(owner.take_rebuilt_live_names().is_some());
     let file = |name: &str| cntryl_midge_durability::metadata::FileMeta {
         name: name.to_string(),
         cf_id: 0,
@@ -164,8 +155,6 @@ fn should_rebuild_one_read_view_after_manifest_file_batch() {
     // Assert
     assert!(!Arc::ptr_eq(&initial, &updated));
     assert_eq!(updated.pinned_sst_names().len(), 2);
-    assert!(owner.take_rebuilt_live_names().is_some());
-    assert!(owner.take_rebuilt_live_names().is_none());
 }
 
 fn grow_active_memtable(
