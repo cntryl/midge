@@ -1318,7 +1318,7 @@ mod failure_injection {
         } else {
             assert!(device.fired(unlink.unwrap()));
         }
-        assert!(!abandoned.is_empty());
+        assert_ne!(abandoned.len(), 0);
         assert!(
             usage.flush_staging_reserved_bytes >= abandoned.len() as u64,
             "uncharged failed output: {usage:?}"
@@ -4202,7 +4202,7 @@ mod chaos_real {
             Err(cntryl_midge::MidgeError::Corruption(_))
         ));
         assert_eq!(fs::read(db_path.join("ROOT")).unwrap(), root);
-        assert!(fs::read(&path).unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap().len(), 0);
         fs::write(path, original).unwrap();
         let engine = open_local_engine(db_path);
         assert_committed_records_visible(&engine, &committed);
@@ -8444,7 +8444,7 @@ mod cloud_crash_recovery {
         wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.health == EngineHealth::Degraded
         });
-        let fs = cntryl_midge_core::io::RealFs::open_existing(&db_path.join("cache")).unwrap();
+        let fs = cntryl_midge_core::io::RealFs::open_existing(db_path.join("cache")).unwrap();
         let selected = cntryl_midge_durability::selection::local::read(
             &fs,
             selected_cloud_root(db_path).database,
@@ -10204,29 +10204,33 @@ mod hybrid_storage {
 
     const CLOUD_OUTAGE_CHILD_ENV: &str = "MIDGE_HYBRID_CLOUD_OUTAGE_CHILD";
 
+    fn run_cloud_outage_child() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("locate hybrid storage test executable"),
+        )
+        .arg("--exact")
+        .arg("hybrid_storage::should_handle_cloud_unavailable_during_eviction")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(CLOUD_OUTAGE_CHILD_ENV, "1")
+        .output()
+        .expect("run isolated cloud outage child");
+        assert!(
+            output.status.success(),
+            "isolated cloud outage child failed: status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn should_handle_cloud_unavailable_during_eviction() {
         // Arrange
         // Failpoints are process-global. Run the injection in an exact-test child
         // so parallel tests in this binary cannot observe the simulated outage.
         if std::env::var_os(CLOUD_OUTAGE_CHILD_ENV).is_none() {
-            let output = std::process::Command::new(
-                std::env::current_exe().expect("locate hybrid storage test executable"),
-            )
-            .arg("--exact")
-            .arg("hybrid_storage::should_handle_cloud_unavailable_during_eviction")
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env(CLOUD_OUTAGE_CHILD_ENV, "1")
-            .output()
-            .expect("run isolated cloud outage child");
-            assert!(
-                output.status.success(),
-                "isolated cloud outage child failed: status={} stdout={} stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            run_cloud_outage_child();
             return;
         }
 

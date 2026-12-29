@@ -324,7 +324,7 @@ fn verify_late_settlement(outage: bool) {
         .filter(|key| !inputs.contains(key))
         .map(|key| (key, fixture.store.object(key).unwrap()))
         .collect();
-    assert!(!outputs.is_empty());
+    assert_ne!(outputs.len(), 0);
     assert!(inputs.iter().all(|key| staged.contains(key)));
     assert!(
         if outage {

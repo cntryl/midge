@@ -127,7 +127,7 @@ fn incompressible(seed: u64, length: usize) -> Vec<u8> {
 }
 
 #[test]
-fn should_throttle_flush_and_compaction_writers_when_background_rate_is_low() -> MidgeResult<()> {
+fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeResult<()> {
     // Arrange: four rows of 64 KiB per generation at 1 MiB/s.
     const VALUE_BYTES: usize = 64 * 1024;
     let directory = tempfile::tempdir().unwrap();
@@ -164,7 +164,8 @@ fn should_throttle_flush_and_compaction_writers_when_background_rate_is_low() ->
     engine.flush_cf(&family)?;
     let flush_elapsed = started.elapsed();
     let after_first_flush = limited()?;
-    write_generation(4..8)?;
+    // Overlapping keys make compaction rewrite the rows, not move the files.
+    write_generation(2..6)?;
     engine.flush_cf(&family)?;
     let after_flushes = limited()?;
     engine.compact_all()?;
@@ -181,7 +182,7 @@ fn should_throttle_flush_and_compaction_writers_when_background_rate_is_low() ->
     drop(engine);
     let mut reopened = Engine::open(options)?;
     let read = reopened.begin_tx(family.id(), TransactionMode::ReadOnly)?;
-    for key in 0..8_u32 {
+    for key in 0..6_u32 {
         assert_eq!(
             read.get(&key.to_be_bytes())?.unwrap().as_ref(),
             incompressible(u64::from(key) + 1, VALUE_BYTES).as_slice()
