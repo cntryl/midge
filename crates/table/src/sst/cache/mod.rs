@@ -109,6 +109,9 @@ impl BlockCache {
 
     /// Get the shard for a key
     fn get_shard(&self, key: &CacheKey) -> &Arc<CacheShard> {
+        if let [only] = self.shards.as_slice() {
+            return only;
+        }
         let shard_idx = key.shard_index(self.num_shards);
         &self.shards[shard_idx]
     }

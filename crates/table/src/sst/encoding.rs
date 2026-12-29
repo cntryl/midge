@@ -229,7 +229,17 @@ pub(crate) fn put_varint(mut value: u32, out: &mut Vec<u8>) {
     out.push(value.to_le_bytes()[0]);
 }
 
+#[inline]
 pub(crate) fn take_varint(data: &[u8], cursor: &mut usize) -> MidgeResult<u32> {
+    if let Some(byte @ 0..=0x7f) = data.get(*cursor).copied() {
+        *cursor += 1;
+        return Ok(u32::from(byte));
+    }
+    take_multibyte_varint(data, cursor)
+}
+
+#[cold]
+fn take_multibyte_varint(data: &[u8], cursor: &mut usize) -> MidgeResult<u32> {
     let mut result = 0_u32;
     for index in 0..5 {
         let byte = take(data, cursor, 1)?[0];
@@ -266,7 +276,7 @@ mod tests {
     fn should_roundtrip_compact_entries_when_optional_fields_extend_the_header() {
         // Arrange
         for expiration in [None, Some(0), Some(u64::MAX)] {
-            for key_len in [0, 3, 65_536] {
+            for key_len in [0, 3, 127, 128, 65_536] {
                 let key = vec![b'k'; key_len];
                 let encoded = encode_entry(
                     &key,
@@ -300,6 +310,8 @@ mod tests {
         expiration[11] = EXPIRATION_PRESENT;
         // Act
         for data in [
+            &[][..],
+            &[0x80][..],
             &[0x80, 0][..],
             &[0xff, 0xff, 0xff, 0xff, 0xff],
             &flags,
