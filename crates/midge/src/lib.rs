@@ -167,16 +167,13 @@ pub mod __internal {
             PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode,
             RecoveryProgressFixtureResult,
         };
-        pub use cntryl_midge_durability::metadata::recovery_progress_fixture::{
-            run_journal_recovery_progress_fixture, JournalRecoveryProgressFixtureResult,
-        };
         pub use cntryl_midge_durability::metadata::ManifestPersistence;
     }
     pub mod sst {
         /// Decoder entry points for the fuzz targets.
         pub mod decoder {
             pub use cntryl_midge_table::sst::v6::{
-                validate_data_block, validate_filter, validate_index, Footer, Reader, FOOTER_SIZE,
+                validate_data_block, validate_filter, validate_index, validate_table,
             };
         }
         pub mod bloom {

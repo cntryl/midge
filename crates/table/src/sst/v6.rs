@@ -22,7 +22,7 @@ pub use super::rows::validate_data_block;
 /// Decoder entry points for the fuzz targets.
 #[cfg(feature = "internal-testing")]
 #[doc(hidden)]
-pub use fuzzing::{validate_filter, validate_index};
+pub use fuzzing::{validate_filter, validate_index, validate_table};
 #[cfg(feature = "internal-testing")]
 mod fuzzing;
 /// The in-page point search, for benchmarks that count its decode work.
