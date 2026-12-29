@@ -18,6 +18,16 @@ pub(super) fn start_tables(
     device: &CrashDevice,
     memory: &EngineMemory,
 ) -> MidgeResult<(ControlStore, Runtime, RuntimeHandle)> {
+    let (store, startup) = table_startup(fixture, device, memory)?;
+    let (runtime, handle) = start(startup)?;
+    Ok((store, runtime, handle))
+}
+
+pub(super) fn table_startup<'a>(
+    fixture: &'a Fixture,
+    device: &CrashDevice,
+    memory: &'a EngineMemory,
+) -> MidgeResult<(ControlStore, CloudStartup<'a>)> {
     let (store, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let path = fixture.directory.path();
@@ -25,7 +35,7 @@ pub(super) fn start_tables(
     let mut writer = store.initialize([3; 16], genesis, &deadline)?;
     let cache = writer.start_cache(fs.clone(), [4; 16])?;
     let replay = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
-    let (runtime, handle) = start(CloudStartup {
+    let startup = CloudStartup {
         db_path: path,
         fs,
         writer,
@@ -34,8 +44,8 @@ pub(super) fn start_tables(
         memory,
         timeout: TIMEOUT,
         deadline,
-    })?;
-    Ok((store, runtime, handle))
+    };
+    Ok((store, startup))
 }
 
 pub(super) fn restart_tables<'a>(

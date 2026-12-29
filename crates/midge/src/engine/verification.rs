@@ -22,7 +22,7 @@ pub struct StorageVerifier {
 }
 
 impl StorageVerifier {
-    pub(super) fn new(
+    pub(crate) fn new(
         runtime_handle: crate::runtime::RuntimeHandle,
         root: Arc<dyn Fs>,
         db_path: std::path::PathBuf,
