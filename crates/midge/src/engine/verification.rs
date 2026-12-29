@@ -3,7 +3,7 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, OpenMode, OpenOptions};
 use cntryl_midge_core::types::{EngineHealth, StorageVerificationReport};
 use cntryl_midge_durability::selection::local::{self, LocalSelection};
-use cntryl_midge_durability::selection::remote::CloudBackupCut;
+use cntryl_midge_durability::selection::remote::{CloudBackupCut, CloudInspection};
 use cntryl_midge_durability::RecoveryPolicy;
 use std::path::Path;
 use std::sync::Arc;
@@ -493,6 +493,23 @@ fn verification_health(
 pub(crate) enum CapturedSelection {
     Local(Box<LocalSelection>, ResourceBudget),
     Cloud(Box<CloudBackupCut>),
+    Inspection(Box<CloudInspection>),
+}
+
+fn await_cloud_capture<T>(
+    capture: &crossbeam::channel::Receiver<MidgeResult<T>>,
+    remaining: Duration,
+) -> MidgeResult<T> {
+    capture
+        .recv_timeout(remaining)
+        .map_err(|error| match error {
+            crossbeam::channel::RecvTimeoutError::Timeout => {
+                MidgeError::Timeout("cloud capture expired".into())
+            }
+            crossbeam::channel::RecvTimeoutError::Disconnected => {
+                MidgeError::Fenced("cloud control owner stopped".into())
+            }
+        })?
 }
 
 pub(crate) struct VerificationBarrierGuard {
@@ -575,6 +592,18 @@ impl VerificationBarrierGuard {
                     }
                 };
             match response {
+                Some(crate::runtime::RuntimeResponse::CloudInspectionBarrier {
+                    request_id: token,
+                    health,
+                    capture,
+                }) => {
+                    debug_assert_eq!(token, request_id);
+                    let cut =
+                        await_cloud_capture(&capture, timeout.saturating_sub(started.elapsed()))?;
+                    pending_barrier.health = health;
+                    pending_barrier.selected = Some(CapturedSelection::Inspection(Box::new(cut)));
+                    return Ok(pending_barrier);
+                }
                 Some(crate::runtime::RuntimeResponse::CloudBackupBarrier {
                     request_id: token,
                     capture,
@@ -582,16 +611,8 @@ impl VerificationBarrierGuard {
                     debug_assert_eq!(token, request_id);
                     // Only the owner can bind the applied frontier to its
                     // confirmed control revision. Drop releases on failure.
-                    let cut = capture
-                        .recv_timeout(timeout.saturating_sub(started.elapsed()))
-                        .map_err(|error| match error {
-                            crossbeam::channel::RecvTimeoutError::Timeout => {
-                                MidgeError::Timeout("cloud backup capture expired".into())
-                            }
-                            crossbeam::channel::RecvTimeoutError::Disconnected => {
-                                MidgeError::Fenced("cloud backup owner stopped".into())
-                            }
-                        })??;
+                    let cut =
+                        await_cloud_capture(&capture, timeout.saturating_sub(started.elapsed()))?;
                     pending_barrier.sequence = cut.through();
                     pending_barrier.selected = Some(CapturedSelection::Cloud(Box::new(cut)));
                     return Ok(pending_barrier);
@@ -733,6 +754,12 @@ pub(super) fn verify_storage_online(
                 "midge::verification::after_barrier_acquired"
             );
             let mut result = match &barrier.selected {
+                Some(CapturedSelection::Inspection(inspection)) if cloud_mode => inspection
+                    .inspect(&root, deadline)
+                    .map(|cut| selected_report(&cut, Some(runtime_health))),
+                Some(CapturedSelection::Inspection(_)) => {
+                    Err(MidgeError::Fenced("foreign cloud verification cut".into()))
+                }
                 Some(CapturedSelection::Cloud(_)) => Err(MidgeError::Fenced(
                     "cloud backup cut cannot verify local storage".into(),
                 )),

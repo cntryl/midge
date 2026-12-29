@@ -1,10 +1,10 @@
 //! Transfer the selected journal once. Catalog publication is owned by the
 //! local journal or by the cloud control worker, never by both.
-use super::{Arc, Duration, Fs, MidgeError, MidgeResult, WalState};
+use super::{Arc, Duration, Fs, MidgeError, MidgeResult, RuntimeState, WalState};
 use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::local::{CatalogHandle, Journal};
-use cntryl_midge_durability::selection::remote::{CacheOwner, CloudSelection};
+use cntryl_midge_durability::selection::remote::{CacheOwner, CloudCheckpoint, CloudSelection};
 use cntryl_midge_durability::wal::WalWriter;
 use parking_lot::Mutex;
 
@@ -27,6 +27,43 @@ impl TryFrom<(Journal, ResourceBudget)> for WalState {
     fn try_from((journal, memory): (Journal, ResourceBudget)) -> MidgeResult<Self> {
         let (writer, catalog) = journal.into_writer_with_catalog(memory.clone())?;
         Self::with_journal(writer, Authority::Local { catalog, memory })
+    }
+}
+
+impl RuntimeState {
+    pub(crate) fn cloud_checkpoint(
+        &self,
+        deadline: cntryl_midge_core::common::OperationDeadline,
+    ) -> MidgeResult<CloudCheckpoint> {
+        if self
+            .column_families
+            .keys()
+            .any(|&family| self.family_awaits_flush_for_durability(family, self.applied_sequence))
+        {
+            return Err(MidgeError::WriteStall(
+                "cloud checkpoint needs an unlogged family flush".into(),
+            ));
+        }
+        self.cloud_inspection_checkpoint(deadline)
+    }
+
+    // Verification captures the last durable private prefix without
+    // forcing a seal or publishing any buffered or unlogged rows.
+    pub(crate) fn cloud_inspection_checkpoint(
+        &self,
+        deadline: cntryl_midge_core::common::OperationDeadline,
+    ) -> MidgeResult<CloudCheckpoint> {
+        self.ensure_metadata_current()?;
+        Ok(CloudCheckpoint {
+            installed: self.cloud_selection()?.clone(),
+            prefix: self
+                .wal
+                .selected
+                .ok_or_else(|| MidgeError::Fenced("missing private WAL prefix".into()))?,
+            cloud_through: self.wal.frontiers.cloud_durable(),
+            applied: self.applied_sequence,
+            deadline,
+        })
     }
 }
 
@@ -56,16 +93,13 @@ impl WalState {
         }
     }
 
-    pub(crate) fn release_cloud(
-        &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> MidgeResult<()> {
+    pub(crate) fn take_cloud_owner(&mut self) -> MidgeResult<CacheOwner> {
         let private = self
             .journal
             .take_if(|journal| matches!(journal.authority, Authority::Private(_)));
         match private.map(|journal| journal.authority) {
-            Some(Authority::Private(owner)) => owner.release(deadline),
-            _ => Err(MidgeError::Fenced("no cloud session to release".into())),
+            Some(Authority::Private(owner)) => Ok(owner),
+            _ => Err(MidgeError::Fenced("no cloud session to close".into())),
         }
     }
 

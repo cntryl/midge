@@ -473,7 +473,7 @@ impl Worker {
         self.wait_for_admitted(deadline)?;
         self.flush(deadline, true)?;
         let admitted = started.elapsed();
-        let (resume, parked) = crossbeam::channel::bounded(0);
+        let (resume, parked) = crossbeam::channel::bounded::<crate::runtime::CloudHandoff>(0);
         let sequence = self.freeze(deadline, &parked, submitted)?;
         cntryl_midge_core::failpoints::fail_point!("midge::handoff::after_freeze");
         let checkpoint = started.elapsed();
@@ -579,7 +579,7 @@ impl Worker {
     fn freeze(
         &self,
         deadline: &OperationDeadline,
-        parked: &crossbeam::channel::Receiver<()>,
+        parked: &crossbeam::channel::Receiver<crate::runtime::CloudHandoff>,
         submitted: &Arc<crate::runtime::WriterFreezeGate>,
     ) -> MidgeResult<u64> {
         let unlogged: Arc<[u32]> = self

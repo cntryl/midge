@@ -196,7 +196,7 @@ pub(in crate::selection) fn retire(
     catalog: &Catalog,
 ) -> MidgeResult<bool> {
     let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
-    verify_pages(io, candidate, catalog, &pages, |_, _| Ok(()))?;
+    verify_pages(io, candidate, catalog, &pages, |_, _, _| Ok(()))?;
     let Some(checkpoint) = super::covered(catalog, pages)? else {
         return Ok(false);
     };
@@ -211,7 +211,21 @@ pub(in crate::selection) fn walk(
     io: &BlockingCloud<'_>,
     root: &Root,
     catalog: &Catalog,
-    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Option<Link>> {
+    verify_with(io, root, catalog, |txn, row, replay| {
+        if replay {
+            visit(txn, row)?;
+        }
+        Ok(())
+    })
+}
+
+pub(in crate::selection) fn verify_with(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    catalog: &Catalog,
+    visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
     verify_pages(io, root, catalog, &pages, visit)
@@ -222,7 +236,7 @@ fn verify_pages(
     root: &Root,
     catalog: &Catalog,
     pages: &[Page],
-    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
     for entry in pages.iter().flat_map(|page| &page.entries) {
@@ -237,10 +251,7 @@ fn verify_pages(
             return Err(invalid("changed sealed WAL version"));
         }
         let actual = scan(io, root, prefix, previous, head, |txn, row| {
-            if catalog.needs_replay(txn)? {
-                visit(txn, row)?;
-            }
-            Ok(())
+            visit(txn, row, catalog.needs_replay(txn)?)
         })?;
         if actual != entry.summary {
             return Err(invalid("selected cloud WAL family maxima or link"));

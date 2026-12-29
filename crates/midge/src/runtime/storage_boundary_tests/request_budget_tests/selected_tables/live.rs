@@ -13,6 +13,7 @@ use cntryl_midge_durability::wal::DurabilityPolicy;
 mod backup;
 mod families;
 mod flush;
+mod handoff;
 mod inspect;
 mod overlap;
 

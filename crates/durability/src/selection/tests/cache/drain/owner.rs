@@ -1,5 +1,217 @@
 use super::*;
+use crate::selection::remote::{BackupCapture, CacheOwner, CloudCheckpoint, ControlStore};
 use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT;
+
+struct DrainedOwner {
+    owner: CacheOwner,
+    worker: Box<dyn WalWriter>,
+    checkpoint: CloudCheckpoint,
+}
+
+fn drained_owner(store: &ControlStore, deadline: OperationDeadline) -> MidgeResult<DrainedOwner> {
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    let cache = writer.start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?;
+    let installed = writer.read_selection()?;
+    let worker = cache.into_writer(memory.clone())?;
+    let owner = writer.into_cache_owner(memory, TIMEOUT)?;
+    append_one(worker.as_ref(), 1);
+    let sealed = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let published = sealed.publication.recv_timeout(TIMEOUT).unwrap()?;
+    assert_eq!(published.next, sealed.next);
+    let checkpoint = CloudCheckpoint {
+        installed,
+        prefix: sealed.next,
+        cloud_through: published.tip.unwrap().last_sequence,
+        applied: 3,
+        deadline,
+    };
+    Ok(DrainedOwner {
+        owner,
+        worker,
+        checkpoint,
+    })
+}
+
+#[test]
+fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let DrainedOwner {
+        owner,
+        worker,
+        checkpoint,
+    } = drained_owner(&store, deadline)?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    let backup = owner
+        .capture_backup(BackupCapture {
+            checkpoint: CloudCheckpoint {
+                installed: checkpoint.installed.clone(),
+                ..checkpoint
+            },
+            memory: memory.clone(),
+        })?
+        .recv_timeout(TIMEOUT)
+        .unwrap()?;
+    drop(worker);
+    cloud.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+
+    // Act
+    let offered = owner.offer_handoff([9; 16], checkpoint)?;
+    cloud.set_schedule(Schedule::Eager);
+    let replacement = control(&cloud, &clock);
+    let pending = replacement.pending_handoff([9; 16], &deadline)?;
+    assert_eq!(pending.selected(), &offered);
+    let (writer, cache, recovered) =
+        pending.accept_fresh_cache(Arc::new(CrashDevice::new().fs()), &memory, &deadline)?;
+
+    // Assert
+    assert_eq!(backup.root(), &offered);
+    assert_eq!(backup.through(), 3);
+    assert_eq!(recovered.root.predecessor, offered.identity()?);
+    assert_eq!(recovered.through, 3);
+    assert!(recovered.memtables[&0].contains_key_sequence(b"key", 2));
+    assert_eq!(wal_puts(&cloud), 1);
+    drop((backup, cache, writer, recovered));
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_refuse_a_handoff_when_the_captured_positions_disagree() -> MidgeResult<()> {
+    let mismatches: [fn(&mut CloudCheckpoint); 4] = [
+        |cut| cut.applied += 1,
+        |cut| cut.applied -= 1,
+        |cut| cut.cloud_through -= 1,
+        |cut| cut.prefix.end_offset += 1,
+    ];
+    for mismatch in mismatches {
+        // Arrange
+        let cloud = SimulatedObjectStore::eager();
+        let store = control(&cloud, &SimulatedClock::new());
+        let deadline = OperationDeadline::from_budget(TIMEOUT);
+        let DrainedOwner {
+            owner,
+            worker,
+            mut checkpoint,
+        } = drained_owner(&store, deadline)?;
+        drop(worker);
+        mismatch(&mut checkpoint);
+        let before = cloud.image();
+
+        // Act
+        let refused = owner.offer_handoff([9; 16], checkpoint);
+
+        // Assert
+        assert!(matches!(refused, Err(MidgeError::Fenced(_))));
+        assert_eq!(cloud.image().objects, before.objects);
+        assert!(store.pending_handoff([9; 16], &deadline).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn should_reject_an_earlier_catalog_after_an_ordered_family_edit_before_handoff() -> MidgeResult<()>
+{
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let DrainedOwner {
+        owner,
+        worker,
+        checkpoint,
+    } = drained_owner(&store, deadline)?;
+    let edited = owner
+        .edit_family(remote::FamilyEdit {
+            installed: checkpoint.installed.clone(),
+            prefix: checkpoint.prefix,
+            cloud_through: checkpoint.cloud_through,
+            publication: [10; 16],
+            change: remote::FamilyChange::Create("orders".into()),
+            deadline,
+        })?
+        .recv_timeout(TIMEOUT)
+        .unwrap()?;
+    drop(worker);
+    let before = cloud.image();
+
+    // Act
+    let refused = owner.offer_handoff([9; 16], checkpoint);
+
+    // Assert
+    assert_eq!(edited.catalog().family_id("orders"), Some(1));
+    assert!(matches!(refused, Err(MidgeError::Fenced(_))));
+    assert_eq!(cloud.image().objects, before.objects);
+    Ok(())
+}
+
+#[test]
+fn should_refuse_a_handoff_when_the_private_worker_is_open_or_undrained() -> MidgeResult<()> {
+    for unselected in [false, true] {
+        // Arrange
+        let cloud = SimulatedObjectStore::eager();
+        let store = control(&cloud, &SimulatedClock::new());
+        let deadline = OperationDeadline::from_budget(TIMEOUT);
+        let DrainedOwner {
+            owner,
+            worker,
+            checkpoint,
+        } = drained_owner(&store, deadline)?;
+        if unselected {
+            append_one(worker.as_ref(), 4);
+            worker.sync_with_timeout(TIMEOUT)?;
+            drop(worker);
+        }
+        let before = cloud.image();
+
+        // Act
+        let refused = owner.offer_handoff([9; 16], checkpoint);
+
+        // Assert
+        assert!(matches!(refused, Err(MidgeError::Busy(_))));
+        assert_eq!(cloud.image().objects, before.objects);
+    }
+    Ok(())
+}
+
+#[test]
+fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let DrainedOwner {
+        owner,
+        worker,
+        checkpoint,
+    } = drained_owner(&store, deadline)?;
+    drop(worker);
+    let drained = store.read(&deadline)?;
+    let before = cloud.image();
+    cloud.set_schedule(control_fault(Fate::Late));
+
+    // Act
+    let unresolved = owner.offer_handoff([9; 16], checkpoint);
+    cloud.set_schedule(Schedule::Eager);
+    let competing = store.acquire([10; 16], &deadline);
+    let after = cloud.image();
+    let landed = cloud.land_late_effects();
+
+    // Assert
+    assert!(matches!(unresolved, Err(MidgeError::OutcomeUnknown(_))));
+    assert!(matches!(competing, Err(MidgeError::Busy(_))));
+    assert_eq!(after.objects, before.objects);
+    assert_eq!(landed, 1);
+    assert_eq!(
+        store.pending_handoff([9; 16], &deadline)?.selected(),
+        &drained
+    );
+    Ok(())
+}
 
 #[test]
 fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> MidgeResult<()> {

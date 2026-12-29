@@ -53,6 +53,19 @@ impl Catalog {
         io: &BlockingCloud<'_>,
         root: &Root,
     ) -> MidgeResult<Self> {
+        let catalog = Self::read_cloud_metadata(io, root)?;
+        for table in catalog.selected_tables() {
+            table.check_remote(io)?;
+        }
+        Ok(catalog)
+    }
+
+    // A full inspection pins and verifies every generation itself. Do not
+    // issue a separate HEAD before the one used for the conditional reads.
+    pub(in crate::selection) fn read_cloud_metadata(
+        io: &BlockingCloud<'_>,
+        root: &Root,
+    ) -> MidgeResult<Self> {
         root.validate()?;
         if root.active.is_some() {
             return Err(invalid("private metadata in shared selection"));
@@ -63,9 +76,6 @@ impl Catalog {
             intents: load(io, &root.intents, INTENTS)?,
         };
         catalog.validate(root)?;
-        for table in catalog.selected_tables() {
-            table.check_remote(io)?;
-        }
         Ok(catalog)
     }
 

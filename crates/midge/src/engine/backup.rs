@@ -131,6 +131,11 @@ impl Engine {
         if let Some(cut) = barrier.take_backup() {
             let selection = match cut {
                 CapturedSelection::Local(selection, _) => selection,
+                CapturedSelection::Inspection(_) => {
+                    return Err(MidgeError::Fenced(
+                        "verification cannot authorize a backup".into(),
+                    ));
+                }
                 CapturedSelection::Cloud(cloud) => {
                     return Err(MidgeError::NotSupported(format!(
                         "cloud backup through sequence {} requires a separate cloud namespace",

@@ -137,6 +137,15 @@ pub(crate) enum VerificationBarrierAction {
     Reject { request_id: u64 },
 }
 
+/// A directed decision for one parked writer. Dropping the decision sender
+/// without submitting continues service under the existing grant.
+#[derive(Debug)]
+pub struct CloudHandoff {
+    pub target: cntryl_midge_durability::selection::Identity,
+    pub through: u64,
+    pub receipt: Sender<MidgeResult<cntryl_midge_durability::selection::Root>>,
+}
+
 /// Messages that can be sent to the runtime.
 ///
 /// Maintainer: each variant that expects a response MUST carry a `request_id: u64`.
@@ -278,7 +287,7 @@ pub enum RuntimeMsg {
         unlogged: std::sync::Arc<[u32]>,
         request_id: u64,
         deadline: cntryl_midge_core::common::OperationDeadline,
-        resume: crossbeam::channel::Receiver<()>,
+        resume: crossbeam::channel::Receiver<CloudHandoff>,
         submitted: std::sync::Arc<super::WriterFreezeGate>,
     },
 
@@ -852,6 +861,13 @@ pub enum RuntimeResponse {
         sequence: u64,
         capture: Box<LocalCapture>,
     },
+    CloudInspectionBarrier {
+        request_id: u64,
+        health: cntryl_midge_core::types::EngineHealth,
+        capture: crossbeam::channel::Receiver<
+            MidgeResult<cntryl_midge_durability::selection::remote::CloudInspection>,
+        >,
+    },
     CloudBackupBarrier {
         request_id: u64,
         capture: crossbeam::channel::Receiver<
@@ -914,6 +930,7 @@ impl RuntimeResponse {
             | RuntimeResponse::HandoffFlushRequired { request_id }
             | RuntimeResponse::StorageVerificationBarrier { request_id, .. }
             | RuntimeResponse::LocalStorageBarrier { request_id, .. }
+            | RuntimeResponse::CloudInspectionBarrier { request_id, .. }
             | RuntimeResponse::CloudBackupBarrier { request_id, .. }
             | RuntimeResponse::BeginTransactionResult { request_id, .. }
             | RuntimeResponse::WriteStallStatus { request_id, .. } => *request_id,
@@ -942,6 +959,7 @@ impl RuntimeResponse {
             RuntimeResponse::HandoffFlushRequired { .. } => "HandoffFlushRequired",
             RuntimeResponse::StorageVerificationBarrier { .. } => "StorageVerificationBarrier",
             RuntimeResponse::LocalStorageBarrier { .. } => "LocalStorageBarrier",
+            RuntimeResponse::CloudInspectionBarrier { .. } => "CloudInspectionBarrier",
             RuntimeResponse::CloudBackupBarrier { .. } => "CloudBackupBarrier",
             RuntimeResponse::BeginTransactionResult { .. } => "BeginTransactionResult",
             RuntimeResponse::WriteStallStatus { .. } => "WriteStallStatus",

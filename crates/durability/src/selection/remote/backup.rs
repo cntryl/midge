@@ -1,22 +1,17 @@
 //! A backup is a separate namespace with a released control record. Only
 //! restore accepts that role. Every copy has its own provider identities.
 use super::{
-    history, invalid, Arc, BlockingCloud, CloudSelection, Control, ControlStore, Identity, Link,
-    MidgeError, MidgeResult, Namespace, OperationDeadline, Roles, Root, Selected, Snapshot,
+    history, invalid, BlockingCloud, CloudCheckpoint, Control, ControlStore, Identity, Link,
+    MidgeResult, Namespace, OperationDeadline, Roles, Root, Selected, Snapshot,
     StoragePrecondition, Writer, MAX_ROOT_BYTES,
 };
-use crate::selection::{local, objects::CopyObjects, wal::initial_prefix};
-use crate::wal::traits::SelectedWalPrefix;
+use crate::selection::objects::CopyObjects;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 
-/// Positions observed together under the runtime's mutation barrier.
+/// Retain a verified runtime checkpoint in the caller's backup budget.
 pub struct BackupCapture {
-    pub installed: Arc<CloudSelection>,
-    pub prefix: SelectedWalPrefix,
-    pub cloud_through: u64,
-    pub applied: u64,
+    pub checkpoint: CloudCheckpoint,
     pub memory: ResourceBudget,
-    pub deadline: OperationDeadline,
 }
 
 /// A confirmed immutable selection. Copying it requires no writer authority
@@ -38,9 +33,6 @@ impl Writer {
         deadline: &OperationDeadline,
     ) -> MidgeResult<CloudBackupCut> {
         self.cache_worker(deadline)?;
-        if !request.installed.matches_catalog(self) || request.installed.has_pending_intents() {
-            return Err(MidgeError::Fenced("cloud backup catalog changed".into()));
-        }
         let root = &self.selected;
         let payload = usize::try_from(root.manifest.length.saturating_add(root.intents.length))
             .map_err(|_| invalid("cloud backup catalog extent"))?;
@@ -50,65 +42,17 @@ impl Writer {
             .saturating_add(payload)
             .saturating_add(2 * MAX_ROOT_BYTES + size_of::<CloudBackupCut>());
         let charge = request.memory.reserve(bytes, "captured cloud backup")?;
-        self.check_backup_prefix(request)?;
-        let mut through = request.cloud_through;
-        for (family, _) in self.catalog.families() {
-            through = through.max(self.catalog.family_frontier(family)?);
-        }
-        if through != request.applied {
-            return Err(MidgeError::Fenced(
-                "cloud backup does not cover the applied cut".into(),
-            ));
-        }
-        let (control, version) = self
-            .store
-            .load(&BlockingCloud::new(&self.store.cloud, deadline))?;
-        if control != self.current
-            || version != self.version
-            || control.selected.digest != root.identity()?
-        {
-            return Err(MidgeError::Fenced("cloud backup writer changed".into()));
-        }
+        let selected = request.checkpoint.verify(self, deadline)?;
         self.cache_worker(deadline)?;
         Ok(CloudBackupCut {
             source: self.store.clone(),
-            selected: control.selected,
+            selected,
             root: root.clone(),
             tip: self.tip,
-            through,
+            through: request.checkpoint.applied,
             memory: request.memory.clone(),
             _charge: charge,
         })
-    }
-
-    // A timed-out caller can resume writes before this command runs. Never
-    // rotate its private WAL here. The empty header commits to the exact tip.
-    fn check_backup_prefix(&self, request: &BackupCapture) -> MidgeResult<()> {
-        let cache = self
-            .cache
-            .as_ref()
-            .ok_or_else(|| invalid("missing private cache"))?;
-        let private = local::read(cache.fs.as_ref(), self.selected.database)?;
-        let prefix = request.prefix;
-        let empty = initial_prefix(&private, prefix.segment_id, self.tip)?;
-        let wal = self
-            .tip
-            .map_or(self.selected.anchor_sequence, |tip| tip.last_sequence);
-        if private.epoch != self.current.epoch
-            || private.owner != self.current.owner
-            || private.active != Some(empty)
-            || private.sequence_limit != self.selected.sequence_limit
-            || prefix.writer_epoch != private.epoch
-            || prefix.sequence_limit != private.sequence_limit
-            || prefix.end_offset != empty.end
-            || prefix.through != wal.max(self.sequence_floor)
-            || request.cloud_through != wal
-        {
-            return Err(MidgeError::Fenced(
-                "cloud backup requires a drained private prefix".into(),
-            ));
-        }
-        Ok(())
     }
 }
 

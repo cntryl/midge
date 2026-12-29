@@ -1,6 +1,6 @@
 use super::{EventLoop, HandleOutcome};
 use crate::runtime::durability::{DurabilityWaiter, TestDurabilityWaiter};
-use crate::runtime::{RuntimeMsg, RuntimeResponse};
+use crate::runtime::{CloudHandoff, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
 
 impl EventLoop {
@@ -8,7 +8,7 @@ impl EventLoop {
         &mut self,
         request_id: u64,
         deadline: &cntryl_midge_core::common::OperationDeadline,
-        resume: &crossbeam::channel::Receiver<()>,
+        resume: &crossbeam::channel::Receiver<CloudHandoff>,
         submitted: &crate::runtime::WriterFreezeGate,
         unlogged: &[u32],
     ) -> HandleOutcome {
@@ -42,12 +42,43 @@ impl EventLoop {
         );
         // Only this event loop schedules storage work. It stays parked until
         // the incumbent either abandons preparation or fences itself for CAS.
-        let _ = resume.recv_timeout(deadline.remaining());
+        if let Ok(decision) = resume.recv_timeout(deadline.remaining()) {
+            let result = self.offer_cloud_handoff(&decision, submitted, deadline);
+            let _ = decision.receipt.send_timeout(result, deadline.remaining());
+        }
         if submitted.close() {
             HandleOutcome::Break
         } else {
             HandleOutcome::Continue
         }
+    }
+
+    fn offer_cloud_handoff(
+        &mut self,
+        decision: &CloudHandoff,
+        submitted: &crate::runtime::WriterFreezeGate,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::selection::Root> {
+        self.check_lease_health()?;
+        let checkpoint = self.state.cloud_checkpoint(*deadline)?;
+        if decision.through != checkpoint.applied
+            || decision.target == [0; 16]
+            || decision.target == checkpoint.installed.root().owner
+        {
+            return Err(MidgeError::InvalidArgument(
+                "invalid cloud handoff cut or target".into(),
+            ));
+        }
+        // Win the incumbent deadline before closing the private writer.
+        // Once this succeeds even an uncertain reply retires this runtime.
+        if deadline.is_expired() || !submitted.try_submit().map_err(MidgeError::from)? {
+            return Err(MidgeError::Fenced("cloud handoff is no longer open".into()));
+        }
+        self.actors.wal_actor.close_private_wal(&self.state)?;
+        self.state
+            .wal
+            .take_cloud_owner()?
+            .offer_handoff(decision.target, checkpoint)
     }
 
     pub(super) fn settle_writer_handoff(
@@ -299,7 +330,7 @@ impl EventLoop {
             ));
         }
         self.actors.wal_actor.close_private_wal(&self.state)?;
-        self.state.wal.release_cloud(deadline)
+        self.state.wal.take_cloud_owner()?.release(deadline)
     }
 
     fn drain_cloud_uploads_before_final_seal(

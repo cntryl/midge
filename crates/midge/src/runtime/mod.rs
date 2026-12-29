@@ -66,10 +66,10 @@ pub(crate) use metadata_publication::{
 pub(crate) use protocol::next_request_id;
 #[cfg(test)]
 pub use protocol::CompactionPlan;
-pub use protocol::{KeyAssertion, RuntimeMsg, RuntimeResponse, TestRuntimeMsg, TransactionOp};
 pub(crate) use protocol::{
-    SpilledTransactionSubmission, TransactionSubmission, VerificationBarrierAction,
+    CloudHandoff, SpilledTransactionSubmission, TransactionSubmission, VerificationBarrierAction,
 };
+pub use protocol::{KeyAssertion, RuntimeMsg, RuntimeResponse, TestRuntimeMsg, TransactionOp};
 pub(crate) use router::ResponseRouter;
 pub use runtime_worker::Runtime;
 #[cfg(test)]

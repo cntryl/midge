@@ -214,6 +214,33 @@ impl VerifiedTable {
         self.identity(io).map(|_| ())
     }
 
+    pub(in crate::selection) fn inspect_remote(
+        &self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &ReadMemory,
+    ) -> MidgeResult<cntryl_midge_table::sst::v6::Properties> {
+        if self.remote.is_none() {
+            return Err(invalid("missing selected table generation"));
+        }
+        let _pin = memory.reserve(self.remote_pin_bytes(), "cloud inspection table")?;
+        let (fs, _) = self.pin(local, cloud, deadline)?;
+        let fs = fs.with_deadline(*deadline);
+        let file = self.id.file(&fs)?;
+        if fingerprint(file.as_ref(), self.length, memory)? != self.digest {
+            return Err(invalid("selected cloud V6 content changed"));
+        }
+        let reader =
+            Reader::open(file, self.id.table, self.id.family, memory.clone())?.without_cache();
+        reader.verify()?;
+        let properties = reader.properties()?;
+        if properties.max_sequence != self.max_sequence {
+            return Err(invalid("selected cloud V6 sequence changed"));
+        }
+        Ok(properties)
+    }
+
     fn pin(
         &self,
         local: Arc<dyn Fs>,

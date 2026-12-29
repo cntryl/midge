@@ -306,11 +306,29 @@ pub(super) fn cache_suffix(
     catalog: &super::Catalog,
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<()> {
+    verify_cache_suffix(fs, root, remote_tip, catalog, |txn, row, replay| {
+        if replay {
+            visit(txn, row)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+// Inspect every selected transaction after the exact remote overlap. A
+// later flush only changes replay eligibility, never membership in the WAL.
+pub(super) fn verify_cache_suffix(
+    fs: &dyn ReadFs,
+    root: &Root,
+    remote_tip: Option<Link>,
+    catalog: &super::Catalog,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
     let pages = pages(fs, root)?;
     let covered = remote_tip.map_or(0, |link| link.segment);
     let last = walk_segments(fs, root, &pages, |segment, txn, row| {
-        if segment > covered && catalog.needs_replay(txn)? {
-            visit(txn, row)?;
+        if segment > covered {
+            visit(txn, row, catalog.needs_replay(txn)?)?;
         }
         Ok(())
     })?;
@@ -323,7 +341,7 @@ pub(super) fn cache_suffix(
     if !matches {
         return Err(invalid("private WAL diverges from selected remote history"));
     }
-    Ok(())
+    Ok(last)
 }
 
 /// Called after proving exact overlap, with the previous writer fenced by

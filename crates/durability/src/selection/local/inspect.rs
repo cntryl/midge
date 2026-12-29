@@ -6,7 +6,7 @@ use super::{
 };
 use crate::selection::{
     table::VerifiedTable,
-    wal::{RawRecord, SalvageReport},
+    wal::{RawRecord, SalvageReport, Transaction},
     Identity, Prefix,
 };
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -28,6 +28,36 @@ pub struct Inspection {
     pub wal_boundary: Option<u64>,
     pub wal_records: u64,
     pub wal_bytes: u64,
+}
+
+impl Inspection {
+    pub(in crate::selection) fn for_catalog(root: &Root, catalog: &Catalog) -> Self {
+        Self {
+            generation: root.generation,
+            live_tables: catalog.tables().count(),
+            pending_intents: catalog.pending_count(),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::selection) fn table(&mut self, properties: &Properties) {
+        self.verified_tables += 1;
+        self.table_bytes = self.table_bytes.saturating_add(properties.file_bytes);
+        self.data_pages += u64::from(properties.data_pages);
+    }
+
+    pub(in crate::selection) fn record(
+        &mut self,
+        txn: Transaction,
+        row: &crate::wal::encoding::TxnBatchRecord,
+    ) {
+        self.wal_boundary = Some(txn.commit);
+        self.wal_records += 1;
+        let bytes = row.key.len()
+            + row.value.as_ref().map_or(0, bytes::Bytes::len)
+            + row.range_end.as_ref().map_or(0, bytes::Bytes::len);
+        self.wal_bytes = self.wal_bytes.saturating_add(bytes as u64);
+    }
 }
 
 // Listings can reveal unaccounted residue, never the set to verify. Include
@@ -137,25 +167,13 @@ fn inspect_cut(
     root: &Root,
 ) -> MidgeResult<Inspection> {
     let catalog = Catalog::read_metadata(fs, root)?;
-    let mut report = Inspection {
-        generation: root.generation,
-        live_tables: catalog.tables().count(),
-        pending_intents: catalog.pending_count(),
-        ..Inspection::default()
-    };
+    let mut report = Inspection::for_catalog(root, &catalog);
     for table in catalog.selected_tables() {
         let (_, properties) = verified_reader(fs, table, memory)?;
-        report.verified_tables += 1;
-        report.table_bytes = report.table_bytes.saturating_add(properties.file_bytes);
-        report.data_pages += u64::from(properties.data_pages);
+        report.table(&properties);
     }
     history::verify_with(fs, root, &catalog, |txn, row| {
-        report.wal_boundary = Some(txn.commit);
-        report.wal_records += 1;
-        let bytes = row.key.len()
-            + row.value.as_ref().map_or(0, bytes::Bytes::len)
-            + row.range_end.as_ref().map_or(0, bytes::Bytes::len);
-        report.wal_bytes = report.wal_bytes.saturating_add(bytes as u64);
+        report.record(txn, &row);
     })?;
     report.orphan_tables = orphan_tables(fs, &catalog)?;
     recheck(fs, namespace, root)?;

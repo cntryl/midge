@@ -3,8 +3,9 @@
 //! durability. Upload work has no authority to select or renew a root.
 
 use super::{
-    BackupCapture, CacheBarrier, CacheUpload, CloudBackupCut, CloudSelection, CloudStorage,
-    Identity, MidgeError, MidgeResult, OperationDeadline, ResourceBudget, StagedCacheWal, Writer,
+    BackupCapture, CacheBarrier, CacheUpload, CloudBackupCut, CloudInspection, CloudSelection,
+    CloudStorage, Identity, MidgeError, MidgeResult, OperationDeadline, ResourceBudget, Root,
+    StagedCacheWal, Writer,
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
@@ -14,10 +15,12 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod checkpoint;
 mod compaction;
 mod family;
 mod flush;
 mod tables;
+pub use checkpoint::CloudCheckpoint;
 pub use compaction::{CloudCompaction, CloudCompactionHandle};
 pub use family::{FamilyChange, FamilyEdit};
 pub use flush::{CloudFlush, CloudFlushHandle};
@@ -31,6 +34,11 @@ pub struct PrivateSeal {
 
 enum Command {
     Seal(Sender<MidgeResult<PrivateSeal>>),
+    Inspect(
+        Box<CloudCheckpoint>,
+        ResourceBudget,
+        Sender<MidgeResult<CloudInspection>>,
+    ),
     Backup(Box<BackupCapture>, Sender<MidgeResult<CloudBackupCut>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     Flush(Box<flush::Staged>, Sender<MidgeResult<flush::Receipt>>),
@@ -43,11 +51,17 @@ enum Command {
         segment: u64,
         reply: Sender<MidgeResult<SelectedWalPrefix>>,
     },
+    Offer {
+        target: Identity,
+        checkpoint: CloudCheckpoint,
+        reply: Sender<MidgeResult<Root>>,
+    },
     Release(Sender<MidgeResult<()>>),
 }
 
 /// One bounded mailbox per selected cloud writer. Shutdown must drain, close
-/// the private WAL worker, then request release. Drop alone never releases.
+/// the private WAL worker, then release or offer a directed handoff. Drop
+/// alone never releases.
 pub struct CacheOwner {
     mailbox: Option<Arc<Mailbox>>,
     threads: Vec<JoinHandle<()>>,
@@ -83,6 +97,18 @@ impl CacheOwner {
         self.submit(Command::Seal)
     }
 
+    /// Bind a read-only inspection to the active provider and private cache.
+    ///
+    /// # Errors
+    /// Refuses a closed owner or a saturated queue.
+    pub fn capture_inspection(
+        &self,
+        checkpoint: CloudCheckpoint,
+        memory: ResourceBudget,
+    ) -> MidgeResult<Receiver<MidgeResult<CloudInspection>>> {
+        self.submit(|reply| Command::Inspect(Box::new(checkpoint), memory, reply))
+    }
+
     /// Order a read-only backup capture after outstanding control edits.
     ///
     /// # Errors
@@ -111,13 +137,22 @@ impl CacheOwner {
     /// # Errors
     /// Requires closure at the exact shared tip. A missing reply is uncertain.
     pub fn release(self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.finish(deadline, "release", Command::Release)
+    }
+
+    fn finish<T>(
+        self,
+        deadline: &OperationDeadline,
+        operation: &str,
+        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+    ) -> MidgeResult<T> {
         if deadline.is_expired() {
-            return Err(MidgeError::Timeout("cloud release expired".into()));
+            return Err(MidgeError::Timeout(format!("cloud {operation} expired")));
         }
-        let reply = self.submit(Command::Release)?;
-        reply
-            .recv_timeout(deadline.remaining())
-            .map_err(|_| MidgeError::OutcomeUnknown("cloud release receipt unavailable".into()))?
+        let reply = self.submit(command)?;
+        reply.recv_timeout(deadline.remaining()).map_err(|_| {
+            MidgeError::OutcomeUnknown(format!("cloud {operation} receipt unavailable"))
+        })?
     }
 
     fn submit<T>(
@@ -252,8 +287,16 @@ impl Coordinator {
             let deadline = OperationDeadline::from_budget(self.timeout);
             match request {
                 Command::Seal(reply) => self.seal(&reply, &deadline),
+                Command::Inspect(checkpoint, memory, reply) => {
+                    let deadline = deadline.earlier(checkpoint.deadline);
+                    let _ = reply.send(self.writer.capture_inspection(
+                        &checkpoint,
+                        memory,
+                        deadline,
+                    ));
+                }
                 Command::Backup(request, reply) => {
-                    let deadline = deadline.earlier(request.deadline);
+                    let deadline = deadline.earlier(request.checkpoint.deadline);
                     let _ = reply.send(self.writer.capture_backup(&request, &deadline));
                 }
                 Command::Family(edit, reply) => {
@@ -276,6 +319,16 @@ impl Coordinator {
                     reply,
                 } => {
                     let _ = reply.send(self.writer.reserve_cache(sequence, segment, &deadline));
+                }
+                Command::Offer {
+                    target,
+                    checkpoint,
+                    reply,
+                } => {
+                    let deadline = deadline.earlier(checkpoint.deadline);
+                    let result = self.writer.offer_checkpoint(target, &checkpoint, &deadline);
+                    let _ = reply.send(result);
+                    return;
                 }
                 Command::Release(reply) => {
                     let _ = reply.send(self.writer.release(&deadline));

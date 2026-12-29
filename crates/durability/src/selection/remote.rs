@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod backup;
 mod cache;
 mod handoff;
+mod inspect;
 mod owner;
 mod publication;
 mod reads;
@@ -26,9 +27,10 @@ use super::history::cloud as history;
 use super::wal::Link;
 pub use backup::{BackupCapture, CloudBackupCut};
 pub use handoff::Handoff;
+pub use inspect::CloudInspection;
 pub use owner::{
-    CacheOwner, CloudCompaction, CloudCompactionHandle, CloudFlush, CloudFlushHandle, FamilyChange,
-    FamilyEdit, PrivateSeal,
+    CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
+    CloudFlushHandle, FamilyChange, FamilyEdit, PrivateSeal,
 };
 pub use reads::CloudSelection;
 #[cfg(test)]

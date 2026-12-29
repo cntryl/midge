@@ -250,15 +250,8 @@ impl EventLoop {
             .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))?;
         let capture =
             owner.capture_backup(cntryl_midge_durability::selection::remote::BackupCapture {
-                installed: state.cloud_selection()?.clone(),
-                prefix: state
-                    .wal
-                    .selected
-                    .ok_or_else(|| MidgeError::Fenced("missing private WAL prefix".into()))?,
-                cloud_through: state.wal.frontiers.cloud_durable(),
-                applied: state.applied_sequence,
+                checkpoint: state.cloud_checkpoint(deadline)?,
                 memory: state.local_view_budget()?,
-                deadline,
             })?;
         Ok(RuntimeResponse::CloudBackupBarrier {
             request_id,
@@ -269,6 +262,30 @@ impl EventLoop {
     fn barrier_response(&self, request_id: u64, backup: bool) -> MidgeResult<RuntimeResponse> {
         let state = &self.state;
         let health = state.health();
+        if let Some(owner) = state.wal.cloud_owner() {
+            // Backup has its own draining barrier. An inspection may wait
+            // for a preceding publication but never asks for a seal or sync.
+            if backup {
+                return Err(MidgeError::Fenced(
+                    "cloud backup requires its own cut".into(),
+                ));
+            }
+            if self.pipeline.pending_cloud_seal.is_some()
+                || self.pipeline.selected_publication.is_some()
+                || self.wal_group_in_flight()
+            {
+                return Err(MidgeError::Busy("cloud WAL transition in progress".into()));
+            }
+            owner.check(&state.fs, state.writer_epoch)?;
+            let checkpoint =
+                state.cloud_inspection_checkpoint(self.registered_request_deadline(request_id))?;
+            let capture = owner.capture_inspection(checkpoint, state.local_view_budget()?)?;
+            return Ok(RuntimeResponse::CloudInspectionBarrier {
+                request_id,
+                health,
+                capture,
+            });
+        }
         if state.manifest.is_selected() || state.wal.selected.is_some() {
             let prefix = state
                 .wal

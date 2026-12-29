@@ -68,6 +68,17 @@ manifest, intents, sealed WAL and tables to destination object versions and
 publish the released control record last. The backup role permits restore
 and rejects writer acquisition. Copies charge a resident object and transfer
 buffers to the supplied budget. Only remote selections are included.
+The active cloud backup barrier drains the private WAL first and refuses
+unflushed, unlogged rows. After the barrier releases, the copy uses the
+captured root and provider generation even if more writes have committed.
+The public host-path backup API still requires a separate integration.
+
+The selected runtime's [online inspection](../../crates/durability/src/selection/remote/inspect.rs)
+checks the shared chain, the private suffix and the selected V6 tables.
+It excludes the shared overlap, unused reservations and buffered writes.
+It never requests a seal. A changed provider revision invalidates the pass,
+including a renewal during verification. A cloud report remains
+`authoritative: false`.
 
 The [cloud control store](../../crates/durability/src/selection/remote.rs)
 checks the same manifest and intent model, including on takeover. Family
@@ -79,7 +90,12 @@ Release and handoff require the private cache to close with an empty
 active segment and a sealed tip matching the shared chain. The selected
 runtime drains the final segment and checkpoints families with unlogged
 rows before clean release. It refuses release after a committed table
-change fails to open. Planned transfer still needs engine integration.
+change fails to open. The parked writer can hand its exact drained cut to
+the named target. Cancellation before submission resumes service. Once
+submission wins, a lost receipt retires the incumbent. The recipient
+validates the offer again after claiming an empty cache and before the
+ownership update. The public deployment protocol, candidate consent and
+engine startup still need joint integration.
 
 Both journals can extend sequence and segment reservations without selecting
 buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
