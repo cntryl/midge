@@ -226,7 +226,9 @@ impl SelectedCloudStartup<'_> {
             cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
         }
         check_scope(self.scope, "cloud cache lock")?;
-        let mut acquired = acquire(store, self.opts, self.fs.clone(), genesis, budget, deadline)?;
+        let mut acquired = super::super::timing::measure("lease_acquisition", || {
+            acquire(store, self.opts, self.fs.clone(), genesis, budget, deadline)
+        })?;
         let guard = acquired.writer.cache_guard(&acquired.cache, &self.fs)?;
         // Only the exclusive owner of this verified private cache may
         // discard transaction and ordered-query runs left by its predecessor.
@@ -305,14 +307,16 @@ impl SelectedCloudStartup<'_> {
             deadline,
         })?;
         if let Some(plan) = checkpoints {
-            checkpoint::publish(
-                plan,
-                &mut state,
-                opts,
-                &recovery.checkpoint_pool(),
-                &memory,
-                scope,
-            )
+            super::super::timing::measure("checkpoint_replay", || {
+                checkpoint::publish(
+                    plan,
+                    &mut state,
+                    opts,
+                    &recovery.checkpoint_pool(),
+                    &memory,
+                    scope,
+                )
+            })
             .inspect_err(|_| checkpoint::release_failed(&mut state, opts))?;
         }
         drop(decode);

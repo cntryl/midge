@@ -58,17 +58,17 @@ fn recovered_rows(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn assert_one_completed_phase(snapshot: &Snapshot) {
-    for phase in [
-        "wal_replay",
-        "open_preparation",
-        "lease_epoch_floor",
-        "lease_acquisition",
-        "storage_materialization",
-        "wal_plan",
-        "replay_and_repair",
-        "runtime_start",
-    ] {
+const OPEN_PHASES: [&str; 4] = [
+    "open_preparation",
+    "storage_materialization",
+    "lease_acquisition",
+    "runtime_start",
+];
+/// Only an existing database has a WAL history to plan and replay.
+const REPLAY_PHASES: [&str; 2] = ["wal_plan", "wal_replay"];
+
+fn assert_one_completed_phase(snapshot: &Snapshot, phases: &[&str]) {
+    for &phase in phases {
         let totals = snapshot
             .recovery_phases
             .get(phase)
@@ -111,8 +111,9 @@ fn should_count_one_completed_replay_when_timed_engine_reopens_acknowledged_rows
 
     // Assert: exact acknowledged state is verified before the phase-count contract.
     assert_eq!(actual, expected);
-    assert_one_completed_phase(&initial);
-    assert_one_completed_phase(&recovered);
+    assert_one_completed_phase(&initial, &OPEN_PHASES);
+    assert_one_completed_phase(&recovered, &OPEN_PHASES);
+    assert_one_completed_phase(&recovered, &REPLAY_PHASES);
 }
 
 #[test]
@@ -147,8 +148,7 @@ fn should_count_failed_lease_acquisition_when_actual_owner_rejects_another_timed
         assert_eq!(totals.get("failed"), Some(&1), "{phase}: {totals:?}");
         assert!(totals.contains_key("elapsed_ns"), "{phase}: {totals:?}");
     }
-    assert!(!rejected.recovery_phases.contains_key("wal_replay"));
-    assert!(!rejected
-        .recovery_phases
-        .contains_key("storage_materialization"));
+    for phase in ["wal_replay", "runtime_start"] {
+        assert!(!rejected.recovery_phases.contains_key(phase), "{phase}");
+    }
 }

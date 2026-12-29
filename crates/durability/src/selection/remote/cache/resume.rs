@@ -20,6 +20,7 @@ use cntryl_midge_core::common::{
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use cntryl_midge_core::io::{FsError, FsPath};
+use cntryl_midge_core::telemetry::recovery_phase::measure;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -395,8 +396,9 @@ impl ControlStore {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
         let CacheRead { memory, limits } = read;
-        let (old, version, mut snapshot) =
-            self.read_for_replay(Purpose::Shared, deadline, limits)?;
+        let (old, version, mut snapshot) = measure("wal_plan", || {
+            self.read_for_replay(Purpose::Shared, deadline, limits)
+        })?;
         self.check_source(owner, source, &old, &version, &snapshot)?;
         let io = self.io(deadline);
         let (takeover, offer) = match source {
@@ -425,7 +427,7 @@ impl ControlStore {
         let recovered_intents = snapshot.catalog.pending_count();
         let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
-        let recovered = replay(&snapshot, &io.wal)?;
+        let recovered = measure("wal_replay", || replay(&snapshot, &io.wal))?;
 
         let attempt = *uuid::Uuid::new_v4().as_bytes();
         let prepared = local::CacheReservation {

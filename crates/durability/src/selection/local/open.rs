@@ -9,6 +9,7 @@ use crate::selection::{namespace::Roles, RecoveredWal};
 use crate::wal::recovery::streaming::StreamingReplayLimits;
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, DeadlineScope};
+use cntryl_midge_core::telemetry::recovery_phase::measure;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 fn identity() -> Identity {
@@ -111,7 +112,9 @@ pub fn open_writer<L>(
             "assigned database lost its namespace".into(),
         ));
     }
-    let admitted = Admission::prepare(fs.as_ref(), memory, limits)?;
+    let admitted = measure("wal_replay", || {
+        Admission::prepare(fs.as_ref(), memory, limits)
+    })?;
     let mut lease = FileSystemLease::with_root_and_timeout(
         fs.clone(),
         options.ttl,
@@ -121,9 +124,11 @@ pub fn open_writer<L>(
     );
     lease.configure_journal(owner, deployment.map(|plan| plan.generation), assigned)?;
     let lease = Arc::new(lease);
-    let guard = lease
-        .clone()
-        .acquire_checked(admitted.floor(), scope, || admitted.recheck(fs.as_ref()))?;
+    let guard = measure("lease_acquisition", || {
+        lease
+            .clone()
+            .acquire_checked(admitted.floor(), scope, || admitted.recheck(fs.as_ref()))
+    })?;
     let epoch = lease.epoch();
     let keeper = keep(lease.clone(), guard)?;
     admitted.recheck(fs.as_ref())?;
