@@ -81,7 +81,7 @@ struct Proposal {
 pub struct Catalog {
     live: Manifest,
     intents: Intents,
-    // Set only by read() and at(), once both references and every table have
+    // Set only by read() and reread(), once both references and every table have
     // been checked. Never carry a proof for an older cut into an edited
     // candidate.
     verified_local: Option<std::sync::Arc<Root>>,
@@ -305,18 +305,20 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// The writer's own catalog, bound to the root that it selected. Every
-    /// table was verified at open or when its edit was staged, and is
-    /// immutable. Reading them again would cost as much as the database.
-    pub(super) fn at(&self, root: &Root) -> MidgeResult<Self> {
-        if root.active.is_none() || root.remote_ancestor.is_some() {
+    /// Read the selected metadata again without its tables. Each table was
+    /// verified at open or when its edit was staged, and is immutable. Hashing
+    /// them again would cost as much as the database, but a damaged
+    /// predecessor must still be refused before an edit replaces it.
+    pub(super) fn reread(&self, fs: &dyn ReadFs, root: &Root) -> MidgeResult<Self> {
+        if root.remote_ancestor.is_some() {
             return Err(invalid("remote selection supplied for a local catalog"));
         }
-        self.validate(root)?;
-        Ok(Self {
-            verified_local: Some(std::sync::Arc::new(root.clone())),
-            ..self.clone()
-        })
+        let mut catalog = Self::read_metadata(fs, root)?;
+        if !catalog.selected_tables().eq(self.selected_tables()) {
+            return Err(invalid("selected tables differ from the writer's catalog"));
+        }
+        catalog.verified_local = Some(std::sync::Arc::new(root.clone()));
+        Ok(catalog)
     }
 
     // Inspection verifies each selected table on the exact handle used to

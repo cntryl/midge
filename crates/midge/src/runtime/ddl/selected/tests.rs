@@ -127,12 +127,12 @@ fn should_fence_local_ddl_when_readback_fails_after_a_committed_change() -> Midg
     state.install_local_views(Arc::new(handle.selected(TIMEOUT)?), &memory)?;
     let prior = state.manifest.read_view_for(0);
     let edit = create_edit(&state, "committed")?;
-    // The unchanged small table is read once on selection before the edit,
-    // then again to construct the worker's new verified catalog.
+    // Three reads of the root precede the edit's publication. The fourth
+    // reads it back to construct the worker's new catalog.
     let fault = device.inject(Fault {
         op: FaultOp::Read,
-        path: table.name(),
-        nth: 2,
+        path: "ROOT".into(),
+        nth: 4,
         effect: FaultEffect::Before,
         error: FaultError::Io,
     });

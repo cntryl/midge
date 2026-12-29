@@ -61,7 +61,7 @@ impl LocalSelection {
         let payload = usize::try_from(selected.manifest.length + selected.intents.length)
             .map_err(|_| invalid("catalog extent"))?;
         // Reserve the decoded maps and both owned copies of the immutable
-        // root. Release the temporary root buffer on return.
+        // root. Release the temporary metadata buffer on return.
         let retained = journal
             .catalog
             .edit_slots()
@@ -72,9 +72,9 @@ impl LocalSelection {
             .reserve(retained, "selected local catalog")?;
         let _buffers = journal
             .edit_memory
-            .reserve(MAX_ROOT_BYTES, "local root verification")?;
+            .reserve(payload.max(MAX_ROOT_BYTES), "local catalog verification")?;
         let fs = journal.selector.fs.clone();
-        let catalog = journal.catalog.at(selected)?;
+        let catalog = journal.catalog.reread(fs.as_ref(), selected)?;
         check_selection(journal, deadline)?;
         Ok(Self {
             views,
