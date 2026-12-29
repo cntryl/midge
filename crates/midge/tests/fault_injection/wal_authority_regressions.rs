@@ -3,10 +3,16 @@
 use crate::common::crash;
 use cntryl_midge::__internal::simulation::SimulatedClock;
 #[cfg(feature = "sqrzl-tests")]
-use cntryl_midge::{CloudProviderConfig, CloudStorageLocation};
+use cntryl_midge::{CloudProviderConfig, CloudStorageLocation, MidgeError};
 use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
 #[cfg(feature = "sqrzl-tests")]
+use cntryl_midge_core::CloudObjectLayout;
+#[cfg(feature = "sqrzl-tests")]
+use cntryl_midge_storage::test_support::sqrzl::signed_s3_request;
+#[cfg(feature = "sqrzl-tests")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqrzl-tests")]
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(feature = "sqrzl-tests")]
 use std::path::PathBuf;
@@ -44,6 +50,29 @@ fn options(case: &Case, root: &Path) -> OpenOptions {
     .lease_clock_skew_tolerance(Duration::ZERO)
     .build()
     .unwrap()
+}
+
+#[cfg(feature = "sqrzl-tests")]
+fn cache_contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut contents = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = path.strip_prefix(root).unwrap().to_path_buf();
+            let file_type = entry.file_type().unwrap();
+            let bytes = if file_type.is_dir() {
+                directories.push(path);
+                None
+            } else {
+                assert!(file_type.is_file(), "unexpected cache entry {path:?}");
+                Some(std::fs::read(path).unwrap())
+            };
+            contents.insert(name, bytes);
+        }
+    }
+    contents
 }
 
 fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
@@ -128,15 +157,32 @@ fn should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache()
     engine.shutdown(Duration::from_secs(10)).unwrap();
     drop(engine);
     crash::clear_crashed_process_acquisition_lock(&case.root);
+    let cache_before = cache_contents(&case.root);
+    let control_path = format!(
+        "/{}/{}{}",
+        case.bucket,
+        case.prefix,
+        CloudObjectLayout::LEASE_OBJECT_KEY
+    );
+    let control_before = signed_s3_request("GET", &control_path, &[]).unwrap();
 
-    // Act: production startup hydrates shared metadata but sees A's old tail.
-    let mut reopened = Engine::open(options(&case, &case.root)).unwrap();
+    // Act: try the predecessor cache, then recover from a separate empty cache.
+    let refused = Engine::open(options(&case, &case.root));
+    assert!(matches!(refused, Err(MidgeError::Fenced(_))));
+    assert_eq!(cache_contents(&case.root), cache_before);
+    assert_eq!(
+        signed_s3_request("GET", &control_path, &[]).unwrap(),
+        control_before,
+        "refusing the predecessor cache must leave the shared lease untouched"
+    );
+    let fresh = dir.path().join("fresh");
+    let mut reopened = Engine::open(options(&case, &fresh)).unwrap();
     let k = get(&reopened, b"K");
     let q = get(&reopened, b"Q");
     let j = get(&reopened, b"J");
     reopened.shutdown(Duration::from_secs(10)).unwrap();
 
-    // Assert: foreign takeover permanently disqualifies that unpublished tail.
+    // Assert: fresh recovery keeps successor commits and excludes the old tail.
     assert_eq!(
         (k, q, j),
         (
