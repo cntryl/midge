@@ -7,7 +7,7 @@ use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult};
 use cntryl_midge_core::io::FsPath;
 use parking_lot::Mutex;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::{Arc, Weak},
 };
 
@@ -98,7 +98,11 @@ struct Candidate {
 }
 
 #[derive(Default)]
-pub(in crate::selection::local::journal) struct Tables(Vec<Candidate>);
+pub(in crate::selection::local::journal) struct Tables {
+    waiting: Vec<Candidate>,
+    /// Confirmed deletions whose catalog entries are still selected.
+    deleted: BTreeSet<Identity>,
+}
 
 impl Tables {
     pub(in crate::selection::local::journal) fn capture(
@@ -111,7 +115,7 @@ impl Tables {
                 .edit_memory
                 .reserve(2 * size_of::<Candidate>(), "retired table proof")
             {
-                candidates.0.push(Candidate {
+                candidates.waiting.push(Candidate {
                     id,
                     previous: journal.selector.selected.generation,
                     _charge: charge,
@@ -138,27 +142,37 @@ impl Tables {
 
     pub(super) fn extend(&mut self, other: Self, inherited: Option<&Inherited>) {
         if let Some(known) = inherited {
-            self.0.extend(
+            self.waiting.extend(
                 other
-                    .0
+                    .waiting
                     .into_iter()
                     .filter(|entry| known.ids.binary_search(&entry.id).is_err()),
             );
         }
     }
 
+    pub(super) fn prunable(&mut self, catalog: &crate::selection::Catalog) -> Vec<Identity> {
+        self.deleted.retain(|id| catalog.retired(*id));
+        catalog.prunable(&self.deleted, |id| {
+            self.waiting.iter().any(|entry| entry.id == id)
+        })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.waiting.is_empty()
     }
 
     pub(super) fn ready(&self, oldest: u64) -> bool {
-        self.0.first().is_some_and(|entry| entry.previous < oldest)
+        self.waiting
+            .first()
+            .is_some_and(|entry| entry.previous < oldest)
     }
 
     /// Called under the epoch lock after checking the exact current ROOT.
     pub(super) fn reclaim(&mut self, journal: &Journal, oldest: u64, views: &Views) {
         let fs = journal.selector.fs.as_ref();
-        self.0.retain(|entry| {
+        let deleted = &mut self.deleted;
+        self.waiting.retain(|entry| {
             if entry.previous >= oldest {
                 return true;
             }
@@ -169,6 +183,7 @@ impl Tables {
                 if proof.check_contents(fs).is_ok()
                     && fs.remove_file(&FsPath::new(proof.id().name())).is_ok()
                 {
+                    deleted.insert(entry.id);
                     cntryl_midge_core::failpoints::fail_point!(
                         "midge::compaction::after_input_sst_gc"
                     );
@@ -176,6 +191,6 @@ impl Tables {
             }
             false
         });
-        self.0.shrink_to_fit();
+        self.waiting.shrink_to_fit();
     }
 }

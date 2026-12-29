@@ -261,6 +261,7 @@ impl CacheJournal {
             journal: Journal {
                 edit_memory: super::ResourceBudget::new(crate::selection::CONTROL_LIMIT),
                 recovered_intents: 0,
+                prunable: Vec::new(),
                 counters: super::CounterSink::default(),
                 catalog: families,
                 selector,

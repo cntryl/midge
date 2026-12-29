@@ -606,9 +606,13 @@ impl Writer {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
+        let prunable = self.retirement.prunable(&self.catalog);
         let (mut catalog, value, _staging) =
             self.catalog
-                .edit(&self.selected, &self.store.edit_memory, edit)?;
+                .edit(&self.selected, &self.store.edit_memory, |catalog| {
+                    catalog.prune_retired(&prunable);
+                    edit(catalog)
+                })?;
         let io = self.store.io(deadline);
         for table in catalog.selected_tables() {
             table.check_remote(&io.sst)?;

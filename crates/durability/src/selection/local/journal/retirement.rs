@@ -1,7 +1,7 @@
 //! Reclaim only the exact objects retired by this writer. A directory
 //! listing is never evidence of ownership. Keep files on uncertain outcomes.
 use super::{segment_path, Journal, LeaderStore, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT};
-use crate::selection::{history, local, Prefix};
+use crate::selection::{history, local, Identity, Prefix};
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::io::stream::FileReader;
 use std::sync::{Arc, Weak};
@@ -97,6 +97,10 @@ impl Retirement {
             }
             Ok(())
         });
+    }
+
+    pub(super) fn prunable(&mut self, catalog: &crate::selection::Catalog) -> Vec<Identity> {
+        self.tables.prunable(catalog)
     }
 
     pub(super) fn pending(&self) -> bool {

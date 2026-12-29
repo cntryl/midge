@@ -7,6 +7,8 @@ use super::{
 };
 use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
 
+const RESIDUE_ENTRIES: usize = 1024;
+
 impl Catalog {
     pub(in crate::selection) fn is_flush(&self, intent: Identity) -> bool {
         self.intents
@@ -48,6 +50,35 @@ impl Catalog {
 
     pub(in crate::selection) fn retired_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
         self.live.retired.values()
+    }
+
+    /// Entries that a later edit can drop. A deleted table needs no proof.
+    /// Entries that this writer will never delete only explain residue: keep
+    /// a limited number of them, and never delete a file because of the limit.
+    pub(in crate::selection) fn prunable(
+        &self,
+        deleted: &BTreeSet<Identity>,
+        awaiting: impl Fn(Identity) -> bool,
+    ) -> Vec<Identity> {
+        let mut excess = self.live.retired.len().saturating_sub(RESIDUE_ENTRIES);
+        self.live
+            .retired
+            .keys()
+            .copied()
+            .filter(|id| {
+                let unowned = excess > 0 && !awaiting(*id);
+                if unowned {
+                    excess -= 1;
+                }
+                unowned || deleted.contains(id)
+            })
+            .collect()
+    }
+
+    pub(in crate::selection) fn prune_retired(&mut self, ids: &[Identity]) {
+        for id in ids {
+            self.live.retired.remove(id);
+        }
     }
 
     pub(in crate::selection) fn retired_tables_mut(
@@ -365,5 +396,42 @@ impl Catalog {
             }
             false
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_drop_only_unowned_residue_when_retired_entries_exceed_the_limit() {
+        // Arrange: entry 0 still waits for its deletion. Entry 9 is deleted.
+        let id = |index: usize| {
+            let mut id = [1; 16];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            id
+        };
+        let (_, mut catalog, _) = super::super::Genesis {
+            database: [1; 16],
+            owner: [2; 16],
+            epoch: 1,
+            publication: [3; 16],
+            sequence_limit: 16,
+            segment_limit: 4,
+        }
+        .prepare()
+        .unwrap();
+        let table = crate::selection::table::unverified_for_test([4; 16]);
+        for index in 0..RESIDUE_ENTRIES + 3 {
+            catalog.live.retired.insert(id(index), table.clone());
+        }
+
+        // Act
+        let prunable = catalog.prunable(&BTreeSet::from([id(9)]), |entry| entry == id(0));
+        catalog.prune_retired(&prunable);
+
+        // Assert
+        assert_eq!(prunable, [id(1), id(2), id(3), id(9)]);
+        assert!(catalog.retired(id(0)));
     }
 }

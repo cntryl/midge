@@ -659,3 +659,80 @@ fn should_name_the_blocking_family_when_the_sealed_history_fills() {
     accepted.unwrap();
     drop(handle);
 }
+
+/// Replaces the single live table with an equal one at the next level.
+fn replace_table(
+    handle: &local::CatalogHandle,
+    memory: &ResourceBudget,
+    live: &mut crate::selection::table::TableId,
+    round: u32,
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    let id = |step: u8| {
+        let mut id = [step; 16];
+        id[..4].copy_from_slice(&round.to_le_bytes());
+        id
+    };
+    let installed = handle.selected(TIMEOUT)?;
+    let factory = TableFactory::from_selection(&installed, 0, 4096, CompressionPolicy::None)?;
+    let output = factory.flush(&super::frozen(), 3, memory)?.id();
+    let edit = CatalogEdit::PrepareCompaction {
+        inputs: vec![live.table],
+        level: round,
+        outputs: vec![factory.verify_output(&output.name(), memory.clone())?],
+    };
+    handle.publish(installed.root(), id(1), edit, TIMEOUT)?;
+    drop(installed);
+    let prepared = handle.selected(TIMEOUT)?;
+    let commit = CatalogEdit::CommitIntent(id(1));
+    handle.publish(prepared.root(), id(2), commit, TIMEOUT)?;
+    *live = output;
+    Ok(())
+}
+
+/// The entries of deleted tables must not use up the memory that a catalog
+/// edit needs. A table that a reader still holds keeps its file and entry.
+#[test]
+fn should_keep_publishing_when_cumulative_retired_tables_exceed_the_control_budget() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut log = super::pending(&device);
+    log.commit_intent([10; 16], [12; 16]).unwrap();
+    log.rotate([13; 16]).unwrap();
+    let mut live = crate::selection::table::TableId {
+        database: DATABASE,
+        table: [11; 16],
+        family: 0,
+    };
+    let (writer, handle) = log.into_writer_with_catalog(memory.clone()).unwrap();
+    replace_table(&handle, &memory, &mut live, 1).unwrap();
+    let pinned = live;
+    let reader = Arc::new(std::collections::HashSet::from([pinned.name()]));
+    let selected = handle.selected(TIMEOUT).unwrap();
+    selected.protect_view(&reader).unwrap();
+    drop(selected);
+
+    // Act
+    for round in 2..=400 {
+        replace_table(&handle, &memory, &mut live, round)
+            .unwrap_or_else(|error| panic!("replacement {round}: {error}"));
+    }
+    let held = handle.selected(TIMEOUT).unwrap();
+    let held = (
+        held.catalog().retired(pinned.table),
+        device.files().contains_key(&pinned.name()),
+    );
+    drop(reader);
+    replace_table(&handle, &memory, &mut live, 401).unwrap();
+    replace_table(&handle, &memory, &mut live, 402).unwrap();
+
+    // Assert
+    assert_eq!(held, (true, true));
+    let selected = handle.selected(TIMEOUT).unwrap();
+    assert!(!selected.catalog().retired(pinned.table));
+    assert_eq!(selected.catalog().tables().count(), 1);
+    drop((selected, writer));
+    assert!(!device.files().contains_key(&pinned.name()));
+    let (catalog, _) = recovered(&device);
+    assert_eq!(catalog.tables().next().unwrap().1.id(), live);
+}

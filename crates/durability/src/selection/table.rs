@@ -39,6 +39,22 @@ pub struct VerifiedTable {
     remote: Option<remote::Version>,
 }
 
+/// A catalog entry without a file, for tests that never read its content.
+#[cfg(test)]
+pub(super) fn unverified_for_test(table: super::Identity) -> VerifiedTable {
+    VerifiedTable {
+        id: TableId {
+            database: [1; 16],
+            table,
+            family: 0,
+        },
+        length: 1,
+        digest: [1; 32],
+        max_sequence: 1,
+        remote: None,
+    }
+}
+
 /// An immutable file pinned by a verified selection. Reader eviction may
 /// release pages without losing the verified handle or remote generation.
 #[derive(Clone)]

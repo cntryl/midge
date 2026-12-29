@@ -124,6 +124,8 @@ fn create(
 /// publication is uncertain this handle cannot issue further effects.
 pub struct Journal {
     pub(super) edit_memory: ResourceBudget,
+    /// Retired entries that the next catalog edit drops.
+    prunable: Vec<Identity>,
     pub(super) recovered_intents: usize,
     pub(super) catalog: Catalog,
     pub(super) selector: Selector,
@@ -261,6 +263,7 @@ impl Journal {
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             recovered_intents: 0,
+            prunable: Vec::new(),
             catalog,
             selector,
             log,
@@ -320,6 +323,7 @@ impl Journal {
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             recovered_intents: 0,
+            prunable: Vec::new(),
             catalog,
             selector,
             log,
@@ -480,9 +484,13 @@ impl Journal {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         self.ready()?;
+        let prunable = std::mem::take(&mut self.prunable);
         let (mut catalog, value, _staging) =
             self.catalog
-                .edit(&self.selector.selected, &self.edit_memory, edit)?;
+                .edit(&self.selector.selected, &self.edit_memory, |catalog| {
+                    catalog.prune_retired(&prunable);
+                    edit(catalog)
+                })?;
         let encoded = catalog.prepare(&self.catalog, &mut candidate)?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::selection::before_catalog_staging",

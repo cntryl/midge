@@ -391,6 +391,7 @@ impl Worker {
                     }
                     check_selection(journal, deadline)?;
                     let previous = journal.selector.selected.clone();
+                    journal.prunable = self.retirement.prunable(&journal.catalog);
                     let tables =
                         super::super::retirement::Tables::capture(journal, &publication.edit);
                     let operation = publication.accounting.map(|(owner, origin, medium)| {

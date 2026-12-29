@@ -7,7 +7,7 @@ use super::{
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use parking_lot::Mutex;
-use std::sync::Weak;
+use std::{collections::BTreeSet, sync::Weak};
 
 mod objects;
 
@@ -50,6 +50,8 @@ pub(super) struct Retirement {
     memory: ResourceBudget,
     cuts: Mutex<Vec<Weak<Cut>>>,
     pending: Vec<Candidate>,
+    /// Confirmed deletions whose catalog entries are still selected.
+    deleted: BTreeSet<Identity>,
 }
 
 impl Retirement {
@@ -58,6 +60,7 @@ impl Retirement {
             memory: memory.clone(),
             cuts: Mutex::default(),
             pending: Vec::new(),
+            deleted: BTreeSet::new(),
         }
     }
 
@@ -143,6 +146,15 @@ impl Retirement {
                 );
             }
         }
+    }
+
+    pub(super) fn prunable(&mut self, catalog: &Catalog) -> Vec<Identity> {
+        self.deleted.retain(|id| catalog.retired(*id));
+        catalog.prunable(&self.deleted, |id| {
+            self.pending
+                .iter()
+                .any(|entry| matches!(&entry.tier, Tier::Table(table, _) if *table == id))
+        })
     }
 
     pub(super) fn wake(&self) -> Option<Instant> {
@@ -282,6 +294,9 @@ impl Writer {
                 candidate.digest,
                 &self.store.edit_memory,
             );
+            if let (Ok(()), Tier::Table(id, _)) = (&result, &candidate.tier) {
+                self.retirement.deleted.insert(*id);
+            }
             if result.is_err() && deadline.is_expired() {
                 // The next turn must still recheck the original generation.
                 self.retirement.pending.push(candidate);
