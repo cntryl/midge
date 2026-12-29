@@ -10,6 +10,77 @@ use std::path::PathBuf;
 #[cfg(feature = "failpoints")]
 use std::sync::{Mutex, OnceLock};
 
+/// The parts of the journal writer a test double passes through unchanged.
+macro_rules! forward_selection {
+    () => {
+        fn selected_prefix(
+            &self,
+        ) -> Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix> {
+            self.inner.selected_prefix()
+        }
+
+        fn history_pressure(&self) -> cntryl_midge_durability::wal::traits::HistoryPressure {
+            self.inner.history_pressure()
+        }
+
+        fn reserve_sequences(
+            &self,
+            through: u64,
+            timeout: std::time::Duration,
+        ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
+            self.inner.reserve_sequences(through, timeout)
+        }
+
+        fn rotate_selected(
+            &self,
+            expected: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+            timeout: std::time::Duration,
+        ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
+            self.inner.rotate_selected(expected, timeout)
+        }
+
+        fn supports_sequenced_submission(&self) -> bool {
+            self.inner.supports_sequenced_submission()
+        }
+    };
+}
+
+/// Pass transaction submission through to the journal writer.
+macro_rules! forward_submission {
+    () => {
+        fn submit_sequenced_batch(
+            &self,
+            prefix: cntryl_midge_durability::wal::append_completion::WalAppendPrefix,
+            units: Vec<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+            timeout: std::time::Duration,
+            group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        ) -> Option<
+            Result<
+                cntryl_midge_durability::wal::append_completion::WalPendingAppend,
+                cntryl_midge_durability::wal::traits::WalAppendError,
+            >,
+        > {
+            self.inner
+                .submit_sequenced_batch(prefix, units, timeout, group)
+        }
+
+        fn submit_spill(
+            &self,
+            spill: cntryl_midge_durability::wal::spill::SpillGroup,
+            timeout: std::time::Duration,
+            group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+            workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+        ) -> Option<
+            Result<
+                cntryl_midge_durability::wal::spill::PendingSpill,
+                cntryl_midge_durability::wal::traits::WalAppendError,
+            >,
+        > {
+            self.inner.submit_spill(spill, timeout, group, workspace)
+        }
+    };
+}
+
 #[cfg(feature = "failpoints")]
 static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -239,12 +310,20 @@ fn wrap_writer(actor: &mut WalActor, wrap: impl FnOnce(Box<dyn WalWriter>) -> Bo
     };
 }
 
+/// Where the journal keeps one WAL segment.
+fn segment_file(database: &std::path::Path, segment: u64) -> PathBuf {
+    database.join(cntryl_midge_durability::selection::local::segment_path(segment).0)
+}
+
 /// Writer whose fsync always fails after appends succeeded.
 struct FsyncFailingWriter {
     inner: Box<dyn cntryl_midge_durability::wal::WalWriter>,
 }
 
 impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
+    forward_selection!();
+    forward_submission!();
+
     fn append_record_accounted(
         &self,
         record: &cntryl_midge_durability::wal::WalRecord,
@@ -296,7 +375,6 @@ impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
 fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir()?;
-    let wal_dir = temp.path().join("wal");
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut wal_actor = WalActor::open(
         &state,
@@ -318,14 +396,8 @@ fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeR
     assert!(wal_actor.is_fenced());
     assert_eq!(state.wal.open_segment(), segment_id);
     assert_eq!(Some(state.wal.open_segment()), Some(segment_id));
-    assert!(wal_dir
-        .join(cntryl_midge_durability::wal::segment_file_name(segment_id))
-        .exists());
-    assert!(!wal_dir
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            segment_id + 1
-        ))
-        .exists());
+    assert!(segment_file(temp.path(), segment_id).exists());
+    assert!(!segment_file(temp.path(), segment_id + 1).exists());
     Ok(())
 }
 
@@ -1594,8 +1666,7 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
     let db_path = temp.path().to_path_buf();
-    let wal_dir = db_path.join("wal");
-    let mut state = RuntimeState::new(db_path, false);
+    let mut state = RuntimeState::new(db_path.clone(), false);
     let mut wal_actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -1610,14 +1681,8 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
 
     // Assert
     assert!(
-        wal_dir
-            .join(cntryl_midge_durability::wal::segment_file_name(1))
-            .exists(),
+        db_path.join("WAL-00000000000000000002").exists(),
         "rotated WAL segments should use the canonical lex-sortable segment name"
-    );
-    assert!(
-        !wal_dir.join("1.wal").exists(),
-        "newly rotated WAL segments should not use the legacy non-padded name"
     );
 
     Ok(())
@@ -2638,12 +2703,7 @@ fn should_reject_prepared_group_when_validity_expires_before_append() -> MidgeRe
         assert_eq!(actor.append_calls(), 0);
         assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
         assert_eq!(
-            std::fs::metadata(
-                temp.path()
-                    .join("wal")
-                    .join(cntryl_midge_durability::wal::segment_file_name(1))
-            )?
-            .len(),
+            std::fs::metadata(segment_file(temp.path(), 1))?.len(),
             cntryl_midge_durability::wal::format::HEADER_LEN as u64
         );
     }
@@ -2715,12 +2775,7 @@ fn should_reject_write_when_validity_expires_during_preparation() -> MidgeResult
             assert_eq!(actor.append_calls(), 0);
             assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
             assert_eq!(
-                std::fs::metadata(
-                    temp.path()
-                        .join("wal")
-                        .join(cntryl_midge_durability::wal::segment_file_name(1))
-                )?
-                .len(),
+                std::fs::metadata(segment_file(temp.path(), 1))?.len(),
                 cntryl_midge_durability::wal::format::HEADER_LEN as u64
             );
         }
@@ -2767,12 +2822,7 @@ fn should_retain_physical_writer_validity_after_rotation() -> MidgeResult<()> {
         })
     ));
     assert_eq!(
-        std::fs::metadata(
-            temp.path()
-                .join("wal")
-                .join(cntryl_midge_durability::wal::segment_file_name(2))
-        )?
-        .len(),
+        std::fs::metadata(segment_file(temp.path(), 2))?.len(),
         cntryl_midge_durability::wal::format::HEADER_LEN as u64
     );
     Ok(())
@@ -2805,21 +2855,14 @@ fn should_preserve_open_segment_when_validity_expires_before_next_segment_create
         expire.expire_for_test();
     })
     .unwrap();
-    let active = temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
+    let active = segment_file(temp.path(), 1);
     let before = std::fs::read(&active)?;
     // Act
     let result = actor.rotate(&mut state, &ticket);
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))));
     assert_eq!(std::fs::read(&active)?, before);
-    assert!(!temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(2))
-        .exists());
+    assert!(!segment_file(temp.path(), 2).exists());
     drop(scenario);
     Ok(())
 }
@@ -2875,11 +2918,7 @@ fn should_stamp_transaction_batch_with_its_family() -> MidgeResult<()> {
     actor.append_prepared_transactions(&mut state, vec![prepared])?;
 
     // Assert: the batch frame and every operation in it name the family.
-    let segment = state
-        .host_wal_dir()
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            state.wal.open_segment(),
-        ));
+    let segment = segment_file(&state.db_path, state.wal.open_segment());
     let records = cntryl_midge_durability::wal::format::segment::records(&std::fs::read(segment)?)?;
     let [batch] = records.as_slice() else {
         panic!("one transaction frame: {records:?}");
@@ -2899,11 +2938,7 @@ fn should_reject_transaction_spanning_families_before_allocating() -> MidgeResul
     let temp = tempfile::tempdir()?;
     let (mut state, mut actor, family) = actor_with_second_family(&temp)?;
     let sequence_before = state.sequence;
-    let segment = state
-        .host_wal_dir()
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            state.wal.open_segment(),
-        ));
+    let segment = segment_file(&state.db_path, state.wal.open_segment());
     let bytes_before = std::fs::read(&segment)?;
 
     // Act
