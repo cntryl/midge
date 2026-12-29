@@ -168,7 +168,7 @@ fn should_refuse_old_family_writes_when_a_drop_reply_is_lost() {
             cloud.set_schedule(control_fault(fate));
 
             // Act
-            let retirement = writer.drop_family(family, [10; 16], &deadline);
+            let retirement = writer.drop_family(family, [10; 16], &outage());
             let write = if let Some(worker) = &worker {
                 append_family(worker.as_ref(), family, 1)
             } else {
@@ -186,7 +186,7 @@ fn should_refuse_old_family_writes_when_a_drop_reply_is_lost() {
             if fate == Fate::Late {
                 assert!(matches!(retirement, Err(MidgeError::OutcomeUnknown(_))));
                 assert!(matches!(write, Err(MidgeError::Fenced(_))));
-                assert_eq!(applied, 1);
+                assert!(applied > 1);
             } else {
                 retirement.unwrap();
                 assert!(matches!(write, Err(MidgeError::Corruption(_))));

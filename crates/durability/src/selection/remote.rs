@@ -15,7 +15,9 @@ use cntryl_midge_core::common::time::{Clock, ObservedClock};
 use cntryl_midge_core::common::{
     DeadlineScope, MidgeError, MidgeResult, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT,
 };
-use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
+use cntryl_midge_storage::cloud::{
+    BlockingCloud, CloudStorage, ObjectMetadata, WalUploadRetryPolicy,
+};
 use cntryl_midge_storage::StoragePrecondition;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -234,6 +236,45 @@ pub struct Writer {
     fenced: bool,
 }
 
+/// The provider did not answer. Damage, conflicts and lost authority are
+/// answers, and a local disk error has an operating system code.
+fn is_temporary(error: &MidgeError) -> bool {
+    match error {
+        MidgeError::Timeout(_) | MidgeError::OutcomeUnknown(_) | MidgeError::Internal(_) => true,
+        MidgeError::Io(error) => error.raw_os_error().is_none(),
+        _ => false,
+    }
+}
+
+/// Wait before the next attempt. Returns false once the deadline is spent.
+fn pause(deadline: &OperationDeadline, failures: &mut u32) -> bool {
+    *failures = failures.saturating_add(1);
+    let delay = WalUploadRetryPolicy::default().delay_after(*failures);
+    if deadline.remaining() <= delay {
+        return false;
+    }
+    std::thread::sleep(delay);
+    true
+}
+
+/// Repeat a read until the provider answers it or the deadline is spent.
+///
+/// # Errors
+/// Wrong or damaged contents are an answer, so they are returned at once. So
+/// is lost authority. After the deadline, returns the last failure.
+pub fn until_answered<T>(
+    deadline: &OperationDeadline,
+    mut read: impl FnMut() -> MidgeResult<T>,
+) -> MidgeResult<T> {
+    let mut failures = 0;
+    loop {
+        match read() {
+            Err(error) if is_temporary(&error) && pause(deadline, &mut failures) => {}
+            answer => return answer,
+        }
+    }
+}
+
 impl ControlStore {
     /// # Errors
     /// Rejects empty identities and unusable lease intervals.
@@ -305,9 +346,17 @@ impl ControlStore {
     }
 
     fn load(&self, io: &BlockingCloud<'_>) -> MidgeResult<(Control, ObjectMetadata)> {
-        let version = io
-            .range_identity(CONTROL)?
-            .ok_or_else(|| invalid("missing control"))?;
+        self.load_optional(io)?
+            .ok_or_else(|| invalid("missing control"))
+    }
+
+    fn load_optional(
+        &self,
+        io: &BlockingCloud<'_>,
+    ) -> MidgeResult<Option<(Control, ObjectMetadata)>> {
+        let Some(version) = io.range_identity(CONTROL)? else {
+            return Ok(None);
+        };
         if version.size == 0 || version.size > MAX_ROOT_BYTES as u64 {
             return Err(invalid("control extent"));
         }
@@ -333,7 +382,7 @@ impl ControlStore {
         {
             return Err(invalid("control identity or epoch"));
         }
-        Ok((control, version))
+        Ok(Some((control, version)))
     }
 
     fn recover(
@@ -431,6 +480,7 @@ impl ControlStore {
         snapshot.materialize(&self.io(deadline).wal, memory)
     }
 
+    /// Submit one control change and read back its outcome.
     fn compare(
         &self,
         purpose: Purpose,
@@ -438,27 +488,53 @@ impl ControlStore {
         condition: &StoragePrecondition,
         deadline: &OperationDeadline,
     ) -> MidgeResult<ObjectMetadata> {
-        self.check_namespaces(purpose, proposed.namespace, deadline)?;
+        self.submit(purpose, proposed, condition, deadline, |_| false)
+    }
+
+    /// While `again` allows, repeat a change whose predecessor is still
+    /// visible. The change names a unique attempt and the exact version it
+    /// replaces, so it applies only once even when a delayed copy lands first.
+    fn submit(
+        &self,
+        purpose: Purpose,
+        proposed: &Control,
+        condition: &StoragePrecondition,
+        deadline: &OperationDeadline,
+        mut again: impl FnMut(&mut u32) -> bool,
+    ) -> MidgeResult<ObjectMetadata> {
+        until_answered(deadline, || {
+            self.check_namespaces(purpose, proposed.namespace, deadline)
+        })?;
         let io = self.io(deadline).control;
         let bytes = wire::encode(MAGIC, proposed)?;
-        let reply = io.put_with_precondition(CONTROL, bytes, condition);
-        cntryl_midge_core::failpoints::fail_point!("midge::selection::after_control_put");
-        // A failed reply may follow an applied mutation. The predecessor
-        // still being visible does not exclude a delayed request.
-        match self.load(&io) {
-            Ok((actual, version)) if actual == *proposed => Ok(version),
-            // Only a definitive conditional rejection and a proven newer
-            // epoch establish loss of authority. A timeout remains unknown.
-            Ok((actual, _))
-                if actual.epoch > proposed.epoch
-                    && matches!(reply, Err(MidgeError::WriteConflict(_))) =>
-            {
-                Err(MidgeError::Fenced("cloud writer was replaced".into()))
+        let mut failures = 0;
+        loop {
+            let reply = io.put_with_precondition(CONTROL, bytes.clone(), condition);
+            cntryl_midge_core::failpoints::fail_point!("midge::selection::after_control_put");
+            // A failed reply may follow an applied mutation. The predecessor
+            // still being visible does not exclude a delayed request.
+            let unchanged = match until_answered(deadline, || self.load_optional(&io)) {
+                Ok(Some((actual, version))) if actual == *proposed => return Ok(version),
+                // Only a definitive conditional rejection and a proven newer
+                // epoch establish loss of authority. A timeout remains unknown.
+                Ok(Some((actual, _)))
+                    if actual.epoch > proposed.epoch
+                        && matches!(reply, Err(MidgeError::WriteConflict(_))) =>
+                {
+                    return Err(MidgeError::Fenced("cloud writer was replaced".into()))
+                }
+                Ok(Some((_, version))) => {
+                    matches!(condition, StoragePrecondition::IfMatch(old) if *old == version)
+                }
+                Ok(None) => *condition == StoragePrecondition::IfAbsent,
+                Err(_) => false,
+            };
+            if !unchanged || !again(&mut failures) {
+                return Err(MidgeError::OutcomeUnknown(format!(
+                    "cannot confirm control revision {} after conditional publication: {reply:?}",
+                    proposed.revision
+                )));
             }
-            _ => Err(MidgeError::OutcomeUnknown(format!(
-                "cannot confirm control revision {} after conditional publication: {reply:?}",
-                proposed.revision
-            ))),
         }
     }
 
@@ -469,7 +545,7 @@ impl ControlStore {
     pub fn initialize(
         &self,
         attempt: Identity,
-        genesis: Genesis,
+        mut genesis: Genesis,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer> {
         if genesis.database != self.database
@@ -479,11 +555,18 @@ impl ControlStore {
         {
             return Err(invalid("initial shared root"));
         }
-        let (mut root, catalog, bodies) = genesis.prepare()?;
+        // Reject a bad request before touching the provider.
+        genesis.prepare()?;
         self.claim_namespaces(Purpose::Shared, attempt, deadline)?;
         let io = self.io(deadline).control;
-        bodies.stage_cloud(&io, &mut root, &catalog)?;
-        let selected = Selected::stage(&io, &root)?;
+        let (root, catalog, selected) = until_answered(deadline, || {
+            let (mut root, catalog, bodies) = genesis.prepare()?;
+            // An unanswered upload may still land, so a retry needs new names.
+            genesis.publication = *uuid::Uuid::new_v4().as_bytes();
+            bodies.stage_cloud(&io, &mut root, &catalog)?;
+            let selected = Selected::stage(&io, &root)?;
+            Ok((root, catalog, selected))
+        })?;
         let control = Control {
             database: self.database,
             namespace: attempt,
@@ -602,7 +685,11 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer> {
         let valid_until = self.valid_until(current.expires)?;
-        let version = self.compare(Purpose::Shared, &current, condition, deadline)?;
+        // No later open may finish a creation, so its creator has to.
+        let creating = *condition == StoragePrecondition::IfAbsent;
+        let version = self.submit(Purpose::Shared, &current, condition, deadline, |failures| {
+            creating && pause(deadline, failures)
+        })?;
         let takeover = current.epoch != snapshot.root.epoch;
         let writer = Writer {
             store: self.clone(),
@@ -704,9 +791,7 @@ impl Writer {
                 .filter(|table| selected.get(&table.id().table) != Some(table)),
         )?;
         self.check_staging(deadline)?;
-        let versions = catalog
-            .stage_cloud_edit(&io.control, &self.catalog, &mut candidate)
-            .map_err(super::objects::unselected_error)?;
+        let versions = catalog.stage_cloud_edit(&io.control, &self.catalog, &mut candidate)?;
         let retired = if retire_covered && candidate.wal.is_some() {
             self.stage_wal_retirement(&mut candidate, &catalog, deadline)?
         } else {
@@ -830,9 +915,18 @@ impl Writer {
         }
         self.fenced = true;
         let condition = StoragePrecondition::IfMatch(self.version.clone());
+        // Nothing can be confirmed for this owner after its grant ends.
+        let left = self.valid_until.saturating_duration_since(Instant::now());
+        let deadline = deadline.earlier(OperationDeadline::from_budget(left));
         let version = self
             .store
-            .compare(Purpose::Shared, &candidate, &condition, deadline)
+            .submit(
+                Purpose::Shared,
+                &candidate,
+                &condition,
+                &deadline,
+                |failures| pause(&deadline, failures),
+            )
             .inspect_err(|_| {
                 if let Some(cache) = &self.cache {
                     cache.fence();

@@ -4,7 +4,7 @@ use crate::lease::{LeaseGuard, LeaseValidity};
 use crate::selection::{local::CacheHandle, wal::Link, Catalog, Fingerprint, Identity, Root};
 use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
-use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
+use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::{Fs, FsError, FsLock, FsPath};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, OnceLock, Weak,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Process lifetime exclusion is independent of the shorter locks used to
 /// serialize individual WAL effects and the cloud ownership transition.
@@ -94,6 +94,9 @@ pub(super) struct CacheGrant {
     pub sequence_limit: u64,
     pub segment_limit: u64,
 }
+
+/// Short enough for the control worker to renew its lease on time.
+const LOCAL_WRITE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct Progress {
@@ -190,11 +193,17 @@ impl CacheAuthority {
 
     /// Exclude writes through a proposed flush cut, or all writes to a
     /// retiring family, without holding a lock across provider calls.
-    pub fn pin_family(&self, family: u32, through: u64) -> MidgeResult<FamilyPin<'_>> {
+    /// An append holds the lock only for its own local write, so wait for it.
+    pub fn pin_family(
+        &self,
+        family: u32,
+        through: u64,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<FamilyPin<'_>> {
         self.check()?;
         let mut progress = self
             .progress
-            .try_lock()
+            .try_lock_for(deadline.remaining().min(LOCAL_WRITE_WAIT))
             .ok_or_else(|| MidgeError::Busy("private cache has a write in progress".into()))?;
         if progress.buffered_from.is_some_and(|begin| begin <= through)
             || progress.preparing.is_some()

@@ -3,6 +3,7 @@ use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_storage::object_store::Operation;
 use std::time::Duration;
 
+mod faults;
 mod flush;
 mod owner;
 mod split;
@@ -350,7 +351,7 @@ fn should_withhold_a_strict_barrier_when_its_delayed_selection_loses_to_takeover
     cloud.set_schedule(control_fault(Fate::Late));
 
     // Act
-    let pending = writer.publish_cache(&cut, &memory, &deadline);
+    let pending = writer.publish_cache(&cut, &memory, &outage());
     cloud.set_schedule(Schedule::Eager);
     let fenced = writer.drain_cache(&memory, &deadline);
     clock.advance(Duration::from_secs(34));
@@ -365,7 +366,7 @@ fn should_withhold_a_strict_barrier_when_its_delayed_selection_loses_to_takeover
     // Assert
     assert!(matches!(pending, Err(MidgeError::OutcomeUnknown(_))));
     assert!(matches!(fenced, Err(MidgeError::Fenced(_))));
-    assert_eq!(late, 1);
+    assert!(late > 1, "no repeated copy may displace the successor");
     assert!(matches!(stale, Err(MidgeError::Fenced(_))));
     assert_eq!(root.owner, [9; 16]);
     assert!(root.wal.is_none());

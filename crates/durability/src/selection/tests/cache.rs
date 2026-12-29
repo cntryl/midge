@@ -1,4 +1,4 @@
-use super::cloud::{cloud_root, control, control_fault};
+use super::cloud::{cloud_root, control, control_fault, outage};
 use super::wal::{batch, row};
 use super::*;
 use crate::wal::{

@@ -119,7 +119,7 @@ impl Writer {
         deadline: &OperationDeadline,
         check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<FamilyPin<'a>> {
-        let pin = cache.pin_family(family, through)?;
+        let pin = cache.pin_family(family, through, deadline)?;
         let fs = cache.fs.as_ref();
         let root = local::read(fs, self.selected.database)?;
         let io = self.store.io(deadline);

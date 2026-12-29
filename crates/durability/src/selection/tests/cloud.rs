@@ -8,6 +8,7 @@ use cntryl_midge_storage::object_store::{
 };
 use std::time::Duration;
 
+mod handoff;
 mod split_backup;
 mod split_wal;
 mod topology;
@@ -30,6 +31,11 @@ pub(super) fn control_fault(fate: Fate) -> Schedule {
         scope: vec!["db/midge_primary_lease.json".into()],
         operations: vec![Operation::Put],
     }
+}
+
+/// Long enough for a writer to repeat a change that nobody answers.
+pub(super) fn outage() -> OperationDeadline {
+    OperationDeadline::from_budget(Duration::from_secs(1))
 }
 
 pub(super) fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> ControlStore {
@@ -420,7 +426,7 @@ fn should_allocate_after_the_last_confirmed_range_when_a_delayed_claim_loses_to_
     store.set_schedule(control_fault(Fate::Late));
 
     // Act
-    let uncertain = current.reserve([9; 16], 64, 8, &deadline);
+    let uncertain = current.reserve([9; 16], 64, 8, &outage());
     store.set_schedule(Schedule::Eager);
     let retry = current.reserve([10; 16], 8, 8, &deadline);
     clock.advance(Duration::from_secs(34));
@@ -436,7 +442,7 @@ fn should_allocate_after_the_last_confirmed_range_when_a_delayed_claim_loses_to_
     assert!(matches!(retry, Err(MidgeError::Fenced(_))));
     assert_eq!(second.sequences, Some(33..=40));
     assert_eq!(second.segments, None);
-    assert_eq!(late, 1);
+    assert!(late > 1, "no repeated copy may displace the successor");
     assert_eq!(
         second.selection,
         control.read(&deadline).unwrap().identity().unwrap()
@@ -460,7 +466,7 @@ fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
     store.set_schedule(control_fault(Fate::Late));
 
     // Act
-    let result = current.publish(candidate, &deadline);
+    let result = current.publish(candidate, &outage());
     store.set_schedule(Schedule::Eager);
     assert!(replacement.acquire([8; 16], &deadline).is_err());
     clock.advance(Duration::from_secs(34));
@@ -473,7 +479,7 @@ fn should_leave_late_publication_unselected_when_another_owner_takes_over() {
         matches!(result, Err(MidgeError::OutcomeUnknown(_))),
         "{result:?}"
     );
-    assert_eq!(landed, 1);
+    assert!(landed > 1, "no repeated copy may displace the successor");
     assert_eq!(recovered, root);
     assert!(matches!(
         current.renew(&deadline),

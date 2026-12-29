@@ -286,6 +286,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "cntryl-midge-core",
+ "cntryl-midge-durability",
  "cntryl-midge-storage",
  "cntryl-midge-table",
  "cntryl-stress",

@@ -1,7 +1,7 @@
 //! Physical cloud stores for one selected database.
 use super::{
-    invalid, unversioned, Arc, BlockingCloud, CloudStorage, ControlStore, Identity, MidgeResult,
-    Namespace, OperationDeadline, Roles,
+    invalid, until_answered, unversioned, Arc, BlockingCloud, CloudStorage, ControlStore, Identity,
+    MidgeResult, Namespace, OperationDeadline, Roles,
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 
@@ -133,7 +133,9 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
         self.create_namespaces(purpose, attempt, deadline)?;
-        if Namespace::is_versioned(&self.stores.sst, deadline)? {
+        if until_answered(deadline, || {
+            Namespace::is_versioned(&self.stores.sst, deadline)
+        })? {
             return Ok(());
         }
         // Nothing else exists yet. Leave the prefixes vacant for a retry.
@@ -154,16 +156,27 @@ impl ControlStore {
         for (cloud, roles) in self.stores.prefixes(purpose) {
             let claim = Namespace::new(self.database, attempt, roles)?;
             if roles == Roles::ALL || roles == Roles::BACKUP {
-                return claim.claim_cloud(cloud, "", deadline);
+                // An answer lost to a timeout may have left our own marker.
+                return until_answered(deadline, || claim.claim_cloud(cloud, "", deadline));
             }
-            if claim.preflight_cloud(cloud, "", deadline)? {
+            if until_answered(deadline, || claim.preflight_cloud(cloud, "", deadline))? {
                 return Err(super::MidgeError::CompatibilityError(
                     "split storage prefix is already claimed".into(),
                 ));
             }
         }
         for (cloud, roles) in self.stores.prefixes(purpose) {
-            Namespace::new(self.database, attempt, roles)?.create_cloud(cloud, "", deadline)?;
+            let claim = Namespace::new(self.database, attempt, roles)?;
+            let mut submitted = false;
+            until_answered(deadline, || {
+                // Every prefix was vacant above. Only a repeated request may
+                // find the marker that this attempt left.
+                if std::mem::replace(&mut submitted, true) {
+                    claim.claim_cloud(cloud, "", deadline)
+                } else {
+                    claim.create_cloud(cloud, "", deadline)
+                }
+            })?;
         }
         Ok(())
     }

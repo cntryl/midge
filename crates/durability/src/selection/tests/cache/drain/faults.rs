@@ -1,0 +1,341 @@
+//! One temporary provider failure must not disable a healthy writer. Every
+//! control change names a unique attempt and an exact predecessor version, so
+//! the identical request can be repeated until its outcome is known.
+use super::*;
+use crate::selection::remote::{CacheOwner, CloudFlush, ControlStore};
+use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_storage::object_store::RequestId;
+
+const FATES: [Fate; 4] = [
+    Fate::FailBefore(Failure::Server),
+    Fate::FailBefore(Failure::Timeout),
+    Fate::FailAfter(Failure::Timeout),
+    Fate::Late,
+];
+
+struct Fixture {
+    cloud: SimulatedObjectStore,
+    store: ControlStore,
+    writer: crate::selection::remote::Writer,
+}
+
+fn fixture() -> Fixture {
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let writer = store
+        .initialize([7; 16], cloud_root(), &OperationDeadline::unbounded())
+        .unwrap();
+    Fixture {
+        cloud,
+        store,
+        writer,
+    }
+}
+
+fn renewal_requests() -> Vec<RequestId> {
+    let mut control = fixture();
+    let before = control.cloud.trace().len();
+    control
+        .writer
+        .renew(&OperationDeadline::unbounded())
+        .unwrap();
+    let trace = control.cloud.trace();
+    trace[before..].iter().map(|(id, _)| id.clone()).collect()
+}
+
+#[test]
+fn should_keep_the_lease_when_one_renewal_request_fails_temporarily() -> MidgeResult<()> {
+    let requests = renewal_requests();
+    assert!(requests.len() >= 4, "control: {requests:?}");
+    for request in requests {
+        for fate in FATES {
+            // Arrange
+            let mut fixture = fixture();
+            let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+            fixture
+                .cloud
+                .set_schedule(Schedule::Scripted([(request.clone(), fate)].into()));
+
+            // Act
+            let renewed = fixture.writer.renew(&deadline);
+
+            // Assert: a delayed copy of the request cannot undo the renewal.
+            assert!(renewed.is_ok(), "{request:?} {fate:?}: {renewed:?}");
+            assert!(fixture.cloud.land_late_effects() <= 1);
+            fixture.writer.renew(&deadline)?;
+            let selected = fixture.store.read(&deadline)?;
+            assert_eq!(selected.epoch, 1);
+            fixture.writer.release(&deadline)?;
+        }
+    }
+    Ok(())
+}
+
+fn sealed_publication(schedule: Option<(RequestId, Fate)>) -> (Publication, Vec<RequestId>) {
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let worker = writer
+        .start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])
+        .unwrap()
+        .into_writer(memory.clone())
+        .unwrap();
+    let owner = writer
+        .into_cache_owner(memory, DEFAULT_STORAGE_IO_TIMEOUT)
+        .unwrap();
+    append_one(worker.as_ref(), 1);
+    let before = cloud.trace().len();
+    if let Some(fault) = schedule {
+        cloud.set_schedule(Schedule::Scripted([fault].into()));
+    }
+    let published = owner
+        .seal(None)
+        .and_then(|seal| seal.recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT).unwrap())
+        .and_then(|seal| {
+            seal.publication
+                .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+                .unwrap()
+        })
+        .map(drop);
+    let requests = cloud.trace()[before..]
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    let fixture = Publication {
+        cloud,
+        store,
+        owner,
+        worker,
+        published,
+    };
+    (fixture, requests)
+}
+
+struct Publication {
+    cloud: SimulatedObjectStore,
+    store: ControlStore,
+    owner: CacheOwner,
+    worker: Box<dyn WalWriter>,
+    published: MidgeResult<()>,
+}
+
+#[test]
+fn should_publish_the_sealed_wal_when_one_upload_request_fails_temporarily() -> MidgeResult<()> {
+    // Arrange: a run without a fault lists the requests to fail.
+    let (_, requests) = sealed_publication(None);
+    assert!(requests.len() >= 10, "control: {requests:?}");
+    for request in requests {
+        for fate in FATES {
+            // Act
+            let (fixture, _) = sealed_publication(Some((request.clone(), fate)));
+            let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+            assert!(fixture.cloud.land_late_effects() <= 1);
+            append_one(fixture.worker.as_ref(), 4);
+            let next = fixture
+                .owner
+                .seal(None)?
+                .recv_timeout(Duration::from_secs(5));
+
+            // Assert
+            assert!(
+                fixture.published.is_ok(),
+                "{request:?} {fate:?}: {:?}",
+                fixture.published
+            );
+            next.unwrap()?
+                .publication
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()?;
+            let mut rows = vec![];
+            fixture.store.replay(&deadline, |_, row| {
+                rows.push(row.seq);
+                Ok(())
+            })?;
+            assert_eq!(rows, [2, 5], "{request:?} {fate:?}");
+        }
+    }
+    Ok(())
+}
+
+struct Flushed {
+    cloud: SimulatedObjectStore,
+    store: ControlStore,
+    owner: CacheOwner,
+    worker: Box<dyn WalWriter>,
+    result: MidgeResult<()>,
+}
+
+struct Ready {
+    cloud: SimulatedObjectStore,
+    store: ControlStore,
+    owner: CacheOwner,
+    worker: Box<dyn WalWriter>,
+    memory: ResourceBudget,
+    task: CloudFlush,
+}
+
+/// Publish one WAL segment, and prepare the flush that covers it.
+fn ready_to_flush() -> MidgeResult<Ready> {
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    append_one(worker.as_ref(), 1);
+    publish(&owner)?;
+    let frozen = store.recover_memtables(None, &deadline, &memory)?;
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: frozen.through,
+        memtable: frozen.memtables[&0].clone(),
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    Ok(Ready {
+        cloud,
+        store,
+        owner,
+        worker,
+        memory,
+        task,
+    })
+}
+
+/// Run the flush with at most one failed request.
+fn flushed(fault: Option<(RequestId, Fate)>) -> MidgeResult<(Flushed, Vec<RequestId>)> {
+    let ready = ready_to_flush()?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let before = ready.cloud.trace().len();
+    if let Some(fault) = fault {
+        ready.cloud.set_schedule(Schedule::Scripted([fault].into()));
+    }
+    let result = ready
+        .owner
+        .flush_handle()
+        .publish(ready.task, &ready.memory, &deadline)
+        .map(drop);
+    let requests = ready.cloud.trace()[before..]
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    let flushed = Flushed {
+        cloud: ready.cloud,
+        store: ready.store,
+        owner: ready.owner,
+        worker: ready.worker,
+        result,
+    };
+    Ok((flushed, requests))
+}
+
+#[test]
+fn should_publish_a_staged_flush_when_the_control_queue_is_full() -> MidgeResult<()> {
+    // Arrange: one reservation is slow and another fills the queue.
+    let ready = ready_to_flush()?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    ready
+        .cloud
+        .delay_requests("db/midge_primary_lease.json", Duration::from_millis(500));
+    let mut reservations = vec![ready.owner.reserve(64, 16)?];
+    std::thread::sleep(Duration::from_millis(100));
+    reservations.push(ready.owner.reserve(128, 16)?);
+    let full = ready.owner.reserve(256, 16);
+
+    // Act
+    let result = ready
+        .owner
+        .flush_handle()
+        .publish(ready.task, &ready.memory, &deadline);
+
+    // Assert
+    assert!(matches!(full, Err(MidgeError::Busy(_))), "control");
+    assert!(result.is_ok(), "{:?}", result.err());
+    for reservation in reservations {
+        reservation.recv_timeout(Duration::from_secs(10)).unwrap()?;
+    }
+    Ok(())
+}
+
+fn publish(owner: &CacheOwner) -> MidgeResult<()> {
+    let limit = Duration::from_secs(10);
+    let sealed = owner.seal(None)?.recv_timeout(limit).unwrap()?;
+    sealed.publication.recv_timeout(limit).unwrap().map(drop)
+}
+
+#[test]
+fn should_keep_the_writer_when_one_flush_request_fails_temporarily() -> MidgeResult<()> {
+    // Arrange: a run without a fault lists the requests to fail.
+    let (control, requests) = flushed(None)?;
+    control.result?;
+    assert!(requests.len() >= 20, "control: {requests:?}");
+    for request in requests {
+        for fate in FATES {
+            // Act
+            let (flushed, _) = flushed(Some((request.clone(), fate)))?;
+            assert!(flushed.cloud.land_late_effects() <= 1);
+            append_one(flushed.worker.as_ref(), 4);
+            let next = publish(&flushed.owner);
+
+            // Assert: a refused flush can be retried, so it must not fence.
+            assert!(
+                next.is_ok(),
+                "{request:?} {fate:?}: {next:?} after {:?}",
+                flushed.result
+            );
+            assert!(
+                !matches!(flushed.result, Err(MidgeError::OutcomeUnknown(_))),
+                "{request:?} {fate:?}: {:?}",
+                flushed.result
+            );
+            let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+            let recovered =
+                flushed
+                    .store
+                    .recover_memtables(None, &deadline, &ResourceBudget::new(1 << 23))?;
+            assert_eq!(recovered.through, 6, "{request:?} {fate:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn should_create_the_database_when_one_creation_request_fails_temporarily() -> MidgeResult<()> {
+    let requests: Vec<_> = {
+        let trace = fixture().cloud.trace();
+        trace.iter().map(|(id, _)| id.clone()).collect()
+    };
+    assert!(requests.len() >= 10, "control: {requests:?}");
+    for request in requests {
+        for fate in FATES {
+            // Arrange
+            let cloud = SimulatedObjectStore::versioned(Schedule::Scripted(
+                [(request.clone(), fate)].into(),
+            ));
+            let store = control(&cloud, &SimulatedClock::new());
+            let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+
+            // Act
+            let created = store.initialize([7; 16], cloud_root(), &deadline);
+
+            // Assert: later opens refuse a half-created database, so the
+            // creator has to finish its own attempt.
+            let mut writer = created.map_err(|error| {
+                MidgeError::Internal(format!("{request:?} {fate:?}: {error:?}"))
+            })?;
+            assert!(cloud.land_late_effects() <= 1);
+            writer.renew(&deadline)?;
+            writer.release(&deadline)?;
+        }
+    }
+    Ok(())
+}

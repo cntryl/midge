@@ -96,7 +96,8 @@ pub(super) fn store_with_identity(
 ) -> MidgeResult<(Reference, ObjectMetadata)> {
     let mut reference = Reference::from_bytes(kind, id, bytes, None);
     let key = key(&reference)?;
-    io.put_immutable_terminal(&key, bytes)?;
+    io.put_immutable_terminal(&key, bytes)
+        .map_err(unselected_error)?;
     let head = io
         .range_identity(&key)?
         .ok_or_else(|| invalid("missing staged metadata"))?;

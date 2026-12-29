@@ -1,8 +1,9 @@
 //! Flushes and compactions share one admission path and one ordered
 //! prepare/commit protocol. Only the live writer can select staged outputs.
 use super::{
-    stopped, Arc, CacheOwner, CloudSelection, Command, Fs, Identity, Mailbox, MidgeError,
-    MidgeResult, OperationDeadline, Sender, Weak, Writer,
+    bounded, stopped, thread, Arc, CacheOwner, CloudSelection, Command, Duration, Fs, Identity,
+    Instant, Mailbox, MidgeError, MidgeResult, OperationDeadline, Sender, TrySendError, Weak,
+    Writer, DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use crate::selection::invalid;
 
@@ -88,11 +89,23 @@ impl TableHandle {
         }
         // A sender exists only during nonblocking enqueue. Neither staging
         // nor waiting for the reply can hold shutdown open.
-        let receipt = self
-            .mailbox
-            .upgrade()
-            .ok_or_else(stopped)?
-            .submit(command)?;
+        let (response, receipt) = bounded(1);
+        let mut command = command(response);
+        loop {
+            let mailbox = self.mailbox.upgrade().ok_or_else(stopped)?;
+            match mailbox.requests.try_send(command) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return Err(stopped()),
+                // The output is already uploaded. Another command holds the
+                // only slot, so wait for it instead of discarding the work.
+                Err(TrySendError::Full(refused)) => command = refused,
+            }
+            drop(mailbox);
+            if deadline.is_expired() {
+                return Err(MidgeError::Busy("cloud control queue full".into()));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
         receipt.recv_timeout(deadline.remaining()).map_err(|_| {
             MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
         })?
@@ -123,7 +136,6 @@ impl Writer {
     ) -> MidgeResult<Arc<CloudSelection>> {
         self.check_table_edit(installed, deadline)?;
         let intent = *uuid::Uuid::new_v4().as_bytes();
-        let publication = *uuid::Uuid::new_v4().as_bytes();
         if let Err(error) = prepare(self, intent) {
             return Err(if self.fenced {
                 self.unresolved_table_edit(&error)
@@ -140,14 +152,45 @@ impl Writer {
             );
         }
         let remove_only = self.catalog.remove_only(intent);
-        self.publish_catalog(publication, deadline, flush, |catalog| {
-            catalog.settle(intent)
-        })
-        .map_err(|error| self.unresolved_table_edit(&error))?;
+        let publication = self.settle_table_edit(intent, flush, deadline)?;
         if remove_only {
             cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
         }
         self.table_receipt(publication, verify)
+    }
+
+    /// The selected intent keeps this writer from doing anything else, so
+    /// stage its settlement again while no control change is uncertain.
+    fn settle_table_edit(
+        &mut self,
+        intent: Identity,
+        flush: bool,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Identity> {
+        let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
+        let mut failures = 0_u32;
+        loop {
+            let publication = *uuid::Uuid::new_v4().as_bytes();
+            let result = self.publish_catalog(publication, deadline, flush, |catalog| {
+                catalog.settle(intent)
+            });
+            let Err(error) = result else {
+                return Ok(publication);
+            };
+            failures = failures.saturating_add(1);
+            let delay = policy.delay_after(failures);
+            if self.fenced || !super::super::is_temporary(&error) || deadline.remaining() <= delay {
+                return Err(self.unresolved_table_edit(&error));
+            }
+            // Wait like an idle worker, which keeps renewing the lease.
+            let idle = crossbeam::channel::never::<()>();
+            self.receive_until(
+                &idle,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                Some(Instant::now() + delay),
+            )
+            .map_err(|error| self.unresolved_table_edit(&error))?;
+        }
     }
 
     pub(super) fn table_receipt(

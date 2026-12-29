@@ -105,14 +105,37 @@ fn wal_digest(key: &str) -> Option<&str> {
     .then_some(digest)
 }
 
+/// A selected object's name with its random identities replaced.
+/// Tables, catalog bodies and roots get new names in every run, so a replay
+/// can only target them by kind and occurrence.
+fn selected_kind(segment: &str) -> Option<String> {
+    let random = |name: &str, length: usize| {
+        name.len() == length && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if random(segment, 64) {
+        return Some("*".into());
+    }
+    if let Some(table) = segment.strip_suffix(".sst") {
+        return table
+            .split_once('-')
+            .is_some_and(|(database, _)| random(database, 32))
+            .then(|| "*.sst".into());
+    }
+    let (kind, id) = segment.split_once('-')?;
+    (matches!(kind, "MANIFEST" | "INTENTS" | "HISTORY") && random(id, 32))
+        .then(|| format!("{kind}-*"))
+}
+
 fn stable_key(key: &str) -> String {
     let mut stable = key
         .split('/')
         .map(|segment| {
             if is_generation_name(segment) {
-                "*"
+                "*".to_owned()
+            } else if let Some(kind) = selected_kind(segment) {
+                kind
             } else {
-                segment
+                segment.to_owned()
             }
         })
         .collect::<Vec<_>>()

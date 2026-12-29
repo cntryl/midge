@@ -78,22 +78,32 @@ impl ControlStore {
     /// Read a versioned, bounded coordination message on the control prefix.
     ///
     /// # Errors
-    /// Rejects malformed extents and changes during the pinned read.
+    /// Rejects malformed extents. A message replaced during the pinned read
+    /// is read again until the deadline.
     pub fn handoff_message(
         &self,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Option<(Vec<u8>, ObjectMetadata)>> {
         let io = self.io(deadline).control;
-        let Some(version) = io.range_identity(RECORD_KEY)? else {
-            return Ok(None);
-        };
-        if version.size == 0 || version.size > 4096 {
-            return Err(super::invalid("handoff mailbox extent"));
+        loop {
+            let Some(version) = io.range_identity(RECORD_KEY)? else {
+                return Ok(None);
+            };
+            if version.size == 0 || version.size > 4096 {
+                return Err(super::invalid("handoff mailbox extent"));
+            }
+            // Both writers replace this message while the other one polls it.
+            match io.get_identity_range(RECORD_KEY, version.clone()) {
+                Ok(Some(bytes)) => return Ok(Some((bytes, version))),
+                Ok(None) | Err(MidgeError::WriteConflict(_)) if !deadline.is_expired() => {}
+                Ok(None) => {
+                    return Err(MidgeError::WriteConflict(
+                        "handoff mailbox disappeared".into(),
+                    ))
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let bytes = io
-            .get_identity_range(RECORD_KEY, version.clone())?
-            .ok_or_else(|| MidgeError::WriteConflict("handoff mailbox disappeared".into()))?;
-        Ok(Some((bytes, version)))
     }
 
     /// Compare and replace the coordination message. Only the selected

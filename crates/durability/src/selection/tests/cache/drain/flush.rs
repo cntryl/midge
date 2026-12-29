@@ -63,6 +63,65 @@ fn should_exclude_every_buffered_transaction_begin_when_pinning_a_flush() -> Mid
 }
 
 #[test]
+fn should_admit_a_flush_when_later_writes_keep_the_private_wal_busy() -> MidgeResult<()> {
+    // Arrange
+    const FLUSHES: usize = 200;
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let edits = ResourceBudget::new(1024 * 1024);
+    let store = control(&cloud, &SimulatedClock::new()).with_catalog_budget(&edits);
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let limit = 30_000;
+    writer.reserve_cache(limit, 8, &deadline)?;
+    let frozen = store.recover_memtables(None, &deadline, &memory)?;
+    let source = &frozen.memtables[&0];
+    let factory = local::TableFactory::bind(
+        fs,
+        writer.catalog(),
+        DATABASE,
+        0,
+        4096,
+        CompressionPolicy::None,
+    )?;
+    let flushes = (0..FLUSHES)
+        .map(|_| factory.flush(source, 3, &memory))
+        .collect::<MidgeResult<Vec<_>>>()?;
+    // An admitted flush stops at this budget and leaves the catalog alone.
+    let _pressure = edits.reserve(edits.limit() - edits.used(), "hold catalog admission")?;
+
+    // Act
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut begin = 4;
+            while begin + 2 <= limit {
+                append_one(worker.as_ref(), begin);
+                begin += 3;
+            }
+        });
+        flushes
+            .into_iter()
+            .map(|flush| writer.prepare_flush(*uuid::Uuid::new_v4().as_bytes(), flush, &deadline))
+            .collect::<Vec<_>>()
+    });
+
+    // Assert: only a write inside the flushed range may refuse the flush.
+    for result in results {
+        assert!(
+            matches!(result, Err(MidgeError::ResourceLimit(_))),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn should_refuse_a_cloud_flush_before_upload_when_the_sst_namespace_changes() -> MidgeResult<()> {
     use crate::selection::remote::{ControlStore, RemoteStores};
     use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};

@@ -143,7 +143,7 @@ fn should_withhold_extended_ids_when_the_control_reply_is_unresolved() {
     cloud.set_schedule(control_fault(Fate::Late));
 
     // Act
-    let attempt = writer.reserve_cache(32, 8, &deadline);
+    let attempt = writer.reserve_cache(32, 8, &outage());
     cloud.set_schedule(Schedule::Eager);
     let retry = writer.reserve_cache(32, 8, &deadline);
     let late = cloud.land_late_effects();
@@ -159,7 +159,7 @@ fn should_withhold_extended_ids_when_the_control_reply_is_unresolved() {
     // Assert
     assert!(matches!(attempt, Err(MidgeError::OutcomeUnknown(_))));
     assert!(matches!(retry, Err(MidgeError::Fenced(_))));
-    assert_eq!(late, 1);
+    assert!(late > 1);
     assert_eq!(remote.sequence_limit, 32);
     assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), original);
     assert_eq!(rows, [2]);

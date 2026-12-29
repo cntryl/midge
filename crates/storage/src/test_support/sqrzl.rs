@@ -264,12 +264,15 @@ pub fn signed_gcs_request(
 }
 
 pub fn ensure_sqrzl_azure_container(container: &str) -> Result<(), String> {
+    // SST V6 selects a table by its immutable object version. Azure enables
+    // versioning for a whole account, which Sqrzl models for each container.
+    let versioned = ("x-sqrzl-azure-versioning-enabled", "true");
     match signed_azure_request(
         "PUT",
         &format!("/{SQRZL_ACCESS_KEY}/{container}"),
         "restype=container",
         b"",
-        vec![],
+        vec![versioned],
     ) {
         Ok(_) => Ok(()),
         // Sqrzl reports an existing namespace as a generic 500. The strict

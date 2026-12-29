@@ -285,11 +285,12 @@ fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() ->
     let DrainedOwner {
         owner,
         worker,
-        checkpoint,
+        mut checkpoint,
     } = drained_owner(&store, deadline)?;
     drop(worker);
     let drained = store.read(&deadline)?;
     let before = cloud.image();
+    checkpoint.deadline = outage();
     cloud.set_schedule(control_fault(Fate::Late));
 
     // Act
@@ -303,7 +304,7 @@ fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() ->
     assert!(matches!(unresolved, Err(MidgeError::OutcomeUnknown(_))));
     assert!(matches!(competing, Err(MidgeError::LeaseHeld(_))));
     assert_eq!(after.objects, before.objects);
-    assert_eq!(landed, 1);
+    assert!(landed > 1);
     assert_eq!(
         store.pending_handoff([9; 16], &deadline)?.selected(),
         &drained

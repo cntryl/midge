@@ -640,6 +640,10 @@ impl Coordinator {
                 );
                 staged
             });
+        // An unresolved control change fences the writer. Otherwise nothing
+        // uncertain was submitted, and the same cut can be published later.
+        retryable_upload |=
+            self.writer.check().is_ok() && result.as_ref().err().is_some_and(super::is_temporary);
         self.retrying.store(retryable_upload, Ordering::Release);
         if retryable_upload {
             let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
