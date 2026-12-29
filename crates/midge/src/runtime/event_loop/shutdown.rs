@@ -1,4 +1,4 @@
-use super::{EventLoop, HandleOutcome};
+use super::{cloud_integration::sealing::CloudDrain, EventLoop, HandleOutcome};
 use crate::runtime::durability::{DurabilityWaiter, TestDurabilityWaiter};
 use crate::runtime::{CloudHandoff, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
@@ -96,7 +96,7 @@ impl EventLoop {
         }
         self.sync_current_wal()?;
         if self.actors.wal_actor.is_cloud_async() {
-            self.seal_current_cloud_segment_within(deadline)?;
+            self.seal_current_cloud_segment_within(deadline, CloudDrain::Handoff)?;
         }
         // Upload and publication completions can admit further housekeeping.
         // Leave the loop runnable until those admitted effects have settled.
@@ -216,7 +216,12 @@ impl EventLoop {
             match trace_shutdown_phase(
                 "final-cloud-wal-seal",
                 Some(&cloud_shutdown_deadline),
-                || self.seal_current_cloud_segment_within(&cloud_shutdown_deadline),
+                || {
+                    self.seal_current_cloud_segment_within(
+                        &cloud_shutdown_deadline,
+                        CloudDrain::Shutdown,
+                    )
+                },
             ) {
                 Ok(Some((segment_id, _max_sequence))) => {
                     tracing::info!(segment_id, "Published final CloudAsync segment on shutdown");
@@ -513,7 +518,7 @@ impl EventLoop {
                 && (self.pipeline.pending_cloud_seal.is_some()
                     || self.pipeline.selected_publication.is_some())
             {
-                self.drain_selected_cloud_within(deadline)?;
+                self.drain_selected_cloud_within(deadline, CloudDrain::Shutdown)?;
                 continue;
             }
             if self.actors.flush_actor.is_inflight() {

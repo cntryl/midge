@@ -42,6 +42,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   provider latency (#1515).
 - `Engine::restore_provider_backup` verifies a provider-restored copy and
   publishes new object-version bindings in a separate cloud namespace (#1503).
+- A failed WAL append reports `NoSpace` when the writer proves a durable
+  rollback (#1528).
+- An expired cloud handoff can return `Timeout` while the incumbent finishes
+  the WAL seal it still owns (#1529).
 
 ### Rollback
 

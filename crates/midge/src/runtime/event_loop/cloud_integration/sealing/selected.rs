@@ -1,6 +1,6 @@
 //! A private seal frees the next segment for writes. Its publication is an
 //! independent obligation and cannot install a second local position.
-use super::{CloudSealStage, CloudSealWaiter, EventLoop, PendingCloudSeal};
+use super::{CloudDrain, CloudSealStage, CloudSealWaiter, EventLoop, PendingCloudSeal};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::selection::remote::{CacheBarrier, PrivateSeal};
 use cntryl_midge_durability::wal::{publish::OwedSegment, traits::SelectedWalPrefix};
@@ -12,9 +12,16 @@ pub(in crate::runtime::event_loop) struct SelectedPublication {
     sealed: OwedSegment,
     next: SelectedWalPrefix,
     receipt: Receiver<MidgeResult<CacheBarrier>>,
+    seal_deadline: OperationDeadline,
     // A request for a newer sequence must wait for its own cut. Keeping
     // these waiters separate lets the old ack commit on a ready protocol.
     pub(super) following: Vec<CloudSealWaiter>,
+}
+
+fn awaiting_receipt<T>(deadline: OperationDeadline, receipt: &Receiver<T>) -> bool {
+    let mut select = Select::new();
+    select.recv(receipt);
+    !deadline.is_expired() && select.try_ready().is_err()
 }
 
 impl EventLoop {
@@ -134,6 +141,7 @@ impl EventLoop {
             },
             next: seal.next,
             receipt: seal.publication,
+            seal_deadline: pending.deadline,
             following: Vec::new(),
         });
         if let Err(error) = self.commit_rotated_cloud_seal(pending.ticket, rotation) {
@@ -227,6 +235,7 @@ impl EventLoop {
     pub(in crate::runtime::event_loop) fn drain_selected_cloud_within(
         &mut self,
         deadline: &OperationDeadline,
+        drain: CloudDrain,
     ) -> MidgeResult<()> {
         while self.pipeline.pending_cloud_seal.is_some()
             || self.pipeline.selected_publication.is_some()
@@ -240,6 +249,12 @@ impl EventLoop {
                 ));
             }
             if deadline.is_expired() {
+                if matches!(drain, CloudDrain::Handoff) && self.awaiting_live_cloud_receipt() {
+                    self.check_lease_health()?;
+                    return Err(MidgeError::Timeout(
+                        "handoff deadline expired while the runtime still owns the WAL seal".into(),
+                    ));
+                }
                 if self.state.wal.cloud_owner().is_some_and(
                     cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload,
                 ) {
@@ -269,5 +284,26 @@ impl EventLoop {
             }
         }
         self.pipeline.wal_transition.ensure_ready()
+    }
+
+    fn awaiting_live_cloud_receipt(&self) -> bool {
+        if self.pipeline.wal_transition.is_fenced() || self.actors.wal_actor.is_fenced() {
+            return false;
+        }
+        if let Some(pending) = &self.pipeline.pending_cloud_seal {
+            return !pending.failed
+                && match &pending.stage {
+                    Some(CloudSealStage::Selected(receipt)) => {
+                        awaiting_receipt(pending.deadline, receipt)
+                    }
+                    _ => false,
+                };
+        }
+        self.pipeline
+            .selected_publication
+            .as_ref()
+            .is_some_and(|publication| {
+                awaiting_receipt(publication.seal_deadline, &publication.receipt)
+            })
     }
 }

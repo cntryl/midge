@@ -30,6 +30,12 @@ enum CloudSealStage {
     Selected(selected::SealReceipt),
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::runtime::event_loop) enum CloudDrain {
+    Handoff,
+    Shutdown,
+}
+
 struct CloudSealWaiter {
     request_id: u64,
     sequence: u64,
@@ -286,7 +292,7 @@ impl EventLoop {
         &mut self,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
         let deadline = self.event_loop_cloud_deadline();
-        self.seal_current_cloud_segment_within(&deadline)
+        self.seal_current_cloud_segment_within(&deadline, CloudDrain::Shutdown)
     }
 
     /// Seal the open segment and wait for its publication. A submitted seal
@@ -294,8 +300,9 @@ impl EventLoop {
     pub(in crate::runtime::event_loop) fn seal_current_cloud_segment_within(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
+        drain: CloudDrain,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
-        let result = self.try_seal_current_cloud_segment(deadline);
+        let result = self.try_seal_current_cloud_segment(deadline, drain);
         if result.is_err() && self.pipeline.durability.cloud_seal_retry_needed() {
             self.pipeline.durability.defer_cloud_seal_retry();
         }
@@ -305,8 +312,9 @@ impl EventLoop {
     fn try_seal_current_cloud_segment(
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
+        drain: CloudDrain,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
-        self.drain_selected_cloud_within(deadline)?;
+        self.drain_selected_cloud_within(deadline, drain)?;
         let cut = (
             self.state.wal.open_segment(),
             self.actors.wal_actor.open_segment_max_sequence(),
@@ -314,7 +322,7 @@ impl EventLoop {
         if !self.start_cloud_seal_within(deadline)? {
             return Ok(None);
         }
-        self.drain_selected_cloud_within(deadline)?;
+        self.drain_selected_cloud_within(deadline, drain)?;
         Ok(Some(cut))
     }
 

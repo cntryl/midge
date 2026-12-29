@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::event_loop::cloud_integration::sealing::CloudDrain;
 use crate::runtime::transaction_spill::{TransactionMemoryPool, TransactionWriteSet};
 use crate::runtime::{ConflictPolicy, TestRuntimeMsg};
 use bytes::Bytes;
@@ -204,7 +205,7 @@ fn should_settle_strict_writes_when_idle_runtime_receives_wal_completions() -> M
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut event_loop = super::super::tests::create_test_local_event_loop()?;
     let db_path = event_loop.state.db_path.clone();
-    let append = HeldSync::at("midge::wal::before_writer_encode");
+    let append = HeldSync::at("midge::wal::before_append_receipt");
     let sync = HeldSync::at("midge::wal::before_physical_sync");
     let first = event_loop.routing.router.register(1, "held strict write");
     let second = event_loop.routing.router.register(2, "later strict write");
@@ -326,7 +327,7 @@ fn should_fence_expired_sync_until_late_receipt_releases_writer() -> MidgeResult
 fn should_settle_strict_write_when_writer_exits_without_receipt() -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     for (hook, stage) in [
-        ("midge::wal::before_writer_encode", "append"),
+        ("midge::wal::before_append_receipt", "append"),
         ("midge::wal::before_physical_sync", "sync"),
     ] {
         // Arrange
@@ -440,11 +441,11 @@ fn should_read_cold_sst_at_applied_cut_while_strict_fsync_is_held() -> MidgeResu
     let mut event_loop = super::super::tests::create_test_local_event_loop()?;
     event_loop.pipeline.inline_flush_worker = false;
     super::super::tests::publish_test_table(&mut event_loop, 0, 0, &[(b"key", b"value")]);
-    let initial_misses = event_loop
+    let initial_reads = event_loop
         .state
         .diagnostics
         .sst_metrics()
-        .reader_cache_misses();
+        .data_blocks_read();
     let held = HeldSync::at("midge::wal::before_physical_sync");
     let strict = event_loop.routing.router.register(94_010, "strict group");
     let begin = event_loop.routing.router.register(94_011, "cold SST read");
@@ -462,7 +463,7 @@ fn should_read_cold_sst_at_applied_cut_while_strict_fsync_is_held() -> MidgeResu
         &empty,
     );
     let (read_cut, snapshot) = begin_snapshot(&begin);
-    let seed_value = snapshot.get(b"key-0001", read_cut)?;
+    let seed_value = snapshot.get(b"key", read_cut)?;
     let strict_value = snapshot.get(b"strict-only", read_cut)?;
 
     // Assert: the cold SST read completed against the last applied cut while
@@ -475,8 +476,8 @@ fn should_read_cold_sst_at_applied_cut_while_strict_fsync_is_held() -> MidgeResu
             .state
             .diagnostics
             .sst_metrics()
-            .reader_cache_misses()
-            > initial_misses
+            .data_blocks_read()
+            > initial_reads
     );
     assert_eq!(event_loop.state.applied_sequence, read_cut);
     assert!(strict.try_recv().is_err());
@@ -488,9 +489,9 @@ fn should_read_cold_sst_at_applied_cut_while_strict_fsync_is_held() -> MidgeResu
 }
 
 #[test]
-fn should_preserve_ordered_visibility_when_writer_encoding_is_held() -> MidgeResult<()> {
+fn should_preserve_ordered_visibility_when_append_receipt_is_held() -> MidgeResult<()> {
     // Arrange
-    let held_stage = "midge::wal::before_writer_encode";
+    let held_stage = "midge::wal::before_append_receipt";
     // Act
     assert_ordered_progress_when_held(held_stage)?;
     // Assert: propagate the complete prefix-order fixture's assertions.
@@ -646,18 +647,14 @@ fn should_reject_direct_rotation_when_strict_group_owns_writer_root() -> MidgeRe
 }
 
 #[test]
-fn should_defer_direct_cloud_seal_until_pending_seal_completes() -> MidgeResult<()> {
+fn should_preserve_pending_cloud_seal_when_a_direct_seal_deadline_expires() -> MidgeResult<()> {
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut event_loop = super::super::tests::create_test_cloud_event_loop()?;
-    let mut cloud_write = write(97_802, &[b"cloud-rotation-barrier"], false);
-    if let RuntimeMsg::ApplyTransaction {
-        durability_policy, ..
-    } = &mut cloud_write
-    {
-        *durability_policy = Some(cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync);
-    }
-    event_loop.process_one(cloud_write, &crossbeam::channel::never());
+    event_loop.process_one(
+        cloud_write(97_802, b"cloud-rotation-barrier"),
+        &crossbeam::channel::never(),
+    );
     let sequence = event_loop.state.sequence;
     let held = HeldSync::at("midge::wal::before_physical_sync");
     let segment = event_loop.state.wal.open_segment();
@@ -667,16 +664,15 @@ fn should_defer_direct_cloud_seal_until_pending_seal_completes() -> MidgeResult<
     wait_for_hold(&mut event_loop, &held);
     assert!(event_loop.pipeline.pending_cloud_seal.is_some());
 
-    // Act: a direct cloud seal must defer before rotating the segment owned by
-    // the pending CloudAsync seal's writer root.
-    let rotation = event_loop.seal_current_cloud_segment();
+    // Act: a direct seal waits on the existing owner with its own deadline.
+    let direct =
+        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_millis(50));
+    let rotation = event_loop.seal_current_cloud_segment_within(&direct, CloudDrain::Shutdown);
 
     // Assert: preserve the current segment and its retry obligation.
+    assert!(direct.is_expired());
     assert!(
-        matches!(
-            rotation,
-            Err(cntryl_midge_core::common::MidgeError::WriteStall(_))
-        ),
+        matches!(rotation, Err(MidgeError::OutcomeUnknown(_))),
         "unexpected cloud rotation result while an async seal is in flight: {rotation:?}"
     );
     assert_eq!(event_loop.state.wal.open_segment(), segment);
@@ -708,6 +704,7 @@ fn should_defer_direct_cloud_seal_until_pending_seal_completes() -> MidgeResult<
     // further segment to seal.
     assert_eq!(retried, None);
     assert_eq!(event_loop.state.wal.open_segment(), segment + 1);
+    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), sequence);
     assert!(!event_loop.pipeline.wal_transition.is_fenced());
     assert!(!event_loop.state.persistence_anomaly_detected());
     Ok(())
@@ -716,16 +713,20 @@ fn should_defer_direct_cloud_seal_until_pending_seal_completes() -> MidgeResult<
 /// A cloud event loop with one unsealed `CloudAsync` commit, and its sequence.
 fn cloud_loop_with_one_commit() -> MidgeResult<(EventLoop, u64)> {
     let mut event_loop = super::super::tests::create_test_cloud_event_loop()?;
-    let mut commit = write(97_820, &[b"sealed"], false);
+    event_loop.process_one(cloud_write(97_820, b"sealed"), &crossbeam::channel::never());
+    let sequence = event_loop.state.sequence;
+    Ok((event_loop, sequence))
+}
+
+fn cloud_write(request_id: u64, key: &'static [u8]) -> RuntimeMsg {
+    let mut commit = write(request_id, &[key], false);
     if let RuntimeMsg::ApplyTransaction {
         durability_policy, ..
     } = &mut commit
     {
         *durability_policy = Some(cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync);
     }
-    event_loop.process_one(commit, &crossbeam::channel::never());
-    let sequence = event_loop.state.sequence;
-    Ok((event_loop, sequence))
+    commit
 }
 
 /// Start a seal for a caller that waits `budget`, and return its deadline.
@@ -875,48 +876,47 @@ fn should_queue_a_commit_when_expired_waits_fill_the_queue() -> MidgeResult<()> 
 
 #[test]
 fn should_keep_the_incumbent_writable_when_a_handoff_expires_during_the_seal() -> MidgeResult<()> {
-    // Arrange: the drain's first sync, which seals the open segment, outlasts
-    // the handoff.
-    const HANDOFF: Duration = Duration::from_millis(200);
+    // Arrange: hold the seal's physical sync until after the handoff deadline.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let (mut event_loop, _) = cloud_loop_with_one_commit()?;
+    let (mut event_loop, sequence) = cloud_loop_with_one_commit()?;
     let segment = event_loop.state.wal.open_segment();
-    let syncs = Arc::new(AtomicUsize::new(0));
-    let entered = Arc::clone(&syncs);
-    fail::cfg_callback("midge::wal::before_physical_sync", move || {
-        if entered.fetch_add(1, Ordering::SeqCst) == 0 {
-            std::thread::sleep(HANDOFF);
-        }
-    })
-    .expect("hold the seal's sync");
+    let held = HeldSync::at("midge::wal::before_physical_sync");
 
-    // Act: an attempt too slow to reach the seal has changed nothing.
-    let give_up = Instant::now() + Duration::from_secs(30);
-    let settled = loop {
-        assert!(Instant::now() < give_up, "no drain reached the seal's sync");
-        syncs.store(0, Ordering::SeqCst);
-        let handoff = cntryl_midge_core::common::OperationDeadline::from_budget(HANDOFF);
-        let settled = event_loop.settle_writer_handoff(&handoff);
-        if syncs.load(Ordering::SeqCst) > 0 {
-            break settled;
-        }
-    };
-    fail::remove("midge::wal::before_physical_sync");
-
-    let retried = event_loop.seal_current_cloud_segment();
+    // Act
+    let handoff = cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(1));
+    let settled = event_loop.settle_writer_handoff(&handoff);
+    held.reached.try_recv().expect("handoff reached the seal");
 
     // Assert: the handoff fails, and the incumbent keeps its writer.
     assert!(
-        matches!(
-            settled,
-            Err(cntryl_midge_core::common::MidgeError::Timeout(_))
-        ),
+        matches!(settled, Err(MidgeError::Timeout(_))),
         "{settled:?}"
     );
+    assert!(event_loop.pipeline.pending_cloud_seal.is_some());
+    assert_eq!(event_loop.state.wal.open_segment(), segment);
     assert!(!event_loop.pipeline.wal_transition.is_fenced());
-    assert!(
-        matches!(retried, Ok(Some((sealed, _))) if sealed == segment),
-        "{retried:?}"
+
+    held.release.send(()).expect("finish the incumbent's seal");
+    assert_eq!(event_loop.seal_current_cloud_segment()?, None);
+    assert_eq!(event_loop.state.wal.open_segment(), segment + 1);
+    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), sequence);
+
+    let later = event_loop
+        .routing
+        .router
+        .register(97_819, "incumbent write");
+    event_loop.process_one(
+        cloud_write(97_819, b"after-handoff"),
+        &crossbeam::channel::never(),
+    );
+    let later_cut = applied_cut(&mut event_loop, &later);
+    assert!(later_cut > sequence);
+    let snapshot = event_loop
+        .create_read_snapshot(0)
+        .expect("incumbent snapshot");
+    assert_eq!(
+        snapshot.get(b"after-handoff", later_cut)?,
+        Some(b"value".to_vec())
     );
     Ok(())
 }
@@ -1066,7 +1066,7 @@ fn assert_ordered_progress_when_held(hook: &'static str) -> MidgeResult<()> {
     let empty = crossbeam::channel::never();
     let previous_segment = event_loop.state.wal.open_segment();
 
-    // Act: only physical fsync is paused. A fresh transaction and control
+    // Act: one WAL stage is paused. A fresh transaction and control
     // request must complete while the later write and rotation stay queued.
     event_loop.process_one(write(94_000, &[b"first", b"second"], true), &empty);
     wait_for_hold(&mut event_loop, &held);
