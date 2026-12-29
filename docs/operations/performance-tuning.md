@@ -97,25 +97,14 @@ cancellation handle from `cancellation_handle` can cancel the writer or reader
 and waits for current scratch I/O to return. Scratch runs share the engine's
 local spill allowance and are removed at exhaustion, on drop, or on cancellation.
 
-### Metadata size in cloud storage
+### Metadata size
 
-A cloud-backed engine uploads its metadata with every flush and compaction, and
-reserves memory for the raw capture first: four times the encoded bytes plus a
-small fixed allowance. A borrowed shape preflight then measures the real typed
-manifest and intent workspace before decoding, and a cloud-chain publication
-charges the exact changed payload separately. FORMAT 9 and FORMAT 10 use
-their native shapes, so the limit is not a fixed wire-byte multiple.
-
-Flush metadata uses the independently reserved flush allowance so retained
-memtable bytes cannot deadlock the metadata mirror that releases them. Other
-maintenance, including compaction at startup, uses the compaction pool, which is
-20 percent of the memory budget and at most 256 MiB. The selected closure is
-still limited to 64 MiB, but the exact typed workspace can be the tighter bound.
+Every flush, compaction and family change writes a new manifest and intent
+object. Together with the WAL history they are limited to 64 MiB, and preparing
+them uses at most 64 MiB of memory.
 
 One SST takes about 300 bytes with 24-byte keys and 4.3 KiB with 1 KiB keys,
-because its first and last key are part of the metadata. Long-key SST counts,
-intent history and FORMAT 10 segment shapes can therefore have different limits
-at the same encoded byte count.
+because its first and last key are part of the metadata.
 
 The engine logs a warning when a publication needs more than half of the pool.
 Act on it: above the limit every flush and compaction fails with

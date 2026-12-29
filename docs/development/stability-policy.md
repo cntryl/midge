@@ -2,9 +2,8 @@
 
 ## Current Status
 
-The Midge 0.6 line supports an explicit, opt-in migration from FORMAT 9
-to FORMAT 10. It is usable for evaluation and targeted deployments under
-the pre-1.0 compatibility policy below.
+Midge is usable for evaluation and targeted deployments under the pre-1.0
+compatibility policy below. New databases use FORMAT 11 with SST V6.
 
 ## What Pre-1.0 Means
 
@@ -13,12 +12,9 @@ the pre-1.0 compatibility policy below.
 - Public docs should describe guarantees only where there is matching implementation and test coverage.
 - The crate is pre-1.0; this policy describes the current 0.x compatibility boundary.
 
-FORMAT 10 changes metadata authority, not the SST layout: it keeps SST V5 and
-is selected only by calling `Engine::upgrade_format_9`. Existing FORMAT 9
-databases and new databases do not migrate automatically. Database formats 1
-through 8 remain unsupported, and v0.5.3 cannot open FORMAT 10. The explicit
-upgrade, compatibility gate, and rollback boundary are documented in the
-[migration guide](../operations/migration-guide.md) and
+Midge opens FORMAT 11 only. It refuses every other format without changing the
+database, and has no in-place upgrade or binary rollback. See the
+[migration guide](../operations/migration-guide.md) and the
 [format compatibility policy](format-compatibility.md).
 
 ## What Is Expected To Stay Stable

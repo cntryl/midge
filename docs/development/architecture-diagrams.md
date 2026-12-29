@@ -9,13 +9,13 @@ flowchart TB
     API["Public API<br/>Engine, Transaction, OpenOptions"]
     Engine["engine<br/>facade, startup/recovery, ingest"]
     Runtime["runtime<br/>protocol, lifecycle, event loop, state, snapshots"]
-    HybridRuntime["runtime::hybrid_persistence<br/>WAL/SST proof and prune policy"]
+    Selection["durability::selection<br/>root, catalog, WAL history, recovery"]
     Actors["runtime::actors<br/>WAL, flush, compaction, manifest, GC, cloud, eviction"]
     Memtable["memtable<br/>ordered in-memory state"]
     WAL["wal<br/>frames, segments, recovery, actor slices"]
     SST["sst<br/>readers, writers, bloom, cache, trie, reader I/O slices"]
-    Metadata["metadata<br/>manifest, journal, format marker"]
-    Storage["storage<br/>filesystem, hybrid queues/proofs/uploads, cloud, providers"]
+    Metadata["metadata<br/>manifest and intent types"]
+    Storage["storage<br/>filesystem, local budgets, cloud, providers"]
     IO["io<br/>real and mock filesystem abstraction"]
     Compaction["compaction<br/>planning, merge, execution"]
     Lease["lease<br/>single-writer fencing"]
@@ -27,11 +27,11 @@ flowchart TB
     Engine --> Runtime
     Engine --> Lease
     Runtime --> Actors
-    Runtime --> HybridRuntime
-    HybridRuntime --> WAL
-    HybridRuntime --> SST
-    HybridRuntime --> Metadata
-    HybridRuntime --> Storage
+    Runtime --> Selection
+    Selection --> WAL
+    Selection --> SST
+    Selection --> Metadata
+    Selection --> Storage
     Runtime --> Memtable
     Runtime --> WAL
     Runtime --> SST
@@ -93,7 +93,7 @@ flowchart LR
     Workers --> Loop
 ```
 
-Actor-local mutable state must remain transient and rebuildable. Authoritative recovered state belongs in `RuntimeState`, the manifest, WAL, SSTs, and the publication intent log.
+Actor-local mutable state must remain transient and rebuildable. Authoritative recovered state belongs in `RuntimeState`, the files that the root names.
 
 ## Write Path
 
@@ -213,70 +213,46 @@ flowchart LR
 
 ## Recovery Sequence
 
-Startup rebuilds trusted state in an order that keeps the manifest as the authority boundary and WAL as the durable prefix for unpublished writes: load the manifest and intent log, replay WAL, then replay publication intents.
+Startup restores the exact state that the root names, or it fails.
 
 ```mermaid
 flowchart TB
     Open["Engine::open"]
-    Lease["Acquire primary lease"]
-    Format["Validate format marker"]
-    Manifest["Load manifest and journal"]
-    Intent["Load publication intent log"]
-    WalReplay["Replay WAL durable prefix"]
-    PublishReplay["Replay flush/compaction intents"]
-    Health["Classify health and recovery metrics"]
+    Claim["Check NAMESPACE and FORMAT"]
+    Root["Read ROOT"]
+    Objects["Check manifest, intents and WAL history"]
+    Replay["Replay selected WAL above each flush frontier"]
+    Lease["Take the lease and recheck ROOT"]
+    Intents["Complete verified intents"]
+    Reserve["Reserve new sequence and segment IDs"]
     Runtime["Start runtime event loop"]
 
-    Open --> Lease
-    Lease --> Format
-    Format --> Manifest
-    Manifest --> Intent
-    Intent --> WalReplay
-    WalReplay --> PublishReplay
-    PublishReplay --> Health
-    Health --> Runtime
+    Open --> Claim --> Root --> Objects --> Replay --> Lease
+    Lease --> Intents --> Reserve --> Runtime
 ```
 
-## Hybrid Cloud Mode
-
-The runtime owns format interpretation and publication/prune policy. Hybrid storage sees only explicit object keys, bytes, provider identities, bounded queues, and conditional operations.
+## Cloud Publication
 
 ```mermaid
 flowchart TB
-    Runtime["Runtime"]
-    Proofs["runtime::hybrid_persistence<br/>format validation and coverage"]
-    WalActor["WalActor"]
-    Hybrid["HybridStorage<br/>raw bounded object I/O"]
-    LocalWal["Local WAL segment"]
-    CloudWal["Cloud object<br/>wal/{segment}.wal"]
-    CloudAck["StorageEvent::CloudAck<br/>upload + exact readback"]
-    Catalog["Runtime catalog publication<br/>lease validation"]
-    CloudFail["StorageEvent::CloudFail"]
+    Runtime["Runtime event loop"]
+    Cache["Private WAL in the local cache"]
+    Upload["Upload worker"]
+    Tables["Flush and compaction workers"]
+    Writer["Selection writer<br/>lease and publication"]
+    Objects["Immutable objects<br/>wal/, sst/, MANIFEST-, INTENTS-, HISTORY-, roots/"]
+    Control["Control object<br/>lease and selected root"]
+    Reclaim["Reclamation thread"]
 
-    FlushActor["FlushActor"]
-    LocalSst["Local SST cache"]
-    CloudSst["Cloud object<br/>sst/{name}"]
-    Backpressure["BackpressureOn/Off"]
-
-    Runtime --> WalActor
-    WalActor --> LocalWal
-    WalActor --> Proofs
-    Proofs --> Hybrid
-    Hybrid --> CloudWal
-    CloudWal --> CloudAck
-    CloudWal --> CloudFail
-    CloudAck --> Proofs
-    Proofs --> Catalog
-    Catalog --> Runtime
-    CloudFail --> Runtime
-
-    Runtime --> FlushActor
-    FlushActor --> LocalSst
-    LocalSst --> Proofs
-    Proofs --> Hybrid
-    Hybrid --> CloudSst
-    Hybrid --> Backpressure
-    Backpressure --> Runtime
+    Runtime --> Cache --> Upload --> Objects
+    Runtime --> Tables --> Objects
+    Upload --> Writer
+    Tables --> Writer
+    Writer --> Objects
+    Writer -- conditional replace --> Control
+    Control -- confirmed --> Runtime
+    Writer -- replaced objects --> Reclaim
+    Reclaim -- delete exact version --> Objects
 ```
 
 ## Cloud WAL Durability State
@@ -285,19 +261,15 @@ flowchart TB
 stateDiagram-v2
     [*] --> LocalAppend: transaction append
     LocalAppend --> Visible: apply to memtable
-    Visible --> Sealed: rotate WAL segment
-    Sealed --> PendingUpload: enqueue_wal_segment
-    PendingUpload --> InProgress: process_uploads
-    InProgress --> UploadedOrphan: immutable upload and exact byte readback
-    UploadedOrphan --> CatalogPublished: every earlier segment uploaded, runtime publishes the contiguous run under lease
-    CatalogPublished --> CloudDurable: durable frontier advances
-    InProgress --> Retry: upload failure, retried with capped backoff
-    Retry --> InProgress
-    InProgress --> Failed: remote object holds other bytes, or writer fenced
+    Visible --> Sealed: seal WAL segment
+    Sealed --> Uploaded: immutable upload and verification
+    Uploaded --> Selected: control object names it, in segment order
+    Selected --> CloudDurable: durable frontier advances
     CloudDurable --> Acked: complete waiting commit
-    Failed --> FailedEvent: CloudFail
+    Sealed --> Sealed: temporary failure, retried with backoff
+    Uploaded --> Fenced: another writer owns the control object
     Acked --> [*]
-    FailedEvent --> [*]
+    Fenced --> [*]
 ```
 
 ## Source Reading Map
@@ -309,9 +281,9 @@ flowchart LR
     RuntimeMod["src/runtime/mod.rs"]
     EventLoop["src/runtime/event_loop/"]
     ActorsDir["src/runtime/actors/"]
-    WalRecovery["src/wal/recovery.rs"]
-    Manifest["src/metadata/manifest.rs"]
-    StorageMod["src/storage/mod.rs"]
+    WalRecovery["crates/durability/src/selection/"]
+    Manifest["crates/durability/src/selection/catalog.rs"]
+    StorageMod["crates/storage/src/"]
     Tests["tests/"]
 
     Start --> EngineMod

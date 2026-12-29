@@ -1,17 +1,47 @@
 # Migration guide
 
-Midge is a 0.x crate. Releases through `0.5.3` write database FORMAT 9,
-require SST V5, and use cloud WAL publication catalog v3. Release `0.6.0`
-continues to open FORMAT 9 and adds an explicit migration to FORMAT 10 metadata;
-new databases still start at FORMAT 9. Database formats 1 through 8 are
-rejected without migration. Treat upgrades as application migrations: read the
-release notes, inspect
-[format compatibility](../development/format-compatibility.md), run
-compatibility and recovery tests, and keep a verified application-level
-backup before changing binaries. Use the applicable release transition below
-before upgrading an existing database.
+Midge is a 0.x crate. The next release creates and opens database FORMAT 11 with
+SST V6 only. Releases through `0.11.10` write FORMAT 9 or 10 with SST V5, and no
+release converts one to the other. Treat an upgrade as an application migration:
+read the release notes and
+[format compatibility](../development/format-compatibility.md), and keep a
+verified application-level backup before changing binaries.
 
 ## Unreleased development changes
+
+### Move data to FORMAT 11
+
+There is no in-place upgrade. A FORMAT 11 binary refuses an older database with
+`CompatibilityError` and does not change it. An older binary cannot open a
+FORMAT 11 database.
+
+1. Stop application writes and the old engine. Keep the old binary, the old
+   database or cloud prefix, and a verified backup.
+2. With the old binary, read each column family through the public API and write
+   the keys and values to a neutral file. A scan does not return expiration
+   times, so also export what the application needs to set them again.
+3. With the new binary, open a new, empty directory. For cloud storage, use a
+   new, empty prefix and a new cache directory. S3-compatible and Azure table
+   storage needs [object versioning](cloud-setup.md#object-versioning-and-lifecycle-rules).
+4. Import the data, flush every family, and shut down. Run
+   `midge verify --json <db-path>` on a local database.
+5. Reopen, compare the data with the export, and then move traffic.
+
+To roll back, start the old binary on the old database. It does not have writes
+made after the export, so the application must replay them. Delete the old data
+only when you no longer need a rollback.
+
+### API and behavior changes
+
+- `Engine::upgrade_format_9` is removed.
+- A writable engine always uses strict recovery. The salvage recovery policy is
+  removed. Use the read-only
+  [`midge salvage`](../user-guides/verification.md#read-only-format-11-salvage).
+- Backup artifacts have version 2. Restore an older artifact with the release
+  that wrote it.
+- Cloud lifecycle rules must cover the new
+  [object keys](../development/format-compatibility.md#cloud-objects). Expire
+  only noncurrent versions.
 
 `cloud_async()` now waits for local WAL fsync and a durable recovery boundary.
 Allow for cache sync latency and use `cloud_strict()` for remote confirmation.

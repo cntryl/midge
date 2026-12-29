@@ -9,6 +9,37 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Midge creates and opens database FORMAT 11 with SST V6 only.
+  Databases, caches and backups of earlier formats are refused with
+  `CompatibilityError` and are not changed. Export and import the data as the
+  [migration guide](docs/operations/migration-guide.md) describes (#1457).
+- **Breaking:** Azure and S3-compatible table storage must have object
+  versioning enabled before the first open.
+- One atomically replaced root now names the exact manifest, intents, WAL and
+  writer. Recovery restores that state or refuses to open.
+- `cloud_async()` waits for the local WAL sync and a durable recovery boundary.
+- `background_write_bytes_per_second` applies to local flushes and to
+  compaction. Cloud flushes are not paced.
+
+### Removed
+
+- **Breaking:** `Engine::upgrade_format_9`, the writable salvage recovery policy
+  and `OpenOptionsBuilder::amortized_sync_floor`.
+
+### Fixed
+
+- Replaced roots, manifests, intents and WAL history pages are deleted, so
+  storage use follows the data and not the number of commits (#1514).
+- Cloud reclamation runs on its own thread and makes progress with ordinary
+  provider latency (#1515).
+
+### Rollback
+
+- Rollback needs the original database and its binary. An earlier release cannot
+  open a FORMAT 11 database.
+
 ## [0.11.10] - 2026-12-27
 
 ### Changed

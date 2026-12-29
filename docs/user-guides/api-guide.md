@@ -53,7 +53,7 @@ options before opening. Public builder controls include `goal`,
 ## Entry size admission
 
 `Transaction::put`, `insert`, and point `delete` reject entries whose full key,
-value, and SST V5 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
+value, and SST V6 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
 before adding the operation to the transaction or spilling it to disk. A rejected
 operation leaves previously staged operations intact. The check uses the full key
 because any entry can start a block after flush or compaction.

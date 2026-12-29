@@ -458,7 +458,7 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 
 Writable startup uses strict recovery and exposes no salvage policy setter.
 
-- open fails on untrustworthy manifest, intent-log, or WAL state
+- open fails on an untrustworthy root, manifest, intent or WAL object
 - open fails when a local database that was used before has lost its WAL; see
   [The WAL is lost](troubleshooting.md#the-wal-is-lost)
 - corruption and compatibility failures are treated as hard-stop conditions
