@@ -170,6 +170,16 @@ pub(in crate::selection) fn extend(
     check_extent(io, candidate)
 }
 
+/// The newest sealed link, without reading any segment body.
+pub(in crate::selection) fn tip(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<Option<Link>> {
+    let pages = load_pages(root, |reference| read_page(io, root, reference))?;
+    Ok(pages
+        .last()
+        .and_then(|page| page.entries.last())
+        .map(|entry| entry.link)
+        .or_else(|| super::anchor(root)))
+}
+
 pub(in crate::selection) fn check_extent(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<()> {
     load_pages(root, |reference| read_page(io, root, reference)).map(drop)
 }

@@ -185,27 +185,35 @@ impl Retirement {
 
 impl Writer {
     pub(super) fn stage_wal_retirement(
-        &self,
-        io: &super::BlockingCloud<'_>,
+        &mut self,
         candidate: &mut super::Root,
         catalog: &Catalog,
+        deadline: &OperationDeadline,
     ) -> MidgeResult<Option<WalBatch>> {
+        let store = self.store.clone();
+        let mut covered = Vec::new();
+        let advanced = self.while_renewing(|| {
+            let io = store.io(deadline).wal;
+            super::history::retire(&io, candidate, catalog, |prefix, metadata| {
+                covered.push((prefix, metadata.clone()));
+                Ok(())
+            })
+        })?;
         let mut batch = Vec::new();
-        let advanced = super::history::retire(io, candidate, catalog, |prefix, metadata| {
+        for (prefix, metadata) in covered {
             // A predecessor may still have readers for its own segments.
             if prefix.segment > self.segment_floor {
                 if let Some(proof) = self.retirement.prepare(
                     self.selected.generation,
                     Tier::Wal,
                     super::history::key(prefix),
-                    metadata.clone(),
+                    metadata,
                     prefix.digest,
                 )? {
                     batch.push(proof);
                 }
             }
-            Ok(())
-        })?;
+        }
         Ok(advanced.then_some(WalBatch(batch)))
     }
 

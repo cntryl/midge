@@ -60,7 +60,7 @@ impl Writer {
             stores: self.store.stores.clone(),
             namespace: self.current.namespace,
             root: root.clone(),
-            catalog: self.catalog.clone(),
+            catalog: Catalog::clone(&self.catalog),
             writer_epoch: self.current.epoch,
             read_cache: self.read_cache.clone(),
             read_observer: self.read_observer.clone(),

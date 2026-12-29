@@ -216,7 +216,7 @@ pub struct Writer {
     current: Control,
     version: ObjectMetadata,
     selected: Root,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     retirement: retirement::Retirement,
     owned_catalog: Option<[ObjectMetadata; 2]>,
     recovered_intents: usize,
@@ -629,7 +629,7 @@ impl ControlStore {
                 0
             },
             selected: snapshot.root,
-            catalog: snapshot.catalog,
+            catalog: Arc::new(snapshot.catalog),
             valid_until,
             fenced: false,
         };
@@ -687,7 +687,8 @@ impl Writer {
                     catalog.prune_retired(&prunable);
                     edit(catalog)
                 })?;
-        let io = self.store.io(deadline);
+        let store = self.store.clone();
+        let io = store.io(deadline);
         // This thread also renews the lease, so its provider work must not grow
         // with the inventory. A table the current catalog selects was checked
         // when it entered, and its recorded generation is immutable.
@@ -707,7 +708,7 @@ impl Writer {
             .stage_cloud_edit(&io.control, &self.catalog, &mut candidate)
             .map_err(super::objects::unselected_error)?;
         let retired = if retire_covered && candidate.wal.is_some() {
-            self.stage_wal_retirement(&io.wal, &mut candidate, &catalog)?
+            self.stage_wal_retirement(&mut candidate, &catalog, deadline)?
         } else {
             None
         };
@@ -727,7 +728,7 @@ impl Writer {
         }
         self.retirement
             .defer_tables(previous_generation, &mut catalog, &self.store.stores.sst);
-        self.catalog = catalog;
+        self.catalog = Arc::new(catalog);
         Ok(value)
     }
 

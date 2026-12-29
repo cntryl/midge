@@ -123,7 +123,11 @@ impl Writer {
         let fs = cache.fs.as_ref();
         let root = local::read(fs, self.selected.database)?;
         let io = self.store.io(deadline);
-        validate_cache(&io, &root, &self.selected)?;
+        // Every segment body was proven when this writer selected it.
+        let base = cache_base(&io, &root, &self.selected, None)?;
+        if history::tip(&io.wal, &base)? != crate::selection::history::anchor(&root) {
+            return Err(invalid("cache anchor disagrees with the selected ancestor"));
+        }
         let mut pending = None;
         crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, row| {
             if txn.family == family && txn.begin <= through {
@@ -339,6 +343,22 @@ fn validate_claim(
     lease: Option<&LeaderRecord>,
     max_frame_bytes: usize,
 ) -> MidgeResult<()> {
+    let base = cache_base(io, cache, remote, lease)?;
+    let catalog = Catalog::read_cloud(&io.control, &io.sst, &base)?;
+    let tip = history::verify_bounded(&io.wal, &base, &catalog, max_frame_bytes, |_, _, _| Ok(()))?;
+    if tip != crate::selection::history::anchor(cache) {
+        return Err(invalid("cache anchor disagrees with the selected ancestor"));
+    }
+    Ok(())
+}
+
+/// The remote selection that this cache last extended.
+fn cache_base(
+    io: &StoreIo<'_>,
+    cache: &Root,
+    remote: &Root,
+    lease: Option<&LeaderRecord>,
+) -> MidgeResult<Root> {
     let base = ancestor(
         &io.control,
         remote,
@@ -354,12 +374,7 @@ fn validate_claim(
     {
         return Err(invalid("cache reservation disagrees with its ancestor"));
     }
-    let catalog = Catalog::read_cloud(&io.control, &io.sst, &base)?;
-    let tip = history::verify_bounded(&io.wal, &base, &catalog, max_frame_bytes, |_, _, _| Ok(()))?;
-    if tip != crate::selection::history::anchor(cache) {
-        return Err(invalid("cache anchor disagrees with the selected ancestor"));
-    }
-    Ok(())
+    Ok(base)
 }
 
 impl ControlStore {

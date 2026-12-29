@@ -9,6 +9,7 @@ use super::{
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
+use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
@@ -663,6 +664,28 @@ impl Writer {
             self.reserve_cache(self.selected.sequence_limit, next, deadline)?;
         }
         self.seal_cache(deadline)
+    }
+
+    /// Read retained history on a scoped worker, because this thread also
+    /// renews the lease and such work grows with the history. The selection
+    /// cannot change meanwhile: only this writer edits it, and it waits here.
+    pub(super) fn while_renewing<T: Send>(
+        &mut self,
+        work: impl FnOnce() -> MidgeResult<T> + Send,
+    ) -> MidgeResult<T> {
+        let (reply, receipt) = bounded(1);
+        thread::scope(|scope| {
+            let worker = thread::Builder::new()
+                .name("midge-cloud-proof".into())
+                .spawn_scoped(scope, move || {
+                    let _ = reply.send(work());
+                })
+                .map_err(MidgeError::Io)?;
+            let result = self.receive_until(&receipt, DEFAULT_STORAGE_IO_TIMEOUT, None);
+            // A panic has already failed the receipt.
+            let _ = worker.join();
+            result?.ok_or_else(stopped)?
+        })
     }
 
     // Apply the same heartbeat policy while idle and while a body is in flight.

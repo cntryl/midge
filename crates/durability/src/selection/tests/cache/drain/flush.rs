@@ -193,3 +193,65 @@ fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -
     assert_eq!(flush.used(), 0);
     Ok(())
 }
+
+/// The control worker also renews the lease. A flush proves its rows against
+/// every retained WAL segment, which can take longer than one grant.
+#[test]
+fn should_keep_the_lease_when_a_flush_reads_more_wal_than_one_ttl_allows() -> MidgeResult<()> {
+    use crate::selection::remote::ControlStore;
+    use cntryl_midge_core::common::SystemClock;
+    use cntryl_midge_storage::cloud::CloudStorage;
+    const TTL: Duration = Duration::from_secs(2);
+    const SEGMENTS: u64 = 4;
+
+    // Arrange
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let shared = CloudStorage::new(Arc::new(cloud.process()), "db".into());
+    let store = ControlStore::new(
+        Arc::new(shared),
+        DATABASE,
+        Arc::new(SystemClock),
+        TTL,
+        Duration::ZERO,
+    )?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let append = |segment: u64| -> MidgeResult<()> {
+        append_one(worker.as_ref(), 1 + 3 * segment);
+        let sealed = owner.seal(None)?.recv_timeout(TTL).unwrap()?;
+        sealed.publication.recv_timeout(TTL).unwrap().map(drop)
+    };
+    (0..SEGMENTS).try_for_each(append)?;
+    let frozen = store.recover_memtables(None, &deadline, &memory)?;
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: frozen.through,
+        memtable: frozen.memtables[&0].clone(),
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    cloud.delay_requests("db/wal/", Duration::from_millis(250));
+    let started = std::time::Instant::now();
+
+    // Act
+    let flushed = owner.flush_handle().publish(task, &memory, &deadline);
+    let elapsed = started.elapsed();
+    cloud.delay_requests("db/wal/", Duration::ZERO);
+
+    // Assert
+    let (selected, _) = flushed?;
+    assert!(elapsed > TTL, "control: the reads outlast the lease");
+    assert_eq!(selected.catalog().family_frontier(0)?, frozen.through);
+    append(SEGMENTS)?;
+    drop(worker);
+    owner.release(&deadline)
+}

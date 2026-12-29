@@ -41,20 +41,24 @@ impl Writer {
         }
         // Rows retain their original WAL sequence across a repeated key,
         // a tombstone and a later write to that same key.
+        let (store, root, catalog) = (
+            self.store.clone(),
+            self.selected.clone(),
+            self.catalog.clone(),
+        );
         let covered = |txn, row: &crate::wal::encoding::TxnBatchRecord| {
             let slot = parts.partition_point(|part| part.max_sequence() < row.seq);
-            parts[slot.min(parts.len() - 1)].check(&self.catalog, txn, row)
+            parts[slot.min(parts.len() - 1)].check(&catalog, txn, row)
         };
-        let io = self.store.io(deadline);
-        history::walk(&io.wal, &self.selected, &self.catalog, |txn, row| {
-            covered(txn, &row)
+        self.while_renewing(|| {
+            let io = store.io(deadline);
+            history::walk(&io.wal, &root, &catalog, |txn, row| covered(txn, &row))
         })?;
         let cache = self.cache.clone();
         let pin = cache
             .as_ref()
             .map(|cache| self.pin_private_family(cache, family, through, deadline, covered))
             .transpose()?;
-        let store = self.store.clone();
         self.edit_catalog(id, deadline, |catalog| {
             let mut outputs = Vec::with_capacity(parts.len());
             for mut part in parts {
@@ -110,10 +114,11 @@ impl Writer {
         deadline: &OperationDeadline,
     ) -> MidgeResult<u64> {
         let mut candidate = self.proposal(publication)?;
-        let io = self.store.io(deadline);
+        let store = self.store.clone();
+        let io = store.io(deadline);
         let catalog = Catalog::read_cloud(&io.control, &io.sst, &self.selected)?;
         self.check_staging(deadline)?;
-        if let Some(wal) = self.stage_wal_retirement(&io.wal, &mut candidate, &catalog)? {
+        if let Some(wal) = self.stage_wal_retirement(&mut candidate, &catalog, deadline)? {
             self.publish_verified(candidate, deadline)?;
             self.retirement.defer_wal(wal);
         }

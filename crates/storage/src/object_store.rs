@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 #[cfg(test)]
 #[path = "object_store_tests.rs"]
@@ -545,6 +546,8 @@ struct StoreState {
     /// Late effects not yet landed, in arrival order.
     late: Vec<(RequestId, Effect)>,
     trace: Vec<(RequestId, Fate)>,
+    /// How long each request under a key prefix takes to answer.
+    slow: Option<(String, Duration)>,
 }
 
 /// What a store holds at one point, so a campaign can replay from it.
@@ -629,6 +632,7 @@ impl SimulatedObjectStore {
                 occurrences: BTreeMap::new(),
                 late: Vec::new(),
                 trace: Vec::new(),
+                slow: None,
             })),
             alive: Arc::new(AtomicBool::new(true)),
         }
@@ -670,6 +674,11 @@ impl SimulatedObjectStore {
         if let Some(generations) = &mut self.lock().objects.generations {
             generations.suspended = true;
         }
+    }
+
+    /// Every later request for a key under `prefix` takes this long.
+    pub fn delay_requests(&self, prefix: &str, delay: Duration) {
+        self.lock().slow = Some((prefix.into(), delay));
     }
 
     /// A store holding what `image` captured, deciding later fates by
@@ -837,6 +846,11 @@ impl SimulatedObjectStore {
             fate = Fate::FailAfter(Failure::Server);
         }
         state.trace.push((id.clone(), fate));
+        let slow = state
+            .slow
+            .as_ref()
+            .filter(|(prefix, _)| key.starts_with(prefix))
+            .map(|(_, delay)| *delay);
         let answer = match fate {
             Fate::Normal => effect.land(&mut state.objects),
             Fate::FailBefore(failure) => failed(effect.land(&mut Objects::default()), failure),
@@ -848,6 +862,10 @@ impl SimulatedObjectStore {
             }
         };
         drop(state);
+        // Other requests proceed while this one is under way.
+        if let Some(delay) = slow {
+            std::thread::sleep(delay);
+        }
         answer
     }
 }
