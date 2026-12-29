@@ -269,12 +269,14 @@ fn should_accept_identical_duplicates_when_equal_sequences_straddle_a_block_boun
     let reader = open(object(straddling_duplicate())).unwrap();
 
     // Act
-    let state = reader.get(b"dup", u64::MAX, 0).unwrap();
+    let first = reader.raw_state_at_with_stats(b"dup", u64::MAX).unwrap();
+    let warm = reader.raw_state_at_with_stats(b"dup", u64::MAX).unwrap();
 
     // Assert
     reader.verify().unwrap();
+    assert_eq!(warm, first);
     assert_eq!(
-        state,
+        warm.0,
         KeyState::Value(Bytes::from(vec![b'x'; 3000]), 100, None, EntryType::Put)
     );
 }

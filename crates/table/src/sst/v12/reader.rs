@@ -11,7 +11,7 @@ use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -22,7 +22,7 @@ mod merge;
 mod read_ahead;
 mod walk;
 pub use cursor::{RawCursor, SnapshotCursor};
-use directories::DirectoryCache;
+use directories::{root_slot, CachedPointRoute, DirectoryCache};
 pub use inspect::{Boundary, IndexEntry, Properties};
 use read_ahead::ReadAhead;
 
@@ -45,8 +45,7 @@ pub struct Reader<'a> {
 
 struct ReaderCache {
     pages: BlockCache,
-    roots: Mutex<Roots>,
-    directories: Mutex<DirectoryCache>,
+    directories: RwLock<DirectoryCache>,
 }
 
 enum ChildPage {
@@ -64,22 +63,6 @@ impl ChildPage {
 }
 
 #[derive(Default)]
-struct Roots {
-    points: Option<Arc<Directory>>,
-    ranges: Option<Arc<Directory>>,
-}
-
-impl Roots {
-    fn slot(&mut self, kind: Kind) -> MidgeResult<&mut Option<Arc<Directory>>> {
-        match kind {
-            Kind::PointIndex => Ok(&mut self.points),
-            Kind::RangeIndex => Ok(&mut self.ranges),
-            _ => Err(invalid("non-directory root")),
-        }
-    }
-}
-
-#[derive(Default)]
 struct ReadCounts {
     index_bytes: AtomicU64,
     data_pages: AtomicU64,
@@ -91,6 +74,17 @@ fn sequence(state: &KeyState) -> u64 {
         KeyState::Absent => 0,
         KeyState::Value(_, seq, ..) | KeyState::Tombstone(seq) => *seq,
     }
+}
+
+fn bloom_rejection(bloom: &[u8], key: &[u8]) -> MidgeResult<Option<bool>> {
+    if bloom.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        BloomView::parse(bloom)?
+            .contains(key)
+            .definitely_not_present(),
+    ))
 }
 
 impl<'a> Reader<'a> {
@@ -132,8 +126,7 @@ impl<'a> Reader<'a> {
                     1,
                     CachePolicyType::Lru,
                 ),
-                roots: Mutex::new(Roots::default()),
-                directories: Mutex::new(DirectoryCache::new(directory_capacity)),
+                directories: RwLock::new(DirectoryCache::new(directory_capacity)),
             }),
             reads: ReadCounts::default(),
             observer: OnceLock::new(),
@@ -267,7 +260,8 @@ impl<'a> Reader<'a> {
         let Some(cache) = &self.cache else {
             return self.read_root(handle, kind);
         };
-        if let Some(root) = cache.roots.lock().slot(kind)?.as_ref() {
+        let slot = root_slot(kind)?;
+        if let Some(root) = cache.directories.read().root(slot) {
             return Ok(Arc::clone(root));
         }
         // Do not hold the cache lock over I/O or memory admission. Both can
@@ -285,8 +279,7 @@ impl<'a> Reader<'a> {
                 root.prepare_point_search(&self.memory, spare);
             }
         }
-        let mut roots = cache.roots.lock();
-        Ok(Arc::clone(roots.slot(kind)?.get_or_insert(root)))
+        Ok(cache.directories.write().insert_root(slot, root))
     }
 
     fn read_root(&self, handle: BlockHandle, kind: Kind) -> MidgeResult<Arc<Directory>> {
@@ -334,9 +327,7 @@ impl<'a> Reader<'a> {
         let Some(cache) = &self.cache else {
             return false;
         };
-        let roots = std::mem::take(&mut *cache.roots.lock());
-        let mut removed = roots.points.is_some() || roots.ranges.is_some();
-        removed |= cache.directories.lock().evict_all();
+        let mut removed = cache.directories.write().evict_all();
         // Bound this pass even if other readers keep adding pages.
         let mut remaining = cache.pages.size_bytes();
         while remaining > 0 {
@@ -425,15 +416,15 @@ impl<'a> Reader<'a> {
         }
         let key = Self::child_key(child, kind);
         if let Some(cache) = &self.cache {
-            if let Some(directory) = cache.directories.lock().get(&key) {
-                return Ok(directory);
+            if let Some(directory) = cache.directories.read().get(&key) {
+                return Ok(Arc::clone(directory));
             }
         }
         // Directory pages have their own bounded parsed-view cache. Do not
         // also retain them in the generic block cache.
         let mut directory = self.read_directory(child.handle, kind, Some(child.ordinal))?;
         if let Some(cache) = &self.cache {
-            cache.directories.lock().insert(
+            cache.directories.write().insert(
                 key,
                 &mut directory,
                 &self.memory,
@@ -482,18 +473,11 @@ impl<'a> Reader<'a> {
             return self.tail.len();
         };
         let pages = usize::try_from(cache.pages.size_bytes()).unwrap_or(usize::MAX);
-        let directories = cache.directories.lock().retained_bytes();
-        let roots = cache.roots.lock();
-        [roots.points.as_ref(), roots.ranges.as_ref()]
-            .into_iter()
-            .flatten()
-            .fold(
-                self.tail
-                    .len()
-                    .saturating_add(pages)
-                    .saturating_add(directories),
-                |bytes, root| bytes.saturating_add(root.retained_len()),
-            )
+        let directories = cache.directories.read().retained_bytes();
+        self.tail
+            .len()
+            .saturating_add(pages)
+            .saturating_add(directories)
     }
 
     /// Read traffic for the tail plus external partition loads, data page
@@ -569,8 +553,12 @@ impl<'a> Reader<'a> {
         let mut best = KeyState::Absent;
         let mut blocks = 0;
         if let Some(handle) = self.footer.points {
-            let dir = directory(handle, Kind::PointIndex)?;
-            self.point(&dir, key, snapshot, &mut best, &mut blocks)?;
+            let routed =
+                cache_roots && self.point_from_cache(key, snapshot, &mut best, &mut blocks)?;
+            if !routed {
+                let dir = directory(handle, Kind::PointIndex)?;
+                self.point(&dir, key, snapshot, &mut best, &mut blocks)?;
+            }
         }
         let mut cover = None;
         if let Some(handle) = self.footer.ranges {
@@ -585,6 +573,66 @@ impl<'a> Reader<'a> {
             )?;
         }
         Ok((best, cover, blocks))
+    }
+
+    fn point_from_cache(
+        &self,
+        key: &[u8],
+        snapshot: u64,
+        best: &mut KeyState,
+        blocks: &mut u64,
+    ) -> MidgeResult<bool> {
+        let Some(cache) = &self.cache else {
+            return Ok(false);
+        };
+        let route = cache.directories.read().point_route(key, snapshot);
+        let (directory, index, routing_blocks) = match route {
+            CachedPointRoute::Unavailable => return Ok(false),
+            CachedPointRoute::DepthMismatch => return Err(invalid("point tree depth")),
+            CachedPointRoute::Leaf {
+                directory,
+                index,
+                blocks,
+            } => (directory, index, blocks),
+        };
+        let record = directory
+            .cached_point(index)
+            .expect("checked cached leaf")
+            .record;
+        let child = record.child;
+        let reject = bloom_rejection(record.bloom, key)?;
+        // The child extent identifies immutable bytes. No directory needs to
+        // be pinned when reading the data page, which may evict the cache.
+        drop(directory);
+        *blocks += routing_blocks;
+        if !self.record_point_bloom(reject) {
+            self.merge_point_child(child, key, snapshot, best, blocks)?;
+        }
+        Ok(true)
+    }
+
+    fn record_point_bloom(&self, reject: Option<bool>) -> bool {
+        if let (Some(reject), Some(observer)) = (reject, self.observer.get()) {
+            observer.sst_metrics().record_bloom_check();
+            if reject {
+                observer.sst_metrics().record_bloom_reject();
+            }
+        }
+        reject.unwrap_or(false)
+    }
+
+    fn merge_point_child(
+        &self,
+        child: Child,
+        key: &[u8],
+        snapshot: u64,
+        best: &mut KeyState,
+        blocks: &mut u64,
+    ) -> MidgeResult<bool> {
+        *blocks += 1;
+        let page = self.load_child(child, Kind::Points, true, None)?;
+        let (_, done) = merge_point_run(page.bytes(), key, snapshot, best, Some(&self.memory))?;
+        Ok(done)
     }
 
     fn point(
@@ -611,25 +659,12 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
             } else {
-                if !record.bloom.is_empty() {
-                    let reject = BloomView::parse(record.bloom)?
-                        .contains(key)
-                        .definitely_not_present();
-                    if let Some(observer) = self.observer.get() {
-                        observer.sst_metrics().record_bloom_check();
-                        if reject {
-                            observer.sst_metrics().record_bloom_reject();
-                        }
-                    }
-                    if reject {
-                        return Ok(true);
-                    }
+                if self.record_point_bloom(bloom_rejection(record.bloom, key)?) {
+                    return Ok(true);
                 }
-                *blocks += 1;
-                let page = self.load_child(record.child, Kind::Points, true, None)?;
-                let (_, done) =
-                    merge_point_run(page.bytes(), key, snapshot, best, Some(&self.memory))?;
-                if done || !record.continues {
+                if self.merge_point_child(record.child, key, snapshot, best, blocks)?
+                    || !record.continues
+                {
                     return Ok(true);
                 }
             }

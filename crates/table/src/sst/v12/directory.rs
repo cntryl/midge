@@ -385,10 +385,20 @@ impl Directory {
         snapshot: u64,
         scratch: &'a mut PointFenceScratch<'_>,
     ) -> MidgeResult<Option<PointProbe<'a>>> {
-        if let Some(search) = &self.point_search {
-            return Ok(search.seek(&self.filters, target, snapshot));
+        if self.point_search.is_some() {
+            return Ok(self.seek_cached_point(target, snapshot));
         }
         self.seek_point(target, snapshot, scratch)
+    }
+
+    pub fn seek_cached_point(&self, target: &[u8], snapshot: u64) -> Option<PointProbe<'_>> {
+        self.point_search
+            .as_ref()?
+            .seek(&self.filters, target, snapshot)
+    }
+
+    pub fn cached_point(&self, index: usize) -> Option<PointProbe<'_>> {
+        Some(self.point_search.as_ref()?.probe(&self.filters, index))
     }
 
     pub fn next_point_for_lookup<'a>(

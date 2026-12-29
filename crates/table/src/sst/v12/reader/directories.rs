@@ -1,9 +1,12 @@
 //! Bounded admission for parsed child index directories.
-use super::{Directory, ReadMemory};
+use super::{invalid, Directory, Kind, MidgeResult, ReadMemory, Reader};
 use crate::sst::cache::CacheKey;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
 
 const MIN_DIRECTORY_PAGE_BYTES: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 512;
@@ -17,6 +20,7 @@ struct Entry {
 /// The parsed views retain their decoded page owners. Their map and FIFO
 /// storage is charged once when this cache admits its first entry.
 pub(super) struct DirectoryCache {
+    roots: [Option<Arc<Directory>>; 2],
     entries: HashMap<CacheKey, Entry>,
     order: VecDeque<CacheKey>,
     bytes: usize,
@@ -25,10 +29,32 @@ pub(super) struct DirectoryCache {
     metadata_charge: Option<ResourceReservation>,
 }
 
+pub(super) enum CachedPointRoute {
+    Unavailable,
+    DepthMismatch,
+    Leaf {
+        directory: Arc<Directory>,
+        index: usize,
+        blocks: u64,
+    },
+}
+
+const POINT_ROOT: usize = 0;
+const RANGE_ROOT: usize = 1;
+
+pub(super) fn root_slot(kind: Kind) -> MidgeResult<usize> {
+    match kind {
+        Kind::PointIndex => Ok(POINT_ROOT),
+        Kind::RangeIndex => Ok(RANGE_ROOT),
+        _ => Err(invalid("non-directory root")),
+    }
+}
+
 impl DirectoryCache {
     pub fn new(capacity: usize) -> Self {
         let entry_capacity = (capacity / MIN_DIRECTORY_PAGE_BYTES).min(MAX_DIRECTORY_ENTRIES);
         Self {
+            roots: [None, None],
             entries: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
@@ -38,10 +64,49 @@ impl DirectoryCache {
         }
     }
 
-    pub fn get(&self, key: &CacheKey) -> Option<Arc<Directory>> {
-        self.entries
-            .get(key)
-            .map(|entry| Arc::clone(&entry.directory))
+    pub fn root(&self, slot: usize) -> Option<&Arc<Directory>> {
+        self.roots[slot].as_ref()
+    }
+
+    pub fn insert_root(&mut self, slot: usize, root: Arc<Directory>) -> Arc<Directory> {
+        Arc::clone(self.roots[slot].get_or_insert(root))
+    }
+
+    pub fn get(&self, key: &CacheKey) -> Option<&Arc<Directory>> {
+        self.entries.get(key).map(|entry| &entry.directory)
+    }
+
+    /// Borrow the whole resident path under one read guard. The returned
+    /// leaf owns its filter until the lookup has checked it outside the cache.
+    pub fn point_route(&self, key: &[u8], snapshot: u64) -> CachedPointRoute {
+        let Some(mut directory) = self.root(POINT_ROOT) else {
+            return CachedPointRoute::Unavailable;
+        };
+        let mut blocks = 1;
+        loop {
+            let Some(probe) = directory.seek_cached_point(key, snapshot) else {
+                return CachedPointRoute::Unavailable;
+            };
+            if directory.depth == 0 {
+                if probe.record.continues {
+                    return CachedPointRoute::Unavailable;
+                }
+                return CachedPointRoute::Leaf {
+                    directory: Arc::clone(directory),
+                    index: probe.index,
+                    blocks,
+                };
+            }
+            let child_key = Reader::child_key(probe.record.child, Kind::PointIndex);
+            let Some(child) = self.get(&child_key) else {
+                return CachedPointRoute::Unavailable;
+            };
+            if child.depth + 1 != directory.depth {
+                return CachedPointRoute::DepthMismatch;
+            }
+            directory = child;
+            blocks += 1;
+        }
     }
 
     pub fn insert(
@@ -91,15 +156,21 @@ impl DirectoryCache {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.bytes.saturating_add(
+        let children = self.bytes.saturating_add(
             self.metadata_charge
                 .as_ref()
                 .map_or(0, ResourceReservation::bytes),
-        )
+        );
+        self.roots.iter().flatten().fold(children, |bytes, root| {
+            bytes.saturating_add(root.retained_len())
+        })
     }
 
     pub fn evict_all(&mut self) -> bool {
-        let removed = !self.entries.is_empty() || self.metadata_charge.is_some();
+        let removed = self.roots.iter().any(Option::is_some)
+            || !self.entries.is_empty()
+            || self.metadata_charge.is_some();
+        self.roots = [None, None];
         self.entries = HashMap::new();
         self.order = VecDeque::new();
         self.bytes = 0;

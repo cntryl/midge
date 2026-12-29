@@ -209,6 +209,53 @@ fn should_keep_warm_short_point_reads_resident_when_only_the_data_key_fits() {
 }
 
 #[test]
+fn should_preserve_disjoint_point_reads_and_logical_work_when_routing_is_reclaimed() {
+    // Arrange
+    let object = table(
+        (0..4096_u32).map(|index| point(&(index * 2).to_be_bytes(), 7, 2)),
+        &[],
+    );
+    let pool = ResourceBudget::new(16 * 1024 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+    assert!(reader.point_index_depth().unwrap() > 0);
+    let probes = [
+        0_u32.to_be_bytes(),
+        8188_u32.to_be_bytes(),
+        3_u32.to_be_bytes(),
+    ];
+    let expected = probes.map(|key| reader.raw_state_at_with_stats(&key, 7).unwrap());
+    assert!(matches!(expected[0].0, KeyState::Value(_, 7, ..)));
+    assert!(matches!(expected[1].0, KeyState::Value(_, 7, ..)));
+    assert_eq!(expected[2].0, KeyState::Absent);
+    let reads = reader.read_counts();
+    let warmed = probes.map(|key| reader.raw_state_at_with_stats(&key, 7).unwrap());
+    let warm_reads = reader.read_counts();
+    let resident = reader.resident_bytes();
+    let held = pool
+        .reserve(pool.limit() - pool.used(), "concurrent scan")
+        .unwrap();
+
+    // Act
+    let pressured = reader.raw_state_at_with_stats(&probes[0], 7);
+    let reclaimed = reader.resident_bytes();
+    drop(held);
+    let reloaded = probes.map(|key| reader.raw_state_at_with_stats(&key, 7).unwrap());
+
+    // Assert
+    assert!(reads.1 >= 2);
+    assert_eq!(warm_reads, reads);
+    assert_eq!(warmed, expected);
+    assert_eq!(pressured.unwrap(), expected[0]);
+    assert!(
+        reclaimed < resident,
+        "pressure must release the old routing cache"
+    );
+    assert_eq!(reloaded, expected);
+    drop((reloaded, warmed, expected, reader));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_reuse_validated_child_directories_for_warm_multilevel_point_reads() {
     // Arrange
     let object = multilevel_table();
