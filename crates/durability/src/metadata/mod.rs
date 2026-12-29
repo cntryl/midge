@@ -6,7 +6,6 @@ pub mod accounted_fs;
 pub mod accounting;
 #[cfg(feature = "internal-testing")]
 pub mod checkpoint_policy_probe;
-pub mod cloud_manifest;
 pub mod codec;
 pub mod files;
 pub mod format;

@@ -4,8 +4,6 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use cntryl_midge_core::types::SharedGenerationId;
-
 // Type alias to improve readability and satisfy Clippy's type_complexity lint
 type ReleaseFn = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -635,63 +633,6 @@ pub struct LeaderRecord {
     pub acquired_at: String,
 }
 
-/// One immutable cloud control-metadata body named by a committed lease pointer.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CloudMetadataObject {
-    /// One of the control-metadata filenames mirrored by the engine.
-    pub file_name: String,
-    /// Immutable object key under `metadata/generations/<uuid>/`.
-    pub object_key: String,
-    /// Exact encoded body length.
-    pub len: u64,
-    /// CRC32C of the encoded body.
-    pub crc32c: u32,
-}
-
-/// Complete presence map for one committed cloud metadata generation.
-///
-/// An omitted control-metadata filename is absent from that generation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CloudMetadataGeneration {
-    /// Shared publication ordinal, preserved across writer takeover.
-    pub id: SharedGenerationId,
-    /// Applied durable manifest journal horizon, distinct from publication order.
-    pub manifest_horizon: u64,
-    /// Present control-metadata bodies. Unchanged bodies may retain keys from
-    /// earlier immutable generations.
-    pub objects: Vec<CloudMetadataObject>,
-}
-
-impl CloudMetadataGeneration {
-    pub fn validate_successor(&self, previous: Option<&Self>) -> Result<(), LeaseError> {
-        if previous == Some(self) {
-            return Ok(());
-        }
-        let expected = previous
-            .map_or(Some(SharedGenerationId::FIRST), |old| old.id.checked_next())
-            .ok_or_else(|| LeaseError::Internal("shared metadata generation exhausted".into()))?;
-        if self.id != expected
-            || previous.is_some_and(|old| self.manifest_horizon < old.manifest_horizon)
-        {
-            return Err(LeaseError::RenewalFailed("shared metadata publication must follow its exact predecessor without regressing the manifest horizon".into()));
-        }
-        Ok(())
-    }
-}
-
-/// State of the authority pointer in a provider-backed cloud lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CloudMetadataHead {
-    /// No lease document exists yet, as on a new control store.
-    MissingLease,
-    /// A versioned lease exists but no metadata generation has been committed.
-    Uncommitted,
-    /// The lease points to one complete immutable metadata generation.
-    Committed(CloudMetadataGeneration),
-}
-
 /// Canonical serialization of the checksummed fields, in the fixed order
 /// `format_leader_record` writes them — the exact bytes the checksum covers.
 fn leader_record_checksum_body(rec: &LeaderRecord) -> String {
@@ -938,55 +879,6 @@ pub trait LeaderStore: Send + Sync {
         _timeout: Duration,
     ) -> Result<Option<LeaderRecord>, LeaseError> {
         self.read_current()
-    }
-
-    /// Read the committed cloud control-metadata generation from its authority.
-    ///
-    /// Stores without a provider-backed metadata authority fail closed.
-    fn read_committed_metadata(&self, _timeout: Duration) -> Result<CloudMetadataHead, LeaseError> {
-        Err(LeaseError::Internal(
-            "leader store does not support cloud metadata authority".to_string(),
-        ))
-    }
-
-    /// Writer-scoped metadata admission. Provider stores may use a pointer
-    /// identity cached under an acquired monotonic lease; the final pointer
-    /// CAS must still reject a successor epoch claim.
-    fn read_committed_metadata_for_writer(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> Result<CloudMetadataHead, LeaseError> {
-        self.validate_metadata_epoch_with_timeout(holder_id, epoch, timeout)?;
-        self.read_committed_metadata(timeout)
-    }
-
-    fn validate_metadata_epoch_with_timeout(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        self.validate_epoch_with_timeout(holder_id, epoch, timeout)
-    }
-
-    /// Commit a complete immutable generation through the metadata pointer CAS.
-    ///
-    /// The caller must upload and verify every referenced immutable body first.
-    /// Acquisition must claim this same pointer before activating a writer;
-    /// publication checks that claim's epoch and owner as well as its identity.
-    fn publish_committed_metadata(
-        &self,
-        _holder_id: &str,
-        _expected_epoch: u64,
-        _expected_previous: Option<&CloudMetadataGeneration>,
-        _generation: CloudMetadataGeneration,
-        _timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        Err(LeaseError::Internal(
-            "leader store does not support cloud metadata publication".to_string(),
-        ))
     }
 
     /// Renew backend-specific leadership validity for the current holder.

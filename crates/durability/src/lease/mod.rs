@@ -25,7 +25,6 @@
 //! Lease acquisition MUST occur before engine initialization:
 
 mod clock;
-pub mod cloud;
 mod filesystem;
 pub mod fs_leader_store;
 pub mod handoff;
@@ -35,8 +34,6 @@ mod traits;
 mod writer_effect_groups;
 
 pub use clock::LeaseClock;
-pub use cloud::{CloudLeaseConfig, CloudStorageLease};
-pub use cntryl_midge_core::types::SharedGenerationId;
 pub use filesystem::FileSystemLease;
 
 #[cfg(test)]
@@ -45,16 +42,12 @@ mod auto_trait_tests {
     fn should_derive_thread_safety_for_lease_fields_without_unsafe_implementations() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<super::FileSystemLease>();
-        assert_send_sync::<super::CloudStorageLease>();
     }
 }
 pub use heartbeat::LeaseHeartbeat;
 pub use scoped_leader_store::scoped_leader_store;
 pub use traits::LeaderRecord;
-pub use traits::{
-    CloudMetadataGeneration, CloudMetadataHead, CloudMetadataObject, LeaderStore, LeaseGuard,
-    PrimaryLease,
-};
+pub use traits::{LeaderStore, LeaseGuard, PrimaryLease};
 pub use traits::{LeaseError, LeaseValidity};
 pub use writer_effect_groups::{
     ActiveWriterEffect, WriterEffectGroup, WriterEffectGroupContext, WriterEffectGroups,
@@ -82,6 +75,14 @@ pub enum LeaseStorageKind {
 /// of the TTL left and has to finish several synchronous writes in that time.
 /// This is the least that can work on a healthy disk, not a recommendation.
 pub const MIN_LOCAL_LEASE_TTL: Duration = Duration::from_millis(250);
+
+// A cloud renewal needs this much of the TTL left for its provider write.
+const RENEWAL_WRITE_DEADLINE_MARGIN: Duration = Duration::from_secs(11);
+
+/// The wall-clock expiry of a cloud lease granted at `now`, if representable.
+fn lease_expiry(now: time::UtcDateTime, ttl: Duration) -> Option<time::UtcDateTime> {
+    now.checked_add(time::SignedDuration::try_from(ttl).ok()?)
+}
 
 #[derive(Debug, Clone)]
 pub struct LeaseConfig {
@@ -132,18 +133,18 @@ impl LeaseConfig {
             ));
         }
         if matches!(storage_kind, LeaseStorageKind::Cloud)
-            && cloud::lease_expiry(self.clock.now(), self.ttl).is_none()
+            && lease_expiry(self.clock.now(), self.ttl).is_none()
         {
             return Err(MidgeError::InvalidArgument(
                 "cloud lease TTL exceeds the wall-clock expiry range".to_string(),
             ));
         }
         if matches!(storage_kind, LeaseStorageKind::Cloud)
-            && self.ttl.saturating_mul(2) / 3 <= cloud::RENEWAL_WRITE_DEADLINE_MARGIN
+            && self.ttl.saturating_mul(2) / 3 <= RENEWAL_WRITE_DEADLINE_MARGIN
         {
             return Err(MidgeError::InvalidArgument(format!(
                 "cloud lease TTL {:?} is too short to renew; two thirds of it must exceed the {:?} provider write margin",
-                self.ttl, cloud::RENEWAL_WRITE_DEADLINE_MARGIN
+                self.ttl, RENEWAL_WRITE_DEADLINE_MARGIN
             )));
         }
         if matches!(storage_kind, LeaseStorageKind::Local) && self.ttl < MIN_LOCAL_LEASE_TTL {
