@@ -1,6 +1,6 @@
 //! Source-only fragments of a broad table, published through the real catalog.
 
-use super::concurrency_tests::{ConcurrentFixture, HANG_LIMIT};
+use super::test_fixture::{ConcurrentFixture, HANG_LIMIT};
 use super::CompactionCoordinator;
 use crate::compaction::strategy::CompactionPurpose;
 use crate::compaction::{CompactionPlan, LeveledCompactionConfig};
@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 const SOURCE_KEYS: [&[u8]; 6] = [b"a0", b"b0", b"c0", b"d0", b"e0", b"f9"];
 const TARGET_KEYS: [&[u8]; 6] = [b"a1", b"b1", b"c1", b"d1", b"e1", b"f1"];
+const LATE_KEYS: [&[u8]; 4] = [b"z0", b"z1", b"z2", b"z3"];
 const TARGET_BYTES: usize = 128 * 1024;
 
 struct FragmentFixture {
@@ -77,6 +78,19 @@ impl FragmentFixture {
         files.iter().any(|file| file.name == name)
     }
 
+    fn settle_source_fragment(&mut self) {
+        // Advance the production compute and publication handlers without
+        // also launching subsequent background jobs.
+        let deadline = std::time::Instant::now() + HANG_LIMIT;
+        while self.live(&self.source) {
+            assert!(std::time::Instant::now() < deadline, "fragment publication");
+            let event_loop = &mut self.inner.event_loop;
+            event_loop.reap_compaction_compute_results();
+            CompactionCoordinator::drain_publish_results(event_loop);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Compute the fragments, and stop before their publication.
     fn compute(&mut self) -> MidgeResult<(Vec<String>, Vec<String>)> {
         let plan = self.fragment_plan()?;
@@ -107,14 +121,18 @@ fn should_keep_every_row_when_critical_l0_work_interrupts_fragment_promotion() -
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange
         let mut fixture = FragmentFixture::new()?;
+        let limits = &mut fixture.inner.event_loop.state.limits;
+        limits.l0_compaction_trigger = 2;
+        limits.max_immutable_memtables = 1;
         let plan = fixture.fragment_plan()?;
         fixture.inner.event_loop.launch_compaction(plan)?;
 
         // Act: ingest becomes due while the source-only worker owns its slot.
-        for key in [b"z0", b"z1", b"z2"] {
+        for key in LATE_KEYS {
             fixture.inner.file(0, 0, key, b"late", 200)?;
         }
-        fixture.inner.drain();
+        assert!(fixture.inner.event_loop.state.has_critical_l0_debt(0));
+        fixture.settle_source_fragment();
 
         // Assert: the fragments replaced only their source, and L0 goes next.
         assert!(!fixture.live(&fixture.source));
@@ -130,7 +148,7 @@ fn should_keep_every_row_when_critical_l0_work_interrupts_fragment_promotion() -
             fixture.inner.drain();
         }
         let mut rows = expected_rows();
-        rows.extend([b"z0", b"z1", b"z2"].map(|key| (key.as_slice(), b"late".to_vec())));
+        rows.extend(LATE_KEYS.map(|key| (key, b"late".to_vec())));
         let rows: Vec<_> = rows.iter().map(|(key, value)| (*key, &value[..])).collect();
         fixture.inner.assert_rows(&rows)?;
         fixture.inner.restart(&rows)

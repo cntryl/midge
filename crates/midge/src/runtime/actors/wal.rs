@@ -1142,7 +1142,7 @@ mod tests;
 
 impl WalActor {
     /// Replace the open writer's authority check, as a lease would.
-    #[cfg(all(test, feature = "failpoints"))]
+    #[cfg(test)]
     pub(crate) fn set_write_authority_for_test(
         &self,
         authority: cntryl_midge_durability::wal::traits::WriteAuthority,

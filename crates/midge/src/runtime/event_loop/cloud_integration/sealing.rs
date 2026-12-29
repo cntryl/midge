@@ -131,7 +131,7 @@ impl EventLoop {
         Ok(started)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(crate) fn pending_cloud_seal_waiter_request_ids(&self) -> Vec<u64> {
         self.pipeline
             .pending_cloud_seal
@@ -281,7 +281,7 @@ impl EventLoop {
     /// waits for it, so it gets the budget the runtime promises its callers
     /// instead of waiting on the provider indefinitely. A timeout is a normal
     /// failure: the caller logs it and the seal is attempted again later.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(crate) fn seal_current_cloud_segment(
         &mut self,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {

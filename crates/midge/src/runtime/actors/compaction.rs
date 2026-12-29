@@ -523,7 +523,7 @@ impl CompactionJobActor {
     }
 
     /// Let the caller of the active job time out now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(crate) fn expire_manual_deadline_for_test(&mut self) {
         self.active_manual_deadline =
             Some(OperationDeadline::from_budget(std::time::Duration::ZERO));

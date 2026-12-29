@@ -305,6 +305,9 @@ mod deadline_tests;
 #[cfg(test)]
 mod fragmentation_tests;
 
+#[cfg(test)]
+mod test_fixture;
+
 pub(super) struct CompactionCoordinator;
 
 pub(super) struct CompactionCompleteRequest {

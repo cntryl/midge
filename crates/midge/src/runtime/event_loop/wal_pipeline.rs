@@ -221,7 +221,7 @@ impl EventLoop {
         !self.pipeline.wal_commits.deferred.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(crate) fn deferred_wal_request_ids(&self) -> Vec<u64> {
         self.pipeline
             .wal_commits

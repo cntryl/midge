@@ -58,7 +58,7 @@ impl PendingCompactionPublication {
 
     /// Set when a failed phase runs again, so a test can look at the kept
     /// publication before the background retry finishes it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(in crate::runtime::event_loop) fn retry_phase_in_for_test(&mut self, delay: Duration) {
         if self.phase_retry.waiting {
             self.phase_retry.schedule.defer_for(delay);
