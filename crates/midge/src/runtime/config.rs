@@ -83,11 +83,11 @@ pub struct RuntimeConfig {
     pub(crate) retry_policy: RuntimeRetryPolicy,
     pub local_storage: Option<cntryl_midge_storage::LocalStorageBudget>,
     pub compression_policy: cntryl_midge_core::codec::CompressionPolicy,
-    // Carried from `OpenOptions` but read by no production path: table
-    // readers size themselves from the read pool and always use LRU.
+    // Both cache settings are carried from `OpenOptions` but read by no
+    // production path: table readers size themselves from the read pool and
+    // always use LRU. The policy warning stays until the option is decided.
     #[allow(dead_code)]
     pub block_cache_size: usize,
-    #[allow(dead_code)]
     pub block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType,
     pub(crate) target_sst_size: usize,
     pub(crate) compaction_memory_limit: usize,

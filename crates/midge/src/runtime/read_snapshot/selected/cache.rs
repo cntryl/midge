@@ -103,3 +103,6 @@ impl IdleReadMemory for Readers {
         Some(reader.resident_bytes())
     }
 }
+
+#[cfg(test)]
+mod tests;
