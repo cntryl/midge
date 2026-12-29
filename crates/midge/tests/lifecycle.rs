@@ -2292,12 +2292,35 @@ mod local_wal_retention {
         count
     }
 
-    /// Copies a live database directory as a crash image, leaving out the
-    /// leader record so the image opens as a takeover.
+    /// Copies a live database directory as a crash image. The journal removes
+    /// retired files in the background, and a crash never mixes two moments:
+    /// keep only a copy during which no file went away and ROOT stayed equal.
     fn crash_image(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).expect("create image dir");
-        for entry in std::fs::read_dir(from).expect("read live dir") {
-            let entry = entry.expect("entry");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let before = std::fs::read(from.join("ROOT")).expect("read live ROOT");
+            let copied = copy_live_directory(from, to);
+            let after = std::fs::read(from.join("ROOT")).expect("read live ROOT");
+            match copied {
+                Ok(()) if before == after => return,
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("copy crash image: {error}")
+                }
+                _ => {}
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live directory never settled"
+            );
+            std::fs::remove_dir_all(to).expect("discard torn image");
+        }
+    }
+
+    /// Leaves out the leader record so that the image opens as a takeover.
+    fn copy_live_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
             if entry
                 .file_name()
                 .to_string_lossy()
@@ -2306,12 +2329,13 @@ mod local_wal_retention {
                 continue;
             }
             let target = to.join(entry.file_name());
-            if entry.file_type().expect("file type").is_dir() {
-                crash_image(&entry.path(), &target);
+            if entry.file_type()?.is_dir() {
+                copy_live_directory(&entry.path(), &target)?;
             } else {
-                std::fs::copy(entry.path(), &target).expect("copy");
+                std::fs::copy(entry.path(), &target)?;
             }
         }
+        Ok(())
     }
 
     #[test]

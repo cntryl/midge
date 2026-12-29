@@ -257,6 +257,10 @@ impl EventLoop {
                 return;
             }
         }
+        if flush.failures > 0 {
+            let metrics = &mut self.state.flush_metrics;
+            metrics.retries_total = metrics.retries_total.saturating_add(1);
+        }
         if self.state.manifest.is_selected() {
             if let Err(error) = self.submit_selected_flush(identity, &flush) {
                 self.fail_flush_pipeline(flush.flush_id, None, &error);

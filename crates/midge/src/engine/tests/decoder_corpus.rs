@@ -213,6 +213,9 @@ fn write_v5_fixture(directory: &Path) -> MidgeResult<()> {
     )
     .map_err(MidgeError::Internal)?;
     crate::engine::startup::lost_wal::create_empty_wal_for_test(&fs);
+    // The fixture writers accept only an unclaimed directory. Mark the
+    // finished cut as the legacy database that both paths must refuse.
+    std::fs::write(directory.join("FORMAT"), "midge-format-version=9\n")?;
     Ok(())
 }
 
