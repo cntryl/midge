@@ -1,7 +1,7 @@
 use super::*;
 use crate::{MemoryBudget, SharedMemoryBudget};
 use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultId, FaultOp};
-use cntryl_midge_storage::object_store::Operation;
+use cntryl_midge_storage::object_store::{Failure, Fate, Operation, RequestId};
 
 const MIB: usize = 1024 * 1024;
 
@@ -42,6 +42,83 @@ impl CloudRestart {
         self.private.power_loss(1);
         self.clock.advance(std::time::Duration::from_hours(1));
     }
+}
+
+struct FailPreparedCloudTableRead(SimulatedObjectStore);
+
+impl std::fmt::Debug for FailPreparedCloudTableRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailPreparedCloudTableRead")
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::runtime::StartupObserver for FailPreparedCloudTableRead {
+    fn observe(&self, event: crate::runtime::StartupEvent) {
+        if matches!(event, crate::runtime::StartupEvent::LeaseAcquired { .. }) {
+            let key = "sst/*.sst".to_owned();
+            let operation = Operation::RangeRead;
+            let occurrence = self
+                .0
+                .trace()
+                .iter()
+                .filter(|(request, _)| request.operation == operation && request.key == key)
+                .count() as u64;
+            self.0.set_schedule(Schedule::Scripted(
+                [(
+                    RequestId {
+                        operation,
+                        key,
+                        occurrence,
+                    },
+                    Fate::FailBefore(Failure::Transport),
+                )]
+                .into(),
+            ));
+        }
+    }
+}
+
+#[test]
+fn should_expire_an_unadmitted_cloud_grant_when_selected_view_installation_fails() -> MidgeResult<()>
+{
+    // Arrange: make the durable row depend on a selected remote table.
+    let directory = tempfile::tempdir()?;
+    let mut cloud = CloudRestart::new();
+    let mut seed = Engine::open(cloud.options(directory.path()).build()?)?;
+    let cf = seed.get_column_family("default").unwrap();
+    let mut write = seed.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    write.put(b"selected".to_vec(), b"value".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    seed.flush_cf(&cf)?;
+    seed.shutdown(TIMEOUT)?;
+    drop(seed);
+    cloud.private = CrashDevice::new();
+    let observer = Arc::new(FailPreparedCloudTableRead(cloud.objects.clone()));
+
+    // Act: fail the first table range after acquisition, then immediately
+    // reopen a separate cache without advancing the simulated clock.
+    let failed = Engine::open(
+        cloud
+            .options(directory.path())
+            .startup_observer_for_testing(observer)
+            .build()?,
+    );
+    assert!(failed.is_err(), "the selected view must fail to install");
+    assert!(cloud.objects.trace().iter().any(|(request, fate)| {
+        request.operation == Operation::RangeRead
+            && request.key == "sst/*.sst"
+            && *fate == Fate::FailBefore(Failure::Transport)
+    }));
+    cloud.objects.set_schedule(Schedule::Eager);
+    cloud.private = CrashDevice::new();
+    let mut reopened = Engine::open(cloud.options(directory.path()).build()?)?;
+
+    // Assert: the failed view did not leave a live lease or alter the row.
+    let read = reopened.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    assert_eq!(read.get(b"selected")?.as_deref(), Some(b"value".as_slice()));
+    drop(read);
+    reopened.shutdown(TIMEOUT)
 }
 
 #[test]

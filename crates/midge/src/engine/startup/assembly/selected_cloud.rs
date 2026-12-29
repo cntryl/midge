@@ -197,6 +197,36 @@ fn verify_successor(
     Ok(())
 }
 
+fn prepare_runtime(
+    mut startup: CloudStartup<'_>,
+    opts: &OpenOptions,
+    store: &ControlStore,
+    budget: ReplayBudget<'_>,
+) -> MidgeResult<RuntimeState> {
+    let grant = startup.writer.unadmitted_grant();
+    let timeout = startup.timeout;
+    let prepared = (|| {
+        startup.writer = with_read_cache(startup.writer, &startup.fs, opts)
+            .with_lease_loss_hook(opts.lease_loss_hook());
+        if opts.assigned_writer.is_some() {
+            verify_successor(
+                store,
+                &startup.replay.root,
+                budget.limits.max_frame_bytes,
+                budget.window,
+                &startup.deadline,
+            )?;
+        }
+        RuntimeState::try_from(startup)
+    })();
+    prepared.inspect_err(|_| {
+        // The coordinator, if started, has stopped. The caller still holds
+        // the private cache lock while the conditional expiry settles.
+        let cleanup = grant.expire(&OperationDeadline::from_budget(timeout));
+        report_cleanup(opts, cleanup.is_ok());
+    })
+}
+
 pub(in crate::engine::startup) struct SelectedCloudStartup<'a> {
     pub opts: &'a OpenOptions,
     pub scope: Option<&'a DeadlineScope>,
@@ -304,18 +334,7 @@ impl SelectedCloudStartup<'_> {
             checkpoints,
         } = acquired;
         let epoch = replay.root.epoch;
-        let writer =
-            with_read_cache(writer, &fs, opts).with_lease_loss_hook(opts.lease_loss_hook());
-        if opts.assigned_writer.is_some() {
-            verify_successor(
-                &store,
-                &replay.root,
-                limits.max_frame_bytes,
-                decode.as_ref(),
-                &deadline,
-            )?;
-        }
-        let mut state = RuntimeState::try_from(CloudStartup {
+        let startup = CloudStartup {
             db_path: local_cache_path,
             fs: fs.clone(),
             writer,
@@ -324,7 +343,8 @@ impl SelectedCloudStartup<'_> {
             memory: &memory,
             timeout,
             deadline,
-        })?;
+        };
+        let mut state = prepare_runtime(startup, opts, &store, budget)?;
         if let Some(plan) = checkpoints {
             super::super::timing::measure("checkpoint_replay", || {
                 checkpoint::publish(

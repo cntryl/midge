@@ -264,6 +264,46 @@ pub struct Writer {
     fenced: bool,
 }
 
+/// Conditional cleanup for a startup grant before its writer is admitted.
+#[must_use]
+pub struct UnadmittedGrant {
+    store: ControlStore,
+    initial: Control,
+}
+
+impl UnadmittedGrant {
+    /// Expire the original grant, including any renewal of that same cut.
+    /// Call after stopping its writer and while still holding the cache lock.
+    ///
+    /// # Errors
+    /// Propagates read and conditional replacement failures.
+    pub fn expire(self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        let io = self.store.io(deadline).control;
+        let (actual, version) = self.store.load(&io)?;
+        if !actual.same_selection(&self.initial) {
+            return Ok(());
+        }
+        expire_control(&io, &actual, version)
+    }
+}
+
+fn expire_control(
+    io: &BlockingCloud<'_>,
+    control: &Control,
+    version: ObjectMetadata,
+) -> MidgeResult<()> {
+    let expired = Control {
+        expires: 1,
+        recovering_cache: control.recovering_cache,
+        ..control.successor()?
+    };
+    io.put_with_precondition(
+        CONTROL,
+        wire::encode(MAGIC, &expired)?,
+        &StoragePrecondition::IfMatch(version),
+    )
+}
+
 /// The provider did not answer. Damage, conflicts and lost authority are
 /// answers, and a local disk error has an operating system code.
 fn is_temporary(error: &MidgeError) -> bool {
@@ -741,16 +781,7 @@ impl ControlStore {
         if actual != *proposed {
             return Ok(());
         }
-        let expired = Control {
-            expires: 1,
-            recovering_cache: proposed.recovering_cache,
-            ..proposed.successor()?
-        };
-        io.put_with_precondition(
-            CONTROL,
-            wire::encode(MAGIC, &expired)?,
-            &StoragePrecondition::IfMatch(version),
-        )
+        expire_control(&io, &actual, version)
     }
 
     fn install(
@@ -1070,6 +1101,14 @@ impl Writer {
             cache.fence();
         }
         self.store.expire_attempt(&self.current, deadline)
+    }
+
+    /// Retain conditional cleanup across transfer to the startup coordinator.
+    pub fn unadmitted_grant(&self) -> UnadmittedGrant {
+        UnadmittedGrant {
+            store: self.store.clone(),
+            initial: self.current.clone(),
+        }
     }
 
     /// # Errors
