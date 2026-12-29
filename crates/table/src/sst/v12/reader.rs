@@ -49,6 +49,20 @@ struct ReaderCache {
     directories: Mutex<DirectoryCache>,
 }
 
+enum ChildPage {
+    Cached(Bytes),
+    Decoded(Arc<Page>),
+}
+
+impl ChildPage {
+    fn bytes(&self) -> &Bytes {
+        match self {
+            Self::Cached(data) => data,
+            Self::Decoded(page) => &page.data,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Roots {
     points: Option<Arc<Directory>>,
@@ -344,6 +358,23 @@ impl<'a> Reader<'a> {
         insert: bool,
         read_ahead: Option<&mut ReadAhead>,
     ) -> MidgeResult<Arc<Page>> {
+        match self.load_child(child, kind, insert, read_ahead)? {
+            ChildPage::Cached(data) => Ok(Arc::new(Page {
+                ordinal: child.ordinal,
+                data,
+                cacheable: true,
+            })),
+            ChildPage::Decoded(page) => Ok(page),
+        }
+    }
+
+    fn load_child(
+        &self,
+        child: Child,
+        kind: Kind,
+        insert: bool,
+        read_ahead: Option<&mut ReadAhead>,
+    ) -> MidgeResult<ChildPage> {
         if let Some(observer) = self.observer.get() {
             observer.sst_metrics().record_candidate_blocks_checked(1);
         }
@@ -360,11 +391,7 @@ impl<'a> Reader<'a> {
             }
         }
         if let Some(hit) = hit {
-            return Ok(Arc::new(Page {
-                ordinal: child.ordinal,
-                data: hit.data,
-                cacheable: true,
-            }));
+            return Ok(ChildPage::Cached(hit.data));
         }
         let page = self.read_child_with_read_ahead(child, kind, read_ahead)?;
         if insert && page.cacheable {
@@ -377,7 +404,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(page)
+        Ok(ChildPage::Decoded(page))
     }
 
     fn child_key(child: Child, kind: Kind) -> CacheKey {
@@ -595,9 +622,9 @@ impl<'a> Reader<'a> {
                     }
                 }
                 *blocks += 1;
-                let page = self.child(record.child, Kind::Points)?;
+                let page = self.load_child(record.child, Kind::Points, true, None)?;
                 let (_, done) =
-                    merge_point_run(&page.data, key, snapshot, best, Some(&self.memory))?;
+                    merge_point_run(page.bytes(), key, snapshot, best, Some(&self.memory))?;
                 if done || !record.continues {
                     return Ok(true);
                 }

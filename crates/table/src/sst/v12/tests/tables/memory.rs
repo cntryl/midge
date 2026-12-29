@@ -147,6 +147,7 @@ fn should_keep_warm_multilevel_probes_resident_when_only_leaf_scratch_fits() {
     assert!(matches!(expected, KeyState::Value(_, 3, ..)));
     let validations = reader.directory_validations();
     let reads = reader.read_counts();
+    assert_eq!(reads.1, 1, "the warm hit must come from one cached page");
     let before = requests.load(Ordering::Relaxed);
     // Leave room for one compressed leaf's fences and a decoded data key.
     let scratch = directory::PARTITION + hit.len();
@@ -156,15 +157,18 @@ fn should_keep_warm_multilevel_probes_resident_when_only_leaf_scratch_fits() {
 
     // Act
     let absent = reader.get(&miss, u64::MAX, 0);
-    let found = reader.get(&hit, u64::MAX, 0);
+    let found = reader.get(&hit, u64::MAX, 0).unwrap();
 
     // Assert
     assert_eq!(absent.unwrap(), KeyState::Absent);
-    assert_eq!(found.unwrap(), expected);
+    assert_eq!(found, expected);
     assert_eq!(reader.directory_validations(), validations);
     assert_eq!(reader.read_counts(), reads);
     assert_eq!(requests.load(Ordering::Relaxed), before);
     drop((held, expected, reader));
+    assert_eq!(pool.used(), usize::try_from(reads.2).unwrap());
+    assert!(matches!(&found, KeyState::Value(value, 3, ..) if value.as_ref() == [2; 16]));
+    drop(found);
     assert_eq!(pool.used(), 0);
 }
 
