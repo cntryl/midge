@@ -581,18 +581,14 @@ fn assert_stale_frontier_retained(
     held_local_wal: &Path,
     evidence: &mut Evidence,
 ) {
-    let deadline = Instant::now() + WAIT;
-    let settled = loop {
-        let metrics = predecessor.metrics().get_runtime_metrics().unwrap();
-        if metrics.pending_cloud_uploads == 0 {
-            break metrics;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "late upload must settle in the fenced runtime"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    // The caller and proxy have observed the terminal result. The fenced writer
+    // still owes this WAL because no control publication acknowledged it.
+    let settled = predecessor.metrics().get_runtime_metrics().unwrap();
+    assert_eq!(
+        settled.pending_cloud_uploads, 1,
+        "the late upload must remain an unacknowledged WAL obligation"
+    );
+    evidence.details["retained_pending_cloud_uploads"] = json!(settled.pending_cloud_uploads);
     assert_eq!(
         settled.wal_cloud_durable_seq, prefix_frontier,
         "late completion must not advance stale durability frontier"
