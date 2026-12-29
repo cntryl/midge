@@ -1,5 +1,5 @@
 use super::*;
-use crate::compaction::v6_test_factory::V6Factory;
+use crate::compaction::v12_test_factory::V12Factory;
 use cntryl_midge_core::io::{Fs, MockFs};
 use cntryl_midge_core::types::EntryType;
 use cntryl_midge_table::sst::SstFactory;
@@ -11,7 +11,7 @@ fn should_preserve_raw_expiration_when_compaction_precedes_clock_correction(
     for horizon in [None, Some(1), Some(2), Some(50)] {
         // Arrange
         let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-        let factory = V6Factory::new(fs, 4096);
+        let factory = V12Factory::new(fs, 4096);
         let mut writer = factory.create()?;
         writer.add_with_meta(b"future", Some(b"keep"), 3, EntryType::Put, Some(200))?;
 

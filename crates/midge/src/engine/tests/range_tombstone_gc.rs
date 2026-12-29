@@ -152,7 +152,7 @@ fn inspect_published_ssts(engine: &Engine) -> MidgeResult<PublishedSstState> {
 fn open_table<'a>(
     engine: &'a Engine,
     name: &str,
-) -> MidgeResult<cntryl_midge_table::sst::v6::Reader<'a>> {
+) -> MidgeResult<cntryl_midge_table::sst::v12::Reader<'a>> {
     let memory = cntryl_midge_core::common::resource_budget::ResourceBudget::new(4 * 1024 * 1024);
     let table = selected_table_id(name, 0).verify(engine.root.as_ref(), memory.clone().into())?;
     table.open_local(engine.root.as_ref(), memory.into())

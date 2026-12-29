@@ -42,7 +42,7 @@ impl EventLoop {
         mut plan: crate::compaction::CompactionPlan,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
         let memory_limit = self.available_compaction_memory()?;
-        // The actor needs an operation generation. V6 writers own their
+        // The actor needs an operation generation. V12 writers own their
         // immutable object identities, so no file name is reserved.
         if plan.output_seq == 0 {
             plan.output_seq = crate::runtime::next_request_id()?;

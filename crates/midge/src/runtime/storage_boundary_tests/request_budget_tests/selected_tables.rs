@@ -13,7 +13,7 @@ use cntryl_midge_durability::selection::{
 use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, WalOpKind};
 use cntryl_midge_table::{
     memtable::SkipListMemtable,
-    sst::v6::{Builder, Point},
+    sst::v12::{Builder, Point},
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,7 +96,7 @@ fn genesis() -> Genesis {
 }
 
 #[test]
-fn should_rebind_selected_v6_tables_when_restoring_to_a_new_cloud_namespace() {
+fn should_rebind_selected_v12_tables_when_restoring_to_a_new_cloud_namespace() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let backup = Fixture::new(Dialect::GcsXml);
@@ -604,7 +604,7 @@ fn should_reject_opaque_etags_without_immutable_generation_evidence() {
 }
 
 #[test]
-fn should_size_upload_readback_ranges_to_available_memory_when_binding_v6_tables() {
+fn should_size_upload_readback_ranges_to_available_memory_when_binding_v12_tables() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let local = candidate(&fixture);
@@ -642,7 +642,7 @@ fn should_size_upload_readback_ranges_to_available_memory_when_binding_v6_tables
 }
 
 #[test]
-fn should_coalesce_remote_ranges_when_scanning_adjacent_v6_pages_in_both_directions() {
+fn should_coalesce_remote_ranges_when_scanning_adjacent_v12_pages_in_both_directions() {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let local = candidate(&fixture);

@@ -106,7 +106,7 @@ fn check_active_format_provider_recovery(label: &str, provider: &CloudProviderCo
     drop(read);
     assert_eq!(
         std::fs::read(root.path().join("recovered/FORMAT")).expect("hydrated FORMAT marker"),
-        b"midge-format-version=11\n"
+        b"midge-format-version=12\n"
     );
     recovered
         .shutdown(timeout)

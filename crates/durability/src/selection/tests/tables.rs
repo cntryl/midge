@@ -7,7 +7,7 @@ use cntryl_midge_storage::cloud::{CloudStorage, CloudWriteCapability};
 use cntryl_midge_storage::object_store::{Operation, Schedule, SimulatedObjectStore};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
-use cntryl_midge_table::sst::v6::{Builder, Point, Reader};
+use cntryl_midge_table::sst::v12::{Builder, Point, Reader};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 

@@ -1,4 +1,4 @@
-//! Compare the first hit through a selected V6 table against opening the
+//! Compare the first hit through a selected V12 table against opening the
 //! same file directly.
 #[path = "../../table/tests/fixtures/layout.rs"]
 mod layout;
@@ -6,11 +6,11 @@ mod layout;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::FsPath;
 use cntryl_midge_durability::selection::table::TableId;
-use cntryl_midge_table::sst::v6;
+use cntryl_midge_table::sst::v12;
 use cntryl_stress::{
     black_box, stress, stress_main, ObservationDirection, ObservationUnit, StressContext,
 };
-use layout::{Fixture, TABLE, V6};
+use layout::{Fixture, TABLE, V12};
 
 fn measure(ctx: &mut StressContext, page_bytes: usize) {
     let fixture = Fixture::new(page_bytes);
@@ -21,21 +21,21 @@ fn measure(ctx: &mut StressContext, page_bytes: usize) {
     };
     let name = id.name();
     let directory = fixture.directory.path();
-    std::fs::copy(directory.join(V6), directory.join(&name)).expect("stage selected V6 fixture");
+    std::fs::copy(directory.join(V12), directory.join(&name)).expect("stage selected V12 fixture");
     let path = FsPath::new(&name);
     let fs = fixture.fs.as_ref();
     let memory = || ResourceBudget::new(48 * 1024 * 1024);
-    let selected = id.verify(fs, memory().into()).expect("verify V6 fixture");
+    let selected = id.verify(fs, memory().into()).expect("verify V12 fixture");
     let direct = || {
-        let file = fs.open_read(&path).expect("open V6 fixture");
-        v6::Reader::open(file, id.table, id.family, memory().into())
-            .expect("direct V6 open")
+        let file = fs.open_read(&path).expect("open V12 fixture");
+        v12::Reader::open(file, id.table, id.family, memory().into())
+            .expect("direct V12 open")
             .without_cache()
     };
     let verified = || {
         selected
             .open_local(fs, memory().into())
-            .expect("selected V6 open")
+            .expect("selected V12 open")
             .without_cache()
     };
     let key = &fixture.probes[0];
@@ -52,9 +52,9 @@ fn measure(ctx: &mut StressContext, page_bytes: usize) {
     assert_eq!(selected.length(), fixture.size());
     ctx.parameter("page_bytes", page_bytes);
     for (name, bytes) in [
-        ("v6_file_bytes", selected.length()),
-        ("v6_first_metadata_bytes", raw.read_counts().0),
-        ("v6_first_decoded_bytes", raw.read_counts().2),
+        ("v12_file_bytes", selected.length()),
+        ("v12_first_metadata_bytes", raw.read_counts().0),
+        ("v12_first_decoded_bytes", raw.read_counts().2),
     ] {
         ctx.record_observation(
             name,
@@ -64,15 +64,15 @@ fn measure(ctx: &mut StressContext, page_bytes: usize) {
         );
     }
     drop((raw, checked));
-    ctx.benchmark(format!("v6_direct_first_{page_bytes}"))
+    ctx.benchmark(format!("v12_direct_first_{page_bytes}"))
         .operations_per_sample(8)
         .measure_batch(1, || {
-            black_box(direct().get(key, u64::MAX, 0).expect("direct V6 hit"));
+            black_box(direct().get(key, u64::MAX, 0).expect("direct V12 hit"));
         });
-    ctx.benchmark(format!("v6_verified_first_{page_bytes}"))
+    ctx.benchmark(format!("v12_verified_first_{page_bytes}"))
         .operations_per_sample(8)
         .measure_batch(1, || {
-            black_box(verified().get(key, u64::MAX, 0).expect("verified V6 hit"));
+            black_box(verified().get(key, u64::MAX, 0).expect("verified V12 hit"));
         });
 }
 

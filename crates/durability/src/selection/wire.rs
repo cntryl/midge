@@ -7,7 +7,7 @@ use bytes::BufMut;
 use cntryl_midge_core::common::MidgeResult;
 use serde::{de::DeserializeOwned, Serialize};
 
-const ROOT_MAGIC: [u8; 8] = *b"MDGERT11";
+const ROOT_MAGIC: [u8; 8] = *b"MDGERT12";
 const HEADER: usize = 12;
 const TRAILER: usize = 4;
 
@@ -45,6 +45,15 @@ pub(super) fn decode_bounded<T: Serialize + DeserializeOwned>(
     bytes: &[u8],
     limit: usize,
 ) -> MidgeResult<T> {
+    let end = checked_frame_end(magic, bytes, limit)?;
+    let value = rmp_serde::from_slice(&bytes[HEADER..end]).map_err(|_| invalid("payload"))?;
+    if encode_bounded(magic, &value, bytes.len())? != bytes {
+        return Err(invalid("noncanonical encoding"));
+    }
+    Ok(value)
+}
+
+pub(super) fn checked_frame_end(magic: [u8; 8], bytes: &[u8], limit: usize) -> MidgeResult<usize> {
     if !(HEADER + TRAILER..=limit).contains(&bytes.len()) || !bytes.starts_with(&magic) {
         return Err(invalid("frame kind, version or extent"));
     }
@@ -55,11 +64,7 @@ pub(super) fn decode_bounded<T: Serialize + DeserializeOwned>(
     {
         return Err(invalid("frame length or checksum"));
     }
-    let value = rmp_serde::from_slice(&bytes[HEADER..end]).map_err(|_| invalid("payload"))?;
-    if encode_bounded(magic, &value, bytes.len())? != bytes {
-        return Err(invalid("noncanonical encoding"));
-    }
-    Ok(value)
+    Ok(end)
 }
 
 impl Root {

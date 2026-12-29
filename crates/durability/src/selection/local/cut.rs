@@ -7,11 +7,12 @@ use super::{
 };
 use crate::selection::{namespace::Roles, wire};
 use cntryl_midge_core::common::time::calendar::{parse_rfc3339, rfc3339};
+use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::Durability;
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
-const MAGIC: [u8; 8] = *b"MDGEBK11";
+const MAGIC: [u8; 8] = *b"MDGEBK12";
 const CUT: &str = "CUT";
 const CHUNK: u64 = 64 * 1024;
 
@@ -240,6 +241,11 @@ impl BackupCut {
         let bytes = file.read_at(0, size).map_err(FsError::into_midge)?;
         if bytes.len() as u64 != size {
             return Err(invalid("short backup cut"));
+        }
+        if wire::checked_frame_end(*b"MDGEBK11", &bytes, MAX_ROOT_BYTES).is_ok() {
+            return Err(MidgeError::CompatibilityError(
+                "backup cut uses FORMAT 11, expected FORMAT 12".into(),
+            ));
         }
         let cut: Self = wire::decode(MAGIC, &bytes)?;
         if parse_rfc3339(&cut.captured_at).is_none() || cut.engine_version.is_empty() {

@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod cloud;
 mod edit;
 mod publication;
-const MANIFEST: [u8; 8] = *b"MDGEMF11";
-const INTENTS: [u8; 8] = *b"MDGEIN11";
+const MANIFEST: [u8; 8] = *b"MDGEMF12";
+const INTENTS: [u8; 8] = *b"MDGEIN12";
 use super::CONTROL_LIMIT as LIMIT;
 
 #[derive(Clone, Copy, Debug)]

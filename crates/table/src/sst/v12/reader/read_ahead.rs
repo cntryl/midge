@@ -65,7 +65,7 @@ impl ReadAhead {
             return Ok(None);
         }
         let bytes = usize::try_from(length).map_err(|_| invalid("scan window extent"))?;
-        let Ok(charge) = memory.reserve_spare(bytes, "V6 scan read-ahead") else {
+        let Ok(charge) = memory.reserve_spare(bytes, "V12 scan read-ahead") else {
             return Ok(None);
         };
         let charge = Arc::new(charge);
@@ -73,7 +73,7 @@ impl ReadAhead {
             .read_at_charged(range.start, length, Arc::clone(&charge))
             .map_err(FsError::into_midge)?;
         if fetched.len() != bytes {
-            return Err(invalid("short V6 scan read-ahead"));
+            return Err(invalid("short V12 scan read-ahead"));
         }
         let window = Window {
             start: range.start,

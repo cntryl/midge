@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 fn fragment_fixture() -> (
     Arc<cntryl_midge_core::io::MockFs>,
-    crate::compaction::v6_test_factory::V6Factory,
+    crate::compaction::v12_test_factory::V12Factory,
     CompactionPlan,
 ) {
     let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
-    let factory = crate::compaction::v6_test_factory::V6Factory::new(fs.clone(), 4096);
+    let factory = crate::compaction::v12_test_factory::V12Factory::new(fs.clone(), 4096);
     let mut plan = CompactionPlan::new(0, 2, 2).with_output_seq(10);
     plan.purpose = strategy::CompactionPurpose::Fragment {
         split_key: b"m".to_vec(),
@@ -42,7 +42,8 @@ fn fragment_metadata(
     names
         .iter()
         .map(|name| {
-            let summary = crate::compaction::v6_test_factory::summarize(factory.output_fs(), name)?;
+            let summary =
+                crate::compaction::v12_test_factory::summarize(factory.output_fs(), name)?;
             Ok(cntryl_midge_durability::metadata::FileMeta {
                 name: name.clone(),
                 level: 2,

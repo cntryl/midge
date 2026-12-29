@@ -20,7 +20,7 @@ impl CloudRecoveryMemory {
         let allowance = opts.memory_budget_bytes_for_wal_recovery();
         let checkpoint_workspace = if opts.has_explicit_cloud_wal_recovery_memory() {
             // A point near the 1/8 encoded limit can retain 1/16 in its
-            // input copy and 1/4 in V6 page scratch, plus file buffers.
+            // input copy and 1/4 in V12 page scratch, plus file buffers.
             // The parent also charges the decoder and every replay table.
             allowance / 8 * 3
         } else {

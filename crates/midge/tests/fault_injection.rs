@@ -4990,7 +4990,7 @@ mod chaos_real {
 }
 
 mod chaos_intent_log {
-    //! Verify that a durable FORMAT 11 compaction survives process death
+    //! Verify that a durable FORMAT 12 compaction survives process death
     //! between publication and garbage collection.
     use std::fs;
     use std::io::Write;

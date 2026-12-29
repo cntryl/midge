@@ -199,7 +199,7 @@ fn simulated(
                 && Some(entry.name.as_str()) != location.cache_root_exclusion())
         {
             return Err(MidgeError::CompatibilityError(
-                "unexpected entry in FORMAT 11 simulated cloud directory".into(),
+                "unexpected entry in FORMAT 12 simulated cloud directory".into(),
             ));
         }
         present |= entry.name == PRIVATE;

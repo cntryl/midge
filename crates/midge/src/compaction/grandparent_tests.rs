@@ -1,5 +1,5 @@
 use super::*;
-use crate::compaction::v6_test_factory::V6Factory;
+use crate::compaction::v12_test_factory::V12Factory;
 use cntryl_midge_core::io::{Fs, MockFs};
 use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::metadata::FileMeta;
@@ -18,9 +18,9 @@ fn parent(name: &str, lower: &[u8], upper: &[u8], bytes: u64) -> FileMeta {
     }
 }
 
-fn source_factory(with_range: bool) -> crate::MidgeResult<V6Factory> {
+fn source_factory(with_range: bool) -> crate::MidgeResult<V12Factory> {
     let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-    let factory = V6Factory::new(fs, 4096);
+    let factory = V12Factory::new(fs, 4096);
     let mut writer = factory.create()?;
     for key in [b"a", b"b", b"d", b"e", b"g", b"h"] {
         // Equal user-key versions must remain a single reduction group.
@@ -62,7 +62,7 @@ fn should_bound_grandparent_overlap_when_complete_disjoint_spans_are_feasible(
     assert_eq!(overlap_rolls.load(std::sync::atomic::Ordering::Relaxed), 2);
     let mut keys_seen = Vec::new();
     for name in outputs {
-        let summary = crate::compaction::v6_test_factory::summarize(factory.output_fs(), &name)?;
+        let summary = crate::compaction::v12_test_factory::summarize(factory.output_fs(), &name)?;
         let overlap: u64 = parents
             .iter()
             .filter(|parent| {

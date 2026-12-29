@@ -141,7 +141,7 @@ impl RemoteView {
     }
 
     /// # Errors
-    /// Refuses a changed generation, failed read or invalid V6 tail.
+    /// Refuses a changed generation, failed read or invalid V12 tail.
     pub fn reader(&self, memory: ReadMemory) -> MidgeResult<Reader<'_>> {
         Reader::open(
             self.id.file(&self.fs)?,
@@ -153,7 +153,7 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
-    /// Compare the checked V6 identity and bytes across local and remote
+    /// Compare the checked V12 identity and bytes across local and remote
     /// bindings. This does not establish a provider generation.
     #[must_use]
     pub fn same_content(&self, other: &Self) -> bool {
@@ -188,18 +188,19 @@ impl VerifiedTable {
         if cloud.supports_file_upload() && self.length > FILE_UPLOAD_PART_BYTES as u64 {
             return self.upload_parts(local, cloud, deadline, memory);
         }
-        let length = usize::try_from(self.length).map_err(|_| invalid("V6 upload extent"))?;
+        let length = usize::try_from(self.length).map_err(|_| invalid("V12 upload extent"))?;
         // A late callback retains its charge.
-        let charge = memory.reserve(length.saturating_mul(WHOLE_BODY_COPIES), "cloud V6 upload")?;
+        let charge =
+            memory.reserve(length.saturating_mul(WHOLE_BODY_COPIES), "cloud V12 upload")?;
         let file = self.id.file(local)?;
         if file.len().map_err(super::FsError::into_midge)? != self.length {
-            return Err(invalid("V6 length changed before upload"));
+            return Err(invalid("V12 length changed before upload"));
         }
         let bytes = file
             .read_at(0, self.length)
             .map_err(super::FsError::into_midge)?;
         if bytes.len() != length || crate::selection::digest(&bytes) != self.digest {
-            return Err(invalid("V6 bytes changed before upload"));
+            return Err(invalid("V12 bytes changed before upload"));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_sst_upload", |_| {
             Err(cntryl_midge_core::MidgeError::Io(std::io::Error::other(
@@ -221,7 +222,7 @@ impl VerifiedTable {
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
     ) -> MidgeResult<()> {
-        let charge = memory.reserve(part_workspace(cloud), "cloud V6 multipart upload")?;
+        let charge = memory.reserve(part_workspace(cloud), "cloud V12 multipart upload")?;
         let file = super::open_persistent_handle(
             local,
             &super::FsPath::new(self.id.name()),
@@ -229,7 +230,7 @@ impl VerifiedTable {
         )
         .map_err(super::FsError::into_midge)?;
         if file.len().map_err(super::FsError::into_midge)? != self.length {
-            return Err(invalid("V6 length changed before upload"));
+            return Err(invalid("V12 length changed before upload"));
         }
         let mut hash = sha2::Sha256::new();
         let mut content_crc32c = 0;
@@ -240,14 +241,14 @@ impl VerifiedTable {
                 .read_at(start, size)
                 .map_err(super::FsError::into_midge)?;
             if bytes.len() as u64 != size {
-                return Err(invalid("short V6 table before upload"));
+                return Err(invalid("short V12 table before upload"));
             }
             hash.update(&bytes);
             content_crc32c = crc32c::crc32c_append(content_crc32c, &bytes);
             start += size;
         }
         if <[u8; 32]>::from(hash.finalize()) != self.digest {
-            return Err(invalid("V6 bytes changed before upload"));
+            return Err(invalid("V12 bytes changed before upload"));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_sst_upload", |_| {
             Err(cntryl_midge_core::MidgeError::Io(std::io::Error::other(
@@ -344,7 +345,7 @@ impl VerifiedTable {
         let (head, version) = self.identity(&copy.target)?;
         let _window = copy
             .memory
-            .reserve(DIGEST_WINDOW, "V6 copied table verification")?;
+            .reserve(DIGEST_WINDOW, "V12 copied table verification")?;
         self.check_digest(&copy.target, &head, DIGEST_WINDOW)?;
         self.remote = Some(version);
         Ok(())
@@ -381,11 +382,11 @@ impl VerifiedTable {
         let io = BlockingCloud::new(cloud, deadline);
         let (head, version) = self.identity(&io)?;
         let preferred = usize::try_from(self.length.min(PREFERRED_READBACK_WINDOW as u64))
-            .map_err(|_| invalid("V6 readback extent"))?;
+            .map_err(|_| invalid("V12 readback extent"))?;
         let charge = memory
-            .reserve_spare(preferred, "V6 remote digest readback")
+            .reserve_spare(preferred, "V12 remote digest readback")
             .or_else(|_| {
-                memory.reserve(preferred.min(DIGEST_WINDOW), "V6 remote digest readback")
+                memory.reserve(preferred.min(DIGEST_WINDOW), "V12 remote digest readback")
             })?;
         let window = charge.bytes();
         let io = io.with_reservation(Arc::new(charge));
@@ -492,7 +493,7 @@ impl VerifiedTable {
         cloud: Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &ReadMemory,
-    ) -> MidgeResult<cntryl_midge_table::sst::v6::Properties> {
+    ) -> MidgeResult<cntryl_midge_table::sst::v12::Properties> {
         if self.remote.is_none() {
             return Err(invalid("missing selected table generation"));
         }
@@ -501,14 +502,14 @@ impl VerifiedTable {
         let fs = fs.with_deadline(*deadline);
         let file = self.id.file(&fs)?;
         if fingerprint(file.as_ref(), self.length, memory)? != self.digest {
-            return Err(invalid("selected cloud V6 content changed"));
+            return Err(invalid("selected cloud V12 content changed"));
         }
         let reader =
             Reader::open(file, self.id.table, self.id.family, memory.clone())?.without_cache();
         reader.verify()?;
         let properties = reader.properties()?;
         if properties.max_sequence != self.max_sequence {
-            return Err(invalid("selected cloud V6 sequence changed"));
+            return Err(invalid("selected cloud V12 sequence changed"));
         }
         Ok(properties)
     }

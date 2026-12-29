@@ -337,7 +337,7 @@ probes are called out afterward so they are not counted as production leaves.
 | `wal/append_completion.rs`, `wal/footer_completion.rs`, `wal/writer_authority.rs`, `wal/writer_effect.rs` | Pending append/footer receipt settlement, exact footer identity, request authority admission/activation, one-shot physical effects, and whether an error occurred before or after effect start. | Append/footer completion, writer-effect, and writer-authority direct backfill slices are documented below. Existing writer-group and Midge strict-write/cloud-footer suites qualify selected consumers. |
 
 `metadata/checkpoint_policy_probe.rs` was an experimental fixture removed
-at the FORMAT 11 cutover.
+at the FORMAT 12 cutover.
 `metadata/recovery_progress_fixture.rs`, `wal/recovery/fixture.rs`, nested
 `tests.rs`/`*_tests.rs`, and `crates/durability/tests/wal_encoding_allocations.rs`
 are test fixtures or test-only evidence, not production module leaves.

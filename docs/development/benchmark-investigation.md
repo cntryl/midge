@@ -83,7 +83,7 @@ checks remain mandatory. Every attempt, including failures, retains archives.
 
 ## Historical checkpoint policy probe
 
-The pre-FORMAT 11 `benchmark_investigation` example used real
+The pre-FORMAT 12 `benchmark_investigation` example used real
 `ManifestStore` journal framing, fsync, snapshot staging
 and truncation on a private filesystem. Three repeats cover fixed synthetic
 SST cardinalities 16/64/256 and snapshot edit intervals 1/16/64, with 512 real
@@ -105,7 +105,7 @@ forced-publication/crash/frontier controls or final hour acceptance in #752.
 
 The previous SST coverage locality probe was removed with the per-family frontier
 cutover in #819. Recovery now selects complete transactions from persisted family
-frontiers and does not probe SST values. FORMAT 11 removed the exploratory
+frontiers and does not probe SST values. FORMAT 12 removed the exploratory
 example along with the old manifest checkpoint policy.
 
 Run the current engine recovery controls with Cargo.

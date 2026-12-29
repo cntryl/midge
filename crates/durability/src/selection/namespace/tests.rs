@@ -23,6 +23,33 @@ fn should_refuse_residue_before_claiming_an_unmarked_directory() {
 }
 
 #[test]
+fn should_refuse_the_previous_format_without_replacing_its_namespace() {
+    // Arrange
+    let claim = owner(1, Roles::ALL);
+    let mut prior = claim.encode();
+    prior[..8].copy_from_slice(b"MDGENS11");
+    let checksum = crc32c::crc32c(&prior[..41]);
+    prior[41..].copy_from_slice(&checksum.to_le_bytes());
+    let files = BTreeMap::from([(NAMESPACE.to_owned(), prior.to_vec())]);
+    let device = CrashDevice::with_files(&files);
+    let cloud = CloudStorage::with_mock();
+    let deadline = OperationDeadline::unbounded();
+    let io = BlockingCloud::new(&cloud, &deadline);
+    io.put_with_precondition(NAMESPACE, prior.to_vec(), &StoragePrecondition::IfAbsent)
+        .unwrap();
+
+    // Act
+    let local = claim.claim_local(&device.fs());
+    let remote = claim.claim_cloud(&cloud, "", &deadline);
+
+    // Assert
+    assert!(matches!(local, Err(MidgeError::CompatibilityError(_))));
+    assert!(matches!(remote, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(device.files(), files);
+    assert_eq!(io.get_optional(NAMESPACE).unwrap(), Some(prior.to_vec()));
+}
+
+#[test]
 fn should_resume_only_the_original_claim_when_directory_sync_is_uncertain() {
     for effect in [FaultEffect::Before, FaultEffect::After] {
         // Arrange

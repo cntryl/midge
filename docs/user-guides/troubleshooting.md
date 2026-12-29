@@ -33,7 +33,7 @@ were acknowledged but not yet flushed to an SST are only in the WAL.
 3. If the WAL cannot be found, keep the database closed and run the read-only
    `midge salvage --json <db-path>` command on a stable copy. It exports only
    data supported by the selected metadata and WAL evidence; it does not make
-   the original database writable. See the [salvage instructions](verification.md#read-only-format-11-salvage).
+   the original database writable. See the [salvage instructions](verification.md#read-only-format-12-salvage).
 
 Do not create an empty file or edit `ROOT` to get past the error. Every file is
 checked against the length and digest in the root. A lost cloud cache is

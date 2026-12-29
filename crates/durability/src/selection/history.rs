@@ -24,7 +24,7 @@ pub(super) mod cloud;
 mod private;
 pub(super) use private::PrivateHistory;
 
-const MAGIC: [u8; 8] = *b"MDGEWH11";
+const MAGIC: [u8; 8] = *b"MDGEWH12";
 const MAX_PAGES: u8 = 14;
 
 /// Flush the oldest families once the history reaches this many pages.

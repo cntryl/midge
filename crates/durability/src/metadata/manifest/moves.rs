@@ -29,7 +29,7 @@ pub fn validate_sst_move(
 }
 
 /// Revalidate the complete placement and overlap proof. A selected publication
-/// separately checks immutable V6 digests and generations in its catalog.
+/// separately checks immutable V12 digests and generations in its catalog.
 ///
 /// # Errors
 /// Rejects stale source metadata, incomplete bounds and conflicting coverage.

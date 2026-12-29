@@ -184,7 +184,7 @@ fn should_refuse_output_before_creating_a_file_when_the_pool_cannot_admit_the_wr
 }
 
 #[test]
-fn should_recover_the_selected_v6_compaction_when_the_source_tables_are_retired() -> MidgeResult<()>
+fn should_recover_the_selected_v12_compaction_when_the_source_tables_are_retired() -> MidgeResult<()>
 {
     // Arrange
     let directory = tempfile::tempdir()?;
@@ -233,7 +233,7 @@ fn should_recover_the_selected_v6_compaction_when_the_source_tables_are_retired(
     Ok(())
 }
 
-fn assert_v6_range_fragments(
+fn assert_v12_range_fragments(
     fs: &dyn Fs,
     catalog: &Catalog,
     budget: &ResourceBudget,
@@ -262,7 +262,7 @@ fn assert_v6_range_fragments(
 }
 
 #[test]
-fn should_preserve_v6_snapshot_visibility_when_a_range_crosses_multiple_output_cuts(
+fn should_preserve_v12_snapshot_visibility_when_a_range_crosses_multiple_output_cuts(
 ) -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;
@@ -337,7 +337,7 @@ fn should_preserve_v6_snapshot_visibility_when_a_range_crosses_multiple_output_c
     assert!(peak > 0 && peak <= budget.limit());
     assert!(catalog.retired(input.table));
     assert_eq!(view.pinned_sst_names().len(), names.len());
-    assert_v6_range_fragments(fs.as_ref(), &catalog, &budget)?;
+    assert_v12_range_fragments(fs.as_ref(), &catalog, &budget)?;
     for sequence in [3, 5, 6] {
         let mut expected = Vec::new();
         for index in 0..96 {
@@ -366,7 +366,7 @@ fn should_preserve_v6_snapshot_visibility_when_a_range_crosses_multiple_output_c
 }
 
 #[test]
-fn should_compact_twenty_thousand_v6_ranges_with_one_mib() -> MidgeResult<()> {
+fn should_compact_twenty_thousand_v12_ranges_with_one_mib() -> MidgeResult<()> {
     // Arrange: the input is larger than the entire compaction pool. Leave
     // the output target at its default so the writer must account for ranges.
     const RANGES: u32 = 20_000;

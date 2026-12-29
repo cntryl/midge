@@ -135,7 +135,7 @@ impl CatalogEdit {
                 {
                     return Err(invalid("foreign flush output"));
                 }
-                // V6 input and decoded pages belong to the worker budget.
+                // V12 input and decoded pages belong to the worker budget.
                 // Only metadata edits use the bounded control-object child.
                 let proof = table.verify_flush(
                     journal.selector.fs.as_ref(),

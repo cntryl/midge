@@ -58,7 +58,7 @@ fn selected_backup(artifact: &Path) -> Root {
 }
 
 #[test]
-fn should_recover_the_selected_cut_when_restoring_a_format_11_backup() {
+fn should_recover_the_selected_cut_when_restoring_a_format_12_backup() {
     // Arrange
     let artifact = tempfile::tempdir().unwrap();
     let root = selected_backup(artifact.path());
@@ -83,7 +83,7 @@ fn should_recover_the_selected_cut_when_restoring_a_format_11_backup() {
 
     // Assert
     assert_eq!(restored, root);
-    assert_eq!(manifest.database_format_version, 11);
+    assert_eq!(manifest.database_format_version, 12);
     assert_eq!(manifest.durability_frontier, 6);
     assert_eq!(manifest.objects.len(), before.len());
     assert_eq!(catalog.family_id("events"), Some(1));

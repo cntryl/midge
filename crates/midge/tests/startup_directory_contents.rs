@@ -9,7 +9,7 @@ fn open(path: &std::path::Path) -> cntryl_midge::MidgeResult<Engine> {
 }
 
 #[test]
-fn should_recover_strict_writes_from_the_exclusive_format_11_root() -> cntryl_midge::MidgeResult<()>
+fn should_recover_strict_writes_from_the_exclusive_format_12_root() -> cntryl_midge::MidgeResult<()>
 {
     // Arrange
     let directory = tempfile::tempdir()?;
@@ -31,7 +31,7 @@ fn should_recover_strict_writes_from_the_exclusive_format_11_root() -> cntryl_mi
     assert_eq!(value.as_deref(), Some(b"value".as_slice()));
     assert_eq!(
         std::fs::read(path.join("FORMAT"))?,
-        b"midge-format-version=11\n"
+        b"midge-format-version=12\n"
     );
     assert!(path.join("NAMESPACE").is_file());
     assert!(path.join("ROOT").is_file());
@@ -41,7 +41,7 @@ fn should_recover_strict_writes_from_the_exclusive_format_11_root() -> cntryl_mi
 }
 
 #[test]
-fn should_report_unaccounted_format_11_tables_without_removing_them(
+fn should_report_unaccounted_format_12_tables_without_removing_them(
 ) -> cntryl_midge::MidgeResult<()> {
     // Arrange
     let dir = tempfile::tempdir()?;
@@ -69,7 +69,7 @@ fn should_report_unaccounted_format_11_tables_without_removing_them(
 
 #[test]
 fn should_preserve_every_file_when_refusing_an_unsupported_format() {
-    for version in [9, 10, 12] {
+    for version in [9, 10, 11, 13] {
         // Arrange
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();

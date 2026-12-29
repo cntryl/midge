@@ -51,7 +51,7 @@ impl StorageVerifier {
         )
     }
 
-    /// Verify a local FORMAT 11 selection without opening an engine runtime.
+    /// Verify a local FORMAT 12 selection without opening an engine runtime.
     ///
     /// This path-only check does not load provider configuration or inspect
     /// remote cloud objects. Use [`Self::verify_storage`] for verification that
@@ -65,12 +65,12 @@ impl StorageVerifier {
     ) -> MidgeResult<StorageVerificationReport> {
         let path = path.into();
         let root = super::startup::existing_host_root(&path)?;
-        // Decode one V6 table at a time, allowing stored and decoded frames,
+        // Decode one V12 table at a time, allowing stored and decoded frames,
         // the active directory path and the restart cursor.
         let memory = ResourceBudget::new(4 * cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE);
         let cut = local::inspect(root.as_ref(), &memory)?.ok_or_else(|| {
             MidgeError::CompatibilityError(format!(
-                "expected a local FORMAT 11 selection at '{}'",
+                "expected a local FORMAT 12 selection at '{}'",
                 path.display()
             ))
         })?;
@@ -411,7 +411,7 @@ pub(super) fn verify_storage_online(
                     .inspect(memory, deadline)
                     .map(|cut| selected_report(&cut, Some(runtime_health))),
                 None => Err(MidgeError::Fenced(format!(
-                    "verification requires a selected FORMAT 11 cut for '{}'",
+                    "verification requires a selected FORMAT 12 cut for '{}'",
                     db_path.display()
                 ))),
             };

@@ -215,7 +215,7 @@ impl SpilledRuntime {
     }
 }
 
-/// The state of a fresh FORMAT 11 database in a simulated versioned store.
+/// The state of a fresh FORMAT 12 database in a simulated versioned store.
 pub(in crate::runtime) fn create_test_cloud_state(
     db_path: &std::path::Path,
 ) -> cntryl_midge_core::common::MidgeResult<RuntimeState> {

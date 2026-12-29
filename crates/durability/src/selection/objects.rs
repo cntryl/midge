@@ -85,7 +85,7 @@ impl CopyObjects<'_> {
 
 pub(super) fn version(head: &ObjectMetadata) -> MidgeResult<String> {
     let identity = (&head.etag, &head.generation);
-    Ok(hex::encode(digest(&wire::encode(*b"MDGEMV11", &identity)?)))
+    Ok(hex::encode(digest(&wire::encode(*b"MDGEMV12", &identity)?)))
 }
 
 fn verify(

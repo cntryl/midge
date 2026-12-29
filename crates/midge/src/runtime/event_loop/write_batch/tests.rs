@@ -1930,7 +1930,7 @@ fn should_promise_nothing_for_buffered_units_when_lease_lapses_inside_coalesced_
 
     // Assert
     // Only the first unit reached memory. Both callers have unknown outcomes.
-    // FORMAT 11 replays only the selected prefix. Losing the lease before
+    // FORMAT 12 replays only the selected prefix. Losing the lease before
     // the group barrier must leave both unsynced frames outside that prefix.
     assert_eq!(selected.active, installed);
     assert!(

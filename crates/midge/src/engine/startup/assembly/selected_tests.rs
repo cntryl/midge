@@ -30,7 +30,7 @@ fn write(
 fn verify_layout(path: &Path) -> MidgeResult<()> {
     assert_eq!(
         std::fs::read(path.join(files::FORMAT))?,
-        b"midge-format-version=11\n"
+        b"midge-format-version=12\n"
     );
     assert!(path.join("ROOT").is_file());
     for legacy in [
@@ -133,7 +133,7 @@ fn should_restore_the_exclusive_writers_online_cut_when_reopening_a_selected_loc
     let mut restored = open(&restore_options)?;
 
     // Assert
-    assert_eq!(cut.database_format_version, 11);
+    assert_eq!(cut.database_format_version, 12);
     assert_eq!(cut.durability_frontier, first);
     assert_eq!(restored_cut, cut);
     assert!(second > first);

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-#[path = "verification_cli/format_11.rs"]
-mod format_11;
+#[path = "verification_cli/format_12.rs"]
+mod format_12;
 
 fn fixture_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
@@ -376,7 +376,7 @@ fn should_report_storage_failure_when_a_selected_control_file_is_a_directory() {
 
 #[test]
 fn should_preserve_compatibility_errors_when_a_selected_store_has_an_incompatible_marker() {
-    for version in [9, 10, 12] {
+    for version in [9, 10, 11, 13] {
         // Arrange
         let temp = TempDir::new().expect("database directory");
         let root = temp.path();
@@ -485,7 +485,7 @@ fn should_reject_populated_release_fixtures_when_midge_verify_runs() {
         assert!(report["message"]
             .as_str()
             .expect("compatibility message")
-            .contains("Compatibility error: expected a local FORMAT 11 selection"));
+            .contains("Compatibility error: expected a local FORMAT 12 selection"));
         assert_eq!(
             std::fs::read(path.join("FORMAT")).expect("reread fixture marker"),
             before
@@ -561,10 +561,10 @@ fn should_emit_v1_corruption_error_json_given_future_format_when_midge_verify_ru
     // Arrange
     let directory = tempfile::tempdir().expect("create future format fixture");
     write_empty_database(directory.path());
-    std::fs::write(directory.path().join("FORMAT"), "midge-format-version=12\n")
+    std::fs::write(directory.path().join("FORMAT"), "midge-format-version=13\n")
         .expect("write future format marker");
     let output_path = directory.path().to_str().expect("fixture path");
-    let expected_message = "Compatibility error: expected FORMAT 11";
+    let expected_message = "Compatibility error: expected FORMAT 12";
     let expected_template = include_str!("fixtures/verification/corruption_error_v1.json").trim();
     let expected: Value = serde_json::from_str(&expected_template.replace(
         "{{message}}",

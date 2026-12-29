@@ -96,7 +96,7 @@ pub fn spill_files(db_path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The single transaction these fixtures write fits in ordinary TX11
+/// The single transaction these fixtures write fits in ordinary TX12
 /// chunks. Check the physical envelope even when recovery ignores its tail.
 #[derive(Debug, Default)]
 pub struct SpillFrames {
@@ -124,11 +124,11 @@ pub fn read_wal_frames(path: &Path) -> SpillFrames {
         let header = offset == 0;
         offset = header_end + length;
         if header {
-            assert!(payload.starts_with(b"MDGEWL11"));
+            assert!(payload.starts_with(b"MDGEWL12"));
             continue;
         }
         assert!(!frames.committed, "unexpected data after commit");
-        assert!(payload.starts_with(b"TX11"));
+        assert!(payload.starts_with(b"TX12"));
         let mut fields = &payload[4..];
         let family = fields.get_u32_le();
         let id = fields.get_u64_le();

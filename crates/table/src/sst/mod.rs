@@ -1,10 +1,10 @@
 //! Sorted string tables.
 //!
-//! SST V6 is the only table format. Writers stream sorted rows into pages and
+//! SST V12 is the only table format. Writers stream sorted rows into pages and
 //! a partitioned index; readers work from any positioned-read object, local
 //! or remote, and charge every retained page to the caller's read budget.
 //!
-//! - **v6**: the file format, writer and reader
+//! - **v12**: the file format, writer and reader
 //! - **`page`** / **`rows`**: the data page grammar, written and read
 //! - **encoding**: restart-compressed row encoding
 //! - **types**: block handles and range tombstone encoding
@@ -24,7 +24,7 @@ pub mod read_path_metrics;
 pub(crate) mod rows;
 pub mod traits;
 pub mod types;
-pub mod v6;
+pub mod v12;
 
 pub use read_amp_metrics::ReadAmpMetrics;
 

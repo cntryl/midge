@@ -16,7 +16,7 @@ local and cloud-backed operation in controlled deployments.
 - Keep the database path private to one active engine writer. Midge is not a
   multi-process lock coordinator.
 - Do not keep other files in the database directory. An open refuses a directory
-  that has files but no FORMAT 11 namespace, and deletes nothing in it. In a
+  that has files but no FORMAT 12 namespace, and deletes nothing in it. In a
   database, Midge removes only files that it wrote itself and has replaced.
 
 ## Normal operation
@@ -72,7 +72,7 @@ separate copy before changing production traffic.
    Check the format marker, read the original values, write a new key and
    verify it after a clean shutdown and restart. For cloud storage, use the
    configured verifier and test recovery with a fresh cache.
-4. Rehearse rollback on a second destination. FORMAT 11 has no binary rollback,
+4. Rehearse rollback on a second destination. FORMAT 12 has no binary rollback,
    so start the old binary on the preserved original database. Check that the
    original values are there and the new key is absent. Record the recovery time
    and the writes that the application must replay before moving traffic.

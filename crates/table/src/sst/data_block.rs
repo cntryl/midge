@@ -1,4 +1,4 @@
-//! V5 restart directory. Offsets are little endian u32, followed by a u32
+//! Point-page restart directory. Offsets are little endian u32, followed by a u32
 //! count. Bit 31 marks a restart whose user key continues the previous run.
 //! Offsets and the data extent stay below 2 GiB; normal writes additionally
 //! enforce their existing 64 MiB decoded-block admission bound.
@@ -147,5 +147,5 @@ fn word(data: &[u8], offset: usize) -> MidgeResult<u32> {
 }
 
 fn corrupt(message: &str) -> MidgeError {
-    MidgeError::Corruption(format!("SST V5 {message}"))
+    MidgeError::Corruption(format!("SST point page: {message}"))
 }

@@ -12,7 +12,7 @@ pub fn seed_db(path: &Path) {
     finish_open(result);
 }
 
-// A newly seeded, empty FORMAT 11 database has exactly one file of each kind.
+// A newly seeded, empty FORMAT 12 database has exactly one file of each kind.
 // Catch fixture drift instead of mutating an unselected file.
 fn only_file(path: &Path, prefix: &str) -> String {
     let mut files = std::fs::read_dir(path)

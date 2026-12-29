@@ -479,7 +479,7 @@ mod cloud_remote_sst {
             .expect("write transaction");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
-        // Keep the first block outside the V6 tail loaded with the pin.
+        // Keep the first block outside the V12 tail loaded with the pin.
         let padding = crate::hybrid_storage::incompressible_value(128 * 1024, 7);
         tx.put(b"z".to_vec(), padding, None).unwrap();
         tx.commit(WriteOptions::cloud_strict())
@@ -1322,7 +1322,7 @@ mod cloud_snapshot_retirement {
         successor.shutdown(Duration::from_secs(30)).unwrap();
         drop(successor);
 
-        // FORMAT 11 defers physical collection and recovers only live tables.
+        // FORMAT 12 defers physical collection and recovers only live tables.
         reset_dir(&root.join("cache"));
         let mut reopened = Engine::open(options).expect("cold reopen after release");
         assert_eq!(selected_sst_names(&reopened), live);

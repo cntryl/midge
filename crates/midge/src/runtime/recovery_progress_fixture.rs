@@ -355,7 +355,7 @@ fn seed_inventory(root: &Path, inventory_entries: usize) -> MidgeResult<Vec<Veri
     use cntryl_midge_durability::selection::table::TableId;
     use cntryl_midge_table::sst::{
         read_memory::ReadMemory,
-        v6::{Builder, Point},
+        v12::{Builder, Point},
     };
     let directory = root.join("cloud/sst");
     std::fs::create_dir_all(&directory)?;

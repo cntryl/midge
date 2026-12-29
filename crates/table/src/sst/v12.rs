@@ -1,4 +1,4 @@
-//! Checked V6 format primitives shared by streaming and buffered tables.
+//! Checked V12 format primitives shared by streaming and buffered tables.
 
 use super::read_memory::ReadMemory;
 use super::types::BlockHandle;
@@ -35,8 +35,8 @@ pub use writer::{Builder, Stream};
 pub const FRAME_OVERHEAD: usize = 20;
 pub const FOOTER_SIZE: usize = 96;
 pub const TAIL_BYTES: usize = 64 * 1024;
-const MAGIC: &[u8; 8] = b"MDGESST6";
-const VERSION: u16 = 6;
+const MAGIC: &[u8; 8] = b"MDGSST12";
+const VERSION: u16 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -49,11 +49,11 @@ pub enum Kind {
 }
 
 fn invalid(message: &str) -> MidgeError {
-    MidgeError::Corruption(format!("SST V6: {message}"))
+    MidgeError::Corruption(format!("SST V12: {message}"))
 }
 
 fn unsupported(message: &str) -> MidgeError {
-    MidgeError::CompatibilityError(format!("SST V6: {message}"))
+    MidgeError::CompatibilityError(format!("SST V12: {message}"))
 }
 
 fn checked_payload(bytes: &[u8], minimum: usize) -> MidgeResult<&[u8]> {
@@ -95,7 +95,7 @@ fn write_frame(
 ) -> MidgeResult<usize> {
     if !(1..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&page.len()) {
         return Err(MidgeError::ResourceLimit(
-            "V6 page outside decoded extent limit".into(),
+            "V12 page outside decoded extent limit".into(),
         ));
     }
     let compressed = match policy {
@@ -182,7 +182,7 @@ pub fn decode_frame(
     if hint.decode_limit != decoded || hint.reservation_limit != decoded {
         return Err(invalid("codec length differs from page header"));
     }
-    let charge = memory.reserve(decoded, "SST V6 decoded page")?;
+    let charge = memory.reserve(decoded, "SST V12 decoded page")?;
     let cacheable = !memory.is_borrowed(&charge);
     let data = decompress_block(payload, codec)?;
     if data.len() != decoded {

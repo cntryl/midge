@@ -1,8 +1,8 @@
-//! Inspect verified V6 point and range pages in the selected cloud tables.
+//! Inspect verified V12 point and range pages in the selected cloud tables.
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
 use cntryl_midge_core::types::KeyState;
-use cntryl_midge_table::sst::v6::Reader;
+use cntryl_midge_table::sst::v12::Reader;
 use std::path::Path;
 
 pub(super) fn tombstone_sequences(root: &Path, engine: &cntryl_midge::Engine, cf: u32) -> Vec<u64> {

@@ -7,11 +7,11 @@ and version numbers use [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Compatibility expectations for pre-1.0 releases are defined in [docs/development/stability-policy.md](docs/development/stability-policy.md).
 
-## [Unreleased]
+## [0.12.0]
 
 ### Changed
 
-- **Breaking:** Midge creates and opens database FORMAT 11 with SST V6 only.
+- **Breaking:** Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
   Databases, caches and backups of earlier formats are refused with
   `CompatibilityError` and are not changed. Export and import the data as the
   [migration guide](docs/operations/migration-guide.md) describes (#1457).
@@ -20,6 +20,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - One atomically replaced root now names the exact manifest, intents, WAL and
   writer. Recovery restores that state or refuses to open.
 - `cloud_async()` waits for the local WAL sync and a durable recovery boundary.
+- A planned cloud writer handoff requires an empty private cache for the
+  replacement. Ordinary same-cache recovery remains available to the writer.
 - `background_write_bytes_per_second` applies to local flushes and to
   compaction. Cloud flushes are not paced.
 
@@ -28,7 +30,7 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - **Breaking:** `Engine::upgrade_format_9`, the writable salvage recovery policy
   and `OpenOptionsBuilder::amortized_sync_floor`.
 - **Breaking:** `OpenOptionsBuilder::block_cache_policy` and
-  `OpenOptions::block_cache_policy_value` were removed. V6 readers manage their
+  `OpenOptions::block_cache_policy_value` were removed. V12 readers manage their
   page caches within the read-memory budget.
 
 ### Fixed
@@ -44,7 +46,7 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 ### Rollback
 
 - Rollback needs the original database and its binary. An earlier release cannot
-  open a FORMAT 11 database.
+  open a FORMAT 12 database.
 
 ## [0.11.10] - 2026-12-27
 
@@ -1463,7 +1465,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.9...HEAD
+[0.12.0]: https://github.com/cntryl/midge/compare/v0.11.10...v0.12.0
+[0.11.10]: https://github.com/cntryl/midge/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/cntryl/midge/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/cntryl/midge/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/cntryl/midge/compare/v0.11.6...v0.11.7

@@ -1,8 +1,8 @@
-//! Locate point frames through the selected FORMAT 11 catalog and V6 index.
+//! Locate point frames through the selected FORMAT 12 catalog and V12 index.
 use cntryl_midge::MidgeResult;
 use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::RealFs};
 use cntryl_midge_durability::selection::{local, Catalog};
-use cntryl_midge_table::sst::v6::{
+use cntryl_midge_table::sst::v12::{
     Boundary, Footer, Kind, FOOTER_SIZE, FRAME_OVERHEAD, TAIL_BYTES,
 };
 use std::io::{Seek, SeekFrom, Write};

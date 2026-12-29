@@ -7,7 +7,7 @@
 //! This implementation uses double hashing to reduce false positives and supports both
 //! serialization beside each data page and in-memory queries.
 //!
-//! A V6 point index keeps one filter per data page next to that page's fence.
+//! A V12 point index keeps one filter per data page next to that page's fence.
 
 pub mod reader;
 pub mod writer;

@@ -1,5 +1,4 @@
-//! FORMAT 11 selection primitives. Engine admission stays on the current
-//! formats until all readers, writers and recovery paths can switch together.
+//! FORMAT 12 selection primitives for local and cloud storage.
 
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,10 @@ mod wire;
 const ROOT: &str = "ROOT";
 const STAGED_ROOT: &str = "ROOT.tmp";
 
+/// Database format written and opened by the current selection implementation.
+pub const FORMAT_VERSION: u32 = 12;
+const LOCAL_FORMAT_MARKER: &[u8] = b"midge-format-version=12\n";
+
 pub const MAX_ROOT_BYTES: usize = 64 * 1024;
 const CONTROL_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_CONTROL_BYTES: u64 = CONTROL_LIMIT as u64;
@@ -44,7 +47,7 @@ pub(super) fn digest(bytes: &[u8]) -> Fingerprint {
 }
 
 fn invalid(reason: &str) -> MidgeError {
-    MidgeError::Corruption(format!("invalid FORMAT 11 selection: {reason}"))
+    MidgeError::Corruption(format!("invalid FORMAT 12 selection: {reason}"))
 }
 
 /// A table is selected by an object version that can never name other bytes.

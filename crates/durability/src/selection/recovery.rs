@@ -46,7 +46,7 @@ pub(super) fn materialize_bounded(
         let record = row.into_record(Some(txn.id));
         apply_record_with_memory(&record, &mut memtables, Some(memory))?;
         // A single admitted transaction may exceed the soft flush target.
-        // Keep it in the charged live pool if it fits. Encoded V6 estimates
+        // Keep it in the charged live pool if it fits. Encoded V12 estimates
         // include repeated index keys that are not resident in a memtable.
         if *first.get_or_insert(txn.commit) != txn.commit && memory.used() > target {
             return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(

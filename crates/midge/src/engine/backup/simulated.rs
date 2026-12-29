@@ -130,7 +130,7 @@ pub(super) fn restore(
 ) -> MidgeResult<BackupManifest> {
     if !artifact.join("CUT").try_exists()? || artifact.join("NAMESPACE").try_exists()? {
         return Err(MidgeError::CompatibilityError(
-            "expected a FORMAT 11 cloud backup".into(),
+            "expected a FORMAT 12 cloud backup".into(),
         ));
     }
     let objects = inventory(artifact)?;

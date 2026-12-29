@@ -15,7 +15,7 @@ use cntryl_midge_core::common::{
 };
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
-use cntryl_midge_table::sst::v6::Reader;
+use cntryl_midge_table::sst::v12::Reader;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -157,19 +157,19 @@ impl<'a> TableFactory<'a> {
     fn identity(&self, path: &Path) -> MidgeResult<TableId> {
         let name = path
             .to_str()
-            .ok_or_else(|| invalid("invalid V6 filename"))?;
+            .ok_or_else(|| invalid("invalid V12 filename"))?;
         let id = TableId {
             database: self.database,
             family: self.family,
             table: TableId::lookup_key(name)?,
         };
         if id.name() != name {
-            return Err(invalid("foreign V6 filename"));
+            return Err(invalid("foreign V12 filename"));
         }
         Ok(id)
     }
 
-    /// Stream the complete frozen family into a new V6 table and verify
+    /// Stream the complete frozen family into a new V12 table and verify
     /// the physical output against the source before preparing its intent.
     ///
     /// # Errors
@@ -196,7 +196,7 @@ impl<'a> TableFactory<'a> {
         let mut writer = self.create_for_compaction(budget.clone())?;
         let name = writer
             .output_name()
-            .ok_or_else(|| invalid("missing V6 output ID"))?;
+            .ok_or_else(|| invalid("missing V12 output ID"))?;
         let path = Path::new(&name);
         let id = self.identity(path)?;
         on_reserved(id);
@@ -251,7 +251,7 @@ impl SstFactory for TableFactory<'_> {
     fn create_for_compaction(&self, budget: ResourceBudget) -> MidgeResult<Box<dyn DynSstWriter>> {
         cntryl_midge_core::failpoints::fail_point!("midge::sst::inject_no_space_on_create", |_| {
             Err(cntryl_midge_core::common::MidgeError::NoSpace(
-                "create V6 output".into(),
+                "create V12 output".into(),
             ))
         });
         let id = TableId {

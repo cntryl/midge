@@ -48,7 +48,7 @@ impl<W: Write> Output<W> {
         };
         let _codec = if let Some(charge) = self.charge.as_ref().filter(|_| oversized) {
             let bytes = data.len().saturating_mul(buffers);
-            match charge.reserve_related(bytes, "V6 oversized page codec") {
+            match charge.reserve_related(bytes, "V12 oversized page codec") {
                 Ok(reservation) => Some(reservation),
                 Err(MidgeError::ResourceLimit(_))
                     if matches!(policy, CompressionPolicy::Adaptive { .. }) =>
@@ -178,7 +178,7 @@ impl<W: Write> Output<W> {
             level = parent;
         }
         Err(MidgeError::ResourceLimit(
-            "V6 directory depth exceeded".into(),
+            "V12 directory depth exceeded".into(),
         ))
     }
 
@@ -249,7 +249,7 @@ impl Level {
     fn for_stream(charge: Option<&ResourceReservation>) -> MidgeResult<Self> {
         Ok(Self {
             retained: charge
-                .map(|charge| charge.reserve_related(0, "V6 streamed point directory"))
+                .map(|charge| charge.reserve_related(0, "V12 streamed point directory"))
                 .transpose()?,
             ..Self::default()
         })
@@ -293,7 +293,7 @@ impl Level {
         let bytes = self.bytes.saturating_add(fence.weight());
         if bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
             return Err(MidgeError::ResourceLimit(
-                "V6 index scratch exceeds bound".into(),
+                "V12 index scratch exceeds bound".into(),
             ));
         }
         self.reserve_row(&fence)?;
@@ -320,13 +320,13 @@ impl Level {
             charge.resize(
                 payload_bytes
                     .saturating_add(capacity.saturating_add(next).saturating_mul(row_bytes)),
-                "V6 point directory growth",
+                "V12 point directory growth",
             )?;
             self.rows.reserve_exact(next - capacity);
         }
         charge.resize(
             payload_bytes.saturating_add(self.rows.capacity().saturating_mul(row_bytes)),
-            "V6 retained point directory",
+            "V12 retained point directory",
         )?;
         self.payload_bytes = payload_bytes;
         Ok(())
@@ -432,7 +432,7 @@ impl<W: Write> Stream<W> {
                 .saturating_add(self.max_key_bytes.saturating_mul(8))
                 .saturating_add(extra);
             if target > charge.bytes() {
-                charge.resize(target, "V6 output workspace")?;
+                charge.resize(target, "V12 output workspace")?;
             }
         }
         Ok(())
@@ -592,7 +592,7 @@ impl<W: Write> Stream<W> {
                 .saturating_mul(8)
                 .saturating_add(self.level.bytes.saturating_mul(4))
                 .saturating_add(Self::range_workspace_bytes(ranges.len(), key_bytes));
-            charge.resize(bytes, "V6 directory encoding workspace")?;
+            charge.resize(bytes, "V12 directory encoding workspace")?;
         }
         let mut output = self.output;
         let mut stats = self.stats;
@@ -632,7 +632,7 @@ impl Builder {
     /// # Errors
     /// Rejects invalid configuration or unavailable memory.
     pub fn stream<W: Write>(&self, sink: W, budget: &ResourceBudget) -> MidgeResult<Stream<W>> {
-        self.start(sink, Some(budget.reserve(0, "V6 output workspace")?))
+        self.start(sink, Some(budget.reserve(0, "V12 output workspace")?))
     }
 
     fn start<W: Write>(
@@ -643,7 +643,7 @@ impl Builder {
         if !(4096..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&self.page_bytes) || self.table == [0; 16]
         {
             return Err(MidgeError::InvalidArgument(
-                "invalid V6 page target or table identity".into(),
+                "invalid V12 page target or table identity".into(),
             ));
         }
         let level = Level::for_stream(charge.as_ref())?;

@@ -466,8 +466,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn put(
         &mut self,
         key: Vec<u8>,
@@ -493,8 +493,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn insert(
         &mut self,
         key: Vec<u8>,
@@ -520,8 +520,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn delete(&mut self, key: Vec<u8>) -> MidgeResult<()> {
         if self.is_read_only() {
             return Err(MidgeError::InvalidArgument(

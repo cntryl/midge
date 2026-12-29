@@ -170,7 +170,7 @@ pub mod __internal {
     pub mod sst {
         /// Decoder entry points for the fuzz targets.
         pub mod decoder {
-            pub use cntryl_midge_table::sst::v6::{
+            pub use cntryl_midge_table::sst::v12::{
                 validate_data_block, validate_filter, validate_index, validate_table,
             };
         }

@@ -378,7 +378,7 @@ fn should_refuse_an_incorrect_fence_even_if_the_frame_checksum_matches() {
 }
 
 #[test]
-fn should_write_the_same_v6_bytes_when_sorted_rows_arrive_one_at_a_time() {
+fn should_write_the_same_v12_bytes_when_sorted_rows_arrive_one_at_a_time() {
     // Arrange
     let mut rows: Vec<_> = (0..4096_u32)
         .map(|i| point(&i.to_be_bytes(), 4, 42))

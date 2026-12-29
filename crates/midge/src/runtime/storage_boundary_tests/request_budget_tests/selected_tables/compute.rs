@@ -4,7 +4,7 @@ use super::{
 };
 use cntryl_midge_core::common::{MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_durability::selection::{local::TableFactory, remote::CloudSelection};
-use cntryl_midge_table::sst::{v6::TAIL_BYTES, SstFactory};
+use cntryl_midge_table::sst::{v12::TAIL_BYTES, SstFactory};
 use std::path::Path;
 
 const INPUT: TableId = TableId { family: 0, ..ID };

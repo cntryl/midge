@@ -56,7 +56,7 @@ impl OutputSetCleanup {
             summary,
         }) = finished
         {
-            // A V6 writer reserves its identity before writing. The selected
+            // A V12 writer reserves its identity before writing. The selected
             // sink owns cleanup by proof, including after a partition has
             // been evicted and the path may name a different file.
             if !writer_named || sink.is_none() {

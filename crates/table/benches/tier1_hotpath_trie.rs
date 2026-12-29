@@ -1,4 +1,4 @@
-//! Tier 1 — point index hot paths on a resident SST V6 table
+//! Tier 1 — point index hot paths on a resident SST V12 table
 //!
 //! Covers exact key lookup, prefix scans, and key-shape sensitivity. The
 //! target keeps its historical name because the benchmark workflow runs it.
@@ -7,7 +7,7 @@ use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState};
-use cntryl_midge_table::sst::v6;
+use cntryl_midge_table::sst::v12;
 use cntryl_stress::{black_box, stress, stress_main, StressContext};
 
 const FIND_BLOCK_BATCH_SIZE: usize = 4096;
@@ -35,14 +35,14 @@ impl Table {
         let rows = keys
             .into_iter()
             .zip(1_u64..)
-            .map(|(key, sequence)| v6::Point {
+            .map(|(key, sequence)| v12::Point {
                 key,
                 sequence,
                 value: Some(b"value".to_vec()),
                 op_type: EntryType::Put,
                 expiration: None,
             });
-        v6::Builder {
+        v12::Builder {
             table: TABLE,
             family: 0,
             page_bytes: 4096,
@@ -56,14 +56,14 @@ impl Table {
         }
     }
 
-    fn reader(&self) -> v6::Reader<'_> {
+    fn reader(&self) -> v12::Reader<'_> {
         let file = self.fs.open_read(&FsPath::new("table.sst")).expect("table");
         let budget = ResourceBudget::new(16 * 1024 * 1024);
-        v6::Reader::open(file, TABLE, 0, budget.into()).expect("open table")
+        v12::Reader::open(file, TABLE, 0, budget.into()).expect("open table")
     }
 }
 
-fn find(reader: &v6::Reader<'_>, key: &[u8]) -> Option<u64> {
+fn find(reader: &v12::Reader<'_>, key: &[u8]) -> Option<u64> {
     match reader.get(key, u64::MAX, 0).expect("point lookup") {
         KeyState::Value(_, sequence, ..) | KeyState::Tombstone(sequence) => Some(sequence),
         KeyState::Absent => None,
@@ -93,7 +93,7 @@ fn profile_table() -> Table {
 fn measure_find_block(
     ctx: &mut StressContext,
     scenario: &'static str,
-    reader: &v6::Reader<'_>,
+    reader: &v12::Reader<'_>,
     cases: &[FindCase],
 ) {
     for (key, expected) in cases {
@@ -117,7 +117,7 @@ fn measure_find_block(
 fn measure_find_block_stable(
     ctx: &mut StressContext,
     scenario: &'static str,
-    reader: &v6::Reader<'_>,
+    reader: &v12::Reader<'_>,
     key: &[u8],
     expected: Option<u64>,
 ) {

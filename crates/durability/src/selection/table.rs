@@ -1,4 +1,4 @@
-//! A V6 publication proof shared by the intent and manifest. The object path
+//! A V12 publication proof shared by the intent and manifest. The object path
 //! is derived from the selected identity. Local reopen hashes the same handle
 //! used for queries, so a path replacement cannot race the check.
 
@@ -10,13 +10,13 @@ use cntryl_midge_core::io::{
 };
 use cntryl_midge_table::sst::{
     read_memory::ReadMemory,
-    v6::{Reader, FOOTER_SIZE, TAIL_BYTES},
+    v12::{Reader, FOOTER_SIZE, TAIL_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-const MAGIC: [u8; 8] = *b"MDGT6F11";
+const MAGIC: [u8; 8] = *b"MDGTBL12";
 
 mod flush;
 pub(super) mod remote;
@@ -113,14 +113,14 @@ impl PinnedTable {
 fn fingerprint(file: &dyn ReadFile, length: u64, memory: &ReadMemory) -> MidgeResult<Fingerprint> {
     let capacity =
         usize::try_from(length.min(TAIL_BYTES as u64)).map_err(|_| invalid("table extent"))?;
-    let _charge = memory.reserve(capacity, "V6 identity check")?;
+    let _charge = memory.reserve(capacity, "V12 identity check")?;
     let mut hash = Sha256::new();
     let mut offset = 0;
     while offset < length {
         let size = (length - offset).min(TAIL_BYTES as u64);
         let bytes = file.read_at(offset, size).map_err(FsError::into_midge)?;
         if bytes.len() as u64 != size {
-            return Err(invalid("short selected V6 table"));
+            return Err(invalid("short selected V12 table"));
         }
         hash.update(&bytes);
         offset += size;
@@ -135,10 +135,10 @@ impl TableId {
         let suffix = name
             .strip_suffix(".sst")
             .and_then(|stem| stem.rsplit_once('-'))
-            .ok_or_else(|| invalid("invalid V6 filename"))?
+            .ok_or_else(|| invalid("invalid V12 filename"))?
             .1;
         let mut table = [0; 16];
-        hex::decode_to_slice(suffix, &mut table).map_err(|_| invalid("invalid V6 table ID"))?;
+        hex::decode_to_slice(suffix, &mut table).map_err(|_| invalid("invalid V12 table ID"))?;
         Ok(table)
     }
 
@@ -182,7 +182,7 @@ impl TableId {
         let file = self.file(fs)?;
         let length = file.len().map_err(FsError::into_midge)?;
         if length < FOOTER_SIZE as u64 {
-            return Err(invalid("missing V6 footer"));
+            return Err(invalid("missing V12 footer"));
         }
         let digest = fingerprint(file.as_ref(), length, &memory)?;
         let reader = Reader::open(file, self.table, self.family, memory)?;
@@ -210,7 +210,7 @@ impl TableId {
                 .as_ref()
                 .is_some_and(|version| !version.valid())
         {
-            return Err(invalid("selected V6 reference"));
+            return Err(invalid("selected V12 reference"));
         }
         Ok(selected)
     }
@@ -246,7 +246,7 @@ impl VerifiedTable {
         if file.len().map_err(FsError::into_midge)? != self.length
             || fingerprint(file.as_ref(), self.length, &memory)? != self.digest
         {
-            return Err(invalid("selected local V6 content changed"));
+            return Err(invalid("selected local V12 content changed"));
         }
         Ok(())
     }
@@ -278,7 +278,7 @@ impl VerifiedTable {
         let name = self.id.name();
         let file = open_persistent_handle(fs, &FsPath::new(&name), OpenOptions::READ_ONLY)
             .map_err(|error| match error {
-                FsError::NotFound(_) => invalid("missing selected V6 table"),
+                FsError::NotFound(_) => invalid("missing selected V12 table"),
                 other => other.into_midge(),
             })?;
         self.check_handle(file.as_ref(), memory)?;

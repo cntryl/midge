@@ -145,7 +145,7 @@ impl<W: Write> SegmentWriter<W> {
             let chunk = chunk?;
             frame.clear();
             state.encode(chunk.as_ref(), &mut frame)?;
-            // TX11 stores its commit digest in the final chunk. Expose the
+            // TX12 stores its commit digest in the final chunk. Expose the
             // preceding chunks to crash tests before that frame is written.
             #[cfg(feature = "failpoints")]
             if state.complete() {

@@ -14,7 +14,7 @@ use cntryl_midge_core::common::{DeadlineScope, OperationDeadline};
 use cntryl_midge_core::io::scope_read_fs;
 use cntryl_midge_core::io::stream::FileReader;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
-use cntryl_midge_table::sst::v6::{Properties, Reader};
+use cntryl_midge_table::sst::v12::{Properties, Reader};
 
 #[derive(Debug, Default)]
 pub struct Inspection {
@@ -154,7 +154,7 @@ fn verified_reader<'a>(
     Ok((reader, properties))
 }
 
-/// Inspect one local FORMAT 11 selection. A missing namespace and no
+/// Inspect one local FORMAT 12 selection. A missing namespace and no
 /// selector evidence leave format admission to the caller.
 ///
 /// # Errors
@@ -230,7 +230,7 @@ pub fn salvage_wal(
     mut export: impl FnMut(WalEvidence) -> MidgeResult<()>,
 ) -> MidgeResult<Root> {
     let (namespace, root) = selection(fs)?.ok_or_else(|| {
-        MidgeError::CompatibilityError("WAL salvage requires a local FORMAT 11 selection".into())
+        MidgeError::CompatibilityError("WAL salvage requires a local FORMAT 12 selection".into())
     })?;
     history::visit_prefixes(fs, &root, |selected, previous| {
         let path = super::segment_path(selected.segment);

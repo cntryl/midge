@@ -24,8 +24,8 @@ fn should_reject_a_corrupted_footer_before_using_its_handles() {
     // Assert
     assert_eq!(read.unwrap(), expected);
     assert_eq!(encoded.len(), 96);
-    assert_eq!(&encoded[80..88], b"MDGESST6");
-    assert_eq!(&encoded[88..92], &[6, 0, 96, 0]);
+    assert_eq!(&encoded[80..88], b"MDGSST12");
+    assert_eq!(&encoded[88..92], &[12, 0, 96, 0]);
     assert!(Footer::decode(&encoded, 431, [7; 16]).is_err());
     assert!(Footer::decode(&encoded, 432, [8; 16]).is_err());
     for index in 0..encoded.len() {

@@ -96,7 +96,7 @@ impl<'a> Reader<'a> {
         let tail_start = len - extent;
         let charge = memory.reserve(
             usize::try_from(extent).map_err(|_| invalid("tail length"))?,
-            "V6 tail",
+            "V12 tail",
         )?;
         let tail = file
             .read_at(tail_start, extent)
@@ -220,7 +220,7 @@ impl<'a> Reader<'a> {
             return decode_frame(bytes, kind, ordinal, &self.memory);
         }
         let extent = usize::try_from(handle.size).map_err(|_| invalid("page size"))?;
-        let _stored = self.memory.reserve(extent, "V6 stored frame")?;
+        let _stored = self.memory.reserve(extent, "V12 stored frame")?;
         let prefetched = if let Some(read_ahead) = read_ahead {
             read_ahead.read(
                 self.file.as_ref(),
@@ -371,7 +371,7 @@ impl<'a> Reader<'a> {
             if let Some(cache) = &self.cache {
                 if let Ok(charge) = self
                     .memory
-                    .reserve_spare(ENTRY_OVERHEAD_BYTES, "V6 cached page metadata")
+                    .reserve_spare(ENTRY_OVERHEAD_BYTES, "V12 cached page metadata")
                 {
                     cache.pages.put_with_metadata(key, &page.data, charge);
                 }
@@ -561,7 +561,7 @@ impl<'a> Reader<'a> {
     ) -> MidgeResult<bool> {
         *blocks += 1;
         let charge = if dir.depth == 0 {
-            Some(self.memory.reserve(dir.key_bound(), "V6 point fence")?)
+            Some(self.memory.reserve(dir.key_bound(), "V12 point fence")?)
         } else {
             None
         };
@@ -638,7 +638,7 @@ impl<'a> Reader<'a> {
                 *blocks += 1;
                 let page = self.child(record.child, Kind::Ranges)?;
                 let _ranges =
-                    self.reserve_walk(range_tombstone_memory_bound(page.data()), "V6 range page")?;
+                    self.reserve_walk(range_tombstone_memory_bound(page.data()), "V12 range page")?;
                 for range in decode_range_tombstones(page.data())? {
                     if range.visible_at(snapshot)
                         && range.covers(key)

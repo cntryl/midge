@@ -9,7 +9,7 @@ use crate::sst::rows::{
     next_snapshot_state, BlockEntryCursor, RawRows, ScanEntry, ScanIntervalScratch,
 };
 use crate::sst::traits::RawSstVersion;
-use crate::sst::v6::directory::MAX_DEPTH;
+use crate::sst::v12::directory::MAX_DEPTH;
 use std::sync::Arc;
 
 struct Branch {
@@ -39,8 +39,8 @@ impl PointPath {
         let bytes = (std::mem::size_of::<Branch>() + std::mem::size_of::<Directory>()) * capacity
             + start.as_ref().map_or(0, Vec::capacity)
             + end.as_ref().map_or(0, Vec::capacity);
-        let bounds = reader.reserve_walk(bytes, "V6 point cursor path and bounds")?;
-        let fence_charge = reader.memory.reserve(0, "V6 point cursor fence")?;
+        let bounds = reader.reserve_walk(bytes, "V12 point cursor path and bounds")?;
+        let fence_charge = reader.memory.reserve(0, "V12 point cursor fence")?;
         let mut cursor = Self {
             start,
             end,
@@ -62,7 +62,7 @@ impl PointPath {
     fn push(&mut self, directory: Arc<Directory>) -> MidgeResult<()> {
         if directory.key_bound() > self.fence.capacity() {
             self.fence_charge
-                .resize(directory.key_bound(), "V6 point cursor fence")?;
+                .resize(directory.key_bound(), "V12 point cursor fence")?;
             self.fence = Vec::with_capacity(directory.key_bound());
         }
         let next = if self.reverse {

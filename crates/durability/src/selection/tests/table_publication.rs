@@ -9,7 +9,7 @@ use cntryl_midge_core::common::{
 use cntryl_midge_core::io::{real::test_root, Fs};
 use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_table::sst::traits::{DynSstWriter, SstFactory};
-use cntryl_midge_table::sst::v6::Reader;
+use cntryl_midge_table::sst::v12::Reader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

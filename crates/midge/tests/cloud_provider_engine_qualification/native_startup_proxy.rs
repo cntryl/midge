@@ -41,7 +41,7 @@ enum Hold {
 
 type Identity = [u8; 16];
 
-/// The fields of a FORMAT 11 control record, in their encoded order.
+/// The fields of a FORMAT 12 control record, in their encoded order.
 type ControlRecord = (
     Identity,              // database
     Identity,              // namespace

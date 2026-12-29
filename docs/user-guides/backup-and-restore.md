@@ -34,11 +34,13 @@ println!("captured through sequence {}", inventory.durability_frontier);
 The destination must be new and outside the source database tree. Existing
 symlink aliases and relative paths are resolved before this check. Publication
 atomically refuses an existing destination, including one created during capture.
-A completed artifact contains `backup.json` and
-an `objects/` tree. The inventory records the backup format, database format,
-capture frontier, engine version, storage kind, and each object's size and
-CRC32C. Copy the complete directory as one unit and retain it until the backup
-is no longer needed.
+An artifact written by Midge v0.12.0 contains a binary `CUT` marker and the
+selected FORMAT 12 files. A local artifact keeps the files at its root. A
+`CloudSimulated` artifact keeps the selected cloud objects under
+`cloud_store/`. `backup_to` returns a `BackupManifest` containing inventory
+schema version 2, database format 12, the capture frontier, engine version,
+storage kind, and each file's size and CRC32C. Copy the complete directory as
+one unit and retain it until the backup is no longer needed.
 
 Restore accepts only a new target outside the artifact tree and a matching
 storage kind. Each attempt uses its own staging directory. If the process aborts
@@ -59,10 +61,10 @@ let restored = Engine::open(OpenOptions::local("./restored").build()?)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-In-memory databases and provider-backed `Cloud` databases are not supported by
-this API. `CloudSimulated` backups include its local cache and simulated object
-store directories, so they can be restored only to another `CloudSimulated`
-target. A checksum, missing object, unsupported artifact version, or failed
+The directory API supports local and `CloudSimulated` databases.
+A `CloudSimulated` backup can be restored only to a `CloudSimulated` target.
+Opening the restored database recreates its private cache from the selected
+cloud state. A checksum error, missing object, unsupported artifact version, or failed
 strict verification rejects the restore before the target becomes visible.
 Artifacts of an earlier database format return `MidgeError::CompatibilityError`.
 Preserve such an artifact and restore it with the release that wrote it.

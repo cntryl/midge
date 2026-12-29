@@ -6,7 +6,7 @@ This document defines the rules Midge will use to freeze and verify on-disk comp
 
 The normative profile in [`cntryl/lsm-spec`](https://github.com/cntryl/lsm-spec)
 describes the FORMAT 8 baseline at commit
-`111bccdd5fa6c9ea2d13d1131b17807016c770c` (`1.0.0-dev`). FORMAT 11 is not part
+`111bccdd5fa6c9ea2d13d1131b17807016c770c` (`1.0.0-dev`). FORMAT 12 is not part
 of it, and no shared parity is claimed. Release qualification follows the
 [release checklist](../operations/release-checklist.md).
 
@@ -17,14 +17,16 @@ The compatibility policy applies to:
 - the storage claim (`NAMESPACE`), the `FORMAT` marker and the selection root
 - manifest, intent and WAL history objects
 - WAL segments and their transaction frames
-- SST V6 tables
+- SST V12 tables
 - the cloud control object and object keys
 
 ## Current Database Format
 
-Midge creates and opens `FORMAT` 11 with SST V6. It does not upgrade, convert
-or repair a database of any other format. Such a database fails to open with
-`CompatibilityError`, and nothing in it changes.
+Midge v0.12.0 creates and opens database FORMAT 12 with SST V12. It does not
+upgrade, convert or repair a database of any other format. Such a database
+fails to open with `CompatibilityError`, and nothing in it changes. To verify
+a FORMAT 9 or FORMAT 10 database, use an earlier binary that supports that
+format, such as Midge v0.11.10.
 
 ### One selection
 
@@ -52,13 +54,13 @@ checks the length and checksum first and then requires the canonical encoding.
 | Name | Contents |
 | --- | --- |
 | `NAMESPACE` | Database identity and the role of this directory |
-| `FORMAT` | Format marker |
+| `FORMAT` | Format marker, `midge-format-version=12` |
 | `ROOT` | The current selection, replaced atomically |
 | `MANIFEST-<id>` | Families, flush frontiers and tables |
 | `INTENTS-<id>` | Prepared flushes and compactions |
 | `HISTORY-<id>` | A page of sealed WAL segments |
 | `WAL-<segment>` | WAL segment, 20 decimal digits |
-| `<database>-<family>-<table>.sst` | SST V6 table |
+| `<database>-<family>-<table>.sst` | SST V12 table |
 | `.midge_leader*`, `.midge_writer_effect*` | Local writer lease and its locks |
 
 A writer removes a manifest, intent or history file that it replaced once no
@@ -74,15 +76,15 @@ reader can use it. Files that an interrupted run left are kept.
 | `MANIFEST-<id>`, `INTENTS-<id>` | control | As above |
 | `HISTORY-<id>` | WAL | As above |
 | `wal/<segment>-<digest>` | WAL | Sealed WAL segment |
-| `sst/<database>-<family>-<table>.sst` | SST | SST V6 table |
+| `sst/<database>-<family>-<table>.sst` | SST | SST V12 table |
 
 The lease and the selection are in one object, so a writer that lost its lease
-cannot publish. The local cache directory is a private FORMAT 11 store. Its root
+cannot publish. The local cache directory is a private FORMAT 12 store. Its root
 also names the cloud root that it extends.
 
 ### WAL segments
 
-A segment starts with a 104-byte header: the magic `MDGEWL11`, the database, the
+A segment starts with a 104-byte header: the magic `MDGEWL12`, the database, the
 writer, the epoch, the segment ID and the link of the segment before it. A link
 is the segment ID, its last sequence and the SHA-256 digest of its bytes. One
 transaction is stored completely or not at all. Its operations belong to one
@@ -94,9 +96,9 @@ transaction only if its commit sequence is above the frontier of its family. A
 segment retires when the frontiers cover every transaction in it. Segments
 retire in order.
 
-### SST V6
+### SST V12
 
-The [SST V6 design](sst-v6-design.md#wire-contract) defines the frames, the
+The [SST V12 design](sst-v12-design.md#wire-contract) defines the frames, the
 directories and the 96-byte footer. The manifest records the identity, length
 and digest of every table, and in the cloud also the object version. A table
 must match all of them.
@@ -140,7 +142,7 @@ Before 1.0, Midge should maintain fixtures for:
 - if rollback is unsupported, docs must say so and provide export/import or backup/restore guidance
 - `midge verify` should be part of the documented pre-upgrade and post-upgrade workflow
 
-FORMAT 11 has no in-place upgrade and no binary rollback. Export the logical
+FORMAT 12 has no in-place upgrade and no binary rollback. Export the logical
 contents with the old binary and import them into a new, empty database, as
 described in the [migration guide](../operations/migration-guide.md). Keep the
 original database and its binary as the rollback copy.

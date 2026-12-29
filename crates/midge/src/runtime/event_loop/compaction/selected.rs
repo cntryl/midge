@@ -69,14 +69,14 @@ impl CompactionCoordinator {
                 let table = output
                     .local
                     .as_ref()
-                    .ok_or_else(|| MidgeError::Fenced("missing V6 compaction proof".into()))?;
+                    .ok_or_else(|| MidgeError::Fenced("missing V12 compaction proof".into()))?;
                 let id = table.id();
                 if id.database != database
                     || id.family != token.cf_id
                     || id.name() != output.metadata.name
                     || table.length() != output.metadata.size_bytes
                 {
-                    return Err(MidgeError::Fenced("foreign V6 compaction proof".into()));
+                    return Err(MidgeError::Fenced("foreign V12 compaction proof".into()));
                 }
                 Ok(table.clone())
             })

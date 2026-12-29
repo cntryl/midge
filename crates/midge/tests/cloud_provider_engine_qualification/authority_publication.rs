@@ -302,7 +302,7 @@ fn assert_manifest_unselected(root: &Root, interrupted_path: &str) {
     );
 }
 
-/// The one selection that FORMAT 11 publishes, read from the emulator.
+/// The one selection that FORMAT 12 publishes, read from the emulator.
 fn selected_root(bucket: &str, prefix: &str) -> Root {
     let secret = std::env::var("SQRZL_SECRET_ACCESS_KEY").expect("local Sqrzl credential");
     let provider =

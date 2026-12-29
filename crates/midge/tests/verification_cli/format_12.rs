@@ -115,7 +115,7 @@ fn should_omit_a_whole_sst_when_the_covering_range_page_is_damaged() {
         .visit_index(|entry| {
             if matches!(
                 entry.boundary,
-                cntryl_midge_table::sst::v6::Boundary::Range { .. }
+                cntryl_midge_table::sst::v12::Boundary::Range { .. }
             ) {
                 range = Some(entry.handle());
             }
@@ -219,7 +219,7 @@ fn should_refuse_to_mix_a_wal_export_with_tables_when_the_selected_cut_changes()
 }
 
 #[test]
-fn should_export_only_selected_raw_records_when_salvaging_format_11_wal() {
+fn should_export_only_selected_raw_records_when_salvaging_format_12_wal() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -358,7 +358,7 @@ fn should_propagate_a_sink_failure_when_exporting_the_first_selected_record() {
 }
 
 #[test]
-fn should_report_the_selected_history_when_verifying_format_11() {
+fn should_report_the_selected_history_when_verifying_format_12() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -390,7 +390,7 @@ fn should_report_the_selected_history_when_verifying_format_11() {
 }
 
 #[test]
-fn should_report_degraded_health_when_a_format_11_intent_is_pending() {
+fn should_report_degraded_health_when_a_format_12_intent_is_pending() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -407,7 +407,7 @@ fn should_report_degraded_health_when_a_format_11_intent_is_pending() {
 }
 
 #[test]
-fn should_refuse_a_missing_output_when_a_format_11_flush_is_pending() {
+fn should_refuse_a_missing_output_when_a_format_12_flush_is_pending() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -422,7 +422,7 @@ fn should_refuse_a_missing_output_when_a_format_11_flush_is_pending() {
 }
 
 #[test]
-fn should_report_degraded_health_when_format_11_has_unselected_tables() {
+fn should_report_degraded_health_when_format_12_has_unselected_tables() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -462,7 +462,7 @@ fn should_refuse_a_cloud_cache_when_it_contains_a_complete_local_selection() {
 }
 
 #[test]
-fn should_report_corruption_when_a_selected_format_11_wal_is_missing() {
+fn should_report_corruption_when_a_selected_format_12_wal_is_missing() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -478,7 +478,7 @@ fn should_report_corruption_when_a_selected_format_11_wal_is_missing() {
 }
 
 #[test]
-fn should_report_corruption_when_a_selected_v6_data_page_changes() {
+fn should_report_corruption_when_a_selected_v12_data_page_changes() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -515,7 +515,7 @@ fn should_report_corruption_when_a_selected_v6_data_page_changes() {
 }
 
 #[test]
-fn should_reject_damage_when_verifying_selected_format_11_objects() {
+fn should_reject_damage_when_verifying_selected_format_12_objects() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();

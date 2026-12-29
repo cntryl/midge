@@ -60,7 +60,7 @@ impl Catalog {
         )
         .map_err(|_| invalid("catalog extent"))?;
         let copying = self.edit_slots().saturating_add(payload.saturating_mul(2));
-        let mut charge = memory.reserve(copying, "FORMAT 11 catalog candidate")?;
+        let mut charge = memory.reserve(copying, "FORMAT 12 catalog candidate")?;
         let mut candidate = self.clone();
         candidate.verified_local = None;
         let result = apply(&mut candidate)?;
@@ -79,7 +79,7 @@ impl Catalog {
             .edit_slots()
             .saturating_add(payload)
             .saturating_add(framed.saturating_mul(4));
-        charge.resize(copying.max(staging), "FORMAT 11 catalog staging")?;
+        charge.resize(copying.max(staging), "FORMAT 12 catalog staging")?;
         Ok((candidate, result, charge))
     }
 }

@@ -3,7 +3,7 @@
 ## Current Status
 
 Midge is usable for evaluation and targeted deployments under the pre-1.0
-compatibility policy below. New databases use FORMAT 11 with SST V6.
+compatibility policy below. New databases use FORMAT 12 with SST V12.
 
 ## What Pre-1.0 Means
 
@@ -12,7 +12,7 @@ compatibility policy below. New databases use FORMAT 11 with SST V6.
 - Public docs should describe guarantees only where there is matching implementation and test coverage.
 - The crate is pre-1.0; this policy describes the current 0.x compatibility boundary.
 
-Midge opens FORMAT 11 only. It refuses every other format without changing the
+Midge opens FORMAT 12 only. It refuses every other format without changing the
 database, and has no in-place upgrade or binary rollback. See the
 [migration guide](../operations/migration-guide.md) and the
 [format compatibility policy](format-compatibility.md).

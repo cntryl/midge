@@ -233,7 +233,7 @@ impl ReadSnapshot {
         extent: Extent,
     ) -> MidgeResult<PointReadWalk> {
         let mut walk = PointReadWalk::new(snapshot_seq, observe);
-        // A selected V6 catalog proves membership. Merge every matching
+        // A selected V12 catalog proves membership. Merge every matching
         // source until the catalog also proves level-wide sequence order.
         let stop = |walk: &PointReadWalk| {
             self.sst_view.selected.is_none() && extent == Extent::FirstHit && walk.decided()

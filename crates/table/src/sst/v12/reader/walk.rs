@@ -6,12 +6,12 @@ use super::{
     BloomView, Bytes, Directory, KeyState, Kind, MidgeResult, Page, Reader, FOOTER_SIZE,
 };
 use crate::sst::rows::visit_point_page;
-use crate::sst::v6::{writer::Stats, Decoded};
+use crate::sst::v12::{writer::Stats, Decoded};
 use cntryl_midge_core::types::{resolve_same_sequence, RangeTombstone, VersionContent};
 use std::collections::BTreeMap;
 
 fn retain_bound(reader: &Reader<'_>, key: &[u8]) -> MidgeResult<Bytes> {
-    let charge = reader.reserve_walk(key.len(), "V6 verification bound")?;
+    let charge = reader.reserve_walk(key.len(), "V12 verification bound")?;
     Ok(Bytes::from_owner(Decoded {
         data: Bytes::copy_from_slice(key),
         _charge: charge,
@@ -294,7 +294,7 @@ impl Reader<'_> {
         }
         let properties = self.frame(self.footer.properties, Kind::Properties, None)?;
         proof.record(Kind::Properties, 0, self.footer.properties, &properties)?;
-        let _encoded = self.reserve_walk(proof.stats.encoded_bound(), "V6 verified properties")?;
+        let _encoded = self.reserve_walk(proof.stats.encoded_bound(), "V12 verified properties")?;
         if properties.data() != proof.stats.encode(self.family, proof.pages)? {
             return Err(invalid("properties differ from table contents"));
         }
@@ -316,7 +316,7 @@ impl Reader<'_> {
         if let Some(proof) = walk.proof.as_deref_mut() {
             proof.record(Kind::PointIndex, dir.depth, handle, &page)?;
         }
-        let _scratch = self.reserve_walk(dir.key_bound(), "V6 scan fence")?;
+        let _scratch = self.reserve_walk(dir.key_bound(), "V12 scan fence")?;
         let mut upper = Vec::with_capacity(dir.key_bound());
         for i in order(dir.count, walk.reverse) {
             let record = dir.point(i, &mut upper)?;
@@ -415,8 +415,8 @@ impl Reader<'_> {
                 if let Some(proof) = walk.proof.as_deref_mut() {
                     proof.record(Kind::Ranges, 0, child.handle, &data)?;
                 }
-                let _charge =
-                    self.reserve_walk(range_tombstone_memory_bound(data.data()), "V6 scan ranges")?;
+                let _charge = self
+                    .reserve_walk(range_tombstone_memory_bound(data.data()), "V12 scan ranges")?;
                 let ranges = decode_range_tombstones(data.data())?;
                 for index in order(ranges.len(), walk.reverse) {
                     let row = &ranges[index];

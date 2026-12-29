@@ -109,7 +109,7 @@ fn should_verify_online_without_syncing_the_buffered_tail() -> MidgeResult<()> {
 }
 
 #[test]
-fn should_verify_flushed_v6_pages_at_the_same_cut_as_offline_inspection() -> MidgeResult<()> {
+fn should_verify_flushed_v12_pages_at_the_same_cut_as_offline_inspection() -> MidgeResult<()> {
     // Arrange
     let source = tempfile::tempdir()?;
     let fs = crate::engine::startup::existing_host_root(source.path())?;
@@ -294,7 +294,7 @@ fn should_restore_only_the_synced_prefix_when_writes_continue_after_barrier_rele
     assert!(later > first);
     assert_eq!(through, first);
     assert_eq!(manifest, restored);
-    assert_eq!(manifest.database_format_version, 11);
+    assert_eq!(manifest.database_format_version, 12);
     assert_eq!(manifest.durability_frontier, first);
     assert_eq!(rows.root, *selection.root());
     assert_eq!(rows.through, first);

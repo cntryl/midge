@@ -3,7 +3,7 @@
 //! must finish writing and verifying referenced objects before proposing them.
 
 use super::namespace::{LocalClaim, Namespace};
-use super::{invalid, Identity, Root, MAX_ROOT_BYTES, ROOT, STAGED_ROOT};
+use super::{invalid, Identity, Root, LOCAL_FORMAT_MARKER, MAX_ROOT_BYTES, ROOT, STAGED_ROOT};
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderStore};
 use crate::wal::syncs::PublicationSyncs;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT};
@@ -37,7 +37,6 @@ pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal
 pub use tables::TableFactory;
 
 const FORMAT: &str = "FORMAT";
-const MARKER: &[u8] = b"midge-format-version=11\n";
 
 // The selected cut promises this object exists. Its absence is damaged
 // persisted state, while an inaccessible file keeps its storage error.
@@ -53,7 +52,7 @@ pub(super) fn required_file<'a>(
 
 fn write_marker(fs: &dyn Fs) -> MidgeResult<()> {
     let mut file = new_file(fs, &FsPath::new(FORMAT))?;
-    file.write_at(0, MARKER.to_vec().into())
+    file.write_at(0, LOCAL_FORMAT_MARKER.to_vec().into())
         .map_err(FsError::into_midge)?;
     file.sync(cntryl_midge_core::io::Durability::Durable)
         .map_err(FsError::into_midge)
@@ -61,15 +60,15 @@ fn write_marker(fs: &dyn Fs) -> MidgeResult<()> {
 
 fn check_marker(fs: &dyn ReadFs) -> MidgeResult<()> {
     let file = required_file(fs, &FsPath::new(FORMAT))?;
-    let length = MARKER.len() as u64;
+    let length = LOCAL_FORMAT_MARKER.len() as u64;
     if file.len().map_err(FsError::into_midge)? != length
         || file
             .read_at(0, length)
             .map_err(FsError::into_midge)?
             .as_ref()
-            != MARKER
+            != LOCAL_FORMAT_MARKER
     {
-        return Err(MidgeError::CompatibilityError("expected FORMAT 11".into()));
+        return Err(MidgeError::CompatibilityError("expected FORMAT 12".into()));
     }
     Ok(())
 }

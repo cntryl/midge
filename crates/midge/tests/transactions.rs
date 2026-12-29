@@ -4450,7 +4450,7 @@ mod transaction_semantics_hardening {
             .expect("begin seed transaction");
         seed.put(key.to_vec(), value.to_vec(), None)
             .expect("put seed value");
-        // Force the target page outside the 64 KiB V6 tail cached on open.
+        // Force the target page outside the 64 KiB V12 tail cached on open.
         // The existence check must read its bytes from the corrupted file.
         let mut filler = vec![0; 96 * 1024];
         StdRng::seed_from_u64(11).fill(filler.as_mut_slice());

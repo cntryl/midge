@@ -1,4 +1,4 @@
-//! Host publication of an isolated FORMAT 11 backup cut. No lease is taken
+//! Host publication of an isolated FORMAT 12 backup cut. No lease is taken
 //! on the source or the unpublished restore directory.
 use super::{
     hash_file, paths, sync_directory, BackupManifest, BackupObject, BackupStorageKind, MidgeError,
@@ -76,7 +76,7 @@ pub(super) fn capture(
 
 fn verify_restored(path: &Path, cut: &BackupCut, memory: &ResourceBudget) -> MidgeResult<()> {
     let fs = crate::engine::startup::existing_host_root(path)?;
-    // The live merged view excludes prepared outputs. Verify their V6 pages
+    // The live merged view excludes prepared outputs. Verify their V12 pages
     // too, since takeover will finish those edits before serving reads.
     let inspected = local::inspect(fs.as_ref(), memory)?
         .ok_or_else(|| MidgeError::Corruption("missing restored selection".into()))?;
@@ -122,7 +122,7 @@ pub(super) fn restore(
 ) -> MidgeResult<BackupManifest> {
     if !artifact.join("NAMESPACE").try_exists()? && !artifact.join("CUT").try_exists()? {
         return Err(MidgeError::CompatibilityError(
-            "local restore requires a FORMAT 11 backup".into(),
+            "local restore requires a FORMAT 12 backup".into(),
         ));
     }
     let source = crate::engine::startup::existing_host_root(artifact)?;

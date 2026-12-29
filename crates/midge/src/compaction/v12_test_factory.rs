@@ -1,4 +1,4 @@
-//! Path-named V6 tables for tests that drive the compaction executor without a
+//! Path-named V12 tables for tests that drive the compaction executor without a
 //! catalog. Production compaction reads selected tables through `TableFactory`,
 //! which only opens the names a catalog selected.
 use bytes::Bytes;
@@ -10,7 +10,7 @@ use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use cntryl_midge_table::memtable::size_bound;
 use cntryl_midge_table::sst::fs::fs_relative_sst_path;
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
-use cntryl_midge_table::sst::v6::{Builder, Reader, Stream};
+use cntryl_midge_table::sst::v12::{Builder, Reader, Stream};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ const TABLE: [u8; 16] = [7; 16];
 const FAMILY: u32 = 0;
 
 #[derive(Clone)]
-pub(crate) struct V6Factory {
+pub(crate) struct V12Factory {
     fs: Arc<dyn Fs>,
     page_bytes: usize,
     compression: CompressionPolicy,
@@ -42,7 +42,7 @@ impl ReadFile for Bytes6 {
     }
 }
 
-impl V6Factory {
+impl V12Factory {
     pub(crate) fn new(fs: Arc<dyn Fs>, page_bytes: usize) -> Self {
         Self {
             fs,
@@ -74,7 +74,7 @@ pub(crate) struct Summary {
 
 pub(crate) fn summarize(fs: Arc<dyn Fs>, name: &str) -> MidgeResult<Summary> {
     let reader =
-        V6Factory::new(fs, 4096).reader(Path::new(name), ResourceBudget::new(usize::MAX))?;
+        V12Factory::new(fs, 4096).reader(Path::new(name), ResourceBudget::new(usize::MAX))?;
     let properties = reader.properties()?;
     Ok(Summary {
         size_bytes: properties.file_bytes,
@@ -208,7 +208,7 @@ impl DynSstWriter for Writer {
     }
 }
 
-impl SstFactory for V6Factory {
+impl SstFactory for V12Factory {
     fn output_fs(&self) -> Arc<dyn Fs> {
         self.fs.clone()
     }

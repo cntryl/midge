@@ -763,14 +763,15 @@ fn should_refuse_every_inexact_format_marker_when_opening_a_store() {
     let markers = [
         "midge-format-version=4\n",
         "midge-format-version=10\n",
-        "midge-format-version=12\n",
-        " midge-format-version=11\n",
-        "midge-format-version=11 \n",
-        "midge-format-version=11\n\n",
-        "midge-format-version=11\r\n",
-        "midge-format-version=11",
-        "midge-format-version=+11\n",
-        "midge-format-version=011\n",
+        "midge-format-version=11\n",
+        "midge-format-version=13\n",
+        " midge-format-version=12\n",
+        "midge-format-version=12 \n",
+        "midge-format-version=12\n\n",
+        "midge-format-version=12\r\n",
+        "midge-format-version=12",
+        "midge-format-version=+12\n",
+        "midge-format-version=012\n",
         "not-a-format-marker\n",
     ];
     let memory = ResourceBudget::new(1024 * 1024);
@@ -990,7 +991,7 @@ fn should_check_the_decoded_value_budget_when_a_full_size_wal_entry_compresses()
     // Forge a size above the decoder ceiling with a valid transaction digest,
     // frame CRC and selected prefix. The LZ4 size precedes the encoded bytes.
     let body = frame_end(&bytes, 0) + crate::wal::frame::WAL_FRAME_HEADER_LEN;
-    let encoded = body + 40 + 10 + 8 + 3; // TX11 header, member, TTL, key.
+    let encoded = body + 40 + 10 + 8 + 3; // TX12 header, member, TTL, key.
     corrupt[encoded..encoded + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     let end = corrupt.len();
     let hash = digest(&corrupt[body..end - 36]);

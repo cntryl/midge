@@ -12,7 +12,7 @@ use cntryl_midge_durability::selection::{
 };
 use cntryl_midge_table::sst::{
     read_memory::{IdleReadMemory, ReadMemory, ReadShare},
-    v6::Reader,
+    v12::Reader,
 };
 use std::collections::HashMap;
 
@@ -175,7 +175,7 @@ impl SelectedTables {
             .as_ref()
             .ok_or_else(|| MidgeError::Fenced("promotion lost pinned readers".into()))?;
         let index = budget.reserve(pinned.index.bytes(), "promoted SST index")?;
-        // A family's V6 names sort by table ID, the catalog's iteration key.
+        // A family's V12 names sort by table ID, the catalog's iteration key.
         let mut files: Vec<_> = previous.files().cloned().collect();
         files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let mut placements = new.tables().filter(belongs);

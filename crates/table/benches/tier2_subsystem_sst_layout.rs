@@ -14,7 +14,7 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
     ctx.parameter("page_bytes", page_bytes);
     ctx.parameter("logical_unit", "point_lookup");
     let mut probe = 0;
-    ctx.benchmark(format!("v6_partitioned_first_{page_bytes}"))
+    ctx.benchmark(format!("v12_partitioned_first_{page_bytes}"))
         .operations_per_sample(256)
         .measure_batch(1, || {
             let reader = fixture.open();
@@ -22,7 +22,7 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
             probe = (probe + 2) % fixture.probes.len();
         });
     fixture.record_size(ctx);
-    ctx.benchmark(format!("v6_partitioned_mixed_{page_bytes}"))
+    ctx.benchmark(format!("v12_partitioned_mixed_{page_bytes}"))
         .operations_per_sample(128)
         .measure_batch(32, || {
             let reader = fixture.open();
@@ -30,7 +30,7 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
                 black_box(point(&reader, key, u64::MAX));
             }
         });
-    ctx.benchmark(format!("v6_partitioned_oldest_{page_bytes}"))
+    ctx.benchmark(format!("v12_partitioned_oldest_{page_bytes}"))
         .operations_per_sample(128)
         .measure_batch(1, || {
             let reader = fixture.open();
@@ -41,26 +41,26 @@ fn run(ctx: &mut StressContext, page_bytes: usize) {
 
 // Raw compaction work has a different unit from a snapshot scan.
 fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes: usize) {
-    let v6 = fixture.v6().without_cache();
-    ctx.benchmark(format!("v6_raw_scan_{page_bytes}"))
+    let v12 = fixture.v12().without_cache();
+    ctx.benchmark(format!("v12_raw_scan_{page_bytes}"))
         .logical_unit(LogicalUnit::new("raw_point_version"))
         .operations_per_sample(8)
         .measure_batch(KEYS, || {
             let mut count = 0;
-            v6.visit_points(false, |key, state| {
+            v12.visit_points(false, |key, state| {
                 black_box((key, state));
                 count += 1;
                 Ok(count < KEYS)
             })
-            .expect("scan V6 points");
+            .expect("scan V12 points");
             assert_eq!(count, KEYS);
         });
     let mut ranges = Vec::new();
-    v6.visit_ranges(false, |range| {
+    v12.visit_ranges(false, |range| {
         ranges.push(range.clone());
         Ok(true)
     })
-    .expect("load V6 range events");
+    .expect("load V12 range events");
     assert_eq!(ranges.len(), 1);
     let cases = [
         (
@@ -78,7 +78,7 @@ fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes:
         for reverse in [false, true] {
             let direction = if reverse { "reverse" } else { "forward" };
             let trial = || {
-                let scan = v6
+                let scan = v12
                     .state_scan(
                         start.map(Vec::from),
                         end.map(Vec::from),
@@ -86,7 +86,7 @@ fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes:
                         snapshot,
                         20,
                     )
-                    .expect("open V6 snapshot scan");
+                    .expect("open V12 snapshot scan");
                 visible_states(scan, &ranges, snapshot)
             };
             let written = fixture.rows(
@@ -102,7 +102,7 @@ fn measure_scan_geometry(ctx: &mut StressContext, fixture: &Fixture, page_bytes:
             );
             assert_eq!(trial().count() as u64, rows);
             let scenario = format!("{name}_{direction}_scan_{page_bytes}");
-            measure_scan(ctx, &format!("v6_{scenario}"), rows, repeats, trial);
+            measure_scan(ctx, &format!("v12_{scenario}"), rows, repeats, trial);
         }
     }
 }

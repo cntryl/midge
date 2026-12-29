@@ -4,7 +4,7 @@ use super::super::{
     decode_range_tombstones, invalid, range_tombstone_memory_bound, Directory, Kind, MidgeError,
     MidgeResult, Reader, ResourceReservation,
 };
-use crate::sst::v6::directory::MAX_DEPTH;
+use crate::sst::v12::directory::MAX_DEPTH;
 use cntryl_midge_core::types::RangeTombstone;
 use std::sync::Arc;
 
@@ -29,9 +29,9 @@ impl RangeCursor {
         let capacity = MAX_DEPTH as usize + 1;
         let path_charge = reader.memory.reserve(
             std::mem::size_of::<Branch>() * capacity,
-            "V6 range cursor path",
+            "V12 range cursor path",
         )?;
-        let previous_charge = reader.memory.reserve(0, "V6 previous range start")?;
+        let previous_charge = reader.memory.reserve(0, "V12 previous range start")?;
         let mut path = Vec::with_capacity(capacity);
         if let Some(handle) = reader.footer.ranges {
             let page = reader.frame(handle, Kind::RangeIndex, None)?;
@@ -75,7 +75,7 @@ impl RangeCursor {
             let page = self.reader.read_child(child, Kind::Ranges)?;
             let charge = self.reader.memory.reserve(
                 range_tombstone_memory_bound(page.data()),
-                "V6 compaction range page",
+                "V12 compaction range page",
             )?;
             self.rows = decode_range_tombstones(page.data())?.into_iter();
             if self.rows.len() == 0 {
@@ -97,7 +97,7 @@ impl RangeCursor {
         }
         if row.start.len() > self.previous.capacity() {
             self.previous_charge
-                .resize(row.start.len(), "V6 previous range start")?;
+                .resize(row.start.len(), "V12 previous range start")?;
             self.previous = Vec::with_capacity(row.start.len());
         }
         self.previous.clear();

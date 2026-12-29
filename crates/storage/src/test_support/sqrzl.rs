@@ -69,7 +69,7 @@ pub fn ensure_sqrzl_s3_bucket(bucket: &str) -> Result<(), String> {
 pub fn ensure_sqrzl_s3_bucket_at(bucket: &str, endpoint: &str) -> Result<(), String> {
     let path = format!("/{bucket}");
     signed_s3_request_at("PUT", &path, "", b"", endpoint)?;
-    // SST V6 selects a table by its immutable object version.
+    // SST V12 selects a table by its immutable object version.
     signed_s3_request_at(
         "PUT",
         &path,
@@ -264,7 +264,7 @@ pub fn signed_gcs_request(
 }
 
 pub fn ensure_sqrzl_azure_container(container: &str) -> Result<(), String> {
-    // SST V6 selects a table by its immutable object version. Azure enables
+    // SST V12 selects a table by its immutable object version. Azure enables
     // versioning for a whole account, which Sqrzl models for each container.
     let versioned = ("x-sqrzl-azure-versioning-enabled", "true");
     match signed_azure_request(

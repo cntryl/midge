@@ -8,7 +8,7 @@ use cntryl_midge_storage::cloud::{BlockingCloud, CloudListPageRequest, CloudStor
 use cntryl_midge_storage::StoragePrecondition;
 
 pub(super) const NAMESPACE: &str = cntryl_midge_core::CloudObjectLayout::NAMESPACE_OBJECT_KEY;
-const MAGIC: &[u8; 8] = b"MDGENS11";
+const MAGIC: &[u8; 8] = b"MDGENS12";
 const LENGTH: usize = 8 + 16 + 16 + 1 + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl From<LocalClaim> for Namespace {
 }
 
 fn incompatible() -> MidgeError {
-    MidgeError::CompatibilityError("occupied or incompatible FORMAT 11 namespace".into())
+    MidgeError::CompatibilityError("occupied or incompatible FORMAT 12 namespace".into())
 }
 
 impl Namespace {
@@ -110,10 +110,13 @@ impl Namespace {
     }
 
     fn decode(bytes: &[u8]) -> MidgeResult<Self> {
-        if bytes.len() != LENGTH
-            || !bytes.starts_with(MAGIC)
-            || bytes[41..] != crc32c::crc32c(&bytes[..41]).to_le_bytes()
-        {
+        if bytes.len() != LENGTH || bytes[41..] != crc32c::crc32c(&bytes[..41]).to_le_bytes() {
+            return Err(MidgeError::Corruption("invalid namespace claim".into()));
+        }
+        if !bytes.starts_with(MAGIC) {
+            if bytes[..6] == MAGIC[..6] && bytes[6..8].iter().all(u8::is_ascii_digit) {
+                return Err(incompatible());
+            }
             return Err(MidgeError::Corruption("invalid namespace claim".into()));
         }
         Self::new(

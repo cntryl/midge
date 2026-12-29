@@ -113,13 +113,13 @@ impl Line {
                         EntryType::Put => WalOpKind::Put,
                         EntryType::Insert => WalOpKind::Insert,
                         EntryType::Delete | EntryType::Merge => {
-                            return Err(MidgeError::Corruption("invalid V6 value kind".into()));
+                            return Err(MidgeError::Corruption("invalid V12 value kind".into()));
                         }
                     };
                     (seq, kind, key, Some(hex::encode(value)), None, expiry)
                 }
                 KeyState::Tombstone(seq) => (seq, WalOpKind::Delete, key, None, None, None),
-                KeyState::Absent => return Err(MidgeError::Corruption("absent V6 row".into())),
+                KeyState::Absent => return Err(MidgeError::Corruption("absent V12 row".into())),
             },
             TableEvidence::Range(range) => (
                 range.seq,

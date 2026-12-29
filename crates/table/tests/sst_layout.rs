@@ -5,17 +5,17 @@ use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
-use cntryl_midge_table::sst::v6;
+use cntryl_midge_table::sst::v12;
 use layout::{key, Fixture, KEYS, TABLE};
 
 fn write_table(
-    points: impl IntoIterator<Item = v6::Point>,
+    points: impl IntoIterator<Item = v12::Point>,
     ranges: &[RangeTombstone],
-) -> (tempfile::TempDir, RealFs, v6::Footer) {
+) -> (tempfile::TempDir, RealFs, v12::Footer) {
     let dir = tempfile::tempdir().unwrap();
     let fs = RealFs::new(dir.path()).unwrap();
     let mut file = std::fs::File::create(dir.path().join("table.sst")).unwrap();
-    let footer = v6::Builder {
+    let footer = v12::Builder {
         table: TABLE,
         family: 0,
         page_bytes: 4096,
@@ -26,8 +26,8 @@ fn write_table(
     (dir, fs, footer)
 }
 
-fn point(key: Vec<u8>) -> v6::Point {
-    v6::Point {
+fn point(key: Vec<u8>) -> v12::Point {
+    v12::Point {
         key,
         sequence: 1,
         value: Some(vec![42; 1024]),
@@ -42,7 +42,7 @@ fn should_stream_a_full_scan_without_filling_the_random_read_cache() {
     let (_dir, fs, _) = write_table((0..120).map(|id| point(key(id).to_vec())), &[]);
     let pool = ResourceBudget::new(96 * 1024);
     let file = fs.open_read(&FsPath::new("table.sst")).unwrap();
-    let reader = v6::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
+    let reader = v12::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
 
     for reverse in [false, true] {
         // Act
@@ -74,12 +74,12 @@ fn should_reuse_external_roots_until_cache_admission_is_disabled() {
     let (_dir, fs, footer) = write_table([point(vec![b'k'; 16 * 1024])], &[range]);
     let points = footer.points.unwrap();
     let ranges = footer.ranges.unwrap();
-    let tail = v6::TAIL_BYTES as u64;
+    let tail = v12::TAIL_BYTES as u64;
     assert!(points.offset < footer.length - tail);
     assert!(ranges.offset < footer.length - tail);
     let pool = ResourceBudget::new(1024 * 1024);
     let file = fs.open_read(&FsPath::new("table.sst")).unwrap();
-    let reader = v6::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
+    let reader = v12::Reader::open(file, TABLE, 0, pool.clone().into()).unwrap();
     let before = pool.used();
 
     // Act

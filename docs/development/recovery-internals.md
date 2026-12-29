@@ -17,7 +17,7 @@ find history, choose between copies, or shorten damaged data.
 ## Local Startup
 
 1. Read `NAMESPACE`, `FORMAT` and `ROOT`. A directory with files but without a
-   FORMAT 11 namespace fails with `CompatibilityError`.
+   FORMAT 12 namespace fails with `CompatibilityError`.
 2. Read the manifest, intents and WAL history that the root names. Check the
    identity, length and digest of each one.
 3. Replay the sealed segments in order and then the active segment, up to the
@@ -92,7 +92,7 @@ data cannot be lost.
 
 There is no salvage mode for a writable database. `midge salvage` reads a
 stopped local copy and exports the records that it can prove. See the
-[verification guide](../user-guides/verification.md#read-only-format-11-salvage).
+[verification guide](../user-guides/verification.md#read-only-format-12-salvage).
 
 ## Incident Review Checklist
 

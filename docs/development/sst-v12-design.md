@@ -1,21 +1,23 @@
-# Midge SST V6 design proposal
+# Midge SST V12 design proposal
 
 ## Decision
 
 Use the last format break to bound the cost of opening large SSTs and reading small values. Keep one immutable object per SST, one sequential writer and independently checksummed data pages. Put a compact root at the end of the file. Partition the point index and Bloom filters together. Give range deletions their own ordered index. Preserve V5 entry semantics inside the pages.
 
-Use 32 KiB decoded pages as the general-purpose starting point. Keep 8, 16 and 64 KiB options and combine adjacent pages for roughly 64 KiB initial sequential reads. Freeze the page encoding independently of those tuning choices. The [point comparison](#measured-point-layout) supports the routing design and narrows the page-size choice. The [FORMAT 11 plan](format-11-plan.md) selects V6 alone for development. Release still needs full writer, range, cloud and recovery evidence.
+Use 32 KiB decoded pages as the general-purpose starting point. Keep 8, 16 and 64 KiB options and combine adjacent pages for roughly 64 KiB initial sequential reads. Freeze the page encoding independently of those tuning choices. The [point comparison](#measured-point-layout) supports the routing design and narrows the page-size choice. The [FORMAT 12 plan](format-12-plan.md) selects V12 alone for development. Release still needs full writer, range, cloud and recovery evidence.
 
 The primary inputs are Midge's short point reads, historical snapshots, short ordered scans, compaction, cold cloud reads and bounded recovery. The goal is fewer bytes fetched, decoded and retained per useful result at a given request count.
 
 ## What V5 already does well
 
-- The [writer](../../crates/table/src/sst/fs/factory_io/pipeline.rs) emits sorted points, range tombstones, optional trie, block Bloom filters, metadata, sparse index and an [84-byte footer](../../crates/table/src/sst/types.rs). Both streaming and buffered writes use this pipeline.
-- [Entries](../../crates/table/src/sst/encoding.rs) use canonical varint lengths, prefix compression, a fixed 64-bit sequence, flags and an optional 64-bit expiration. The [restart directory](../../crates/table/src/sst/data_block.rs) starts a new interval every 16 entries and marks continued key runs.
-- [Point reads](../../crates/table/src/sst/fs/reader_io/state.rs) seek a restart and stop after the first visible version once lower sequences cannot change it. Reverse scans decode individual intervals. Keep these properties.
-- [Reader open](../../crates/table/src/sst/fs/reader_io/io.rs) loads the range tombstones and validates the entire sparse index. [Budgeted readers](../../crates/table/src/sst/fs/reader_io/mod.rs) can then load the index for retention and optional accelerators. A prior [optimization](../../crates/table/src/sst/fs/reader_io/block_index.rs) already removed per-key heap allocations from the decoded sparse index.
-- [Remote reads](../../crates/storage/src/remote_sst.rs) with a configured block cache prefetch the last 64 KiB. That can cover every metadata block on a small table. The provider identity remains pinned. Pages have to work with this existing optimization and with the cache disabled.
-- The [engine](../../crates/midge/src/config.rs) currently targets 64 KiB data blocks. [Compaction](../../crates/midge/src/compaction/config.rs) has a nominal 256 MiB SST target and 64 MiB memory limit. Actual output partitions may be smaller. Size the metadata path for both tiny flushes and large tables.
+These links describe the V5 implementation in v0.11.10.
+
+- The [writer](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/fs/factory_io/pipeline.rs) emits sorted points, range tombstones, optional trie, block Bloom filters, metadata, sparse index and an [84-byte footer](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/types.rs). Both streaming and buffered writes use this pipeline.
+- [Entries](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/encoding.rs) use canonical varint lengths, prefix compression, a fixed 64-bit sequence, flags and an optional 64-bit expiration. The [restart directory](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/data_block.rs) starts a new interval every 16 entries and marks continued key runs.
+- [Point reads](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/fs/reader_io/state.rs) seek a restart and stop after the first visible version once lower sequences cannot change it. Reverse scans decode individual intervals. Keep these properties.
+- [Reader open](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/fs/reader_io/io.rs) loads the range tombstones and validates the entire sparse index. [Budgeted readers](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/fs/reader_io/mod.rs) can then load the index for retention and optional accelerators. A prior [optimization](https://github.com/cntryl/midge/blob/v0.11.10/crates/table/src/sst/fs/reader_io/block_index.rs) already removed per-key heap allocations from the decoded sparse index.
+- [Remote reads](https://github.com/cntryl/midge/blob/v0.11.10/crates/storage/src/remote_sst.rs) with a configured block cache prefetch the last 64 KiB. That can cover every metadata block on a small table. The provider identity remains pinned. Pages have to work with this existing optimization and with the cache disabled.
+- The [engine](https://github.com/cntryl/midge/blob/v0.11.10/crates/midge/src/config.rs) targets 64 KiB data blocks. [Compaction](https://github.com/cntryl/midge/blob/v0.11.10/crates/midge/src/compaction/config.rs) has a nominal 256 MiB SST target and 64 MiB memory limit. Actual output partitions may be smaller. Size the metadata path for both tiny flushes and large tables.
 
 The expensive case is a cold lookup into a large table. A point can require a full sparse index, table-wide Bloom storage and all range tombstones to find one data block. The index also uses first keys and can include a predecessor block when the key crosses a block boundary. A large table should need only the metadata relevant to the requested key.
 
@@ -56,9 +58,9 @@ All fixed-width integers use little endian. Handle sizes include framing. Offset
 | 16 | Variable | Payload |
 | After payload | 4 | CRC32C over header and stored payload |
 
-Total overhead is 20 bytes. V5 uses a 4-byte length and 5-byte trailer. The extra 11 bytes buy explicit allocation bounds, block type and ordinal. At 32 KiB this adds about 0.034% of the page size. Use the existing raw, LZ4, Zstd-3 and Zstd-9 algorithms with one codec identifier per frame. Define exact raw and compressed payloads in the V6 specification. Require the checked codec to produce exactly the declared length. Keep the existing 64 MiB maximum decoded extent and preflight single-entry limits.
+Total overhead is 20 bytes. V5 uses a 4-byte length and 5-byte trailer. The extra 11 bytes buy explicit allocation bounds, block type and ordinal. At 32 KiB this adds about 0.034% of the page size. Use the existing raw, LZ4, Zstd-3 and Zstd-9 algorithms with one codec identifier per frame. Define exact raw and compressed payloads in the V12 specification. Require the checked codec to produce exactly the declared length. Keep the existing 64 MiB maximum decoded extent and preflight single-entry limits.
 
-The V6 frame IDs are 1 for points, 2 for ranges, 3 for the point index,
+The V12 frame IDs are 1 for points, 2 for ranges, 3 for the point index,
 4 for the range index and 5 for properties. Codecs are 0 for raw, 1 for
 LZ4 with a little-endian decoded-size prefix, 2 for Zstd level 3 and 3 for
 Zstd level 9. Zstd frames carry their content size. Store raw bytes when
@@ -75,12 +77,12 @@ compression would grow a page. Reject mismatched lengths before decoding.
 | 32 | 16 | Range root handle or zero |
 | 48 | 16 | Properties handle |
 | 64 | 16 | Immutable table ID |
-| 80 | 8 | ASCII `MDGESST6` |
-| 88 | 2 | Layout version |
+| 80 | 8 | ASCII `MDGSST12` |
+| 88 | 2 | Layout revision, 12 |
 | 90 | 2 | Footer size, 96 |
 | 92 | 4 | CRC32C over bytes 0 through 91 |
 
-The last 16 bytes identify the V6 footer. Require V6 in the manifest and cross-check the matching footer. Validate magic, size, version and checksum before consuming handles. Unsupported layouts and unknown required features fail with a compatibility error. Broken checksums, duplicate required blocks, overlaps and invalid offsets fail as corruption.
+The last 16 bytes identify the V12 footer. Require V12 in the manifest and cross-check the matching footer. Validate magic, size, version and checksum before consuming handles. Unsupported layouts and unknown required features fail with a compatibility error. Broken checksums, duplicate required blocks, overlaps and invalid offsets fail as corruption.
 
 Properties carry the family ID, complete binary bounds, point and range counts, minimum and maximum sequence, earliest expiration, codec and page statistics. Bind the table ID, exact length and content identity to the published manifest entry. Preserve the provider version pin and the existing verification path. A table ID alone does not prove content identity.
 
@@ -139,7 +141,7 @@ The sizing model assumes 16 MiB of decoded point data, 128 bytes per encoded row
 | Bloom vector bytes at 14.4 bits per key | 235,930 | 235,930 |
 | Data bytes decoded for a single ordinary cold hit | Up to 64 KiB | Up to 32 KiB |
 
-The V5 sparse index uses 20 fixed bytes plus each key, or about 9 KiB in this example. The Bloom vector alone exceeds the 64 KiB prefetch window. A V6 leaf holding 48 pages covers roughly 1.5 MiB of decoded data and 12,288 keys. Its Bloom vector is about 21.6 KiB. A 32 KiB decoded leaf target leaves room for its route entries and restart directory. The actual page count per leaf must follow measured encoded sizes.
+The V5 sparse index uses 20 fixed bytes plus each key, or about 9 KiB in this example. The Bloom vector alone exceeds the 64 KiB prefetch window. A V12 leaf holding 48 pages covers roughly 1.5 MiB of decoded data and 12,288 keys. Its Bloom vector is about 21.6 KiB. A 32 KiB decoded leaf target leaves room for its route entries and restart directory. The actual page count per leaf must follow measured encoded sizes.
 
 The candidate adds 7,936 bytes of data framing in this example, about 0.047% of 16 MiB. It also increases the number of filter headers, fences and restart directories. Measure those costs separately. Halving the uncompressed page target sets a bound on ordinary data-page work. Latency and provider traffic also depend on metadata fetches, compression and cache state.
 
@@ -156,15 +158,15 @@ These are per-SST targets. Track HEAD operations separately. Exceptional long ke
 
 ## Compatibility and failure policy
 
-FORMAT 9 and 10 require SST V5. FORMAT 11 requires SST V6. Create FORMAT 11 in a fresh directory and empty cloud namespaces. Reject incompatible stores before mutation. Never infer format from a filename or retry a rejected block with another decoder.
+FORMAT 9 and 10 require SST V5. FORMAT 12 requires SST V12. Create FORMAT 12 in a fresh directory and empty cloud namespaces. Reject incompatible stores before mutation. Never infer format from a filename or retry a rejected block with another decoder.
 
-Bind each table's UUID, family, format, exact length and digest to the intent and manifest. Publish verified flush and compaction outputs through the fenced root. A metadata-only move preserves the table identity and bytes. Keep old deployments isolated for rollback and reconcile post-cutover writes as described in the [hard-break rehearsal](format-11-plan.md#9-hard-break-rehearsal).
+Bind each table's UUID, family, format, exact length and digest to the intent and manifest. Publish verified flush and compaction outputs through the fenced root. A metadata-only move preserves the table identity and bytes. Keep old deployments isolated for rollback and reconcile post-cutover writes as described in the [hard-break rehearsal](format-12-plan.md#9-hard-break-rehearsal).
 
 Verification must walk every referenced frame exactly once, validate extents and ordinal ordering, compare fences and summaries against the underlying records, and check filter membership for all stored keys. Detect unreferenced frames, aliasing, overlapping handles, truncated tails, decompression bombs, invalid restart chains and cross-file references. A published SST with incomplete proof stays unavailable. A bad compaction output can never authorize retiring its source.
 
 ## Release evidence
 
-Run the same generated logical rows and API histories on the pinned pre-break V5 revision and the V6 candidate. Hold compression policy, key distribution, SST output targets, cache budget, provider configuration, storage medium and concurrency constant. Include V5 controls at 32 and 64 KiB to separate routing from page size.
+Run the same generated logical rows and API histories on the pinned pre-break V5 revision and the V12 candidate. Hold compression policy, key distribution, SST output targets, cache budget, provider configuration, storage medium and concurrency constant. Include V5 controls at 32 and 64 KiB to separate routing from page size.
 
 | Workload | Measure |
 |---|---|
@@ -175,7 +177,7 @@ Run the same generated logical rows and API histories on the pinned pre-break V5
 | Fresh local open, cold provider restart, cached remote reopen | Provider HEADs and range requests, transferred bytes, readiness time and peak memory |
 | Fresh creation, crash, restore and rollback rehearsal | Exact logical state, selected generation, durable frontiers and refusal in both binary directions |
 
-Apply the [release gates](format-11-plan.md#merge-and-release-evidence) to these checks.
+Apply the [release gates](format-12-plan.md#merge-and-release-evidence) to these checks.
 
 - Zero differences against the ordered MVCC reference across point reads, ordered scans, compaction and reopen. Exercise empty keys, binary prefixes, all-ones keys, exact range endpoints, repeated sequence numbers, expiry equal to the read clock, range-only tables and maximum-size entries.
 - Demonstrate that a normal large-table point lookup needs bounded metadata independent of total table size. With optional accelerators disabled and a tight shared metadata budget, either return the same result or report typed pressure without publishing partial state.
@@ -185,6 +187,9 @@ Apply the [release gates](format-11-plan.md#merge-and-release-evidence) to these
 - Require the hard-break rehearsal before release. Keep page size, compression level and Bloom budget tunable after the layout is stable.
 
 ## Measured point layout
+
+These historical samples predate SST V12. They measure the point-layout
+trial at `5080be90` using V5 frames and its experimental point index.
 
 Three local arm64 processes per tier used the same fixture, seven samples and two warmups. The trial copies the point data frames intact. It has its own 32-byte locator, no range deletions and no production properties. The proposed 96-byte footer, 20-byte frame and range index have separate costs. The trial keeps the leaves it touches in memory until reader close.
 
@@ -211,11 +216,11 @@ The first process ran more slowly. Use the within-process ratios. All 32 KiB row
 
 The 8 KiB control was fastest on short scans and gave up about 10–13% on full scans against 64 KiB. The 16 KiB control gave up about 2–8% on full scans. The 32 KiB control stayed within 1% in each process and roughly doubled short scan throughput. This favors 32 KiB as the general-purpose starting point. Keep 8 and 16 KiB available for short scans and point-heavy files. The 16 KiB trial had a noisy first-hit result in the first process, so its first-hit speed remains inconclusive.
 
-The historical trial at `5080be90` used V5 page framing with a separate point index. The [current fixture](../../crates/table/tests/fixtures/layout.rs) keeps the 65,536 distinct probe keys, one key with 8,192 versions and seeded 100-byte values. It adds a covering range deletion and a key whose newest value expires. The [benchmark guide](benchmarks.md#sst-point-layout) describes the V6 writer and reader. Keep the results from these two implementations separate.
+The [current fixture](../../crates/table/tests/fixtures/layout.rs) keeps the 65,536 distinct probe keys, one key with 8,192 versions and seeded 100-byte values. It adds a covering range deletion and a key whose newest value expires. The [benchmark guide](benchmarks.md#sst-point-layout) describes the V12 writer and reader. Keep the results from these two implementations separate.
 
 ## Warm point lookups
 
-The Tier 1 runs measured cached data pages. Reports are written to `crates/table/target/stress/tier1-hotpath-sst-layout/`. The harness asserted zero additional cache misses during timing. Every geometry had at least one noisy process. The following paired results are diagnostic. An asterisk marks a pair with at least one noisy row.
+The historical Tier 1 trial at `5080be90` measured cached data pages. Reports are written to `crates/table/target/stress/tier1-hotpath-sst-layout/`. The harness asserted zero additional cache misses during timing. Every geometry had at least one noisy process. The following paired results are diagnostic. An asterisk marks a pair with at least one noisy row.
 
 | 32 KiB comparison | Process 1 | Process 2 | Process 3 |
 |---|---:|---:|---:|

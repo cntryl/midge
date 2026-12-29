@@ -18,7 +18,7 @@ impl Fixture {
         point(&reader, &self.probes[0], u64::MAX);
         observation(
             ctx,
-            "v6_first_decoded_data_bytes",
+            "v12_first_decoded_data_bytes",
             reader.read_counts().2,
             ObservationUnit::Bytes,
         );

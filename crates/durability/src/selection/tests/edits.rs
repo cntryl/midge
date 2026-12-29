@@ -5,17 +5,17 @@ use super::{
 use crate::selection::{
     local,
     table::{TableId, VerifiedTable},
-    Identity,
+    wire, Identity,
 };
 use cntryl_midge_core::{
     codec::CompressionPolicy,
-    common::resource_budget::ResourceBudget,
+    common::{resource_budget::ResourceBudget, MidgeError},
     io::{Fs, FsPath, OpenMode, OpenOptions},
     types::EntryType,
 };
 use cntryl_midge_table::{
     memtable::SkipListMemtable,
-    sst::v6::{Builder, Point},
+    sst::v12::{Builder, Point},
 };
 
 mod restart;
@@ -378,6 +378,29 @@ fn should_leave_the_destination_untouched_when_a_backup_is_incomplete_or_foreign
         assert!(result.is_err());
         assert_eq!(destination.files().len(), 0);
     }
+}
+
+#[test]
+fn should_refuse_a_previous_format_backup_before_creating_the_destination() {
+    // Arrange
+    let source = CrashDevice::new();
+    let log = pending(&source);
+    let backup = CrashDevice::new();
+    local::backup(&source.fs(), &backup.fs(), DATABASE, [31; 16]).unwrap();
+    drop(log);
+    let cut = local::read_backup(&backup.fs()).unwrap();
+    let mut files = backup.files();
+    files.insert("CUT".into(), wire::encode(*b"MDGEBK11", &cut).unwrap());
+    let previous = CrashDevice::with_files(&files);
+    let destination = CrashDevice::new();
+
+    // Act
+    let result = local::restore(&previous.fs(), &destination.fs(), DATABASE, [32; 16]);
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(previous.files(), files);
+    assert!(destination.files().is_empty());
 }
 
 #[test]

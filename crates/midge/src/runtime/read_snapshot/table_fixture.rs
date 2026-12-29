@@ -14,7 +14,7 @@ pub(crate) type Row<'a> = (&'a [u8], Option<&'a [u8]>, u64, Option<u64>);
 /// Start, end and sequence of one range delete.
 pub(crate) type Range<'a> = (&'a [u8], &'a [u8], u64);
 
-/// A FORMAT 11 database held in memory.
+/// A FORMAT 12 database held in memory.
 pub(crate) struct Database {
     pub(crate) state: RuntimeState,
 }

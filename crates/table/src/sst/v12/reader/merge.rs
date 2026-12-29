@@ -49,14 +49,14 @@ impl Reader<'static> {
     /// Rejects invalid pages and range sets that exceed the compaction pool.
     pub fn into_compaction(self) -> MidgeResult<Box<dyn crate::sst::traits::SstReaderExt>> {
         let mut ranges = Vec::new();
-        let mut charge = self.memory.reserve(0, "V6 merge ranges")?;
+        let mut charge = self.memory.reserve(0, "V12 merge ranges")?;
         self.visit_ranges(false, |range| {
             let bytes = range
                 .start
                 .len()
                 .saturating_add(range.end.len())
                 .saturating_add(std::mem::size_of::<RangeTombstone>() * 2);
-            charge.resize(charge.bytes().saturating_add(bytes), "V6 merge ranges")?;
+            charge.resize(charge.bytes().saturating_add(bytes), "V12 merge ranges")?;
             ranges.push(range.clone());
             Ok(true)
         })?;
@@ -80,7 +80,7 @@ impl SstStateReader for MergeInput {
             .is_some_and(|pool| !self.charge.is_charged_to(pool))
         {
             return Err(cntryl_midge_core::common::MidgeError::InvalidArgument(
-                "V6 merge cursor requires its reader's memory pool".into(),
+                "V12 merge cursor requires its reader's memory pool".into(),
             ));
         }
         Ok(Box::new(MergeCursor {

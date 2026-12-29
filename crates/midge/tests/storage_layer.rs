@@ -787,7 +787,7 @@ mod compression_compatibility {
         WriteOptions,
     };
     use cntryl_midge_core::codec::CompressionAlgo;
-    use cntryl_midge_table::sst::v6::{Footer, FOOTER_SIZE};
+    use cntryl_midge_table::sst::v12::{Footer, FOOTER_SIZE};
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -972,7 +972,7 @@ mod compression_compatibility {
     ) {
         // Arrange
         let temp = tempfile::tempdir().expect("create policy-change database");
-        // Interleave the four runs so their ranges overlap. Disjoint V6
+        // Interleave the four runs so their ranges overlap. Disjoint V12
         // tables promote without rewriting a single compression frame.
         let mut batches = [const { Vec::new() }; 4];
         for (index, record) in adaptive_records("policy", 192).into_iter().enumerate() {
@@ -1212,7 +1212,7 @@ mod compression_compatibility {
     }
 
     #[test]
-    fn should_produce_identical_v6_frames_with_distinct_table_ids_from_identical_adaptive_input() {
+    fn should_produce_identical_v12_frames_with_distinct_table_ids_from_identical_adaptive_input() {
         // Arrange
         let first = tempfile::tempdir().expect("create first deterministic database");
         let second = tempfile::tempdir().expect("create second deterministic database");
@@ -1424,7 +1424,7 @@ mod compatibility_fixtures {
         match error {
             MidgeError::CompatibilityError(message) => {
                 assert!(
-                    message.contains("FORMAT 11"),
+                    message.contains("FORMAT 12"),
                     "expected unsupported-format compatibility error, got: {message}"
                 );
             }
@@ -1620,7 +1620,7 @@ mod compatibility_fixtures {
         let mut restored = Engine::open(restore_opts).expect("open restored data");
 
         // Assert
-        assert_eq!(inventory.database_format_version, 11);
+        assert_eq!(inventory.database_format_version, 12);
         assert!(inventory.objects.iter().any(|object| object.path == "CUT"));
         assert!(inventory
             .objects
@@ -1824,11 +1824,11 @@ mod compatibility_fixtures {
     }
 
     #[test]
-    fn should_reject_future_v12_fixture_when_reopening() {
+    fn should_reject_future_v13_fixture_when_reopening() {
         // Arrange
         let temp = copy_fixture_dir("future_v10");
-        std::fs::write(temp.path().join("FORMAT"), b"midge-format-version=12\n")
-            .expect("write future FORMAT 12 marker");
+        std::fs::write(temp.path().join("FORMAT"), b"midge-format-version=13\n")
+            .expect("write future FORMAT 13 marker");
 
         // Act
         let verify_error = cntryl_midge::StorageVerifier::verify_path(temp.path())

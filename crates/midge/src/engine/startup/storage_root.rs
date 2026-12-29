@@ -53,7 +53,7 @@ impl StartupStoragePath {
                     .is_empty()
             {
                 return Err(MidgeError::CompatibilityError(format!(
-                    "occupied local directory without a FORMAT 11 namespace at '{}'",
+                    "occupied local directory without a FORMAT 12 namespace at '{}'",
                     path.display()
                 )));
             }

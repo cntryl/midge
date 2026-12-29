@@ -4,6 +4,7 @@ use super::handoff::recovery::CloudStores;
 use super::{CapturedSelection, Engine, OpenOptions, Storage, VerificationBarrierGuard};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::selection::remote::{ControlStore, RemoteStores};
+use cntryl_midge_durability::selection::FORMAT_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -66,7 +67,7 @@ impl BackupManifest {
             backup_id: uuid::Uuid::from_bytes(cut.attempt).to_string(),
             captured_at: cut.captured_at,
             durability_frontier: cut.through,
-            database_format_version: 11,
+            database_format_version: FORMAT_VERSION,
             engine_version: cut.engine_version,
             storage_kind,
             objects,
@@ -140,7 +141,7 @@ impl Engine {
         }
         let Some(cut) = barrier.take_backup() else {
             return Err(MidgeError::Fenced(
-                "backup requires a selected FORMAT 11 cut".into(),
+                "backup requires a selected FORMAT 12 cut".into(),
             ));
         };
         if !self.is_primary_lease_healthy() {

@@ -10,7 +10,7 @@ use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use cntryl_midge_table::memtable::size_bound;
 use cntryl_midge_table::sst::{
     traits::DynSstWriter,
-    v6::{Builder, Stream},
+    v12::{Builder, Stream},
 };
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -74,11 +74,11 @@ impl Sink {
     fn sync(&mut self) -> MidgeResult<()> {
         cntryl_midge_core::failpoints::fail_point!(
             "midge::sst::inject_no_space_on_finish_to_path",
-            |_| Err(MidgeError::NoSpace("V6 table finalization failed".into()))
+            |_| Err(MidgeError::NoSpace("V12 table finalization failed".into()))
         );
         self.file
             .as_mut()
-            .ok_or_else(|| invalid("missing V6 output"))?
+            .ok_or_else(|| invalid("missing V12 output"))?
             .sync(Durability::Durable)
             .map_err(MidgeError::Io)
     }
@@ -108,9 +108,9 @@ pub(super) fn create(
         fs,
         file: None,
         limiter,
-        _buffer: budget.reserve(2 * 64 * 1024, "V6 output file buffers")?,
+        _buffer: budget.reserve(2 * 64 * 1024, "V12 output file buffers")?,
     };
-    let range_charge = budget.reserve(0, "V6 output ranges")?;
+    let range_charge = budget.reserve(0, "V12 output ranges")?;
     let stream = Builder {
         table: id.table,
         family: id.family,
@@ -139,7 +139,7 @@ impl Output {
         });
         let (mut sink, footer) = self.stream.finish_with_sink(&self.ranges)?;
         if footer.length > self.bound as u64 {
-            return Err(invalid("V6 output exceeds its admitted extent"));
+            return Err(invalid("V12 output exceeds its admitted extent"));
         }
         if let Err(error) = sink.sync() {
             let _ = sink.discard_failed();
@@ -221,7 +221,7 @@ impl DynSstWriter for Output {
         let bytes = size_bound::range_bytes(start.len(), end.len());
         self.range_charge.resize(
             self.range_charge.bytes().saturating_add(bytes),
-            "V6 output ranges",
+            "V12 output ranges",
         )?;
         self.ranges
             .push(RangeTombstone::new(start.to_vec(), end.to_vec(), seq));
@@ -232,7 +232,7 @@ impl DynSstWriter for Output {
 
     fn finish_to_path(self: Box<Self>, path: &Path) -> MidgeResult<()> {
         if path != Path::new(&self.name) {
-            return Err(invalid("V6 output path changed"));
+            return Err(invalid("V12 output path changed"));
         }
         self.finish().map(drop)
     }
@@ -243,11 +243,11 @@ impl DynSstWriter for Output {
         let path = FsPath::new(output.name);
         let file = output.fs.open_read(&path).map_err(FsError::into_midge)?;
         let len = file.len().map_err(FsError::into_midge)?;
-        let amount = usize::try_from(len).map_err(|_| invalid("V6 output extent"))?;
-        let _copy = budget.reserve(amount.saturating_mul(2), "V6 output copy")?;
+        let amount = usize::try_from(len).map_err(|_| invalid("V12 output extent"))?;
+        let _copy = budget.reserve(amount.saturating_mul(2), "V12 output copy")?;
         let bytes = file.read_at(0, len).map_err(FsError::into_midge)?;
         if bytes.len() as u64 != len {
-            return Err(invalid("short V6 output"));
+            return Err(invalid("short V12 output"));
         }
         drop(file);
         drop(output.file);

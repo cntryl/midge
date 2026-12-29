@@ -90,7 +90,7 @@ fn should_refuse_restore_when_the_cloud_backup_uses_a_future_format(
     engine.backup_to(&artifact, Duration::from_secs(10))?;
     let marker = artifact.join("CUT");
     let mut bytes = std::fs::read(&marker)?;
-    bytes[..8].copy_from_slice(b"MDGEBK12");
+    bytes[..8].copy_from_slice(b"MDGEBK13");
     let end = bytes.len() - 4;
     let checksum = crc32c::crc32c(&bytes[..end]);
     bytes[end..].copy_from_slice(&checksum.to_le_bytes());
@@ -413,7 +413,7 @@ fn should_restore_split_cloud_simulation_layout_given_valid_backup() -> cntryl_m
     let timeout = Duration::from_secs(10);
     let inventory = engine.backup_to(&artifact, timeout)?;
     assert_eq!(inventory.durability_frontier, through);
-    assert_eq!(inventory.database_format_version, 11);
+    assert_eq!(inventory.database_format_version, 12);
     assert!(inventory
         .objects
         .iter()

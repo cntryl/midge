@@ -342,7 +342,7 @@ pub(in crate::runtime::event_loop) fn create_test_local_event_loop(
     )
 }
 
-/// A `CloudAsync` loop that owns a FORMAT 11 database in a simulated store.
+/// A `CloudAsync` loop that owns a FORMAT 12 database in a simulated store.
 pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop(
 ) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
     let state = crate::runtime::tests::create_test_cloud_state(&unique_test_db_path(

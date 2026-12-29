@@ -136,7 +136,7 @@ fn should_load_only_the_point_partitions_touched_by_lookups() {
     // Assert
     assert_eq!(first, metadata_value(0));
     assert_eq!(last, metadata_value(49_999));
-    assert_eq!(on_open, crate::sst::v6::TAIL_BYTES as u64);
+    assert_eq!(on_open, crate::sst::v12::TAIL_BYTES as u64);
     assert!(on_open < after_first);
     // The final partition can already be inside the charged tail.
     assert!(reader.read_counts().0 <= after_first + 32 * 1024);
@@ -445,7 +445,7 @@ fn should_fail_compaction_open_before_sst_metadata_exceeds_pool() {
 fn bypass_scan(
     reader: &Arc<Reader<'static>>,
     reverse: bool,
-) -> crate::sst::v6::SnapshotCursor<'static> {
+) -> crate::sst::v12::SnapshotCursor<'static> {
     reader
         .raw_state_scan(None, None, reverse, u64::MAX)
         .unwrap()

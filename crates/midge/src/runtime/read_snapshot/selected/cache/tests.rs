@@ -5,7 +5,7 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{Fs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState};
 use cntryl_midge_durability::selection::table::TableId;
-use cntryl_midge_table::sst::v6::{Builder, Point};
+use cntryl_midge_table::sst::v12::{Builder, Point};
 use std::sync::mpsc;
 use std::time::Duration;
 

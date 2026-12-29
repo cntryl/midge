@@ -59,7 +59,7 @@ For local storage, Midge persists a database directory containing:
 - `ROOT`: the current selection, replaced atomically
 - `MANIFEST-*`, `INTENTS-*`, `HISTORY-*`: immutable metadata that the root names
 - `WAL-*`: the active WAL segment and sealed segments that replay needs
-- `*.sst`: immutable SST V6 files from flush and compaction
+- `*.sst`: immutable SST V12 files from flush and compaction
 - `.midge_leader`: epoch, holder and timestamps of the filesystem lease
 
 The [format document](format-compatibility.md#current-database-format) defines

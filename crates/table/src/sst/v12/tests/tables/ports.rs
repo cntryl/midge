@@ -108,21 +108,30 @@ fn should_refuse_to_open_a_table_when_it_is_truncated_at_any_length() {
 
 #[test]
 fn should_refuse_a_table_when_its_footer_names_an_older_format() {
-    // Arrange: a correctly checksummed footer carrying the previous magic.
-    let mut bytes = small_table();
-    let footer = bytes.len() - FOOTER_SIZE;
-    bytes[footer + 80..footer + 88].copy_from_slice(b"MDGESST5");
-    let crc = crc32c::crc32c(&bytes[footer..footer + 92]);
-    bytes[footer + 92..].copy_from_slice(&crc.to_le_bytes());
+    let table = small_table();
+    for (magic, version) in [
+        (b"MDGESST5", 5_u16),
+        (b"MDGESST6", 6),
+        (b"MDGESST6", 12),
+        (b"MDGSST12", 6),
+    ] {
+        // Arrange: a footer with an old magic or version and a valid checksum.
+        let mut bytes = table.clone();
+        let footer = bytes.len() - FOOTER_SIZE;
+        bytes[footer + 80..footer + 88].copy_from_slice(magic);
+        bytes[footer + 88..footer + 90].copy_from_slice(&version.to_le_bytes());
+        let crc = crc32c::crc32c(&bytes[footer..footer + 92]);
+        bytes[footer + 92..].copy_from_slice(&crc.to_le_bytes());
 
-    // Act
-    let result = open(object(bytes));
+        // Act
+        let result = open(object(bytes));
 
-    // Assert
-    assert!(matches!(
-        result.err(),
-        Some(MidgeError::CompatibilityError(_))
-    ));
+        // Assert
+        assert!(matches!(
+            result.err(),
+            Some(MidgeError::CompatibilityError(_))
+        ));
+    }
 }
 
 #[test]

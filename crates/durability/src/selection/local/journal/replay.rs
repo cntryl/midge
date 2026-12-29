@@ -46,7 +46,7 @@ impl LocalReplay {
             (Err(error), _) => return Err(error),
         };
         // A single local row can exceed the checkpoint target. The live
-        // memtable pool and V6 workspace enforce their own hard limits.
+        // memtable pool and V12 workspace enforce their own hard limits.
         limits.max_memtable_encoded_bytes = limits.max_memtable_encoded_bytes.max(memory.limit());
         // Discard each partition immediately. Any corrupt or over-budget
         // transaction must fail before the claim changes the durable cut.

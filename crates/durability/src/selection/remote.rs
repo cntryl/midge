@@ -55,7 +55,7 @@ pub use uploads::{CacheBarrier, StagedWal, UploadPlan};
 pub(super) use uploads::{CacheUpload, StagedCacheWal};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
-const MAGIC: [u8; 8] = *b"MDGECL11";
+const MAGIC: [u8; 8] = *b"MDGECL12";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Selected {
@@ -881,7 +881,7 @@ impl Writer {
         let _name = self
             .store
             .edit_memory
-            .reserve(name.len(), "FORMAT 11 family name")?;
+            .reserve(name.len(), "FORMAT 12 family name")?;
         self.edit_families(publication, deadline, false, |catalog| catalog.create(name))
     }
 

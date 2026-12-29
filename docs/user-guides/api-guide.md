@@ -46,14 +46,18 @@ engine.shutdown(Duration::from_secs(30))?;
 options before opening. Public builder controls include `goal`,
 `memory_budget`, `workload`, `with_memtable_size_limit`,
 `with_memtable_flush_threshold`, `transaction_memory_pool_size`,
-`cloud_write_policy`, `background_compaction`,
-`recovery_policy`, `storage_io_timeout`, `runtime_response_timeout`,
+`cloud_write_policy`, `background_compaction`, `storage_io_timeout`,
+`runtime_response_timeout`,
 `on_lease_loss`, `lease_clock_skew_tolerance`, and `ttl_clock`.
+
+Writable open uses strict recovery. Use
+[`midge salvage`](verification.md#read-only-format-12-salvage) to export evidence
+from a damaged database.
 
 ## Entry size admission
 
 `Transaction::put`, `insert`, and point `delete` reject entries whose full key,
-value, and SST V6 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
+value, and SST V12 framing exceed 64 MiB, returning `MidgeError::ResourceLimit`
 before adding the operation to the transaction or spilling it to disk. A rejected
 operation leaves previously staged operations intact. The check uses the full key
 because any entry can start a block after flush or compaction.

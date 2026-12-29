@@ -1003,7 +1003,7 @@ fn should_recover_the_initial_journal_when_power_is_lost_before_the_first_write(
     };
     use cntryl_midge_durability::selection::local;
 
-    // Arrange: FORMAT 11 stores its initial journal and catalog at the root.
+    // Arrange: FORMAT 12 stores its initial journal and catalog at the root.
     let directory = tempfile::tempdir()?;
     let device = CrashDevice::new();
     let state = RuntimeState::try_from(LocalStartup {

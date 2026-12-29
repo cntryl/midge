@@ -111,7 +111,7 @@ impl Reader<'_> {
             return Err(invalid("incorrect inspection depth"));
         }
         let scratch = if points { dir.key_bound() } else { 0 };
-        let _charge = self.memory.reserve(scratch, "V6 index fence")?;
+        let _charge = self.memory.reserve(scratch, "V12 index fence")?;
         let mut upper = Vec::with_capacity(scratch);
         for i in 0..dir.count {
             let (child, boundary) = if points {

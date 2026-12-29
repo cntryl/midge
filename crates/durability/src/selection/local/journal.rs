@@ -554,7 +554,7 @@ impl Journal {
     pub fn create_family(&mut self, name: &str, publication: Identity) -> MidgeResult<u32> {
         let _name = self
             .edit_memory
-            .reserve(name.len(), "FORMAT 11 family name")?;
+            .reserve(name.len(), "FORMAT 12 family name")?;
         self.edit_catalog(publication, |catalog| catalog.create(name))
     }
 

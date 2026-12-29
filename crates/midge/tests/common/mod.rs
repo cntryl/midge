@@ -373,7 +373,7 @@ pub fn bulk_put(
     Ok(())
 }
 
-/// Physical FORMAT 11 WAL files ordered by segment ID. A host simulator
+/// Physical FORMAT 12 WAL files ordered by segment ID. A host simulator
 /// stores the private selection in the cache beside its provider objects.
 pub fn wal_segment_files(db_path: &std::path::Path) -> Vec<(u64, PathBuf)> {
     let cache = db_path.join("cache");

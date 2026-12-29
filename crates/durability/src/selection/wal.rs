@@ -22,7 +22,7 @@ pub use records::spill_frame_len;
 pub(super) use records::{append_memory, check_unit};
 pub use writer::SegmentWriter;
 
-const MAGIC: &[u8; 8] = b"MDGEWL11";
+const MAGIC: &[u8; 8] = b"MDGEWL12";
 pub(super) const HEADER: usize = 104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

@@ -1,4 +1,4 @@
-//! Stage immutable V6 replacements without holding writer authority. The
+//! Stage immutable V12 replacements without holding writer authority. The
 //! ordered owner rechecks the catalog before retiring any selected inputs.
 use super::{
     tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, Identity, MidgeError,

@@ -7,7 +7,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_table::memtable::SkipListMemtable;
 use cntryl_midge_table::sst::cache::CacheFill;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
-use cntryl_midge_table::sst::v6::Reader;
+use cntryl_midge_table::sst::v12::Reader;
 
 #[cfg(test)]
 #[path = "l0_scan_tests.rs"]

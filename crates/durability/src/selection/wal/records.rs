@@ -17,7 +17,7 @@ use cntryl_midge_core::{
 };
 use sha2::{Digest, Sha256};
 
-const CHUNK: &[u8; 4] = b"TX11";
+const CHUNK: &[u8; 4] = b"TX12";
 const FIXED: usize = 4 + 4 + 8 * 3 + 4 * 2;
 pub(super) const TRAILER: usize = 4 + 32;
 const SEPARATE_COMMIT: u32 = 1 << 31;
@@ -351,7 +351,7 @@ impl Chunks {
     }
 }
 
-/// TX11 serializes directly into the output frame. Retain every queued
+/// TX12 serializes directly into the output frame. Retain every queued
 /// descriptor and payload, plus one frame for the largest transaction.
 pub(in crate::selection) fn append_memory(units: &[SequencedWalUnit]) -> MidgeResult<usize> {
     let mut retained = std::mem::size_of_val(units);

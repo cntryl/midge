@@ -954,7 +954,7 @@ fn should_start_above_the_previous_reservation_when_reopening_the_selected_journ
 }
 
 #[test]
-fn should_recover_only_the_prepared_group_covered_by_the_format_11_barrier() -> MidgeResult<()> {
+fn should_recover_only_the_prepared_group_covered_by_the_format_12_barrier() -> MidgeResult<()> {
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
     use cntryl_midge_durability::selection::local;
     use cntryl_midge_durability::wal::{append_completion::WalAppendPrefix, traits::WalSyncPrefix};

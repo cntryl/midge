@@ -25,7 +25,7 @@ const SALVAGE_USAGE: &str = "usage: midge salvage --json [--wal-only] <db-path>"
 const HELP: &str = "midge storage diagnostics\n\n\
 Usage:\n  midge verify [--json] <db-path>\n  midge salvage --json [--wal-only] <db-path>\n\n\
 Verify JSON uses schema_version 1 and verification_scope local_path.\n\
-Salvage exports raw local FORMAT 11 WAL and SST records as JSON Lines.\n\
+Salvage exports raw local FORMAT 12 WAL and SST records as JSON Lines.\n\
 Use --wal-only to skip table export. Visibility is unknown.\n\
 Discard any export missing its final summary.\n\n\
 Exit codes:\n  0  storage is healthy or export completed without omissions\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption, export omissions or incompatible persisted state\n  5  unexpected internal failure";

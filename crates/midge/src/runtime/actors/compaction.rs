@@ -46,7 +46,7 @@ pub(crate) enum CompactionMode {
 pub(crate) struct PreparedCompactionOutput {
     pub(crate) scratch: Option<Arc<local::CloudStaging>>,
     pub(crate) metadata: cntryl_midge_durability::metadata::intent::FileMeta,
-    /// Proof of the exact V6 candidate read back on the compute worker.
+    /// Proof of the exact V12 candidate read back on the compute worker.
     pub(crate) local: Option<cntryl_midge_durability::selection::table::VerifiedTable>,
 }
 
@@ -56,7 +56,7 @@ type PreparedCompactionOutputs = Arc<parking_lot::Mutex<PreparedOutputsByName>>;
 
 #[derive(Clone, Copy)]
 struct CompactionOutputWork<'a> {
-    /// V6 output staging, with inputs from the local or cloud catalog.
+    /// V12 output staging, with inputs from the local or cloud catalog.
     local: &'a local::Compute,
     prepared: &'a PreparedCompactionOutputs,
     manual_deadline: Option<OperationDeadline>,

@@ -94,7 +94,8 @@ impl DirectoryCache {
             return false;
         }
         let metadata_bytes = entries.saturating_mul(DIRECTORY_METADATA_BYTES_PER_ENTRY);
-        let Ok(charge) = memory.reserve_spare(metadata_bytes, "V6 directory cache metadata") else {
+        let Ok(charge) = memory.reserve_spare(metadata_bytes, "V12 directory cache metadata")
+        else {
             return false;
         };
         self.entries = HashMap::with_capacity(entries);
