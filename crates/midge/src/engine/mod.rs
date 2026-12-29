@@ -45,6 +45,7 @@ mod startup;
 #[cfg(feature = "failpoints")]
 pub use startup::{install_manual_caller_expiry, OwnerExit};
 mod verification;
+pub(crate) use verification::VerificationBarrierGuard;
 
 pub use api::{
     BlockCachePolicy, CloudWritePolicy, ConflictPolicy, Direction, DurabilityPolicy, Goal,

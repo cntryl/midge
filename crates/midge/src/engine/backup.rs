@@ -1,7 +1,6 @@
 //! Versioned, provider-neutral backup artifacts.
 
-use super::verification::VerificationBarrierGuard;
-use super::{Engine, OpenOptions, Storage};
+use super::{Engine, OpenOptions, Storage, VerificationBarrierGuard};
 use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_storage::filesystem::is_publication_staging_file;

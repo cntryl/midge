@@ -489,7 +489,7 @@ fn verification_health(
     }
 }
 
-pub(super) struct VerificationBarrierGuard {
+pub(crate) struct VerificationBarrierGuard {
     runtime_handle: crate::runtime::RuntimeHandle,
     token: u64,
     health: EngineHealth,
@@ -518,7 +518,7 @@ impl VerificationBarrierGuard {
         self.health
     }
 
-    pub(super) fn sequence(&self) -> u64 {
+    pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }
 
@@ -535,7 +535,7 @@ impl VerificationBarrierGuard {
         })
     }
 
-    pub(super) fn acquire_for_backup(
+    pub(crate) fn acquire_for_backup(
         runtime_handle: &crate::runtime::RuntimeHandle,
         timeout: Duration,
     ) -> MidgeResult<Self> {
@@ -622,7 +622,7 @@ impl VerificationBarrierGuard {
         }
     }
 
-    pub(super) fn release(&mut self) -> MidgeResult<()> {
+    pub(crate) fn release(&mut self) -> MidgeResult<()> {
         if self.released {
             return Ok(());
         }

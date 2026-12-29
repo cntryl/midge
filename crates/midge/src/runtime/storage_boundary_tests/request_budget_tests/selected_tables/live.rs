@@ -10,6 +10,7 @@ use cntryl_midge_core::{
 };
 use cntryl_midge_durability::wal::DurabilityPolicy;
 
+mod backup;
 mod families;
 mod flush;
 mod overlap;
