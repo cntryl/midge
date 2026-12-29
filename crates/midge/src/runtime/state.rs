@@ -635,14 +635,6 @@ impl RuntimeState {
 }
 
 impl RuntimeState {
-    /// The host directory behind the root's `wal/`, for tests that place or
-    /// inspect WAL files directly. The runtime itself addresses them only by
-    /// root-relative keys through `fs`.
-    #[cfg(test)]
-    pub(crate) fn host_wal_dir(&self) -> PathBuf {
-        self.db_path.join(cntryl_midge_durability::wal::WAL_DIR)
-    }
-
     /// The host directory behind the root's `sst/`, for tests that place or
     /// inspect SST files directly.
     #[cfg(test)]

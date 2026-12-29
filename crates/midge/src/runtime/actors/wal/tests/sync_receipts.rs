@@ -55,19 +55,6 @@ impl WalWriter for AppendAfterSyncWriter {
     fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
         self.inner.tail()
     }
-    fn seal_facts(
-        &self,
-        timeout: Duration,
-    ) -> MidgeResult<cntryl_midge_durability::wal::format::SealedFacts> {
-        self.inner.seal_facts(timeout)
-    }
-    fn write_footer(
-        &self,
-        facts: &cntryl_midge_durability::wal::format::SealedFacts,
-        timeout: Duration,
-    ) -> MidgeResult<()> {
-        self.inner.write_footer(facts, timeout)
-    }
 }
 
 #[test]

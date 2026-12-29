@@ -661,22 +661,6 @@ mod tests {
         fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
             cntryl_midge_durability::wal::traits::unsealable::tail()
         }
-
-        fn seal_facts(
-            &self,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::format::SealedFacts>
-        {
-            cntryl_midge_durability::wal::traits::unsealable::seal()
-        }
-
-        fn write_footer(
-            &self,
-            _facts: &cntryl_midge_durability::wal::format::SealedFacts,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<()> {
-            cntryl_midge_durability::wal::traits::unsealable::write_footer()
-        }
     }
 
     fn create_event_loop_with_policy(
