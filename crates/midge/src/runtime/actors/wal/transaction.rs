@@ -503,7 +503,7 @@ impl WalActor {
 
     fn validate_transaction_preconditions(
         state: &RuntimeState,
-        diagnostics: Option<std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>>,
+        counters: Option<std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>>,
         validation: TransactionValidation<'_>,
         overlay: &super::StagedWriteOverlay,
         proof: Option<&super::CommitValidationProof>,
@@ -516,10 +516,7 @@ impl WalActor {
         } = validation;
         // One snapshot per family serves conflict checks and assertions.
         let mut snapshots = super::transaction_state::ValidationSnapshots::with_proof(
-            state,
-            diagnostics,
-            overlay,
-            proof,
+            state, counters, overlay, proof,
         );
         if matches!(
             conflict_policy,

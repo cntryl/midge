@@ -25,6 +25,10 @@ pub use super::rows::validate_data_block;
 pub use fuzzing::{validate_filter, validate_index};
 #[cfg(feature = "internal-testing")]
 mod fuzzing;
+/// The in-page point search, for benchmarks that count its decode work.
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use fuzzing::point_in_page;
 pub use reader::{Boundary, IndexEntry, Properties, RawCursor, Reader, SnapshotCursor};
 pub use writer::{Builder, Stream};
 

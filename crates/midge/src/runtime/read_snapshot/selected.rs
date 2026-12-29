@@ -411,6 +411,8 @@ impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
 impl ReadSnapshot {
     /// Reconstruct the immutable view from the same root used for WAL replay.
     /// The caller pins that cut until the selected file handles are open.
+    // Callers hand over their handle; the view keeps only the opened files.
+    #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn from_selected_local(
         fs: Arc<dyn Fs>,
         recovered: &RecoveredWal,
