@@ -1,4 +1,4 @@
-use super::directory::{self, Child, Directory};
+use super::directory::{self, Child, Directory, PointFenceScratch};
 use super::{
     checked_end, decode_frame, invalid, BlockHandle, Buf, Bytes, Footer, Kind, MidgeResult, Page,
     ReadMemory, ResourceReservation, FOOTER_SIZE, TAIL_BYTES,
@@ -587,12 +587,7 @@ impl<'a> Reader<'a> {
         blocks: &mut u64,
     ) -> MidgeResult<bool> {
         *blocks += 1;
-        let charge = if dir.depth == 0 {
-            Some(self.memory.reserve(dir.key_bound(), "V12 point fence")?)
-        } else {
-            None
-        };
-        let mut scratch = Vec::with_capacity(charge.as_ref().map_or(0, ResourceReservation::bytes));
+        let mut scratch = PointFenceScratch::new(&self.memory, dir.key_bound());
         let Some(mut probe) = dir.seek_point(key, snapshot, &mut scratch)? else {
             return Ok(false);
         };

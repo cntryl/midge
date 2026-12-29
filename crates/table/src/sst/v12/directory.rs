@@ -6,6 +6,10 @@ use super::{checked_end, invalid, size, BlockHandle, Buf, BufMut, Bytes, MidgeRe
 use crate::sst::data_block::RESTART_INTERVAL;
 use crate::sst::encoding::{put_varint, take, take_varint};
 
+mod scratch;
+use scratch::FenceScratch;
+pub(super) use scratch::PointFenceScratch;
+
 #[cfg(test)]
 mod tests;
 
@@ -269,13 +273,12 @@ impl Directory {
         Ok((shared, suffix, fields))
     }
 
-    fn extend_fence(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<&[u8]> {
+    fn extend_fence(&self, index: usize, upper: &mut impl FenceScratch) -> MidgeResult<&[u8]> {
         let (shared, suffix, fields) = self.point_fence(index)?;
-        if shared > upper.len() {
+        if shared > upper.as_slice().len() {
             return Err(invalid("invalid shared fence"));
         }
-        upper.truncate(shared);
-        upper.extend_from_slice(suffix);
+        upper.replace_tail(shared, suffix)?;
         Ok(fields)
     }
 
@@ -311,7 +314,11 @@ impl Directory {
         self.next_point(index, upper)
     }
 
-    fn next_point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
+    fn next_point(
+        &self,
+        index: usize,
+        upper: &mut impl FenceScratch,
+    ) -> MidgeResult<PointRecord<'_>> {
         self.point_record(self.extend_fence(index, upper)?)
     }
 
@@ -319,7 +326,7 @@ impl Directory {
     pub fn next_probe<'a>(
         &'a self,
         index: usize,
-        scratch: &'a mut Vec<u8>,
+        scratch: &'a mut impl FenceScratch,
     ) -> MidgeResult<PointProbe<'a>> {
         let (upper, record) = if self.depth == 0 {
             let record = self.next_point(index, scratch)?;
@@ -348,7 +355,7 @@ impl Directory {
         &'a self,
         target: &[u8],
         snapshot: u64,
-        scratch: &'a mut Vec<u8>,
+        scratch: &'a mut impl FenceScratch,
     ) -> MidgeResult<Option<PointProbe<'a>>> {
         let before = |key: &[u8], sequence: u64| {
             key.cmp(target)
@@ -373,14 +380,13 @@ impl Directory {
             }
         }
         if let Some((start, key)) = previous.filter(|_| self.depth == 0) {
-            scratch.clear();
-            scratch.extend_from_slice(key);
+            scratch.replace_tail(0, key)?;
             for index in start + 1..(start + stride).min(self.count) {
                 let record = self.next_point(index, scratch)?;
-                if !before(scratch, record.sequence) {
+                if !before(scratch.as_slice(), record.sequence) {
                     return Ok(Some(PointProbe {
                         index,
-                        upper: scratch,
+                        upper: scratch.as_slice(),
                         record,
                     }));
                 }
@@ -390,8 +396,7 @@ impl Directory {
             return Ok(None);
         };
         let upper = if self.depth == 0 {
-            scratch.clear();
-            scratch.extend_from_slice(key);
+            scratch.replace_tail(0, key)?;
             scratch.as_slice()
         } else {
             key

@@ -1,5 +1,5 @@
 use super::*;
-use cntryl_midge_core::common::MidgeError;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeError};
 
 fn point_directory(depth: u32, fences: &[(Vec<u8>, u64)]) -> Directory {
     let rows = fences
@@ -105,4 +105,39 @@ fn should_reject_a_shared_restart_when_the_search_scratch_holds_a_matching_prefi
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
+}
+
+#[test]
+fn should_charge_the_leaf_when_a_shared_fence_outgrows_inline_scratch() {
+    // Arrange
+    let short = vec![b'a'; 64];
+    let mut long = short.clone();
+    long.push(b'b');
+    let directory = point_directory(0, &[(short.clone(), 3), (long.clone(), 2), (vec![b'z'], 1)]);
+    let bound = directory.key_bound();
+    let pool = ResourceBudget::new(bound);
+    let memory = pool.clone().into();
+    let mut scratch = PointFenceScratch::new(&memory, bound);
+    let held = pool.reserve(bound, "concurrent scan").unwrap();
+
+    // Act
+    let first = directory
+        .seek_point(&short, 3, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.upper, short);
+    let blocked = directory.next_probe(1, &mut scratch);
+    assert!(matches!(blocked, Err(MidgeError::ResourceLimit(_))));
+    drop(held);
+    let resumed = directory.next_probe(1, &mut scratch).unwrap();
+
+    // Assert
+    assert_eq!(resumed.upper, long);
+    assert_eq!(resumed.record.sequence, 2);
+    assert_eq!(resumed.record.child.ordinal, 1);
+    let next = directory.next_probe(2, &mut scratch).unwrap();
+    assert_eq!(next.upper, b"z");
+    assert_eq!(pool.used(), bound);
+    drop(scratch);
+    assert_eq!(pool.used(), 0);
 }

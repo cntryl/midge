@@ -173,6 +173,42 @@ fn should_keep_warm_multilevel_probes_resident_when_only_leaf_scratch_fits() {
 }
 
 #[test]
+fn should_keep_warm_short_point_reads_resident_when_only_the_data_key_fits() {
+    // Arrange
+    let object = table(
+        (0..256_u32).map(|index| point(&(index * 2).to_be_bytes(), 7, 2)),
+        &[],
+    );
+    let requests = object.requests.clone();
+    let pool = ResourceBudget::new(2 * 1024 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+    let hit = 4_u32.to_be_bytes();
+    let miss = 3_u32.to_be_bytes();
+    assert!(matches!(
+        reader.get(&hit, 7, 0).unwrap(),
+        KeyState::Value(_, 7, ..)
+    ));
+    assert_eq!(reader.get(&miss, 7, 0).unwrap(), KeyState::Absent);
+    let reads = reader.read_counts();
+    let before = requests.load(Ordering::Relaxed);
+    let held = pool
+        .reserve(pool.limit() - pool.used() - hit.len(), "concurrent scan")
+        .unwrap();
+
+    // Act
+    let found = reader.get(&hit, 7, 0).unwrap();
+    let absent = reader.get(&miss, 7, 0).unwrap();
+
+    // Assert
+    assert!(matches!(&found, KeyState::Value(value, 7, ..) if value.as_ref() == [2; 1024]));
+    assert_eq!(absent, KeyState::Absent);
+    assert_eq!(reader.read_counts(), reads);
+    assert_eq!(requests.load(Ordering::Relaxed), before);
+    drop((held, found, reader));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_reuse_validated_child_directories_for_warm_multilevel_point_reads() {
     // Arrange
     let object = multilevel_table();
