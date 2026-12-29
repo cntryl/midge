@@ -1,8 +1,14 @@
-//! Flush and compaction storage-budget reservations.
+//! The local disk budget: what the engine's private WAL, staging and spill
+//! files may occupy, and which admissions are refused or stalled.
 
-use super::{actor, HybridStorage, HybridStorageBudgetSnapshot, StorageEvent};
-use crate::hybrid::pressure::StorageAdmissionKind;
+mod actor;
+pub mod policy;
+mod pressure;
+mod state;
+
+use cntryl_midge_core::types::HybridStorageBudgetSnapshot;
 use cntryl_midge_core::{MidgeError, MidgeResult};
+use pressure::StorageAdmissionKind;
 
 const FLUSH_HEADROOM_REFUSED: &str =
     "ephemeral local disk cannot preserve flush staging for accepted cloud writes";
@@ -154,7 +160,7 @@ impl LocalStorageBudget {
     /// it enables WAL control headroom before admitting live writes.
     #[must_use]
     pub fn for_recovery(max_local_bytes: u64, wal_bytes: u64) -> Self {
-        let policy = crate::hybrid::policy::StorageBudgetPolicy::new(max_local_bytes);
+        let policy = policy::StorageBudgetPolicy::new(max_local_bytes);
         let mut actor = actor::StorageBudgetActor::new(policy);
         actor.enable_ephemeral_sst_cache(max_local_bytes);
         actor.reconcile_local_disk_usage(0, wal_bytes);
@@ -321,7 +327,7 @@ impl LocalStorageBudget {
             total_committed_bytes: disk_state.total_committed(),
             free_bytes: disk_state.free_bytes(max_local_bytes),
             usage_percent: disk_state.usage_percent(max_local_bytes),
-            pending_evictions: actor.pending_eviction_count(),
+            pending_evictions: 0,
             usage: actor.usage_snapshot(),
             blocked_admission: actor.admission_pressure.snapshot(std::time::Instant::now()),
             admission_rejections_total: actor.admission_pressure.rejections_total,
@@ -329,259 +335,67 @@ impl LocalStorageBudget {
     }
 }
 
-impl HybridStorage {
-    #[must_use]
-    pub fn local_budget(&self) -> LocalStorageBudget {
-        LocalStorageBudget {
-            budget_actor: std::sync::Arc::clone(&self.budget_actor),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_keep_compaction_bytes_charged_when_output_cleanup_is_unconfirmed() {
+        // Arrange
+        let disk = LocalStorageBudget::new(512 * 1024, 0);
+        let available = disk.budget_snapshot().free_bytes;
+        let mut staging = disk.reserve_compaction_staging(1024).unwrap();
+        staging.grow(4096).unwrap();
+
+        // Act
+        let refused = staging.grow(available + 1);
+        staging.retain();
+        drop(staging);
+        let retained = disk.budget_snapshot();
+
+        // Assert
+        assert!(matches!(refused, Err(MidgeError::NoSpace(_))));
+        assert_eq!(retained.usage.compaction_staging_reserved_bytes, 4096);
+        assert_eq!(retained.free_bytes, available - 4096);
+        assert!(disk.reserve_compaction_staging(available).is_err());
     }
 
-    pub fn set_flush_headroom(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.local_budget().set_flush_headroom(bytes)
-    }
+    #[test]
+    fn should_explain_local_working_storage_when_wal_admission_resumes() {
+        // Arrange
+        let disk = LocalStorageBudget::for_recovery(900, 200);
+        disk.reconcile_startup_scratch_residue(20).unwrap();
+        disk.admit_local_scratch_bytes(50).unwrap();
+        disk.set_flush_headroom(200).unwrap();
+        let flush = disk.reserve_flush_staging(100).unwrap();
+        let compaction = disk.reserve_compaction_staging(80).unwrap();
 
-    /// Admit flush staging for a prospective transaction before its WAL append.
-    pub fn admit_write_flush_headroom(
-        &self,
-        bytes: u64,
-        reclaimable_wal: impl FnOnce() -> u64,
-    ) -> MidgeResult<()> {
-        self.local_budget()
-            .admit_write_flush_headroom(bytes, reclaimable_wal)
-    }
+        // Act
+        assert!(disk.admit_write_wal(500, || 0).is_err());
+        let blocked = disk.budget_snapshot();
+        disk.finish_wal_release(200, true);
+        disk.admit_write_wal(500, || 0).unwrap();
+        drop(flush);
+        drop(compaction);
+        disk.release_local_scratch_bytes(50);
+        let recovered = disk.budget_snapshot();
 
-    /// Reserve a prospective WAL append, classifying a refusal before any IO.
-    pub fn admit_write_wal(
-        &self,
-        bytes: u64,
-        reclaimable_wal: impl FnOnce() -> u64,
-    ) -> MidgeResult<()> {
-        self.local_budget().admit_write_wal(bytes, reclaimable_wal)
-    }
-
-    /// Recheck a pending capacity wait using the current WAL reclamation estimate.
-    /// An unavailable estimate leaves reclamation undecided while WAL work is in flight.
-    #[must_use]
-    pub fn write_capacity_stalled(&self, reclaimable_wal: impl FnOnce() -> Option<u64>) -> bool {
-        self.local_budget().write_capacity_stalled(reclaimable_wal)
-    }
-
-    pub fn reconcile_startup_scratch_residue(
-        &self,
-        bytes: u64,
-    ) -> cntryl_midge_core::MidgeResult<()> {
-        self.local_budget().reconcile_startup_scratch_residue(bytes)
-    }
-
-    pub fn admit_local_scratch_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.local_budget().admit_local_scratch_bytes(bytes)
-    }
-
-    pub fn release_local_scratch_bytes(&self, bytes: u64) {
-        self.budget_actor.lock().release_local_scratch_bytes(bytes);
-        self.emit_reservation_result(actor::ReservationResult::Ok);
-    }
-
-    pub fn admit_local_wal_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        let result =
-            self.local_budget()
-                .observe_admission(StorageAdmissionKind::Wal, bytes, |actor| {
-                    actor.admit_local_wal_bytes(bytes)
-                });
-        if let Err(result) = result {
-            self.emit_reservation_result(result);
-            return Err(MidgeError::NoSpace(WAL_APPEND_REFUSED.into()));
-        }
-        Ok(())
-    }
-
-    /// Called only after removing an acknowledged local WAL file.
-    pub fn release_local_wal_bytes(&self, bytes: u64) {
-        self.budget_actor.lock().release_local_wal_bytes(bytes);
-        self.emit_reservation_result(actor::ReservationResult::Ok);
-    }
-
-    /// Release the part of a WAL write's charge that is no longer on disk.
-    /// Ordinary accounting does not emit a backpressure event per write.
-    pub fn settle_local_wal_admission(&self, admitted: u64, actual: u64) {
-        self.local_budget()
-            .settle_local_wal_admission(admitted, actual);
-    }
-
-    /// Reserve room for WAL rotation and journal updates once recovery has
-    /// finished flushing the replayed data that is already durable.
-    pub fn configure_wal_control_headroom(&self) {
-        self.local_budget().configure_wal_control_headroom();
-    }
-
-    #[must_use]
-    pub fn wal_control_headroom(&self) -> u64 {
-        self.local_budget().wal_control_headroom()
-    }
-
-    /// Charge segment headers, footers and journal files before writing them.
-    pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.local_budget().admit_wal_control_bytes(bytes)
-    }
-
-    /// Refresh WAL bytes after startup finishes mutating files and before admission begins.
-    pub fn reconcile_wal_bytes(&self, bytes: u64) {
-        self.local_budget().reconcile_wal_bytes(bytes);
-    }
-
-    /// Configure an engine whose reads can fetch missing SST blocks from
-    /// cloud storage. Call before starting runtime workers.
-    pub fn enable_ephemeral_sst_cache(&self, max_local_bytes: u64) {
-        self.budget_actor
-            .lock()
-            .enable_ephemeral_sst_cache(max_local_bytes);
-        self.ephemeral_sst_cache
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Reconcile physical files at startup or after a failed cleanup. Existing
-    /// operation reservations remain charged in addition to these bytes.
-    pub fn reconcile_local_disk_usage(&self, sst_bytes: u64, wal_bytes: u64) {
-        self.budget_actor
-            .lock()
-            .reconcile_local_disk_usage(sst_bytes, wal_bytes);
-    }
-
-    /// Release resident SST bytes only after the runtime confirms deletion.
-    pub fn release_local_sst_bytes(&self, bytes: u64) {
-        self.budget_actor.lock().release_local_sst_bytes(bytes);
-        self.emit_reservation_result(actor::ReservationResult::Ok);
-    }
-
-    pub fn reserve_for_flush_with_token(
-        &self,
-        est_size: u64,
-    ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
-        let result =
-            self.local_budget()
-                .observe_admission(StorageAdmissionKind::Flush, est_size, |actor| {
-                    actor.reserve_for_flush_with_token(est_size)
-                });
-
-        let reservation_result = match result {
-            Ok(_) => actor::ReservationResult::Ok,
-            Err(result) => result,
-        };
-        self.emit_reservation_result(reservation_result);
-
-        result
-    }
-
-    fn emit_reservation_result(&self, result: actor::ReservationResult) {
-        let event = match result {
-            actor::ReservationResult::Ok => StorageEvent::BackpressureOff,
-            actor::ReservationResult::WaitForCloudUpload
-            | actor::ReservationResult::WaitForCompaction
-            | actor::ReservationResult::RejectNoSpace => StorageEvent::BackpressureOn,
-        };
-        Self::queue_storage_event(&self.event_queue, self.external_event_tx.as_ref(), event);
-    }
-}
-
-impl HybridStorage {
-    /// Settle the exact flush reservation that published an SST.
-    pub fn flush_completed_with_token(
-        &self,
-        token: actor::StorageReservationToken,
-        actual_size: u64,
-    ) {
-        let mut actor = self.budget_actor.lock();
-        let _ = actor.complete_flush_for(token, actual_size);
-    }
-
-    /// Release the exact flush reservation whose output did not publish.
-    pub fn flush_failed_with_token(&self, token: actor::StorageReservationToken) {
-        if self.budget_actor.lock().abort_flush_for(token) && self.ephemeral_sst_cache_enabled() {
-            self.emit_reservation_result(actor::ReservationResult::Ok);
-        }
-    }
-
-    /// Preserve the charge for failed scratch that lacks a confirmed unlink.
-    pub fn retain_failed_flush(&self, token: actor::StorageReservationToken) {
-        self.budget_actor.lock().retain_failed_flush(token);
-    }
-
-    /// Preserve the charge for compaction staging that lacks a confirmed unlink.
-    pub fn retain_failed_compaction(&self, token: actor::StorageReservationToken) {
-        self.budget_actor.lock().retain_failed_compaction(token);
-    }
-
-    /// Reserve compaction output space and return the token for its terminal
-    /// completion or cancellation.
-    pub fn compaction_planned_with_token(
-        &self,
-        input_sizes: &[u64],
-    ) -> actor::StorageReservationToken {
-        let mut actor = self.budget_actor.lock();
-        actor.plan_compaction_with_token(input_sizes)
-    }
-
-    pub fn reserve_compaction_staging_with_token(
-        &self,
-        bytes: u64,
-    ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
-        self.local_budget().compaction_token(bytes)
-    }
-
-    /// Set the WAL growth capacity that new compaction staging must leave free.
-    pub fn set_compaction_wal_headroom(&self, bytes: u64) {
-        self.budget_actor.lock().set_compaction_wal_headroom(bytes);
-    }
-
-    /// Increase an active staging claim before writing additional local bytes.
-    pub fn grow_compaction_staging(
-        &self,
-        token: actor::StorageReservationToken,
-        required: u64,
-    ) -> Result<(), actor::ReservationResult> {
-        self.local_budget().grow_compaction_staging(token, required)
-    }
-
-    /// Settle the exact compaction reservation after manifest publication.
-    pub fn compaction_completed_with_token(
-        &self,
-        token: actor::StorageReservationToken,
-        output_sizes: &[u64],
-    ) {
-        let mut actor = self.budget_actor.lock();
-        let _ = actor.complete_compaction_for(token, output_sizes);
-    }
-
-    /// Settle output accounting while retaining authoritative input bytes
-    /// after a post-manifest publication failure.
-    pub fn compaction_inputs_retained_with_token(
-        &self,
-        token: actor::StorageReservationToken,
-        output_sizes: &[u64],
-    ) {
-        let mut actor = self.budget_actor.lock();
-        let _ = actor.retain_compaction_inputs_for(token, output_sizes);
-    }
-
-    /// Release the exact compaction reservation without deleting its inputs.
-    pub fn compaction_aborted_with_token(&self, token: actor::StorageReservationToken) {
-        let mut actor = self.budget_actor.lock();
-        let _ = actor.abort_compaction_for(token);
-    }
-
-    #[must_use]
-    pub fn budget_snapshot(&self) -> HybridStorageBudgetSnapshot {
-        self.local_budget().budget_snapshot()
-    }
-
-    /// Get count of pending uploads (for monitoring)
-    pub fn pending_upload_count(&self) -> usize {
-        self.upload_queue.lock().entries.len()
-    }
-
-    #[cfg(any(test, feature = "internal-testing"))]
-    pub fn pending_upload_bytes(&self) -> u64 {
-        self.upload_queue.lock().pending_bytes
+        // Assert
+        assert_eq!(blocked.usage.wal_bytes, 200);
+        assert_eq!(blocked.usage.transaction_spill_bytes, 50);
+        assert_eq!(blocked.usage.startup_residue_bytes, 20);
+        assert_eq!(blocked.usage.flush_staging_reserved_bytes, 100);
+        assert_eq!(blocked.usage.flush_headroom_reserved_bytes, 100);
+        assert_eq!(blocked.usage.compaction_staging_reserved_bytes, 80);
+        assert_eq!(blocked.usage.reservations, 2);
+        assert_eq!(
+            blocked.blocked_admission.unwrap().operation,
+            StorageAdmissionKind::Wal
+        );
+        assert_eq!(blocked.admission_rejections_total, 1);
+        assert!(recovered.blocked_admission.is_none());
+        assert_eq!(recovered.usage.flush_headroom_reserved_bytes, 200);
+        assert_eq!(recovered.usage.reservations, 0);
+        assert_eq!(recovered.total_committed_bytes, 720);
     }
 }

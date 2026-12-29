@@ -47,8 +47,7 @@ pub(crate) struct CloudStaging {
     previous: parking_lot::Mutex<Option<VerifiedTable>>,
     partitions: parking_lot::Mutex<CompactionPartitions>,
     budget: cntryl_midge_storage::LocalStorageBudget,
-    reservation:
-        parking_lot::Mutex<Option<cntryl_midge_storage::hybrid::backend::CompactionStaging>>,
+    reservation: parking_lot::Mutex<Option<cntryl_midge_storage::CompactionStaging>>,
 }
 
 impl CloudStaging {

@@ -11,16 +11,9 @@ use cntryl_midge_core::{MidgeError, MidgeResult};
 use super::cloud::{CloudBackend, CloudStorage};
 use super::filesystem::FileSystem;
 use super::inventory::ObjectStore;
-use super::{hybrid::HybridStorage, StorageEvent};
 
 /// Directory under the root's host directory that holds a simulated cloud.
 const SIMULATED_CLOUD_DIR: &str = "cloud_store";
-
-/// The stores a simulated-cloud engine runs on.
-pub struct SimulatedCloudStores {
-    pub hybrid_storage: Arc<HybridStorage>,
-    pub events: crossbeam::channel::Receiver<StorageEvent>,
-}
 
 /// Where a simulated cloud keeps its objects.
 pub enum SimulatedCloud {
@@ -106,53 +99,11 @@ impl SimulatedCloud {
     }
 }
 
-/// Build the `HybridStorage` a simulated-cloud engine publishes through,
-/// with its event stream.
-pub fn build_simulated_cloud_stores(
-    store: Arc<dyn ObjectStore>,
-    local_storage_budget_bytes: Option<u64>,
-) -> SimulatedCloudStores {
-    let inventory: Arc<dyn super::inventory::ObjectInventory> = Arc::clone(&store) as _;
-    let backend: Arc<dyn super::StorageBackend> = store;
-    let (tx, rx) = crossbeam::channel::bounded::<StorageEvent>(
-        crate::hybrid::backend::HYBRID_STORAGE_EVENT_CHANNEL_CAPACITY,
-    );
-    let hybrid_storage = if let Some(budget_bytes) = local_storage_budget_bytes {
-        Arc::new(HybridStorage::with_policy_and_event_sender(
-            backend,
-            crate::hybrid::policy::StorageBudgetPolicy::new(budget_bytes),
-            Some(tx),
-        ))
-    } else {
-        Arc::new(HybridStorage::new_with_event_sender(backend, tx))
-    };
-    hybrid_storage
-        .configure_object_inventories(Arc::clone(&inventory), inventory)
-        .expect("fresh simulated storage has no inventory owner");
-    SimulatedCloudStores {
-        hybrid_storage,
-        events: rx,
-    }
-}
-
 /// Root of the host directory that simulates cloud storage under `db_path`.
 #[cfg(any(test, feature = "internal-testing"))]
 #[must_use]
 pub fn simulated_cloud_root(db_path: &std::path::Path) -> PathBuf {
     db_path.join(SIMULATED_CLOUD_DIR)
-}
-
-/// The simulated-cloud stores over the host directory under `db_path`.
-#[cfg(any(test, feature = "internal-testing"))]
-pub fn host_simulated_cloud(
-    db_path: &std::path::Path,
-    local_storage_budget_bytes: Option<u64>,
-) -> MidgeResult<SimulatedCloudStores> {
-    let store = Arc::new(FileSystem::new(simulated_cloud_root(db_path))?);
-    Ok(build_simulated_cloud_stores(
-        store,
-        local_storage_budget_bytes,
-    ))
 }
 
 #[cfg(test)]

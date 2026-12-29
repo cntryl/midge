@@ -4,7 +4,7 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_storage::providers::multipart_contract_tests::{
-    upload_fixture, Protocol, UploadFault, UploadPath,
+    upload_fixture, Protocol, UploadFault,
 };
 use cntryl_midge_table::sst::SstFactory;
 
@@ -54,12 +54,7 @@ fn should_stream_finalized_sst_once_when_native_providers_publish_files() -> Mid
     ] {
         // Act: publish through the native multipart path.
         // Assert: the fixture checks exact bytes and one source pass.
-        upload_fixture(
-            protocol,
-            UploadFault::None,
-            UploadPath::Provider,
-            finalized_sst_source,
-        )?;
+        upload_fixture(protocol, UploadFault::None, finalized_sst_source)?;
     }
     Ok(())
 }
@@ -74,14 +69,9 @@ fn should_reject_changed_finalized_files_before_commit_when_streaming_upload_rea
         Protocol::GcsJson,
         Protocol::GcsXml,
     ] {
-        // Act: try to publish the mutated file through hybrid storage.
+        // Act: try to publish the mutated file.
         // Assert: the fixture requires rejection before the object is committed.
-        upload_fixture(
-            protocol,
-            UploadFault::MutatedSource,
-            UploadPath::Hybrid,
-            finalized_sst_source,
-        )?;
+        upload_fixture(protocol, UploadFault::MutatedSource, finalized_sst_source)?;
     }
     Ok(())
 }

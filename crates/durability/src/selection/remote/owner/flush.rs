@@ -11,7 +11,7 @@ use crate::selection::{
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::{codec::CompressionPolicy, common::DeadlineScope, io::FsPath};
-use cntryl_midge_storage::hybrid::backend::FlushStaging;
+use cntryl_midge_storage::FlushStaging;
 use cntryl_midge_table::memtable::SkipListMemtable;
 
 pub struct CloudFlush {

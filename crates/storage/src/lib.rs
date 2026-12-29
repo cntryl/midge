@@ -1,82 +1,30 @@
 //! # Storage Subsystem
 //!
-//! Provides durability abstractions for SSTs (synchronous local/cloud) and WAL
-//! segments (cloud-backed async with local staging).
+//! Provider-neutral object storage and the local disk budget.
 //!
-//! ## Architecture: Callback Storage Orchestration
+//! - **[`filesystem`]**: a local directory as an object store, through the
+//!   callback-based [`StorageBackend`] trait.
+//! - **[`cloud`]**: `CloudBackend` for non-blocking provider I/O, the
+//!   namespace-aware `CloudStorage` dispatcher, the `CloudExecutor` runtime for
+//!   HTTP and `MockCloudBackend` for deterministic tests.
+//! - **[`providers`]**: AWS S3 and S3-compatible endpoints, Azure Blob Storage,
+//!   Google Cloud Storage and OCI.
+//! - **[`budget`]**: what the engine's private WAL, staging and spill files may
+//!   occupy on local disk.
 //!
-//! **`StorageBackend` Trait (Callback-based)**
-//! - Used by `HybridStorage` and cloud orchestration
-//! - Callback-driven, non-blocking I/O via `StorageCallback` channels
-//! - Implementations: `FileSystem` (local), `CloudStorage` (cloud)
-//! - Modules: [`filesystem`], [`cloud`], [`hybrid`]
-//!
-//! ## Module Overview
-//!
-//! - **[`filesystem`]** (`StorageBackend`): Local filesystem via callbacks
-//!   - Synchronous, callback-based operations
-//!   - Parent directory creation, path sanitization
-//!   - Used for local SST cache, WAL fallback, and test backends
-//!
-//! - **[`cloud`]**: Cloud storage abstractions
-//!   - `CloudBackend` trait for non-blocking I/O
-//!   - `CloudStorage` namespace-aware dispatcher
-//!   - `CloudExecutor` embedded tokio runtime for async HTTP
-//!   - `MockCloudBackend` for deterministic testing
-//!
-//! - **[`hybrid`]**: Orchestration layer combining filesystem + cloud
-//!   - `HybridStorage`: WAL durability (local → cloud upload pipeline)
-//!   - SST management: local cache + cloud persistence
-//!   - Retry logic, backpressure, state tracking
-//!
-//! - **[`providers`]**: Cloud provider implementations
-//!   - AWS S3 and generic S3-compatible endpoints
-//!   - Azure Blob Storage and Google Cloud Storage
-//!
-//! - **[`test_support`]**: Test harnesses
-//!   - Pre-configured `HybridStorage` with mocks
-//!
-//! ## Data Flow
-//!
-//! ### SST Write Path (Hot Path)
-//! ```text
-//! Engine → HybridStorage::submit_write()
-//!   → FileSystem (local cache) → CloudStorage (background)
-//!   → StorageEvent::WriteComplete
-//! ```
-//!
-//! ### WAL Durability Path (Cloud-Backed Async)
-//! ```text
-//! WAL append barrier (local)
-//!   → memtable visibility
-//!   → runtime::hybrid_persistence maps the WAL object key
-//!   → HybridStorage::enqueue_object_upload()
-//!   → [Pending] → [InProgress] → [Completed]
-//!     (a failed attempt waits in [Failed] and retries with backoff)
-//!   → CloudStorage (upload via CloudExecutor)
-//!   → StorageEvent::CloudAck(segment_id)
-//!   → runtime records the upload, then publishes the contiguous run
-//!     of uploads past the catalog head (`wal::publish`)
-//!   → cloud durability frontier advance
-//! ```
-//!
-//! ## Key Guarantees
-//!
-//! 1. **No futures in engine thread**: All async work happens in `CloudExecutor`'s embedded tokio runtime
-//! 2. **Callback-driven hot path**: No blocking or waiting; results sent via mpsc channels
-//! 3. **WAL ordering**: Local write → memtable visibility → cloud upload → `CloudAck`
-//! 4. **Deterministic testing**: `MockCloudBackend` for synchronous test execution
+//! Results come back over channels, so no caller's thread awaits a future. This
+//! crate moves bytes and reports conditional-write outcomes; the meaning of
+//! WAL, SST and manifest objects belongs to its callers.
 
+#[doc(hidden)]
+pub mod budget;
 #[doc(hidden)]
 pub mod cloud;
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
 pub mod filesystem;
-#[doc(hidden)]
-pub mod hybrid;
-pub use hybrid::backend::LocalStorageBudget;
-pub use hybrid::HybridStorage;
+pub use budget::{CompactionStaging, FlushStaging, LocalStorageBudget};
 #[doc(hidden)]
 pub mod inventory;
 #[doc(hidden)]
@@ -106,54 +54,6 @@ pub mod test_support;
 
 #[cfg(test)]
 mod backend_contract_tests;
-// ARCHITECTURE: CLOUD-DURABLE STORAGE RULES
-//
-// Storage subsystem must support CloudAsync durability for WAL and SST.
-//
-// In CloudAsync mode:
-//
-//   1. Local WAL append is the ordinary commit visibility barrier.
-//      Cloud upload is a separate durability frontier.
-//
-//   2. Cloud storage is the cloud durability target.
-//      A write becomes cloud-durable only after CloudBackend acknowledges upload.
-//
-//   3. Runtime owns WAL/SST/manifest meaning. HybridStorage owns:
-//        - raw local and remote object I/O
-//        - bounded cloud upload
-//        - retry on failure, with backoff, until the upload succeeds
-//        - disk watermark backpressure
-//        - emitting StorageEvent::CloudAck(segment_id)
-//
-//   4. HybridStorage MUST maintain:
-//        struct UploadState { segment_id, source, retries, status }
-//
-//   5. HybridStorage MUST expose format-neutral operations:
-//        fn enqueue_object_upload(request_id: u64, key: String, source: FsLocation)
-//        fn poll() -> Vec<StorageEvent>
-//      Called through runtime-owned format orchestration.
-//
-//   6. StorageEvent variants must include:
-//        CloudAck(segment_id)
-//        CloudFail(segment_id)
-//        BackpressureOn
-//        BackpressureOff
-//
-//   7. CloudBackend::upload(...) MUST be async and return strong durability.
-//
-//   8. HybridStorage MAY stream the WAL segment rather than load into memory.
-//
-//   9. On CloudAck:
-//        - HybridStorage may delete local WAL segment if configured
-//        - HybridStorage notifies WalActor via StorageEvent so cloud frontiers advance
-//
-//  10. WAL Actor:
-//        applies writes after the local append barrier and uses CloudAck only for
-//        cloud durability bookkeeping or explicit `cloud_strict()` waits.
-//
-// Implementations MUST NOT modify memtables directly, only send StorageEvent.
-// Implement only coordination logic here; WAL ordering logic stays in WalActor.
-
 /// Provider-issued object identity. Only GCS accepts its generation as the
 /// mutation condition. S3 and Azure require a separate `If-Match` condition.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -331,26 +231,6 @@ impl StorageObjectMetadata {
     }
 }
 
-/// Public error category retained across the asynchronous cloud WAL pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloudUploadFailureKind {
-    Other,
-    Timeout,
-    /// The object under the segment's key holds other bytes. Objects are
-    /// immutable, so no retry can upload this segment.
-    Corruption,
-    /// The writer lost its authority, so its uploads stop.
-    Fenced,
-}
-
-impl CloudUploadFailureKind {
-    /// Whether no retry can succeed, so the upload leaves the queue.
-    #[must_use]
-    pub fn ends_upload(self) -> bool {
-        matches!(self, Self::Corruption | Self::Fenced)
-    }
-}
-
 /// Select exactly the identity used by conditional mutations. GCS JSON
 /// metadata and media responses may expose different `ETags` for one generation.
 pub(crate) fn conditional_object_identity<'a>(
@@ -405,48 +285,6 @@ pub enum StorageEvent {
         key: String,
         result: StorageOutcome<StorageObjectMetadata>,
     },
-    /// Cloud upload acknowledged - segment is now durable
-    /// WAL Actor MUST apply pending writes to memtable on receipt
-    CloudAck { segment_id: u64, max_sequence: u64 },
-    /// A runtime-owned cloud WAL publication worker has a terminal result.
-    /// The operation owner retains the typed result and applies it once.
-    CloudWalPublicationComplete {
-        operation_id: u64,
-        writer_epoch: u64,
-    },
-    /// A loop-owned metadata mirror has a terminal result. The typed result
-    /// stays with its operation owner until the matching completion is applied.
-    CloudMetadataMirrorComplete {
-        operation_id: u64,
-        writer_epoch: u64,
-    },
-    /// Cloud upload attempt failed - segment NOT durable.
-    ///
-    /// `HybridStorage` keeps a failed WAL upload queued and retries it with
-    /// backoff until it succeeds, unless `failure_kind` ends it. `failures`
-    /// counts this upload's failed attempts so far, this one included; the
-    /// runtime decides when its waiters stop waiting.
-    CloudFail {
-        segment_id: u64,
-        error: String,
-        failures: u32,
-        failure_kind: CloudUploadFailureKind,
-    },
-    /// Remote WAL pruning completed after the segment became covered by
-    /// cloud-published SST and metadata state.
-    CloudWalPruneComplete {
-        segment_id: u64,
-        result: StorageOutcome<()>,
-    },
-    /// A background prune attempt failed before catalog authority retirement.
-    /// The runtime clears inflight state but retains the segment for retry.
-    CloudWalPruneAttemptFailed { segment_id: u64, error: String },
-    /// Backpressure activated - disk watermark exceeded
-    /// Runtime should pause flushes until `BackpressureOff`
-    BackpressureOn,
-    /// Backpressure released - disk usage below threshold
-    /// Runtime can resume normal operations
-    BackpressureOff,
 }
 
 /// Why a storage operation failed, preserved across the callback boundary.

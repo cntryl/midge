@@ -642,7 +642,7 @@ impl OpenOptions {
     #[must_use]
     pub fn local_storage_budget_bytes(&self) -> u64 {
         self.cloud.local_storage_budget_bytes.unwrap_or_else(|| {
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default().max_local_bytes
+            cntryl_midge_storage::budget::policy::StorageBudgetPolicy::default().max_local_bytes
         })
     }
 

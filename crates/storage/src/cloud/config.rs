@@ -48,6 +48,12 @@ impl Default for CloudRetryPolicy {
 }
 
 impl CloudRetryPolicy {
+    #[cfg(any(
+        feature = "cloud-aws",
+        feature = "cloud-azure",
+        feature = "cloud-gcp",
+        feature = "cloud-oci"
+    ))]
     pub(crate) fn delay(self, attempt: u32) -> Duration {
         let ceiling = self.base_delay.saturating_mul(1 << attempt.min(4));
         let nanos = u64::try_from(ceiling.as_nanos()).unwrap_or(u64::MAX);

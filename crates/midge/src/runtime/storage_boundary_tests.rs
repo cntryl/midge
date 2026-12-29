@@ -1,5 +1,3 @@
-#[cfg(feature = "failpoints")]
-mod control_upload_tests;
 #[cfg(feature = "cloud-all")]
 mod multipart_contract_tests;
 mod remote_sst;

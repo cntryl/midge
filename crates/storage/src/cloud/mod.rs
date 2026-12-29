@@ -188,6 +188,7 @@ pub use dispatcher::CloudStorage;
 mod proof;
 #[cfg(test)]
 pub(crate) use proof::blocking_cloud_object_proof;
+#[cfg(test)]
 pub(crate) use proof::validate_object_proof;
 pub use proof::{blocking_cloud_object_proof_within, CloudObjectProof};
 
