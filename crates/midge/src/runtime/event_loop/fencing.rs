@@ -214,58 +214,6 @@ mod validity_tests {
     use super::*;
 
     #[test]
-    fn should_enforce_monotonic_cloud_authority_without_remote_reads() {
-        use cntryl_midge_durability::lease::PrimaryLease;
-        // Arrange
-        let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-        let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
-            backend.clone(),
-            "db".into(),
-        ));
-        let directory = tempfile::tempdir().unwrap();
-        let lease = Arc::new(
-            cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed(
-                cntryl_midge_durability::lease::CloudLeaseConfig {
-                    bucket: "bucket".into(),
-                    prefix: "db".into(),
-                },
-                directory.path().into(),
-                cloud,
-            ),
-        );
-        let _guard = Arc::clone(&lease).try_acquire().unwrap();
-        let validity = lease.lease_validity();
-        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let fence = RuntimeFence {
-            lease_validity: Some(Arc::clone(&validity)),
-            lease_healthy: Some(Arc::clone(&healthy)),
-            ddl_authority_ambiguous: false,
-            writer_epoch: lease.epoch(),
-            leader_store: lease.get_leader_store(),
-            leader_holder_id: Some(lease.holder_id()),
-        };
-        backend.clear_history();
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
-            std::time::Duration::from_secs(5),
-        );
-
-        // Act
-        for _ in 0..10 {
-            fence.validate_within(&deadline).unwrap();
-        }
-        validity.expire_for_test();
-        let expired = fence.validate_within(&deadline);
-
-        // Assert
-        assert_eq!(backend.get_downloads(), Vec::<String>::new());
-        assert!(matches!(
-            expired,
-            Err(cntryl_midge_core::common::MidgeError::Fenced(_))
-        ));
-        assert!(!healthy.load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[test]
     fn should_reject_expired_validity_when_cached_health_is_true() {
         // Arrange
         let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());

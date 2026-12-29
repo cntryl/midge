@@ -351,24 +351,6 @@ impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
     fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
         self.inner.tail()
     }
-
-    fn seal_facts(
-        &self,
-        timeout: std::time::Duration,
-    ) -> MidgeResult<cntryl_midge_durability::wal::format::SealedFacts> {
-        self.inner.seal_facts(timeout)
-    }
-
-    /// Sealing syncs the footer, which fails like every other sync.
-    fn write_footer(
-        &self,
-        _facts: &cntryl_midge_durability::wal::format::SealedFacts,
-        _timeout: std::time::Duration,
-    ) -> MidgeResult<()> {
-        Err(MidgeError::Io(std::io::Error::other(
-            "injected fsync failure",
-        )))
-    }
 }
 
 #[test]
@@ -2917,18 +2899,20 @@ fn should_stamp_transaction_batch_with_its_family() -> MidgeResult<()> {
     // Act
     actor.append_prepared_transactions(&mut state, vec![prepared])?;
 
-    // Assert: the batch frame and every operation in it name the family.
-    let segment = segment_file(&state.db_path, state.wal.open_segment());
-    let records = cntryl_midge_durability::wal::format::segment::records(&std::fs::read(segment)?)?;
-    let [batch] = records.as_slice() else {
-        panic!("one transaction frame: {records:?}");
+    // Assert: recovery replays both rows into that family and no other.
+    drop(actor);
+    drop(state);
+    let recovered = RuntimeState::try_new(temp.path().to_path_buf(), false)?;
+    let rows = |id| {
+        recovered
+            .get_cf(id)
+            .expect("family")
+            .memtable
+            .iter_all()
+            .len()
     };
-    assert_eq!(batch.op, cntryl_midge_durability::wal::WalOpKind::TxnBatch);
-    assert_eq!(batch.cf_id, family);
-    let payload = batch.value.as_ref().expect("batch payload");
-    let decoded = cntryl_midge_durability::wal::encoding::decode_txn_batch_payload(batch, payload)?;
-    assert_eq!(decoded.records.len(), 2);
-    assert!(decoded.records.iter().all(|record| record.cf_id == family));
+    assert_eq!(rows(family), 2);
+    assert_eq!(rows(0), 0);
     Ok(())
 }
 

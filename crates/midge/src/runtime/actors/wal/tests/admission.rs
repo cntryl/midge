@@ -189,22 +189,6 @@ impl WalWriter for UncertainAppendWriter {
     fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
         cntryl_midge_durability::wal::traits::unsealable::tail()
     }
-
-    fn seal_facts(
-        &self,
-        _timeout: std::time::Duration,
-    ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::format::SealedFacts>
-    {
-        cntryl_midge_durability::wal::traits::unsealable::seal()
-    }
-
-    fn write_footer(
-        &self,
-        _facts: &cntryl_midge_durability::wal::format::SealedFacts,
-        _timeout: std::time::Duration,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        cntryl_midge_durability::wal::traits::unsealable::write_footer()
-    }
 }
 
 /// Refuses appends with proof that nothing was written, until released.
@@ -293,21 +277,6 @@ impl WalWriter for RefusingWriter {
 
     fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
         self.inner.tail()
-    }
-
-    fn seal_facts(
-        &self,
-        timeout: std::time::Duration,
-    ) -> MidgeResult<cntryl_midge_durability::wal::format::SealedFacts> {
-        self.inner.seal_facts(timeout)
-    }
-
-    fn write_footer(
-        &self,
-        facts: &cntryl_midge_durability::wal::format::SealedFacts,
-        timeout: std::time::Duration,
-    ) -> MidgeResult<()> {
-        self.inner.write_footer(facts, timeout)
     }
 }
 

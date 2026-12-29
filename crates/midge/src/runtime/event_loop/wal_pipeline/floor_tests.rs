@@ -27,7 +27,9 @@ fn recorded_floor(event_loop: &EventLoop) -> Option<u64> {
 }
 
 fn open_segment_len(event_loop: &EventLoop) -> MidgeResult<u64> {
-    let path = cntryl_midge_durability::wal::segment_key(event_loop.state.wal.open_segment());
+    let path = cntryl_midge_durability::selection::local::segment_path(
+        event_loop.state.wal.open_segment(),
+    );
     Ok(event_loop
         .state
         .fs
@@ -61,7 +63,7 @@ fn should_record_independent_exact_ends_when_rotating_between_strict_commits() -
     commit_strict(&mut event_loop, 95_303, b"after-rotation");
 
     // Assert: each segment carries only its own completed boundary.
-    let sealed = cntryl_midge_durability::wal::segment_key(old_segment);
+    let sealed = cntryl_midge_durability::selection::local::segment_path(old_segment);
     let sealed_len = (event_loop.state.fs.metadata(&sealed))
         .map_err(cntryl_midge_core::io::FsError::into_midge)?
         .len;

@@ -1236,7 +1236,9 @@ fn should_share_next_sync_when_resident_writers_queue_behind_a_held_strict_group
         .routing
         .router
         .register(94_022, "queued third unit");
-    let wal_path = cntryl_midge_durability::wal::segment_key(event_loop.state.wal.open_segment());
+    let wal_path = cntryl_midge_durability::selection::local::segment_path(
+        event_loop.state.wal.open_segment(),
+    );
     event_loop.process_one(
         write(94_020, &[b"first-group"], true),
         &crossbeam::channel::never(),
@@ -1668,7 +1670,9 @@ fn should_record_the_receipt_end_when_another_append_is_queued() -> MidgeResult<
         .routing
         .router
         .register(95_201, "queued second unit");
-    let wal_path = cntryl_midge_durability::wal::segment_key(event_loop.state.wal.open_segment());
+    let wal_path = cntryl_midge_durability::selection::local::segment_path(
+        event_loop.state.wal.open_segment(),
+    );
     event_loop.process_one(
         write(95_200, &[b"first-group"], true),
         &crossbeam::channel::never(),
