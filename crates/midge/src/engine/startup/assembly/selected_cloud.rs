@@ -1,10 +1,10 @@
-//! Recover an existing shared selection into an exclusively held private cache.
+//! Recover an existing shared selection and retain its exclusive cache lock.
 //! A cache with prior state must pass exact same-cache recovery. It cannot be
 //! discarded and reopened as a fresh cache on failure.
 
 use super::{
-    check_scope, Arc, DeadlineScope, Engine, EngineMemory, Instant, LeaseGuard, MidgeError,
-    MidgeResult, OpenOptions, RecoveredEngine, RuntimeRecoveryMaterialization, RuntimeState,
+    check_scope, Arc, DeadlineScope, Engine, EngineMemory, Instant, MidgeError, MidgeResult,
+    OpenOptions, RecoveredEngine, RuntimeRecoveryMaterialization, RuntimeState,
     RuntimeStorageMaterialization, StartupAdmission, StartupAuthority, StartupStoragePath, Storage,
 };
 use crate::runtime::{state::CloudStartup, StartupEvent};
@@ -20,7 +20,6 @@ pub(in crate::engine::startup) struct SelectedCloudStartup<'a> {
     pub start: Instant,
     pub fs: Arc<dyn Fs>,
     pub store: &'a ControlStore,
-    pub cache_guard: Option<LeaseGuard>,
 }
 
 impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
@@ -33,7 +32,6 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
             start,
             fs,
             store,
-            cache_guard,
         } = startup;
         check_scope(scope, "cloud startup entry")?;
         let (Storage::Cloud {
@@ -67,6 +65,7 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
         } else {
             store.start_fresh_cache(fs.clone(), owner, replay_pool, &deadline)?
         };
+        let cache_guard = writer.cache_guard(&cache, &fs)?;
         let epoch = replay.root.epoch;
         if let Some(observer) = opts.startup_observer() {
             observer.observe(StartupEvent::LeaseAcquired { epoch });
@@ -107,7 +106,9 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
             recovered,
             memory,
             storage_path,
-            authority: StartupAuthority::CloudRuntime { cache_guard },
+            authority: StartupAuthority::CloudRuntime {
+                cache_guard: Some(cache_guard),
+            },
         }
         .start(opts, scope, start)
     }

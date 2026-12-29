@@ -125,11 +125,11 @@ impl LeaseState {
         }
     }
 
-    pub(super) fn cloud_runtime(guard: Option<cntryl_midge_durability::lease::LeaseGuard>) -> Self {
+    pub(super) fn cloud_runtime(guard: cntryl_midge_durability::lease::LeaseGuard) -> Self {
         Self {
             owner: LeaseOwner::CloudRuntime,
             lease: None,
-            guard,
+            guard: Some(guard),
             heartbeat: None,
             storage: None,
             ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
@@ -504,7 +504,7 @@ mod tests {
         let guard = cntryl_midge_durability::lease::LeaseGuard::new(move || {
             release.send(()).unwrap();
         });
-        let mut state = LeaseState::cloud_runtime(Some(guard));
+        let mut state = LeaseState::cloud_runtime(guard);
 
         // Act
         let result = state.schedule_cleanup_with_spawner(Ok(()), |_, _| {

@@ -62,7 +62,12 @@ impl StartupAuthority {
     pub(super) fn transfer(&mut self, handle: &RuntimeHandle) -> MidgeResult<LeaseState> {
         self.ensure_healthy(handle, "before transferring engine ownership")?;
         match self {
-            Self::CloudRuntime { cache_guard } => Ok(LeaseState::cloud_runtime(cache_guard.take())),
+            Self::CloudRuntime { cache_guard } => cache_guard
+                .take()
+                .map(LeaseState::cloud_runtime)
+                .ok_or_else(|| {
+                    MidgeError::Internal("cloud cache guard already transferred".into())
+                }),
             Self::Facade { lease, cache } => {
                 if lease.lease_guard.is_none() {
                     return Err(MidgeError::Internal(

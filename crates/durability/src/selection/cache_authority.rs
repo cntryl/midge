@@ -1,11 +1,11 @@
 //! A cache worker can check cloud authority without waiting on remote I/O.
 //! Both wall-clock expiry and monotonic validity bound the same lease.
-use crate::lease::LeaseValidity;
+use crate::lease::{LeaseGuard, LeaseValidity};
 use crate::selection::{local::CacheHandle, wal::Link, Catalog, Fingerprint, Identity, Root};
 use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{time::ObservedClock, MidgeError, MidgeResult};
-use cntryl_midge_core::io::Fs;
+use cntryl_midge_core::io::{Fs, FsError, FsLock, FsPath};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -14,7 +14,41 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// Process lifetime exclusion is independent of the shorter locks used to
+/// serialize individual WAL effects and the cloud ownership transition.
+pub const PRIVATE_CACHE_LOCK: &str = ".midge_private_cache.v1.lock";
+
+pub(super) struct CacheLock(Arc<dyn FsLock>);
+
+impl CacheLock {
+    pub fn acquire(fs: &dyn Fs) -> MidgeResult<Self> {
+        let lock = fs
+            .try_lock_exclusive(&FsPath::new(PRIVATE_CACHE_LOCK))
+            .map_err(|err| match err {
+                FsError::AlreadyExists(_) => {
+                    MidgeError::LeaseHeld("private cloud cache is still in use".into())
+                }
+                other => other.into_midge(),
+            })?;
+        Ok(Self(Arc::from(lock)))
+    }
+
+    pub fn check(&self) -> MidgeResult<()> {
+        self.0
+            .validate_held()
+            .map_err(|err| MidgeError::Fenced(format!("lost private cloud cache lock: {err}")))
+    }
+
+    // Keep only the descriptor alive during deferred cleanup. A strong
+    // authority reference here could admit new work after the owner stops.
+    pub fn retain(&self) -> LeaseGuard {
+        let lock = self.0.clone();
+        LeaseGuard::new(move || drop(lock))
+    }
+}
+
 pub(super) struct CacheAuthority {
+    pub lock: CacheLock,
     clock: Arc<ObservedClock>,
     epoch: u64,
     expires: AtomicU64,
@@ -97,6 +131,7 @@ struct ClosedCache {
 impl CacheAuthority {
     pub fn new(
         fs: Arc<dyn Fs>,
+        lock: CacheLock,
         clock: Arc<ObservedClock>,
         epoch: u64,
         expires: u64,
@@ -108,6 +143,7 @@ impl CacheAuthority {
             .map_err(|e| MidgeError::Fenced(e.to_string()))?;
         Ok(Self {
             fs,
+            lock,
             clock,
             epoch,
             expires: AtomicU64::new(expires),
@@ -194,6 +230,7 @@ impl CacheAuthority {
     }
 
     pub fn check(&self) -> MidgeResult<()> {
+        self.lock.check().inspect_err(|_| self.fence())?;
         if self.clock.now_millis() >= self.expires.load(Ordering::Acquire) {
             self.fence();
         }

@@ -108,8 +108,14 @@ it. An idle drain consumes no segment ID. The
 checks the entire chain before delivering records.
 
 The [private cache](../../crates/durability/src/selection/local/journal/cache.rs)
-uses one confirmed reservation. The writer checks lease validity before
-and after each cache effect. [Same-cache recovery](../../crates/durability/src/selection/remote/cache.rs)
+uses one confirmed reservation. Each selected cloud writer must also hold
+the exclusive filesystem lock for its cache. A process can lose the cloud
+grant while its workers still use local files. The engine retains the lock
+through cleanup. Another process must wait for release before it can take
+over that directory. A fresh cache claims the empty namespace before
+creating the lock file. An orphaned lock file alone cannot prove ownership.
+The writer checks both the lock and the grant before and after private
+writes. [Same-cache recovery](../../crates/durability/src/selection/remote/cache.rs)
 requires the same owner and epoch, a proven remote ancestor and an exact
 overlap at the remote tip. It replays only the unpublished selected suffix.
 After expiry, [writer takeover](../../crates/durability/src/selection/remote/cache/resume.rs)

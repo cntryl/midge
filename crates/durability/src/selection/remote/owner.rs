@@ -228,19 +228,39 @@ impl Writer {
     /// # Errors
     /// Rejects a foreign filesystem, stale grant or unrelated cache worker.
     pub fn check_cache_binding(&self, journal: &CacheJournal, fs: &Arc<dyn Fs>) -> MidgeResult<()> {
+        self.bound_cache(journal, fs).map(|_| ())
+    }
+
+    fn bound_cache(
+        &self,
+        journal: &CacheJournal,
+        fs: &Arc<dyn Fs>,
+    ) -> MidgeResult<&CacheAuthority> {
         self.check()?;
         let root = journal.selected()?;
-        if root.remote_ancestor != Some(self.selected.identity()?)
-            || !self
-                .cache
-                .as_ref()
-                .is_some_and(|cache| journal.bound_to(cache) && Arc::ptr_eq(fs, &cache.fs))
-        {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| journal.bound_to(cache) && Arc::ptr_eq(fs, &cache.fs))
+            .ok_or_else(|| MidgeError::Fenced("mismatched private cache binding".into()))?;
+        if root.remote_ancestor != Some(self.selected.identity()?) {
             return Err(MidgeError::Fenced(
-                "mismatched private cache binding".into(),
+                "private cache belongs to a different reservation".into(),
             ));
         }
-        Ok(())
+        Ok(cache)
+    }
+
+    /// Keep the bound cache exclusive while the engine drains its workers.
+    ///
+    /// # Errors
+    /// Refuses stale writers and mismatched journals or cache filesystems.
+    pub fn cache_guard(
+        &self,
+        journal: &CacheJournal,
+        fs: &Arc<dyn Fs>,
+    ) -> MidgeResult<crate::lease::LeaseGuard> {
+        Ok(self.bound_cache(journal, fs)?.lock.retain())
     }
 
     /// Transfer the unique writer after binding its ordered private WAL worker.

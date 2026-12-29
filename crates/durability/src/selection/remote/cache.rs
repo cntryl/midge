@@ -6,20 +6,52 @@ use super::{
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
-    cache_authority::{CacheAuthority, CacheGrant, FamilyPin},
+    cache_authority::{CacheAuthority, CacheGrant, CacheLock, FamilyPin},
     digest,
-    local::{self, CacheJournal},
+    local::{self, CacheClaim, CacheJournal, PreparedCache},
+    namespace::{LocalClaim, Roles, NAMESPACE},
     wal::{initial_prefix, Transaction},
     Fingerprint,
 };
 use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::traits::SelectedWalPrefix;
-use cntryl_midge_core::io::{Fs, ReadFs};
+use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
 use std::sync::Arc;
 
 mod resume;
 
 const MAX_ANCESTORS: u64 = 1024;
+
+// The native lock can create a file. Claim the empty namespace first and
+// carry that exact claim through to the initial private ROOT.
+fn claim_fresh(
+    fs: &dyn Fs,
+    database: Identity,
+    attempt: Identity,
+) -> MidgeResult<(CacheLock, LocalClaim)> {
+    let namespace = Namespace::new(database, attempt, Roles::CACHE)?;
+    let claim = namespace.claim_local(fs)?;
+    let lock = CacheLock::acquire(fs)?;
+    lock.check()?;
+    check_fresh(fs, &claim)?;
+    Ok((lock, claim))
+}
+
+// Only this attempt's namespace and its newly acquired native lock may
+// precede the lease. A change during the control CAS invalidates the claim.
+fn check_fresh(fs: &dyn Fs, claim: &LocalClaim) -> MidgeResult<()> {
+    let entries = fs
+        .list_dir(&FsPath::new("."))
+        .map_err(FsError::into_midge)?;
+    if Namespace::read_local(fs)? != Some(claim.namespace())
+        || entries.iter().any(|entry| {
+            entry.is_dir || !matches!(entry.name.as_str(), NAMESPACE | super::PRIVATE_CACHE_LOCK)
+        })
+    {
+        return Err(MidgeError::Fenced("fresh cache claim changed".into()));
+    }
+    Ok(())
+}
 
 impl super::Control {
     fn check_cache(&self, cache: &Root, snapshot: &Snapshot) -> MidgeResult<()> {
@@ -113,49 +145,44 @@ impl Writer {
     /// # Errors
     /// Rejects stale owners, exhausted ranges and an already claimed cache.
     pub fn start_cache(&mut self, fs: Arc<dyn Fs>, attempt: Identity) -> MidgeResult<CacheJournal> {
-        self.bind_cache(fs, attempt, None)
-    }
-
-    fn bind_cache(
-        &mut self,
-        fs: Arc<dyn Fs>,
-        attempt: Identity,
-        resume: Option<(&Root, Arc<FsLeaderStore>)>,
-    ) -> MidgeResult<CacheJournal> {
         self.upload_plan()?;
         if self.cache.is_some() {
             return Err(MidgeError::Fenced(
                 "a cache already owns this reservation".into(),
             ));
         }
-        let segment = self
-            .tip
-            .map_or(0, |link| link.segment)
-            .max(self.segment_floor)
-            .checked_add(1)
-            .filter(|id| *id <= self.selected.segment_limit)
-            .ok_or_else(|| MidgeError::Busy("reserve a private segment first".into()))?;
+        let prepared = local::CacheReservation {
+            remote: &self.selected,
+            catalog: &self.catalog,
+            memory: &self.store.edit_memory,
+            previous: self.tip,
+            segment_floor: self.segment_floor,
+            sequence_floor: self.sequence_floor,
+        }
+        .prepare(attempt, None)?;
+        self.check()?;
+        let (lock, claim) = claim_fresh(fs.as_ref(), self.selected.database, attempt)?;
+        self.bind_cache(fs, prepared, lock, CacheClaim::Fresh(claim))
+    }
+
+    fn bind_cache(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        prepared: PreparedCache,
+        lock: CacheLock,
+        claim: CacheClaim<'_>,
+    ) -> MidgeResult<CacheJournal> {
+        self.check()?;
+        lock.check()?;
         let authority = Arc::new(CacheAuthority::new(
             fs.clone(),
+            lock,
             self.store.clock.clone(),
             self.current.epoch,
             self.current.expires,
             self.valid_until,
         )?);
-        let journal = CacheJournal::create(
-            fs,
-            local::CacheReservation {
-                remote: &self.selected,
-                catalog: &self.catalog,
-                memory: &self.store.edit_memory,
-                previous: self.tip,
-                segment,
-                sequence_floor: self.sequence_floor,
-            },
-            attempt,
-            Arc::downgrade(&authority),
-            resume,
-        )?;
+        let journal = CacheJournal::create(fs, prepared, Arc::downgrade(&authority), claim)?;
         self.cache = Some(authority);
         self.cache_generation = self.selected.generation;
         Ok(journal)
@@ -216,7 +243,6 @@ impl Writer {
             .cache
             .as_ref()
             .ok_or_else(|| MidgeError::Busy("no private WAL cache".into()))?;
-        cache.check()?;
         let worker = cache
             .worker
             .get()
@@ -247,9 +273,6 @@ impl Writer {
             }
         })?;
         self.check()?;
-        if let Some(cache) = &self.cache {
-            cache.check()?;
-        }
         self.cache_generation = self.selected.generation;
         Ok(prefix)
     }

@@ -150,6 +150,64 @@ fn should_reconcile_the_selected_suffix_when_restarting_after_a_failed_cache_roo
 }
 
 #[test]
+fn should_fence_a_cloud_renewal_when_the_private_cache_lock_is_lost() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let device = CrashDevice::new();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    let before = cloud.image();
+
+    // Act
+    device.power_loss_with(|_| 0);
+    let renewal = writer.renew(&deadline);
+    let append = cache.append(batch(1, 1), [Ok([row(2)])]);
+
+    // Assert
+    assert!(matches!(renewal, Err(MidgeError::Fenced(_))));
+    assert!(matches!(append, Err(MidgeError::Fenced(_))));
+    assert_eq!(before.objects, cloud.image().objects);
+}
+
+#[test]
+fn should_exclude_a_second_cache_owner_even_after_the_remote_grant_expires() {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let device = CrashDevice::new();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16]).unwrap();
+    cache.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    cache.sync_group([9; 16]).unwrap();
+    clock.advance(EXPIRED);
+    let files = device.files();
+    let objects = cloud.image().objects;
+
+    // Act
+    let blocked = store.resume_cache(Arc::new(device.fs()), [10; 16], &memory, &deadline);
+
+    // Assert
+    let err = blocked
+        .err()
+        .expect("second writer acquired a cache still in use");
+    assert!(matches!(err, MidgeError::LeaseHeld(_)), "{err}");
+    assert_eq!(files, device.files());
+    assert_eq!(objects, cloud.image().objects);
+    drop((cache, writer));
+    let (_, _, recovered) = store
+        .resume_cache(Arc::new(device.fs()), [11; 16], &memory, &deadline)
+        .unwrap();
+    assert_eq!(recovered.through, 3);
+    assert!(recovered.memtables[&0].contains_key_sequence(b"key", 2));
+}
+
+#[test]
 fn should_leave_both_selections_untouched_when_the_cache_cannot_be_claimed() {
     // Arrange
     let cloud = SimulatedObjectStore::eager();
@@ -168,6 +226,8 @@ fn should_leave_both_selections_untouched_when_the_cache_cannot_be_claimed() {
     // Act
     let busy = store.resume_cache(Arc::new(device.fs()), [10; 16], &memory, &deadline);
     clock.advance(EXPIRED);
+    // The lifetime lock must be free to reach replay memory admission.
+    drop((cache, writer));
     let limited = store.resume_cache(
         Arc::new(device.fs()),
         [10; 16],

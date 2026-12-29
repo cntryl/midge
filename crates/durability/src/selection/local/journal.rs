@@ -18,7 +18,7 @@ mod cache;
 mod group;
 mod worker;
 pub use cache::CacheJournal;
-pub(in crate::selection) use cache::CacheReservation;
+pub(in crate::selection) use cache::{CacheClaim, CacheReservation, PreparedCache};
 pub use group::AppendedGroup;
 pub(in crate::selection) use worker::CacheHandle;
 pub use worker::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};

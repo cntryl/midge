@@ -4,7 +4,7 @@ use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath};
 use cntryl_midge_durability::wal::WAL_DIR;
 use std::sync::Arc;
 
-pub(crate) const PRIVATE_CACHE_LOCK: &str = ".midge_private_cache.v1.lock";
+pub(crate) use cntryl_midge_durability::selection::remote::PRIVATE_CACHE_LOCK;
 
 #[derive(Clone)]
 pub(crate) struct PrivateCache {

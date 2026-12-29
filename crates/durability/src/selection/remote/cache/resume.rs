@@ -3,12 +3,12 @@
 //! Only that path can bridge an interrupted replacement of its old ROOT.
 use super::super::{Control, Handoff, Snapshot, StoragePrecondition};
 use super::{
-    invalid, local, validate_claim, BlockingCloud, CacheJournal, Catalog, ControlStore, Fs,
-    FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace, OperationDeadline, Root, Selected,
-    Writer,
+    check_fresh, claim_fresh, invalid, local, validate_claim, BlockingCloud, CacheClaim,
+    CacheJournal, CacheLock, Catalog, ControlStore, Fs, FsLeaderStore, Identity, MidgeError,
+    MidgeResult, Namespace, OperationDeadline, Root, Selected, Writer,
 };
 use crate::lease::{LeaderRecord, LeaderStore, LeaseClock, LeaseError};
-use crate::selection::{namespace::Roles, RecoveredWal};
+use crate::selection::RecoveredWal;
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
@@ -49,6 +49,7 @@ struct Takeover<'a> {
     cache: &'a Root,
     lease: Arc<FsLeaderStore>,
     previous_lease: LeaderRecord,
+    lock: CacheLock,
 }
 
 impl<'a> Takeover<'a> {
@@ -77,38 +78,55 @@ impl<'a> Takeover<'a> {
             &snapshot.catalog,
             |txn, _| snapshot.catalog.admit_append(txn),
         )?;
-        Ok(Self {
+        // Reject an incompatible cache before creating a lock file. Verify
+        // the same cut under the lock before staging any private WAL.
+        let lock = CacheLock::acquire(fs.as_ref())?;
+        let takeover = Self {
             fs,
             namespace,
             cache,
             lease,
             previous_lease,
-        })
+            lock,
+        };
+        let current = takeover.lease.read_current().map_err(MidgeError::from)?;
+        takeover
+            .recheck(current.as_ref())
+            .map_err(MidgeError::from)?;
+        Ok(takeover)
+    }
+
+    fn recheck(&self, current: Option<&LeaderRecord>) -> Result<(), LeaseError> {
+        let matches = self
+            .lock
+            .check()
+            .and_then(|()| {
+                let namespace = Namespace::read_local(self.fs.as_ref())?;
+                let root = local::read(self.fs.as_ref(), self.cache.database)?;
+                Ok(namespace == Some(self.namespace) && root == *self.cache)
+            })
+            .map_err(|e| LeaseError::Indeterminate(e.to_string()))?;
+        if !matches || current != Some(&self.previous_lease) {
+            return Err(LeaseError::AcquisitionFailed(
+                "private cache changed".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn claim(
-        &self,
+        self,
         owner: Identity,
         previous_epoch: u64,
         publish: impl FnOnce() -> MidgeResult<Writer>,
-    ) -> MidgeResult<Writer> {
+    ) -> MidgeResult<(Writer, CacheLock, CacheClaim<'a>)> {
         let mut outcome = None;
         // Exclude a delayed local writer from the last comparison through
         // local acquisition. A losing CAS must not change the local lease.
         let grant = self.lease.acquire_leadership_after_validation_and_publish(
             &hex::encode(owner),
             |current| {
-                let matches = Namespace::read_local(self.fs.as_ref())
-                    .and_then(|namespace| {
-                        let root = local::read(self.fs.as_ref(), self.cache.database)?;
-                        Ok(namespace == Some(self.namespace) && root == *self.cache)
-                    })
-                    .map_err(|e| LeaseError::Indeterminate(e.to_string()))?;
-                if !matches || current != Some(&self.previous_lease) {
-                    return Err(LeaseError::AcquisitionFailed(
-                        "private cache changed".into(),
-                    ));
-                }
+                self.recheck(current)?;
                 let installed = publish();
                 let confirmed = installed.is_ok();
                 outcome = Some(installed);
@@ -128,7 +146,11 @@ impl<'a> Takeover<'a> {
         if granted.epoch != writer.current.epoch {
             return Err(MidgeError::Fenced("mismatched private cache grant".into()));
         }
-        Ok(writer)
+        Ok((
+            writer,
+            self.lock,
+            CacheClaim::Resume(self.cache, self.lease),
+        ))
     }
 }
 
@@ -280,6 +302,16 @@ impl ControlStore {
         snapshot.root.validate_after(&previous)?;
         let recovered = snapshot.materialize(&io, memory)?;
 
+        let attempt = *uuid::Uuid::new_v4().as_bytes();
+        let prepared = local::CacheReservation {
+            remote: &snapshot.root,
+            catalog: &snapshot.catalog,
+            memory: &self.edit_memory,
+            previous: snapshot.tip,
+            segment_floor: previous.segment_limit,
+            sequence_floor: previous.sequence_limit,
+        }
+        .prepare(attempt, existing.map(|(_, cache)| cache))?;
         let proposal = Control {
             selected: Selected::stage(&io, &snapshot.root)?,
             owner,
@@ -300,8 +332,7 @@ impl ControlStore {
                 deadline,
             )
         };
-        let attempt = *uuid::Uuid::new_v4().as_bytes();
-        let mut writer = if let Some(prior) = &takeover {
+        let (mut writer, lock, claim) = if let Some(prior) = takeover {
             prior.claim(owner, old.epoch, publish)?
         } else {
             // Recheck emptiness and exclude another creator before changing
@@ -309,18 +340,16 @@ impl ControlStore {
             if let Some(offer) = offer {
                 offer.check()?;
             }
-            Namespace::new(self.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
-            publish()?
+            let (lock, claim) = claim_fresh(fs.as_ref(), self.database, attempt)?;
+            let writer = publish()?;
+            check_fresh(fs.as_ref(), &claim)?;
+            (writer, lock, CacheClaim::Fresh(claim))
         };
         drop(staging);
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;
         let local_fs = fs.clone();
-        let journal = writer.bind_cache(
-            fs,
-            attempt,
-            takeover.map(|prior| (prior.cache, prior.lease)),
-        )?;
+        let journal = writer.bind_cache(fs, prepared, lock, claim)?;
         if existing.is_some() {
             // Clear the transition proof before issuing a new acknowledgement.
             writer.renew(deadline)?;

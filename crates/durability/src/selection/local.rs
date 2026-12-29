@@ -26,7 +26,7 @@ pub use journal::{
     segment_path, AppendedGroup, CacheJournal, CatalogEdit, CatalogHandle, CatalogOutcome, Journal,
     LocalSelection,
 };
-pub(super) use journal::{CacheHandle, CacheReservation};
+pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCache};
 #[cfg(any(test, feature = "internal-testing"))]
 pub use open::open;
 pub use open::{open_leased, LeaseOptions, LeasedJournal};

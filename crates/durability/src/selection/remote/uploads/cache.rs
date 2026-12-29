@@ -132,7 +132,6 @@ impl Writer {
             .cache
             .as_ref()
             .ok_or_else(|| MidgeError::Busy("no private WAL cache".into()))?;
-        cache.check()?;
         let worker = cache
             .worker
             .get()
@@ -162,7 +161,6 @@ impl Writer {
             .as_ref()
             .filter(|cache| cut.source.ptr_eq(&Arc::downgrade(cache)))
             .ok_or_else(|| MidgeError::Fenced("foreign private WAL barrier".into()))?;
-        cache.check()?;
         cut.check_position(self)?;
         if self.tip == cut.tip {
             return Ok(CachePublication::Selected(CacheBarrier {

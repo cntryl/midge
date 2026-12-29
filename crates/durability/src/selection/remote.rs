@@ -23,6 +23,7 @@ mod publication;
 mod reads;
 mod uploads;
 use super::cache_authority::CacheCut;
+pub use super::cache_authority::PRIVATE_CACHE_LOCK;
 use super::history::cloud as history;
 use super::wal::Link;
 pub use backup::{BackupCapture, CloudBackupCut};
@@ -574,6 +575,9 @@ impl Writer {
             return Err(MidgeError::Fenced(
                 "cloud writer expired or unresolved".into(),
             ));
+        }
+        if let Some(cache) = &self.cache {
+            cache.check()?;
         }
         Ok(())
     }

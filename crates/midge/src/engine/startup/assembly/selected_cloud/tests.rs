@@ -1,19 +1,19 @@
 use super::SelectedCloudStartup;
-use crate::{runtime::StartupAdmission, Engine, OpenOptions, TransactionMode, WriteOptions};
+use crate::{
+    engine::handoff::PRIVATE_CACHE_LOCK, runtime::StartupAdmission, Engine, OpenOptions,
+    TransactionMode, WriteOptions,
+};
 use cntryl_midge_core::{
-    common::{MidgeError, MidgeResult, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT},
+    common::{
+        DeadlineScope, MidgeError, MidgeResult, OperationDeadline,
+        DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT,
+    },
+    io::{Fs, FsError, FsPath, RealFs},
     simulation::{clock::SimulatedClock, crash_fs::CrashDevice},
 };
-use cntryl_midge_durability::{
-    lease::LeaseGuard,
-    selection::{remote::ControlStore, Genesis},
-};
+use cntryl_midge_durability::selection::{remote::ControlStore, Genesis};
 use cntryl_midge_storage::{cloud::CloudStorage, simulation::SimulatedObjectStore};
-use std::{
-    path::Path,
-    sync::{mpsc, Arc},
-    time::Instant,
-};
+use std::{fs, path::Path, sync::Arc, time::Instant};
 
 fn options(path: &Path) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(path, "shared", "db")
@@ -21,7 +21,10 @@ fn options(path: &Path) -> MidgeResult<OpenOptions> {
         .build()
 }
 
-fn released_store(path: &Path, clock: &SimulatedClock) -> MidgeResult<(OpenOptions, ControlStore)> {
+fn released_store(
+    path: &Path,
+    clock: &SimulatedClock,
+) -> MidgeResult<(OpenOptions, ControlStore, SimulatedObjectStore)> {
     let opts = options(path)?;
     let objects = SimulatedObjectStore::eager();
     let cloud = CloudStorage::new(Arc::new(objects.process()), "db".into());
@@ -45,26 +48,40 @@ fn released_store(path: &Path, clock: &SimulatedClock) -> MidgeResult<(OpenOptio
     store
         .initialize([4; 16], genesis, &deadline)?
         .release(&deadline)?;
-    Ok((opts, store))
+    Ok((opts, store, objects))
 }
 
-fn open(
+fn start(
     opts: &OpenOptions,
     store: &ControlStore,
-    device: &CrashDevice,
-    cache_guard: Option<LeaseGuard>,
-) -> MidgeResult<Engine> {
-    let (engine, admission): (Engine, Option<StartupAdmission>) = SelectedCloudStartup {
+    fs: Arc<dyn Fs>,
+    scope: Option<&DeadlineScope>,
+) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
+    SelectedCloudStartup {
         opts,
-        scope: None,
+        scope,
         start: Instant::now(),
-        fs: Arc::new(device.fs()),
+        fs,
         store,
-        cache_guard,
     }
-    .try_into()?;
+    .try_into()
+}
+
+fn open(opts: &OpenOptions, store: &ControlStore, fs: Arc<dyn Fs>) -> MidgeResult<Engine> {
+    let (engine, admission) = start(opts, store, fs, None)?;
     assert!(admission.is_none());
     Ok(engine)
+}
+
+fn host_cache(path: &Path) -> Arc<dyn Fs> {
+    Arc::new(RealFs::open_existing(path).expect("open existing cache directory"))
+}
+
+fn assert_cache_held(path: &Path) {
+    assert!(matches!(
+        host_cache(path).try_lock_exclusive(&FsPath::new(PRIVATE_CACHE_LOCK)),
+        Err(FsError::AlreadyExists(_))
+    ));
 }
 
 fn commit(engine: &Engine, family: u32) -> MidgeResult<u64> {
@@ -73,22 +90,13 @@ fn commit(engine: &Engine, family: u32) -> MidgeResult<u64> {
     write.commit_with_sequence(WriteOptions::cloud_strict())
 }
 
-fn tracked_guard() -> (LeaseGuard, mpsc::Receiver<()>) {
-    let (release, released) = mpsc::channel();
-    let guard = LeaseGuard::new(move || {
-        let _ = release.send(());
-    });
-    (guard, released)
-}
-
 #[test]
 fn should_recover_strict_family_writes_when_reopening_a_selected_cloud_engine() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;
-    let (opts, store) = released_store(directory.path(), &SimulatedClock::new())?;
+    let (opts, store, _) = released_store(directory.path(), &SimulatedClock::new())?;
     let device = CrashDevice::new();
-    let (guard, released) = tracked_guard();
-    let mut engine = open(&opts, &store, &device, Some(guard)).expect("open empty cache");
+    let mut engine = open(&opts, &store, Arc::new(device.fs())).expect("open empty cache");
     let family = engine
         .create_column_family("orders")
         .expect("create family");
@@ -104,11 +112,9 @@ fn should_recover_strict_family_writes_when_reopening_a_selected_cloud_engine() 
     assert_eq!(read.get(b"order")?.as_deref(), Some(b"ready".as_slice()));
     drop(read);
     assert!(engine.is_primary_lease_healthy());
-    assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Empty));
     engine.shutdown(TIMEOUT).expect("release original cache");
-    assert_eq!(released.try_recv(), Ok(()));
     device.power_loss_with(|_| 0);
-    let mut reopened = open(&opts, &store, &device, None).expect("reopen same cache");
+    let mut reopened = open(&opts, &store, Arc::new(device.fs())).expect("reopen same cache");
 
     // Assert
     assert!(!engine.is_primary_lease_healthy());
@@ -134,29 +140,87 @@ fn should_recover_strict_family_writes_when_reopening_a_selected_cloud_engine() 
 }
 
 #[test]
-fn should_release_a_contenders_cache_guard_when_the_shared_grant_is_live() -> MidgeResult<()> {
+fn should_require_an_exclusive_cache_lock_on_every_cloud_open() -> MidgeResult<()> {
     // Arrange
-    let current = tempfile::tempdir()?;
-    let (opts, store) = released_store(current.path(), &SimulatedClock::new())?;
-    let mut engine = open(&opts, &store, &CrashDevice::new(), None)?;
-    let other = tempfile::tempdir()?;
-    let contender = options(other.path())?;
-    let device = CrashDevice::new();
-    let (guard, released) = tracked_guard();
-    let before = store.read(&OperationDeadline::from_budget(TIMEOUT))?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let (opts, store, objects) = released_store(path, &SimulatedClock::new())?;
+    let mut engine = open(&opts, &store, host_cache(path))?;
+    assert_cache_held(path);
+    let first = commit(&engine, 0)?;
+    engine.shutdown(TIMEOUT)?;
 
     // Act
-    let refused = open(&contender, &store, &device, Some(guard));
-    let after = store.read(&OperationDeadline::from_budget(TIMEOUT))?;
+    let lock = FsPath::new(PRIVATE_CACHE_LOCK);
+    let contender = host_cache(path).try_lock_exclusive(&lock).unwrap();
+    let before = objects.image();
+    let refused = open(&opts, &store, host_cache(path));
+    assert!(matches!(refused, Err(MidgeError::LeaseHeld(_))));
+    assert_eq!(objects.image().objects, before.objects);
+    drop(contender);
+    let mut reopened = open(&opts, &store, host_cache(path))?;
+
+    // Assert
+    assert_cache_held(path);
+    let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(read.get(b"order")?.as_deref(), Some(b"ready".as_slice()));
+    drop(read);
+    assert!(commit(&reopened, 0)? > first);
+    reopened.shutdown(TIMEOUT)?;
+    drop(host_cache(path).try_lock_exclusive(&lock).unwrap());
+    Ok(())
+}
+
+#[test]
+fn should_leave_the_fresh_cache_empty_when_the_shared_grant_is_live() -> MidgeResult<()> {
+    // Arrange
+    let current = tempfile::tempdir()?;
+    let (opts, store, objects) = released_store(current.path(), &SimulatedClock::new())?;
+    let mut engine = open(&opts, &store, host_cache(current.path()))?;
+    let other = tempfile::tempdir()?;
+    let contender = options(other.path())?;
+    let before = objects.image();
+
+    // Act
+    let refused = open(&contender, &store, host_cache(other.path()));
 
     // Assert
     assert!(matches!(refused, Err(MidgeError::Busy(_))));
-    assert_eq!(released.try_recv(), Ok(()));
-    assert_eq!(device.files().len(), 0);
-    assert_eq!(after, before);
+    assert!(fs::read_dir(other.path())?.next().is_none());
+    assert_eq!(objects.image().objects, before.objects);
     assert!(engine.is_primary_lease_healthy());
     commit(&engine, 0)?;
     engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_leave_incompatible_cloud_caches_untouched_before_claiming_the_lock() -> MidgeResult<()> {
+    for (name, bytes) in [
+        ("FORMAT", b"midge-format-version=10\n".as_slice()),
+        ("NAMESPACE", b"torn".as_slice()),
+        (PRIVATE_CACHE_LOCK, b"orphan".as_slice()),
+    ] {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let (opts, store, objects) = released_store(path, &SimulatedClock::new())?;
+        let residue = path.join(name);
+        fs::write(&residue, bytes)?;
+        let before = objects.image();
+
+        // Act
+        let refused = open(&opts, &store, host_cache(path));
+
+        // Assert
+        assert!(matches!(
+            refused,
+            Err(MidgeError::CompatibilityError(_) | MidgeError::Corruption(_))
+        ));
+        assert_eq!(fs::read_dir(path)?.count(), 1);
+        assert_eq!(fs::read(&residue)?, bytes);
+        assert_eq!(objects.image().objects, before.objects);
+    }
+    Ok(())
 }
 
 #[test]
@@ -164,32 +228,28 @@ fn should_keep_the_private_cache_until_timed_cloud_startup_is_cancelled() -> Mid
     // Arrange
     let directory = tempfile::tempdir()?;
     let clock = SimulatedClock::new();
-    let (opts, store) = released_store(directory.path(), &clock)?;
-    let scope =
-        cntryl_midge_core::common::DeadlineScope::new(OperationDeadline::from_budget(TIMEOUT));
-    let (guard, released) = tracked_guard();
-    let device = CrashDevice::new();
-    let (engine, admission): (Engine, Option<StartupAdmission>) = SelectedCloudStartup {
-        opts: &opts,
-        scope: Some(&scope),
-        start: Instant::now(),
-        fs: Arc::new(device.fs()),
-        store: &store,
-        cache_guard: Some(guard),
-    }
-    .try_into()?;
+    let (opts, store, _) = released_store(directory.path(), &clock)?;
+    let scope = DeadlineScope::new(OperationDeadline::from_budget(TIMEOUT));
+    let (mut engine, admission) = start(&opts, &store, host_cache(directory.path()), Some(&scope))?;
     let gate = admission.expect("timed open must defer startup admission");
-    assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_cache_held(directory.path());
 
     // Act
     clock.advance(opts.lease_ttl() + opts.lease_clock_skew_tolerance());
     let result = gate.accept();
     gate.cancel();
-    drop(engine);
+    // Timed startup joins the dormant runtime before releasing fencing resources.
+    drop(engine.runtime.take());
+    assert_cache_held(directory.path());
+    engine.lease_state.release_owned_synchronously()?;
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
-    assert_eq!(released.recv_timeout(TIMEOUT), Ok(()));
+    drop(
+        host_cache(directory.path())
+            .try_lock_exclusive(&FsPath::new(PRIVATE_CACHE_LOCK))
+            .unwrap(),
+    );
     Ok(())
 }
 
@@ -198,9 +258,9 @@ fn should_fence_snapshot_access_when_the_selected_cloud_grant_expires() -> Midge
     // Arrange
     let directory = tempfile::tempdir()?;
     let clock = SimulatedClock::new();
-    let (opts, store) = released_store(directory.path(), &clock)?;
+    let (opts, store, _) = released_store(directory.path(), &clock)?;
     let device = CrashDevice::new();
-    let engine = open(&opts, &store, &device, None)?;
+    let engine = open(&opts, &store, Arc::new(device.fs()))?;
     commit(&engine, 0)?;
     let pinned = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     assert_eq!(pinned.get(b"order")?.as_deref(), Some(b"ready".as_slice()));
