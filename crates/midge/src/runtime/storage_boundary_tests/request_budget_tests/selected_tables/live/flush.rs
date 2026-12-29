@@ -1,6 +1,6 @@
 use super::*;
 
-fn flush(handle: &RuntimeHandle, cf_id: u32) -> MidgeResult<()> {
+pub(super) fn flush(handle: &RuntimeHandle, cf_id: u32) -> MidgeResult<()> {
     let message = RuntimeMsg::FlushMemtable {
         request_id: next_request_id()?,
         cf_id,
@@ -13,16 +13,14 @@ fn flush(handle: &RuntimeHandle, cf_id: u32) -> MidgeResult<()> {
     }
 }
 
-#[test]
-fn should_reopen_the_selected_cloud_table_when_a_flush_precedes_later_wal_rows() -> MidgeResult<()>
-{
-    // Arrange
-    let fixture = Fixture::new(Dialect::GcsXml);
+fn start_tables(
+    fixture: &Fixture,
+    device: &CrashDevice,
+    memory: &EngineMemory,
+) -> MidgeResult<(ControlStore, Runtime, RuntimeHandle)> {
     let (store, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
-    let device = CrashDevice::new();
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let path = fixture.directory.path();
-    let memory = EngineMemory::new(&crate::OpenOptions::local(path).build()?);
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     let mut writer = store.initialize([3; 16], genesis, &deadline)?;
     let cache = writer.start_cache(fs.clone(), [4; 16])?;
@@ -33,10 +31,102 @@ fn should_reopen_the_selected_cloud_table_when_a_flush_precedes_later_wal_rows()
         writer,
         cache,
         replay,
-        memory: &memory,
+        memory,
         timeout: TIMEOUT,
         deadline,
     })?;
+    Ok((store, runtime, handle))
+}
+
+fn restart_tables<'a>(
+    fixture: &'a Fixture,
+    device: &CrashDevice,
+    store: &ControlStore,
+    memory: &'a EngineMemory,
+) -> MidgeResult<CloudStartup<'a>> {
+    device.power_loss_with(|_| 0);
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let (writer, cache, replay) =
+        store.resume_cache(fs.clone(), [5; 16], memory.recovery_memtables(), &deadline)?;
+    Ok(CloudStartup {
+        db_path: fixture.directory.path(),
+        fs,
+        writer,
+        cache,
+        replay,
+        memory,
+        timeout: TIMEOUT,
+        deadline,
+    })
+}
+
+#[test]
+fn should_keep_the_pinned_cloud_inputs_when_reopening_compacted_tables() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let (store, runtime, handle) = start_tables(&fixture, &device, &memory)?;
+    let first = put(&handle, b"alpha", DurabilityPolicy::Strict)?;
+    flush(&handle, 0)?;
+    let (cut, pinned) = handle.snapshot_cache.load_family(0).unwrap();
+    let second = put(&handle, b"beta", DurabilityPolicy::Strict)?;
+    flush(&handle, 0)?;
+    let (before, inputs) = handle.snapshot_cache.load_family(0).unwrap();
+
+    // Act
+    let response = handle.send_and_wait_timeout(
+        RuntimeMsg::CompactAll {
+            request_id: next_request_id()?,
+        },
+        TIMEOUT,
+    )?;
+    assert!(
+        matches!(response, Some(RuntimeResponse::Ok { .. })),
+        "{response:?}"
+    );
+    let (_, installed) = handle.snapshot_cache.load_family(0).unwrap();
+    handle.shutdown(TIMEOUT)?;
+    drop((runtime, handle));
+    let startup = restart_tables(&fixture, &device, &store, &memory)?;
+    let frontier = startup.writer.catalog().family_frontier(0)?;
+    let levels: Vec<_> = startup
+        .writer
+        .catalog()
+        .tables()
+        .map(|(level, _)| level)
+        .collect();
+    let (reopened, handle) = start(startup)?;
+    let (_, current) = handle.snapshot_cache.load_family(0).unwrap();
+
+    // Assert
+    assert_eq!(frontier, second);
+    assert_eq!(levels.len(), 1, "{levels:?}");
+    assert!(!levels.contains(&0), "{levels:?}");
+    assert_eq!(cut, first);
+    assert_eq!(before, second);
+    // A snapshot pairs the read cut with sources that include a shared
+    // active memtable. Only the captured sequence defines visibility.
+    assert_eq!(pinned.get(b"alpha", cut)?, Some(b"live".to_vec()));
+    assert_eq!(pinned.get(b"beta", cut)?, None);
+    for view in [inputs, installed, current] {
+        assert_eq!(view.get(b"alpha", second)?, Some(b"live".to_vec()));
+        assert_eq!(view.get(b"beta", second)?, Some(b"live".to_vec()));
+    }
+    handle.shutdown(TIMEOUT)?;
+    drop(reopened);
+    Ok(())
+}
+
+#[test]
+fn should_reopen_the_selected_cloud_table_when_a_flush_precedes_later_wal_rows() -> MidgeResult<()>
+{
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let (store, runtime, handle) = start_tables(&fixture, &device, &memory)?;
     let first = put(&handle, b"table", DurabilityPolicy::Strict)?;
     let (_, pinned) = handle.snapshot_cache.load_family(0).unwrap();
 
@@ -46,23 +136,10 @@ fn should_reopen_the_selected_cloud_table_when_a_flush_precedes_later_wal_rows()
     let later = put(&handle, b"tail", DurabilityPolicy::Strict)?;
     handle.shutdown(TIMEOUT)?;
     drop((runtime, handle));
-    device.power_loss_with(|_| 0);
-    let fs: Arc<dyn Fs> = Arc::new(device.fs());
-    let deadline = OperationDeadline::from_budget(TIMEOUT);
-    let (writer, cache, replay) =
-        store.resume_cache(fs.clone(), [5; 16], memory.recovery_memtables(), &deadline)?;
-    let frontier = writer.catalog().family_frontier(0)?;
-    let tables = writer.catalog().tables().count();
-    let (reopened, handle) = start(CloudStartup {
-        db_path: path,
-        fs,
-        writer,
-        cache,
-        replay,
-        memory: &memory,
-        timeout: TIMEOUT,
-        deadline,
-    })?;
+    let startup = restart_tables(&fixture, &device, &store, &memory)?;
+    let frontier = startup.writer.catalog().family_frontier(0)?;
+    let tables = startup.writer.catalog().tables().count();
+    let (reopened, handle) = start(startup)?;
     let (_, current) = handle.snapshot_cache.load_family(0).unwrap();
 
     // Assert

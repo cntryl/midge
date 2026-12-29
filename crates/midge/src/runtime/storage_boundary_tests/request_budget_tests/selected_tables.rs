@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod live;
+mod reconcile;
 mod snapshot;
 
 const ID: TableId = TableId {
