@@ -1,8 +1,10 @@
 #![cfg(all(feature = "cloud-all", feature = "sqrzl-tests"))]
 
+#[path = "common/mod.rs"]
+mod common;
+
 #[cfg(feature = "failpoints")]
-#[path = "common/crash.rs"]
-pub mod crash;
+use common::crash;
 
 #[cfg(feature = "failpoints")]
 #[path = "cloud_provider_engine_qualification/streamed_compaction_crash.rs"]
@@ -203,22 +205,15 @@ fn should_recover_engine_from_sqrzl_azure_after_local_cache_loss() {
 
 #[test]
 fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
-    use cntryl_midge::__internal::wal::catalog::{CatalogEntry, WalPublicationCatalog};
-    use cntryl_midge::__internal::wal::segment::SegmentBuilder;
-    use cntryl_midge::__internal::wal::{WalOpKind, WalRecord};
-    use cntryl_midge::CloudObjectLayout;
-
-    // Arrange: initialize real provider metadata and an SST, then use the
-    // existing native segment fixture to publish a WAL-only recovery record.
+    // Arrange: one row in an SST and one row that only the shared WAL holds.
     require_sqrzl("azure-wal-recovery");
-    let container = "midge-sqrzl-engine-azure-wal";
-    let provider = CloudProviderConfig::sqrzl_azure(container);
+    let provider = CloudProviderConfig::sqrzl_azure("midge-sqrzl-engine-azure-wal");
     ensure_sqrzl_namespace(&provider).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
     let prefix = format!("engine/azure-wal/{}/", uuid::Uuid::new_v4());
     let options = || real_cloud_engine_options(cache.clone(), provider.clone(), prefix.clone());
-    let mut engine = Engine::open(options()).unwrap();
+    let engine = Engine::open(options()).unwrap();
     let cf = default_cf(&engine);
     let mut tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -227,60 +222,39 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
         .unwrap();
     tx.commit(WriteOptions::cloud_strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
-    let metrics = engine.metrics().get_runtime_metrics().unwrap();
-    let sequence = metrics.current_sequence + 1;
-    let next_segment = metrics.wal_current_segment_id + 1;
-    engine.shutdown(Duration::from_secs(10)).unwrap();
-    drop(engine);
-    let request = |method, key: &str, body: &[u8]| {
-        signed_azure_request(
-            method,
-            &format!("/admin/{container}/{prefix}{key}"),
-            "",
-            body,
-            vec![("x-ms-blob-type", "BlockBlob")],
-        )
-        .unwrap()
-    };
-    let mut catalog = WalPublicationCatalog::decode(&request(
-        "GET",
-        CloudObjectLayout::WAL_CATALOG_OBJECT_KEY,
-        &[],
-    ))
-    .unwrap();
-    let epoch = catalog.fencing_epoch();
-    let sequence = sequence.max(catalog.head().last_seq + 1);
-    let (wal, _) = SegmentBuilder::new(
-        catalog.next_segment_id().max(next_segment),
-        epoch,
-        catalog.head(),
-    )
-    .record(&WalRecord::new(
-        WalOpKind::Put,
-        b"wal-key".as_slice().into(),
-        Some(b"wal-value".as_slice().into()),
-        sequence,
-    ))
-    .seal();
-    let entry = CatalogEntry::from_sealed_bytes(&wal).unwrap();
-    request("PUT", &entry.object_key(), &wal);
-    assert!(catalog.append(epoch, &[entry]).unwrap());
-    let bytes = catalog.encode().unwrap();
-    request("PUT", CloudObjectLayout::WAL_CATALOG_OBJECT_KEY, &bytes);
-    request(
-        "PUT",
-        CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY,
-        &bytes,
+    let flushed = sqrzl_selected_root(&provider, &prefix);
+    let mut tx = engine
+        .begin_tx(cf.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"wal-key".to_vec(), b"wal-value".to_vec(), None)
+        .unwrap();
+    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    // A clean shutdown would checkpoint the row into a table, so the writer
+    // stays open and a successor takes over after its lease has expired.
+    let published = sqrzl_selected_root(&provider, &prefix);
+    assert_eq!(
+        published.manifest, flushed.manifest,
+        "no table may hold the WAL-only row"
     );
+    assert!(published.wal.is_some() && published.wal != flushed.wal);
 
     // Act: neither the SST cache nor a local WAL can supply the values.
-    std::fs::remove_dir_all(&cache).unwrap();
-    let mut reopened = Engine::open(options()).unwrap();
+    let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+    clock.advance(Duration::from_secs(600));
+    let successor = OpenOptions::cloud(
+        directory.path().join("successor"),
+        CloudStorageLocation::new(provider.clone(), prefix.clone()),
+    )
+    .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
+    .lease_clock_for_testing(std::sync::Arc::new(clock))
+    .build()
+    .unwrap();
+    let mut reopened = Engine::open(successor).unwrap();
     let read = reopened
         .begin_tx(default_cf(&reopened).id(), TransactionMode::ReadOnly)
         .unwrap();
 
-    // Assert: remote SST recovery and native published-WAL replay both ran.
+    // Assert: remote SST recovery and published WAL replay both ran.
     assert_eq!(
         read.get(b"sst-key").unwrap().as_deref(),
         Some(b"sst-value".as_slice())
@@ -291,6 +265,20 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
     );
     drop(read);
     reopened.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+/// Read the shared selection from the emulator, independently of any cache.
+fn sqrzl_selected_root(
+    provider: &CloudProviderConfig,
+    prefix: &str,
+) -> cntryl_midge_durability::selection::Root {
+    let cloud = cntryl_midge_storage::providers::build_cloud_storage_with_timeout(
+        provider,
+        prefix,
+        Duration::from_secs(20),
+    )
+    .expect("connect to the emulator");
+    common::selected_remote_root(cloud)
 }
 
 #[test]
@@ -536,8 +524,10 @@ fn sqrzl_compaction_failpoint_test_lock() -> std::sync::MutexGuard<'static, ()> 
 #[cfg(feature = "failpoints")]
 fn assert_exact_sst_upload_failure(result: Result<(), MidgeError>) {
     let error = result.expect_err("partial mirror must fail compact_all");
-    assert!(matches!(error, MidgeError::Internal(message)
-        if message == "failpoint: cloud SST upload failed"));
+    assert!(
+        matches!(&error, MidgeError::Io(source) if source.to_string() == "cloud SST upload failed"),
+        "unexpected upload failure: {error:?}"
+    );
 }
 
 #[cfg(feature = "failpoints")]

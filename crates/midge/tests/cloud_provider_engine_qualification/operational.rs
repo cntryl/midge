@@ -46,7 +46,8 @@ fn should_recover_cloud_backlog_after_complete_local_disk_loss() {
 
         // Act: remove every local file, interrupt a durable checkpoint, then
         // remove every local file again before a fresh-process recovery.
-        std::fs::remove_dir_all(&campaign.cache).expect("lose entire initial disk");
+        std::fs::remove_dir_all(campaign.cache.with_extension("backlog"))
+            .expect("lose entire initial disk");
         run_child(&campaign, &config, "interrupted", 73);
         assert!(campaign.artifacts.join("checkpoint-reached").exists());
         std::fs::remove_dir_all(&campaign.cache).expect("lose interrupted recovery disk");
@@ -98,6 +99,9 @@ fn should_execute_cloud_recovery_phase_in_child() {
     let campaign: Campaign = serde_json::from_slice(&std::fs::read(config).expect("child config"))
         .expect("decode campaign");
     let phase = std::env::var(PHASE_ENV).expect("phase");
+    if phase == "backlog" {
+        campaign.publish_backlog_and_exit();
+    }
     cntryl_midge::init_benchmark_telemetry().expect("telemetry before open");
     let observation = Observation::start(&campaign, &phase);
     let scenario = fail::FailScenario::setup();
