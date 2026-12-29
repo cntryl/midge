@@ -33,7 +33,9 @@ Write the point and range pages in key order. Then write the index partitions, t
 
 **Small file.** The root can hold the same leaf representation inline when the complete metadata suffix fits in 64 KiB. Skip a separate metadata fetch. A point-only file has no range tree. A range-only file has no point tree. Empty tables are invalid.
 
-**Large file.** Keep the point and range roots and the properties together at the end. Put leaf frames immediately before them. A root entry selects one leaf. A decoded leaf targets 32 KiB and splits earlier for long keys or dense filters. For exceptional roots, permit an extra directory level with the same checked framing. Enforce a maximum depth and a maximum total metadata extent. Reject output that cannot fit before publication. Never truncate a user key to satisfy a target.
+**Large file.** Keep the point and range roots and the properties together at the end. Put leaf frames immediately before them. A root entry selects one leaf. The writer targets 32 KiB for index partitions. When a point index needs to split, it tries 4 KiB leaves to limit the Bloom filter bytes read per probe. It uses those leaves only if their full upper fences and handles fit in one 32 KiB root. Adaptive compression keeps point index payloads up to 4 KiB raw to avoid repeated decompression on uncached reads. Fixed codecs retain their usual rules.
+
+For exceptional roots, permit an extra directory level with the same checked framing. Enforce a maximum depth and a maximum total metadata extent. Reject output that cannot fit before publication. Never truncate a user key to satisfy a target.
 
 **Construction.** Stream each frame to the existing writer sink. Accumulate the current leaf only. When it fills, spool its encoded bytes and relative location into accounted scratch. At finish, append the spooled partitions and adjust the root handles once. Account for the scratch, output, compression workspace, root construction and any verification copy together. A failed write leaves the old manifest selected. No backpatching or second durable object is required.
 

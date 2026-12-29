@@ -182,6 +182,33 @@ fn should_release_the_seek_path_when_a_snapshot_scan_is_cancelled() {
 }
 
 #[test]
+fn should_bound_metadata_reads_for_dispersed_probes_without_cache_admission() {
+    // Arrange
+    let fixture = Fixture::new(32 * 1024);
+    let control = fixture.open(false);
+    let budget = ResourceBudget::new(384 * 1024);
+    let reader = fixture.with_budget(budget.clone()).without_cache();
+    let tail = budget.used();
+    let probes = &fixture.probes[..32];
+
+    // Act
+    let before = reader.read_counts().0;
+    for key in probes {
+        let state = reader.get(key, u64::MAX, 0).unwrap();
+        assert_eq!(state, control.get(key, u64::MAX).0);
+    }
+    let traffic = reader.read_counts().0 - before;
+
+    // Assert
+    // This fixture has ordinary 16-byte keys and fits a single routing root
+    // in the tail. Allow one 4 KiB metadata read per lookup on average.
+    assert!(traffic <= 4096 * probes.len() as u64, "{traffic} bytes");
+    assert_eq!(budget.used(), tail);
+    drop(reader);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn should_preserve_probe_results_when_reopening_the_layout_after_eviction() {
     for page in [8, 16, 32, 64] {
         check_eviction(page * 1024);

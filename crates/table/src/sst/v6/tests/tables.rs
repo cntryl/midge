@@ -140,6 +140,63 @@ fn should_hide_older_versions_when_a_winner_expires_or_a_range_covers_it() {
 }
 
 #[test]
+fn should_honor_a_fixed_codec_for_small_point_indexes() {
+    for (compression, expected) in [
+        (CompressionPolicy::default(), CompressionAlgo::None),
+        (
+            CompressionPolicy::Fixed(CompressionAlgo::Lz4),
+            CompressionAlgo::Lz4,
+        ),
+    ] {
+        // Arrange
+        let builder = Builder {
+            table: [1; 16],
+            family: 4,
+            page_bytes: 4096,
+            compression,
+        };
+        let rows = (0..72_u32).map(|i| point(&i.to_be_bytes(), 7, 42));
+        let mut bytes = Vec::new();
+
+        // Act
+        let footer = builder.write(&mut bytes, rows, &[]).unwrap();
+        let handle = footer.points.unwrap();
+        let offset = usize::try_from(handle.offset).unwrap();
+        let index = &bytes[offset..offset + usize::try_from(handle.size).unwrap()];
+
+        // Assert
+        assert_eq!(index[9], expected.to_u8());
+        let memory = ResourceBudget::new(4096).into();
+        let page = decode_frame(index, Kind::PointIndex, None, &memory).unwrap();
+        assert!(page.data().len() >= 256);
+    }
+}
+
+#[test]
+fn should_keep_a_single_routing_root_when_long_fences_would_add_a_read() {
+    // Arrange
+    // With 1 KiB keys, one parent fence per 4 KiB leaf would spill the
+    // routing level out of the tail. Probe the first leaf, far from the tail.
+    let key = |i: u32| {
+        let mut key = [0; 1024];
+        key[..4].copy_from_slice(&i.to_be_bytes());
+        key
+    };
+    let object = table((0..1024).map(|i| point(&key(i), 7, 42)), &[]);
+    let budget = ResourceBudget::new(384 * 1024);
+    let reader = Reader::open(Box::new(object.clone()), [1; 16], 4, budget.into())
+        .unwrap()
+        .without_cache();
+
+    // Act
+    let first = reader.get(&key(0), 7, 0).unwrap();
+
+    // Assert
+    assert!(matches!(first, KeyState::Value(value, 7, ..) if value[..] == [42; 1024]));
+    assert_eq!(object.requests.load(Ordering::Relaxed), 3);
+}
+
+#[test]
 fn should_find_visible_versions_across_partition_boundaries_under_pressure() {
     // Arrange
     let object = table(

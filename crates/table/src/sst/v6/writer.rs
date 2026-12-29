@@ -11,6 +11,8 @@ use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReserva
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use std::io::Write;
 
+const POINT_LEAF_TARGET: usize = 4 * 1024;
+
 #[derive(Clone)]
 pub struct Builder {
     pub table: [u8; 16],
@@ -28,7 +30,14 @@ struct Output<W> {
 
 impl<W: Write> Output<W> {
     fn frame(&mut self, kind: Kind, data: &[u8]) -> MidgeResult<Child> {
-        let bytes = encode_frame(kind, self.ordinal, data, &self.config.compression)?;
+        // Repeated uncached probes pay the decoder setup cost on every
+        // small routing page. Keep those pages raw unless a codec is fixed.
+        let small_index = kind == Kind::PointIndex && data.len() <= POINT_LEAF_TARGET;
+        let policy = match &self.config.compression {
+            CompressionPolicy::Adaptive { .. } if small_index => &CompressionPolicy::None,
+            policy => policy,
+        };
+        let bytes = encode_frame(kind, self.ordinal, data, policy)?;
         let child = Child {
             handle: BlockHandle::new(self.offset, bytes.len() as u64),
             ordinal: self.ordinal,
@@ -126,16 +135,15 @@ impl<W: Write> Output<W> {
             if level.bytes <= PARTITION || level.rows.len() == 1 {
                 return directory::encode(depth, &level.rows).map(Some);
             }
+            let target = if depth == 0 && kind == Kind::PointIndex {
+                level.point_leaf_target()
+            } else {
+                PARTITION
+            };
             let mut parent = Level::default();
-            let mut start = 0;
-            for (i, (fence, _)) in level.rows.iter().enumerate() {
-                if i > start && level.offsets[i] - level.offsets[start] + fence.weight() > PARTITION
-                {
-                    self.partition_page(&level.rows[start..i], depth, kind, &mut parent)?;
-                    start = i;
-                }
+            for rows in level.groups(target) {
+                self.partition_page(rows, depth, kind, &mut parent)?;
             }
-            self.partition_page(&level.rows[start..], depth, kind, &mut parent)?;
             if depth == MAX_DEPTH {
                 break;
             }
@@ -207,13 +215,45 @@ impl<W: Write> Output<W> {
 #[derive(Default)]
 struct Level {
     rows: Vec<(Fence, Child)>,
-    offsets: Vec<usize>,
     bytes: usize,
 }
 
 impl Level {
+    // A single oversized fence still occupies one complete leaf.
+    fn groups(&self, target: usize) -> impl Iterator<Item = &[(Fence, Child)]> {
+        let mut rows = self.rows.as_slice();
+        std::iter::from_fn(move || {
+            let (first, rest) = rows.split_first()?;
+            let mut bytes = first.0.weight();
+            let mut count = 1;
+            for (fence, _) in rest {
+                bytes += fence.weight();
+                if bytes > target {
+                    break;
+                }
+                count += 1;
+            }
+            rows.split_off(..count)
+        })
+    }
+
+    // Limit the Bloom bytes fetched for a random probe, but never add a
+    // directory level to do it. The parent stores each group's last key.
+    fn point_leaf_target(&self) -> usize {
+        let mut root_bytes = 0;
+        for group in self.groups(POINT_LEAF_TARGET) {
+            let Fence::Point { upper, .. } = &group[group.len() - 1].0 else {
+                return PARTITION;
+            };
+            root_bytes += Fence::point_weight(upper);
+            if root_bytes > PARTITION {
+                return PARTITION;
+            }
+        }
+        POINT_LEAF_TARGET
+    }
+
     fn push(&mut self, fence: Fence, child: Child) -> MidgeResult<()> {
-        self.offsets.push(self.bytes);
         self.bytes = self.bytes.saturating_add(fence.weight());
         if self.bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
             return Err(MidgeError::ResourceLimit(

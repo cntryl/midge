@@ -34,9 +34,13 @@ pub(super) enum Fence {
 }
 
 impl Fence {
+    pub fn point_weight(upper: &[u8]) -> usize {
+        52 + upper.len()
+    }
+
     pub fn weight(&self) -> usize {
         match self {
-            Self::Point { upper, bloom, .. } => 52 + upper.len() + bloom.len(),
+            Self::Point { upper, bloom, .. } => Self::point_weight(upper) + bloom.len(),
             Self::Range { start, end, .. } => 52 + start.len() + end.len(),
         }
     }
