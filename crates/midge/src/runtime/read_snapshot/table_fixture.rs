@@ -1,6 +1,6 @@
 //! Selected tables for tests. Rows go through the local catalog, so the view
 //! under test is the one production installs from a selection.
-use super::{Arc, Fs, ReadSnapshot, SkipListMemtable, SstReadView};
+use super::{Arc, ReadSnapshot, SkipListMemtable, SstReadView};
 use crate::runtime::{snapshot_cache::SnapshotCache, state::LocalStartup, RuntimeState};
 use cntryl_midge_core::{
     codec::CompressionPolicy,
@@ -120,14 +120,11 @@ pub(crate) fn memory_snapshot(
     memtable: Arc<SkipListMemtable>,
     immutable_memtables: Vec<Arc<SkipListMemtable>>,
 ) -> Arc<ReadSnapshot> {
-    let fs: Arc<dyn Fs> = Arc::new(cntryl_midge_core::io::MockFs::new());
     Arc::new(ReadSnapshot::new_with_view_resources(
         0,
         memtable,
         immutable_memtables,
         Arc::new(SstReadView::new(0, Vec::new())),
-        fs,
-        std::path::PathBuf::new(),
         true,
         0,
         None,

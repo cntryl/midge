@@ -209,10 +209,6 @@ impl DynSstWriter for Writer {
 }
 
 impl SstFactory for V6Factory {
-    fn fork_for_worker(&self) -> Option<Arc<dyn SstFactory>> {
-        Some(Arc::new(self.clone()))
-    }
-
     fn output_fs(&self) -> Arc<dyn Fs> {
         self.fs.clone()
     }

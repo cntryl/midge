@@ -1,11 +1,11 @@
 use super::point_read::{Extent, Observe};
 #[cfg(test)]
 use super::BTreeMap;
+#[cfg(test)]
+use super::KeyState;
 use super::{
     Arc, MidgeResult, RangeCandidates, ReadSnapshot, SkipListMemtable, SnapshotScan, SstReadView,
 };
-#[cfg(test)]
-use super::{FileMeta, Fs, KeyState};
 use cntryl_midge_table::sst::cache::CacheFill;
 
 impl ReadSnapshot {

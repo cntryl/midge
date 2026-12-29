@@ -2626,59 +2626,6 @@ fn should_fsync_batched_wal_while_verification_barrier_is_held(
 }
 
 #[test]
-fn should_not_prune_reader_cache_when_publishing_after_plain_write() {
-    // Arrange
-    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    event_loop.set_snapshot_cache(Arc::new(
-        crate::runtime::snapshot_cache::SnapshotCache::new(),
-    ));
-    let read_resources = event_loop
-        .authority
-        .read_resources
-        .clone()
-        .expect("local runtime should construct read resources");
-    let baseline = read_resources.prune_call_count();
-    let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
-
-    // Act
-    for i in 0..1000_u64 {
-        let msg = RuntimeMsg::ApplyTransaction {
-            charge: None,
-            request_id: i,
-            ops: vec![crate::runtime::TransactionOp::Put {
-                cf_id: 0,
-                key: bytes::Bytes::from(format!("key-{i}")),
-                value: bytes::Bytes::from_static(b"v"),
-                ttl_seconds: None,
-                insert_only: false,
-            }],
-            assertions: Vec::new(),
-            durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::Batched),
-            start_sequence: None,
-            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
-            response_tx: None,
-            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
-        };
-        event_loop.process_wake_msg(msg, &msg_rx, 16);
-    }
-    let after_writes = read_resources.prune_call_count();
-    event_loop
-        .state
-        .manifest
-        .add_file(cntryl_midge_durability::metadata::FileMeta {
-            name: "cache-invalidation.sst".to_owned(),
-            ..cntryl_midge_durability::metadata::FileMeta::default()
-        });
-    event_loop.publish_snapshot();
-    let after_manifest_change = read_resources.prune_call_count();
-    drop(msg_tx);
-
-    // Assert
-    assert_eq!(after_writes, baseline, "plain writes must not prune");
-    assert_eq!(after_manifest_change, baseline + 1);
-}
-
-#[test]
 fn should_retain_untouched_family_sources_when_one_family_commits(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange

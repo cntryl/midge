@@ -2526,15 +2526,7 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<u64> {
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
     let diagnostics = Arc::new(crate::diagnostics::RuntimeDiagnostics::default());
-    actor.set_read_resources(Some(Arc::new(
-        crate::runtime::read_resources::ReadResources::new_with_diagnostics(
-            Arc::clone(&state.fs),
-            std::path::PathBuf::from("sst"),
-            64 * 1024,
-            cntryl_midge_table::sst::cache::CachePolicyType::Lru,
-            Arc::clone(&diagnostics),
-        ),
-    )));
+    actor.set_read_diagnostics(Some(Arc::clone(&diagnostics)));
     state.sequence = 1_000;
     let ops = keys
         .iter()
@@ -2580,6 +2572,7 @@ fn should_reuse_cached_sst_readers_when_validating_conflicting_transaction_ops()
     let every_key = sst_opens_to_validate(many)?;
 
     // Assert: SST opens depend on the files read, not on the op count.
+    assert!(one_key_per_file > 0);
     assert_eq!(
         every_key, one_key_per_file,
         "{every_key} SST opens for 100 ops against {one_key_per_file} for 4 ops"

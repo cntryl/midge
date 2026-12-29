@@ -12,7 +12,7 @@ fn finalized_sst_source(directory: &std::path::Path) -> MidgeResult<(Vec<u8>, u6
     let fs = std::sync::Arc::new(
         cntryl_midge_core::io::RealFs::new(directory).map_err(FsError::into_midge)?,
     );
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+    let factory = crate::compaction::v6_test_factory::V6Factory::new(fs, 4096);
     let mut writer = factory.create_for_compaction(ResourceBudget::new(64 * 1024 * 1024))?;
     let mut value = vec![0_u8; 4096];
     let mut random = 0x9e37_79b9_u32;
