@@ -156,6 +156,22 @@ The candidate adds 7,936 bytes of data framing in this example, about 0.047% of 
 
 These are per-SST targets. Track HEAD operations separately. Exceptional long keys, duplicate sequence boundaries, optional extra directory depth and range deletes have separate budgets. If the tail read already includes a needed leaf or the data page, reuse that byte range. Do not fetch an extra slab on every random miss. An object store with no local cache can still use a short-lived reader-owned tail buffer.
 
+### Matched local point measurements
+
+The `warm_raw_mixed_64k`, `cold_raw_64k` and `cold_raw_32k` workloads in
+`tier1_hotpath_sst_layout` use the same 65,536 point rows, snapshot and memory
+budgets for both readers. Warm lookup measures a resident mix of hits and
+misses. Cold lookup creates a fresh reader per hit and times the lookup after
+opening it. The OS page cache may already contain the file.
+
+With budgeted decoded point routing, three accepted warm pairs at 64 KiB
+recorded V5 p50 of 304–312 ns and V12 p50 of 319–320 ns. Two accepted cold
+pairs at the same page size recorded V5 p50 of 12.49–12.52 µs and V12 p50 of
+11.67–11.96 µs. V12 at 32 KiB decoded 32,666 data-page bytes at the median
+compared with 65,441 for V5 at 64 KiB, a 50.08% reduction. A third cold pair
+had high variance. Release qualification still requires three accepted cold
+pairs and higher warm mixed-probe throughput.
+
 ## Compatibility and failure policy
 
 FORMAT 9 and 10 require SST V5. FORMAT 12 requires SST V12. Create FORMAT 12 in a fresh directory and empty cloud namespaces. Reject incompatible stores before mutation. Never infer format from a filename or retry a rejected block with another decoder.
