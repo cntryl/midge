@@ -137,13 +137,19 @@ pub(in crate::selection) fn verify_upload(
     })
 }
 
+/// The pages that one edit uploaded, and the whole chain that it selects.
+pub(in crate::selection) struct Pages {
+    pub stored: Vec<(Reference, ObjectMetadata)>,
+    pub chain: Vec<Reference>,
+}
+
 pub(in crate::selection) fn extend(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     prefix: Prefix,
     link: Link,
     version: String,
-) -> MidgeResult<()> {
+) -> MidgeResult<Pages> {
     if objects::version(&identity(io, prefix)?)? != version {
         return Err(invalid("staged WAL changed before publication"));
     }
@@ -165,9 +171,13 @@ pub(in crate::selection) fn extend(
         version: Some(version),
     };
     let bytes = page.append(entry, candidate.wal.clone())?;
-    candidate.wal = Some(objects::store(io, Kind::WalHistory, id, &bytes)?);
+    let (reference, head) = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
+    candidate.wal = Some(reference.clone());
     candidate.validate()?;
-    check_extent(io, candidate)
+    Ok(Pages {
+        stored: vec![(reference, head)],
+        chain: check_extent(io, candidate)?,
+    })
 }
 
 /// The newest sealed link, without reading any segment body.
@@ -180,8 +190,17 @@ pub(in crate::selection) fn tip(io: &BlockingCloud<'_>, root: &Root) -> MidgeRes
         .or_else(|| super::anchor(root)))
 }
 
-pub(in crate::selection) fn check_extent(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<()> {
-    load_pages(root, |reference| read_page(io, root, reference)).map(drop)
+/// Check the whole page chain and return it, newest first.
+pub(in crate::selection) fn check_extent(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+) -> MidgeResult<Vec<Reference>> {
+    let mut references = Vec::new();
+    load_pages(root, |reference| {
+        references.push(reference.clone());
+        read_page(io, root, reference)
+    })?;
+    Ok(references)
 }
 
 pub(in crate::selection) fn copy_to(
@@ -230,7 +249,7 @@ pub(in crate::selection) fn retire(
     candidate: &mut Root,
     catalog: &Catalog,
     mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
-) -> MidgeResult<bool> {
+) -> MidgeResult<Option<Pages>> {
     let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
     let mut previous = super::anchor(candidate);
     // An uncovered member keeps the entire suffix authoritative, even if
@@ -257,13 +276,16 @@ pub(in crate::selection) fn retire(
         Ok(covered)
     })?;
     let Some(checkpoint) = checkpoint else {
-        return Ok(false);
+        return Ok(None);
     };
+    let mut stored = Vec::new();
     checkpoint.rewrite(candidate, |id, bytes| {
-        objects::store(io, Kind::WalHistory, id, &bytes)
+        let page = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
+        stored.push(page.clone());
+        Ok(page.0)
     })?;
-    check_extent(io, candidate)?;
-    Ok(true)
+    let chain = check_extent(io, candidate)?;
+    Ok(Some(Pages { stored, chain }))
 }
 
 pub(in crate::selection) fn walk(

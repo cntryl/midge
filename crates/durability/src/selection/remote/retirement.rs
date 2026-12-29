@@ -10,20 +10,32 @@ use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Weak};
 
 mod objects;
+mod sweep;
 
 const IDLE_SLICE: Duration = Duration::from_millis(50);
+/// Every publication replaces a root, and most replace a history page. Each
+/// sweep checks its authority first, so let these small objects collect.
+const CHAIN_BATCH: usize = 32;
+const SWEEP_LIMIT: usize = 256;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Unpublished proofs are dropped together if the CAS is refused or uncertain.
-pub(super) struct WalBatch(Vec<Candidate>);
+pub(super) struct WalBatch {
+    segments: Vec<Candidate>,
+    pages: super::history::Pages,
+}
 
 pub(super) struct Cut {
     generation: u64,
     _charge: ResourceReservation,
 }
 
+#[derive(Clone)]
 pub(super) enum Tier {
     Wal,
+    History,
     Control,
+    Root,
     Table(Identity, Weak<()>),
 }
 
@@ -44,6 +56,10 @@ impl Candidate {
                 _ => true,
             }
     }
+
+    fn is_chain(&self) -> bool {
+        matches!(self.tier, Tier::Root | Tier::History)
+    }
 }
 
 pub(super) struct Retirement {
@@ -52,6 +68,13 @@ pub(super) struct Retirement {
     pending: Vec<Candidate>,
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
+    /// Selected history pages that this writer uploaded.
+    pages: Vec<(crate::selection::Reference, ObjectMetadata)>,
+    /// The current root came from this writer. A predecessor may still have
+    /// readers for its own.
+    owns_root: bool,
+    sweep: Option<sweep::Sweep>,
+    not_before: Option<Instant>,
 }
 
 impl Retirement {
@@ -61,6 +84,10 @@ impl Retirement {
             cuts: Mutex::default(),
             pending: Vec::new(),
             deleted: BTreeSet::new(),
+            pages: Vec::new(),
+            owns_root: false,
+            sweep: None,
+            not_before: None,
         }
     }
 
@@ -92,8 +119,43 @@ impl Retirement {
         }
     }
 
-    pub(super) fn defer_wal(&mut self, batch: WalBatch) {
-        self.pending.extend(batch.0);
+    pub(super) fn defer_wal(&mut self, previous: u64, batch: WalBatch) {
+        self.pending.extend(batch.segments);
+        self.defer_history(previous, batch.pages);
+    }
+
+    /// Retire this writer's pages that the confirmed chain no longer names.
+    pub(super) fn defer_history(&mut self, previous: u64, pages: super::history::Pages) {
+        self.pages.extend(pages.stored);
+        let (selected, replaced) = std::mem::take(&mut self.pages)
+            .into_iter()
+            .partition(|(page, _)| pages.chain.contains(page));
+        self.pages = selected;
+        for (page, metadata) in replaced {
+            self.defer(
+                previous,
+                Tier::History,
+                crate::selection::history::history_path(page.id).0,
+                metadata,
+                page.digest,
+            );
+        }
+    }
+
+    pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
+        if std::mem::replace(&mut self.owns_root, true) {
+            self.defer(
+                previous,
+                Tier::Root,
+                super::Selected::key(replaced.digest),
+                ObjectMetadata {
+                    size: replaced.length,
+                    etag: replaced.etag,
+                    generation: replaced.generation,
+                },
+                replaced.digest,
+            );
+        }
     }
 
     fn prepare(
@@ -154,32 +216,56 @@ impl Retirement {
             self.pending
                 .iter()
                 .any(|entry| matches!(&entry.tier, Tier::Table(table, _) if *table == id))
+                || self.sweep.as_ref().is_some_and(|sweep| sweep.holds(id))
         })
     }
 
     pub(super) fn wake(&self) -> Option<Instant> {
-        (!self.pending.is_empty()).then(|| Instant::now() + IDLE_SLICE)
+        let soon = Instant::now() + IDLE_SLICE;
+        (self.sweep.is_some() || self.is_due())
+            .then(|| self.not_before.map_or(soon, |retry| retry.max(soon)))
     }
 
-    fn ready_index(&mut self) -> Option<usize> {
-        let oldest = self
-            .cuts
+    fn is_due(&self) -> bool {
+        self.pending.len() >= CHAIN_BATCH || self.pending.iter().any(|entry| !entry.is_chain())
+    }
+
+    fn oldest_cut(&mut self) -> u64 {
+        self.cuts
             .get_mut()
             .iter()
             .filter_map(Weak::upgrade)
             .map(|cut| cut.generation)
             .min()
-            .unwrap_or(u64::MAX);
-        self.pending.iter().position(|entry| entry.ready(oldest))
+            .unwrap_or(u64::MAX)
     }
 
-    fn next(&mut self) -> Option<Candidate> {
-        let index = self.ready_index()?;
-        let ready = self.pending.swap_remove(index);
+    /// Take the objects that no reader, cache or current root can need.
+    fn take_ready(&mut self, limit: u64) -> Vec<Candidate> {
+        let limit = self.oldest_cut().min(limit);
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
+            if self.pending[index].ready(limit) {
+                ready.push(self.pending.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
         if self.pending.len() < self.pending.capacity() / 4 {
             self.pending.shrink_to_fit();
         }
-        Some(ready)
+        ready
+    }
+
+    fn collect_sweep(&mut self) {
+        let Some(sweep) = self.sweep.take_if(|sweep| sweep.is_finished()) else {
+            return;
+        };
+        let outcome = sweep.finish();
+        self.deleted.extend(outcome.deleted);
+        self.not_before = (!outcome.retry.is_empty()).then(|| Instant::now() + RETRY_DELAY);
+        self.pending.extend(outcome.retry);
     }
 }
 
@@ -192,7 +278,7 @@ impl Writer {
     ) -> MidgeResult<Option<WalBatch>> {
         let store = self.store.clone();
         let mut covered = Vec::new();
-        let advanced = self.while_renewing(|| {
+        let pages = self.while_renewing(|| {
             let io = store.io(deadline).wal;
             super::history::retire(&io, candidate, catalog, |prefix, metadata| {
                 covered.push((prefix, metadata.clone()));
@@ -214,106 +300,79 @@ impl Writer {
                 }
             }
         }
-        Ok(advanced.then_some(WalBatch(batch)))
+        Ok(pages.map(|pages| WalBatch {
+            segments: batch,
+            pages,
+        }))
     }
 
-    fn retirement_authority(
-        &self,
-        io: &super::BlockingCloud<'_>,
-    ) -> MidgeResult<(super::Control, ObjectMetadata)> {
-        cntryl_midge_core::failpoints::fail_point!(
-            "midge::cloud::inject_metadata_retention_authority_read_failure",
-            |_| Err(super::MidgeError::Timeout(
-                "cloud retirement authority read".into()
-            ))
-        );
-        self.store.load(io)
-    }
-
-    /// Work only on an idle turn. A pending WAL and lease renewal have
-    /// priority over reclamation. An unconfirmed generation stays intact.
+    /// Work only on an idle turn. The provider checks and deletions run on
+    /// their own thread, so a slow provider cannot delay a commit or renewal.
     pub(super) fn reclaim_idle(&mut self, deadline: &OperationDeadline) {
-        self.reclaim(deadline, IDLE_SLICE);
-    }
-
-    pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
-        if deadline.remaining() >= IDLE_SLICE {
-            self.reclaim(deadline, deadline.remaining());
+        self.retirement.collect_sweep();
+        if self.retirement.sweep.is_none()
+            && self.retirement.is_due()
+            && self
+                .retirement
+                .not_before
+                .is_none_or(|retry| retry <= Instant::now())
+        {
+            self.start_sweep(deadline);
         }
     }
 
-    fn reclaim(&mut self, deadline: &OperationDeadline, slice: Duration) {
+    pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
+        while deadline.remaining() >= IDLE_SLICE {
+            self.retirement.collect_sweep();
+            if self.retirement.sweep.is_none()
+                && (self.retirement.not_before.is_some() || !self.start_sweep(deadline))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start_sweep(&mut self, deadline: &OperationDeadline) -> bool {
         // A private restart validates the entire ancestor catalog, including
         // its table inventory and WAL. Advance the private pin durably before
         // freeing any of it, using the normal journal deadline. A live
         // inspection still compares that private pin, so wait for it to end.
+        let oldest = self.retirement.oldest_cut();
         if self.current.recovering_cache.is_some()
             || Arc::strong_count(&self.inspections) > 1
-            || self.retirement.ready_index().is_none()
+            || !self
+                .retirement
+                .pending
+                .iter()
+                .any(|entry| entry.ready(oldest))
         {
-            return;
+            return false;
         }
         if self.cache_generation < self.selected.generation && self.refresh_cache(deadline).is_err()
         {
-            return;
+            return false;
         }
-        let deadline = deadline.earlier(OperationDeadline::from_budget(slice));
-        if self.check_staging(&deadline).is_err() {
-            return;
+        let limit = self.cache_generation.min(self.selected.generation);
+        let mut ready = self.retirement.take_ready(limit);
+        ready.retain(|candidate| match &candidate.tier {
+            Tier::Table(id, _) => self.catalog.retired_table(*id).is_some_and(|proof| {
+                proof.id().remote_key() == candidate.key && proof.digest() == candidate.digest
+            }),
+            _ => true,
+        });
+        if ready.is_empty() || self.check().is_err() {
+            self.retirement.pending.extend(ready);
+            return false;
         }
-        let io = self.store.io(&deadline);
-        let Ok((control, version)) = self.retirement_authority(&io.control) else {
-            cntryl_midge_core::failpoints::fail_point!(
-                "midge::cloud::metadata_retention_authority_read_failed"
-            );
-            return;
-        };
-        if control != self.current
-            || version != self.version
-            || !control
-                .selected
-                .read(&io.control, self.selected.database)
-                .is_ok_and(|root| root == self.selected)
-        {
-            return;
-        }
-        while !deadline.is_expired() && self.check().is_ok() {
-            let Some(candidate) = self.retirement.next() else {
-                break;
-            };
-            if candidate.previous >= self.cache_generation
-                || candidate.previous >= self.selected.generation
-            {
-                return;
-            }
-            let provider = match candidate.tier {
-                Tier::Control => &io.control,
-                Tier::Wal => &io.wal,
-                Tier::Table(id, _) => {
-                    if !self.catalog.retired_table(id).is_some_and(|proof| {
-                        proof.id().remote_key() == candidate.key
-                            && proof.digest() == candidate.digest
-                    }) {
-                        return;
-                    }
-                    &io.sst
-                }
-            };
-            let result = objects::verify_and_delete(
-                provider,
-                &candidate.key,
-                &candidate.metadata,
-                candidate.digest,
-                &self.store.edit_memory,
-            );
-            if let (Ok(()), Tier::Table(id, _)) = (&result, &candidate.tier) {
-                self.retirement.deleted.insert(*id);
-            }
-            if result.is_err() && deadline.is_expired() {
-                // The next turn must still recheck the original generation.
-                self.retirement.pending.push(candidate);
-                break;
-            }
-        }
+        let left = self.valid_until.saturating_duration_since(Instant::now());
+        self.retirement.sweep = sweep::Sweep::start(
+            self.store.clone(),
+            self.current.clone(),
+            self.selected.generation,
+            ready,
+            deadline.earlier(OperationDeadline::from_budget(left)),
+        );
+        self.retirement.sweep.is_some()
     }
 }

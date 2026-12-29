@@ -112,7 +112,7 @@ impl ControlStore {
             return Ok(None);
         };
         let store = Self::with_stores(stores, claim.database(), clock, ttl, skew)?;
-        store.read_catalog(Purpose::Shared, deadline)?;
+        store.while_selected(deadline, || store.read_catalog(Purpose::Shared, deadline))?;
         Ok(Some(store))
     }
 

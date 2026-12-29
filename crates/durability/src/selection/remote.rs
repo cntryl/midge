@@ -422,6 +422,40 @@ impl ControlStore {
         deadline: &OperationDeadline,
         limits: StreamingReplayLimits,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
+        self.while_selected(deadline, || self.read_once(purpose, deadline, limits))
+    }
+
+    /// The live writer can delete an object right after it selects another
+    /// root. Damage counts only if the same selection shows it twice.
+    fn while_selected<T>(
+        &self,
+        deadline: &OperationDeadline,
+        mut read: impl FnMut() -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let mut failed = None;
+        loop {
+            match read() {
+                Err(error @ (MidgeError::Corruption(_) | MidgeError::WriteConflict(_)))
+                    if !deadline.is_expired() =>
+                {
+                    let Ok((control, _)) = self.load(&self.io(deadline).control) else {
+                        return Err(error);
+                    };
+                    if failed.replace(control.selected.clone()) == Some(control.selected) {
+                        return Err(error);
+                    }
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    fn read_once(
+        &self,
+        purpose: Purpose,
+        deadline: &OperationDeadline,
+        limits: StreamingReplayLimits,
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         let (control, version, root, catalog) = self.read_catalog(purpose, deadline)?;
         let io = self.io(deadline);
         // A pending flush can cover rows that would otherwise need replay.
@@ -809,7 +843,7 @@ impl Writer {
         self.publish_verified(candidate, deadline)?;
         self.defer_owned_catalog(previous_generation, previous, versions);
         if let Some(wal) = retired {
-            self.retirement.defer_wal(wal);
+            self.retirement.defer_wal(previous_generation, wal);
         }
         self.retirement
             .defer_tables(previous_generation, &mut catalog, &self.store.stores.sst);
@@ -1010,6 +1044,7 @@ impl Writer {
         self.checkpoint_cache(deadline)?;
         let selected = Selected::stage(&self.store.io(deadline).control, &root)
             .map_err(super::objects::unselected_error)?;
+        let replaced = self.current.selected.clone();
         self.apply(
             Control {
                 selected,
@@ -1017,7 +1052,8 @@ impl Writer {
             },
             deadline,
         )?;
-        self.selected = root;
+        let previous = std::mem::replace(&mut self.selected, root).generation;
+        self.retirement.defer_root(previous, replaced);
         Ok(())
     }
 }

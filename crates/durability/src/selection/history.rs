@@ -195,6 +195,16 @@ fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
     load_pages(root, |reference| Page::read(fs, root, reference))
 }
 
+/// The selected page chain, newest first.
+pub(super) fn page_references(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Reference>> {
+    let mut references = Vec::new();
+    load_pages(root, |reference| {
+        references.push(reference.clone());
+        Page::read(fs, root, reference)
+    })?;
+    Ok(references)
+}
+
 fn load_pages(
     root: &Root,
     mut load: impl FnMut(&Reference) -> MidgeResult<Page>,

@@ -315,7 +315,11 @@ impl Worker {
         if self.buffered.is_some() || self.progress.lock().selected != expected {
             return Err(invalid("rotation requires the current durable prefix"));
         }
+        let previous = self.log.journal().selector.selected.clone();
         with_effect(effect, || self.log.rotate())?;
+        if let Log::Local(journal) = &self.log {
+            self.retirement.defer_metadata(journal, &previous);
+        }
         let next = self
             .log
             .journal()

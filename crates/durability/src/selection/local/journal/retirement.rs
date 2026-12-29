@@ -6,6 +6,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::io::stream::FileReader;
 use std::sync::{Arc, Weak};
 
+mod metadata;
 mod tables;
 pub(super) use tables::{Tables, Views};
 
@@ -54,6 +55,7 @@ pub(super) struct Retirement {
     readers: Vec<Weak<Root>>,
     pending: Vec<Pending>,
     tables: Tables,
+    metadata: metadata::Metadata,
     inherited: Option<tables::Inherited>,
 }
 
@@ -65,6 +67,7 @@ impl Retirement {
             readers: Vec::new(),
             pending: Vec::new(),
             tables: Tables::default(),
+            metadata: metadata::Metadata::new(journal),
             inherited: tables::Inherited::capture(journal),
         }
     }
@@ -76,7 +79,13 @@ impl Retirement {
         self.readers.push(Arc::downgrade(root));
     }
 
+    /// A rotation replaces the head of the WAL history and nothing else.
+    pub(super) fn defer_metadata(&mut self, journal: &Journal, previous: &Root) {
+        self.metadata.defer(journal, previous);
+    }
+
     pub(super) fn defer(&mut self, journal: &Journal, previous: &Root, tables: Tables) {
+        self.defer_metadata(journal, previous);
         self.tables.extend(tables, self.inherited.as_ref());
         let retired = journal.selector.selected.retired;
         if retired <= previous.retired {
@@ -104,7 +113,7 @@ impl Retirement {
     }
 
     pub(super) fn pending(&self) -> bool {
-        !self.pending.is_empty() || !self.tables.is_empty()
+        !self.pending.is_empty() || !self.tables.is_empty() || !self.metadata.is_empty()
     }
 
     pub(super) fn reclaim(&mut self, journal: &Journal) {
@@ -128,7 +137,10 @@ impl Retirement {
             .map(|root| root.generation)
             .min()
             .unwrap_or(u64::MAX);
-        if self.pending.iter().all(pinned) && !self.tables.ready(oldest) {
+        if self.pending.iter().all(pinned)
+            && !self.tables.ready(oldest)
+            && !self.metadata.ready(oldest)
+        {
             return;
         }
         let current = &selector.selected;
@@ -144,6 +156,7 @@ impl Retirement {
                     return;
                 }
                 self.tables.reclaim(journal, oldest, &self.views);
+                self.metadata.reclaim(selector, oldest);
                 self.pending.retain(|entry| {
                     if pinned(entry) {
                         return true;

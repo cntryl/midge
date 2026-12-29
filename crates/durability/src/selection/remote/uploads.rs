@@ -215,14 +215,16 @@ impl Writer {
         }
         self.check_staging(deadline)?;
         let io = self.store.io(deadline);
-        history::extend(
+        let pages = history::extend(
             &io.wal,
             &mut candidate,
             staged.prefix,
             staged.proof.summary.link,
             staged.proof.version.clone(),
         )?;
+        let previous = self.selected.generation;
         self.publish_verified(candidate, deadline)?;
+        self.retirement.defer_history(previous, pages);
         self.tip = Some(staged.proof.summary.link);
         Ok(())
     }
