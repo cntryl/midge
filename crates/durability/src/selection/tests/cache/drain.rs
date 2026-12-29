@@ -219,3 +219,34 @@ fn should_keep_the_sealed_tip_private_when_the_upload_cannot_be_admitted() {
     assert_eq!(wal_puts(&cloud), 0);
     assert_eq!(memory.used(), 0);
 }
+#[test]
+fn should_preserve_the_exact_handoff_offer_when_the_replacement_cache_is_occupied() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let drained = store.read(&deadline)?;
+    writer.offer_handoff([9; 16], &drained, &deadline)?;
+    let target = control(&cloud, &clock);
+    let offer = target.pending_handoff([9; 16], &deadline)?;
+    let occupied = CrashDevice::with_files(&[("residue".into(), vec![1])].into());
+    let before = occupied.files();
+    let remote = cloud.image();
+
+    // Act
+    let mut accepted = offer.accept(&deadline)?;
+    accepted.reserve([10; 16], 1024, 1024, &deadline)?;
+    let rejected = accepted.start_cache(Arc::new(occupied.fs()), [11; 16]);
+
+    // Assert
+    assert!(matches!(rejected, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(occupied.files(), before);
+    assert!(
+        target.pending_handoff([9; 16], &deadline).is_ok(),
+        "rejected cache consumed the handoff offer"
+    );
+    assert_eq!(remote.objects, cloud.image().objects);
+    Ok(())
+}
