@@ -1,4 +1,3 @@
-use super::compaction::CompactionCoordinator;
 use super::*;
 use crate::runtime::TestRuntimeMsg;
 use crate::runtime::{state::RuntimeState, ResponseRouter};

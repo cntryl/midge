@@ -402,11 +402,6 @@ impl CompactionActor {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_compute(&self) -> bool {
-        self.slots.iter().any(|slot| slot.worker_handle.is_some())
-    }
-
     pub(crate) fn register_compute_completions<'a>(
         &'a self,
         select: &mut crossbeam::channel::Select<'a>,

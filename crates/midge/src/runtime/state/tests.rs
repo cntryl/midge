@@ -1,5 +1,4 @@
 use super::*;
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::metadata::ManifestEdit;
 use std::path::PathBuf;
 

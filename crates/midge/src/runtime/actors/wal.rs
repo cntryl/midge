@@ -815,11 +815,6 @@ impl WalActor {
         self.storage_budget.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_read_resources(&self) -> bool {
-        self.read_resources.is_some()
-    }
-
     /// Lets transaction validation read through the event loop's reader and
     /// block caches instead of opening SSTs per validated op (#492).
     pub(crate) fn set_read_resources(

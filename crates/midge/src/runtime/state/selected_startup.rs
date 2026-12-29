@@ -223,7 +223,6 @@ mod tests {
     use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;
     use cntryl_midge_durability::{
-        metadata::{accounting::Origin, ManifestEdit},
         selection::wal::Transaction,
         wal::{encoding::TxnBatchRecord, WalOpKind},
     };

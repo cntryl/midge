@@ -153,11 +153,6 @@ mod tests {
     use super::super::tests::{
         create_test_event_loop, create_test_local_event_loop, publish_test_table,
     };
-    use super::super::EventLoop;
-    use crate::runtime::{state::RuntimeState, ResponseRouter};
-    use cntryl_midge_core::types::EntryType;
-    use cntryl_midge_table::sst::traits::SstFactory;
-    use std::sync::Arc;
 
     #[test]
     fn should_handle_read_return_value_written_to_memtable() {

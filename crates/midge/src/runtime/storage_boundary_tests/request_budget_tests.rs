@@ -17,8 +17,6 @@ enum Dialect {
 }
 
 impl Dialect {
-    const ALL: [Self; 3] = [Self::S3, Self::Azure, Self::GcsXml];
-
     fn backend(self, endpoint: String) -> Arc<dyn cntryl_midge_storage::cloud::CloudBackend> {
         match self {
             Self::S3 => {

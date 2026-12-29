@@ -3,8 +3,6 @@
 use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
-#[cfg(test)]
-use cntryl_midge_durability::metadata::intent::FileMeta;
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use crossbeam::channel::Sender;
 use std::sync::{

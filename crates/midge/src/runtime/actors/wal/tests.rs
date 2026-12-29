@@ -4,11 +4,8 @@ use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use crate::runtime::RuntimeState;
 use bytes::Bytes;
-use cntryl_midge_core::io::traits::{DirEntry, FsError, Metadata};
-use cntryl_midge_core::io::{
-    Durability as FsDurability, File, Fs, FsPath, FsResult, MockFs, OpenOptions as FsOpenOptions,
-    ReadFs,
-};
+use cntryl_midge_core::io::traits::FsError;
+use cntryl_midge_core::io::{Fs, MockFs};
 use cntryl_midge_core::types::EntryType;
 use std::path::PathBuf;
 #[cfg(feature = "failpoints")]
@@ -476,13 +473,6 @@ fn should_keep_unknown_lease_authority_as_authority_loss_when_sync_fails() -> Mi
     assert!(wal_actor.authority_lost());
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     Ok(())
-}
-
-fn begin_sync_for_test(
-    actor: &mut WalActor,
-    state: &mut RuntimeState,
-) -> MidgeResult<super::WalSyncReceipt> {
-    actor.begin_sync_transition(state, &WalSyncTicket::for_test(0))
 }
 
 #[test]
