@@ -106,11 +106,8 @@ them uses at most 64 MiB of memory.
 One SST takes about 300 bytes with 24-byte keys and 4.3 KiB with 1 KiB keys,
 because its first and last key are part of the metadata.
 
-The engine logs a warning when a publication needs more than half of the pool.
-Act on it: above the limit every flush and compaction fails with
-`ResourceLimit`, so nothing makes the metadata smaller. Set a larger target SST
-size and compact, or reopen the database with a larger memory budget. A budget
-above 1.25 GiB does not raise the compaction pool further.
+Above the limit, flushes and compactions fail with `ResourceLimit`. To stay below
+it with long keys, set a larger target SST size.
 
 ## Build profile
 

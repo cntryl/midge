@@ -120,3 +120,67 @@ fn should_remove_superseded_cloud_objects_when_each_request_takes_time() -> Midg
     // Arrange, Act, Assert
     check_cloud(Duration::from_millis(20), 60)
 }
+
+#[test]
+fn should_read_a_complete_selection_when_the_live_writer_deletes_replaced_objects(
+) -> MidgeResult<()> {
+    use cntryl_midge_core::common::{time::SystemClock, OperationDeadline};
+    use cntryl_midge_durability::selection::remote::{ControlStore, RemoteStores};
+    use cntryl_midge_storage::cloud::CloudStorage;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let mut engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "db")
+            .object_store_for_testing(Arc::new(objects.process()))
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").expect("default family");
+    let finished = AtomicBool::new(false);
+    let read = || -> MidgeResult<u64> {
+        let cloud = Arc::new(CloudStorage::new(
+            Arc::new(objects.process()),
+            String::new(),
+        ));
+        let deadline = OperationDeadline::from_budget(TIMEOUT);
+        let store = ControlStore::probe(
+            RemoteStores::new(cloud.clone(), cloud.clone(), cloud),
+            Arc::new(SystemClock),
+            Duration::from_mins(1),
+            Duration::ZERO,
+            &deadline,
+        )?
+        .expect("selected database");
+        Ok(store.read(&deadline)?.generation)
+    };
+
+    // Act
+    let generations = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut generations = Vec::new();
+            while !finished.load(Ordering::Acquire) {
+                generations.push(read()?);
+            }
+            MidgeResult::Ok(generations)
+        });
+        let written = (0..150).try_for_each(|key| {
+            put(&engine, key, WriteOptions::cloud_strict())?;
+            if key % 5 == 4 {
+                engine.flush_cf(&family)?;
+            }
+            MidgeResult::Ok(())
+        });
+        finished.store(true, Ordering::Release);
+        written.and(reader.join().expect("reader thread"))
+    })?;
+
+    // Assert
+    assert!(generations.len() > 10, "{}", generations.len());
+    assert!(generations.windows(2).all(|pair| pair[0] <= pair[1]));
+    engine.shutdown(TIMEOUT)
+}
