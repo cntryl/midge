@@ -1,11 +1,7 @@
-use super::cloud_maintenance::MaintenanceTask;
 use super::compaction_retry::is_resource_pressure;
-use super::{
-    EventLoop, HandleOutcome, BACKGROUND_COMPACTION_CHECK_INTERVAL, STARTUP_CLOUD_MAINTENANCE_DELAY,
-};
+use super::{EventLoop, HandleOutcome, BACKGROUND_COMPACTION_CHECK_INTERVAL};
 use crate::runtime::actors::compaction::publication::{
-    CompactionPublicationToken, CompactionPublishCompletion, CompactionPublishPhase,
-    CompactionPublishTask,
+    CompactionPublicationToken, CompactionPublishCompletion,
 };
 use crate::runtime::actors::compaction::{CompactionMode, PreparedCompactionOutput};
 #[cfg(test)]
@@ -19,105 +15,38 @@ mod capture;
 mod compute;
 mod phase_retry;
 mod selected;
-use capture::{CaptureAdmission, CaptureRetry};
+use capture::CaptureRetry;
 use phase_retry::PhaseRetry;
 #[cfg(all(test, feature = "failpoints"))]
 mod concurrency_tests;
 
+/// Lets startup finish before background compaction competes for storage.
+const STARTUP_COMPACTION_DELAY: Duration = Duration::from_millis(100);
+
 pub(super) enum CompactionLaunch {
     Started,
-    WaitingForMetadata,
     Deferred(MidgeError),
 }
 
 impl EventLoop {
     #[cfg(test)]
-    pub(super) fn assign_compaction_output_sequence(
-        &mut self,
-        plan: crate::compaction::CompactionPlan,
-    ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        self.assign_compaction_output_sequence_within(plan, None)
-    }
-
-    fn assign_compaction_output_sequence_within(
-        &mut self,
-        plan: crate::compaction::CompactionPlan,
-        manual_deadline: Option<OperationDeadline>,
-    ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        let (plan, waiting) =
-            self.begin_compaction_output_reservation(plan, manual_deadline.as_ref())?;
-        if waiting {
-            return Err(cntryl_midge_core::common::MidgeError::Busy(
-                "compaction filename reservation publication pending".into(),
-            ));
-        }
-        Ok(plan)
-    }
-
-    fn begin_compaction_output_reservation(
-        &mut self,
-        mut plan: crate::compaction::CompactionPlan,
-        manual_deadline: Option<&OperationDeadline>,
-    ) -> cntryl_midge_core::common::MidgeResult<(crate::compaction::CompactionPlan, bool)> {
-        CompactionCoordinator::check_manual_deadline(manual_deadline.copied())?;
-        if self.state.manifest.is_selected() {
-            // The actor needs an operation generation, but V6 writers own
-            // immutable UUIDs. No legacy filename reservation is needed.
-            if plan.output_seq == 0 {
-                plan.output_seq = crate::runtime::next_request_id()?;
-            }
-            // The family frontier survives even a remove-only merge. The
-            // planner's overlap proof and the snapshot horizon still govern
-            // collection when another family pins the same WAL segment.
-            return Ok((plan, false));
-        }
-        if plan.output_seq == 0 {
-            plan.output_seq = self.allocate_compaction_sst_name(plan.cf_id)?;
-        }
-        if self.actors.cloud_coordinator.hybrid_storage.is_none() {
-            return Ok((plan, false));
-        }
-        // Early remote output staging can leave harmless orphans after a
-        // crash. Persist the filename allocation before any such object
-        // is uploaded so a cold replacement never reuses its identity.
-        if self.sst_name_waits_for_metadata_mirror(plan.cf_id, plan.output_seq) {
-            return Ok((plan, true));
-        }
-        let result = self.begin_sst_name_reservation(
-            plan.cf_id,
-            plan.output_seq,
-            manual_deadline,
-            cntryl_midge_durability::metadata::accounting::Origin::CompactionBeforeGc,
-        );
-        match result {
-            Ok(waiting) => Ok((plan, waiting)),
-            Err(error) => {
-                // Background admission has no provider effect on error: an
-                // accepted worker/waiting capture returns Ok(true). Inline
-                // fixtures may have already performed provider work.
-                if !self.pipeline.inline_flush_worker {
-                    self.release_unadmitted_compaction_sst_name(plan.cf_id, plan.output_seq)?;
-                }
-                Err(error)
-            }
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn prepare_compaction_plan_for_launch(
         &mut self,
         plan: crate::compaction::CompactionPlan,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
-        self.prepare_compaction_plan_for_launch_within(plan, None)
+        self.prepare_compaction_plan(plan)
     }
 
-    fn prepare_compaction_plan_for_launch_within(
+    fn prepare_compaction_plan(
         &mut self,
-        plan: crate::compaction::CompactionPlan,
-        manual_deadline: Option<OperationDeadline>,
+        mut plan: crate::compaction::CompactionPlan,
     ) -> cntryl_midge_core::common::MidgeResult<crate::compaction::CompactionPlan> {
         let memory_limit = self.available_compaction_memory()?;
-        let mut plan = self.assign_compaction_output_sequence_within(plan, manual_deadline)?;
+        // The actor needs an operation generation. V6 writers own their
+        // immutable object identities, so no file name is reserved.
+        if plan.output_seq == 0 {
+            plan.output_seq = crate::runtime::next_request_id()?;
+        }
         plan.snapshot_horizon = self.state.oldest_active_snapshot_sequence();
         let grandparent_level = plan.target_level.saturating_add(1);
         plan.grandparent_overlap = crate::compaction::GrandparentOverlap::from_files(
@@ -131,25 +60,13 @@ impl EventLoop {
         plan.target_sst_size = self.actors.compaction_actor.target_sst_size();
         plan.compaction_memory_limit = memory_limit;
 
-        if plan.output_seq == 0 {
-            return Err(cntryl_midge_core::common::MidgeError::Internal(
-                "BUG: compaction output sequence was not assigned before actor launch".to_string(),
-            ));
-        }
-
         Ok(plan)
     }
 
     pub(super) fn available_compaction_memory(
         &self,
     ) -> cntryl_midge_core::common::MidgeResult<usize> {
-        if self
-            .actors
-            .cloud_coordinator
-            .cloud_wal_prune_worker
-            .is_some()
-            || self.publication.publication_gate.is_active()
-        {
+        if self.publication.publication_gate.is_active() {
             return Err(cntryl_midge_core::common::MidgeError::Busy(
                 "compaction memory is owned by an active publication turn".into(),
             ));
@@ -164,7 +81,7 @@ impl EventLoop {
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         match self.launch_compaction_disposition(plan)? {
             CompactionLaunch::Deferred(error) => Err(error),
-            CompactionLaunch::Started | CompactionLaunch::WaitingForMetadata => Ok(()),
+            CompactionLaunch::Started => Ok(()),
         }
     }
 
@@ -174,14 +91,7 @@ impl EventLoop {
     ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
         let had_manual_waiters = !self.state.pending_compaction_waits.is_empty();
         CompactionCoordinator::expire_manual_compaction_waiters(self);
-        if self.actors.compaction_actor.active_count().saturating_add(
-            self.actors
-                .cloud_coordinator
-                .metadata_mirror
-                .pending_compactions
-                .len(),
-        ) >= self.actors.compaction_actor.concurrency_limit()
-        {
+        if !self.actors.compaction_actor.has_capacity() {
             return Err(MidgeError::Busy(
                 "compaction owner capacity is reserved".into(),
             ));
@@ -229,48 +139,12 @@ impl EventLoop {
         manual_deadline: Option<OperationDeadline>,
     ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
-        self.state.sync_metadata_with_journal()?;
+        self.state.ensure_metadata_current()?;
         CompactionCoordinator::check_manual_deadline(manual_deadline)?;
-        let (plan, waiting) =
-            self.begin_compaction_output_reservation(plan, manual_deadline.as_ref())?;
-        if waiting {
-            // This accepted plan and its initial caller allowance survive the
-            // provider round trip. It has no worker/output ownership yet.
-            self.actors
-                .cloud_coordinator
-                .metadata_mirror
-                .pending_compactions
-                .push_back((plan, manual_deadline));
-            return Ok(CompactionLaunch::WaitingForMetadata);
-        }
-        let launch = self.launch_reserved_compaction(plan.clone(), manual_deadline);
-        if matches!(&launch, Ok(CompactionLaunch::Deferred(_)) | Err(_)) {
-            self.release_unstarted_compaction_name(&plan);
-        }
-        launch
-    }
-
-    fn launch_reserved_compaction(
-        &mut self,
-        plan: crate::compaction::CompactionPlan,
-        manual_deadline: Option<OperationDeadline>,
-    ) -> cntryl_midge_core::common::MidgeResult<CompactionLaunch> {
-        let plan = self.prepare_compaction_plan_for_launch_within(plan, manual_deadline)?;
-        CompactionCoordinator::check_manual_deadline(manual_deadline)?;
-
-        let compaction_storage =
-            self.actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .map(|storage| {
-                    Arc::clone(storage)
-                        as Arc<dyn crate::runtime::actors::compaction::CompactionStorage>
-                });
+        let plan = self.prepare_compaction_plan(plan)?;
         match self.actors.compaction_actor.run_compaction(
             &mut self.state,
             &plan,
-            compaction_storage.as_ref(),
             self.pipeline.worker_msg_tx.clone(),
             manual_deadline,
             &self.pipeline.compression,
@@ -283,143 +157,28 @@ impl EventLoop {
         }
     }
 
-    pub(super) fn resume_compaction_after_metadata_mirror(
-        &mut self,
-        plan: crate::compaction::CompactionPlan,
-        deadline: Option<OperationDeadline>,
-        result: MidgeResult<()>,
-    ) {
-        if result.is_ok() {
-            // The name reservation is durable. Expiry before compute can
-            // start only ends the caller's work; it leaves no storage effect
-            // to reconcile. Publication failures still take the error path.
-            if let Err(error) = CompactionCoordinator::check_manual_deadline(deadline) {
-                self.release_unstarted_compaction_name(&plan);
-                CompactionCoordinator::fail_pending_compaction_waits(self, &error);
-                return;
-            }
-            if deadline.is_none() && !self.pipeline.compaction_retries.eligible(plan.cf_id) {
-                // A sibling failed while this automatic plan waited for its
-                // name. No worker owns it yet. Repick from the next live cut.
-                self.release_unstarted_compaction_name(&plan);
-                return;
-            }
-            if !plan.input_files.iter().all(|name| {
-                self.state
-                    .manifest
-                    .files
-                    .iter()
-                    .any(|file| file.name == *name)
-            }) {
-                // A sibling can publish while this job waits for its name.
-                // Leave the reserved name unused and select from the new cut.
-                self.release_unstarted_compaction_name(&plan);
-                return;
-            }
-            if !self.can_resume_reserved_compaction(&plan) {
-                self.actors
-                    .cloud_coordinator
-                    .metadata_mirror
-                    .pending_compactions
-                    .push_back((plan, deadline));
-                return;
-            }
-        }
-        let result = match result {
-            Ok(()) => match self.authority.compaction_fence.admit_compaction() {
-                Ok(()) => self.launch_compaction_with_original_deadline(plan.clone(), deadline),
-                Err(error) => {
-                    self.release_unstarted_compaction_name(&plan);
-                    Err(error)
-                }
-            },
-            Err(error) => {
-                if deadline.is_none() {
-                    self.defer_automatic_compaction(
-                        plan.cf_id,
-                        plan.target_level,
-                        plan.input_files.len(),
-                        &error,
-                    );
-                    self.check_families_beside_deferred(plan.cf_id);
-                }
-                self.release_unstarted_compaction_name(&plan);
-                Err(error)
-            }
-        };
-        match result {
-            Ok(CompactionLaunch::Deferred(error)) => {
-                CompactionCoordinator::fail_pending_compaction_waits(self, &error);
-            }
-            Err(error) => {
-                CompactionCoordinator::fail_pending_compaction_waits(self, &error);
-                self.state.mark_persistence_anomaly();
-                tracing::warn!(%error, "compaction reservation completion retained its inputs");
-            }
-            Ok(_) => {}
-        }
-    }
-
-    fn release_unstarted_compaction_name(&mut self, plan: &crate::compaction::CompactionPlan) {
-        if self.pipeline.inline_flush_worker || self.state.manifest.is_selected() {
-            return;
-        }
-        if let Err(error) = self.release_unadmitted_compaction_sst_name(plan.cf_id, plan.output_seq)
-        {
-            self.state.mark_persistence_anomaly();
-            tracing::warn!(%error, output_seq = plan.output_seq, "could not release unstarted compaction name");
-        }
-    }
-
     pub(super) fn schedule_one_background_compaction_if_needed(
         &mut self,
         operation: &str,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
-        if self.cloud_maintenance_enabled()
-            && !self.actors.cloud_coordinator.cloud_maintenance.dispatching
-        {
-            return Ok(self.schedule_cloud_maintenance() == Some(MaintenanceTask::Compaction));
-        }
-        let manual = self.cloud_maintenance_enabled()
-            && CompactionCoordinator::has_manual_compaction_waiters(self);
-        let result = self.schedule_background_compaction_plan(operation, manual);
-        if manual {
-            match &result {
-                Ok(false) => {
-                    CompactionCoordinator::complete_idle_compaction_waits(self, true);
-                }
-                Err(error) => {
-                    CompactionCoordinator::fail_pending_compaction_waits(self, error);
-                }
-                Ok(true) => {}
-            }
-        }
-        result
+        self.schedule_background_compaction_plan(operation)
     }
 
     pub(super) fn schedule_background_compaction_plan(
         &mut self,
         operation: &str,
-        manual: bool,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
         if self.publication.publication_gate.is_active()
-            || self.actors.compaction_actor.active_count().saturating_add(
-                self.actors
-                    .cloud_coordinator
-                    .metadata_mirror
-                    .pending_compactions
-                    .len(),
-            ) >= self.actors.compaction_actor.concurrency_limit()
+            || !self.actors.compaction_actor.has_capacity()
         {
             return Ok(false);
         }
         CompactionCoordinator::expire_manual_compaction_waiters(self);
-        let manual = manual && CompactionCoordinator::has_manual_compaction_waiters(self);
         // Disabling ordinary background work must not permanently wedge L0
         // admission. Use the same authority and worker gates for
         // pressure recovery at startup, after flush, and during live maintenance.
         let background_enabled = self.state.compaction_enabled();
-        if !background_enabled && !manual {
+        if !background_enabled {
             cntryl_midge_core::failpoints::fail_point!(
                 "midge::compaction::defer_pressure_recovery",
                 |_| {
@@ -432,7 +191,7 @@ impl EventLoop {
                 }
             );
         }
-        if !background_enabled && !manual && !self.state.has_any_critical_l0_debt() {
+        if !background_enabled && !self.state.has_any_critical_l0_debt() {
             return Ok(false);
         }
         if self.authority.fencing.ddl_authority_ambiguous {
@@ -449,9 +208,7 @@ impl EventLoop {
             );
         }
 
-        let mode = if manual {
-            CompactionMode::Manual
-        } else if background_enabled {
+        let mode = if background_enabled {
             CompactionMode::Background
         } else {
             CompactionMode::Critical
@@ -460,7 +217,7 @@ impl EventLoop {
             self.actors
                 .compaction_actor
                 .check_eligible_compaction(&self.state, mode, |cf_id| {
-                    manual || self.pipeline.compaction_retries.eligible(cf_id)
+                    self.pipeline.compaction_retries.eligible(cf_id)
                 });
         let Some(plan) = planned.inspect_err(|_| self.state.mark_persistence_anomaly())? else {
             return Ok(false);
@@ -520,41 +277,16 @@ impl EventLoop {
                 tracing::warn!(%error, "Background compaction maintenance check failed");
             }
         }
-        self.prune_cloud_wal_segments_covered_by_manifest();
     }
 
     pub(in crate::runtime) fn schedule_background_compaction_on_startup(&mut self) {
         self.pipeline
             .background_compaction_schedule
-            .defer_for(STARTUP_CLOUD_MAINTENANCE_DELAY);
+            .defer_for(STARTUP_COMPACTION_DELAY);
         match self.schedule_one_background_compaction_if_needed("runtime startup") {
             Ok(true) => tracing::debug!("Scheduled compaction during runtime startup"),
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, "Startup background compaction check failed"),
-        }
-    }
-
-    /// Local copies are disposable only after the remote manifest publication
-    /// has completed. Snapshot readers pin remote objects, not these files.
-    pub(super) fn evict_published_sst_cache(&self, names: &[String]) {
-        let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage else {
-            return;
-        };
-        for name in names {
-            let path = cntryl_midge_table::sst::fs::sst_key(name);
-            let size = self
-                .state
-                .fs
-                .metadata(&path)
-                .ok()
-                .map(|metadata| metadata.len);
-            match self.state.fs.remove_file(&path) {
-                Ok(()) => storage.release_local_sst_bytes(size.unwrap_or(0)),
-                Err(cntryl_midge_core::io::FsError::NotFound(_)) => {}
-                Err(error) => {
-                    tracing::warn!(%error, sst_name = name, "retaining local SST cache after failed eviction");
-                }
-            }
         }
     }
 }
@@ -571,13 +303,7 @@ mod tests;
 mod deadline_tests;
 
 #[cfg(test)]
-mod name_budget_tests;
-
-#[cfg(test)]
 mod fragmentation_tests;
-
-#[cfg(test)]
-mod streaming_publication_tests;
 
 pub(super) struct CompactionCoordinator;
 
@@ -608,10 +334,6 @@ pub(crate) struct PendingCompactionPublication {
     token: CompactionPublicationToken,
     outputs: Vec<PreparedCompactionOutput>,
     added: Vec<cntryl_midge_durability::metadata::intent::FileMeta>,
-    /// Outputs of an earlier intent for the same inputs. They are deleted only
-    /// after the worker has mirrored the replacement intent.
-    superseded_outputs: Vec<String>,
-    expected_phase: CompactionPublishPhase,
 }
 
 impl CompactionCoordinator {
@@ -683,11 +405,6 @@ impl CompactionCoordinator {
             .pending_compaction_waits
             .insert(request_id, deadline);
 
-        if event_loop.cloud_maintenance_enabled() {
-            event_loop.schedule_cloud_maintenance();
-            return HandleOutcome::Continue;
-        }
-
         if !event_loop.actors.compaction_actor.has_capacity() {
             return HandleOutcome::Continue;
         }
@@ -713,10 +430,6 @@ impl CompactionCoordinator {
             };
             match event_loop.launch_compaction_disposition(plan) {
                 Ok(CompactionLaunch::Started) => scheduled += 1,
-                Ok(CompactionLaunch::WaitingForMetadata) => {
-                    scheduled += 1;
-                    break;
-                }
                 Ok(CompactionLaunch::Deferred(error)) | Err(error) => {
                     event_loop
                         .state
@@ -733,13 +446,7 @@ impl CompactionCoordinator {
                 .state
                 .active_compactions
                 .load(std::sync::atomic::Ordering::Acquire);
-            let pending_metadata_compactions = !event_loop
-                .actors
-                .cloud_coordinator
-                .metadata_mirror
-                .pending_compactions
-                .is_empty();
-            if active_compactions == 0 && !pending_metadata_compactions {
+            if active_compactions == 0 {
                 event_loop
                     .state
                     .pending_compaction_waits
@@ -853,7 +560,7 @@ impl CompactionCoordinator {
             .active_manual_compaction();
         if automatic {
             // Set this before releasing ownership. Flush draining below can
-            // synchronously dispatch a fresh cloud maintenance turn.
+            // synchronously dispatch more work.
             Self::defer_failed_automatic(event_loop, cf_id, target_level, input_ssts.len(), &error);
         }
         // The deferral above summarizes pressure, which can repeat for long.
@@ -868,39 +575,12 @@ impl CompactionCoordinator {
                 "compaction worker failed or aborted; leaving manifest unchanged"
             );
         }
-        // Partitions uploaded before the failure are named by a reserved,
-        // never-reused generation and referenced by no manifest or
-        // intent. Reclaim them now, or every retry of a deterministically
-        // failing plan leaks another set of remote objects.
-        if event_loop.state.manifest.is_selected() {
-            Self::discard_selected_scratch(event_loop);
-        }
-        let orphaned = event_loop
-            .actors
-            .compaction_actor
-            .take_prepared_output_names();
-        if !orphaned.is_empty() && !event_loop.state.manifest.is_selected() {
-            let hybrid_storage = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
-            event_loop.actors.gc_actor.delete_ssts(
-                &mut event_loop.state,
-                &orphaned,
-                hybrid_storage,
-            );
-        }
-        let reservation = event_loop.actors.compaction_actor.handle_complete(
+        Self::discard_selected_scratch(event_loop);
+        event_loop.actors.compaction_actor.handle_complete(
             &mut event_loop.state,
             input_ssts,
             output_ssts,
         );
-        if let (Some(hybrid), Some(token)) = (
-            &event_loop.actors.cloud_coordinator.hybrid_storage,
-            reservation,
-        ) {
-            event_loop
-                .actors
-                .compaction_actor
-                .settle_compaction_error_reservation(hybrid.as_ref(), token, Some(&error));
-        }
         if pressure {
             // Report admission pressure before another accepted job or name
             // reservation can cause CompactAll to retry until its deadline.
@@ -920,10 +600,9 @@ impl CompactionCoordinator {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         target_level: u32,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        // Outputs rejected before any intent names them are unreferenced and
-        // safe to delete. Once intent persistence is attempted, retain them:
-        // startup reconciles the residue against whatever reached disk.
-        let (mut pending, publication_owner) = match Self::prepare_publication(
+        // Outputs refused before submission are unreferenced and safe to
+        // delete. Once submitted, they stay for recovery to settle.
+        let (pending, publication_owner) = match Self::prepare_publication(
             event_loop,
             request_id,
             input_ssts,
@@ -933,48 +612,11 @@ impl CompactionCoordinator {
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                if event_loop.state.manifest.is_selected() {
-                    Self::discard_selected_scratch(event_loop);
-                } else if !event_loop.actors.compaction_actor.active_trivial_move() {
-                    Self::delete_refused_outputs(event_loop, output_ssts);
-                }
+                Self::discard_selected_scratch(event_loop);
                 return Err(error);
             }
         };
-        if event_loop.state.manifest.is_selected() {
-            return Self::submit_selected(event_loop, pending, &publication_owner);
-        }
-        match Self::record_start_intent(event_loop, &pending.token, &pending.added) {
-            Ok((move_sources, superseded_outputs)) => {
-                pending.move_sources = move_sources;
-                pending.superseded_outputs = superseded_outputs;
-            }
-            Err(error) => {
-                Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
-                if crate::runtime::actors::wal::WalActor::is_authority_failure(&error) {
-                    // The lease is gone, so no later attempt can publish.
-                    event_loop.authority.compaction_fence.degrade();
-                }
-                event_loop
-                    .publication
-                    .publication_gate
-                    .release(&publication_owner);
-                return Err(error);
-            }
-        }
-        if let Err(error) = event_loop.publication.compaction_publication.install(
-            &event_loop.publication.publication_gate,
-            publication_owner.clone(),
-            pending,
-        ) {
-            Self::fence_unknown_intent(event_loop, input_ssts, output_ssts);
-            event_loop
-                .publication
-                .publication_gate
-                .release(&publication_owner);
-            return Err(error);
-        }
-        Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+        Self::submit_selected(event_loop, pending, &publication_owner)
     }
 
     fn discard_selected_scratch(event_loop: &EventLoop) {
@@ -990,20 +632,6 @@ impl CompactionCoordinator {
             &outputs,
             OperationDeadline::from_budget(event_loop.pipeline.storage_io_timeout),
         );
-    }
-
-    fn delete_refused_outputs(event_loop: &mut EventLoop, output_ssts: &[String]) {
-        let actors = &mut event_loop.actors;
-        let Some(storage) = actors.cloud_coordinator.hybrid_storage.clone() else {
-            actors
-                .gc_actor
-                .delete_ssts(&mut event_loop.state, output_ssts, None);
-            return;
-        };
-        let outputs = actors.compaction_actor.take_prepared_outputs();
-        actors
-            .gc_actor
-            .delete_unpublished_outputs(&event_loop.state, storage, outputs);
     }
 
     /// Everything a publication needs before its intent is recorded. An error
@@ -1071,27 +699,8 @@ impl CompactionCoordinator {
             token,
             outputs,
             added,
-            superseded_outputs: Vec::new(),
-            expected_phase: CompactionPublishPhase::OutputDurable,
         };
         Ok((pending, publication_owner))
-    }
-
-    /// A failed intent append can still have reached the journal. Keep the
-    /// outputs and refuse further compaction until restart reconciles them.
-    /// A start that failed before this step wrote nothing and needs no fence.
-    fn fence_unknown_intent(
-        event_loop: &mut EventLoop,
-        input_ssts: &[String],
-        output_ssts: &[String],
-    ) {
-        if event_loop.actors.compaction_actor.active_trivial_move()
-            || event_loop
-                .state
-                .has_compaction_publication_intent(input_ssts, output_ssts)
-        {
-            event_loop.authority.compaction_fence.degrade();
-        }
     }
 
     fn publication_owner(
@@ -1132,52 +741,18 @@ impl CompactionCoordinator {
                 target_level,
             );
         }
-        let selected = event_loop.state.manifest.is_selected();
-        let output_generation = if selected {
-            event_loop
-                .actors
-                .compaction_actor
-                .accepted_output_generation(cf_id, target_level)?
-        } else {
-            Self::validate_output_names(cf_id, target_level, output_ssts)?
-        };
+        let output_generation = event_loop
+            .actors
+            .compaction_actor
+            .accepted_output_generation(cf_id, target_level)?;
         Self::validate_captured_target_span(event_loop, input_ssts, cf_id, target_level)?;
-        let prepared = event_loop.actors.compaction_actor.prepared_outputs_exact(
+        let outputs = event_loop.actors.compaction_actor.prepared_outputs_exact(
             output_ssts,
             cf_id,
             target_level,
-        );
-        #[cfg(test)]
-        let prepared: MidgeResult<Vec<PreparedCompactionOutput>> = prepared.or_else(|error| {
-            if selected {
-                return Err(error);
-            }
-            let outputs = event_loop
-                .actors
-                .compaction_actor
-                .prepare_outputs_from_local_files_for_test(
-                    output_ssts,
-                    cf_id,
-                    target_level,
-                    &event_loop.state.host_sst_dir(),
-                )?;
-            // Legacy phase fixtures prepare local bytes without launching a
-            // worker. Give their accepted synthetic owner an explicit identity.
-            // Real compute and the deadline regressions never use this fallback.
-            event_loop
-                .actors
-                .compaction_actor
-                .prepare_publication_generation_for_test(cf_id, target_level, output_generation)?;
-            Ok(outputs)
-        });
-        let outputs = prepared?;
-        let added = Self::validate_prepared_output_metadata(
-            cf_id,
-            target_level,
-            output_ssts,
-            &outputs,
-            selected,
         )?;
+        let added =
+            Self::validate_prepared_output_metadata(cf_id, target_level, output_ssts, &outputs)?;
         Self::validate_fragment_replacement(event_loop, input_ssts, &added, cf_id, target_level)?;
         if event_loop
             .actors
@@ -1296,52 +871,11 @@ impl CompactionCoordinator {
         Self::validate_repair_replacement_level(event_loop, input_ssts, added, cf_id, target_level)
     }
 
-    fn validate_output_names(
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        target_level: u32,
-        output_ssts: &[String],
-    ) -> Result<u64, cntryl_midge_core::common::MidgeError> {
-        if output_ssts.windows(2).any(|names| names[0] >= names[1]) {
-            return Err(cntryl_midge_core::common::MidgeError::Corruption(
-                "compaction output set must be sorted and uniquely named".to_string(),
-            ));
-        }
-
-        let mut generation = None;
-        for (expected_partition, name) in output_ssts.iter().enumerate() {
-            let (name_cf, name_level, name_generation, name_partition) =
-                cntryl_midge_core::cloud_layout::parse_compaction_file_name(name).ok_or_else(
-                    || {
-                        cntryl_midge_core::common::MidgeError::Corruption(format!(
-                            "compaction output has non-canonical partition name: {name}"
-                        ))
-                    },
-                )?;
-            let expected_partition = u32::try_from(expected_partition).map_err(|_| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
-                    "compaction output count exceeds partition identity capacity".to_string(),
-                )
-            })?;
-            if name_cf != cf_id
-                || name_level != target_level
-                || name_partition != expected_partition
-                || generation.is_some_and(|expected| expected != name_generation)
-            {
-                return Err(cntryl_midge_core::common::MidgeError::Corruption(format!(
-                    "compaction output does not belong to expected cf={cf_id} level={target_level} generation/partition set: {name}"
-                )));
-            }
-            generation.get_or_insert(name_generation);
-        }
-        Ok(generation.unwrap_or_default())
-    }
-
     fn validate_prepared_output_metadata(
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         target_level: u32,
         output_ssts: &[String],
         outputs: &[PreparedCompactionOutput],
-        selected: bool,
     ) -> Result<
         Vec<cntryl_midge_durability::metadata::intent::FileMeta>,
         cntryl_midge_core::common::MidgeError,
@@ -1358,8 +892,7 @@ impl CompactionCoordinator {
                 if output.metadata.name != *name
                     || output.metadata.cf_id != cf_id
                     || output.metadata.level != target_level
-                    || output.local.is_some() != selected
-                    || (!selected && output.metadata.content_crc32c.is_none())
+                    || output.local.is_none()
                     || !output.metadata.key_bounds_complete
                 {
                     return Err(cntryl_midge_core::common::MidgeError::Corruption(format!(
@@ -1597,20 +1130,16 @@ impl CompactionCoordinator {
         completion: CompactionPublishCompletion,
     ) {
         let Some(pending) = event_loop.publication.compaction_publication.get().cloned() else {
-            tracing::warn!(?completion.phase, "ignored stale compaction publication completion");
+            tracing::warn!("ignored stale compaction publication completion");
             return;
         };
         if !pending.accepts(&completion) {
             // A late/duplicate result has no authority over the current job,
             // worker ticket, reservation, publication owner or durable intent.
-            tracing::warn!(?completion.phase, "ignored mismatched compaction publication completion");
+            tracing::warn!("ignored mismatched compaction publication completion");
             return;
         }
-        if !Self::select_publication_compute_owner(
-            event_loop,
-            pending.expected_phase,
-            pending.token.request_id,
-        ) {
+        if !Self::select_publication_compute_owner(event_loop, pending.token.request_id) {
             return;
         }
         let publication = &mut event_loop.publication;
@@ -1628,192 +1157,23 @@ impl CompactionCoordinator {
             Some(_) => {}
         }
         event_loop.actors.compaction_publish_actor.finish_task();
-        if completion.phase == CompactionPublishPhase::SelectedCommitted {
-            Self::finish_selected(event_loop, &pending, completion);
-            return;
-        }
-        if let Err(error) = completion.result {
-            if !Self::retry_failed_phase(event_loop, completion.phase, &error) {
-                Self::finish_failed_publication(event_loop, &error);
-            }
-            return;
-        }
-        if let Some(active) = event_loop.publication.compaction_publication.get_mut() {
-            active.phase_retry = PhaseRetry::default();
-        }
-        if event_loop.authority.fencing.writer_epoch != pending.token.writer_epoch {
-            Self::finish_failed_publication(
-                event_loop,
-                &cntryl_midge_core::common::MidgeError::Fenced(
-                    "compaction publication completed under a stale writer epoch".to_string(),
-                ),
-            );
-            return;
-        }
-        if let Err(error) = event_loop.check_lease_health() {
-            Self::finish_failed_publication(event_loop, &error);
-            return;
-        }
-
-        let result = match completion.phase {
-            CompactionPublishPhase::SelectedCommitted => {
-                unreachable!("handled selected receipt above")
-            }
-            CompactionPublishPhase::OutputDurable => {
-                Self::install_manifest_publication(event_loop, &pending)
-            }
-            CompactionPublishPhase::ManifestPublished => {
-                Self::begin_intent_clear_publication(event_loop, &pending)
-            }
-            CompactionPublishPhase::IntentCleared => {
-                Self::finish_successful_publication(event_loop, &pending);
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            Self::finish_failed_publication(event_loop, &error);
-        }
+        Self::finish_selected(event_loop, &pending, completion);
     }
 
-    fn install_manifest_publication(
+    /// Hand the publication to its worker, or keep it for a later attempt.
+    fn submit_publication(
         event_loop: &mut EventLoop,
-        pending: &PendingCompactionPublication,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if event_loop.state.get_cf(pending.token.cf_id).is_none() {
-            return Err(cntryl_midge_core::common::MidgeError::Fenced(
-                "compaction column family was removed while publication was pending".to_string(),
-            ));
-        }
-        if !pending.superseded_outputs.is_empty() {
-            event_loop.actors.gc_actor.delete_ssts(
-                &mut event_loop.state,
-                &pending.superseded_outputs,
-                event_loop.actors.cloud_coordinator.hybrid_storage.clone(),
-            );
-        }
-        Self::validate_captured_target_span(
-            event_loop,
-            &pending.token.input_ssts,
-            pending.token.cf_id,
-            pending.token.target_level,
-        )?;
-        Self::validate_fragment_replacement(
-            event_loop,
-            &pending.token.input_ssts,
-            &pending.added,
-            pending.token.cf_id,
-            pending.token.target_level,
-        )?;
-        event_loop.check_lease_health()?;
-        if pending.move_sources.is_empty() {
-            event_loop.actors.manifest_actor.compaction_complete(
-                &mut event_loop.state,
-                &pending.token.input_ssts,
-                &pending.added,
-            )?;
-        } else {
-            event_loop.actors.manifest_actor.move_ssts(
-                &mut event_loop.state,
-                &pending.move_sources,
-                pending.token.target_level,
-            )?;
-        }
-        cntryl_midge_core::failpoints::fail_point!(
-            "midge::compaction::inject_failure_after_manifest_batch",
-            |_| Err(cntryl_midge_core::common::MidgeError::Internal(
-                "failpoint: compaction failed after durable manifest batch".to_string()
-            ))
-        );
-        event_loop.check_lease_health()?;
-        if pending.move_sources.is_empty() {
-            event_loop.state.transition_compaction_publication_intent(
-                &pending.token.input_ssts,
-                &pending.token.output_ssts,
-                cntryl_midge_durability::metadata::intent::PublicationPhase::ManifestPublished,
-            )?;
-        } else {
-            event_loop.state.update_sst_move_intent(
-                &pending.move_sources,
-                pending.token.target_level,
-                Some(
-                    cntryl_midge_durability::metadata::intent::PublicationPhase::ManifestPublished,
-                ),
-            )?;
-        }
-        cntryl_midge_core::failpoints::fail_point!(
-            "slice6::after_compaction_update_before_manifest_persist"
-        );
-        event_loop.check_lease_health()?;
-        Self::submit_publication_phase(event_loop, CompactionPublishPhase::ManifestPublished)
-    }
-
-    fn begin_intent_clear_publication(
-        event_loop: &mut EventLoop,
-        pending: &PendingCompactionPublication,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        cntryl_midge_core::failpoints::fail_point!("slice6::after_manifest_persist_before_sst_gc");
-        event_loop.check_lease_health()?;
-        event_loop.publish_snapshot();
-        let output_sizes =
-            Self::resident_output_sizes(event_loop.state.fs.as_ref(), &pending.token.output_ssts)?;
-        event_loop.check_lease_health()?;
-        let reservation = event_loop.actors.compaction_actor.finish_publication(
-            &mut event_loop.state,
-            &pending.token.input_ssts,
-            &pending.token.output_ssts,
-        );
-        // From here the compaction is settled; any later failure only leaves
-        // the cleared intent unmirrored.
-        if let Some(active) = event_loop.publication.compaction_publication.get_mut() {
-            active.expected_phase = CompactionPublishPhase::IntentCleared;
-        }
-        let hybrid_storage = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
-        if let (Some(hybrid), Some(token)) = (&hybrid_storage, reservation) {
-            hybrid.compaction_completed_with_token(token, &output_sizes);
-        }
-        event_loop.check_lease_health()?;
-        if pending.move_sources.is_empty() {
-            event_loop.actors.gc_actor.delete_ssts(
-                &mut event_loop.state,
-                &pending.token.input_ssts,
-                hybrid_storage,
-            );
-        }
-        cntryl_midge_core::failpoints::fail_point!("midge::compaction::after_input_sst_gc");
-        event_loop.check_lease_health()?;
-        if pending.move_sources.is_empty() {
-            event_loop.state.clear_compaction_publication_intent(
-                &pending.token.input_ssts,
-                &pending.token.output_ssts,
-            )?;
-        } else {
-            event_loop.state.update_sst_move_intent(
-                &pending.move_sources,
-                pending.token.target_level,
-                None,
-            )?;
-        }
-        Self::submit_publication_phase(event_loop, CompactionPublishPhase::IntentCleared)
-    }
-
-    /// Hand `phase` to the publisher, or keep it for a later attempt.
-    fn submit_publication_phase(
-        event_loop: &mut EventLoop,
-        phase: CompactionPublishPhase,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        match Self::try_submit_publication_phase(event_loop, phase) {
-            Err(error) if Self::retry_failed_phase(event_loop, phase, &error) => Ok(()),
+        match Self::try_submit_publication(event_loop) {
+            Err(error) if Self::retry_failed_publication(event_loop, &error) => Ok(()),
             result => result,
         }
     }
 
-    fn try_submit_publication_phase(
+    fn try_submit_publication(
         event_loop: &mut EventLoop,
-        phase: CompactionPublishPhase,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        let CaptureAdmission::Ready { cut, deadline } =
-            Self::admit_publication_capture(event_loop, phase)?
-        else {
+        let Some(deadline) = Self::admit_publication_capture(event_loop)? else {
             return Ok(());
         };
         let pending = event_loop
@@ -1825,199 +1185,10 @@ impl CompactionCoordinator {
                     "compaction publication state disappeared before worker submission".to_string(),
                 )
             })?;
-        pending.expected_phase = phase;
         pending.token.attempt = pending.token.attempt.checked_add(1).ok_or_else(|| {
             MidgeError::Fenced("compaction publication attempt number exhausted".into())
         })?;
-        if phase == CompactionPublishPhase::SelectedCommitted {
-            return Self::dispatch_selected(event_loop, deadline);
-        }
-        let checkpoint = (phase == CompactionPublishPhase::ManifestPublished
-            && !event_loop.state.is_memory_mode()
-            && event_loop
-                .state
-                .manifest_store
-                .local_checkpoint_due(event_loop.state.manifest.edit_checkpoint_id))
-        .then(|| {
-            (
-                std::sync::Arc::clone(&event_loop.state.manifest_store),
-                (*event_loop.state.manifest).clone(),
-            )
-        });
-        let task = CompactionPublishTask {
-            metadata_cut: cut,
-            checkpoint,
-            manual_deadline: Some(deadline),
-            token: pending.token.clone(),
-            phase,
-            outputs: if phase == CompactionPublishPhase::OutputDurable {
-                pending.outputs.clone()
-            } else {
-                Vec::new()
-            },
-            fs: std::sync::Arc::clone(&event_loop.state.fs),
-            hybrid_storage: event_loop.actors.cloud_coordinator.hybrid_storage.clone(),
-            cloud_metadata_storage: event_loop
-                .actors
-                .cloud_coordinator
-                .cloud_metadata_storage
-                .clone(),
-            metadata_publication_lock: event_loop.publication.metadata_publication_lock.clone(),
-            lease_validity: event_loop.authority.fencing.lease_validity.clone(),
-            lease_healthy: event_loop.authority.fencing.lease_healthy.clone(),
-            leader_store: event_loop.authority.fencing.leader_store.clone(),
-            leader_holder_id: event_loop.authority.fencing.leader_holder_id.clone(),
-            publication_memory_limit: event_loop.actors.compaction_actor.compaction_memory_limit(),
-            runtime_response_timeout: event_loop.routing.runtime_response_timeout,
-        };
-        let owner = Self::publication_owner(&task.token);
-        let submitted = event_loop.actors.compaction_publish_actor.submit(task);
-        if !event_loop.pipeline.inline_flush_worker {
-            // An admitted immutable cut owns the provider obligation; only
-            // local validation/edit/capture turns need this event-loop gate.
-            event_loop.publication.publication_gate.release(&owner);
-        }
-        submitted
-    }
-
-    fn manifest_authority_switched(
-        event_loop: &EventLoop,
-        input_ssts: &[String],
-        output_ssts: &[String],
-    ) -> bool {
-        input_ssts
-            .iter()
-            .all(|name| !event_loop.state.manifest_has_file(name))
-            && output_ssts
-                .iter()
-                .all(|name| event_loop.state.manifest_has_file(name))
-    }
-
-    fn settle_incomplete_authoritative_publication(
-        event_loop: &mut EventLoop,
-        input_ssts: &[String],
-        output_ssts: &[String],
-        reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
-    ) {
-        event_loop.authority.compaction_fence.degrade();
-        event_loop.publish_snapshot();
-        if event_loop.state.manifest.is_selected() {
-            // Only the ROOT owner can retire these immutable inputs. Bare
-            // names do not identify their generations or prove them unpinned.
-            return;
-        }
-        if let (Some(hybrid), Some(token)) = (
-            &event_loop.actors.cloud_coordinator.hybrid_storage,
-            reservation,
-        ) {
-            match Self::resident_output_sizes(event_loop.state.fs.as_ref(), output_ssts) {
-                Ok(output_sizes) => {
-                    hybrid.compaction_inputs_retained_with_token(token, &output_sizes);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, ?token, "retaining compaction staging allowance because published output residency cannot be measured");
-                    hybrid.retain_failed_compaction(token);
-                }
-            }
-            tracing::warn!(
-                input_count = input_ssts.len(),
-                output_count = output_ssts.len(),
-                "retaining both compaction generations until cloud publication recovers"
-            );
-        } else if event_loop.check_lease_health().is_ok() {
-            // The local manifest batch is the durable authority. With no
-            // remote authority to reconcile, its removed inputs are safe to
-            // submit for local GC even if a later phase/checkpoint write
-            // failed. The intent remains for idempotent restart recovery.
-            event_loop
-                .actors
-                .gc_actor
-                .delete_ssts(&mut event_loop.state, input_ssts, None);
-        } else {
-            event_loop.state.mark_persistence_anomaly();
-            tracing::warn!("retaining compaction inputs after writer authority loss");
-        }
-    }
-
-    fn resident_output_sizes(
-        fs: &dyn cntryl_midge_core::io::Fs,
-        outputs: &[String],
-    ) -> cntryl_midge_core::common::MidgeResult<Vec<u64>> {
-        outputs
-            .iter()
-            .map(|name| {
-                let path = cntryl_midge_table::sst::fs::sst_key(name);
-                match fs.metadata(&path) {
-                    Ok(metadata) if !metadata.is_dir => Ok(metadata.len),
-                    Ok(_) => Err(cntryl_midge_core::common::MidgeError::Internal(format!(
-                        "published compaction output is not a regular file: {}",
-                        path.0
-                    ))),
-                    // A remotely proved output can already have been evicted.
-                    // Other metadata errors cannot establish that disk is free.
-                    Err(cntryl_midge_core::io::FsError::NotFound(_)) => Ok(0),
-                    Err(error) => Err(error.into_midge()),
-                }
-            })
-            .collect()
-    }
-
-    fn finish_successful_publication(
-        event_loop: &mut EventLoop,
-        pending: &PendingCompactionPublication,
-    ) {
-        event_loop.pipeline.compaction_retries.published(
-            pending.token.cf_id,
-            pending.token.target_level,
-            pending.token.request_id,
-        );
-        if pending.move_sources.is_empty() {
-            Self::record_compaction_metrics(event_loop, &pending.token.output_ssts);
-        }
-        Self::record_compaction_latency(event_loop, pending.token.started_at);
-        let output_bytes = pending
-            .added
-            .iter()
-            .try_fold(0_u64, |sum, file| sum.checked_add(file.size_bytes));
-        #[cfg(feature = "otel")]
-        if let Some(span) = &pending.span {
-            let moved = !pending.move_sources.is_empty();
-            span.record("midge.compaction.trivial_move", moved);
-            if let Some(bytes) = if moved { Some(0) } else { output_bytes } {
-                span.record(
-                    "midge.compaction.bytes_written",
-                    cntryl_midge_core::telemetry::spans::number(bytes),
-                );
-            }
-        }
-        if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
-            event_loop
-                .state
-                .metadata_accounting()
-                .compaction_committed(event_loop.state.metadata_medium(), bytes);
-        } else if pending.move_sources.is_empty() {
-            event_loop
-                .state
-                .metadata_accounting()
-                .invalidate_missing_publication_start();
-        }
-        event_loop.evict_published_sst_cache(&pending.token.output_ssts);
-        event_loop.publish_snapshot();
-        event_loop
-            .publication
-            .compaction_publication
-            .finish(&mut event_loop.publication.publication_gate);
-        Self::complete_pending_waits(event_loop, true, None);
-        event_loop.restore_publication_deferred_message();
-        event_loop.schedule_next_flush_worker();
-        event_loop.drain_auto_flush_memtables();
-        event_loop.wake_write_stall_waiters();
-        // Re-run the picker after every completed publication. Deep-level and
-        // ordinary L0 debt must not wait for another flush or a 30s timer.
-        event_loop
-            .pipeline
-            .background_compaction_schedule
-            .mark_due();
+        Self::dispatch_selected(event_loop, deadline)
     }
 
     fn finish_failed_start(
@@ -2041,20 +1212,11 @@ impl CompactionCoordinator {
             // As in `finish_failed_compute`: before ownership is released.
             Self::defer_failed_automatic(event_loop, cf_id, target_level, input_ssts.len(), error);
         }
-        let reservation = event_loop.actors.compaction_actor.finish_publication(
+        event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             input_ssts,
             output_ssts,
         );
-        if let (Some(hybrid), Some(token)) = (
-            &event_loop.actors.cloud_coordinator.hybrid_storage,
-            reservation,
-        ) {
-            event_loop
-                .actors
-                .compaction_actor
-                .settle_failed_compaction_reservation(hybrid.as_ref(), token);
-        }
         let wait_error = error.replay();
         Self::record_publish_failure(event_loop, request_id, error);
         Self::complete_pending_waits(event_loop, false, Some(&wait_error));
@@ -2080,10 +1242,6 @@ impl CompactionCoordinator {
         if let Some(span) = &pending.span {
             cntryl_midge_core::telemetry::spans::record_failure(span, error);
         }
-        if pending.expected_phase == CompactionPublishPhase::IntentCleared {
-            Self::finish_failed_intent_clear(event_loop, error);
-            return;
-        }
         let automatic = !event_loop
             .actors
             .compaction_actor
@@ -2093,46 +1251,18 @@ impl CompactionCoordinator {
         let refused_capture = pending.capture_exceeds_capacity(error);
         if refused_capture {
             Self::discard_selected_scratch(event_loop);
-        } else if !pending.move_sources.is_empty()
-            && (!event_loop.state.manifest.is_selected()
-                || matches!(error, MidgeError::WriteConflict(_)))
+        } else if !pending.move_sources.is_empty() && matches!(error, MidgeError::WriteConflict(_))
         {
             // A selected publication that may have committed has already
             // degraded the fence. A conflict means that the catalog changed
             // under its only writer. Any other failure left it alone.
             event_loop.authority.compaction_fence.degrade();
         }
-        let authoritative = pending.move_sources.is_empty()
-            && Self::manifest_authority_switched(event_loop, input_ssts, output_ssts);
-        let reservation = event_loop.actors.compaction_actor.finish_publication(
+        event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             input_ssts,
             output_ssts,
         );
-        if authoritative {
-            Self::settle_incomplete_authoritative_publication(
-                event_loop,
-                input_ssts,
-                output_ssts,
-                reservation,
-            );
-        } else {
-            if event_loop
-                .state
-                .has_compaction_publication_intent(input_ssts, output_ssts)
-            {
-                event_loop.authority.compaction_fence.degrade();
-            }
-            if let (Some(hybrid), Some(token)) = (
-                &event_loop.actors.cloud_coordinator.hybrid_storage,
-                reservation,
-            ) {
-                event_loop
-                    .actors
-                    .compaction_actor
-                    .settle_failed_compaction_reservation(hybrid.as_ref(), token);
-            }
-        }
         // Nothing above starts a compaction. An unsettled publication has
         // degraded the fence by now, and then no attempt follows.
         if automatic {
@@ -2172,78 +1302,7 @@ impl CompactionCoordinator {
         error: &MidgeError,
     ) {
         event_loop.defer_automatic_compaction(cf_id, target_level, input_count, error);
-        // The flush draining that ends every failure path dispatches the next
-        // cloud maintenance turn. A local database has only the timer.
-        if !event_loop.cloud_maintenance_enabled() {
-            event_loop.check_families_beside_deferred(cf_id);
-        }
-    }
-
-    /// The manifest is published, inputs were handed to GC, and the local
-    /// intent is cleared; only its mirror failed. Everything is settled except
-    /// the remote record, so degrade instead of re-running the failure settle.
-    fn finish_failed_intent_clear(
-        event_loop: &mut EventLoop,
-        error: &cntryl_midge_core::common::MidgeError,
-    ) {
-        Self::record_compaction_failure(event_loop);
-        tracing::error!(
-            ?error,
-            "failed to mirror cleared compaction publication intent"
-        );
-        event_loop.authority.compaction_fence.degrade();
-        event_loop.publish_snapshot();
-        let wait_error =
-            Self::phase_failure_for_caller(CompactionPublishPhase::IntentCleared, error);
-        Self::complete_pending_waits(event_loop, false, Some(&wait_error));
-        event_loop.restore_publication_deferred_message();
-        event_loop.schedule_next_flush_worker();
-        event_loop.drain_auto_flush_memtables();
-        event_loop.wake_write_stall_waiters();
-    }
-
-    /// Focused reservation tests construct an already-published manifest
-    /// directly. Keep their terminal-state helper local-only; production uses
-    /// the worker result state machine above.
-    #[cfg(test)]
-    fn finalize_published_compaction(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        input_ssts: &[String],
-        output_ssts: &[String],
-        reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
-    ) -> bool {
-        event_loop.publish_snapshot();
-        let hybrid_storage = event_loop.actors.cloud_coordinator.hybrid_storage.clone();
-        if let (Some(hybrid), Some(token)) = (&hybrid_storage, reservation) {
-            let output_sizes =
-                match Self::resident_output_sizes(event_loop.state.fs.as_ref(), output_ssts) {
-                    Ok(sizes) => sizes,
-                    Err(error) => {
-                        return Self::record_publish_failure(event_loop, request_id, &error)
-                    }
-                };
-            hybrid.compaction_completed_with_token(token, &output_sizes);
-        }
-        if event_loop.check_lease_health().is_ok() {
-            event_loop.actors.gc_actor.delete_ssts(
-                &mut event_loop.state,
-                input_ssts,
-                hybrid_storage,
-            );
-        } else {
-            event_loop.state.mark_persistence_anomaly();
-        }
-        if let Err(error) = event_loop
-            .state
-            .clear_compaction_publication_intent(input_ssts, output_ssts)
-        {
-            return Self::record_publish_failure(event_loop, request_id, &error);
-        }
-        Self::record_compaction_metrics(event_loop, output_ssts);
-        event_loop.evict_published_sst_cache(output_ssts);
-        event_loop.publish_snapshot();
-        true
+        event_loop.check_families_beside_deferred(cf_id);
     }
 
     /// Record worker start to publication for one compaction. A missing start
@@ -2299,28 +1358,11 @@ impl CompactionCoordinator {
         if active != 0 {
             return;
         }
-        if !event_loop
-            .actors
-            .cloud_coordinator
-            .metadata_mirror
-            .pending_compactions
-            .is_empty()
-        {
-            return;
-        }
-
         if let Some(error) = completion_error {
             Self::fail_pending_compaction_waits(event_loop, error);
             return;
         }
         Self::expire_manual_compaction_waiters(event_loop);
-
-        if event_loop.cloud_maintenance_enabled() {
-            // CompactAll keeps its obligation until a later fair compaction
-            // turn proves that no eligible manual plan remains.
-            Self::complete_idle_compaction_waits(event_loop, false);
-            return;
-        }
 
         let mut emergent_scheduled = false;
         if allow_emergent_followup && Self::has_manual_compaction_waiters(event_loop) {
@@ -2355,7 +1397,6 @@ impl CompactionCoordinator {
                     Ok(CompactionLaunch::Started) => {
                         emergent_scheduled = true;
                     }
-                    Ok(CompactionLaunch::WaitingForMetadata) => return,
                     Ok(CompactionLaunch::Deferred(error)) | Err(error) => {
                         Self::fail_pending_compaction_waits(event_loop, &error);
                         return;
@@ -2369,7 +1410,7 @@ impl CompactionCoordinator {
             .active_compactions
             .load(std::sync::atomic::Ordering::SeqCst);
         if active_now == 0 {
-            Self::complete_idle_compaction_waits(event_loop, true);
+            Self::complete_idle_compaction_waits(event_loop);
         } else if emergent_scheduled {
             let pending = &event_loop.state.pending_compaction_waits;
             tracing::debug!(
@@ -2381,7 +1422,7 @@ impl CompactionCoordinator {
 
     /// Whether a local `compact_all` that left its turn to a deferred message
     /// can go on. Nothing runs for its caller, and no completion would resume
-    /// it. A cloud database continues in its fair maintenance turns instead.
+    /// it.
     ///
     /// A publication releases the compute slot when the manifest is installed,
     /// and the gate while a phase is out with the publisher. Neither shows that
@@ -2389,17 +1430,10 @@ impl CompactionCoordinator {
     pub(super) fn manual_compaction_ready_to_resume(event_loop: &EventLoop) -> bool {
         !event_loop.state.pending_compaction_waits.is_empty()
             && !event_loop.shutdown.shutting_down
-            && !event_loop.cloud_maintenance_enabled()
             && !event_loop.optional_metadata_work_blocked()
             && !event_loop.compaction_compute_owned()
             && !event_loop.publication.compaction_publication.is_active()
             && event_loop.publication.deferred_compaction_result.is_none()
-            && event_loop
-                .actors
-                .cloud_coordinator
-                .metadata_mirror
-                .pending_compactions
-                .is_empty()
     }
 
     /// Start the rest of that work, or answer the callers if none is left.
@@ -2477,17 +1511,9 @@ impl CompactionCoordinator {
             .min()
     }
 
-    pub(super) fn complete_idle_compaction_waits(event_loop: &mut EventLoop, include_manual: bool) {
+    pub(super) fn complete_idle_compaction_waits(event_loop: &mut EventLoop) {
         Self::expire_manual_compaction_waiters(event_loop);
-        if !include_manual
-            || event_loop.compaction_compute_owned()
-            || !event_loop
-                .actors
-                .cloud_coordinator
-                .metadata_mirror
-                .pending_compactions
-                .is_empty()
-        {
+        if event_loop.compaction_compute_owned() {
             return;
         }
         for request_id in std::mem::take(&mut event_loop.state.pending_compaction_waits).into_keys()
@@ -2510,6 +1536,63 @@ impl CompactionCoordinator {
                 error: error.replay(),
             });
         }
+    }
+
+    fn finish_successful_publication(
+        event_loop: &mut EventLoop,
+        pending: &PendingCompactionPublication,
+    ) {
+        event_loop.pipeline.compaction_retries.published(
+            pending.token.cf_id,
+            pending.token.target_level,
+            pending.token.request_id,
+        );
+        if pending.move_sources.is_empty() {
+            Self::record_compaction_metrics(event_loop, &pending.token.output_ssts);
+        }
+        Self::record_compaction_latency(event_loop, pending.token.started_at);
+        let output_bytes = pending
+            .added
+            .iter()
+            .try_fold(0_u64, |sum, file| sum.checked_add(file.size_bytes));
+        #[cfg(feature = "otel")]
+        if let Some(span) = &pending.span {
+            let moved = !pending.move_sources.is_empty();
+            span.record("midge.compaction.trivial_move", moved);
+            if let Some(bytes) = if moved { Some(0) } else { output_bytes } {
+                span.record(
+                    "midge.compaction.bytes_written",
+                    cntryl_midge_core::telemetry::spans::number(bytes),
+                );
+            }
+        }
+        if let Some(bytes) = output_bytes.filter(|_| pending.move_sources.is_empty()) {
+            event_loop
+                .state
+                .metadata_accounting()
+                .compaction_committed(event_loop.state.metadata_medium(), bytes);
+        } else if pending.move_sources.is_empty() {
+            event_loop
+                .state
+                .metadata_accounting()
+                .invalidate_missing_publication_start();
+        }
+        event_loop.publish_snapshot();
+        event_loop
+            .publication
+            .compaction_publication
+            .finish(&mut event_loop.publication.publication_gate);
+        Self::complete_pending_waits(event_loop, true, None);
+        event_loop.restore_publication_deferred_message();
+        event_loop.schedule_next_flush_worker();
+        event_loop.drain_auto_flush_memtables();
+        event_loop.wake_write_stall_waiters();
+        // Re-run the picker after every completed publication. Deep-level and
+        // ordinary L0 debt must not wait for another flush or a 30s timer.
+        event_loop
+            .pipeline
+            .background_compaction_schedule
+            .mark_due();
     }
 
     fn record_compaction_failure(event_loop: &mut EventLoop) {

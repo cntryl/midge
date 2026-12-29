@@ -62,8 +62,7 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     fixture.persist()?;
     let held = HeldPublication::new();
     let memory = ResourceBudget::new(1024 * 1024);
-    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
-    *lock = lock.with_phase_memory(memory.clone());
+    fixture.event_loop.publication.capture_memory = memory.clone();
     let workspace = memory.reserve(memory.limit(), "held publication workspace")?;
     let first_plan = fixture.plan(&first, 1, 2);
     fixture.event_loop.launch_compaction(first_plan)?;
@@ -113,8 +112,20 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
         .actors
         .compaction_actor
         .has_ready_compute());
-    assert!(fixture.event_loop.state.manifest_has_file(&first));
-    assert!(fixture.event_loop.state.manifest_has_file(&second));
+    assert!(fixture
+        .event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .any(|file| file.name == *&first));
+    assert!(fixture
+        .event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .any(|file| file.name == *&second));
     fixture.assert_rows(&[(b"a", b"first"), (b"z", b"second")])?;
     drop(workspace);
     wait_for_publication(&mut fixture, &held);

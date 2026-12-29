@@ -101,7 +101,7 @@ impl EventLoop {
                     Severity::Fenced | Severity::OutcomeUnknown | Severity::Fatal
                 )
             {
-                self.state.fence_metadata_until_reloaded();
+                self.state.fence_metadata_until_reopen();
                 self.authority.fencing.ddl_authority_ambiguous = true;
                 self.fence_wal_transition(&error, None);
             }

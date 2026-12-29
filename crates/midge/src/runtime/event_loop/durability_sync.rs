@@ -108,16 +108,11 @@ impl EventLoop {
             return None;
         }
         self.actors.wal_actor.open_tail().last_seq.or_else(|| {
-            if self.state.wal.cloud_owner().is_some() {
-                return self
-                    .state
-                    .wal
-                    .selected
-                    .filter(|_| self.state.wal.pending_writes == 0)
-                    .map(|prefix| prefix.through);
-            }
-            let open = self.state.wal.history.ledger().open_member().open;
-            (self.state.wal.pending_writes == 0).then_some(open.prev.last_seq)
+            self.state
+                .wal
+                .selected
+                .filter(|_| self.state.wal.pending_writes == 0)
+                .map(|prefix| prefix.through)
         })
     }
 
@@ -473,17 +468,6 @@ impl EventLoop {
 
         // Always sync to establish the durability barrier, even when there are
         // no pending writes or waiters.
-        self.sync_wal_generation(CompletionSource::SealedGeneration)
-    }
-
-    /// Make all records already appended to the local WAL durable before a
-    /// flush-triggered rotation can expose sealed segments to pruning.
-    pub(super) fn sync_local_wal_before_prune_rotation(
-        &mut self,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if self.actors.wal_actor.is_cloud_async() {
-            return Ok(());
-        }
         self.sync_wal_generation(CompletionSource::SealedGeneration)
     }
 }
@@ -1244,12 +1228,15 @@ mod tests {
     #[test]
     fn should_report_recovery_required_when_cloud_wal_generation_drifts() {
         // Arrange: a local bookkeeping drift, not a lost lease (#537).
-        let mut event_loop = super::super::tests::create_test_cloud_event_loop(
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )
-        .expect("create cloud event loop");
-        crate::runtime::wal_history::fixture::rotate(&mut event_loop.state.wal.history)
-            .expect("rotate the ledger behind the coordinator");
+        let mut event_loop =
+            super::super::tests::create_test_cloud_event_loop().expect("create cloud event loop");
+        event_loop
+            .state
+            .wal
+            .selected
+            .as_mut()
+            .expect("cloud WAL prefix")
+            .segment_id += 1;
 
         // Act
         let drift = event_loop

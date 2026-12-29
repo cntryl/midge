@@ -162,11 +162,7 @@ fn assert_rejected_spill_recovers(event_loop: EventLoop) -> MidgeResult<()> {
     assert_eq!(snapshot.get(b"m", 7)?, Some(b"value".to_vec()));
     assert_eq!(snapshot.get(b"n", 7)?, None);
     drop(event_loop);
-    let recovered = crate::runtime::state::RuntimeState::try_new(
-        path,
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = crate::runtime::state::RuntimeState::try_new(path, false)?;
     assert_eq!(recovered.applied_sequence, 7);
     let family = recovered.get_cf(0).unwrap();
     let snapshot = ReadSnapshot::new(

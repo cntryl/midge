@@ -4,44 +4,11 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_table::sst::traits::{DynSstWriter, SstReaderExt};
 use std::path::Path;
 
-/// A move must never ask for an SST reader or writer. Other filesystem work
-/// still uses the real database so journal/intent durability is exercised.
-struct NoRewriteFactory(Arc<dyn cntryl_midge_core::io::Fs>);
-impl cntryl_midge_table::sst::SstFactory for NoRewriteFactory {
-    fn output_fs(&self) -> Arc<dyn cntryl_midge_core::io::Fs> {
-        Arc::clone(&self.0)
-    }
-    fn compaction_scratch_cleanup_verified(&self) -> bool {
-        true
-    }
-    fn create(&self) -> MidgeResult<Box<dyn DynSstWriter>> {
-        panic!("move created SST writer")
-    }
-    fn create_for_compaction(&self, _: ResourceBudget) -> MidgeResult<Box<dyn DynSstWriter>> {
-        panic!("move created SST writer")
-    }
-    fn open(&self, _: &Path) -> MidgeResult<Box<dyn SstReaderExt>> {
-        panic!("move opened SST reader")
-    }
-    fn open_for_compaction(
-        &self,
-        _: &Path,
-        _: ResourceBudget,
-    ) -> MidgeResult<Box<dyn SstReaderExt>> {
-        panic!("move opened SST reader")
-    }
-}
-
 fn move_fixture() -> MidgeResult<(ConcurrentFixture, String)> {
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
     let name = fixture.file(0, 1, b"key", b"value", 2)?;
     fixture.persist()?;
-    let factory = Arc::new(NoRewriteFactory(cntryl_midge_core::io::subdirectory(
-        Arc::clone(&fixture.event_loop.state.fs),
-        "sst",
-    )));
     let mut actor = crate::runtime::actors::CompactionActor::new_with_config(
-        factory,
         crate::compaction::LeveledCompactionConfig::default(),
     );
     actor.set_execution_limits(64 * 1024, 16 * 1024 * 1024);
@@ -119,13 +86,16 @@ fn should_promote_existing_l0_identity_without_reading_or_writing_sst_bytes() ->
         .launch_compaction(fixture.plan(&name, 0, 1))?;
     fixture.drain();
     // Assert: the original level-zero object name is now logically level one.
-    // The refusing factory proves no compaction reader/writer was constructed.
     assert_eq!(current_level(&fixture, &name), 1);
     assert_eq!(
         std::fs::read(fixture.directory.path().join(&name))?,
         original
     );
     assert_eq!(durable_level(&fixture, &name)?, 1);
+    assert_eq!(
+        fixture.sst_files()?,
+        std::collections::BTreeSet::from([name])
+    );
     fixture.assert_rows(&[(b"key", b"value")])?;
     fixture.restart(&[(b"key", b"value")])?;
     scenario.teardown();
@@ -139,12 +109,7 @@ fn should_preserve_range_tombstone_visibility_after_identity_move() -> MidgeResu
     // Arrange
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
     let name = range_tombstone_file(&mut fixture)?;
-    let factory = Arc::new(NoRewriteFactory(cntryl_midge_core::io::subdirectory(
-        Arc::clone(&fixture.event_loop.state.fs),
-        "sst",
-    )));
     let mut actor = crate::runtime::actors::CompactionActor::new_with_config(
-        factory,
         crate::compaction::LeveledCompactionConfig::default(),
     );
     actor.set_execution_limits(64 * 1024, 16 * 1024 * 1024);
@@ -207,7 +172,7 @@ fn should_retain_live_identity_when_logical_move_is_canceled_before_publication(
             .event_loop
             .actors
             .compaction_actor
-            .cancel_and_join_worker(&mut fixture.event_loop.state, None);
+            .cancel_and_join_worker(&mut fixture.event_loop.state);
 
         // Assert: the canceled logical edit leaves its exact live SST intact.
         assert_eq!(current_level(&fixture, &name), 0);

@@ -436,7 +436,6 @@ impl Transaction {
     /// Create a new transaction with the given ID and mode.
     pub(crate) fn new(init: TransactionInit) -> Self {
         let runtime_handle = init.runtime_handle;
-        let storage_budget = runtime_handle.storage_budget.clone();
         Self {
             runtime_handle,
             coordinator: init.coordinator,
@@ -448,8 +447,7 @@ impl Transaction {
                 &init.root,
                 init.memory_mode,
                 init.id,
-            )
-            .with_storage_budget(storage_budget),
+            ),
             assertions: Vec::new(),
             assertion_charge: None,
             memory_pool: init.transaction_memory_pool,

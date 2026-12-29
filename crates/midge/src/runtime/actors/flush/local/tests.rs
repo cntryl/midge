@@ -31,8 +31,7 @@ fn should_retain_the_selected_cut_when_the_flush_worker_has_no_build_memory() ->
     let memtable = Arc::new(SkipListMemtable::new());
     memtable.put_with_seq(b"key".to_vec(), b"unlogged".to_vec(), 1, None)?;
     let (tx, rx) = crossbeam::channel::bounded(1);
-    let mut actor =
-        FlushActor::new_with_memory_limit(&fs, false, &CompressionPolicy::None, &tx, 1)?;
+    let mut actor = FlushActor::new_with_memory_limit(&fs, false, &tx, 1)?;
 
     // Act
     actor.submit_local_build(super::LocalBuildTask {
@@ -42,6 +41,7 @@ fn should_retain_the_selected_cut_when_the_flush_worker_has_no_build_memory() ->
         installed,
         page_bytes: 4096,
         compression: CompressionPolicy::None,
+        limiter: None,
     })?;
     let completion = rx.recv_timeout(TIMEOUT).unwrap();
     assert!(actor.take_completion(&completion));
@@ -81,7 +81,7 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
     let memtable = Arc::new(SkipListMemtable::new());
     memtable.put_with_seq(b"key".to_vec(), b"unlogged".to_vec(), 1, None)?;
     let (tx, rx) = crossbeam::channel::bounded(1);
-    let mut actor = FlushActor::new(&fs, false, &CompressionPolicy::None, &tx)?;
+    let mut actor = FlushActor::new(&fs, false, &tx)?;
     let fault = device.inject(Fault {
         op: FaultOp::Rename,
         path: "ROOT.tmp".into(),
@@ -98,6 +98,7 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
         installed: installed.clone(),
         page_bytes: 4096,
         compression: CompressionPolicy::None,
+        limiter: None,
     })?;
     let build = rx.recv_timeout(TIMEOUT).unwrap();
     assert!(actor.take_completion(&build));

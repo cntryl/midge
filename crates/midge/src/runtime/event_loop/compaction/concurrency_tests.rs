@@ -4,7 +4,6 @@ use crate::runtime::{ResponseRouter, RuntimeConfig, RuntimeMsg, RuntimeState};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::local::{CatalogEdit, CatalogOutcome, TableFactory};
 use cntryl_midge_table::memtable::SkipListMemtable;
-use cntryl_midge_table::sst::FsSstFactoryIo;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 mod capture_queue_tests;
@@ -12,17 +11,17 @@ mod moves_tests;
 mod publication_queue_tests;
 
 /// Only ends a test that hangs. A slow machine does not reach it.
-const HANG_LIMIT: Duration = Duration::from_mins(2);
+pub(super) const HANG_LIMIT: Duration = Duration::from_mins(2);
 
-struct ConcurrentFixture {
-    event_loop: EventLoop,
-    workers: crossbeam::channel::Receiver<RuntimeMsg>,
+pub(super) struct ConcurrentFixture {
+    pub(super) event_loop: EventLoop,
+    pub(super) workers: crossbeam::channel::Receiver<RuntimeMsg>,
     requests: crossbeam::channel::Receiver<RuntimeMsg>,
     directory: tempfile::TempDir,
 }
 
 impl ConcurrentFixture {
-    fn new(memory: usize, debt: bool) -> MidgeResult<Self> {
+    pub(super) fn new(memory: usize, debt: bool) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
         let fs = cntryl_midge_core::io::real::test_root(directory.path());
         let state = RuntimeState::try_from(crate::runtime::state::LocalStartup {
@@ -48,21 +47,17 @@ impl ConcurrentFixture {
             config,
             crate::runtime::event_loop::FlushWorkerMode::Background(completed),
         )?;
-        let factory = Arc::new(FsSstFactoryIo::new(
-            cntryl_midge_core::io::subdirectory(Arc::clone(&event_loop.state.fs), "sst"),
-            64 * 1024,
-        ));
         let mut config = crate::compaction::LeveledCompactionConfig::default();
         if debt {
             config.l1_target_size = 1;
             config.level_multiplier = 1;
         }
-        let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
+        let mut actor = crate::runtime::actors::CompactionActor::new_with_config(config);
         // These fixtures exercise physical compute rather than a legal
         // metadata-only move of their tiny disjoint immutable sources.
         actor.set_execution_limits(128, memory);
         actor.configure_concurrency(2)?;
-        actor.configure_work_target(None);
+        actor.configure_work_target();
         event_loop.actors.compaction_actor = actor;
         Ok(Self {
             event_loop,
@@ -72,7 +67,7 @@ impl ConcurrentFixture {
         })
     }
 
-    fn file(
+    pub(super) fn file(
         &mut self,
         level: u32,
         _generation: u64,
@@ -85,7 +80,7 @@ impl ConcurrentFixture {
         self.flush_table(level, source, sequence)
     }
 
-    fn flush_table(
+    pub(super) fn flush_table(
         &mut self,
         level: u32,
         source: Arc<SkipListMemtable>,
@@ -126,7 +121,7 @@ impl ConcurrentFixture {
         Ok(table.name())
     }
 
-    fn persist(&mut self) -> MidgeResult<()> {
+    pub(super) fn persist(&mut self) -> MidgeResult<()> {
         assert_eq!(
             self.event_loop
                 .state
@@ -156,7 +151,7 @@ impl ConcurrentFixture {
         plan
     }
 
-    fn assert_rows(&mut self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
+    pub(super) fn assert_rows(&mut self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
         let snapshot = self
             .event_loop
             .create_read_snapshot(0)
@@ -208,7 +203,7 @@ impl ConcurrentFixture {
         }
     }
 
-    fn drain(&mut self) {
+    pub(super) fn drain(&mut self) {
         let deadline = Instant::now() + HANG_LIMIT;
         while self.event_loop.actors.compaction_actor.active_count() > 0
             || self
@@ -226,7 +221,7 @@ impl ConcurrentFixture {
         }
     }
 
-    fn restart(self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
+    pub(super) fn restart(self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
         let Self {
             event_loop,
             directory,
@@ -268,16 +263,12 @@ impl ConcurrentFixture {
 
 fn cursor_fixture() -> MidgeResult<ConcurrentFixture> {
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
-    let factory = Arc::new(FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(Arc::clone(&fixture.event_loop.state.fs), "sst"),
-        64 * 1024,
-    ));
     let config = crate::compaction::LeveledCompactionConfig {
         l1_target_size: 1,
         level_multiplier: 1_000_000,
         ..Default::default()
     };
-    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
+    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(config);
     actor.set_execution_limits(128, 16 * 1024 * 1024);
     actor.configure_concurrency(2)?;
     fixture.event_loop.actors.compaction_actor = actor;
@@ -388,15 +379,11 @@ fn should_keep_compaction_retryable_when_cursor_admission_exceeds_memory_budget(
     // Arrange: the file is real and eligible, but the cursor cannot be charged.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut fixture = ConcurrentFixture::new(64, false)?;
-    let factory = Arc::new(FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(Arc::clone(&fixture.event_loop.state.fs), "sst"),
-        64 * 1024,
-    ));
     let config = crate::compaction::LeveledCompactionConfig {
         l1_target_size: 1,
         ..Default::default()
     };
-    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
+    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(config);
     actor.set_execution_limits(128, 64);
     fixture.event_loop.actors.compaction_actor = actor;
     let source = fixture.file(1, 1, b"a", b"value", 1)?;
@@ -629,8 +616,7 @@ fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_ga
     let event_loop = &mut fixture.event_loop;
     event_loop.routing.runtime_response_timeout = HANG_LIMIT;
     let memory = ResourceBudget::new(1024 * 1024);
-    let lock = &mut event_loop.publication.metadata_publication_lock;
-    *lock = lock.with_phase_memory(memory.clone());
+    event_loop.publication.capture_memory = memory.clone();
     let held = memory.reserve(memory.limit(), "held publication workspace")?;
     let request_id = 91_714;
     let response =
@@ -642,10 +628,6 @@ fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_ga
     capture_queue_tests::wait_for_capture_retry(&mut fixture);
     let event_loop = &mut fixture.event_loop;
     let pending = event_loop.publication.compaction_publication.get().unwrap();
-    assert_eq!(
-        pending.expected_phase,
-        CompactionPublishPhase::SelectedCommitted
-    );
     assert!(!pending.outputs.is_empty());
     assert!(!event_loop.publication.publication_gate.is_active());
 
@@ -858,15 +840,6 @@ fn should_recover_published_disjoint_jobs_when_both_compute_workers_are_held() -
             .state
             .active_compactions
             .load(Ordering::Acquire),
-        2
-    );
-    assert_eq!(
-        fixture
-            .event_loop
-            .actors
-            .compaction_actor
-            .protected_output_generations()
-            .len(),
         2
     );
     held.release.send(()).unwrap();

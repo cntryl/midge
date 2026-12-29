@@ -1,8 +1,8 @@
 //! A candidate owns its immutable name before the first write. Creation is
 //! lazy so a remove-only compaction never leaves an empty file.
 use super::{
-    invalid, CompressionPolicy, Fs, FsError, FsPath, MidgeError, MidgeResult, Path, ResourceBudget,
-    TableId,
+    invalid, BackgroundWriteLimiter, CompressionPolicy, Fs, FsError, FsPath, MidgeError,
+    MidgeResult, Path, ResourceBudget, TableId,
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::io::{stream::FileWriter, Durability};
@@ -19,6 +19,7 @@ struct Sink {
     fs: Arc<dyn Fs>,
     name: String,
     file: Option<FileWriter>,
+    limiter: Option<Arc<BackgroundWriteLimiter>>,
     _buffer: ResourceReservation,
 }
 
@@ -28,6 +29,9 @@ impl Write for Sink {
             let file = super::super::new_file(self.fs.as_ref(), &FsPath::new(&self.name))
                 .map_err(io::Error::other)?;
             self.file = Some(FileWriter::new(file));
+        }
+        if let Some(limiter) = &self.limiter {
+            limiter.acquire(bytes.len()).map_err(io::Error::other)?;
         }
         self.file.as_mut().expect("opened output").write(bytes)
     }
@@ -93,6 +97,7 @@ pub(super) fn create(
     id: TableId,
     page_bytes: usize,
     compression: CompressionPolicy,
+    limiter: Option<Arc<BackgroundWriteLimiter>>,
     budget: ResourceBudget,
 ) -> MidgeResult<Box<dyn DynSstWriter>> {
     let name = id.name();
@@ -100,6 +105,7 @@ pub(super) fn create(
         name: name.clone(),
         fs,
         file: None,
+        limiter,
         _buffer: budget.reserve(2 * 64 * 1024, "V6 output file buffers")?,
     };
     let range_charge = budget.reserve(0, "V6 output ranges")?;

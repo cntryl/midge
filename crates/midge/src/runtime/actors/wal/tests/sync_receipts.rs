@@ -7,6 +7,9 @@ struct AppendAfterSyncWriter {
 }
 
 impl WalWriter for AppendAfterSyncWriter {
+    fn selected_prefix(&self) -> Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix> {
+        self.inner.selected_prefix()
+    }
     fn set_write_authority(
         &self,
         authority: Option<cntryl_midge_durability::wal::traits::WriteAuthority>,
@@ -96,18 +99,13 @@ fn should_record_only_captured_sync_prefix_when_later_frame_arrives_before_recei
         .expect("sequenced later unit")
         .encode_record()?;
     let expected_floor = actor.writer().expect("writer").current_pos();
-    let WalIoState::Open { fs, writer } = std::mem::replace(&mut actor.io, WalIoState::Memory)
-    else {
-        panic!("open actor");
-    };
-    actor.io = WalIoState::Open {
-        fs,
-        writer: Box::new(AppendAfterSyncWriter {
-            inner: writer,
+    wrap_writer(&mut actor, |inner| {
+        Box::new(AppendAfterSyncWriter {
+            inner,
             next: later_record,
             appended: std::sync::atomic::AtomicBool::new(false),
-        }),
-    };
+        })
+    });
     let ticket = WalSyncTicket::for_test(7);
 
     // Act: the double performs a real later append after the physical sync,
@@ -119,7 +117,7 @@ fn should_record_only_captured_sync_prefix_when_later_frame_arrives_before_recei
 
     // Assert
     assert_eq!(
-        state.wal.history.ledger().open_member().durable_bytes,
+        state.wal.selected.map(|prefix| prefix.end_offset),
         Some(expected_floor)
     );
     assert_eq!(state.wal.frontiers.last_synced(), first_sequence);
@@ -135,11 +133,7 @@ fn should_record_only_captured_sync_prefix_when_later_frame_arrives_before_recei
                 .join(cntryl_midge_durability::wal::segment_file_name(segment)),
         )?
         .set_len(expected_floor)?;
-    let recovered = RuntimeState::try_new(
-        directory.path(),
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = RuntimeState::try_new(directory.path(), false)?;
     let table = &recovered.get_cf(0).expect("default family").memtable;
     assert_eq!(table.get(b"synced")?, Some(b"first".to_vec()));
     assert_eq!(table.get(b"not-synced")?, None);

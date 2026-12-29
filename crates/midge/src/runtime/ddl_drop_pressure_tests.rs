@@ -3,7 +3,7 @@ use super::*;
 fn pressured_state() -> (RuntimeState, ManifestEdit, usize) {
     let mut state = RuntimeState::new(std::path::PathBuf::from("unused-memory-path"), true);
     let create = create_edit(&state, "pressure").expect("create family edit");
-    apply_local_edit(&mut state, &create).expect("apply family creation");
+    apply_in_memory(&mut state, &create).expect("apply family creation");
     let ManifestEdit::CreateColumnFamily { id, .. } = create else {
         unreachable!("create edit must create a family");
     };
@@ -21,19 +21,6 @@ fn pressured_state() -> (RuntimeState, ManifestEdit, usize) {
     state.recompute_total_memtable_bytes();
     let drop = drop_edit(&state, id, true).expect("prepare discard");
     (state, drop, retained_bytes)
-}
-
-#[test]
-fn should_keep_other_family_memory_charged_when_local_drop_is_reapplied() {
-    // Arrange
-    let (mut state, drop, retained_bytes) = pressured_state();
-
-    // Act
-    apply_local_edit(&mut state, &drop).expect("apply local drop");
-    apply_local_edit(&mut state, &drop).expect("reapply local drop");
-
-    // Assert
-    assert_eq!(state.total_memtable_bytes, retained_bytes);
 }
 
 #[test]

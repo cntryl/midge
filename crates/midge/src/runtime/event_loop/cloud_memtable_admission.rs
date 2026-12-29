@@ -171,12 +171,9 @@ impl EventLoop {
                     }
                 };
                 std::iter::once(active).chain(
-                    cf.immutable_flushes
-                        .iter()
-                        .filter(|flush| flush.built.is_none())
-                        .map(|flush| {
-                            flush_staging_bytes(flush.memtable.encoded_size_upper_bound())
-                        }),
+                    cf.immutable_flushes.iter().map(|flush| {
+                        flush_staging_bytes(flush.memtable.encoded_size_upper_bound())
+                    }),
                 )
             })
             .max()
@@ -259,20 +256,11 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn fixture() -> MidgeResult<(
-        tempfile::TempDir,
-        EventLoop,
-        Arc<cntryl_midge_storage::HybridStorage>,
-    )> {
+    fn fixture() -> MidgeResult<(tempfile::TempDir, EventLoop)> {
         let directory = tempfile::tempdir()?;
-        let setup = cntryl_midge_storage::simulated::host_simulated_cloud(
-            directory.path(),
-            Some(256 * 1024),
-        )?;
-        setup.hybrid_storage.enable_ephemeral_sst_cache(256 * 1024);
         let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
         let config = crate::runtime::RuntimeConfig {
-            hybrid_storage: Some(Arc::clone(&setup.hybrid_storage)),
+            local_storage: Some(cntryl_midge_storage::LocalStorageBudget::new(256 * 1024, 0)),
             ..crate::runtime::RuntimeConfig::default()
         };
         let event_loop = EventLoop::new(
@@ -282,7 +270,7 @@ mod tests {
             config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
-        Ok((directory, event_loop, setup.hybrid_storage))
+        Ok((directory, event_loop))
     }
 
     #[test]
@@ -297,7 +285,7 @@ mod tests {
             {
                 // Arrange: the first family fits. The queued follower either
                 // cannot fit alone or cannot freeze its already full family.
-                let (_directory, mut event_loop, _hybrid) = fixture()?;
+                let (_directory, mut event_loop) = fixture()?;
                 let other = event_loop.state.create_cf("follower".into())?;
                 if stalled {
                     event_loop.state.limits.max_immutable_memtables = 1;
@@ -397,7 +385,7 @@ mod tests {
         ] {
             // Arrange: small transactions fit together; larger ones fit alone
             // but exceed the conservative staging window when combined.
-            let (_directory, mut event_loop, _hybrid) = fixture()?;
+            let (_directory, mut event_loop) = fixture()?;
             let put = |key: &'static [u8]| TransactionOp::Put {
                 cf_id: 0,
                 key: bytes::Bytes::from_static(key),
@@ -469,7 +457,7 @@ mod tests {
         for policy in [DurabilityPolicy::Strict, DurabilityPolicy::Batched] {
             // Arrange: the seeded memtable plus both members exceed the window,
             // but the members alone fit, so only the follower's admission freezes.
-            let (_directory, mut event_loop, _hybrid) = fixture()?;
+            let (_directory, mut event_loop) = fixture()?;
             event_loop.state.get_cf(0).unwrap().memtable.put_with_seq(
                 b"seed".to_vec(),
                 vec![1; 12 * 1024],
@@ -559,7 +547,7 @@ mod tests {
 
         // Arrange: an empty-range delete stages a commit sequence but adds no
         // growth; the follower alone fits the window but not beside the seed.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.get_cf(0).unwrap().memtable.put_with_seq(
             b"seed".to_vec(),
             vec![1; 20 * 1024],
@@ -627,7 +615,7 @@ mod tests {
     fn should_not_freeze_for_staging_pressure_held_by_partly_applied_family() -> MidgeResult<()> {
         // Arrange: a family holding a partly applied unit cannot freeze until
         // restart, so its memtable never needs flush staging before then.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let cf = event_loop.state.get_cf_mut(0).unwrap();
         cf.memtable
             .put_with_seq(b"partial".to_vec(), vec![1; 80 * 1024], 1, None)?;
@@ -647,7 +635,7 @@ mod tests {
     ) -> MidgeResult<()> {
         // Arrange: the exemption covers only the marked family; an unmarked
         // family over half the staging window still freezes.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let other = event_loop.state.create_cf("other".into())?;
         let cf = event_loop.state.get_cf_mut(0).unwrap();
         cf.memtable
@@ -684,7 +672,9 @@ mod tests {
     #[test]
     fn should_preserve_flush_capacity_before_admitting_cloud_transaction_wal() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
+        let storage = event_loop.actors.wal_actor.storage_budget().cloned();
+        let storage = storage.expect("local budget");
         let ops = [TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"key"),
@@ -694,20 +684,20 @@ mod tests {
         }];
         // Act
         event_loop.prepare_cloud_transaction_memtables(&ops)?;
-        let append = hybrid.admit_local_wal_bytes(256 * 1024 - 1);
+        let append = storage.admit_local_scratch_bytes(256 * 1024 - 1);
         // Assert
         assert!(
             matches!(append, Err(MidgeError::NoSpace(_))),
             "WAL must not consume the last flush staging bytes"
         );
-        assert!(hybrid.budget_snapshot().total_committed_bytes > 0);
+        assert!(storage.budget_snapshot().total_committed_bytes > 0);
         Ok(())
     }
 
     #[test]
     fn should_count_only_rejected_cloud_transactions_when_pressure_clears() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.limits.max_immutable_memtables = 1;
         let cf = event_loop.state.get_cf(0).unwrap();
         cf.memtable
@@ -816,7 +806,7 @@ mod tests {
     fn should_freeze_small_cloud_families_when_combined_staging_pressure_is_high() -> MidgeResult<()>
     {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let window = event_loop
             .cloud_flush_staging_window()
             .expect("cloud window");
@@ -841,7 +831,7 @@ mod tests {
     fn should_report_near_limit_freeze_error_when_flush_identity_space_is_exhausted(
     ) -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.next_flush_id = u64::MAX;
         event_loop
             .state
@@ -866,7 +856,7 @@ mod tests {
     #[test]
     fn should_preserve_active_memtable_when_flush_identity_space_is_exhausted() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.next_flush_id = u64::MAX;
         let cf = event_loop.state.get_cf(0).expect("family");
         cf.memtable

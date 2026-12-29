@@ -5,7 +5,10 @@ use super::{
     Arc, CompressionPolicy, MidgeError, MidgeResult, OperationDeadline, PreparedCompactionOutput,
     RuntimeState, SstFactory,
 };
-use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::Fs};
+use cntryl_midge_core::{
+    common::{resource_budget::ResourceBudget, write_rate::BackgroundWriteLimiter},
+    io::Fs,
+};
 use cntryl_midge_durability::{
     metadata::intent::FileMeta,
     selection::{
@@ -31,6 +34,7 @@ enum Inputs {
 pub(super) struct Compute {
     inputs: Inputs,
     compression: CompressionPolicy,
+    limiter: Option<Arc<BackgroundWriteLimiter>>,
     pub(super) scratch: Option<Arc<CloudStaging>>,
 }
 
@@ -140,16 +144,7 @@ impl Compute {
     pub(super) fn capture(
         state: &RuntimeState,
         compression: &CompressionPolicy,
-        hybrid: bool,
-    ) -> MidgeResult<Option<Self>> {
-        if !state.manifest.is_selected() {
-            return Ok(None);
-        }
-        if hybrid {
-            return Err(MidgeError::Fenced(
-                "mixed compaction storage authorities".into(),
-            ));
-        }
+    ) -> MidgeResult<Self> {
         let mut scratch = None;
         let inputs = if let Some(owner) = state.wal.cloud_owner() {
             let installed = state.cloud_selection()?;
@@ -179,11 +174,12 @@ impl Compute {
             }
             Inputs::Local(Arc::clone(installed))
         };
-        Ok(Some(Self {
+        Ok(Self {
             inputs,
             compression: compression.clone(),
+            limiter: state.write_pressure.admission.limiter(),
             scratch,
-        }))
+        })
     }
 
     pub(super) fn factory(
@@ -217,6 +213,7 @@ impl Compute {
                 None => factory,
             }),
         }
+        .map(|factory| factory.with_write_limiter(self.limiter.clone()))
     }
 }
 
@@ -245,7 +242,6 @@ pub(super) fn verify(
             key_bounds_complete: true,
             earliest_expiration_millis: bounds.earliest_expiry,
         },
-        proof: None,
         local: Some(table),
     })
 }
@@ -268,7 +264,7 @@ impl PreparedCompactionOutput {
     ) {
         for (name, output) in outputs {
             let Some(table) = &output.local else { return };
-            if deadline.is_expired() || output.proof.is_some() || table.id().name() != *name {
+            if deadline.is_expired() || table.id().name() != *name {
                 return;
             }
             if output

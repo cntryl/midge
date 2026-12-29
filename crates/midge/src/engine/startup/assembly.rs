@@ -167,7 +167,6 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             opts,
             &startup_lease,
             opts.cloud_runtime_policy(),
-            &memory,
             scope,
         );
         let recovered = RuntimeRecoveryMaterialization {
@@ -210,11 +209,6 @@ impl StartedRuntime {
             memory.account_recovered_tables(&recovered.state)?;
         }
         recovered.state.memory = Some(memory.clone());
-        if let Some(storage) = &recovered.runtime_config.hybrid_storage {
-            storage.finish_startup_maintenance_memory(memory.compaction.clone());
-            let lock = &mut recovered.runtime_config.metadata_publication_lock;
-            *lock = lock.with_phase_memory(memory.compaction.clone());
-        }
         #[cfg(feature = "internal-testing")]
         let metadata_accounting = recovered.state.checkpoint_metrics();
         let (runtime, runtime_handle, admission) = if let Some(scope) = scope {
@@ -424,7 +418,6 @@ impl EngineStartup {
             opts,
             &lease,
             opts.cloud_runtime_policy(),
-            &memory,
             scope,
         );
         RecoveredEngine {

@@ -2103,11 +2103,6 @@ fn record_admission_diagnostics(
         ("l0", before.hint_l0_total, after.hint_l0_total),
         ("memory", before.hint_memory_total, after.hint_memory_total),
         (
-            "cloud_pending",
-            before.hint_cloud_pending_total,
-            after.hint_cloud_pending_total,
-        ),
-        (
             "upload_stalled",
             before.hint_upload_stalled_total,
             after.hint_upload_stalled_total,

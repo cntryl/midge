@@ -10,7 +10,9 @@ use crate::selection::{
     table::{FrozenFlush, TableId, VerifiedTable},
 };
 use cntryl_midge_core::codec::CompressionPolicy;
-use cntryl_midge_core::common::{resource_budget::ResourceBudget, OperationDeadline};
+use cntryl_midge_core::common::{
+    resource_budget::ResourceBudget, write_rate::BackgroundWriteLimiter, OperationDeadline,
+};
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
 use cntryl_midge_table::sst::v6::Reader;
@@ -32,6 +34,7 @@ pub struct TableFactory<'a> {
     family: u32,
     page_bytes: usize,
     compression: CompressionPolicy,
+    limiter: Option<Arc<BackgroundWriteLimiter>>,
 }
 
 impl<'a> TableFactory<'a> {
@@ -109,6 +112,7 @@ impl<'a> TableFactory<'a> {
             family,
             page_bytes,
             compression,
+            limiter: None,
         })
     }
 
@@ -131,7 +135,15 @@ impl<'a> TableFactory<'a> {
             family,
             page_bytes,
             compression,
+            limiter: None,
         })
+    }
+
+    /// Pace output writes with the engine's shared background limiter.
+    #[must_use]
+    pub fn with_write_limiter(mut self, limiter: Option<Arc<BackgroundWriteLimiter>>) -> Self {
+        self.limiter = limiter;
+        self
     }
 
     /// Register a private compaction candidate before its first write,
@@ -255,6 +267,7 @@ impl SstFactory for TableFactory<'_> {
             id,
             self.page_bytes,
             self.compression.clone(),
+            self.limiter.clone(),
             budget,
         )
     }

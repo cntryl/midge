@@ -74,31 +74,28 @@ impl EventLoop {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         mut visit: impl FnMut(u8) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::write_admission::{
-            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_UPLOAD_STALLED,
-        };
+        use crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
         self.state.visit_write_pressure(cf_id, &mut visit)?;
-        let cloud = &self.actors.cloud_coordinator;
-        if !cloud.cloud_wal.backlog().is_empty() {
-            visit(PRESSURE_CLOUD_PENDING)?;
-        }
-        if let Some(storage) = self.actors.wal_actor.storage_budget() {
-            if storage.write_capacity_stalled(|| {
-                (!self.wal_group_in_flight()).then(|| {
-                    self.actors
-                        .wal_actor
-                        .reclaimable_cloud_wal_bytes(&self.state)
-                })
-            }) {
-                visit(PRESSURE_CLOUD_CAPACITY)?;
-            }
-        }
-        if let Some(storage) = &cloud.hybrid_storage {
-            if storage.is_wal_upload_stalled(cloud.held_uploads()) {
-                visit(PRESSURE_UPLOAD_STALLED)?;
-            }
+        if self.cloud_capacity_stalled() {
+            visit(PRESSURE_CLOUD_CAPACITY)?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Whether the local disk budget of a cloud database refuses new writes.
+    pub(super) fn cloud_capacity_stalled(&self) -> bool {
+        self.actors
+            .wal_actor
+            .storage_budget()
+            .is_some_and(|storage| {
+                storage.write_capacity_stalled(|| {
+                    (!self.wal_group_in_flight()).then(|| {
+                        self.actors
+                            .wal_actor
+                            .reclaimable_cloud_wal_bytes(&self.state)
+                    })
+                })
+            })
     }
 
     pub(super) fn write_pressure_mask(

@@ -145,13 +145,11 @@ impl TransactionMemoryPool {
     pub(crate) fn ordered_scratch_budgets(
         &self,
         memory_bytes: usize,
-        storage: Option<&Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> (ResourceBudget, SpillDiskBudget) {
-        let disk = storage.map_or_else(
-            || self.local_disk.clone(),
-            |storage| SpillDiskBudget::Cloud(Arc::clone(storage)),
-        );
-        (self.spill_memory.child(memory_bytes), disk)
+        (
+            self.spill_memory.child(memory_bytes),
+            self.local_disk.clone(),
+        )
     }
 
     pub(crate) fn grow(
@@ -333,7 +331,6 @@ impl SpillRun {
 #[derive(Clone)]
 pub(crate) enum SpillDiskBudget {
     Selected(cntryl_midge_storage::LocalStorageBudget),
-    Cloud(Arc<cntryl_midge_storage::HybridStorage>),
     Local(Arc<LocalSpillDiskBudget>),
 }
 
@@ -346,7 +343,6 @@ impl SpillDiskBudget {
     pub(crate) fn admit(&self, bytes: u64) -> MidgeResult<()> {
         match self {
             Self::Selected(storage) => storage.admit_local_scratch_bytes(bytes),
-            Self::Cloud(storage) => storage.admit_local_scratch_bytes(bytes),
             Self::Local(disk) => disk.reserved.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(bytes).filter(|total| *total <= disk.limit)
             }).map(|_| ()).map_err(|current| MidgeError::NoSpace(format!(
@@ -358,7 +354,6 @@ impl SpillDiskBudget {
     pub(crate) fn release(&self, bytes: u64) {
         match self {
             Self::Selected(storage) => storage.release_local_scratch_bytes(bytes),
-            Self::Cloud(storage) => storage.release_local_scratch_bytes(bytes),
             Self::Local(disk) => {
                 let previous = disk.reserved.fetch_sub(bytes, Ordering::AcqRel);
                 debug_assert!(previous >= bytes, "spill scratch reservation underflow");
@@ -500,14 +495,6 @@ impl TransactionWriteSet {
             disk_budget: None,
             lookup_work: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn with_storage_budget(
-        mut self,
-        storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    ) -> Self {
-        self.disk_budget = storage.map(SpillDiskBudget::Cloud);
-        self
     }
 
     #[must_use]

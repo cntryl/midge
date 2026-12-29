@@ -154,7 +154,7 @@ impl DurabilityCoordinator {
 
     #[cfg(test)]
     pub(crate) fn cloud_seal_retry_delay(&self) -> Duration {
-        self.cloud_seal_retry.delay()
+        self.cloud_seal_retry.delay
     }
 
     #[cfg(test)]
@@ -163,7 +163,7 @@ impl DurabilityCoordinator {
         clock: std::sync::Arc<dyn crate::runtime::retry_schedule::RetryClock>,
     ) {
         self.cloud_seal_retry = crate::runtime::retry_schedule::RetrySchedule::with_clock(
-            self.cloud_seal_retry.delay(),
+            self.cloud_seal_retry.delay,
             clock,
         );
     }
@@ -207,49 +207,6 @@ impl DurabilityCoordinator {
         self.waiters
             .as_ref()
             .map_or(0, KeyedGroupCommit::current_key)
-    }
-
-    /// Request ids of the cloud-durability waiters queued at `key`.
-    ///
-    /// Read before the work runs so the event loop can derive one shared
-    /// deadline from the callers it is about to serve.
-    pub(crate) fn cloud_durability_request_ids_at(&self, key: u64) -> Vec<u64> {
-        self.waiters
-            .as_ref()
-            .map(|waiters| {
-                waiters
-                    .inspect_key(&key, |waiter| match waiter {
-                        DurabilityWaiter::CloudDurability { request_id } => Some(*request_id),
-                        _ => None,
-                    })
-                    .into_iter()
-                    .flatten()
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Request ids whose cloud-durability proof depends on `key` closing.
-    ///
-    /// A waiter attached to a later inflight segment also depends on every
-    /// earlier frontier gap. Its remaining budget therefore has to be
-    /// considered when validating an acknowledgement for that gap.
-    pub(crate) fn cloud_durability_request_ids_at_or_after(&self, key: u64) -> Vec<u64> {
-        let mut dependent_keys = self
-            .inflight
-            .keys()
-            .copied()
-            .filter(|candidate| *candidate >= key)
-            .collect::<Vec<_>>();
-        if !dependent_keys.contains(&key) {
-            dependent_keys.push(key);
-        }
-        dependent_keys.sort_unstable();
-        dependent_keys.dedup();
-        dependent_keys
-            .into_iter()
-            .flat_map(|dependent_key| self.cloud_durability_request_ids_at(dependent_key))
-            .collect()
     }
 
     /// Get all waiters ready for completion at the given key.
@@ -318,15 +275,6 @@ impl DurabilityCoordinator {
         drained
     }
 
-    /// Drain waiters whose cloud durability depends on a failed segment.
-    /// Earlier sealed generations remain independently completable.
-    pub fn drain_waiters_at_or_after(&self, segment_id: u64) -> Vec<DurabilityWaiter> {
-        self.waiters
-            .as_ref()
-            .map(|waiters| waiters.drain_where(|key| *key >= segment_id))
-            .unwrap_or_default()
-    }
-
     /// Drain every waiter and realign the coordinator after an external WAL
     /// generation advanced without the paired checked transition.
     pub fn drain_all_waiters_and_reset(&mut self, new_key: u64) -> Vec<DurabilityWaiter> {
@@ -373,52 +321,12 @@ impl DurabilityCoordinator {
         );
     }
 
-    /// Get the contiguous acked `CloudAsync` segments starting at the oldest
-    /// inflight segment. A later segment ack never makes earlier gaps durable.
-    pub fn contiguous_acked_cloud_segments(
-        &self,
-        acks: &cntryl_midge_durability::wal::publish::AckSet,
-    ) -> Result<
-        Vec<cntryl_midge_durability::wal::publish::OwedSegment>,
-        cntryl_midge_durability::wal::publish::Refusal,
-    > {
-        let mut owed: Vec<cntryl_midge_durability::wal::publish::OwedSegment> = self
-            .inflight
-            .iter()
-            .map(
-                |(segment_id, info)| cntryl_midge_durability::wal::publish::OwedSegment {
-                    segment_id: *segment_id,
-                    max_sequence: info.max_sequence,
-                },
-            )
-            .collect();
-        owed.sort_unstable_by_key(|segment| segment.segment_id);
-        cntryl_midge_durability::wal::publish::uploaded_run(&owed, acks)
-    }
-
     /// Retire a cloud segment only after its frontier and waiter commit has
     /// completed. Returns its enqueue time for latency telemetry.
     pub fn retire_cloud_segment(&mut self, segment_id: u64) -> Option<Instant> {
         self.inflight
             .remove(&segment_id)
             .map(|info| info.enqueued_at)
-    }
-
-    /// Backward-compatible test helper that performs the old peek-and-retire
-    /// operation atomically from the caller's perspective.
-    #[cfg(test)]
-    pub fn take_contiguous_acked_cloud_segments(
-        &mut self,
-        acks: &cntryl_midge_durability::wal::publish::AckSet,
-    ) -> Result<
-        Vec<cntryl_midge_durability::wal::publish::OwedSegment>,
-        cntryl_midge_durability::wal::publish::Refusal,
-    > {
-        let ready = self.contiguous_acked_cloud_segments(acks)?;
-        for segment in &ready {
-            self.inflight.remove(&segment.segment_id);
-        }
-        Ok(ready)
     }
 
     /// Get timing info for a `CloudAsync` segment (for telemetry).
@@ -430,6 +338,11 @@ impl DurabilityCoordinator {
     /// skipping the failed segment while that retry is outstanding.
     pub fn cloud_segment_max_sequence(&self, segment_id: u64) -> Option<u64> {
         self.inflight.get(&segment_id).map(|info| info.max_sequence)
+    }
+
+    /// Sealed segments that the cloud has not acknowledged.
+    pub fn inflight_segments(&self) -> usize {
+        self.inflight.len()
     }
 
     /// The newest inflight segment: the last whose acknowledgement the
@@ -533,74 +446,8 @@ impl DurabilityCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn acknowledgements(entries: &[(u64, u64)]) -> cntryl_midge_durability::wal::publish::AckSet {
-        let mut set = cntryl_midge_durability::wal::publish::AckSet::default();
-        for &(id, sequence) in entries {
-            set.acknowledge(id, sequence);
-        }
-        set
-    }
-
     fn cloud_coordinator() -> DurabilityCoordinator {
         DurabilityCoordinator::new(0, true, crate::runtime::CloudRuntimePolicy::default())
-    }
-
-    #[test]
-    fn should_buffer_ack_given_earlier_segment_still_unacked_when_ack_arrives_out_of_order() {
-        // Arrange
-        let mut coordinator = cloud_coordinator();
-        coordinator.record_cloud_segment_inflight(1, 10);
-        coordinator.record_cloud_segment_inflight(2, 20);
-        let later = acknowledgements(&[(2, 20)]);
-        let both = acknowledgements(&[(1, 10), (2, 20)]);
-
-        // Act
-        let blocked = coordinator
-            .take_contiguous_acked_cloud_segments(&later)
-            .expect("buffer later acknowledgement");
-        let ready = coordinator
-            .take_contiguous_acked_cloud_segments(&both)
-            .expect("drain contiguous acknowledgements");
-
-        // Assert
-        assert_eq!(blocked.len(), 0);
-        assert_eq!(
-            ready,
-            vec![
-                cntryl_midge_durability::wal::publish::OwedSegment {
-                    segment_id: 1,
-                    max_sequence: 10,
-                },
-                cntryl_midge_durability::wal::publish::OwedSegment {
-                    segment_id: 2,
-                    max_sequence: 20,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn should_reject_ack_given_mismatched_max_sequence_when_segment_is_inflight() {
-        // Arrange
-        let mut coordinator = cloud_coordinator();
-        coordinator.record_cloud_segment_inflight(7, 70);
-        let acknowledgements = acknowledgements(&[(7, 71)]);
-
-        // Act
-        let result = coordinator.take_contiguous_acked_cloud_segments(&acknowledgements);
-
-        // Assert
-        assert_eq!(
-            result,
-            Err(
-                cntryl_midge_durability::wal::publish::Refusal::SequenceMismatch {
-                    segment_id: 7,
-                    sealed: 70,
-                    uploaded: 71,
-                }
-            )
-        );
-        assert_eq!(coordinator.cloud_segment_max_sequence(7), Some(70));
     }
 
     #[test]

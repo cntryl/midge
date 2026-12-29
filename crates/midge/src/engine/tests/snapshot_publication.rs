@@ -273,12 +273,7 @@ fn assert_generation_snapshot(
     );
     assert!(!expected_ssts.is_empty());
     assert!(
-        expected_ssts.is_subset(
-            &engine
-                .runtime_handle
-                .snapshot_pins
-                .pinned_sst_names(Duration::from_secs(10))
-        ),
+        expected_ssts.is_subset(&engine.runtime_handle.snapshot_pins.pinned_sst_names()),
         "captured snapshot sources must remain pinned while its transaction is live"
     );
 }
@@ -480,10 +475,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
 
     let old_snapshot = engine.begin_tx(old_family.id(), TransactionMode::ReadOnly)?;
     let old_sequence = old_snapshot.start_sequence();
-    let old_pins = engine
-        .runtime_handle
-        .snapshot_pins
-        .pinned_sst_names(Duration::from_secs(10));
+    let old_pins = engine.runtime_handle.snapshot_pins.pinned_sst_names();
     assert!(!old_pins.is_empty(), "flushed family snapshot pins its SST");
     assert_eq!(
         old_snapshot.get(b"generation")?.as_deref(),
@@ -501,12 +493,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     let new_snapshot = engine.begin_tx(new_family.id(), TransactionMode::ReadOnly)?;
 
     // Assert: the captured old source and its GC pin survive later publications.
-    assert!(old_pins.is_subset(
-        &engine
-            .runtime_handle
-            .snapshot_pins
-            .pinned_sst_names(Duration::from_secs(10))
-    ));
+    assert!(old_pins.is_subset(&engine.runtime_handle.snapshot_pins.pinned_sst_names()));
     assert!(new_snapshot.start_sequence() > old_sequence);
     assert_eq!(
         old_snapshot.get(b"generation")?.as_deref(),

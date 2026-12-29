@@ -1,15 +1,13 @@
 //! Assemble the runtime directly from the verified WAL and family
-//! catalog. Do not run ledger replay, directory repair or legacy cleanup.
+//! catalog. Startup never lists or repairs a directory.
 use super::{
-    recovery::RecoveredStartup, Arc, CloudStartup, ColumnFamilyState, HashMap, LocalStartup,
-    MidgeError, MidgeResult, RuntimePersistence, RuntimeState, WalRecoveryState, WalState,
+    Arc, CloudStartup, ColumnFamilyState, HashMap, LocalStartup, MidgeError, MidgeResult,
+    RuntimePersistence, RuntimeState, WalRecoveryState, WalState,
 };
 use crate::runtime::memory::EngineMemory;
-use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::Fs;
-use cntryl_midge_durability::selection::{local, Catalog, RecoveredWal, Root};
-use cntryl_midge_durability::RecoveryPolicy;
+use cntryl_midge_durability::selection::{local, Catalog, RecoveredWal};
 use std::path::Path;
 
 #[cfg(test)]
@@ -59,9 +57,9 @@ impl RuntimeState {
                 "catalog changed after local replay".into(),
             ));
         }
-        let recovered = selected_recovery(root, selected.catalog(), replay, 0)?;
+        let recovered = selected_recovery(selected.catalog(), replay, 0)?;
         wal.frontiers =
-            crate::runtime::frontiers::WalFrontiers::recovered_at(recovered.wal.recovered_sequence);
+            crate::runtime::frontiers::WalFrontiers::recovered_at(recovered.recovered_sequence);
         let mut state = Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, pools)?;
         state.diagnostics.attach(&counters);
         let budget = state.local_view_budget()?;
@@ -115,7 +113,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         // cloud writer to the runtime.
         let cloud_through = selected.wal_through();
         let ages = std::mem::take(&mut replay.sealed_segments);
-        let recovered = selected_recovery(root, selected.catalog(), replay, cloud_through)?;
+        let recovered = selected_recovery(selected.catalog(), replay, cloud_through)?;
         diagnostics.attach(&cache.wal_counters());
         let syncs = cache.root_syncs();
         let recovered_intents = writer.recovered_intents();
@@ -126,7 +124,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         let prefix = wal
             .selected
             .ok_or_else(|| MidgeError::Fenced("missing private WAL prefix".into()))?;
-        let visible = recovered.wal.recovered_sequence;
+        let visible = recovered.recovered_sequence;
         if prefix.writer_epoch != root.epoch
             || prefix.sequence_limit != root.sequence_limit
             || prefix.segment_id > root.segment_limit
@@ -168,18 +166,11 @@ impl RuntimeState {
         fs: Arc<dyn Fs>,
         wal: WalState,
         epoch: u64,
-        recovered: RecoveredStartup,
+        recovered: WalRecoveryState,
         pools: Option<&EngineMemory>,
     ) -> MidgeResult<Self> {
-        let mut state = Self::assemble_recovery(
-            db_path,
-            RuntimePersistence::Durable,
-            RecoveryPolicy::Strict,
-            recovered,
-            fs,
-            cntryl_midge_durability::metadata::store::Publication::Selected,
-            None,
-        )?;
+        let mut state =
+            Self::assemble_recovery(db_path, RuntimePersistence::Durable, recovered, fs);
         state.wal = wal;
         state.writer_epoch = epoch;
         state.memory = pools.cloned();
@@ -197,11 +188,10 @@ impl RuntimeState {
 }
 
 fn selected_recovery(
-    root: &Root,
     catalog: &Catalog,
     mut replay: RecoveredWal,
     cloud_through: u64,
-) -> MidgeResult<RecoveredStartup> {
+) -> MidgeResult<WalRecoveryState> {
     let mut recovered_sequence = replay.through.max(cloud_through);
     let mut column_families = HashMap::new();
     for (family, name) in catalog.families() {
@@ -217,22 +207,13 @@ fn selected_recovery(
             "inactive family in selected replay".into(),
         ));
     }
-    Ok(RecoveredStartup {
-        opened_in_salvage_mode: false,
-        // install_views reserves the projection and installs all
-        // family frontiers and file metadata together before admission.
-        manifest: super::Manifest::default(),
-        // Selected intents belong to the catalog and have no independent
-        // legacy intent log to replay or clear.
-        intent_log: Vec::new(),
-        wal: WalRecoveryState {
-            column_families,
-            recovered_sequence,
-            history: WalHistory::in_memory(root.epoch),
-            records_replayed: replay.stats.record_count,
-            bytes_replayed: replay.stats.bytes,
-            opened_in_salvage_mode: false,
-        },
+    // Installing the read views adds all family frontiers and file metadata
+    // together, before admission.
+    Ok(WalRecoveryState {
+        column_families,
+        recovered_sequence,
+        records_replayed: replay.stats.record_count,
+        bytes_replayed: replay.stats.bytes,
     })
 }
 
@@ -246,44 +227,6 @@ mod tests {
         selection::wal::Transaction,
         wal::{encoding::TxnBatchRecord, WalOpKind},
     };
-
-    #[test]
-    fn should_keep_selected_views_when_asked_to_reload_standalone_metadata() -> MidgeResult<()> {
-        // Arrange
-        let device = CrashDevice::new();
-        let memory = ResourceBudget::new(2 * 1024 * 1024);
-        let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
-        let (mut journal, _) = local::open(Arc::new(device.fs()), [1; 16], &memory, timeout)?;
-        let live = journal.create_family("events", [2; 16])?;
-        drop(journal);
-        let mut state = RuntimeState::try_from(LocalStartup {
-            db_path: std::path::Path::new("selected"),
-            fs: Arc::new(device.fs()),
-            owner: [3; 16],
-            memory: &memory,
-            timeout,
-        })?;
-        let before = device.files();
-
-        // Act
-        let reload = state.reload_persisted_metadata();
-        let save = state.clear_flush_publication_intent("unpublished.sst");
-
-        // Assert
-        assert!(matches!(reload, Err(MidgeError::Fenced(_))), "{reload:?}");
-        assert!(matches!(save, Err(MidgeError::Fenced(_))), "{save:?}");
-        assert!(state.manifest.is_selected());
-        assert_eq!(
-            state
-                .manifest
-                .get_column_family_by_name("events")
-                .unwrap()
-                .id,
-            live
-        );
-        assert_eq!(before, device.files());
-        Ok(())
-    }
 
     #[test]
     fn should_recover_the_live_family_incarnation_when_the_latest_id_was_dropped() -> MidgeResult<()>
@@ -326,14 +269,6 @@ mod tests {
         })?;
         state.begin_wal_epoch(state.writer_epoch)?;
         let before = device.files();
-        let legacy = state.manifest_store.append_for(
-            Origin::Administration,
-            &ManifestEdit::CreateColumnFamily {
-                id: dropped + 1,
-                name: "foreign".into(),
-                created_at: 1,
-            },
-        );
 
         // Assert
         assert_eq!(state.sequence, cut.sequence_limit);
@@ -356,7 +291,6 @@ mod tests {
                 .get_at_seq(b"item", 3)?,
             Some(b"value".to_vec())
         );
-        assert!(matches!(legacy, Err(MidgeError::Fenced(_))));
         assert_eq!(before, device.files());
         drop(state);
         assert_eq!(memory.used(), 0);

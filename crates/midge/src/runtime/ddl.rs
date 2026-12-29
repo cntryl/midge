@@ -2,7 +2,6 @@
 //! the same selected control as WAL and table publication via the WAL pipeline.
 use crate::runtime::RuntimeState;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use cntryl_midge_durability::metadata::manifest::FamilyLifecycleEdit;
 use cntryl_midge_durability::metadata::ManifestEdit;
 mod selected;
 
@@ -113,10 +112,6 @@ pub(crate) fn drop_edit(
     })
 }
 
-fn local_edit_matches(state: &RuntimeState, edit: &ManifestEdit) -> bool {
-    FamilyLifecycleEdit::of(edit).is_some_and(|edit| edit.is_reflected_in(&state.manifest))
-}
-
 pub(super) fn apply_family_visibility(state: &mut RuntimeState, edit: &ManifestEdit) {
     match edit {
         ManifestEdit::CreateColumnFamily { id, name, .. } => {
@@ -142,63 +137,10 @@ pub(super) fn apply_family_visibility(state: &mut RuntimeState, edit: &ManifestE
     }
 }
 
-/// Apply a prepared edit to the local journal and runtime state.  The
-/// manifest transition is prepared first so a failed journal append cannot mutate
-/// in-memory visibility.
-pub(crate) fn apply_local_edit(state: &mut RuntimeState, edit: &ManifestEdit) -> MidgeResult<()> {
-    if local_edit_matches(state, edit) {
-        return Ok(());
-    }
-    let memory_mode = state.is_memory_mode();
-    let prepared = state.manifest.prepare_edit(edit)?;
-    cntryl_midge_core::failpoints::fail_point!("midge::ddl::before_local_commit", |_| Err(
-        MidgeError::Internal("failpoint: DDL local commit failed".to_string())
-    ));
-    let journaled_id = if memory_mode {
-        None
-    } else {
-        Some(
-            state
-                .manifest_store
-                .append_ddl_for(cntryl_midge_durability::metadata::accounting::Origin::Ddl, edit)
-                .map_err(|failure| {
-                    if failure.may_have_written {
-                        MidgeError::OutcomeUnknown(format!(
-                            "column-family journal append may have committed; restart and reconcile before retrying: {}",
-                            failure.error
-                        ))
-                    } else {
-                        failure.error
-                    }
-                })?,
-        )
-    };
-    #[cfg(feature = "failpoints")]
-    if let Err(error) = fail_after_local_journal_before_memory() {
-        return if journaled_id.is_some() {
-            Err(MidgeError::OutcomeUnknown(format!(
-                "column-family journal committed before visibility failed; restart and reconcile: {error}"
-            )))
-        } else {
-            Err(error)
-        };
-    }
-    prepared.commit();
-    if let Some(edit_id) = journaled_id {
-        state.manifest.note_applied_journal_edit(edit_id);
-    }
+/// Apply an edit to an in-memory database.
+fn apply_in_memory(state: &mut RuntimeState, edit: &ManifestEdit) -> MidgeResult<()> {
+    state.manifest.prepare_edit(edit)?.commit();
     apply_family_visibility(state, edit);
-    Ok(())
-}
-
-#[cfg(feature = "failpoints")]
-fn fail_after_local_journal_before_memory() -> MidgeResult<()> {
-    cntryl_midge_core::failpoints::fail_point!(
-        "midge::ddl::after_local_journal_before_memory",
-        |_| Err(MidgeError::Internal(
-            "failpoint: DDL local visibility failed".to_string(),
-        ))
-    );
     Ok(())
 }
 
@@ -212,15 +154,10 @@ pub(crate) fn execute_within(
             "cloud family changes require the selected WAL pipeline".into(),
         ));
     }
-    if state.manifest.is_selected() {
-        return selected::execute(state, edit, deadline);
+    if state.is_memory_mode() {
+        return apply_in_memory(state, edit);
     }
-    let result = apply_local_edit(state, edit);
-    if matches!(result, Err(MidgeError::OutcomeUnknown(_))) {
-        state.mark_ddl_authority_ambiguous();
-        state.mark_persistence_anomaly();
-    }
-    result
+    selected::execute(state, edit, deadline)
 }
 #[cfg(test)]
 #[path = "ddl_drop_pressure_tests.rs"]
@@ -235,7 +172,7 @@ mod tests {
     ) -> (RuntimeState, cntryl_midge_core::types::ColumnFamilyId) {
         let mut state = RuntimeState::new(std::path::PathBuf::from(label), true);
         let edit = create_edit(&state, "drop-me").expect("create edit");
-        apply_local_edit(&mut state, &edit).expect("apply create");
+        apply_in_memory(&mut state, &edit).expect("apply create");
         let ManifestEdit::CreateColumnFamily { id, .. } = edit else {
             unreachable!("create_edit returns a CreateColumnFamily edit")
         };

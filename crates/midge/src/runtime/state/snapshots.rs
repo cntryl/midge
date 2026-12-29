@@ -1,7 +1,7 @@
-//! Snapshot views, pins, range-delete retention, and dropped-CF reclamation.
+//! Snapshot views, pins, range-delete retention, and read views.
 
 use super::{
-    Arc, HashMap, HashSet, MidgeError, MidgeResult, RecentDeleteRange, RuntimeState,
+    Arc, HashMap, MidgeError, MidgeResult, RecentDeleteRange, RuntimeState,
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
@@ -433,21 +433,6 @@ impl RuntimeState {
         }
     }
 
-    /// Get list of SSTs referenced by active snapshots.
-    /// These SSTs must NOT be deleted during garbage collection.
-    #[cfg(test)]
-    pub fn get_pinned_sst_names(&self) -> HashSet<String> {
-        self.snapshot_pins
-            .pinned_sst_names(self.snapshots.max_snapshot_lifetime)
-    }
-
-    /// Non-blocking pin sample for the event loop; `None` while a snapshot
-    /// acquisition is in progress.
-    pub(crate) fn try_get_pinned_sst_names(&self) -> Option<HashSet<String>> {
-        self.snapshot_pins
-            .try_pinned_sst_names(self.snapshots.max_snapshot_lifetime)
-    }
-
     /// Warn about snapshots that exceeded max lifetime and return the number observed.
     ///
     /// Timed-out snapshots remain pinned until the owning transaction unregisters.
@@ -461,50 +446,6 @@ impl RuntimeState {
     /// Return the oldest active snapshot sequence, if any snapshots are pinned.
     pub fn oldest_active_snapshot_sequence(&self) -> Option<u64> {
         self.snapshot_pins.oldest_sequence()
-    }
-
-    /// Durably remove SSTs belonging to dropped column families once no
-    /// active snapshot can observe the pre-drop frontier.  The returned names
-    /// are safe for the GC actor to delete only after the caller publishes the
-    /// updated manifest to any remote authority.
-    pub fn reclaim_dropped_column_families(&mut self) -> MidgeResult<Vec<String>> {
-        // Selected catalogs retire tables in the same edit as the drop.
-        // Only their owning publisher can verify and unlink a retired file.
-        if self.manifest.is_selected() {
-            return Ok(Vec::new());
-        }
-        let candidates = self
-            .manifest
-            .reclaimable_column_family_files(self.oldest_active_snapshot_sequence());
-        let edits = candidates
-            .iter()
-            .map(|(cf_id, names)| {
-                cntryl_midge_durability::metadata::ManifestEdit::ReclaimColumnFamily {
-                    id: *cf_id,
-                    names: names.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let memory_mode = self.is_memory_mode();
-        let batch = cntryl_midge_durability::metadata::ManifestEdit::Batch(edits);
-        let prepared = self.manifest.prepare_edit(&batch)?;
-        let journaled_id = if !memory_mode && !candidates.is_empty() {
-            Some(self.manifest_store.append_for(
-                cntryl_midge_durability::metadata::accounting::Origin::Administration,
-                &batch,
-            )?)
-        } else {
-            None
-        };
-        prepared.commit();
-        let reclaimed_names = candidates
-            .into_iter()
-            .flat_map(|(_, names)| names)
-            .collect();
-        if let Some(edit_id) = journaled_id {
-            self.manifest.note_applied_journal_edit(edit_id);
-        }
-        Ok(reclaimed_names)
     }
 
     pub fn record_delete_range(

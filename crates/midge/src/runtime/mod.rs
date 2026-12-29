@@ -1,6 +1,6 @@
 //! Runtime - Actor-based background task execution
 //!
-//! Deterministic actor framework for compaction, flushing, WAL, cloud ops, GC, and manifest.
+//! Deterministic actor framework for compaction, flushing and the WAL.
 //! All engine state mutations flow through actors via message passing.
 //!
 //! # Architecture
@@ -8,14 +8,12 @@
 //! - **`EventLoop`**: Receives messages and dispatches to actors
 //! - **State**: Centralized mutable state owned by runtime
 //! - **Actors**: Stateless handlers that process messages and return state updates
-//! - **Actors**: Stateless handlers that process messages and return state updates
 
 pub mod actors;
 pub(crate) mod ddl;
 pub mod durability;
 pub mod event_loop;
 pub mod frontiers;
-pub(crate) mod hybrid_persistence;
 pub(crate) mod keyed_group_commit;
 pub(crate) mod memory;
 pub(crate) mod range_cover;
@@ -30,14 +28,12 @@ pub(crate) mod sst_read_view;
 pub mod state;
 pub(crate) mod storage_residue;
 pub(crate) mod transaction_spill;
-pub(crate) mod wal_history;
 pub(crate) mod wal_transition;
 pub(crate) mod wal_transition_boundary;
 
 mod config;
 mod handle;
 mod lifecycle;
-mod metadata_publication;
 mod protocol;
 mod router;
 #[path = "runtime.rs"]
@@ -46,8 +42,6 @@ mod startup_gate;
 mod startup_observer;
 pub(crate) mod write_admission;
 
-pub use cntryl_midge_durability::metadata::intent::{FileMeta, IntentLogEntry, PublicationPhase};
-pub use cntryl_midge_durability::metadata::intent_persistence::IntentPersistence;
 pub use event_loop::EventLoop;
 pub use read_snapshot::ReadSnapshot;
 
@@ -59,9 +53,6 @@ pub(crate) use config::{CloudRuntimePolicy, CloudWalSealPolicy, RuntimeRetryPoli
 pub use handle::RuntimeHandle;
 pub(crate) use lifecycle::{
     RuntimeLifecycle, RuntimeLifecycleState, RuntimeTransactionGuard, WriterFreezeGate,
-};
-pub(crate) use metadata_publication::{
-    CapturedMetadataCut, MetadataCutProof, MetadataPublicationLock,
 };
 pub(crate) use protocol::next_request_id;
 #[cfg(test)]

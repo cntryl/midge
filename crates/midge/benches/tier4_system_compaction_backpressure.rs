@@ -461,11 +461,6 @@ fn record_stall_causes(
             after.hint_memory_total,
         ),
         (
-            "stall_cause_cloud_pending",
-            before.hint_cloud_pending_total,
-            after.hint_cloud_pending_total,
-        ),
-        (
             "stall_cause_upload_stalled",
             before.hint_upload_stalled_total,
             after.hint_upload_stalled_total,

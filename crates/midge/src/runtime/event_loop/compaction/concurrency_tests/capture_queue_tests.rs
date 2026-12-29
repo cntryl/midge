@@ -6,8 +6,7 @@ fn capture_fixture() -> MidgeResult<(ConcurrentFixture, ResourceBudget, String)>
     let input = fixture.file(1, 1, b"a", b"accepted", 1)?;
     fixture.persist()?;
     let memory = ResourceBudget::new(1024 * 1024);
-    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
-    *lock = lock.with_phase_memory(memory.clone());
+    fixture.event_loop.publication.capture_memory = memory.clone();
     Ok((fixture, memory, input))
 }
 
@@ -47,7 +46,7 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
         // Act: retry admission repeatedly without resetting the accepted deadline.
         wait_for_capture_retry(&mut fixture);
         for _ in 0..3 {
-            std::thread::sleep(crate::runtime::event_loop::HYBRID_STORAGE_POLL_INTERVAL);
+            std::thread::sleep(Duration::from_millis(5));
             fixture.progress();
         }
 
@@ -66,12 +65,24 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
             .actors
             .compaction_publish_actor
             .is_inflight());
-        assert!(fixture.event_loop.state.manifest_has_file(&input));
+        assert!(fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         assert!(!fixture.event_loop.publication.publication_gate.is_active());
         fixture.assert_rows(&[(b"a", b"accepted")])?;
         drop(held);
         fixture.drain();
-        assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        assert!(!fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         assert_eq!(memory.used(), 0);
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -107,8 +118,7 @@ fn assert_permanent_capture_refusal(memory: &ResourceBudget, promote: bool) -> M
             .set_execution_limits(64 * 1024, 16 * 1024 * 1024);
     }
     let original = fixture.sst_files()?;
-    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
-    *lock = lock.with_phase_memory(memory.clone());
+    fixture.event_loop.publication.capture_memory = memory.clone();
     let catalog = fixture.event_loop.state.wal.local_catalog()?.clone();
     let before = catalog.selected(HANG_LIMIT)?.root().clone();
     let request = 91_973;
@@ -214,13 +224,25 @@ fn should_not_rewrite_compaction_intent_when_capture_attempts_expire_under_conte
             assert_eq!(current.root(), &before);
             assert_eq!(current.catalog().pending_count(), 0);
             assert_eq!(fixture.sst_files()?, computed);
-            assert!(fixture.event_loop.state.manifest_has_file(&input));
+            assert!(fixture
+                .event_loop
+                .state
+                .manifest
+                .files
+                .iter()
+                .any(|file| file.name == *&input));
         }
         drop(held);
         fixture.drain();
 
         // Assert
-        assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        assert!(!fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         drop(catalog);
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -270,14 +292,26 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
             ),
             "{answer:?}"
         );
-        assert!(fixture.event_loop.state.manifest_has_file(&input));
+        assert!(fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         assert!(fixture.event_loop.state.db_path.join(&input).exists());
         assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
         assert!(!fixture.event_loop.publication.publication_gate.is_active());
         fixture.assert_rows(&[(b"a", b"accepted")])?;
         drop(held);
         fixture.drain();
-        assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        assert!(!fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         assert!(!fixture.event_loop.authority.compaction_fence.is_degraded());
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -302,7 +336,7 @@ fn expire_publication_attempt(fixture: &mut ConcurrentFixture) {
         .publication
         .compaction_publication
         .get()
-        .is_some_and(|pending| pending.waiting_phase().is_some()));
+        .is_some_and(|pending| pending.waits_for_retry()));
 }
 
 /// Start a disjoint job and hold its native worker. This also selects it.
@@ -332,26 +366,38 @@ fn should_keep_both_compute_owners_when_one_capture_retry_expires() -> MidgeResu
 
     // Assert: A waits for another attempt, and neither job loses its inputs.
     assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 2);
-    let protected = fixture
-        .event_loop
-        .actors
-        .compaction_actor
-        .protected_sst_names();
     for input in [&first, &second] {
-        assert!(protected.contains(input), "{input} lost its input guard");
         assert!(fixture
             .event_loop
             .state
             .compaction
             .compacting_ssts
             .contains(input));
-        assert!(fixture.event_loop.state.manifest_has_file(input));
+        assert!(fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *input));
     }
     drop(held_memory);
     held_compute.release.send(()).unwrap();
     fixture.drain();
-    assert!(!fixture.event_loop.state.manifest_has_file(&first));
-    assert!(!fixture.event_loop.state.manifest_has_file(&second));
+    assert!(!fixture
+        .event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .any(|file| file.name == *&first));
+    assert!(!fixture
+        .event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .any(|file| file.name == *&second));
     drop(held_compute);
     scenario.teardown();
     drop(guard);
@@ -373,7 +419,7 @@ fn should_release_only_the_waiting_job_when_shutdown_gives_up_its_publication() 
     fixture.event_loop.shutdown.shutting_down = true;
 
     // Act
-    CompactionCoordinator::abandon_waiting_phase(&mut fixture.event_loop);
+    CompactionCoordinator::abandon_waiting_publication(&mut fixture.event_loop);
 
     // Assert: the running sibling keeps its inputs until its worker is joined.
     let owned = fixture.event_loop.state.compaction.compacting_ssts.clone();
@@ -390,7 +436,7 @@ fn should_release_only_the_waiting_job_when_shutdown_gives_up_its_publication() 
         .event_loop
         .actors
         .compaction_actor
-        .cancel_and_join_worker(&mut fixture.event_loop.state, None);
+        .cancel_and_join_worker(&mut fixture.event_loop.state);
     drop(held_compute);
     scenario.teardown();
     drop(guard);
@@ -409,9 +455,8 @@ fn should_not_try_a_failed_phase_again_when_this_process_cannot_settle_it() -> M
         let event_loop = &mut fixture.event_loop;
         let outage = MidgeError::Internal("store failure".into());
         let fenced = MidgeError::Fenced("another writer took over".into());
-        let phase = CompactionPublishPhase::SelectedCommitted;
         let kept = |event_loop: &mut EventLoop, error: &MidgeError| {
-            CompactionCoordinator::retry_failed_phase(event_loop, phase, error)
+            CompactionCoordinator::retry_failed_publication(event_loop, error)
         };
 
         // Act
@@ -439,7 +484,13 @@ fn should_not_try_a_failed_phase_again_when_this_process_cannot_settle_it() -> M
         assert!(after_an_outage, "a store failure is tried again");
         drop(held);
         fixture.drain();
-        assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        assert!(!fixture
+            .event_loop
+            .state
+            .manifest
+            .files
+            .iter()
+            .any(|file| file.name == *&input));
         fixture.restart(&[(b"a", b"accepted")])
     })
 }

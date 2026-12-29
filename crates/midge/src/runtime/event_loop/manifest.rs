@@ -1,7 +1,5 @@
 use super::{EventLoop, HandleOutcome};
 use crate::runtime::{RuntimeMsg, RuntimeResponse};
-#[cfg(test)]
-use cntryl_midge_durability::metadata::intent::FileMeta;
 use crossbeam::channel::Receiver;
 
 pub(super) struct ManifestCoordinator;
@@ -22,79 +20,6 @@ impl ManifestCoordinator {
         } else {
             false
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn add_sst(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        file_meta: &FileMeta,
-    ) -> HandleOutcome {
-        let deadline = event_loop.registered_request_deadline(request_id);
-        let result = event_loop
-            .actors
-            .manifest_actor
-            .add_sst(&mut event_loop.state, file_meta)
-            .and_then(|()| {
-                event_loop.mirror_metadata_after_local_commit_within("manifest add sst", &deadline)
-            });
-        Self::respond_result(event_loop, request_id, result);
-        HandleOutcome::Continue
-    }
-
-    #[cfg(test)]
-    pub(super) fn compaction_complete(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        removed: &[String],
-        added: &[FileMeta],
-    ) -> HandleOutcome {
-        let deadline = event_loop.registered_request_deadline(request_id);
-        let result = event_loop
-            .actors
-            .manifest_actor
-            .compaction_complete(&mut event_loop.state, removed, added)
-            .and_then(|()| {
-                event_loop.mirror_metadata_after_local_commit_within(
-                    "manifest compaction complete",
-                    &deadline,
-                )
-            });
-        Self::respond_result(event_loop, request_id, result);
-        HandleOutcome::Continue
-    }
-
-    #[cfg(test)]
-    pub(super) fn persist(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        origin: cntryl_midge_durability::metadata::accounting::Origin,
-    ) -> HandleOutcome {
-        if Self::reject_uncertain_ddl(event_loop, request_id) {
-            return HandleOutcome::Continue;
-        }
-        let deadline = event_loop.registered_request_deadline(request_id);
-        let result =
-            crate::runtime::actors::ManifestActor::persist_for(&mut event_loop.state, origin)
-                .and_then(|()| {
-                    event_loop.start_metadata_mirror(
-                        super::metadata_mirror::MirrorContinuation::Request { request_id },
-                        deadline,
-                    )
-                });
-        if matches!(result, Ok(true)) {
-            return HandleOutcome::Continue;
-        }
-        let result =
-            event_loop.accept_metadata_mirror_result(result.map(|_| ()), "manifest persist");
-        if let Err(error) = &result {
-            // Callers checkpoint after a change already committed through the
-            // journal, so this failure cannot undo it; record it for health.
-            event_loop.state.mark_persistence_anomaly();
-            tracing::warn!(%error, "manifest checkpoint failed after a committed change");
-        }
-        Self::respond_result(event_loop, request_id, result);
-        HandleOutcome::Continue
     }
 
     pub(super) fn create_column_family(
@@ -139,7 +64,6 @@ impl ManifestCoordinator {
             // checkpoint fails or the caller times out.
             event_loop.publish_snapshot();
             event_loop.publish_family_catalog();
-            Self::finish_committed_create(event_loop, cf_id, &deadline);
             Ok(cf_id)
         });
         if result.is_err() {
@@ -153,30 +77,6 @@ impl ManifestCoordinator {
         event_loop.publish_family_catalog();
         event_loop.respond(request_id, resp);
         HandleOutcome::Continue
-    }
-
-    pub(super) fn finish_committed_create(
-        event_loop: &mut EventLoop,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) {
-        if let Err(error) = Self::mirror_committed_create(event_loop, deadline) {
-            event_loop.state.mark_persistence_anomaly();
-            tracing::warn!(%error, cf_id, "column-family create committed but metadata mirror remains degraded");
-        }
-    }
-
-    fn mirror_committed_create(
-        event_loop: &mut EventLoop,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        cntryl_midge_core::failpoints::fail_point!(
-            "midge::ddl::after_create_local_commit_before_metadata_mirror",
-            |_| Err(cntryl_midge_core::common::MidgeError::Internal(
-                "failpoint: create metadata mirror failed after local commit".to_string()
-            ))
-        );
-        event_loop.mirror_committed_ddl_within("create column family", deadline)
     }
 
     pub(super) fn drop_column_family(
@@ -209,7 +109,7 @@ impl ManifestCoordinator {
             event_loop.publish_family_catalog();
             Self::respond_result(event_loop, request_id, Err(error));
         } else {
-            Self::finish_committed_drop(event_loop, cf_id, &deadline);
+            Self::finish_committed_drop(event_loop, cf_id);
             Self::respond_result(event_loop, request_id, Ok(()));
         }
         HandleOutcome::Continue
@@ -218,60 +118,13 @@ impl ManifestCoordinator {
     pub(super) fn finish_committed_drop(
         event_loop: &mut EventLoop,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
     ) {
         #[cfg(feature = "otel")]
         event_loop.state.flush_metrics.clear_caller(cf_id);
         Self::cancel_column_family_pending_work(event_loop, cf_id);
-        Self::forget_failed_moves_of_dropped_family(event_loop, cf_id);
         event_loop.publish_snapshot();
         event_loop.publish_family_catalog();
         event_loop.wake_write_stall_waiters();
-        let mirror_was_running = event_loop
-            .actors
-            .cloud_coordinator
-            .metadata_mirror
-            .is_running();
-        let _ = event_loop.retry_gc_within(deadline);
-
-        // The drop already committed, so an auxiliary mirror failure only
-        // degrades health. The public handle registry must see the drop.
-        // Reclamation above can already own a captured cut containing this
-        // committed drop. No control-file edit follows that capture here.
-        let mirrored_by_reclamation = !mirror_was_running
-            && event_loop
-                .actors
-                .cloud_coordinator
-                .metadata_mirror
-                .is_running();
-        if let Err(error) = if mirrored_by_reclamation {
-            Ok(())
-        } else {
-            Self::mirror_committed_drop(event_loop, deadline)
-        } {
-            event_loop.state.mark_persistence_anomaly();
-            event_loop.publish_snapshot();
-            tracing::warn!(%error, cf_id, "column-family drop committed but metadata mirror remains degraded");
-        }
-    }
-
-    /// A move that failed keeps its intent, and the files it names now leave
-    /// the manifest with their family. Recovery discards such an intent, so a
-    /// failure here changes nothing. A running publication still owns its
-    /// intent, and a cloud metadata cut may not lose one that was never
-    /// published, so both keep it until the next open.
-    fn forget_failed_moves_of_dropped_family(
-        event_loop: &mut EventLoop,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-    ) {
-        if event_loop.actors.cloud_coordinator.hybrid_storage.is_some()
-            || event_loop.publication.compaction_publication.is_active()
-        {
-            return;
-        }
-        if let Err(error) = event_loop.state.clear_sst_moves_of_dropped_families() {
-            tracing::warn!(%error, cf_id, "a failed SST move of a dropped family stays in the intent log until the next open");
-        }
     }
 
     /// A post-commit visibility failure needs a fresh selected view on reopen.
@@ -281,19 +134,6 @@ impl ManifestCoordinator {
             event_loop.state.mark_persistence_anomaly();
             event_loop.publish_snapshot();
         }
-    }
-
-    fn mirror_committed_drop(
-        event_loop: &mut EventLoop,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        cntryl_midge_core::failpoints::fail_point!(
-            "midge::ddl::after_drop_local_commit_before_metadata_mirror",
-            |_| Err(cntryl_midge_core::common::MidgeError::Internal(
-                "failpoint: drop metadata mirror failed after local commit".to_string()
-            ))
-        );
-        event_loop.mirror_committed_ddl_within("drop column family", deadline)
     }
 
     pub(super) fn cancel_column_family_pending_work(

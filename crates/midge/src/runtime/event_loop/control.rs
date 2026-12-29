@@ -122,6 +122,7 @@ impl EventLoop {
         );
         let mut snapshot = self.state.runtime_metrics_snapshot();
         let read_path = self.state.diagnostics.snapshot();
+        snapshot.pending_cloud_uploads = self.pipeline.durability.inflight_segments();
         // Admission keeps this estimate only while a limit needs it.
         snapshot.estimated_pending_compaction_bytes = self.estimated_pending_compaction_bytes();
         snapshot.durability_waiters_fanned_out_total =
@@ -140,14 +141,7 @@ impl EventLoop {
             .actors
             .wal_actor
             .storage_budget()
-            .map(cntryl_midge_storage::LocalStorageBudget::budget_snapshot)
-            .or_else(|| {
-                self.actors
-                    .cloud_coordinator
-                    .hybrid_storage
-                    .as_ref()
-                    .map(|storage| storage.budget_snapshot())
-            });
+            .map(cntryl_midge_storage::LocalStorageBudget::budget_snapshot);
         if let Some(budget) = budget {
             snapshot.hybrid_max_local_bytes = budget.max_local_bytes;
             snapshot.hybrid_total_committed_bytes = budget.total_committed_bytes;
@@ -318,9 +312,7 @@ mod tests {
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         // Arrange
         let mut local = create_test_local_event_loop()?;
-        let mut cloud = create_test_cloud_event_loop(
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )?;
+        let mut cloud = create_test_cloud_event_loop()?;
         let local_response = local.routing.router.register(1, "SetRuntimeConfig");
         let cloud_response = cloud.routing.router.register(2, "SetRuntimeConfig");
         let same_mode_response = local.routing.router.register(3, "SetRuntimeConfig");

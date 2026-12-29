@@ -88,8 +88,12 @@ fn reflect(
     publication: Identity,
     deadline: &OperationDeadline,
 ) -> MidgeResult<()> {
-    #[cfg(feature = "failpoints")]
-    super::fail_after_local_journal_before_memory()?;
+    cntryl_midge_core::failpoints::fail_point!(
+        "midge::ddl::after_local_journal_before_memory",
+        |_| Err(MidgeError::Internal(
+            "failpoint: DDL local visibility failed".into()
+        ))
+    );
     let selection = Arc::new(state.wal.local_catalog()?.selected(deadline.remaining())?);
     if selection.root().manifest.id != publication || selection.root().intents.id != publication {
         return Err(MidgeError::Fenced(
@@ -104,7 +108,7 @@ fn reflect(
 
 fn fence(state: &mut RuntimeState) {
     state.mark_ddl_authority_ambiguous();
-    state.fence_metadata_until_reloaded();
+    state.fence_metadata_until_reopen();
 }
 
 pub(super) fn execute(

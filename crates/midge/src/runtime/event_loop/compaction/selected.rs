@@ -2,8 +2,8 @@
 //! The commit retires the inputs in the catalog. Their immutable handles
 //! and files remain available to snapshots that pinned the earlier cut.
 use super::{
-    CompactionCoordinator, CompactionPublishCompletion, CompactionPublishPhase, EventLoop,
-    MidgeError, MidgeResult, OperationDeadline, PendingCompactionPublication,
+    CompactionCoordinator, CompactionPublishCompletion, EventLoop, MidgeError, MidgeResult,
+    OperationDeadline, PendingCompactionPublication,
 };
 use crate::runtime::{
     actors::compaction::publication::{CloudPublication, LocalPublication, SelectedReceipt},
@@ -19,7 +19,6 @@ impl CompactionCoordinator {
         mut pending: PendingCompactionPublication,
         owner: &ManifestPublicationOwner,
     ) -> MidgeResult<()> {
-        pending.expected_phase = CompactionPublishPhase::SelectedCommitted;
         if event_loop.actors.compaction_actor.active_trivial_move() {
             pending.move_sources = event_loop
                 .actors
@@ -36,7 +35,7 @@ impl CompactionCoordinator {
             publication.publication_gate.release(owner);
             return Err(error);
         }
-        Self::submit_publication_phase(event_loop, CompactionPublishPhase::SelectedCommitted)
+        Self::submit_publication(event_loop)
     }
 
     pub(super) fn dispatch_selected(
@@ -72,8 +71,7 @@ impl CompactionCoordinator {
                     .as_ref()
                     .ok_or_else(|| MidgeError::Fenced("missing V6 compaction proof".into()))?;
                 let id = table.id();
-                if output.proof.is_some()
-                    || id.database != database
+                if id.database != database
                     || id.family != token.cf_id
                     || id.name() != output.metadata.name
                     || table.length() != output.metadata.size_bytes
@@ -145,7 +143,7 @@ impl CompactionCoordinator {
                 error.severity(),
                 Severity::OutcomeUnknown | Severity::Fenced | Severity::Fatal
             ) {
-                event_loop.state.fence_metadata_until_reloaded();
+                event_loop.state.fence_metadata_until_reopen();
                 event_loop.authority.compaction_fence.degrade();
             }
             Self::finish_failed_publication(event_loop, &error);

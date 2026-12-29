@@ -120,10 +120,8 @@ fn verification_health(
         Some(EngineHealth::Healthy) | None => {
             crate::runtime::storage_residue::classify_engine_health(
                 crate::runtime::storage_residue::HealthInputs {
-                    opened_in_salvage_mode: false,
                     write_stalled: false,
-                    persistence_anomaly_detected: false,
-                    pending_intents,
+                    persistence_anomaly_detected: pending_intents > 0,
                     orphan_ssts,
                 },
             )
@@ -456,7 +454,7 @@ mod tests {
         let (requests, queue) = crossbeam::channel::bounded(1);
         handle.msg_tx = requests;
         handle
-            .send(crate::runtime::RuntimeMsg::RetryGc)
+            .send(crate::runtime::RuntimeMsg::Shutdown)
             .expect("fill the queue");
 
         // Act
@@ -466,7 +464,7 @@ mod tests {
         let second = queue.recv_timeout(std::time::Duration::from_secs(10));
 
         // Assert
-        assert!(matches!(first, Ok(crate::runtime::RuntimeMsg::RetryGc)));
+        assert!(matches!(first, Ok(crate::runtime::RuntimeMsg::Shutdown)));
         assert!(
             matches!(
                 second,

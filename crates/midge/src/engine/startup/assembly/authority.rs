@@ -22,8 +22,7 @@ impl StartupAuthority {
         }
         let state = &recovered.state;
         let config = &recovered.runtime_config;
-        if config.hybrid_storage.is_some()
-            || config.lease_healthy.is_some()
+        if config.lease_healthy.is_some()
             || config.lease_validity.is_some()
             || config.leader_store.is_some()
             || config.leader_holder_id.is_some()
@@ -73,12 +72,7 @@ impl StartupAuthority {
                 let guard = lease.lease_guard.take().ok_or_else(|| {
                     MidgeError::Internal("startup lease guard was already transferred".into())
                 })?;
-                Ok(LeaseState::new(
-                    Arc::clone(&lease.lease),
-                    guard,
-                    heartbeat,
-                    handle.storage_budget.clone(),
-                ))
+                Ok(LeaseState::new(Arc::clone(&lease.lease), guard, heartbeat))
             }
         }
     }

@@ -1,5 +1,5 @@
 use super::super::{flush::FlushCoordinator, EventLoop, FlushWorkerMode};
-use super::{tests::recv_flush_result, FlushWorkerResult};
+use super::FlushWorkerResult;
 use crate::runtime::{
     snapshot_cache::SnapshotCache, state::LocalStartup, ResponseRouter, RuntimeConfig,
     RuntimeResponse, RuntimeState,
@@ -15,6 +15,14 @@ use cntryl_midge_durability::{
     wal::{encoding::TxnBatchRecord, WalOpKind},
 };
 use std::{path::Path, sync::Arc};
+
+fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
+    event_loop
+        .pipeline
+        .flush_worker_result_rx
+        .recv_timeout(std::time::Duration::from_mins(2))
+        .expect("flush worker result")
+}
 
 fn recover(device: &CrashDevice, owner: u8, memory: &ResourceBudget) -> MidgeResult<RuntimeState> {
     RuntimeState::try_from(LocalStartup {

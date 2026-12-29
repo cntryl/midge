@@ -1,7 +1,6 @@
 //! Transfer the selected journal once. Catalog publication is owned by the
 //! local journal or by the cloud control worker, never by both.
 use super::{Arc, Duration, Fs, MidgeError, MidgeResult, RuntimeState, WalState};
-use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::local::{CatalogHandle, Journal};
 use cntryl_midge_durability::selection::remote::{CacheOwner, CloudCheckpoint, CloudSelection};
@@ -101,7 +100,7 @@ impl WalState {
                 syncs,
                 writer: Mutex::new(Some(writer)),
             })),
-            ..Self::new(WalHistory::in_memory(prefix.writer_epoch))
+            ..Self::default()
         })
     }
 

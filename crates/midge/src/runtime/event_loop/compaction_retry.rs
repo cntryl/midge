@@ -192,13 +192,6 @@ impl EventLoop {
             return;
         }
         let compute = actor.shared_memory_budget();
-        let maintenance = self
-            .actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .and_then(|storage| storage.maintenance_memory());
-        let pool = maintenance.as_ref().unwrap_or(&compute);
         let reason = if over_capacity {
             "automatic compaction request exceeds idle capacity, check memory configuration"
         } else {
@@ -211,11 +204,10 @@ impl EventLoop {
             input_count,
             failure_count,
             retry_delay_ms = delay.as_millis(),
-            maintenance_used_bytes = pool.used(),
-            maintenance_limit_bytes = pool.limit(),
-            maintenance_peak_bytes = pool.peak(),
-            maintenance_owners = ?pool.reservation_owners(),
             compaction_used_bytes = compute.used(),
+            compaction_limit_bytes = compute.limit(),
+            compaction_peak_bytes = compute.peak(),
+            compaction_owners = ?compute.reservation_owners(),
             cursor_bytes = actor.cursor_memory_usage(),
             active_compactions = actor.active_count(),
             flush_inflight = self.actors.flush_actor.is_inflight(),

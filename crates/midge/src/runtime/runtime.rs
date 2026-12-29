@@ -70,7 +70,6 @@ impl Runtime {
                 DurabilityFrontiersSnapshot::default(),
             )),
             pending_cloud_uploads: Arc::new(ObservedPendingCloudUploads::new(0)),
-            storage_budget: None,
             read_authority: None,
             lifecycle: Arc::clone(&lifecycle),
             runtime_response_timeout,
@@ -132,9 +131,7 @@ impl Runtime {
                 wal_cloud_durable_seq: state.wal.frontiers.cloud_durable(),
             },
         ));
-        let pending_cloud_uploads = Arc::new(ObservedPendingCloudUploads::new(
-            state.cloud.pending_uploads.len(),
-        ));
+        let pending_cloud_uploads = Arc::new(ObservedPendingCloudUploads::new(0));
         // Startup recovery has already recorded counters into this diagnostics
         // instance. Hand the same instance to runtime handles and actors.
         self.diagnostics = Arc::clone(&state.diagnostics);
@@ -162,8 +159,7 @@ impl Runtime {
             diagnostics: Arc::clone(&self.diagnostics),
             durability_frontiers: Arc::clone(&durability_frontiers),
             pending_cloud_uploads: Arc::clone(&pending_cloud_uploads),
-            storage_budget: config.hybrid_storage.clone(),
-            read_authority: super::handle::CloudReadAuthority::from_config(&config, selected),
+            read_authority: selected,
             lifecycle,
             runtime_response_timeout,
         };

@@ -2198,8 +2198,20 @@ fn should_stop_strict_group_at_existing_batch_cap() -> MidgeResult<()> {
     Ok(())
 }
 
+/// Fill the queue of frozen memtables, so that every write has to wait.
+fn stall_writes(event_loop: &mut EventLoop) {
+    event_loop.state.limits.max_immutable_memtables = 1;
+    let family = event_loop.state.get_cf_mut(0).expect("default family");
+    if family.immutable_memtables.is_empty() {
+        family.immutable_memtables.push(Arc::new(
+            cntryl_midge_table::memtable::SkipListMemtable::new(),
+        ));
+    }
+    assert!(event_loop.state.should_hard_stall_writes(0));
+}
+
 fn fence_stalled_writer(fixture: &mut EventLoopFixture, expired: bool) {
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     if expired {
         let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
         validity
@@ -2276,7 +2288,7 @@ fn should_reject_new_stall_waiter_when_writer_authority_is_lost() -> MidgeResult
 fn should_fail_existing_stall_waiters_when_authority_expires_under_pressure() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     let first_rx = fixture.register(922);
     let second_rx = fixture.register(923);
     fixture.event_loop.handle_wait_for_write_stall_clear(922, 0);
@@ -2331,7 +2343,7 @@ fn should_fail_stall_waiter_when_verification_control_requests_keep_runtime_busy
 {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     let stall_rx = fixture.register(924);
     let metrics_rx = fixture.register(925);
     fixture.event_loop.handle_wait_for_write_stall_clear(924, 0);
@@ -2368,7 +2380,7 @@ fn should_fail_stall_waiter_when_verification_control_requests_keep_runtime_busy
 fn should_remove_cancelled_write_stall_waiter_from_all_indexes() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     fixture.event_loop.handle_wait_for_write_stall_clear(900, 0);
     assert_eq!(
         fixture

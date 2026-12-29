@@ -10,7 +10,6 @@ use crate::compaction::{Compactor, LeveledCompactionConfig};
 use crate::runtime::{next_request_id, RuntimeMsg};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_core::io::FsError;
 #[cfg(test)]
 use cntryl_midge_core::types::EntryType;
 use cntryl_midge_table::sst::SstFactory;
@@ -24,18 +23,6 @@ use std::sync::Arc;
 const OUTPUT_DIR: &str = "";
 mod local;
 mod moves;
-
-#[cfg(test)]
-#[path = "compaction/publication_tests.rs"]
-mod publication_tests;
-
-#[cfg(test)]
-#[path = "compaction/publication_budget_tests.rs"]
-mod publication_budget_tests;
-
-#[cfg(test)]
-#[path = "compaction/publication_error_tests.rs"]
-mod publication_error_tests;
 
 pub(crate) mod publication;
 
@@ -63,45 +50,20 @@ pub(crate) struct PreparedCompactionOutput {
     pub(crate) metadata: cntryl_midge_durability::metadata::intent::FileMeta,
     /// Proof of the exact V6 candidate read back on the compute worker.
     pub(crate) local: Option<cntryl_midge_durability::selection::table::VerifiedTable>,
-    /// Present only for a partition already uploaded to the authoritative
-    /// cloud. A local-only partition has nothing to prove remotely.
-    pub(crate) proof: Option<cntryl_midge_storage::hybrid::backend::GuardedObjectProof>,
 }
 
 pub(crate) type PreparedOutputsByName = std::collections::HashMap<String, PreparedCompactionOutput>;
 
 type PreparedCompactionOutputs = Arc<parking_lot::Mutex<PreparedOutputsByName>>;
 
-fn cleanup_failed_prepared_outputs(
-    prepared: &PreparedCompactionOutputs,
-    storage: Option<&Arc<dyn CompactionStorage>>,
-) {
-    let Some(storage) = storage else {
-        return;
-    };
-    // Never hold the registry mutex across provider work: the event loop can
-    // still inspect the active job while its owned compute task cleans up.
-    let mut outputs = std::mem::take(&mut *prepared.lock());
-    storage.cleanup_failed_outputs(&mut outputs);
-    prepared.lock().extend(outputs);
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct CompactionOutputAdmission<'a> {
-    budget: &'a cntryl_midge_core::common::resource_budget::ResourceBudget,
-    manual_deadline: Option<OperationDeadline>,
-    finalized: Option<&'a cntryl_midge_table::sst::traits::FinalizedSst>,
-}
-
 #[derive(Clone, Copy)]
 struct CompactionOutputWork<'a> {
-    /// Local V6 output staging, with inputs from the selected local or cloud catalog.
-    local: Option<&'a local::Compute>,
+    /// V6 output staging, with inputs from the local or cloud catalog.
+    local: &'a local::Compute,
     prepared: &'a PreparedCompactionOutputs,
     manual_deadline: Option<OperationDeadline>,
     budget: Option<&'a cntryl_midge_core::common::resource_budget::ResourceBudget>,
     grandparent_overlap_rolls: &'a Arc<std::sync::atomic::AtomicU64>,
-    staging_token: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
 }
 
 impl CompactionOutputWork<'_> {
@@ -113,7 +75,7 @@ impl CompactionOutputWork<'_> {
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<()> {
         let mut output = local::verify(factory, name, level, budget)?;
-        let private = self.local.and_then(|compute| compute.scratch.as_ref());
+        let private = self.local.scratch.as_ref();
         if let (Some(scratch), Some(proof)) = (private, &output.local) {
             scratch.completed(proof);
             output.scratch = Some(scratch.clone());
@@ -129,23 +91,14 @@ impl CompactionOutputWork<'_> {
         self,
         plan: &crate::compaction::CompactionPlan,
         source_fan_in: usize,
-        storage: Option<&dyn CompactionStorage>,
     ) -> crate::compaction::CompactionResources {
-        let target_sst_size = storage.map_or(plan.target_sst_size, |storage| {
-            plan.target_sst_size
-                .min(storage.immutable_file_partition_target(plan.compaction_memory_limit))
+        let budget = self.budget.cloned().unwrap_or_else(|| {
+            cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                plan.compaction_memory_limit,
+            )
         });
-        let budget = self
-            .budget
-            .cloned()
-            .or_else(|| storage.and_then(CompactionStorage::maintenance_memory))
-            .unwrap_or_else(|| {
-                cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-                    plan.compaction_memory_limit,
-                )
-            });
         crate::compaction::CompactionResources {
-            target_sst_size,
+            target_sst_size: plan.target_sst_size,
             source_fan_in,
             budget,
             grandparent_overlap_rolls: Some(Arc::clone(self.grandparent_overlap_rolls)),
@@ -189,294 +142,6 @@ fn check_manual_deadline(deadline: Option<OperationDeadline>, context: &str) -> 
     Ok(())
 }
 
-/// Storage capabilities required by compaction. Keeping this contract beside
-/// the consumer prevents the actor from depending on the complete hybrid
-/// storage coordinator.
-pub(crate) trait CompactionStorage: Send + Sync {
-    fn ephemeral_sst_cache_enabled(&self) -> bool;
-    fn max_local_bytes(&self) -> u64;
-    fn open_staging(
-        &self,
-    ) -> Result<
-        cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        cntryl_midge_storage::hybrid::actor::ReservationResult,
-    >;
-    fn grow_staging(
-        &self,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        required: u64,
-    ) -> Result<(), cntryl_midge_storage::hybrid::actor::ReservationResult>;
-    fn plan(
-        &self,
-        input_sizes: &[u64],
-    ) -> cntryl_midge_storage::hybrid::actor::StorageReservationToken;
-    fn retain_inputs(
-        &self,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        output_sizes: &[u64],
-    );
-    fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
-    /// Keep the charge for staging whose removal is unproven.
-    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken);
-    fn maintenance_memory(
-        &self,
-    ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget>;
-    fn immutable_file_partition_target(&self, pool: usize) -> usize;
-    fn stage_output_partition(
-        &self,
-        fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-        cf_id: u32,
-        level: u32,
-        name: &str,
-        path: &std::path::Path,
-        admission: CompactionOutputAdmission<'_>,
-    ) -> MidgeResult<PreparedCompactionOutput>;
-    /// Retain any uncertain residue; only the failed compute task's original
-    /// immutable identities can authorize cleanup of its unpublished outputs.
-    fn cleanup_failed_outputs(
-        &self,
-        outputs: &mut std::collections::HashMap<String, PreparedCompactionOutput>,
-    );
-}
-
-impl CompactionStorage for cntryl_midge_storage::HybridStorage {
-    fn cleanup_failed_outputs(
-        &self,
-        outputs: &mut std::collections::HashMap<String, PreparedCompactionOutput>,
-    ) {
-        // Cleanup is a separate ownership obligation, not an extension of the
-        // expired caller/publication deadline. The compute task remains joined
-        // before lease release, and every DELETE checks current write authority.
-        let deadline = OperationDeadline::from_budget(self.storage_io_timeout());
-        outputs.retain(|name, output| {
-            let Some(proof) = &output.proof else {
-                return true;
-            };
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.delete_unpublished_object_within(proof, &deadline)
-            }));
-            match attempt {
-                Ok(Ok(())) => false,
-                Ok(Err(error)) => {
-                    tracing::warn!(name, %error, "retaining uncertain failed compaction output");
-                    true
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        name,
-                        "retaining failed compaction output after cleanup panic"
-                    );
-                    true
-                }
-            }
-        });
-    }
-
-    fn ephemeral_sst_cache_enabled(&self) -> bool {
-        self.ephemeral_sst_cache_enabled()
-    }
-
-    fn max_local_bytes(&self) -> u64 {
-        self.budget_snapshot().max_local_bytes
-    }
-
-    fn open_staging(
-        &self,
-    ) -> Result<
-        cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        cntryl_midge_storage::hybrid::actor::ReservationResult,
-    > {
-        self.reserve_compaction_staging_with_token(0)
-    }
-
-    fn grow_staging(
-        &self,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        required: u64,
-    ) -> Result<(), cntryl_midge_storage::hybrid::actor::ReservationResult> {
-        self.grow_compaction_staging(token, required)
-    }
-
-    fn plan(
-        &self,
-        input_sizes: &[u64],
-    ) -> cntryl_midge_storage::hybrid::actor::StorageReservationToken {
-        self.compaction_planned_with_token(input_sizes)
-    }
-
-    fn retain_inputs(
-        &self,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        output_sizes: &[u64],
-    ) {
-        self.compaction_inputs_retained_with_token(token, output_sizes);
-    }
-
-    fn abort(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
-        self.compaction_aborted_with_token(token);
-    }
-
-    fn retain_staging(&self, token: cntryl_midge_storage::hybrid::actor::StorageReservationToken) {
-        self.retain_failed_compaction(token);
-    }
-
-    fn maintenance_memory(
-        &self,
-    ) -> Option<cntryl_midge_core::common::resource_budget::ResourceBudget> {
-        self.maintenance_memory()
-    }
-
-    fn immutable_file_partition_target(&self, pool: usize) -> usize {
-        cntryl_midge_storage::HybridStorage::immutable_file_partition_target(self, pool)
-    }
-
-    fn stage_output_partition(
-        &self,
-        fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-        cf_id: u32,
-        level: u32,
-        name: &str,
-        path: &std::path::Path,
-        admission: CompactionOutputAdmission<'_>,
-    ) -> MidgeResult<PreparedCompactionOutput> {
-        let (metadata, size, crc) =
-            summarize_output_partition(fs, cf_id, level, name, path, admission)?;
-        let key = cntryl_midge_core::cloud_layout::object_key(name);
-        let fs_path = cntryl_midge_table::sst::fs::fs_relative_sst_path(fs, path)?;
-        let source = cntryl_midge_storage::hybrid::backend::ImmutableFileSource {
-            key: &key,
-            fs: fs.as_ref(),
-            path: &fs_path,
-            size,
-            checksum: crc,
-        };
-        let proof = if let Some(deadline) = admission.manual_deadline {
-            self.publish_immutable_file_within(source, admission.budget, &deadline)?
-        } else {
-            self.publish_immutable_file(source, admission.budget)?
-        };
-        // Input authority has not changed. If the job fails, the completion
-        // path deletes this unreferenced object; it cannot lose an input.
-        if self.ephemeral_sst_cache_enabled() {
-            fs.remove_file(&fs_path).map_err(FsError::into_midge)?;
-        }
-        Ok(PreparedCompactionOutput {
-            scratch: None,
-            metadata,
-            local: None,
-            proof: Some(proof),
-        })
-    }
-}
-
-/// Summarize a finished partition into publishable metadata on the worker.
-///
-/// The trait implementation below owns remote staging; local-only compaction
-/// takes this same worker-side path without creating a remote proof.
-fn summarize_output_partition(
-    fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-    cf_id: u32,
-    level: u32,
-    name: &str,
-    path: &std::path::Path,
-    admission: CompactionOutputAdmission<'_>,
-) -> MidgeResult<(
-    cntryl_midge_durability::metadata::intent::FileMeta,
-    u64,
-    u32,
-)> {
-    check_manual_deadline(admission.manual_deadline, "before output summary")?;
-    let fs_path = cntryl_midge_table::sst::fs::fs_relative_sst_path(fs, path)?;
-    let (summary, size, crc) = if let Some(finalized) = admission.finalized {
-        let summary = finalized.summary.clone().ok_or_else(|| {
-            MidgeError::Corruption("compaction finalized an empty partition".into())
-        })?;
-        (summary, finalized.size_bytes, finalized.content_crc32c)
-    } else {
-        let summary = cntryl_midge_table::sst::fs::SstFileIo::summarize_with_fs_for_compaction(
-            &fs_path.0,
-            Arc::clone(fs),
-            admission.budget.clone(),
-        )?;
-        let (size, crc) = cntryl_midge_table::sst::fs::file_identity_with_fs(fs, path)?;
-        (summary, size, crc)
-    };
-    check_manual_deadline(admission.manual_deadline, "after output summary")?;
-    check_manual_deadline(admission.manual_deadline, "after output checksum")?;
-    if size != summary.size_bytes {
-        return Err(MidgeError::Corruption(
-            "compaction partition changed before upload".into(),
-        ));
-    }
-    Ok((
-        cntryl_midge_durability::metadata::intent::FileMeta {
-            name: name.to_string(),
-            level,
-            size_bytes: summary.size_bytes,
-            content_crc32c: Some(crc),
-            cf_id,
-            smallest_key: Some(summary.smallest_key),
-            largest_key: Some(summary.largest_key),
-            smallest_seq: Some(summary.smallest_seq),
-            largest_seq: Some(summary.largest_seq),
-            key_bounds_complete: true,
-            earliest_expiration_millis: summary.earliest_expiration_millis,
-        },
-        size,
-        crc,
-    ))
-}
-
-fn stage_local_output_partition(
-    fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-    cf_id: u32,
-    level: u32,
-    name: &str,
-    path: &std::path::Path,
-    admission: CompactionOutputAdmission<'_>,
-) -> MidgeResult<PreparedCompactionOutput> {
-    let (metadata, _size, _crc) =
-        summarize_output_partition(fs, cf_id, level, name, path, admission)?;
-    Ok(PreparedCompactionOutput {
-        scratch: None,
-        metadata,
-        local: None,
-        proof: None,
-    })
-}
-
-/// Record a partition that was staged on the compaction worker. The actor owns
-/// only the per-job map and the post-record failpoint; remote summarization,
-/// upload, and eviction belong to `CompactionStorage`.
-#[allow(clippy::too_many_arguments)]
-fn record_staged_output_partition(
-    storage: Option<&dyn CompactionStorage>,
-    fs: &Arc<dyn cntryl_midge_core::io::Fs>,
-    prepared: &PreparedCompactionOutputs,
-    cf_id: u32,
-    level: u32,
-    name: &str,
-    path: &std::path::Path,
-    admission: CompactionOutputAdmission<'_>,
-) -> MidgeResult<()> {
-    let Some(storage) = storage else {
-        let output = stage_local_output_partition(fs, cf_id, level, name, path, admission)?;
-        prepared.lock().insert(name.to_string(), output);
-        return Ok(());
-    };
-    let output = storage.stage_output_partition(fs, cf_id, level, name, path, admission)?;
-    prepared.lock().insert(name.to_string(), output);
-    cntryl_midge_core::failpoints::fail_point!(
-        "midge::compaction::after_remote_partition_evicted",
-        |_| {
-            Err(MidgeError::Internal(
-                "failpoint: compaction interrupted after remote partition eviction".into(),
-            ))
-        }
-    );
-    Ok(())
-}
-
 /// Actor handling SST compaction
 #[derive(Clone, Copy)]
 enum ActiveCompactionOperation {
@@ -494,8 +159,6 @@ pub struct CompactionJobActor {
     active_job_reservation: Option<jobs::CompactionJobGuard>,
     /// Whether a compaction is currently running
     compaction_running: bool,
-    /// SST factory for creating readers/writers
-    sst_factory: Arc<dyn SstFactory>,
     /// Compaction strategy
     compactor: Compactor,
     target_sst_size: usize,
@@ -505,10 +168,6 @@ pub struct CompactionJobActor {
     /// resumes after this ID so a perpetually eligible low ID cannot starve
     /// unrelated families.
     last_scheduled_cf: Option<cntryl_midge_core::types::ColumnFamilyId>,
-    /// Accounting reservation for the one active compaction. The actor
-    /// serializes compactions, but the token still prevents a delayed terminal
-    /// message from settling a later operation.
-    storage_reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
     /// Exact manifest inputs owned by the active operation.
     active_input_ssts: Vec<String>,
     active_input_metadata: Vec<cntryl_midge_durability::metadata::FileMeta>,
@@ -535,8 +194,7 @@ pub struct CompactionJobActor {
     /// Exact terminal worker error transferred out-of-band so the public
     /// runtime message shape remains unchanged.
     worker_error: Arc<std::sync::Mutex<Option<MidgeError>>>,
-    /// Metadata and exact provider identities proved before each remote
-    /// partition's local staging file was released.
+    /// Metadata and proofs of the verified output tables.
     prepared_outputs: PreparedCompactionOutputs,
     grandparent_overlap_rolls: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -550,10 +208,7 @@ impl CompactionJobActor {
     pub(crate) fn max_grandparent_overlap_bytes(&self) -> u64 {
         self.compactor.config.max_grandparent_overlap_bytes
     }
-    pub fn new_with_config(
-        sst_factory: Arc<dyn SstFactory>,
-        config: LeveledCompactionConfig,
-    ) -> Self {
+    pub fn new_with_config(config: LeveledCompactionConfig) -> Self {
         Self {
             active_job_id: None,
             completed_outputs: None,
@@ -562,13 +217,11 @@ impl CompactionJobActor {
             jobs: jobs::CompactionJobs::new(1),
             active_job_reservation: None,
             compaction_running: false,
-            sst_factory,
             compactor: Compactor::with_config(config),
             target_sst_size: crate::compaction::DEFAULT_TARGET_SST_SIZE,
             compaction_memory_limit: crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT,
             memory_budget: None,
             last_scheduled_cf: None,
-            storage_reservation: None,
             active_input_ssts: Vec::new(),
             active_input_metadata: Vec::new(),
             active_operation: ActiveCompactionOperation::Rewrite,
@@ -612,24 +265,10 @@ impl CompactionJobActor {
     /// Prefer input bytes within four admitted output targets, returning to
     /// the scheduler between publications. An indivisible overlap still uses
     /// the complete conservative input set; this is not a hard work cap.
-    pub(crate) fn configure_work_target(&mut self, storage: Option<&dyn CompactionStorage>) {
-        let mut partition_target = self
+    pub(crate) fn configure_work_target(&mut self) {
+        let partition_target = self
             .target_sst_size
             .min((self.compaction_memory_limit / 2).max(1));
-        if let Some(storage) = storage {
-            partition_target = partition_target.min(
-                storage
-                    .immutable_file_partition_target(self.compaction_memory_limit)
-                    .max(1),
-            );
-            if storage.ephemeral_sst_cache_enabled() {
-                // Prefer smaller turns so a rewrite can share staging with
-                // the WAL, flush, and other rewrites.
-                let staging_target =
-                    usize::try_from(storage.max_local_bytes() / 8).unwrap_or(usize::MAX);
-                partition_target = partition_target.min(staging_target.max(1));
-            }
-        }
         self.compactor
             .set_work_target_bytes(Some(partition_target.saturating_mul(4)));
     }
@@ -637,17 +276,6 @@ impl CompactionJobActor {
     #[cfg(test)]
     pub fn l0_file_count_threshold(&self) -> usize {
         self.compactor.config.l0_file_count_threshold
-    }
-
-    /// Open an SST reader using the actor's configured `SstFactory`
-    #[cfg(test)]
-    pub fn open_sst_reader(
-        &self,
-        path: &std::path::Path,
-    ) -> cntryl_midge_core::common::MidgeResult<
-        Box<dyn cntryl_midge_table::sst::traits::SstReaderExt>,
-    > {
-        self.sst_factory.open(path)
     }
 
     fn check_compaction_with_mode(
@@ -667,7 +295,7 @@ impl CompactionJobActor {
             return Ok(None);
         }
 
-        let files = state.compactable_files();
+        let files = &state.manifest.files;
         // Count files per level for logging
         let mut level_counts = [0usize; 7];
         for file in files.iter() {
@@ -799,142 +427,39 @@ impl CompactionJobActor {
 
     /// Execute a compaction plan
     ///
-    /// If SBA is available, notifies it before and after compaction for disk accounting.
     pub fn run_compaction(
         &mut self,
         state: &mut RuntimeState,
         plan: &crate::compaction::CompactionPlan,
-        sba: Option<&Arc<dyn CompactionStorage>>,
         worker_msg_tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
         manual_deadline: Option<OperationDeadline>,
         compression: &CompressionPolicy,
     ) -> MidgeResult<Vec<String>> {
         check_manual_deadline(manual_deadline, "before actor preparation")?;
-        let local = local::Compute::capture(state, compression, sba.is_some())?;
-        let mut plan = plan.clone();
-        if let Some(hybrid) = sba.filter(|hybrid| hybrid.ephemeral_sst_cache_enabled()) {
-            let target_limit = usize::try_from(hybrid.max_local_bytes() / 8).unwrap_or(usize::MAX);
-            if target_limit == 0 {
-                return Err(MidgeError::ResourceLimit(
-                    "local storage budget cannot hold a compaction partition".into(),
-                ));
-            }
-            plan.target_sst_size = plan.target_sst_size.min(target_limit);
-        }
-        let trivial_move = moves::eligible(&plan, &state.manifest.files, local.is_some());
-        self.prepare_compaction(state, &plan, if trivial_move { None } else { sba })?;
+        let local = local::Compute::capture(state, compression)?;
+        let trivial_move = moves::eligible(plan, &state.manifest.files);
+        self.prepare_compaction(state, plan)?;
         if trivial_move {
             self.active_operation = ActiveCompactionOperation::Move;
         }
         self.active_manual_deadline = manual_deadline;
         if let Err(error) = check_manual_deadline(manual_deadline, "after actor preparation") {
-            self.abort_compaction(state, &plan, sba, Some(&error));
+            self.finish_active_bookkeeping(state, &plan.input_files);
             return Err(error);
         }
         if let Some(tx) = worker_msg_tx {
-            let result = self.run_async_compaction(tx, &plan, sba.cloned(), local);
+            let result = self.run_async_compaction(tx, plan, local);
             if result.is_err() {
-                self.abort_compaction(state, &plan, sba, result.as_ref().err());
+                self.finish_active_bookkeeping(state, &plan.input_files);
             }
             return result;
         }
 
-        let result = self.run_sync_compaction(&plan, sba, local.as_ref());
+        let result = self.run_sync_compaction(plan, &local);
         if result.is_err() {
-            self.abort_compaction(state, &plan, sba, result.as_ref().err());
+            self.finish_active_bookkeeping(state, &plan.input_files);
         }
         result
-    }
-
-    fn abort_compaction(
-        &mut self,
-        state: &mut RuntimeState,
-        plan: &crate::compaction::CompactionPlan,
-        sba: Option<&Arc<dyn CompactionStorage>>,
-        error: Option<&MidgeError>,
-    ) {
-        self.finish_active_bookkeeping(state, &plan.input_files);
-        if let (Some(hybrid), Some(token)) = (sba, self.storage_reservation.take()) {
-            self.settle_compaction_error_reservation(hybrid.as_ref(), token, error);
-        }
-    }
-
-    pub(crate) fn settle_compaction_error_reservation(
-        &self,
-        hybrid: &dyn CompactionStorage,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        error: Option<&MidgeError>,
-    ) {
-        if hybrid.ephemeral_sst_cache_enabled()
-            && error.is_some()
-            && (!self.sst_factory.compaction_scratch_cleanup_verified()
-                || !self.repair_scratch_cleanup_verified())
-        {
-            // Error type cannot prove deletion: cancellation, resource limits
-            // and corrupt inputs can all follow partial scratch writes.
-            tracing::warn!(
-                ?token,
-                "retaining compaction staging allowance because scratch cleanup is unverified"
-            );
-            hybrid.retain_staging(token);
-        } else {
-            self.settle_failed_compaction_reservation(hybrid, token);
-        }
-    }
-
-    pub(crate) fn settle_failed_compaction_reservation(
-        &self,
-        hybrid: &dyn CompactionStorage,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-    ) {
-        if hybrid.ephemeral_sst_cache_enabled() && !self.repair_scratch_cleanup_verified() {
-            tracing::warn!(?token, "retaining compaction staging allowance because overlap-repair scratch cleanup is unverified");
-            hybrid.retain_staging(token);
-            return;
-        }
-        if !hybrid.ephemeral_sst_cache_enabled() {
-            hybrid.abort(token);
-            return;
-        }
-        match self.retained_output_bytes(Path::new(OUTPUT_DIR)) {
-            // Verified empty scratch only needs to release its staging token.
-            // No new generation is resident alongside the inputs.
-            Ok(0) => hybrid.abort(token),
-            Ok(bytes) => hybrid.retain_inputs(token, &[bytes]),
-            Err(error) => {
-                // An unreadable directory cannot prove cleanup. Leaving the
-                // token charged is a safe capacity leak until startup readback.
-                tracing::warn!(%error, ?token, "retaining compaction staging allowance because residue cannot be measured");
-                hybrid.retain_staging(token);
-            }
-        }
-    }
-
-    fn repair_scratch_cleanup_verified(&self) -> bool {
-        let fs = self.sst_factory.output_fs();
-        let path = Path::new(OUTPUT_DIR).join(cntryl_midge_table::sst::fs::REPAIR_DIR_NAME);
-        let key = match cntryl_midge_table::sst::fs::fs_relative_sst_path(&fs, &path) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(%error, "cannot verify overlap-repair scratch cleanup");
-                return false;
-            }
-        };
-        match fs.exists(&key) {
-            Ok(false) => return true,
-            Ok(true) => {}
-            Err(error) => {
-                tracing::warn!(%error, "cannot verify overlap-repair scratch cleanup");
-                return false;
-            }
-        }
-        match fs.list_dir(&key) {
-            Ok(entries) => entries.is_empty(),
-            Err(error) => {
-                tracing::warn!(%error, "cannot verify overlap-repair scratch cleanup");
-                false
-            }
-        }
     }
 
     pub(crate) fn captured_input_metadata(&self) -> &[cntryl_midge_durability::metadata::FileMeta] {
@@ -998,23 +523,6 @@ impl CompactionJobActor {
         Ok(self.active_started_at)
     }
 
-    #[cfg(test)]
-    pub(crate) fn prepare_publication_generation_for_test(
-        &mut self,
-        cf_id: u32,
-        target_level: u32,
-        generation: u64,
-    ) -> MidgeResult<()> {
-        let accepted = self.accepted_output_generation(cf_id, target_level)?;
-        if accepted != 0 && accepted != generation {
-            return Err(MidgeError::Fenced(
-                "test publication cannot replace a known accepted generation".into(),
-            ));
-        }
-        self.active_output_generation = Some((cf_id, target_level, generation));
-        Ok(())
-    }
-
     pub(crate) fn active_same_level_repair(&self) -> bool {
         matches!(self.active_operation, ActiveCompactionOperation::Repair)
     }
@@ -1038,74 +546,22 @@ impl CompactionJobActor {
         self.active_source_fragmentation.as_deref()
     }
 
-    fn retained_output_bytes(&self, output_dir: &std::path::Path) -> MidgeResult<u64> {
-        let generation = self.active_output_generation.ok_or_else(|| {
-            MidgeError::Internal("failed compaction output identity is unavailable".into())
-        })?;
-        let fs = self.sst_factory.output_fs();
-        let sample = cntryl_midge_table::sst::fs::fs_relative_sst_path(
-            &fs,
-            &output_dir.join("placeholder.sst"),
-        )?;
-        let directory = cntryl_midge_core::io::FsPath::new(
-            std::path::Path::new(&sample.0)
-                .parent()
-                .unwrap_or(std::path::Path::new(""))
-                .to_string_lossy(),
-        );
-        let entries = match fs.list_dir(&directory) {
-            Ok(entries) => entries,
-            Err(cntryl_midge_core::io::FsError::NotFound(_)) => return Ok(0),
-            Err(error) => return Err(error.into_midge()),
-        };
-        let mut bytes = 0_u64;
-        for entry in entries {
-            let name = entry.name.as_str();
-            let name = name.strip_suffix(".tmp").unwrap_or(name);
-            let Some((cf, level, output_generation, _)) =
-                cntryl_midge_core::cloud_layout::parse_compaction_file_name(name)
-            else {
-                continue;
-            };
-            if (cf, level, output_generation) != generation {
-                continue;
-            }
-            if entry.is_dir {
-                return Err(MidgeError::Internal(
-                    "compaction residue is not a regular file".into(),
-                ));
-            }
-            let entry_path = cntryl_midge_table::sst::fs::fs_relative_sst_path(
-                &fs,
-                &output_dir.join(&entry.name),
-            )?;
-            bytes = bytes
-                .checked_add(fs.metadata(&entry_path).map_err(FsError::into_midge)?.len)
-                .ok_or_else(|| {
-                    MidgeError::ResourceLimit("compaction residue size overflow".into())
-                })?;
-        }
-        Ok(bytes)
-    }
-
     /// Handle compaction completion
     pub fn handle_complete(
         &mut self,
         state: &mut RuntimeState,
         input_ssts: &[String],
         output_ssts: &[String],
-    ) -> Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken> {
+    ) {
         // Invariant: completion only clears in-memory "running" state. The
         // actual authority switch happens when manifest publication removes the
         // old SSTs and adds the replacement set.
         self.join_completed_worker();
-        self.finish_publication(state, input_ssts, output_ssts)
+        self.finish_publication(state, input_ssts, output_ssts);
     }
 
     /// Join the compute worker after it posts its terminal message, retaining
-    /// the active operation and its admission reservation until publication
-    /// has completed. A publication worker may still need to retain inputs if
-    /// its authoritative metadata handoff fails.
+    /// the active operation until publication has completed.
     pub(crate) fn join_completed_worker(&mut self) {
         let _ = self.join_worker();
     }
@@ -1117,7 +573,7 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
         output_ssts: &[String],
-    ) -> Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken> {
+    ) {
         self.finish_active_bookkeeping(state, input_ssts);
 
         tracing::info!(
@@ -1125,62 +581,19 @@ impl CompactionJobActor {
             output_count = output_ssts.len(),
             "Compaction completed"
         );
-
-        self.storage_reservation.take()
     }
 
     /// Cancel and join any active worker before runtime shutdown releases its
     /// storage lease. The worker checks this flag before and after output
     /// finalization, so it cannot publish or leave a staged replacement after
     /// shutdown has begun.
-    pub fn cancel_and_join_worker(
-        &mut self,
-        state: &mut RuntimeState,
-        sba: Option<&Arc<dyn CompactionStorage>>,
-    ) {
+    pub fn cancel_and_join_worker(&mut self, state: &mut RuntimeState) {
         self.worker_cancel.store(true, Ordering::Release);
-        let mut staged_outputs = self.join_worker();
-        if state.manifest.is_selected() || self.active_trivial_move() {
-            // A move returned live names. Selected candidates might already
-            // be covered by a durable intent. Neither permits blind cleanup.
-            staged_outputs.clear();
-        }
-        if !self.compaction_running {
-            return;
-        }
-
-        let mut cleanup_failed = false;
-        let fs = self.sst_factory.output_fs();
-        for output in staged_outputs {
-            let path = Path::new(OUTPUT_DIR).join(&output);
-            let result = cntryl_midge_table::sst::fs::fs_relative_sst_path(&fs, &path)
-                .and_then(|fs_path| fs.remove_file(&fs_path).map_err(FsError::into_midge));
-            match result {
-                Ok(()) => {
-                    tracing::debug!(file = %path.display(), "removed canceled compaction output");
-                }
-                Err(MidgeError::NotFound) => {}
-                Err(error) => {
-                    cleanup_failed = true;
-                    state.mark_persistence_anomaly();
-                    tracing::warn!(file = %path.display(), %error, "retaining canceled compaction output after cleanup failure");
-                }
-            }
-        }
-
+        // The outputs might already be covered by a durable intent, and a
+        // move returned live names, so neither permits blind cleanup.
+        let _ = self.join_worker();
         let active_inputs = self.active_input_ssts.clone();
         self.finish_active_bookkeeping(state, &active_inputs);
-        if let (Some(hybrid), Some(token)) = (sba, self.storage_reservation.take()) {
-            if cleanup_failed && hybrid.ephemeral_sst_cache_enabled() {
-                tracing::warn!(
-                    ?token,
-                    "retaining canceled compaction staging allowance after cleanup failure"
-                );
-                hybrid.retain_staging(token);
-            } else {
-                self.settle_failed_compaction_reservation(hybrid.as_ref(), token);
-            }
-        }
     }
 
     fn join_worker(&mut self) -> Vec<String> {
@@ -1274,7 +687,6 @@ impl CompactionJobActor {
         &mut self,
         state: &mut RuntimeState,
         plan: &crate::compaction::CompactionPlan,
-        sba: Option<&Arc<dyn CompactionStorage>>,
     ) -> MidgeResult<()> {
         if self.compaction_running {
             return Err(cntryl_midge_core::common::MidgeError::WriteStall(
@@ -1287,17 +699,6 @@ impl CompactionJobActor {
         self.completion_emitted = false;
         self.worker_succeeded = None;
         let job_reservation = self.jobs.reserve(plan, &state.manifest.files)?;
-        self.storage_reservation =
-            if let Some(hybrid) = sba.filter(|hybrid| hybrid.ephemeral_sst_cache_enabled()) {
-                Some(hybrid.open_staging().map_err(|pressure| {
-                    MidgeError::WriteStall(format!(
-                        "local compaction staging budget unavailable: {pressure:?}"
-                    ))
-                })?)
-            } else {
-                None
-            };
-
         self.compaction_running = true;
         self.active_job_reservation = Some(job_reservation);
         self.active_manual_deadline = None;
@@ -1332,18 +733,6 @@ impl CompactionJobActor {
             .compacting_ssts
             .extend(plan.input_files.clone());
 
-        let input_sizes: Vec<u64> = state
-            .manifest
-            .files
-            .iter()
-            .filter(|f| plan.input_files.contains(&f.name))
-            .map(|f| f.size_bytes)
-            .collect();
-
-        if self.storage_reservation.is_none() {
-            self.storage_reservation = sba.map(|hybrid| hybrid.plan(&input_sizes));
-        }
-
         tracing::info!(
             input_count = plan.input_files.len(),
             source_level = plan.source_level,
@@ -1365,30 +754,6 @@ impl CompactionJobActor {
         state: &mut RuntimeState,
         input_ssts: &[String],
     ) -> MidgeResult<()> {
-        self.prepare_for_completion_with_storage_test(state, input_ssts, None, 0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_repair_for_completion_test(
-        &mut self,
-        state: &mut RuntimeState,
-        input_ssts: &[String],
-        level: u32,
-    ) -> MidgeResult<()> {
-        let mut plan = crate::compaction::CompactionPlan::new(0, level, level);
-        plan.source_files = input_ssts.to_vec();
-        plan.input_files = input_ssts.to_vec();
-        self.prepare_compaction(state, &plan, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_for_completion_with_storage_test(
-        &mut self,
-        state: &mut RuntimeState,
-        input_ssts: &[String],
-        storage: Option<&Arc<dyn CompactionStorage>>,
-        staged_bytes: u64,
-    ) -> MidgeResult<()> {
         let cf_id = input_ssts
             .first()
             .and_then(|name| {
@@ -1402,20 +767,26 @@ impl CompactionJobActor {
             .unwrap_or(0);
         let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
         plan.input_files = input_ssts.to_vec();
-        self.prepare_compaction(state, &plan, storage)?;
-        if let Some((storage, token)) = storage.zip(self.storage_reservation) {
-            storage
-                .grow_staging(token, staged_bytes)
-                .expect("fixture staging capacity");
-        }
-        Ok(())
+        self.prepare_compaction(state, &plan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_repair_for_completion_test(
+        &mut self,
+        state: &mut RuntimeState,
+        input_ssts: &[String],
+        level: u32,
+    ) -> MidgeResult<()> {
+        let mut plan = crate::compaction::CompactionPlan::new(0, level, level);
+        plan.source_files = input_ssts.to_vec();
+        plan.input_files = input_ssts.to_vec();
+        self.prepare_compaction(state, &plan)
     }
 
     fn run_sync_compaction(
         &mut self,
         plan: &crate::compaction::CompactionPlan,
-        sba: Option<&Arc<dyn CompactionStorage>>,
-        local: Option<&local::Compute>,
+        local: &local::Compute,
     ) -> MidgeResult<Vec<String>> {
         if self.active_trivial_move() {
             let mut names = plan.input_files.clone();
@@ -1425,24 +796,18 @@ impl CompactionJobActor {
         let output_ssts = Self::execute_with_storage(
             plan,
             self.compactor.config.max_compaction_input_files,
-            self.sst_factory.as_ref(),
             Path::new(OUTPUT_DIR),
             None,
-            sba,
             CompactionOutputWork {
                 local,
                 prepared: &self.prepared_outputs,
                 manual_deadline: self.active_manual_deadline,
                 budget: self.memory_budget.as_ref(),
                 grandparent_overlap_rolls: &self.grandparent_overlap_rolls,
-                staging_token: self.storage_reservation,
             },
         )
         .inspect_err(|_| {
-            if let Some(compute) = local {
-                compute.failed(self.active_manual_deadline);
-            }
-            cleanup_failed_prepared_outputs(&self.prepared_outputs, sba);
+            local.failed(self.active_manual_deadline);
         })?;
 
         tracing::info!(
@@ -1456,79 +821,45 @@ impl CompactionJobActor {
     fn execute_with_storage(
         plan: &crate::compaction::CompactionPlan,
         source_fan_in: usize,
-        factory: &dyn SstFactory,
         output_dir: &std::path::Path,
         abort_check: Option<&dyn Fn() -> bool>,
-        storage: Option<&Arc<dyn CompactionStorage>>,
         work: CompactionOutputWork<'_>,
     ) -> MidgeResult<Vec<String>> {
         check_manual_deadline(work.manual_deadline, "before compute")?;
-        let selected = work
-            .local
-            .map(|input| input.factory(plan.cf_id, work.manual_deadline))
-            .transpose()?;
-        let factory = selected
-            .as_ref()
-            .map_or(factory, |table| table as &dyn SstFactory);
-        let output_fs = factory.output_fs();
-        let private = work.local.and_then(|compute| compute.scratch.as_ref());
-        let resources = work.resources(plan, source_fan_in, storage.map(Arc::as_ref));
+        let factory = work.local.factory(plan.cf_id, work.manual_deadline)?;
+        let private = work.local.scratch.as_ref();
+        let resources = work.resources(plan, source_fan_in);
         let budget = resources.budget.clone();
         let sink =
             |name: &str,
-             path: &std::path::Path,
+             _path: &std::path::Path,
              budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
-             finalized: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
-                if let Some(table) = &selected {
-                    return work.record_selected(table, name, plan.target_level, budget);
-                }
-                record_staged_output_partition(
-                    storage.map(Arc::as_ref),
-                    &output_fs,
-                    work.prepared,
-                    plan.cf_id,
-                    plan.target_level,
-                    name,
-                    path,
-                    CompactionOutputAdmission {
-                        budget,
-                        manual_deadline: work.manual_deadline,
-                        finalized,
-                    },
-                )
+             _finalized: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
+                work.record_selected(&factory, name, plan.target_level, budget)
             };
-        // Installed even without cloud storage: summarizing on the worker is
-        // what keeps a local-only compaction's full-file re-read and CRC off
-        // the event loop.
         let output_sink = Some(&sink as &crate::compaction::CompactionOutputSink<'_>);
         let abort_cause = std::cell::Cell::new(None);
         let combined_abort =
             combined_compaction_abort(abort_check, work.manual_deadline, &abort_cause);
         let compute_abort = (abort_check.is_some() || work.manual_deadline.is_some())
             .then_some(&combined_abort as &dyn Fn() -> bool);
-        let staging = storage.zip(work.staging_token);
-        let capacity = private
-            .map(|scratch| scratch.capacity())
-            .or_else(|| staging.map(|(storage, _)| storage.max_local_bytes()));
+        let capacity = private.map(|scratch| scratch.capacity());
         let claimed = std::cell::Cell::new(0);
         let reserve = |required: usize| {
-            if let (Some(compute), Some(scratch)) = (work.local, private) {
-                compute.make_room(scratch, &budget, work.manual_deadline)?;
-            }
-            if required > claimed.get() {
-                if let Some(scratch) = private {
+            if let Some(scratch) = private {
+                work.local
+                    .make_room(scratch, &budget, work.manual_deadline)?;
+                if required > claimed.get() {
                     scratch.reserve(required as u64)?;
-                } else if let Some((storage, token)) = staging {
-                    Self::grow_output_staging(storage.as_ref(), token, required)?;
+                    claimed.set(required);
                 }
-                claimed.set(required);
             }
             Ok(())
         };
         let output_ssts = crate::compaction::execute_compaction_at_target(
             plan,
             resources,
-            factory,
+            &factory,
             output_dir,
             compute_abort,
             output_sink,
@@ -1548,8 +879,7 @@ impl CompactionJobActor {
             error => error,
         })?;
         check_manual_deadline(work.manual_deadline, "after compute")?;
-        if selected.is_some()
-            && output_ssts.is_empty()
+        if output_ssts.is_empty()
             && !plan.point_tombstone_gc_eligible
             && !plan.range_tombstone_gc_eligible
         {
@@ -1560,34 +890,12 @@ impl CompactionJobActor {
         Ok(output_ssts)
     }
 
-    fn grow_output_staging(
-        storage: &dyn CompactionStorage,
-        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
-        required: usize,
-    ) -> MidgeResult<()> {
-        let capacity = storage.max_local_bytes();
-        if required as u64 > capacity {
-            return Err(MidgeError::ResourceLimit(format!(
-                "local compaction staging requires {required} bytes, exceeding {capacity}-byte capacity"
-            )));
-        }
-        storage
-            .grow_staging(token, required as u64)
-            .map_err(|pressure| {
-                MidgeError::WriteStall(format!(
-                    "local compaction staging requires {required} bytes: {pressure:?}"
-                ))
-            })
-    }
-
     fn run_async_compaction(
         &mut self,
         tx: crossbeam::channel::Sender<RuntimeMsg>,
         plan: &crate::compaction::CompactionPlan,
-        hybrid_storage: Option<Arc<dyn CompactionStorage>>,
-        local: Option<local::Compute>,
+        local: local::Compute,
     ) -> MidgeResult<Vec<String>> {
-        let sst_factory = Arc::clone(&self.sst_factory);
         let output_dir = Path::new(OUTPUT_DIR);
         let input_files = plan.input_files.clone();
         let plan_clone = plan.clone();
@@ -1599,7 +907,6 @@ impl CompactionJobActor {
         let memory_budget = self.memory_budget.clone();
         let trivial_move = self.active_trivial_move();
         let manual_deadline = self.active_manual_deadline;
-        let staging_token = self.storage_reservation;
         let source_fan_in = self.compactor.config.max_compaction_input_files;
         store_compaction_worker_error(&worker_error, None);
         let job_id = next_request_id()?;
@@ -1633,17 +940,14 @@ impl CompactionJobActor {
                 } else { Self::execute_with_storage(
                     &plan_clone,
                     source_fan_in,
-                    sst_factory.as_ref(),
                     output_dir,
                     Some(&abort_check),
-                    hybrid_storage.as_ref(),
                     CompactionOutputWork {
-                        local: local.as_ref(),
+                        local: &local,
                         prepared: &prepared_outputs,
                         manual_deadline,
                         budget: memory_budget.as_ref(),
                         grandparent_overlap_rolls: &grandparent_overlap_rolls,
-                        staging_token,
                     },
                 ) };
 
@@ -1675,10 +979,7 @@ impl CompactionJobActor {
             };
             let succeeded = error.is_none();
             if !succeeded {
-                if let Some(compute) = &local {
-                    compute.failed(manual_deadline);
-                }
-                cleanup_failed_prepared_outputs(&prepared_outputs, hybrid_storage.as_ref());
+                local.failed(manual_deadline);
             }
             store_compaction_worker_error(&worker_error, error.as_ref());
 
@@ -1729,18 +1030,6 @@ impl CompactionJobActor {
             .take()
     }
 
-    /// Names of remote partitions uploaded by the current job. Their
-    /// generation was reserved durably before upload and is never reused,
-    /// and no manifest or intent names them until publication, so after a
-    /// failed job they are provably unreferenced.
-    pub(crate) fn take_prepared_output_names(&self) -> Vec<String> {
-        self.prepared_outputs
-            .lock()
-            .drain()
-            .map(|(name, _)| name)
-            .collect()
-    }
-
     /// The outputs of the current job, which owns this list alone: every
     /// admission empties it. Before the job's intent is recorded, nothing
     /// else names them.
@@ -1785,40 +1074,6 @@ impl CompactionJobActor {
                 Ok(output)
             })
             .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_outputs_from_local_files_for_test(
-        &self,
-        output_ssts: &[String],
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        target_level: u32,
-        sst_dir: &std::path::Path,
-    ) -> MidgeResult<Vec<PreparedCompactionOutput>> {
-        let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-            self.compaction_memory_limit.max(1),
-        );
-        let mut prepared = self.prepared_outputs.lock();
-        for name in output_ssts {
-            if prepared.contains_key(name) {
-                continue;
-            }
-            let output = stage_local_output_partition(
-                &self.sst_factory.output_fs(),
-                cf_id,
-                target_level,
-                name,
-                &sst_dir.join(name),
-                CompactionOutputAdmission {
-                    budget: &budget,
-                    manual_deadline: None,
-                    finalized: None,
-                },
-            )?;
-            prepared.insert(name.clone(), output);
-        }
-        drop(prepared);
-        self.prepared_outputs_exact(output_ssts, cf_id, target_level)
     }
 
     /// Seed an output the worker would have staged, so a publication test can
@@ -1880,7 +1135,8 @@ mod tests {
     fn should_not_block_worker_when_completion_queue_is_full() {
         // Arrange
         let (tx, rx) = crossbeam::channel::bounded(1);
-        tx.send(RuntimeMsg::RetryGc).expect("fill completion queue");
+        tx.send(RuntimeMsg::Shutdown)
+            .expect("fill completion queue");
         let plan = crate::compaction::CompactionPlan::new(0, 0, 1);
         let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(1);
 
@@ -1901,204 +1157,6 @@ mod tests {
             drop(rx);
             worker.join().expect("join notification worker");
         });
-    }
-
-    #[test]
-    fn should_keep_failed_output_bytes_charged_when_compaction_residue_remains() -> MidgeResult<()>
-    {
-        // Arrange
-        let temp = tempfile::tempdir()?;
-        let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-        let mut actor =
-            CompactionActor::new(Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(
-                cntryl_midge_core::io::subdirectory(
-                    Arc::clone(&state.fs),
-                    cntryl_midge_table::sst::fs::SST_DIR,
-                ),
-                4096,
-            )));
-        let cloud = Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-            temp.path().join("cloud"),
-        )?);
-        let hybrid = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-            cloud,
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::new(1_000),
-        ));
-        hybrid.enable_ephemeral_sst_cache(1_000);
-        let compaction_storage: Arc<dyn CompactionStorage> = hybrid.clone();
-        let plan = crate::compaction::CompactionPlan::new(0, 0, 1).with_output_seq(42);
-        actor.prepare_compaction(&mut state, &plan, Some(&compaction_storage))?;
-        let residue =
-            state
-                .host_sst_dir()
-                .join(cntryl_midge_core::cloud_layout::compaction_file_name(
-                    0, 1, 42, 0,
-                ));
-        std::fs::create_dir_all(state.host_sst_dir())?;
-        std::fs::write(&residue, [0_u8; 300])?;
-
-        // Act
-        actor.abort_compaction(&mut state, &plan, Some(&compaction_storage), None);
-
-        // Assert
-        assert!(residue.exists());
-        assert_eq!(hybrid.budget_snapshot().total_committed_bytes, 300);
-        assert!(hybrid.admit_local_wal_bytes(701).is_err());
-        Ok(())
-    }
-
-    struct BlockingFinalizeFactory {
-        delegate: Arc<dyn cntryl_midge_table::sst::SstFactory>,
-        reached_finalize: std::sync::mpsc::SyncSender<()>,
-        cancel_probe: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
-    }
-
-    impl cntryl_midge_table::sst::SstFactory for BlockingFinalizeFactory {
-        fn output_fs(&self) -> Arc<dyn cntryl_midge_core::io::Fs> {
-            self.delegate.output_fs()
-        }
-
-        fn compaction_scratch_cleanup_verified(&self) -> bool {
-            self.delegate.compaction_scratch_cleanup_verified()
-        }
-
-        fn create_for_compaction(
-            &self,
-            budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
-        ) -> MidgeResult<Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>> {
-            Ok(Box::new(BlockingFinalizeWriter {
-                inner: self.delegate.create_for_compaction(budget)?,
-                reached_finalize: self.reached_finalize.clone(),
-                cancel_probe: Arc::clone(&self.cancel_probe),
-            }))
-        }
-
-        fn open_for_compaction(
-            &self,
-            path: &std::path::Path,
-            budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
-        ) -> MidgeResult<Box<dyn cntryl_midge_table::sst::traits::SstReaderExt>> {
-            self.delegate.open_for_compaction(path, budget)
-        }
-
-        #[cfg(test)]
-        fn create(&self) -> MidgeResult<Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>> {
-            Ok(Box::new(BlockingFinalizeWriter {
-                inner: self.delegate.create()?,
-                reached_finalize: self.reached_finalize.clone(),
-                cancel_probe: Arc::clone(&self.cancel_probe),
-            }))
-        }
-
-        fn open(
-            &self,
-            path: &std::path::Path,
-        ) -> MidgeResult<Box<dyn cntryl_midge_table::sst::traits::SstReaderExt>> {
-            self.delegate.open(path)
-        }
-    }
-
-    struct BlockingFinalizeWriter {
-        inner: Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>,
-        reached_finalize: std::sync::mpsc::SyncSender<()>,
-        cancel_probe: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
-    }
-
-    impl cntryl_midge_table::sst::traits::DynSstWriter for BlockingFinalizeWriter {
-        fn estimated_size_bytes(&self) -> usize {
-            self.inner.estimated_size_bytes()
-        }
-
-        fn finish_to_path(self: Box<Self>, path: &std::path::Path) -> MidgeResult<()> {
-            let Self {
-                inner,
-                reached_finalize,
-                cancel_probe,
-            } = *self;
-            let result = inner.finish_to_path(path);
-            let _ = reached_finalize.try_send(());
-            let cancel = cancel_probe
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .cloned()
-                .expect("install worker cancellation probe before compaction");
-            while !cancel.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            result
-        }
-
-        fn encoded_size_upper_bound(&self) -> Option<usize> {
-            self.inner.encoded_size_upper_bound()
-        }
-
-        fn encoded_size_upper_bound_after_sorted_entry(
-            &self,
-            key: &[u8],
-            value: Option<&[u8]>,
-        ) -> Option<usize> {
-            self.inner
-                .encoded_size_upper_bound_after_sorted_entry(key, value)
-        }
-
-        fn additional_range_tombstone_size_upper_bound(
-            &self,
-            start: &[u8],
-            end: &[u8],
-        ) -> Option<usize> {
-            self.inner
-                .additional_range_tombstone_size_upper_bound(start, end)
-        }
-
-        #[cfg(test)]
-        fn add_with_meta(
-            &mut self,
-            key: &[u8],
-            value: Option<&[u8]>,
-            seq: u64,
-            op_type: EntryType,
-            expiration: Option<u64>,
-        ) -> MidgeResult<()> {
-            self.inner
-                .add_with_meta(key, value, seq, op_type, expiration)
-        }
-
-        fn add_sorted_with_meta(
-            &mut self,
-            key: &[u8],
-            value: Option<&[u8]>,
-            seq: u64,
-            op_type: EntryType,
-            expiration: Option<u64>,
-        ) -> MidgeResult<()> {
-            self.inner
-                .add_sorted_with_meta(key, value, seq, op_type, expiration)
-        }
-
-        fn add_range_tombstone(&mut self, start: &[u8], end: &[u8], seq: u64) -> MidgeResult<()> {
-            self.inner.add_range_tombstone(start, end, seq)
-        }
-
-        fn finish_bytes(self: Box<Self>) -> MidgeResult<Vec<u8>> {
-            let Self {
-                inner,
-                reached_finalize,
-                cancel_probe,
-            } = *self;
-            let bytes = inner.finish_bytes()?;
-            let _ = reached_finalize.try_send(());
-            let cancel = cancel_probe
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .cloned()
-                .expect("install worker cancellation probe before compaction");
-            while !cancel.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            Ok(bytes)
-        }
     }
 
     fn make_l0_file(
@@ -2138,18 +1196,13 @@ mod tests {
     }
 
     fn create_test_compaction_actor() -> CompactionActor {
-        // Use the modern io::Fs-backed factory
-        let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
-        let sst_factory = Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 64 * 1024));
-        CompactionActor::new(sst_factory)
+        CompactionActor::new()
     }
 
     fn create_test_compaction_actor_with_config(
         config: LeveledCompactionConfig,
     ) -> CompactionActor {
-        let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
-        let sst_factory = Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 64 * 1024));
-        CompactionActor::new_with_config(sst_factory, config)
+        CompactionActor::new_with_config(config)
     }
 
     #[test]
@@ -2205,13 +1258,13 @@ mod tests {
 
         // Act - drive the real state transition that guards concurrent compactions
         actor
-            .prepare_compaction(&mut state, &plan, None)
+            .prepare_compaction(&mut state, &plan)
             .expect("prepare compaction");
 
         // Assert
         assert!(actor.compaction_running);
         assert_eq!(actor.active_input_ssts, plan.input_files);
-        assert!(actor.prepare_compaction(&mut state, &plan, None).is_err());
+        assert!(actor.prepare_compaction(&mut state, &plan).is_err());
     }
 
     #[test]
@@ -2231,17 +1284,16 @@ mod tests {
             .expect("compaction planning")
             .expect("expected compaction plan");
         actor
-            .prepare_compaction(&mut state, &plan, None)
+            .prepare_compaction(&mut state, &plan)
             .expect("prepare compaction");
         assert!(actor.compaction_running);
 
         // Act - the real completion handler, not a direct field write
-        let leftover_token = actor.handle_complete(&mut state, &plan.input_files, &[]);
+        actor.handle_complete(&mut state, &plan.input_files, &[]);
 
         // Assert
         assert!(!actor.compaction_running);
         assert_eq!(actor.active_input_ssts.len(), 0);
-        assert!(leftover_token.is_none());
         assert!(state
             .compaction
             .compacting_ssts
@@ -2555,127 +1607,5 @@ mod tests {
         // Assert
         assert_eq!(plan.source_files, vec!["one-soft-l0.sst".to_string()]);
         assert_eq!(plan.source_level, 0);
-    }
-
-    fn write_shutdown_compaction_input(
-        state: &mut RuntimeState,
-        factory: &dyn SstFactory,
-        input_name: &str,
-    ) -> Vec<u8> {
-        let input_path = state.host_sst_dir().join(input_name);
-        let mut input_writer = factory.create().expect("create input SST writer");
-        input_writer
-            .add_with_meta(
-                b"key",
-                Some(b"authoritative value"),
-                1,
-                EntryType::Put,
-                None,
-            )
-            .expect("write input value");
-        cntryl_midge_table::sst::fs::finish_writer_to_path(input_writer, &input_path)
-            .expect("finalize input SST");
-        let input_bytes = std::fs::read(&input_path).expect("read input fixture");
-        state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name: input_name.to_string(),
-                level: 0,
-                size_bytes: u64::try_from(input_bytes.len()).expect("input size fits u64"),
-                cf_id: 0,
-                smallest_key: Some(b"key".to_vec()),
-                largest_key: Some(b"key".to_vec()),
-                ..Default::default()
-            });
-        input_bytes
-    }
-
-    #[test]
-    fn should_reconcile_compaction_state_given_shutdown_mid_async_compaction() {
-        // Arrange
-        let temp = tempfile::tempdir().expect("temp dir");
-        let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-        std::fs::create_dir_all(state.host_sst_dir()).expect("create SST dir");
-        let input_name = "000000_00_00000000000000000001.sst".to_string();
-        let output_name = "000000_01_00000000000000000002.sst".to_string();
-        let input_path = state.host_sst_dir().join(&input_name);
-        let output_path = state.host_sst_dir().join(&output_name);
-        let real_fs = Arc::new(
-            cntryl_midge_core::io::RealFs::new(state.host_sst_dir()).expect("create real SST fs"),
-        );
-        let delegate: Arc<dyn cntryl_midge_table::sst::SstFactory> =
-            Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(real_fs, 4096));
-        let input_bytes =
-            write_shutdown_compaction_input(&mut state, delegate.as_ref(), &input_name);
-
-        let cloud = Arc::new(
-            cntryl_midge_storage::filesystem::FileSystem::new(temp.path().join("hybrid-cloud"))
-                .expect("create cloud storage"),
-        );
-        let hybrid = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-            cloud,
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        ));
-        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
-        let cancel_probe = Arc::new(std::sync::Mutex::new(None));
-        let factory = Arc::new(BlockingFinalizeFactory {
-            delegate,
-            reached_finalize: reached_tx,
-            cancel_probe: Arc::clone(&cancel_probe),
-        });
-        let mut actor = CompactionActor::new(factory);
-        let compaction_storage: Arc<dyn CompactionStorage> = hybrid.clone();
-        *cancel_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(Arc::clone(&actor.worker_cancel));
-        let mut plan = crate::compaction::CompactionPlan::new(0, 0, 1).with_output_seq(2);
-        plan.add_test_source(input_name.clone());
-        let (completion_tx, completion_rx) = crossbeam::channel::unbounded();
-        actor
-            .run_compaction(
-                &mut state,
-                &plan,
-                Some(&compaction_storage),
-                Some(completion_tx),
-                None,
-                &CompressionPolicy::default(),
-            )
-            .expect("launch actual async compaction");
-        assert_eq!(state.active_compactions.load(Ordering::SeqCst), 1);
-        assert!(hybrid.budget_snapshot().total_committed_bytes > 0);
-        reached_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("real compaction worker must reach output finalization");
-
-        // Act
-        actor.cancel_and_join_worker(&mut state, Some(&compaction_storage));
-        actor.cancel_and_join_worker(&mut state, Some(&compaction_storage));
-
-        // Assert
-        assert!(matches!(
-            completion_rx.recv_timeout(std::time::Duration::from_secs(1)),
-            Ok(RuntimeMsg::CompactionComplete {
-                succeeded: false,
-                output_ssts,
-                ..
-            }) if output_ssts.is_empty()
-        ));
-        assert!(
-            actor.worker_handle.is_none(),
-            "shutdown must join the worker"
-        );
-        assert_eq!(state.active_compactions.load(Ordering::SeqCst), 0);
-        assert_eq!(state.compaction.compacting_ssts.len(), 0);
-        assert_eq!(
-            std::fs::read(&input_path).expect("read retained input"),
-            input_bytes,
-            "shutdown must retain authoritative inputs byte-for-byte"
-        );
-        assert!(!output_path.exists(), "shutdown must remove staged output");
-        assert_eq!(hybrid.budget_snapshot().total_committed_bytes, 0);
-        assert!(actor.storage_reservation.is_none());
     }
 }

@@ -1,7 +1,6 @@
 #[cfg(test)]
 use super::control::RuntimeConfigUpdate;
 #[cfg(test)]
-use super::gc::GcCoordinator;
 #[cfg(test)]
 use super::wal::AppendRequest;
 use super::{
@@ -114,7 +113,6 @@ impl RuntimeDispatcher {
             msg @ RuntimeMsg::ManifestDropColumnFamily { .. } => {
                 Self::drop_column_family(event_loop, msg, msg_rx)
             }
-            RuntimeMsg::RetryGc => event_loop.retry_gc(),
             RuntimeMsg::Test(msg) => Self::handle_test_message(event_loop, msg, msg_rx),
             _ => unreachable!("message handled before dispatch routing"),
         }
@@ -331,16 +329,14 @@ impl RuntimeDispatcher {
         msg_rx: &Receiver<RuntimeMsg>,
     ) -> HandleOutcome {
         match msg {
-            TestRuntimeMsg::ManifestPersist { request_id, origin } => {
-                ManifestCoordinator::persist(event_loop, request_id, origin)
-            }
             TestRuntimeMsg::Noop { .. }
             | TestRuntimeMsg::StartupPing { .. }
             | TestRuntimeMsg::GetRuntimeConfig { .. }
             | TestRuntimeMsg::GetCurrentSequence { .. }
             | TestRuntimeMsg::WalRotate { .. }
-            | TestRuntimeMsg::CheckCompaction { .. }
-            | TestRuntimeMsg::CheckGc { .. } => Self::handle_test_control_message(event_loop, &msg),
+            | TestRuntimeMsg::CheckCompaction { .. } => {
+                Self::handle_test_control_message(event_loop, &msg)
+            }
             TestRuntimeMsg::CaptureReadSnapshot { .. }
             | TestRuntimeMsg::RegisterSnapshot { .. }
             | TestRuntimeMsg::UnregisterSnapshot { .. } => {
@@ -349,11 +345,7 @@ impl RuntimeDispatcher {
             TestRuntimeMsg::WalAppend { .. } | TestRuntimeMsg::WalAppendDeleteRange { .. } => {
                 Self::handle_test_wal_message(event_loop, msg, msg_rx)
             }
-            TestRuntimeMsg::FlushComplete { .. }
-            | TestRuntimeMsg::RunCompaction { .. }
-            | TestRuntimeMsg::DeleteObsoleteSsts { .. }
-            | TestRuntimeMsg::ManifestAddSst { .. }
-            | TestRuntimeMsg::ManifestCompactionComplete { .. } => {
+            TestRuntimeMsg::RunCompaction { .. } => {
                 Self::handle_test_storage_message(event_loop, msg)
             }
             TestRuntimeMsg::Read { .. } | TestRuntimeMsg::RangeScan { .. } => {
@@ -382,9 +374,6 @@ impl RuntimeDispatcher {
             }
             TestRuntimeMsg::CheckCompaction { request_id } => {
                 return CompactionCoordinator::check(event_loop, request_id)
-            }
-            TestRuntimeMsg::CheckGc { request_id } => {
-                return GcCoordinator::check(event_loop, request_id)
             }
             _ => unreachable!("non-control hook routed to handle_test_control_message"),
         }
@@ -469,30 +458,9 @@ impl RuntimeDispatcher {
         msg: TestRuntimeMsg,
     ) -> HandleOutcome {
         match msg {
-            TestRuntimeMsg::FlushComplete {
-                request_id,
-                cf_id,
-                sst_name,
-                sequence,
-            } => {
-                FlushCoordinator::flush_complete(event_loop, request_id, cf_id, &sst_name, sequence)
-            }
             TestRuntimeMsg::RunCompaction { request_id, plan } => {
                 CompactionCoordinator::run(event_loop, request_id, plan)
             }
-            TestRuntimeMsg::DeleteObsoleteSsts {
-                request_id,
-                sst_names,
-            } => GcCoordinator::delete_obsolete_ssts(event_loop, request_id, &sst_names),
-            TestRuntimeMsg::ManifestAddSst {
-                request_id,
-                file_meta,
-            } => ManifestCoordinator::add_sst(event_loop, request_id, &file_meta),
-            TestRuntimeMsg::ManifestCompactionComplete {
-                request_id,
-                removed,
-                added,
-            } => ManifestCoordinator::compaction_complete(event_loop, request_id, &removed, &added),
             _ => unreachable!("non-storage hook routed to handle_test_storage_message"),
         }
     }

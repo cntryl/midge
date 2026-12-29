@@ -29,15 +29,7 @@ pub(super) fn publish(
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<()> {
     let (send, receive) = crossbeam::channel::bounded(1);
-    let mut actor = FlushActor::new_with_worker_count(
-        &state.fs,
-        false,
-        opts.compression_policy(),
-        &send,
-        workspace,
-        None,
-        1,
-    )?;
+    let mut actor = FlushActor::new_with_worker_count(&state.fs, false, &send, workspace, 1)?;
     drop(send);
     let handle = state
         .wal

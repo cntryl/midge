@@ -34,18 +34,16 @@ impl FlushPublicationAccounting {
 
 impl RuntimeState {
     pub(crate) fn metadata_accounting(&self) -> &Owner {
-        self.manifest_store.accounting_owner()
+        &self.accounting
     }
 
     pub(crate) fn metadata_medium(&self) -> Medium {
-        // Bound once when ManifestStore is created. Do not inspect a wrapper's
-        // host_addressing or an ambient shutdown/recovery flag here.
-        self.manifest_store.accounting_medium()
+        self.accounting_medium
     }
 
     #[cfg(feature = "internal-testing")]
     pub(crate) fn checkpoint_metrics(&self) -> MetricsHandle {
-        self.manifest_store.accounting_handle()
+        self.accounting.handle()
     }
 
     pub(crate) fn accept_flush_publication_attempt(&mut self, flush_id: u64, started: Instant) {

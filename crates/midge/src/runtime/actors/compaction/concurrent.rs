@@ -1,10 +1,9 @@
 //! Bounded independent job owners sharing admission and compute workers.
-use super::{jobs, pool, CompactionJobActor, CompactionMode, CompactionStorage};
+use super::{jobs, pool, CompactionJobActor, CompactionMode};
 use crate::compaction::{CompactionPlan, LeveledCompactionConfig};
 use crate::runtime::{RuntimeMsg, RuntimeState};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_table::sst::SstFactory;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -62,7 +61,6 @@ pub struct CompactionActor {
     target_sst_size: usize,
     last_scheduled_cf: Option<u32>,
     cursors: crate::compaction::strategy::CompactionCursors,
-    hybrid_memory_attached: bool,
 }
 
 impl Deref for CompactionActor {
@@ -79,12 +77,12 @@ impl DerefMut for CompactionActor {
 
 impl CompactionActor {
     #[cfg(test)]
-    pub fn new(factory: Arc<dyn SstFactory>) -> Self {
-        Self::new_with_config(factory, LeveledCompactionConfig::default())
+    pub fn new() -> Self {
+        Self::new_with_config(LeveledCompactionConfig::default())
     }
 
-    pub fn new_with_config(factory: Arc<dyn SstFactory>, config: LeveledCompactionConfig) -> Self {
-        let core = CompactionJobActor::new_with_config(factory, config);
+    pub fn new_with_config(config: LeveledCompactionConfig) -> Self {
+        let core = CompactionJobActor::new_with_config(config);
         let jobs = Arc::clone(&core.jobs);
         Self {
             global_memory_limit: core.compaction_memory_limit,
@@ -96,7 +94,6 @@ impl CompactionActor {
             pool: None,
             last_scheduled_cf: None,
             cursors: crate::compaction::strategy::CompactionCursors::new(),
-            hybrid_memory_attached: false,
         }
     }
 
@@ -119,17 +116,6 @@ impl CompactionActor {
     pub(crate) fn has_capacity(&self) -> bool {
         self.active_count() < self.slots.len()
     }
-    pub(crate) fn can_admit_plan(
-        &self,
-        plan: &CompactionPlan,
-        files: &[cntryl_midge_durability::metadata::FileMeta],
-    ) -> bool {
-        self.has_capacity() && self.jobs.available(plan, files)
-    }
-    pub(crate) fn concurrency_limit(&self) -> usize {
-        self.slots.len()
-    }
-
     pub(crate) fn configure_concurrency(&mut self, limit: usize) -> MidgeResult<()> {
         if !(1..=64).contains(&limit) {
             return Err(MidgeError::InvalidArgument(
@@ -141,7 +127,6 @@ impl CompactionActor {
                 "cannot resize active compaction owners".into(),
             ));
         }
-        let factory = Arc::clone(&self.slots[0].sst_factory);
         let config = self.slots[0].compactor.config.clone();
         // Every owner reports rolls to the one engine counter; a rebuilt slot
         // must not fall back to a private one.
@@ -150,10 +135,7 @@ impl CompactionActor {
         self.jobs = jobs::CompactionJobs::new(limit);
         self.slots = (0..limit)
             .map(|_| {
-                let worker_factory = factory
-                    .fork_for_worker()
-                    .unwrap_or_else(|| Arc::clone(&factory));
-                let mut core = CompactionJobActor::new_with_config(worker_factory, config.clone());
+                let mut core = CompactionJobActor::new_with_config(config.clone());
                 core.jobs = Arc::clone(&self.jobs);
                 core.set_grandparent_overlap_roll_counter(Arc::clone(&rolls));
                 core.set_execution_limits(self.target_sst_size, self.global_memory_limit);
@@ -173,7 +155,6 @@ impl CompactionActor {
         self.global_memory_limit = memory;
         self.cursors = crate::compaction::strategy::CompactionCursors::new();
         self.memory = ResourceBudget::new(memory);
-        self.hybrid_memory_attached = false;
         for slot in &mut self.slots {
             slot.set_execution_limits(target, memory);
         }
@@ -202,9 +183,9 @@ impl CompactionActor {
     pub(crate) fn target_sst_size(&self) -> usize {
         self.target_sst_size
     }
-    pub(crate) fn configure_work_target(&mut self, storage: Option<&dyn CompactionStorage>) {
+    pub(crate) fn configure_work_target(&mut self) {
         for slot in &mut self.slots {
-            slot.configure_work_target(storage);
+            slot.configure_work_target();
         }
     }
 
@@ -250,7 +231,6 @@ impl CompactionActor {
         &mut self,
         state: &mut RuntimeState,
         plan: &CompactionPlan,
-        storage: Option<&Arc<dyn CompactionStorage>>,
         tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
         deadline: Option<OperationDeadline>,
         compression: &cntryl_midge_core::codec::CompressionPolicy,
@@ -266,25 +246,11 @@ impl CompactionActor {
             ));
         }
         self.selected = index;
-        if !self.hybrid_memory_attached {
-            if let Some(parent) = storage.and_then(|storage| storage.maintenance_memory()) {
-                self.cursors = crate::compaction::strategy::CompactionCursors::new();
-                self.memory = parent
-                    .child(self.global_memory_limit)
-                    .with_owner("compaction selection");
-                self.hybrid_memory_attached = true;
-            }
-        }
         let limit = self.compaction_memory_limit();
         self.slots[index].compaction_memory_limit = limit;
         // Each owner charges its actual working set to the same parent.
         // A small job leaves the balance available to any disjoint owner.
-        let worker = self.memory.child(limit);
-        self.slots[index].memory_budget = Some(if self.hybrid_memory_attached {
-            worker.with_owner("compaction compute")
-        } else {
-            worker
-        });
+        self.slots[index].memory_budget = Some(self.memory.child(limit));
         if tx.is_some() {
             if self.pool.is_none() {
                 self.pool = Some(pool::CompactionPool::new(self.slots.len())?);
@@ -306,8 +272,7 @@ impl CompactionActor {
                 new_reservation = Some(self.memory.reserve(charge, "compaction selection cursor")?);
             }
         }
-        let result =
-            self.slots[index].run_compaction(state, plan, storage, tx, deadline, compression);
+        let result = self.slots[index].run_compaction(state, plan, tx, deadline, compression);
         if let Some(charge) = cursor_charge {
             if result.is_ok() {
                 // Admission only marks input files in the manifest; publication happens later.
@@ -481,36 +446,12 @@ impl CompactionActor {
         None
     }
 
-    pub(crate) fn protected_sst_names(&self) -> Vec<String> {
-        let mut names = std::collections::BTreeSet::new();
-        for slot in self.slots.iter().filter(|slot| slot.compaction_running) {
-            names.extend(slot.active_input_ssts.iter().cloned());
-            names.extend(slot.prepared_outputs.lock().keys().cloned());
-        }
-        names.into_iter().collect()
-    }
-
-    pub(crate) fn protected_output_generations(&self) -> Vec<(u32, u64)> {
-        self.slots
-            .iter()
-            .filter(|slot| slot.compaction_running)
-            .filter_map(|slot| {
-                slot.active_output_generation
-                    .map(|(cf, _, generation)| (cf, generation))
-            })
-            .collect()
-    }
-
-    pub fn cancel_and_join_worker(
-        &mut self,
-        state: &mut RuntimeState,
-        storage: Option<&Arc<dyn CompactionStorage>>,
-    ) {
+    pub fn cancel_and_join_worker(&mut self, state: &mut RuntimeState) {
         for slot in &self.slots {
             slot.worker_cancel.store(true, Ordering::Release);
         }
         for slot in &mut self.slots {
-            slot.cancel_and_join_worker(state, storage);
+            slot.cancel_and_join_worker(state);
         }
     }
 

@@ -4,12 +4,12 @@
 //! - Appending records to WAL
 //! - Syncing WAL to disk
 //! - Rotating WAL segments
-//! - Handing sealed WAL segments to hybrid storage for cloud upload
+//! - Handing sealed WAL segments to the cloud owner
 //! - Tracking `local_durable_seq` and `cloud_durable_seq` frontiers
 //! - Managing pending requests waiting for cloud durability
 //!
 //! ARCHITECTURAL RULES:
-//! - Uses the recovery-owned journal or opens the ledger's active segment
+//! - Appends through the journal that recovery left
 //! - Assigns global sequence numbers via `state.next_sequence()`
 //! - Tracks two durability frontiers for `CloudAsync` mode
 //! - Does NOT block event loop waiting for cloud
@@ -38,7 +38,7 @@
 //!   durable work, degrades health, and records a sealed segment that needs
 //!   restart recovery. A transition never returns while still `Transitioning`;
 //! - the frontier-moving entry points (`begin_sync_transition`,
-//!   `commit_sync_transition`, `flush_for_cloud_upload_within`, `rotate`,
+//!   `commit_sync_transition`, `rotate`, `submit_selected_seal`,
 //!   `complete_cloud_upload_seal`, `cancel_reversible_cloud_flush`) require a
 //!   protocol ticket or rotation receipt, so no caller can run half of a
 //!   paired transition.
@@ -49,7 +49,7 @@ use apply_op::TransactionApplyOp;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_durability::wal::policy::BatchConfig;
-use cntryl_midge_durability::wal::{DurabilityPolicy, FsWalFactoryIo, WalRecord, WalWriter};
+use cntryl_midge_durability::wal::{DurabilityPolicy, WalRecord, WalWriter};
 #[cfg(all(test, feature = "failpoints"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -411,63 +411,6 @@ pub(crate) use validation_proof::{CommitValidationProof, ValidationCut};
 
 impl WalActor {
     #[cfg(test)]
-    pub(crate) fn reopen_empty_writer_from_state_for_test(
-        &mut self,
-        state: &RuntimeState,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if self.pending_sync_count != 0
-            || self.bytes_since_sync != 0
-            || state.wal.pending_writes != 0
-        {
-            return Err(cntryl_midge_core::common::MidgeError::Internal(
-                "cannot realign WAL fixture with pending writes or syncs".into(),
-            ));
-        }
-        let fs = state.wal.history.segment_files().ok_or_else(|| {
-            cntryl_midge_core::common::MidgeError::Internal(
-                "cannot realign a memory-mode WAL fixture writer".into(),
-            )
-        })?;
-        let writer = match &self.io {
-            WalIoState::Open { writer, .. }
-                if writer.tail().first_seq.is_none()
-                    && writer.tail().last_seq.is_none()
-                    && writer.current_pos()
-                        == cntryl_midge_durability::wal::format::HEADER_LEN as u64 =>
-            {
-                FsWalFactoryIo::new(Arc::clone(&fs))
-                    .with_io_timeout(self.storage_io_timeout)
-                    .with_counters(self.counters.clone())
-                    .with_write_authority(self.write_authority())
-                    .open_segment(state.wal.open_segment())?
-            }
-            WalIoState::Open { .. } => {
-                return Err(cntryl_midge_core::common::MidgeError::Internal(
-                    "cannot realign WAL fixture after the writer has accepted records".into(),
-                ));
-            }
-            _ => {
-                return Err(cntryl_midge_core::common::MidgeError::Internal(
-                    "cannot realign WAL fixture while the actor is not open".into(),
-                ));
-            }
-        };
-        match &mut self.io {
-            WalIoState::Open {
-                fs: current_fs,
-                writer: current_writer,
-            } => {
-                *current_fs = fs;
-                *current_writer = writer;
-                Ok(())
-            }
-            _ => Err(cntryl_midge_core::common::MidgeError::Internal(
-                "WAL actor changed state while realigning fixture writer".into(),
-            )),
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn replace_writer_for_test(&mut self, writer: Box<dyn WalWriter>) {
         writer.set_write_authority(self.write_authority());
         match &mut self.io {
@@ -484,16 +427,6 @@ impl WalActor {
                 panic!("cannot replace a WAL writer while the actor is not open")
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_filesystem_for_test(
-        &mut self,
-        fs: Arc<dyn Fs>,
-        writer: Box<dyn WalWriter>,
-    ) {
-        writer.set_write_authority(self.write_authority());
-        self.io = WalIoState::Open { fs, writer };
     }
 
     /// Stop the private WAL before asking the cloud owner to release.
@@ -545,15 +478,6 @@ impl WalActor {
             WalIoState::Memory
             | WalIoState::Transitioning { writer: None, .. }
             | WalIoState::Fenced { .. } => None,
-        }
-    }
-
-    fn filesystem(&self) -> Option<Arc<dyn Fs>> {
-        match &self.io {
-            WalIoState::Open { fs, .. }
-            | WalIoState::Transitioning { fs, .. }
-            | WalIoState::Fenced { fs, .. } => Some(Arc::clone(fs)),
-            WalIoState::Memory => None,
         }
     }
 
@@ -670,28 +594,6 @@ impl WalActor {
     fn mark_transition_sealed(&mut self, segment_id: u64) {
         if let WalIoState::Transitioning { sealed_segment, .. } = &mut self.io {
             *sealed_segment = Some(segment_id);
-        }
-    }
-
-    fn take_transition_writer(&mut self) -> Option<Box<dyn WalWriter>> {
-        match &mut self.io {
-            WalIoState::Transitioning { writer, .. } => writer.take(),
-            WalIoState::Memory | WalIoState::Open { .. } | WalIoState::Fenced { .. } => None,
-        }
-    }
-
-    fn install_transition_writer(&mut self, writer: Box<dyn WalWriter>) -> MidgeResult<()> {
-        writer.set_write_authority(self.write_authority());
-        match &mut self.io {
-            WalIoState::Transitioning {
-                writer: current, ..
-            } => {
-                *current = Some(writer);
-                Ok(())
-            }
-            _ => Err(MidgeError::Internal(
-                "replacement WAL writer arrived outside rotation transition".to_string(),
-            )),
         }
     }
 
@@ -822,8 +724,8 @@ impl WalActor {
         });
     }
 
-    /// Open the WAL actor over `state`'s segment ledger: a file-backed WAL
-    /// appends to the ledger's open segment, a memory-mode one nowhere.
+    /// Open the WAL actor over the journal that recovery left in `state`.
+    /// Memory mode appends nowhere.
     pub(crate) fn open(
         state: &RuntimeState,
         durability_policy: DurabilityPolicy,
@@ -842,16 +744,12 @@ impl WalActor {
                 writer,
             }
         } else {
-            match state.wal.history.segment_files() {
-                None => WalIoState::Memory,
-                Some(fs) => {
-                    let factory = FsWalFactoryIo::new(Arc::clone(&fs))
-                        .with_io_timeout(storage_io_timeout)
-                        .with_counters(counters.clone());
-                    let writer = factory.open_segment(state.wal.open_segment())?;
-                    WalIoState::Open { fs, writer }
-                }
+            if !state.is_memory_mode() {
+                return Err(MidgeError::Fenced(
+                    "a persistent database needs its recovered journal".into(),
+                ));
             }
+            WalIoState::Memory
         };
 
         let actor = Self {
@@ -909,12 +807,6 @@ impl WalActor {
         }
     }
 
-    pub(crate) fn set_storage_budget(&mut self, storage: &cntryl_midge_storage::HybridStorage) {
-        self.storage_budget = storage
-            .ephemeral_sst_cache_enabled()
-            .then(|| storage.local_budget());
-    }
-
     pub(crate) fn set_local_budget(&mut self, budget: cntryl_midge_storage::LocalStorageBudget) {
         self.storage_budget = Some(budget);
     }
@@ -959,30 +851,19 @@ impl WalActor {
         Ok(bytes)
     }
 
-    /// Live ledger members are owned by the seal/upload/retirement protocol.
-    /// Journal files, orphans, and unresolved unlinks contribute no credit.
+    /// WAL bytes that sealing the open segment will release.
     pub(crate) fn reclaimable_cloud_wal_bytes(&self, state: &RuntimeState) -> u64 {
         if !self.is_cloud_async() || self.is_fenced() || state.is_memory_mode() {
             return 0;
         }
-        let sealed = state
-            .wal
-            .history
-            .ledger()
-            .member_facts()
-            .filter_map(|member| member.sealed.as_ref())
-            .map(|facts| facts.data_len.saturating_add(facts.footer_frame_bytes()))
-            .fold(0_u64, u64::saturating_add);
         // A non-empty open segment has its own scheduled seal deadline.
-        let open = self
-            .writer()
+        self.writer()
             .filter(|_| state.wal.pending_writes > 0)
             .map_or(0, |writer| {
                 writer
                     .current_pos()
                     .saturating_sub(cntryl_midge_durability::wal::format::HEADER_LEN as u64)
-            });
-        sealed.saturating_add(open)
+            })
     }
 
     fn settle_wal_append(&self, admitted: u64, previous_position: u64) {
@@ -1244,26 +1125,6 @@ impl WalActor {
     /// none: what a seal ticket names.
     pub(crate) fn open_segment_max_sequence(&self) -> u64 {
         self.open_tail().last_seq.unwrap_or(0)
-    }
-
-    /// Retire every WAL segment below `to` through `state`'s ledger. Memory
-    /// mode keeps no segment files, so only the ledger moves.
-    ///
-    /// # Errors
-    ///
-    /// Refuses while the actor is fenced: a fenced writer changes no
-    /// history. Otherwise returns the ledger's error, having removed nothing.
-    pub(crate) fn retire_wal_below(
-        &self,
-        state: &mut RuntimeState,
-        to: cntryl_midge_durability::wal::ledger::SegmentId,
-    ) -> MidgeResult<crate::runtime::wal_history::RetiredWal> {
-        if self.is_fenced() {
-            return Err(self
-                .io_error()
-                .unwrap_or_else(|| MidgeError::RecoveryFailed("the WAL is fenced".to_string())));
-        }
-        state.wal.history.retire_below(to)
     }
 
     #[cfg(test)]

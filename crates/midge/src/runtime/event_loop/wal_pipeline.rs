@@ -322,16 +322,6 @@ impl EventLoop {
             );
             return;
         }
-        if matches!(message, RuntimeMsg::RetryGc)
-            && self
-                .pipeline
-                .wal_commits
-                .deferred
-                .iter()
-                .any(|pending| matches!(pending.message, RuntimeMsg::RetryGc))
-        {
-            return;
-        }
         if matches!(message, RuntimeMsg::Shutdown)
             && self
                 .pipeline

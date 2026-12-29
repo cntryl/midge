@@ -324,7 +324,6 @@ impl SelectedCloudStartup<'_> {
             opts,
             epoch,
             opts.cloud_runtime_policy(),
-            memory.compaction.clone(),
             scope,
         );
         local_storage.configure_wal_control_headroom();

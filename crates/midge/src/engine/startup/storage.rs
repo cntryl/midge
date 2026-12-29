@@ -276,11 +276,8 @@ impl RuntimeStorageMaterialization {
         opts: &OpenOptions,
         writer_epoch: u64,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
-        maintenance: cntryl_midge_core::common::resource_budget::ResourceBudget,
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
-        let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
-        metadata_publication_lock.configure_capture_memory(maintenance);
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -308,7 +305,6 @@ impl RuntimeStorageMaterialization {
             l0_compaction_trigger: opts.l0_compaction_trigger(),
             background_compaction: opts.background_compaction_enabled(),
             writer_epoch,
-            metadata_publication_lock,
             ..Default::default()
         }
     }
@@ -317,13 +313,9 @@ impl RuntimeStorageMaterialization {
         opts: &OpenOptions,
         startup_lease: &StartupLease,
         cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
-        memory: &crate::runtime::memory::EngineMemory,
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
         let batch_config = opts.wal_batch_config().unwrap_or_default();
-
-        let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
-        metadata_publication_lock.configure_capture_memory(memory.compaction.clone());
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -353,7 +345,6 @@ impl RuntimeStorageMaterialization {
             lease_validity: startup_lease.lease_validity.clone(),
             leader_store: startup_lease.leader_store.clone(),
             leader_holder_id: Some(startup_lease.lease.holder_id()),
-            metadata_publication_lock,
             ..Default::default()
         }
     }

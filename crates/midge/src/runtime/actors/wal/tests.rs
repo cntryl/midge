@@ -29,101 +29,6 @@ fn seal_ticket_for_test(actor: &WalActor, state: &RuntimeState) -> WalSealTicket
 }
 
 #[test]
-fn should_reject_wal_append_before_disk_growth_when_ephemeral_budget_is_exhausted(
-) -> MidgeResult<()> {
-    // Arrange
-    let temp = tempfile::tempdir()?;
-    let setup = cntryl_midge_storage::simulated::host_simulated_cloud(temp.path(), Some(1))?;
-    setup.hybrid_storage.enable_ephemeral_sst_cache(1);
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    let mut actor = WalActor::open(
-        &state,
-        DurabilityPolicy::CloudAsync,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    actor.set_storage_budget(&setup.hybrid_storage);
-    let prepared = prepare_put_transaction(
-        &mut actor,
-        &mut state,
-        1,
-        b"key",
-        b"value",
-        DurabilityPolicy::CloudAsync,
-    )?;
-    // Act
-    let result = actor.append_prepared_transactions(&mut state, vec![prepared]);
-    // Assert
-    assert!(matches!(result, Err(MidgeError::NoSpace(_))));
-    assert_eq!(
-        std::fs::metadata(
-            temp.path()
-                .join("wal")
-                .join(cntryl_midge_durability::wal::segment_file_name(1))
-        )?
-        .len(),
-        cntryl_midge_durability::wal::format::HEADER_LEN as u64
-    );
-    assert_eq!(
-        setup.hybrid_storage.budget_snapshot().total_committed_bytes,
-        0
-    );
-    Ok(())
-}
-
-#[test]
-fn should_charge_actual_wal_bytes_when_successful_append_compresses_payload() -> MidgeResult<()> {
-    // Arrange
-    let temp = tempfile::tempdir()?;
-    let setup = cntryl_midge_storage::simulated::host_simulated_cloud(temp.path(), Some(8192))?;
-    setup.hybrid_storage.enable_ephemeral_sst_cache(8192);
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    let mut actor = WalActor::open(
-        &state,
-        DurabilityPolicy::CloudAsync,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    actor.set_storage_budget(&setup.hybrid_storage);
-    let prepared = actor.prepare_transaction_append(
-        &mut state,
-        TransactionAppendParams {
-            request_id: 1,
-            assertions: Vec::new(),
-            ops: vec![crate::runtime::TransactionOp::Put {
-                cf_id: 0,
-                key: Bytes::from_static(b"key"),
-                value: Bytes::from(vec![b'a'; 4096]),
-                ttl_seconds: None,
-                insert_only: false,
-            }],
-            durability_policy: Some(DurabilityPolicy::CloudAsync),
-            start_sequence: None,
-            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
-        },
-    )?;
-    // Act
-    actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let physical = std::fs::metadata(
-        temp.path()
-            .join("wal")
-            .join(cntryl_midge_durability::wal::segment_file_name(1)),
-    )?
-    .len();
-    // Assert: the segment header is written when the segment is created,
-    // outside WAL admission; appends are charged what they wrote.
-    let appended = physical - cntryl_midge_durability::wal::format::HEADER_LEN as u64;
-    assert!(appended > 0 && appended < 4096);
-    assert_eq!(
-        setup.hybrid_storage.budget_snapshot().total_committed_bytes,
-        appended
-    );
-    Ok(())
-}
-
-#[test]
 fn should_check_transaction_assertions_against_remote_sst_when_local_cache_is_empty(
 ) -> MidgeResult<()> {
     use cntryl_midge_table::sst::SstFactory;
@@ -265,7 +170,6 @@ fn should_reject_transaction_without_mutation_when_commit_would_use_the_dropped_
     // Arrange
     let mut state = RuntimeState::new("/tmp/test_midge_dropped_sequence_sentinel".into(), true);
     state.sequence = u64::MAX - 3;
-    let reserved = state.wal.history.ledger().seq_reserved_through();
     let frontiers = state.manifest.flush_frontiers().clone();
     let mut actor = WalActor::open(
         &state,
@@ -289,7 +193,6 @@ fn should_reject_transaction_without_mutation_when_commit_would_use_the_dropped_
     assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
     assert_eq!(state.sequence, u64::MAX - 3);
     assert_eq!(state.transaction_id_cursor_for_test(), 0);
-    assert_eq!(state.wal.history.ledger().seq_reserved_through(), reserved);
     assert_eq!(state.manifest.flush_frontiers(), &frontiers);
     assert_eq!(state.wal.pending_writes, 0);
     assert_eq!(actor.append_calls(), 0);
@@ -365,296 +268,16 @@ fn prepare_put_transaction(
     )
 }
 
-/// A file-backed WAL actor over `fs`, appending to segment `open` of the
-/// ledger there, which starts at `open` when `fs` holds none. `state`
-/// continues that ledger.
-fn actor_over(
-    state: &mut RuntimeState,
-    fs: Arc<dyn Fs>,
-    open: u64,
-    policy: DurabilityPolicy,
-) -> MidgeResult<WalActor> {
-    state.wal.history = crate::runtime::wal_history::WalHistory::open(fs, open, 0)?;
-    WalActor::open(
-        state,
-        policy,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )
-}
-
-/// Filesystem that cannot create segment `segment`'s file.
-struct SegmentCreateFailingFs {
-    inner: MockFs,
-    segment: FsPath,
-}
-
-impl SegmentCreateFailingFs {
-    fn new(segment: u64) -> Self {
-        Self {
-            inner: MockFs::new(),
-            segment: FsPath::new(cntryl_midge_durability::wal::segment_file_name(segment)),
-        }
-    }
-
-    fn should_fail_open(&self, path: &FsPath, opts: FsOpenOptions) -> bool {
-        (opts.create || opts.create_new) && *path == self.segment
-    }
-}
-
-impl ReadFs for SegmentCreateFailingFs {
-    fn open_read(&self, path: &FsPath) -> FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        self.open(path, FsOpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(&self, path: &FsPath) -> FsResult<bool> {
-        self.inner.exists(path)
-    }
-
-    fn metadata(&self, path: &FsPath) -> FsResult<Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(&self, path: &FsPath) -> FsResult<Vec<DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::PersistentHandleFs for SegmentCreateFailingFs {
-    fn open_persistent(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File>> {
-        if self.should_fail_open(path, opts) {
-            return Err(FsError::Unavailable(format!(
-                "segment creation failed for {}",
-                path.0
-            )));
-        }
-        cntryl_midge_core::io::open_persistent_handle(&self.inner, path, opts)
-    }
-}
-
-impl Fs for SegmentCreateFailingFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn persistent_handle_capability(
-        &self,
-    ) -> Option<&dyn cntryl_midge_core::io::PersistentHandleFs> {
-        self.inner
-            .persistent_handle_capability()
-            .map(|_| self as &dyn cntryl_midge_core::io::PersistentHandleFs)
-    }
-
-    fn open(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File + '_>> {
-        if self.should_fail_open(path, opts) {
-            return Err(FsError::Unavailable(format!(
-                "segment creation failed for {}",
-                path.0
-            )));
-        }
-        self.inner.open(path, opts)
-    }
-
-    fn remove_file(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn create_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-
-    fn remove_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-
-    fn sync_dir(&self, path: &FsPath, dur: FsDurability) -> FsResult<()> {
-        self.inner.sync_dir(path, dur)
-    }
-
-    fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
-}
-
-/// Filesystem that creates segment `segment` but cannot open a writer on it.
-struct SegmentWriterOpenFailingFs {
-    inner: MockFs,
-    segment: FsPath,
-}
-
-impl SegmentWriterOpenFailingFs {
-    fn new(segment: u64) -> Self {
-        Self {
-            inner: MockFs::new(),
-            segment: FsPath::new(cntryl_midge_durability::wal::segment_file_name(segment)),
-        }
-    }
-
-    /// Creating the segment succeeds; opening it again for the writer fails.
-    fn should_fail_open(&self, path: &FsPath, opts: FsOpenOptions) -> bool {
-        !opts.create && !opts.create_new && *path == self.segment
-    }
-}
-
-impl ReadFs for SegmentWriterOpenFailingFs {
-    fn open_read(&self, path: &FsPath) -> FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        self.open(path, FsOpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(&self, path: &FsPath) -> FsResult<bool> {
-        self.inner.exists(path)
-    }
-
-    fn metadata(&self, path: &FsPath) -> FsResult<Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(&self, path: &FsPath) -> FsResult<Vec<DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::PersistentHandleFs for SegmentWriterOpenFailingFs {
-    fn open_persistent(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File>> {
-        if self.should_fail_open(path, opts) {
-            return Err(FsError::Unavailable(
-                "next WAL writer open failed".to_string(),
-            ));
-        }
-        cntryl_midge_core::io::open_persistent_handle(&self.inner, path, opts)
-    }
-}
-
-impl Fs for SegmentWriterOpenFailingFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn persistent_handle_capability(
-        &self,
-    ) -> Option<&dyn cntryl_midge_core::io::PersistentHandleFs> {
-        self.inner
-            .persistent_handle_capability()
-            .map(|_| self as &dyn cntryl_midge_core::io::PersistentHandleFs)
-    }
-
-    fn open(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File + '_>> {
-        if self.should_fail_open(path, opts) {
-            return Err(FsError::Unavailable(
-                "next WAL writer open failed".to_string(),
-            ));
-        }
-        self.inner.open(path, opts)
-    }
-
-    fn remove_file(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn create_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-
-    fn remove_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-
-    fn sync_dir(&self, path: &FsPath, dur: FsDurability) -> FsResult<()> {
-        self.inner.sync_dir(path, dur)
-    }
-
-    fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
-}
-
-/// Filesystem that fails one existence check once armed.
-struct RotationPreflightFailingOnceFs {
-    inner: MockFs,
-    fail_once: std::sync::atomic::AtomicBool,
-}
-
-impl ReadFs for RotationPreflightFailingOnceFs {
-    fn open_read(&self, path: &FsPath) -> FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        self.open(path, FsOpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(&self, path: &FsPath) -> FsResult<bool> {
-        if self
-            .fail_once
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(FsError::Io(
-                "injected sealed-segment preflight failure".to_string(),
-            ));
-        }
-        self.inner.exists(path)
-    }
-
-    fn metadata(&self, path: &FsPath) -> FsResult<Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(&self, path: &FsPath) -> FsResult<Vec<DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::PersistentHandleFs for RotationPreflightFailingOnceFs {
-    fn open_persistent(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File>> {
-        cntryl_midge_core::io::open_persistent_handle(&self.inner, path, opts)
-    }
-}
-
-impl Fs for RotationPreflightFailingOnceFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn persistent_handle_capability(
-        &self,
-    ) -> Option<&dyn cntryl_midge_core::io::PersistentHandleFs> {
-        self.inner
-            .persistent_handle_capability()
-            .map(|_| self as &dyn cntryl_midge_core::io::PersistentHandleFs)
-    }
-
-    fn open(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File + '_>> {
-        self.inner.open(path, opts)
-    }
-
-    fn remove_file(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_file(path)
-    }
-
-    fn create_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-
-    fn remove_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-
-    fn sync_dir(&self, path: &FsPath, dur: FsDurability) -> FsResult<()> {
-        self.inner.sync_dir(path, dur)
-    }
-
-    fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
+/// Replace the open actor's writer with a wrapper around it.
+fn wrap_writer(actor: &mut WalActor, wrap: impl FnOnce(Box<dyn WalWriter>) -> Box<dyn WalWriter>) {
+    let WalIoState::Open { fs, writer } = std::mem::replace(&mut actor.io, WalIoState::Memory)
+    else {
+        panic!("open actor");
+    };
+    actor.io = WalIoState::Open {
+        fs,
+        writer: wrap(writer),
+    };
 }
 
 /// Writer whose fsync always fails after appends succeeded.
@@ -711,101 +334,6 @@ impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
 }
 
 #[test]
-fn should_restore_open_actor_when_cloud_rotation_preflight_read_fails() -> MidgeResult<()> {
-    // Arrange
-    let preflight = Arc::new(RotationPreflightFailingOnceFs {
-        inner: MockFs::new(),
-        fail_once: std::sync::atomic::AtomicBool::new(false),
-    });
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(
-        &mut state,
-        Arc::clone(&preflight) as Arc<dyn Fs>,
-        1,
-        DurabilityPolicy::CloudAsync,
-    )?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"preflight-retry",
-        b"value",
-        DurabilityPolicy::CloudAsync,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-    wal_actor.flush_for_cloud_upload(&mut state, &ticket)?;
-    let segment_id = state.wal.open_segment();
-    preflight
-        .fail_once
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    // Act
-    let error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("injected existence preflight must fail");
-
-    // Assert
-    assert!(matches!(error, MidgeError::Io(_)));
-    assert!(wal_actor.is_open());
-    assert!(!wal_actor.is_fenced());
-    assert!(!state.persistence_anomaly_detected());
-    assert_eq!(state.wal.open_segment(), segment_id);
-    wal_actor.flush_for_cloud_upload(&mut state, &ticket)?;
-    wal_actor.rotate(&mut state, &ticket)?;
-    assert_eq!(state.wal.open_segment(), segment_id + 1);
-    Ok(())
-}
-
-#[test]
-fn should_fence_rotation_when_open_segment_is_missing_with_pending_records() -> MidgeResult<()> {
-    // Arrange: the open segment vanishes while records appended to it still
-    // wait for their fsync.
-    let mock = MockFs::new();
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(
-        &mut state,
-        Arc::new(mock.clone()),
-        4,
-        DurabilityPolicy::Batched,
-    )?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"pending-before-loss",
-        b"value",
-        DurabilityPolicy::Batched,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    assert!(wal_actor.has_pending_data());
-    mock.remove_file(&FsPath::new(
-        cntryl_midge_durability::wal::segment_file_name(4),
-    ))
-    .map_err(FsError::into_midge)?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-
-    // Act
-    let error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("a missing open segment with pending records must not rotate");
-
-    // Assert
-    assert!(matches!(error, MidgeError::RecoveryFailed(_)), "{error:?}");
-    assert!(wal_actor.is_fenced());
-    assert!(state.persistence_anomaly_detected());
-    assert_eq!(state.wal.open_segment(), 4);
-    assert_eq!(state.wal.frontiers.local_durable(), 0);
-    assert!(matches!(
-        begin_sync_for_test(&mut wal_actor, &mut state),
-        Err(MidgeError::RecoveryFailed(_))
-    ));
-    Ok(())
-}
-
-#[test]
 fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir()?;
@@ -854,10 +382,9 @@ fn should_fence_strict_transaction_when_sync_fails_after_records_are_appended() 
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-    let inner = FsWalFactoryIo::new(Arc::clone(&fs))
-        .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?;
-    wal_actor.replace_writer_for_test(Box::new(FsyncFailingWriter { inner }));
+    wrap_writer(&mut wal_actor, |inner| {
+        Box::new(FsyncFailingWriter { inner })
+    });
     let prepared = prepare_put_transaction(
         &mut wal_actor,
         &mut state,
@@ -1225,7 +752,6 @@ fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeRes
         })?;
     }
     let source = writes.take_source();
-    let ledger = state.wal.history.ledger_sync_counts();
 
     // Act
     let (commit, count, deferred) = actor.append_spilled_transaction(
@@ -1247,10 +773,6 @@ fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeRes
     assert_eq!(count, 2);
     assert!(!deferred);
     assert_eq!(recovered.through, commit);
-    assert_eq!(
-        state.wal.history.ledger_sync_counts().file_attempts,
-        ledger.file_attempts
-    );
     for key in [b"first".as_slice(), b"second".as_slice()] {
         assert_eq!(
             recovered.memtables[&0].get_at_seq(key, commit)?,
@@ -1286,7 +808,6 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
         epoch,
         timeout,
     )?;
-    let before = state.wal.history.ledger_sync_counts();
 
     // Act
     let first = submit_selected_group(&mut actor, &mut state, 1, b"first")?;
@@ -1302,10 +823,6 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     assert_eq!(rotated.max_sequence(), first);
     assert_eq!(state.wal.open_segment(), rotated.next_segment());
     assert_eq!(state.wal.frontiers.last_synced(), second);
-    assert_eq!(
-        state.wal.history.ledger_sync_counts().file_attempts,
-        before.file_attempts
-    );
     assert_eq!(table.get_at_seq(b"first", first)?, Some(b"value".to_vec()));
     assert_eq!(table.get_at_seq(b"second", first)?, None);
     assert_eq!(
@@ -1924,8 +1441,7 @@ fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> Mi
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
-    let setup = cntryl_midge_storage::simulated::host_simulated_cloud(temp.path(), Some(8192))?;
-    setup.hybrid_storage.enable_ephemeral_sst_cache(8192);
+    let storage = cntryl_midge_storage::LocalStorageBudget::for_recovery(8192, 0);
     let db_path = temp.path().to_path_buf();
     let mut state = RuntimeState::new(db_path, false);
     let mut wal_actor = WalActor::open(
@@ -1935,7 +1451,7 @@ fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> Mi
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    wal_actor.set_storage_budget(&setup.hybrid_storage);
+    wal_actor.set_local_budget(storage.clone());
 
     let first = prepare_put_transaction(
         &mut wal_actor,
@@ -1979,7 +1495,7 @@ fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> Mi
         assert_eq!(wal_actor.pending_sync_count(), 0);
         assert_eq!(wal_actor.bytes_since_sync(), 0);
         assert_eq!(
-            setup.hybrid_storage.budget_snapshot().total_committed_bytes,
+            storage.budget_snapshot().total_committed_bytes,
             0,
             "a rejected append must not consume local disk admission"
         );
@@ -2018,35 +1534,6 @@ fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> Mi
                     .is_some_and(|bytes| bytes.as_slice() == b"value")
         }));
 
-    Ok(())
-}
-
-#[test]
-fn should_rotate_through_ledger_in_memory_mode() -> MidgeResult<()> {
-    // Arrange: memory mode keeps no WAL files, but its ledger still names
-    // the open segment (#851).
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = WalActor::open(
-        &state,
-        DurabilityPolicy::Batched,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-
-    // Act
-    let receipt = wal_actor.rotate(&mut state, &ticket)?;
-
-    // Assert
-    assert!(state.wal.history.segment_files().is_none());
-    assert_eq!((receipt.sealed_segment(), receipt.next_segment()), (1, 2));
-    assert_eq!(state.wal.open_segment(), 2);
-    assert_eq!(
-        state.wal.history.ledger().members().collect::<Vec<_>>(),
-        vec![1, 2]
-    );
     Ok(())
 }
 
@@ -2184,118 +1671,6 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
     Ok(())
 }
 
-#[test]
-fn should_fail_rotate_without_advancing_segment_when_next_segment_creation_fails() -> MidgeResult<()>
-{
-    // Arrange
-    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
-    let fs: Arc<dyn Fs> = Arc::new(SegmentCreateFailingFs::new(8));
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(&mut state, Arc::clone(&fs), 7, DurabilityPolicy::Strict)?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"key",
-        b"value",
-        DurabilityPolicy::Strict,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let max_sequence = wal_actor.open_segment_max_sequence();
-    let segment = FsPath::new(cntryl_midge_durability::wal::segment_file_name(7));
-    let before =
-        cntryl_midge_core::io::read_all(fs.as_ref(), &segment).map_err(FsError::into_midge)?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-
-    // Act
-    let result = wal_actor.rotate(&mut state, &ticket);
-
-    // Assert: the digest is taken but no footer is written before the
-    // successor exists, so segment 7 stays open and writable.
-    assert!(result.is_err());
-    assert!(wal_actor.is_open());
-    assert_eq!(state.wal.open_segment(), 7);
-    assert!(max_sequence > 0);
-    assert_eq!(wal_actor.open_segment_max_sequence(), max_sequence);
-    assert_eq!(
-        cntryl_midge_core::io::read_all(fs.as_ref(), &segment).map_err(FsError::into_midge)?,
-        before
-    );
-    assert!(wal_actor.writer().is_some());
-
-    Ok(())
-}
-
-#[cfg(feature = "failpoints")]
-#[test]
-fn should_leave_rotation_operational_or_fenced_at_every_filesystem_boundary() -> MidgeResult<()> {
-    // Arrange
-    let _test_guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let scenario = fail::FailScenario::setup();
-
-    for boundary in WalTransitionBoundary::LOCAL_ROTATION_BOUNDARIES {
-        let temp = tempfile::tempdir()?;
-        let db_path = temp.path().to_path_buf();
-        let wal_dir = db_path.join("wal");
-        let mut state = RuntimeState::new(db_path, false);
-        let mut wal_actor = WalActor::open(
-            &state,
-            DurabilityPolicy::Strict,
-            BatchConfig::default(),
-            1,
-            cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-        )?;
-        let segment_id = state.wal.open_segment();
-        let ticket = seal_ticket_for_test(&wal_actor, &state);
-        fail::cfg(boundary.failpoint_name(), "return").expect("configure WAL rotation boundary");
-
-        // Act
-        let error = wal_actor
-            .rotate(&mut state, &ticket)
-            .expect_err("configured boundary must interrupt rotation");
-        fail::remove(boundary.failpoint_name());
-
-        // Assert
-        assert!(matches!(error, MidgeError::Internal(_)));
-        assert!(wal_dir
-            .join(cntryl_midge_durability::wal::segment_file_name(segment_id))
-            .exists());
-        let ledger_open = Some(state.wal.open_segment());
-        // The footer is the first irreversible step: from it on the actor
-        // fences, and only the ledger's rotation moves the open segment.
-        if matches!(
-            boundary,
-            WalTransitionBoundary::AfterFooter | WalTransitionBoundary::AfterLedgerRotate
-        ) {
-            assert!(wal_actor.is_fenced());
-            assert!(state.persistence_anomaly_detected());
-            let rotated = boundary == WalTransitionBoundary::AfterLedgerRotate;
-            assert_eq!(ledger_open, Some(segment_id + u64::from(rotated)));
-            assert!(matches!(
-                wal_actor.rotate(&mut state, &ticket),
-                Err(MidgeError::RecoveryFailed(_))
-            ));
-        } else {
-            assert!(!wal_actor.is_fenced());
-            assert!(!state.persistence_anomaly_detected());
-            assert_eq!(ledger_open, Some(segment_id));
-            assert_eq!(
-                wal_dir
-                    .join(cntryl_midge_durability::wal::segment_file_name(
-                        segment_id + 1
-                    ))
-                    .exists(),
-                boundary == WalTransitionBoundary::AfterSegmentCreate
-            );
-            wal_actor.rotate(&mut state, &ticket)?;
-            assert_eq!(state.wal.open_segment(), segment_id + 1);
-        }
-    }
-
-    scenario.teardown();
-    Ok(())
-}
-
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_fence_each_append_path_after_physical_commit_before_accounting() -> MidgeResult<()> {
@@ -2396,381 +1771,9 @@ fn should_fence_each_append_path_after_physical_commit_before_accounting() -> Mi
     Ok(())
 }
 
-#[test]
-fn should_fence_rotation_before_overwriting_a_next_segment_that_holds_data() -> MidgeResult<()> {
-    // Arrange
-    let temp = tempfile::tempdir()?;
-    let db_path = temp.path().to_path_buf();
-    let wal_dir = db_path.join("wal");
-    let mut state = RuntimeState::new(db_path, false);
-    let mut wal_actor = WalActor::open(
-        &state,
-        DurabilityPolicy::Strict,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    let segment_id = state.wal.open_segment();
-    let next_path = wal_dir.join(cntryl_midge_durability::wal::segment_file_name(
-        segment_id + 1,
-    ));
-    // Longer than a segment header, so it may hold records.
-    let existing = [
-        vec![0xa5; cntryl_midge_durability::wal::format::HEADER_LEN],
-        b"existing-segment-data".to_vec(),
-    ]
-    .concat();
-    std::fs::write(&next_path, &existing)?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-
-    // Act
-    let error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("a next segment holding data must reject rotation");
-
-    // Assert
-    assert!(
-        matches!(
-            error,
-            MidgeError::Corruption(_) | MidgeError::RecoveryFailed(_)
-        ),
-        "{error:?}"
-    );
-    assert_eq!(std::fs::read(next_path)?, existing);
-    assert_eq!(state.wal.open_segment(), segment_id);
-    assert_eq!(Some(state.wal.open_segment()), Some(segment_id));
-    assert!(wal_actor.is_fenced());
-    assert!(state.persistence_anomaly_detected());
-    Ok(())
-}
-
-#[test]
-fn should_keep_rotation_retryable_when_next_segment_directory_sync_fails() -> MidgeResult<()> {
-    // Arrange: the next segment is not history until the ledger records it,
-    // so failing to make its directory entry durable is reversible.
-    let mock = MockFs::new();
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(
-        &mut state,
-        Arc::new(mock.clone()),
-        7,
-        DurabilityPolicy::Strict,
-    )?;
-    mock.set_sync_dir_failure(true);
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-
-    // Act
-    let error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("directory sync failure must interrupt rotation");
-    let ledger_open = Some(state.wal.open_segment());
-    mock.set_sync_dir_failure(false);
-    let retried = wal_actor.rotate(&mut state, &ticket);
-
-    // Assert
-    assert!(error.to_string().contains("sync"));
-    assert_eq!(ledger_open, Some(7));
-    assert!(!state.persistence_anomaly_detected());
-    assert!(retried.is_ok(), "{retried:?}");
-    assert_eq!(state.wal.open_segment(), 8);
-    Ok(())
-}
-
-#[test]
-fn should_fence_filesystem_wal_when_next_writer_open_fails_after_ledger_rotate() -> MidgeResult<()>
-{
-    // Arrange
-    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
-    let fs: Arc<dyn Fs> = Arc::new(SegmentWriterOpenFailingFs::new(8));
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(&mut state, Arc::clone(&fs), 7, DurabilityPolicy::CloudAsync)?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"accepted-before-rotate",
-        b"durable",
-        DurabilityPolicy::CloudAsync,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-    wal_actor.flush_for_cloud_upload(&mut state, &ticket)?;
-    let durable_before = state.wal.frontiers.local_durable();
-    let pending_before = state.wal.pending_writes;
-    let entries_before = state
-        .get_cf(0)
-        .expect("default column family")
-        .memtable
-        .iter_all()
-        .len();
-
-    // Act
-    let rotate_error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("next writer open must fail after the ledger rotation");
-    let sequence_before_rejected = state.sequence;
-    let rejected = wal_actor.append_transaction(
-        &mut state,
-        TransactionAppendParams {
-            request_id: 2,
-            ops: vec![crate::runtime::TransactionOp::Put {
-                cf_id: 0,
-                key: Bytes::from_static(b"rejected-after-rotate"),
-                value: Bytes::from_static(b"must-not-appear"),
-                ttl_seconds: None,
-                insert_only: false,
-            }],
-            assertions: Vec::new(),
-            durability_policy: Some(DurabilityPolicy::CloudAsync),
-            start_sequence: None,
-            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
-        },
-    );
-    let sync_ticket = WalSyncTicket::for_test(0);
-    let sync_error = wal_actor
-        .begin_sync_transition(&mut state, &sync_ticket)
-        .expect_err("fenced WAL must reject sync");
-    let flush_error = wal_actor
-        .flush_for_cloud_upload(&mut state, &ticket)
-        .expect_err("fenced WAL must reject cloud flush");
-    let second_rotate_error = wal_actor
-        .rotate(&mut state, &ticket)
-        .expect_err("fenced WAL must reject further rotation");
-
-    // Assert
-    assert!(matches!(
-        rotate_error,
-        MidgeError::Internal(message) if message.contains("next WAL writer open failed")
-    ));
-    assert!(matches!(rejected, Err(MidgeError::RecoveryFailed(_))));
-    assert!(matches!(sync_error, MidgeError::RecoveryFailed(_)));
-    assert!(matches!(flush_error, MidgeError::RecoveryFailed(_)));
-    assert!(matches!(second_rotate_error, MidgeError::RecoveryFailed(_)));
-    assert!(state.persistence_anomaly_detected());
-    assert_eq!(state.sequence, sequence_before_rejected);
-    // The ledger recorded the rotation before the next writer failed.
-    assert_eq!(state.wal.open_segment(), 8);
-    assert_eq!(state.wal.frontiers.local_durable(), durable_before);
-    assert_eq!(state.wal.pending_writes, pending_before);
-    assert_eq!(
-        state
-            .get_cf(0)
-            .expect("default column family")
-            .memtable
-            .iter_all()
-            .len(),
-        entries_before,
-        "rejected write must not mutate the memtable"
-    );
-    assert!(fs
-        .exists(&FsPath::new(
-            cntryl_midge_durability::wal::segment_file_name(7)
-        ))
-        .map_err(FsError::into_midge)?);
-    assert_eq!(
-        Some(state.wal.open_segment()),
-        Some(8),
-        "the ledger already sealed segment 7"
-    );
-
-    assert_best_effort_write_after_fencing(&mut wal_actor, &mut state, entries_before);
-
-    Ok(())
-}
-
-fn assert_best_effort_write_after_fencing(
-    wal_actor: &mut WalActor,
-    state: &mut RuntimeState,
-    entries_before: usize,
-) {
-    let best_effort = wal_actor.append_transaction(
-        state,
-        TransactionAppendParams {
-            request_id: 3,
-            ops: vec![crate::runtime::TransactionOp::Put {
-                cf_id: 0,
-                key: Bytes::from_static(b"explicit-best-effort"),
-                value: Bytes::from_static(b"memory-only"),
-                ttl_seconds: None,
-                insert_only: false,
-            }],
-            assertions: Vec::new(),
-            durability_policy: Some(DurabilityPolicy::BestEffort),
-            start_sequence: None,
-            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
-        },
-    );
-    assert!(
-        matches!(best_effort, Err(MidgeError::RecoveryFailed(_))),
-        "a fenced filesystem WAL must reject BestEffort writes"
-    );
-    assert_eq!(
-        state
-            .get_cf(0)
-            .expect("default column family")
-            .memtable
-            .iter_all()
-            .len(),
-        entries_before
-    );
-}
-
 mod admission;
 
-mod writer_groups;
-
-mod floor;
 mod sync_receipts;
-
-struct DurableSyncCountingFile<'a> {
-    inner: Box<dyn File + 'a>,
-    durable_syncs: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl cntryl_midge_core::io::ReadFile for DurableSyncCountingFile<'_> {
-    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
-        self.inner.read_at(offset, len)
-    }
-
-    fn len(&self) -> FsResult<u64> {
-        self.inner.len()
-    }
-}
-
-impl File for DurableSyncCountingFile<'_> {
-    fn write_at(&mut self, offset: u64, data: Bytes) -> FsResult<()> {
-        self.inner.write_at(offset, data)
-    }
-    fn truncate(&mut self, len: u64) -> FsResult<()> {
-        self.inner.truncate(len)
-    }
-    fn append(&mut self, data: Bytes) -> FsResult<u64> {
-        self.inner.append(data)
-    }
-
-    fn sync(&mut self, dur: FsDurability) -> FsResult<()> {
-        if dur == FsDurability::Durable {
-            self.durable_syncs
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.inner.sync(dur)
-    }
-}
-
-/// Counts durable file fsyncs so a test can prove a code path made bytes
-/// power-loss safe, not merely handed them to the OS.
-struct DurableSyncCountingFs {
-    inner: MockFs,
-    durable_syncs: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl ReadFs for DurableSyncCountingFs {
-    fn open_read(&self, path: &FsPath) -> FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        self.open(path, FsOpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(&self, path: &FsPath) -> FsResult<bool> {
-        self.inner.exists(path)
-    }
-
-    fn metadata(&self, path: &FsPath) -> FsResult<Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(&self, path: &FsPath) -> FsResult<Vec<DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::PersistentHandleFs for DurableSyncCountingFs {
-    fn open_persistent(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File>> {
-        Ok(Box::new(DurableSyncCountingFile {
-            inner: cntryl_midge_core::io::open_persistent_handle(&self.inner, path, opts)?,
-            durable_syncs: Arc::clone(&self.durable_syncs),
-        }))
-    }
-}
-
-impl Fs for DurableSyncCountingFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn persistent_handle_capability(
-        &self,
-    ) -> Option<&dyn cntryl_midge_core::io::PersistentHandleFs> {
-        self.inner
-            .persistent_handle_capability()
-            .map(|_| self as &dyn cntryl_midge_core::io::PersistentHandleFs)
-    }
-
-    fn open(&self, path: &FsPath, opts: FsOpenOptions) -> FsResult<Box<dyn File + '_>> {
-        Ok(Box::new(DurableSyncCountingFile {
-            inner: self.inner.open(path, opts)?,
-            durable_syncs: Arc::clone(&self.durable_syncs),
-        }))
-    }
-    fn remove_file(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_file(path)
-    }
-    fn create_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn remove_dir_all(&self, path: &FsPath) -> FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-    fn sync_dir(&self, path: &FsPath, dur: FsDurability) -> FsResult<()> {
-        self.inner.sync_dir(path, dur)
-    }
-    fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
-}
-
-#[test]
-fn should_fsync_active_segment_before_sealing_cloud_async_wal() -> MidgeResult<()> {
-    // Arrange: a seal records the segment sealed and advances
-    // local_durable_seq, so its bytes must be on disk first or power loss
-    // leaves a torn sealed file.
-    let durable_syncs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let fs: Arc<dyn Fs> = Arc::new(DurableSyncCountingFs {
-        inner: MockFs::new(),
-        durable_syncs: Arc::clone(&durable_syncs),
-    });
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(&mut state, fs, 1, DurabilityPolicy::CloudAsync)?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"sealed",
-        b"value",
-        DurabilityPolicy::CloudAsync,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let syncs_before_seal = durable_syncs.load(std::sync::atomic::Ordering::SeqCst);
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-    let deadline =
-        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(1));
-    assert!(deadline.remaining() < wal_actor.storage_io_timeout);
-
-    // Act
-    wal_actor.flush_for_cloud_upload_within(&mut state, &deadline, &ticket)?;
-
-    // Assert
-    assert!(
-        durable_syncs.load(std::sync::atomic::Ordering::SeqCst) > syncs_before_seal,
-        "sealing a CloudAsync segment must fsync its bytes before the ledger seals it"
-    );
-    wal_actor.rotate(&mut state, &ticket)?;
-    Ok(())
-}
 
 /// Whether `result` reports a logged unit whose outcome is unknown because
 /// restart may apply it.
@@ -2791,8 +1794,7 @@ fn should_answer_fenced_when_lease_lapses_before_unlogged_unit_applies() -> Midg
     // its sequences are allocated, at the apply of the group of one.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let temp = tempfile::tempdir()?;
-    let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -2800,11 +1802,6 @@ fn should_answer_fenced_when_lease_lapses_before_unlogged_unit_applies() -> Midg
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.install_filesystem_for_test(
-        Arc::clone(&fs),
-        FsWalFactoryIo::new(fs)
-            .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
-    );
     let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
     validity.activate(1, Instant::now() + Duration::from_mins(1))?;
     actor.set_lease_validity(Some(Arc::clone(&validity)));
@@ -2853,8 +1850,7 @@ fn should_fence_when_spilled_apply_fails_after_durable_wal_commit() -> MidgeResu
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let temp = tempfile::tempdir()?;
-    let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -2862,11 +1858,6 @@ fn should_fence_when_spilled_apply_fails_after_durable_wal_commit() -> MidgeResu
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.install_filesystem_for_test(
-        Arc::clone(&fs),
-        FsWalFactoryIo::new(fs)
-            .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
-    );
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
     let mut write_set = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,
@@ -2915,8 +1906,7 @@ fn should_report_discard_on_restart_when_best_effort_spill_partly_applies() -> M
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let temp = tempfile::tempdir()?;
-    let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -2924,11 +1914,6 @@ fn should_report_discard_on_restart_when_best_effort_spill_partly_applies() -> M
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.install_filesystem_for_test(
-        Arc::clone(&fs),
-        FsWalFactoryIo::new(fs)
-            .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
-    );
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
     let mut write_set = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,
@@ -4006,87 +2991,6 @@ fn should_preserve_open_segment_when_validity_expires_before_next_segment_create
         .join(cntryl_midge_durability::wal::segment_file_name(2))
         .exists());
     drop(scenario);
-    Ok(())
-}
-
-#[test]
-fn should_settle_cloud_flush_transition_when_validity_expires_before_rotation() -> MidgeResult<()> {
-    // Arrange
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    let mut actor = WalActor::open(
-        &state,
-        DurabilityPolicy::CloudAsync,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
-    validity
-        .activate(1, Instant::now() + Duration::from_mins(1))
-        .unwrap();
-    actor.set_lease_validity(Some(Arc::clone(&validity)));
-    let ticket = seal_ticket_for_test(&actor, &state);
-    actor.flush_for_cloud_upload(&mut state, &ticket)?;
-    let active = temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
-    let before = std::fs::read(&active)?;
-    validity.expire_for_test();
-    // Act
-    let result = actor.rotate(&mut state, &ticket);
-    // Assert
-    assert!(matches!(result, Err(MidgeError::Fenced(_))));
-    assert!(actor.is_open() || actor.is_fenced());
-    assert_eq!(std::fs::read(&active)?, before);
-    assert!(!temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(2))
-        .exists());
-    Ok(())
-}
-
-#[test]
-fn should_fence_when_footer_write_fails() -> MidgeResult<()> {
-    // Arrange: segment 7 holds a record; the footer write lands half its
-    // bytes and fails, after the next segment was created.
-    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
-    let fs = Arc::new(admission::PartialAppendFs::default());
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), true);
-    let mut wal_actor = actor_over(
-        &mut state,
-        Arc::clone(&fs) as Arc<dyn Fs>,
-        7,
-        DurabilityPolicy::Strict,
-    )?;
-    let prepared = prepare_put_transaction(
-        &mut wal_actor,
-        &mut state,
-        1,
-        b"key",
-        b"value",
-        DurabilityPolicy::Strict,
-    )?;
-    wal_actor.append_prepared_transactions(&mut state, vec![prepared])?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
-    fs.fail_next
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    // Act
-    let result = wal_actor.rotate(&mut state, &ticket);
-
-    // Assert: a torn footer cannot be taken back, so the actor fences and
-    // the ledger keeps segment 7 open for restart recovery to seal.
-    assert!(result.is_err());
-    assert!(wal_actor.is_fenced());
-    assert!(state.persistence_anomaly_detected());
-    assert_eq!(state.wal.open_segment(), 7);
-    assert!(matches!(
-        wal_actor.rotate(&mut state, &ticket),
-        Err(MidgeError::RecoveryFailed(_))
-    ));
     Ok(())
 }
 

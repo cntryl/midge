@@ -27,6 +27,7 @@ pub(crate) struct LocalBuildTask {
     pub installed: Arc<LocalSelection>,
     pub page_bytes: usize,
     pub compression: CompressionPolicy,
+    pub limiter: Option<Arc<cntryl_midge_core::common::write_rate::BackgroundWriteLimiter>>,
 }
 
 pub(crate) struct LocalBuildCompletion {
@@ -61,7 +62,8 @@ impl LocalBuildTask {
             self.identity.cf_id,
             self.page_bytes,
             self.compression,
-        )?;
+        )?
+        .with_write_limiter(self.limiter);
         let output = factory.flush(&self.memtable, self.identity.sequence, budget)?;
         output.into_verified().map(Arc::new)
     }

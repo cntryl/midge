@@ -17,9 +17,7 @@
 //! - `cloud_integration` — `CloudAsync` WAL flush, cloud ack/fail handling
 //! - `write_batch` — group commit write draining, backpressure / write stall
 
-mod cloud_coordinator;
 mod cloud_integration;
-mod cloud_maintenance;
 mod cloud_memtable_admission;
 mod compaction;
 mod compaction_retry;
@@ -30,28 +28,24 @@ mod durability_sync;
 mod fencing;
 mod flush;
 mod flush_pipeline;
-mod gc;
 mod groups;
 mod manifest;
 mod memtable_apply;
-mod metadata_mirror;
 mod read_path;
 mod resources;
 mod scheduler;
 mod shutdown;
 mod snapshot;
-mod sst_names;
 mod validation;
 mod verification;
 mod wal;
 mod wal_pipeline;
-mod wal_retention;
 mod wal_transition;
 mod write_batch;
 
 use crossbeam::channel::Sender;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,71 +83,28 @@ impl FlushWorkerMode {
     }
 }
 
-/// SST names reserved per durable reservation (#491).
 const BACKGROUND_COMPACTION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const STARTUP_CLOUD_MAINTENANCE_DELAY: Duration = Duration::from_millis(100);
-const HYBRID_STORAGE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-use super::actors::{CompactionActor, FlushActor, GcActor, ManifestActor, WalActor};
+use super::actors::{CompactionActor, FlushActor, WalActor};
 use super::durability::DurabilityCoordinator;
 use super::read_resources::ReadResources;
 use super::snapshot_cache::SnapshotCache;
 use super::state::RuntimeState;
-use super::{MetadataPublicationLock, ResponseRouter, RuntimeMsg, RuntimeResponse};
+use super::{ResponseRouter, RuntimeMsg, RuntimeResponse};
 use crate::runtime::actors::compaction::publication::{
     CompactionPublishActor, CompactionPublishCompletion,
 };
 use crate::runtime::actors::flush::FlushWorkerResult;
 
-struct RecoveredCloudWalConfig {
-    // Obligations need only the segment ID and last sequence. The catalog
-    // proves remote identity, and upload validates the local segment header.
-    remote_segments: BTreeMap<u64, u64>,
-    local_segments: BTreeMap<u64, u64>,
-    /// Recovery sealed the tail at open: start the uploads it owes then,
-    /// as far as the upload queue admits (#843).
-    upload_at_open: bool,
-}
-
-impl RecoveredCloudWalConfig {
-    /// The obligations `config` recovered, and in `CloudAsync` the tail
-    /// recovery sealed at open: owed to the cloud like any sealed local
-    /// segment, and uploaded from the open on.
-    fn with_sealed_tail(
-        config: &super::RuntimeConfig,
-        sealed_tail: Option<crate::runtime::wal_history::SealedSegment>,
-    ) -> Self {
-        let mut recovered = Self {
-            remote_segments: config.recovered_cloud_wal_segments.clone(),
-            local_segments: config.recovered_local_wal_segments.clone(),
-            upload_at_open: false,
-        };
-        if config.wal_durability_policy
-            != cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
-        {
-            return recovered;
-        }
-        if let Some(sealed) = sealed_tail {
-            recovered.upload_at_open = true;
-            recovered
-                .local_segments
-                .insert(sealed.id, sealed.facts.link.last_seq);
-        }
-        recovered
-    }
-}
-
-use cloud_coordinator::CloudCoordinator;
-use coordination::{ManifestPublicationGate, VerificationBarrier, WriteStallWaiters};
+use coordination::{
+    ManifestPublicationGate, SegmentCommitLinks, VerificationBarrier, WriteStallWaiters,
+};
 
 struct EventLoopActors {
     flush_actor: FlushActor,
     compaction_actor: CompactionActor,
     compaction_publish_actor: CompactionPublishActor,
     wal_actor: WalActor,
-    gc_actor: GcActor,
-    manifest_actor: ManifestActor,
-    cloud_coordinator: CloudCoordinator,
 }
 
 struct RequestRouting {
@@ -164,7 +115,8 @@ struct RequestRouting {
 }
 
 struct PublicationCoordination {
-    metadata_publication_lock: MetadataPublicationLock,
+    /// Holds what a publication worker owns until its completion.
+    capture_memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
     verification_barrier: VerificationBarrier,
     publication_gate: ManifestPublicationGate,
     compaction_publish_result_rx: crossbeam::channel::Receiver<CompactionPublishCompletion>,
@@ -186,7 +138,8 @@ struct PipelineCoordination {
     selected_publication: Option<cloud_integration::sealing::SelectedPublication>,
     flush_worker_result_rx: crossbeam::channel::Receiver<FlushWorkerResult>,
     deferred_flush_results: std::collections::VecDeque<FlushWorkerResult>,
-    pending_flush_mirrors: std::collections::VecDeque<flush_pipeline::PendingFlushMirror>,
+    /// Commits of each WAL segment, linked to the span that publishes it.
+    commit_links: SegmentCommitLinks,
     inline_flush_worker: bool,
     background_compaction_schedule: crate::runtime::retry_schedule::RetrySchedule,
     compaction_retries: compaction_retry::CompactionRetryState,
@@ -251,12 +204,6 @@ impl EventLoop {
         }
         wal_actor.set_max_replayable_txn_bytes(config.max_replayable_txn_bytes);
         wal_actor.attach_counters(&state.diagnostics);
-        if let Some(storage) = &config.hybrid_storage {
-            state.diagnostics.attach(storage.counters());
-        }
-        if let Some(metadata) = &config.cloud_metadata_storage {
-            state.diagnostics.attach(metadata.direct_upload_counters());
-        }
         if let Some(owner) = state.wal.cloud_owner() {
             for uploads in owner.upload_counters() {
                 state.diagnostics.attach(&uploads);
@@ -280,10 +227,9 @@ impl EventLoop {
                     wal_cloud_durable_seq: state.wal.frontiers.cloud_durable(),
                 },
             ));
-        let observed_pending_cloud_uploads =
-            Arc::new(crate::runtime::frontiers::ObservedPendingCloudUploads::new(
-                state.cloud.pending_uploads.len(),
-            ));
+        let observed_pending_cloud_uploads = Arc::new(
+            crate::runtime::frontiers::ObservedPendingCloudUploads::new(0),
+        );
         Self::new_with_observed_frontiers(
             state,
             trace_enabled,
@@ -304,23 +250,15 @@ impl EventLoop {
         observed_frontiers: Arc<crate::runtime::frontiers::ObservedDurabilityFrontiers>,
         observed_pending_cloud_uploads: Arc<crate::runtime::frontiers::ObservedPendingCloudUploads>,
     ) -> cntryl_midge_core::common::MidgeResult<Self> {
-        let sealed_tail = Self::seal_recovered_tail(&mut state, &config)?;
+        Self::begin_recovered_epoch(&mut state, &config)?;
         let (inline_flush_worker, worker_msg_tx) = (
             flush_worker_mode.is_inline(),
             flush_worker_mode.worker_msg_tx(),
         );
-        let memory_mode = state.is_memory_mode();
-        let recovered_cloud_wal = RecoveredCloudWalConfig::with_sealed_tail(&config, sealed_tail);
         Self::apply_runtime_state_config(&mut state, &config)?;
 
-        let resources = resources::assemble_sst_resources(&state, memory_mode, &config);
-        let sst_factory = resources.factory;
-        let read_resources = resources.reads;
+        let read_resources = resources::assemble_read_resources(&state, &config);
         state.writer_epoch = config.writer_epoch;
-        state
-            .sst_names
-            .startup_floor_epoch
-            .get_or_insert(config.writer_epoch);
         let (flush_completion_tx, flush_worker_result_rx) =
             crossbeam::channel::unbounded::<FlushWorkerResult>();
         let (compaction_publish_actor, compaction_publish_result_rx) =
@@ -329,11 +267,9 @@ impl EventLoop {
         let (actors, durability) = Self::create_actors(
             &state,
             &config,
-            sst_factory,
             read_resources.as_ref(),
             &flush_completion_tx,
             compaction_publish_actor,
-            worker_msg_tx.clone(),
         )?;
         let mut background_compaction_schedule = crate::runtime::retry_schedule::RetrySchedule::new(
             BACKGROUND_COMPACTION_CHECK_INTERVAL,
@@ -341,6 +277,7 @@ impl EventLoop {
         background_compaction_schedule.defer();
 
         let (wal_commits, validation) = Self::coordinators(state.memory.as_ref());
+        let capture_memory = Self::capture_memory(state.memory.as_ref());
         let mut event_loop = Self {
             state,
             observed_frontiers,
@@ -350,7 +287,7 @@ impl EventLoop {
             actors,
             routing: RequestRouting::new(router, config.runtime_response_timeout),
             publication: PublicationCoordination {
-                metadata_publication_lock: config.metadata_publication_lock.clone(),
+                capture_memory,
                 verification_barrier: VerificationBarrier::default(),
                 publication_gate: ManifestPublicationGate::default(),
                 compaction_publish_result_rx,
@@ -372,7 +309,7 @@ impl EventLoop {
                 selected_publication: None,
                 flush_worker_result_rx,
                 deferred_flush_results: std::collections::VecDeque::new(),
-                pending_flush_mirrors: std::collections::VecDeque::new(),
+                commit_links: SegmentCommitLinks::default(),
                 inline_flush_worker,
                 background_compaction_schedule,
                 compaction_retries: compaction_retry::CompactionRetryState::default(),
@@ -387,11 +324,7 @@ impl EventLoop {
             diagnostics: EventLoopDiagnostics::new(trace_enabled),
         };
 
-        event_loop.finish_initialization(
-            config.hybrid_storage,
-            &recovered_cloud_wal,
-            config.startup_scope.as_ref(),
-        )?;
+        event_loop.finish_initialization(config.startup_scope.as_ref())?;
         event_loop.publish_progress_snapshots(true);
 
         Ok(event_loop)
@@ -400,11 +333,9 @@ impl EventLoop {
     fn create_actors(
         state: &RuntimeState,
         config: &super::RuntimeConfig,
-        factory: Arc<dyn cntryl_midge_table::sst::SstFactory>,
         read_resources: Option<&Arc<ReadResources>>,
         flush_completion: &crossbeam::channel::Sender<FlushWorkerResult>,
         compaction_publish_actor: CompactionPublishActor,
-        worker_msg_tx: Option<crossbeam::channel::Sender<RuntimeMsg>>,
     ) -> cntryl_midge_core::common::MidgeResult<(EventLoopActors, DurabilityCoordinator)> {
         let flush_memory = state.memory.as_ref().map_or_else(
             || {
@@ -417,19 +348,13 @@ impl EventLoop {
         let flush_actor = FlushActor::new_with_worker_count(
             &state.fs,
             state.is_memory_mode(),
-            &config.compression_policy,
             flush_completion,
             &flush_memory,
-            state.write_pressure.admission.limiter().as_ref(),
             config.flush_concurrency,
         )?;
         let wal_actor = Self::open_and_configure_wal_actor(state, config, read_resources)?;
-        let mut gc_actor = GcActor::with_retry_policy(config.retry_policy);
-        gc_actor.set_retry_notifier(worker_msg_tx);
-        gc_actor.set_metadata_publication_lock(config.metadata_publication_lock.clone());
         let durability = Self::create_durability_coordinator(&wal_actor, &state.wal, config);
         let compaction_actor = Self::create_compaction_actor(
-            factory,
             config,
             state.diagnostics.grandparent_overlap_roll_counter(),
             state.memory.as_ref(),
@@ -445,12 +370,24 @@ impl EventLoop {
                 compaction_actor,
                 compaction_publish_actor,
                 wal_actor,
-                gc_actor,
-                manifest_actor: ManifestActor::new(),
-                cloud_coordinator: CloudCoordinator::new(config),
             },
             durability,
         ))
+    }
+
+    /// Reservations contend with running compactions, so a refusal waits for
+    /// their memory instead of failing an accepted publication.
+    fn capture_memory(
+        memory: Option<&crate::runtime::memory::EngineMemory>,
+    ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
+        use cntryl_midge_core::common::resource_budget::ResourceBudget;
+        memory
+            .map_or_else(
+                || ResourceBudget::new(crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT),
+                |memory| memory.compaction.clone(),
+            )
+            .with_owner("metadata publication")
+            .with_contention_errors()
     }
 
     fn coordinators(
@@ -490,7 +427,7 @@ impl EventLoop {
             self.state.total_memtable_hard_limit(),
         );
 
-        let pending_cloud_uploads = self.state.cloud.pending_uploads.len();
+        let pending_cloud_uploads = self.pipeline.durability.inflight_segments();
         if force_publish || pending_cloud_uploads != self.published_pending_cloud_uploads {
             self.observed_pending_cloud_uploads
                 .publish(pending_cloud_uploads);
@@ -500,34 +437,12 @@ impl EventLoop {
 
     fn finish_initialization(
         &mut self,
-        hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-        recovered_cloud_wal: &RecoveredCloudWalConfig,
         startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         if let Some(owner) = self.state.wal.cloud_owner() {
             check_startup_scope(startup_scope, "private WAL initialization")?;
             owner.check(&self.state.fs, self.state.writer_epoch)?;
             return self.actors.wal_actor.check_cloud_position(&self.state);
-        }
-        if let Some(storage) = hybrid_storage {
-            if storage.wal_control_headroom() != 0 {
-                let bytes = self
-                    .state
-                    .local_directory_bytes_within(cntryl_midge_durability::wal::WAL_DIR)?;
-                storage.reconcile_wal_bytes(bytes);
-                self.state
-                    .wal
-                    .history
-                    .set_storage_budget(Arc::clone(&storage));
-            }
-            self.set_hybrid_storage(storage);
-        }
-        self.initialize_recovered_cloud_wal(recovered_cloud_wal, startup_scope)?;
-        if self.actors.cloud_coordinator.hybrid_storage.is_some() {
-            // Nothing owed may already cover every record below the open
-            // segment.
-            let durable = self.state.wal.frontiers.cloud_durable();
-            self.state.wal.advance_cloud_through(durable);
         }
         Ok(())
     }
@@ -569,7 +484,6 @@ impl EventLoop {
     }
 
     fn create_compaction_actor(
-        sst_factory: Arc<dyn cntryl_midge_table::sst::SstFactory>,
         config: &super::RuntimeConfig,
         grandparent_overlap_rolls: Arc<std::sync::atomic::AtomicU64>,
         memory: Option<&crate::runtime::memory::EngineMemory>,
@@ -579,23 +493,20 @@ impl EventLoop {
             ..Default::default()
         };
         config.compaction_levels.apply_to(&mut compaction_config);
-        let mut actor = CompactionActor::new_with_config(sst_factory, compaction_config);
+        let mut actor = CompactionActor::new_with_config(compaction_config);
         actor.set_grandparent_overlap_roll_counter(grandparent_overlap_rolls);
         actor.set_execution_limits(config.target_sst_size, config.compaction_memory_limit);
         if let Some(memory) = memory {
             actor.attach_memory(memory.compaction.clone());
         }
         actor.configure_concurrency(config.compaction_concurrency)?;
-        actor.configure_work_target(config.hybrid_storage.as_ref().map(|storage| {
-            storage.as_ref() as &dyn crate::runtime::actors::compaction::CompactionStorage
-        }));
+        actor.configure_work_target();
         Ok(actor)
     }
 
     /// Wires the WAL actor to the engine: its counters, the read caches its
     /// transaction validation reads through, and the leader store it
-    /// validates the writer epoch against at sync boundaries. Manifest and
-    /// intent writes run under the same authority as WAL writes.
+    /// validates the writer epoch against at sync boundaries.
     fn configure_wal_actor(
         state: &RuntimeState,
         wal_actor: &mut WalActor,
@@ -608,9 +519,6 @@ impl EventLoop {
         if let Some(store) = config.leader_store.clone() {
             wal_actor.set_leader_store(store, config.leader_holder_id.clone().unwrap_or_default());
         }
-        state
-            .manifest_store
-            .set_write_authority(wal_actor.write_authority());
     }
 
     fn open_and_configure_wal_actor(
@@ -629,27 +537,20 @@ impl EventLoop {
         Ok(wal_actor)
     }
 
-    /// Seals the recovered tail before admission so reserved sequences are never
-    /// reused (#843), after refusing a store deeper than the configured levels.
-    fn seal_recovered_tail(
+    /// Refuse a store deeper than the configured levels before the writer
+    /// changes anything.
+    fn begin_recovered_epoch(
         state: &mut RuntimeState,
         config: &super::RuntimeConfig,
-    ) -> cntryl_midge_core::common::MidgeResult<Option<crate::runtime::wal_history::SealedSegment>>
-    {
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
         Self::check_existing_levels(state, &config.compaction_levels)?;
         let private = state.wal.cloud_owner().is_some();
-        let selected_cloud = state.wal.selected.is_some()
+        let cloud_async = state.wal.selected.is_some()
             && config.wal_durability_policy
                 == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync;
-        if private != selected_cloud
-            || (private
-                && (state.is_memory_mode()
-                    || config.hybrid_storage.is_some()
-                    || !config.recovered_cloud_wal_segments.is_empty()
-                    || !config.recovered_local_wal_segments.is_empty()))
-        {
+        if private != cloud_async {
             return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(
-                "private WAL requires a selected CloudAsync runtime without legacy recovery".into(),
+                "private WAL requires a cloud writer".into(),
             ));
         }
         state.begin_wal_epoch(config.writer_epoch)
@@ -691,113 +592,6 @@ impl EventLoop {
             .admission
             .configure(&config.write_backpressure);
         Ok(())
-    }
-
-    fn initialize_recovered_cloud_wal(
-        &mut self,
-        config: &RecoveredCloudWalConfig,
-        startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        check_startup_scope(startup_scope, "recovered cloud WAL initialization")?;
-        let remote_segments = &config.remote_segments;
-        let local_segments = &config.local_segments;
-        if remote_segments.is_empty() && local_segments.is_empty() {
-            return Ok(());
-        }
-        if !self.actors.wal_actor.is_cloud_async() {
-            return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(
-                "cloud WAL recovery obligations installed outside CloudAsync mode".to_string(),
-            ));
-        }
-        self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::RecoveryFailed(
-                    "cloud WAL recovery requires hybrid storage".to_string(),
-                )
-            })?;
-
-        let mut recovered_segments = remote_segments.clone();
-        for (&segment_id, &max_sequence) in local_segments {
-            check_startup_scope(startup_scope, "recovered cloud WAL identities")?;
-            if let Some(remote_max) = recovered_segments.insert(segment_id, max_sequence) {
-                return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(format!(
-                    "WAL segment {segment_id} is both remote and local-only during recovery: remote max {remote_max}, local max {max_sequence}"
-                )));
-            }
-        }
-        for (&segment_id, &max_sequence) in &recovered_segments {
-            check_startup_scope(startup_scope, "recovered cloud WAL obligations")?;
-            self.pipeline
-                .durability
-                .record_cloud_segment_inflight(segment_id, max_sequence);
-            self.pipeline.wal_transition.register_recovered(
-                segment_id,
-                max_sequence,
-                remote_segments.contains_key(&segment_id),
-            );
-        }
-
-        let initially_durable = self
-            .pipeline
-            .durability
-            .contiguous_acked_cloud_segments(self.actors.cloud_coordinator.cloud_wal.acks())
-            .map_err(|refusal| {
-                cntryl_midge_core::common::MidgeError::RecoveryFailed(refusal.to_string())
-            })?;
-        check_startup_scope(startup_scope, "recovered cloud WAL acknowledgement")?;
-        if let Some(durable) = initially_durable.last() {
-            self.state.wal.advance_cloud_through(durable.max_sequence);
-        }
-        for cntryl_midge_durability::wal::publish::OwedSegment { segment_id, .. } in
-            initially_durable
-        {
-            check_startup_scope(startup_scope, "recovered durable cloud WAL")?;
-            self.pipeline
-                .wal_transition
-                .note_cloud_durable(segment_id)?;
-            self.pipeline.durability.retire_cloud_segment(segment_id);
-            self.retire_cloud_local_wal(segment_id, coordination::LocalRetirement::CLOUD_DURABLE)?;
-        }
-
-        for (&segment_id, &max_sequence) in local_segments {
-            check_startup_scope(startup_scope, "recovered cloud WAL upload backlog")?;
-            self.actors
-                .cloud_coordinator
-                .cloud_wal
-                .queue_sealed(segment_id, max_sequence);
-        }
-        if config.upload_at_open {
-            // The open fails rather than serve without the writer authority
-            // these uploads need; the sealed tail stays owed to the cloud.
-            let deadline = startup_scope.map_or_else(
-                || {
-                    cntryl_midge_core::common::OperationDeadline::from_budget(
-                        self.routing.runtime_response_timeout,
-                    )
-                },
-                cntryl_midge_core::common::DeadlineScope::deadline,
-            );
-            self.try_drain_cloud_wal_upload_backlog_within(&deadline)?;
-        }
-
-        check_startup_scope(startup_scope, "recovered cloud WAL completion")?;
-        Ok(())
-    }
-
-    pub fn set_hybrid_storage(&mut self, storage: Arc<cntryl_midge_storage::HybridStorage>) {
-        self.actors
-            .compaction_actor
-            .configure_work_target(Some(storage.as_ref()));
-        let memory = storage
-            .configure_maintenance_memory(self.actors.compaction_actor.compaction_memory_limit());
-        self.publication
-            .metadata_publication_lock
-            .configure_capture_memory(memory);
-        self.actors.wal_actor.set_storage_budget(&storage);
-        self.actors.cloud_coordinator.attach_hybrid_storage(storage);
     }
 
     /// Returns an error if the lease has been lost (heartbeat detected failure)
@@ -994,50 +788,6 @@ impl EventLoop {
         cache.publish_from_state(&self.state, cf_id, self.authority.read_resources.as_ref());
     }
 
-    #[cfg(test)]
-    fn publish_flushed_sst(
-        &mut self,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        sst_name: &str,
-        sequence: u64,
-        file_meta: Option<cntryl_midge_durability::metadata::intent::FileMeta>,
-        _frozen_memtable: Option<&std::sync::Arc<cntryl_midge_table::memtable::SkipListMemtable>>,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        let Some(file_meta) = file_meta else {
-            return Ok(());
-        };
-        self.state.commit_flush_publication_for(
-            crate::runtime::state::FlushManifestPublication {
-                origin: cntryl_midge_durability::metadata::accounting::Origin::OrdinaryLocalFlush,
-                cf_id,
-                sequence,
-                file_meta: &file_meta,
-                next_sst_seq: self
-                    .state
-                    .manifest
-                    .next_sst_seqs
-                    .get(&cf_id)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1),
-                require_snapshot: false,
-            },
-        )?;
-        self.state.transition_flush_publication_intent(
-            sst_name,
-            cntryl_midge_durability::metadata::intent::PublicationPhase::ManifestPublished,
-        )?;
-        crate::runtime::actors::ManifestActor::persist(&mut self.state)?;
-        self.state.clear_flush_publication_intent(sst_name)?;
-        let deadline = self.event_loop_cloud_deadline();
-        self.mirror_metadata_after_local_commit_within("test flush publication", &deadline)?;
-        self.publish_snapshot();
-        self.schedule_compaction_after_flush_publication(sst_name);
-        self.prune_cloud_wal_segments_covered_by_manifest();
-        tracing::debug!(cf_id, sst_name, "test flush publication completed");
-        Ok(())
-    }
-
     pub(super) fn register_inline_response(
         &self,
         request_id: u64,
@@ -1058,21 +808,6 @@ impl EventLoop {
             tracing::trace!(request_id, "response routed");
         }
     }
-
-    pub(super) fn retry_gc(&mut self) -> HandleOutcome {
-        self.state.snapshot_pins.begin_queued_gc_retry();
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
-            self.routing.runtime_response_timeout,
-        );
-        gc::GcCoordinator::retry_within(self, &deadline)
-    }
-
-    pub(super) fn retry_gc_within(
-        &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> HandleOutcome {
-        gc::GcCoordinator::retry_within(self, deadline)
-    }
 }
 
 fn check_startup_scope(
@@ -1084,6 +819,3 @@ fn check_startup_scope(
 
 #[cfg(test)]
 pub(super) mod tests;
-
-#[cfg(test)]
-mod cloud_work_target_tests;

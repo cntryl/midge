@@ -22,10 +22,8 @@ fn recorded_floor(event_loop: &EventLoop) -> Option<u64> {
     event_loop
         .state
         .wal
-        .history
-        .ledger()
-        .open_member()
-        .durable_bytes
+        .selected
+        .map(|prefix| prefix.end_offset)
 }
 
 fn open_segment_len(event_loop: &EventLoop) -> MidgeResult<u64> {
@@ -36,15 +34,6 @@ fn open_segment_len(event_loop: &EventLoop) -> MidgeResult<u64> {
         .metadata(&path)
         .map_err(cntryl_midge_core::io::FsError::into_midge)?
         .len)
-}
-
-fn ledger_file_syncs(event_loop: &EventLoop) -> u64 {
-    event_loop
-        .state
-        .wal
-        .history
-        .ledger_sync_counts()
-        .file_completed
 }
 
 #[test]
@@ -72,13 +61,11 @@ fn should_record_independent_exact_ends_when_rotating_between_strict_commits() -
     commit_strict(&mut event_loop, 95_303, b"after-rotation");
 
     // Assert: each segment carries only its own completed boundary.
-    let ledger = event_loop.state.wal.history.ledger();
-    let sealed = ledger
-        .member_facts()
-        .find(|member| member.id() == old_segment)
-        .and_then(|member| member.sealed.as_ref())
-        .expect("the rotated segment is sealed");
-    assert_eq!(sealed.data_len, old_len);
+    let sealed = cntryl_midge_durability::wal::segment_key(old_segment);
+    let sealed_len = (event_loop.state.fs.metadata(&sealed))
+        .map_err(cntryl_midge_core::io::FsError::into_midge)?
+        .len;
+    assert_eq!(sealed_len, old_len);
     let new_segment = event_loop.state.wal.open_segment();
     assert!(new_segment > old_segment);
     assert_eq!(
@@ -89,15 +76,14 @@ fn should_record_independent_exact_ends_when_rotating_between_strict_commits() -
 }
 
 #[test]
-fn should_not_write_ledger_when_storage_verification_barrier_begins_with_exact_floor(
-) -> MidgeResult<()> {
+fn should_not_move_the_selected_wal_when_storage_verification_begins() -> MidgeResult<()> {
     // Arrange: the default configuration records every strict sync exactly.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut event_loop = super::super::tests::create_test_local_event_loop()?;
     event_loop.pipeline.inline_flush_worker = false;
     commit_strict(&mut event_loop, 96_100, b"warmup");
     commit_strict(&mut event_loop, 96_101, b"exact");
-    let ledger_syncs = ledger_file_syncs(&event_loop);
+    let selected = event_loop.state.local_selection()?.root().clone();
     let begin = event_loop
         .routing
         .router
@@ -111,6 +97,6 @@ fn should_not_write_ledger_when_storage_verification_barrier_begins_with_exact_f
     settle(&mut event_loop, &begin);
 
     // Assert: verification cannot advance a WAL proof.
-    assert_eq!(ledger_file_syncs(&event_loop), ledger_syncs);
+    assert_eq!(event_loop.state.local_selection()?.root(), &selected);
     Ok(())
 }

@@ -275,7 +275,6 @@ fn should_apply_open_options_block_cache_policy_to_runtime_config() -> MidgeResu
         &opts,
         &startup_lease,
         opts.cloud_runtime_policy(),
-        &crate::runtime::memory::EngineMemory::new(&opts),
         None,
     );
 
@@ -303,7 +302,6 @@ fn should_apply_open_options_retry_policy_to_local_runtime_config() -> MidgeResu
         &opts,
         &startup_lease,
         opts.cloud_runtime_policy(),
-        &crate::runtime::memory::EngineMemory::new(&opts),
         None,
     );
 

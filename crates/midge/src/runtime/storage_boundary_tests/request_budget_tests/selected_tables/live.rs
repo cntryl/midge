@@ -264,3 +264,75 @@ fn should_reject_a_foreign_filesystem_when_binding_a_private_cache() -> MidgeRes
     assert_eq!(other.files().len(), 0);
     Ok(())
 }
+
+/// Run one strict cloud commit against a versioned store with this fault, and
+/// return its outcome with the rows that recovery reads from the store.
+fn strict_commit_with_upload_fault(
+    dialect: Dialect,
+    corrupt: bool,
+) -> MidgeResult<(MidgeResult<u64>, Vec<(Vec<u8>, u64)>, Vec<(String, String)>)> {
+    let fixture = Fixture::new(dialect);
+    fixture.state.lock().unwrap().versioned = true;
+    let (store, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let path = fixture.directory.path();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(path).build()?);
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([3; 16], genesis, &deadline)?;
+    let cache = writer.start_cache(fs.clone(), [4; 16])?;
+    let replay = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
+    let (runtime, handle) = start(CloudStartup {
+        db_path: path,
+        fs,
+        writer,
+        cache,
+        replay,
+        memory: &memory,
+        timeout: TIMEOUT,
+        deadline,
+    })?;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.requests.clear();
+        state.corrupt_upload = corrupt;
+        state.omit_receipts = !corrupt;
+    }
+    let outcome = strict(&handle, b"row");
+    let requests = fixture.state.lock().unwrap().requests.clone();
+    let rows = shared_rows(&store)?;
+    drop((runtime, handle));
+    Ok((outcome, rows, requests))
+}
+
+#[test]
+fn should_refuse_cloud_ack_when_upload_checksum_and_bytes_disagree_on_every_provider(
+) -> MidgeResult<()> {
+    for dialect in [Dialect::S3, Dialect::Azure, Dialect::GcsXml] {
+        // Arrange, Act
+        let (outcome, rows, _) = strict_commit_with_upload_fault(dialect, true)?;
+
+        // Assert
+        assert!(outcome.is_err(), "{dialect:?}: {outcome:?}");
+        assert!(rows.is_empty(), "{dialect:?}: {rows:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn should_verify_remote_bytes_when_provider_omits_checksum_receipts_on_every_provider(
+) -> MidgeResult<()> {
+    for dialect in [Dialect::S3, Dialect::Azure, Dialect::GcsXml] {
+        // Arrange, Act
+        let (outcome, rows, requests) = strict_commit_with_upload_fault(dialect, false)?;
+
+        // Assert
+        assert_eq!(rows, [(b"row".to_vec(), outcome?)], "{dialect:?}");
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path)| method == "GET" && path.contains("/wal/")),
+            "{dialect:?}: {requests:?}"
+        );
+    }
+    Ok(())
+}

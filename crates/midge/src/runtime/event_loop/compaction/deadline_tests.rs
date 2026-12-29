@@ -1,7 +1,5 @@
 use super::*;
-use crate::runtime::event_loop::tests::{
-    create_test_cloud_event_loop, create_test_local_event_loop,
-};
+use crate::runtime::event_loop::tests::create_test_local_event_loop;
 use crate::runtime::RuntimeMsg;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::time::Instant;
@@ -50,17 +48,7 @@ fn should_refuse_manual_compaction_when_route_budget_expired_in_queue() -> Midge
 fn should_expire_manual_waiter_when_maintenance_remains_blocked() -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange: a genuine publication owner prevents admitting caller work.
-        let mut event_loop = create_test_cloud_event_loop(
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )?;
-        event_loop
-            .actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .unwrap()
-            .enable_ephemeral_sst_cache(64 * 1024 * 1024);
-        assert!(event_loop.cloud_maintenance_enabled());
+        let mut event_loop = create_test_local_event_loop()?;
         event_loop.routing.runtime_response_timeout = Duration::from_secs(1);
         let response = event_loop.routing.router.register_at_for_test(
             91_712,
@@ -75,7 +63,9 @@ fn should_expire_manual_waiter_when_maintenance_remains_blocked() -> MidgeResult
                 .request_deadline(91_712, event_loop.routing.runtime_response_timeout)
                 .unwrap(),
         );
-        let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune;
+        let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush {
+            flush_id: 9,
+        };
         assert!(event_loop
             .publication
             .publication_gate
@@ -86,7 +76,6 @@ fn should_expire_manual_waiter_when_maintenance_remains_blocked() -> MidgeResult
         let outcome = response.try_recv();
         let gate_retained = event_loop.publication.publication_gate.is_active();
         event_loop.publication.publication_gate.release(&owner);
-        event_loop.join_cloud_wal_prune_worker();
 
         // Assert
         assert!(
@@ -162,17 +151,9 @@ fn run_blocked_manual_waiter(
     worker_rx: &crossbeam::channel::Receiver<RuntimeMsg>,
     initialized: &crossbeam::channel::Sender<IdleWaiterSetup>,
 ) -> MidgeResult<(bool, bool)> {
-    let mut event_loop = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    )?;
-    event_loop
-        .actors
-        .cloud_coordinator
-        .hybrid_storage
-        .as_ref()
-        .unwrap()
-        .enable_ephemeral_sst_cache(64 * 1024 * 1024);
-    let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune;
+    let mut event_loop = create_test_local_event_loop()?;
+    let owner =
+        crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id: 9 };
     assert!(event_loop
         .publication
         .publication_gate
@@ -200,7 +181,6 @@ fn run_blocked_manual_waiter(
     event_loop.run(request_rx, worker_rx);
     let gate_retained = event_loop.publication.publication_gate.is_active();
     event_loop.publication.publication_gate.release(&owner);
-    event_loop.join_cloud_wal_prune_worker();
     Ok((
         gate_retained,
         event_loop.state.pending_compaction_waits.is_empty(),

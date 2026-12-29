@@ -2,7 +2,6 @@
 
 use cntryl_midge_durability::wal::policy::BatchConfig;
 use cntryl_midge_durability::wal::DurabilityPolicy;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,9 +41,6 @@ impl Default for CloudRuntimePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeRetryPolicy {
     pub cloud_seal: Duration,
-    pub cloud_wal: Duration,
-    pub cloud_delete: Duration,
-    pub manifest_reclamation: Duration,
 }
 
 impl RuntimeRetryPolicy {
@@ -52,9 +48,6 @@ impl RuntimeRetryPolicy {
     pub(crate) fn fast_for_testing() -> Self {
         Self {
             cloud_seal: Duration::from_millis(10),
-            cloud_wal: Duration::from_millis(10),
-            cloud_delete: Duration::from_millis(10),
-            manifest_reclamation: Duration::from_millis(10),
         }
     }
 }
@@ -63,9 +56,6 @@ impl Default for RuntimeRetryPolicy {
     fn default() -> Self {
         Self {
             cloud_seal: Duration::from_secs(1),
-            cloud_wal: Duration::from_secs(1),
-            cloud_delete: Duration::from_secs(1),
-            manifest_reclamation: Duration::from_secs(1),
         }
     }
 }
@@ -92,26 +82,6 @@ pub struct RuntimeConfig {
     pub cloud_runtime_policy: CloudRuntimePolicy,
     pub(crate) retry_policy: RuntimeRetryPolicy,
     pub local_storage: Option<cntryl_midge_storage::LocalStorageBudget>,
-    pub hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    pub hybrid_storage_events:
-        Option<crossbeam::channel::Receiver<cntryl_midge_storage::StorageEvent>>,
-    pub cloud_metadata_storage: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    /// Runtime-owned mutual exclusion for control-location metadata authority.
-    /// It is deliberately independent of a cloud dispatcher so separately
-    /// constructed dispatchers still serialize the same runtime's publication.
-    pub(crate) metadata_publication_lock: crate::runtime::MetadataPublicationLock,
-    /// Immutable SST reads, including compaction inputs, may be backed by
-    /// version-pinned cloud range requests instead of resident local files.
-    pub(crate) sst_read_fs: Option<Arc<dyn cntryl_midge_core::io::Fs>>,
-    /// Remote WAL segments replayed during startup and still eligible for
-    /// manifest-covered cleanup.
-    pub(crate) recovered_cloud_wal_entries:
-        BTreeMap<u64, cntryl_midge_durability::wal::cloud_catalog::CatalogEntry>,
-    pub recovered_cloud_wal_segments: BTreeMap<u64, u64>,
-    /// Locally recovered sealed WAL segments that were not present in remote
-    /// storage and must resume upload before later segments advance the cloud
-    /// durability frontier.
-    pub(crate) recovered_local_wal_segments: BTreeMap<u64, u64>,
     pub compression_policy: cntryl_midge_core::codec::CompressionPolicy,
     pub block_cache_size: usize,
     pub block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType,
@@ -162,14 +132,6 @@ impl Default for RuntimeConfig {
             cloud_runtime_policy: CloudRuntimePolicy::default(),
             retry_policy: RuntimeRetryPolicy::default(),
             local_storage: None,
-            hybrid_storage: None,
-            hybrid_storage_events: None,
-            cloud_metadata_storage: None,
-            metadata_publication_lock: crate::runtime::MetadataPublicationLock::default(),
-            sst_read_fs: None,
-            recovered_cloud_wal_entries: BTreeMap::new(),
-            recovered_cloud_wal_segments: BTreeMap::new(),
-            recovered_local_wal_segments: BTreeMap::new(),
             compression_policy: cntryl_midge_core::codec::CompressionPolicy::default(),
             block_cache_size: 128 * 1024 * 1024,
             block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType::Lru,

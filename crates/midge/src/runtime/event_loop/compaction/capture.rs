@@ -1,25 +1,16 @@
 //! Retain an accepted publication while the shared metadata workspace is busy.
-use super::{
-    CompactionCoordinator, CompactionPublishPhase, EventLoop, MidgeError, MidgeResult,
-    OperationDeadline,
-};
-use crate::runtime::CapturedMetadataCut;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use super::{CompactionCoordinator, EventLoop, MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceContention};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How soon a publication asks again for memory that other work holds.
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct CaptureRetry {
     pub(super) deadline: OperationDeadline,
     ready_at: Instant,
-}
-
-pub(super) enum CaptureAdmission {
-    Ready {
-        cut: Option<Arc<CapturedMetadataCut>>,
-        deadline: OperationDeadline,
-    },
-    Deferred,
 }
 
 impl super::PendingCompactionPublication {
@@ -54,30 +45,28 @@ impl super::PendingCompactionPublication {
     /// Admission precedes the first dispatch. A capacity error after that
     /// boundary cannot prove that no catalog command was submitted.
     pub(super) fn capture_exceeds_capacity(&self, error: &MidgeError) -> bool {
-        self.expected_phase == CompactionPublishPhase::SelectedCommitted
-            && self.token.attempt == 0
-            && ResourceBudget::is_capacity_refusal(error)
+        self.token.attempt == 0 && ResourceBudget::is_capacity_refusal(error)
     }
 }
 
 impl CompactionCoordinator {
+    /// Reserve what the worker will hold. `None` keeps the publication for a
+    /// later turn, while other work holds that memory.
     pub(super) fn admit_publication_capture(
         event_loop: &mut EventLoop,
-        phase: CompactionPublishPhase,
-    ) -> MidgeResult<CaptureAdmission> {
+    ) -> MidgeResult<Option<OperationDeadline>> {
         let pending = event_loop
             .publication
             .compaction_publication
             .get_mut()
             .ok_or_else(|| MidgeError::Internal("publication lost capture ownership".into()))?;
-        // A timeout is not cancellation: once its intent is durable, the
-        // publication outlives its caller and continues on its own allowance.
+        // A timeout is not cancellation: an accepted publication outlives its
+        // caller and continues on its own allowance.
         pending.manual_deadline = pending
             .manual_deadline
             .filter(|deadline| !deadline.is_expired());
         let deadline = pending
             .capture_retry
-            .filter(|_| pending.expected_phase == phase)
             .map(|retry| retry.deadline)
             .or(pending.manual_deadline)
             .unwrap_or_else(|| {
@@ -88,54 +77,31 @@ impl CompactionCoordinator {
                 "metadata capture admission exceeded publication deadline".into(),
             ));
         }
-        pending.expected_phase = phase;
-        let capture = if phase == CompactionPublishPhase::SelectedCommitted {
-            let memory = event_loop
-                .publication
-                .metadata_publication_lock
-                .capture_memory();
-            pending.reserve_selected_capture(memory).map(|()| None)
-        } else if !event_loop.pipeline.inline_flush_worker
-            && event_loop
-                .actors
-                .cloud_coordinator
-                .cloud_metadata_storage
-                .is_some()
-        {
-            event_loop
-                .publication
-                .metadata_publication_lock
-                .capture_control_cut(&event_loop.state.fs, pending.token.writer_epoch, &deadline)
-                .map(Some)
-        } else {
-            Ok(None)
-        };
+        let capture = pending.reserve_selected_capture(&event_loop.publication.capture_memory);
         match capture {
-            Ok(cut) => {
+            Ok(()) => {
                 pending.capture_retry = None;
-                Ok(CaptureAdmission::Ready { cut, deadline })
+                Ok(Some(deadline))
             }
             Err(error)
-                if event_loop
-                    .publication
-                    .metadata_publication_lock
-                    .capture_admission_retryable(&error) =>
+                if ResourceContention::from_error(&error).is_some_and(|contention| {
+                    contention.is_for_pool(&event_loop.publication.capture_memory)
+                }) =>
             {
                 pending.capture_retry = Some(CaptureRetry {
                     deadline,
-                    ready_at: Instant::now()
-                        + crate::runtime::event_loop::HYBRID_STORAGE_POLL_INTERVAL,
+                    ready_at: Instant::now() + CAPTURE_POLL_INTERVAL,
                 });
                 let owner = Self::publication_owner(&pending.token);
                 event_loop.publication.publication_gate.release(&owner);
-                Ok(CaptureAdmission::Deferred)
+                Ok(None)
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Time until the pending publication may run its current phase, when it
-    /// waits for a metadata cut or for the delay after a failed attempt.
+    /// Time until the pending publication may run, when it waits for memory
+    /// or for the delay after a failed attempt.
     pub(in crate::runtime::event_loop) fn publication_retry_timeout(
         event_loop: &EventLoop,
     ) -> Option<Duration> {
@@ -172,10 +138,9 @@ impl CompactionCoordinator {
         let Some(pending) = event_loop.publication.compaction_publication.get() else {
             return;
         };
-        let phase = pending.expected_phase;
         let request_id = pending.token.request_id;
         let owner = Self::publication_owner(&pending.token);
-        if !Self::select_publication_compute_owner(event_loop, phase, request_id) {
+        if !Self::select_publication_compute_owner(event_loop, request_id) {
             return;
         }
         if !event_loop.publication.publication_gate.try_acquire(owner) {
@@ -184,20 +149,16 @@ impl CompactionCoordinator {
         if let Some(pending) = event_loop.publication.compaction_publication.get_mut() {
             pending.phase_retry.begin();
         }
-        if let Err(error) = Self::submit_publication_phase(event_loop, phase) {
+        if let Err(error) = Self::submit_publication(event_loop) {
             Self::finish_failed_publication(event_loop, &error);
         }
     }
 
     pub(super) fn select_publication_compute_owner(
         event_loop: &mut EventLoop,
-        phase: CompactionPublishPhase,
         request_id: u64,
     ) -> bool {
-        // IntentCleared has already settled its core, which can now belong to
-        // a sibling. All earlier continuations still require the exact owner.
-        if phase == CompactionPublishPhase::IntentCleared
-            || event_loop.actors.compaction_actor.active_count() == 0
+        if event_loop.actors.compaction_actor.active_count() == 0
             || event_loop.actors.compaction_actor.select_job(request_id)
         {
             return true;

@@ -1,89 +1,16 @@
-use super::{Duration, EventLoop, FlushPublishCompletion, FsError, RuntimeResponse};
+use super::{Duration, EventLoop, RuntimeResponse};
 
 impl EventLoop {
-    pub(super) fn settle_stale_publish_reservation(&mut self, completion: &FlushPublishCompletion) {
-        let (Some(hybrid), Some(token)) = (
-            self.actors.cloud_coordinator.hybrid_storage.clone(),
-            completion.reservation,
-        ) else {
-            return;
-        };
-        // A stale failed publisher may have durable local output. Retain
-        // its charge until recovery inspects the authoritative metadata.
-        if let Ok(delta) = &completion.result {
-            hybrid.flush_completed_with_token(token, delta.file_meta.size_bytes);
-            return;
-        }
-        let Some((_, flush)) = self
-            .state
-            .immutable_flush_by_id(completion.identity.flush_id)
-        else {
-            return;
-        };
-        let (Some(build), Some(name)) = (&flush.built, &flush.sst_name) else {
-            return;
-        };
-        if build.identity != completion.identity || build.reservation != Some(token) {
-            return;
-        }
-        let mut temporary = build.staging_path.as_os_str().to_os_string();
-        temporary.push(".tmp");
-        let paths = [
-            build.staging_path.clone(),
-            std::path::PathBuf::from(temporary),
-            cntryl_midge_table::sst::fs::sst_location(name),
-        ];
-        let primary_absent = paths.iter().all(|path| {
-            self.runtime_fs_path(path)
-                .and_then(|path| self.state.fs.exists(&path).map_err(FsError::into_midge))
-                .is_ok_and(|exists| !exists)
-        });
-        if !primary_absent {
-            return;
-        }
-        // This completed worker owns no bytes. Clear only its exact token;
-        // another generation's retained or reusable reservation is untouched.
-        if let Err(error) = self.refresh_cloud_flush_headroom() {
-            tracing::warn!(%error, "flush staging headroom awaits failed publisher cleanup");
-        }
-        hybrid.flush_failed_with_token(token);
-        if let Some((_, flush)) = self
-            .state
-            .immutable_flush_by_id_mut(completion.identity.flush_id)
-        {
-            if let Some(build) = &mut flush.built {
-                build.reservation = None;
-            }
-        }
-    }
-
     pub(in crate::runtime::event_loop) fn fail_flush_pipeline(
         &mut self,
         flush_id: u64,
-        reservation: Option<cntryl_midge_storage::hybrid::actor::StorageReservationToken>,
         error: &cntryl_midge_core::common::MidgeError,
     ) {
-        self.forget_flush_mirror_retry(flush_id);
         self.state.finish_flush_publication_attempt(flush_id, true);
         let identity = self
             .state
             .immutable_flush_by_id(flush_id)
             .map(|(cf_id, flush)| (cf_id, flush.sequence));
-        let mut retained = false;
-        if let Some((_, flush)) = self.state.immutable_flush_by_id_mut(flush_id) {
-            if let Some(build) = &mut flush.built {
-                // The local output survives publication failure and retries
-                // reuse both its bytes and its original capacity admission.
-                build.reservation = build.reservation.or(reservation);
-                retained = true;
-            }
-        }
-        if !retained {
-            crate::runtime::actors::flush::FlushActor::release_reservation(
-                self.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                reservation,
-            );
-        }
         self.actors.flush_actor.finish_pipeline(flush_id);
         self.publication.publication_gate.release(
             &crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id },
@@ -291,14 +218,10 @@ impl EventLoop {
         } else {
             crate::runtime::state::EventualFlush::WalBytes
         };
-        while let Some(candidate) = self.state.next_flush_candidate_skipping(
-            rule,
-            &attempted_cfs,
-            self.actors
-                .cloud_coordinator
-                .cloud_wal
-                .oldest_published_facts(),
-        ) {
+        while let Some(candidate) = self
+            .state
+            .next_flush_candidate_skipping(rule, &attempted_cfs)
+        {
             attempted_cfs.insert(candidate.cf_id);
             if candidate.reason != crate::runtime::state::FlushReason::PendingImmutable {
                 frozen_count = frozen_count.saturating_add(self.try_auto_freeze(candidate.cf_id));
@@ -333,6 +256,10 @@ impl EventLoop {
         let reason = self
             .state
             .hard_write_stall_reason()
+            .or_else(|| {
+                self.cloud_capacity_stalled()
+                    .then_some(cntryl_midge_core::telemetry::names::StallReason::Cloud)
+            })
             .unwrap_or(cntryl_midge_core::telemetry::names::StallReason::Memory);
         #[cfg(feature = "otel")]
         if self.state.is_memory_mode()
@@ -366,7 +293,7 @@ impl EventLoop {
     }
 
     pub(in crate::runtime::event_loop) fn refresh_write_stall_timing(&mut self) {
-        let stalled = self.state.has_any_hard_write_stall();
+        let stalled = self.state.has_any_hard_write_stall() || self.cloud_capacity_stalled();
         match (stalled, self.state.flush_metrics.write_stall_started_at) {
             (true, None) => {
                 self.state.flush_metrics.write_stall_started_at = Some(std::time::Instant::now());

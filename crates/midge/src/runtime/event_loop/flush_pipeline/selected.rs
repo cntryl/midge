@@ -70,10 +70,9 @@ impl EventLoop {
             Ok(true) => {}
             Ok(false) => self.fail_flush_pipeline(
                 flush_id,
-                None,
                 &MidgeError::WriteStall("cloud flush awaits WAL coverage".into()),
             ),
-            Err(error) => self.fail_flush_pipeline(flush_id, None, &error),
+            Err(error) => self.fail_flush_pipeline(flush_id, &error),
         }
         true
     }
@@ -84,9 +83,7 @@ impl EventLoop {
         flush: &ImmutableFlush,
     ) -> MidgeResult<()> {
         self.validate_flush_completion(identity)?;
-        if self.actors.cloud_coordinator.hybrid_storage.is_some()
-            || identity.sequence > self.state.applied_sequence
-        {
+        if identity.sequence > self.state.applied_sequence {
             return Err(MidgeError::Fenced(
                 "invalid selected flush authority".into(),
             ));
@@ -101,6 +98,7 @@ impl EventLoop {
                 installed: Arc::clone(self.state.local_selection()?),
                 page_bytes: crate::config::SST_BLOCK_SIZE,
                 compression: self.pipeline.compression.clone(),
+                limiter: self.state.write_pressure.admission.limiter(),
             });
         }
         let owner = ManifestPublicationOwner::Flush {
@@ -219,7 +217,7 @@ impl EventLoop {
             }
         }
         self.record_published_flush(identity.flush_id, bytes);
-        self.settle_installed_flush(identity, &output.name(), bytes, None, false);
+        self.settle_installed_flush(identity, &output.name(), bytes);
         Ok(output)
     }
 
@@ -235,11 +233,11 @@ impl EventLoop {
                 return Err(MidgeError::Fenced("stale local flush candidate".into()));
             }
             flush.local_output = Some(table);
-            flush.phase = super::ImmutableFlushPhase::Queued;
+            flush.phase = crate::runtime::state::ImmutableFlushPhase::Queued;
             Ok(())
         });
         if let Err(error) = staged {
-            self.fail_flush_pipeline(identity.flush_id, None, &error);
+            self.fail_flush_pipeline(identity.flush_id, &error);
             return false;
         }
         true
@@ -292,9 +290,9 @@ impl EventLoop {
                     error.severity(),
                     Severity::OutcomeUnknown | Severity::Fatal | Severity::Fenced
                 ) {
-                    self.state.fence_metadata_until_reloaded();
+                    self.state.fence_metadata_until_reopen();
                 }
-                self.fail_flush_pipeline(identity.flush_id, None, error);
+                self.fail_flush_pipeline(identity.flush_id, error);
             })
             .ok()
     }

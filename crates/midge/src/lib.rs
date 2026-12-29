@@ -167,7 +167,6 @@ pub mod __internal {
             PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode,
             RecoveryProgressFixtureResult,
         };
-        pub use crate::runtime::{IntentLogEntry, IntentPersistence};
         pub use cntryl_midge_durability::metadata::recovery_progress_fixture::{
             run_journal_recovery_progress_fixture, JournalRecoveryProgressFixtureResult,
         };
@@ -390,8 +389,6 @@ mod internal_path_guards {
         // Act
         assert_type_exists::<crate::runtime::actors::WalActor>();
         assert_type_exists::<cntryl_midge_table::sst::fs::SstFileIo>();
-        assert_type_exists::<cntryl_midge_storage::HybridStorage>();
-        assert_type_exists::<cntryl_midge_storage::hybrid::backend::HybridStorage>();
         // Assert
     }
 }

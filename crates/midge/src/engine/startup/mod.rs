@@ -12,8 +12,6 @@ pub(super) use assembly::resolve_cloud;
 pub(super) use streaming_recovery::StartupWalReplay;
 mod deadline;
 pub(super) mod lease_selection;
-#[cfg(test)]
-pub(super) mod lost_wal;
 mod storage;
 mod storage_root;
 pub(super) use storage_root::existing_host_root;

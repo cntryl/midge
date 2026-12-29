@@ -70,13 +70,6 @@ impl EventLoop {
 
 impl EventLoop {
     pub(super) fn defer_verification_message(&mut self, message: RuntimeMsg) {
-        let is_duplicate_maintenance = matches!(message, RuntimeMsg::RetryGc)
-            && self
-                .publication
-                .verification_barrier
-                .deferred_messages
-                .iter()
-                .any(|pending| matches!(pending, RuntimeMsg::RetryGc));
         let is_duplicate_drop_shutdown = matches!(message, RuntimeMsg::Shutdown)
             && self
                 .publication
@@ -84,7 +77,7 @@ impl EventLoop {
                 .deferred_messages
                 .iter()
                 .any(|pending| matches!(pending, RuntimeMsg::Shutdown));
-        if !is_duplicate_maintenance && !is_duplicate_drop_shutdown {
+        if !is_duplicate_drop_shutdown {
             self.publication
                 .verification_barrier
                 .deferred_messages
@@ -108,32 +101,6 @@ impl EventLoop {
                     error: cntryl_midge_core::common::MidgeError::WriteStall(format!(
                         "flush column family {cf_id} before backup: unflushed best_effort writes have no WAL record"
                     )),
-                },
-            );
-            return HandleOutcome::Continue;
-        }
-        let cloud = &self.actors.cloud_coordinator;
-        // A mirror releases the local manifest gate after capturing its cut,
-        // then may still advance the provider pointer independently.
-        if cloud.metadata_mirror.is_running()
-            || self
-                .publication
-                .metadata_publication_lock
-                .pending_captures()
-                != 0
-            || cloud.cloud_wal_prune_worker.is_some()
-            || cloud
-                .hybrid_storage
-                .as_ref()
-                .is_some_and(|storage| storage.pending_upload_count() > 0)
-        {
-            self.respond(
-                request_id,
-                RuntimeResponse::Error {
-                    request_id,
-                    error: cntryl_midge_core::common::MidgeError::Busy(
-                        "cloud storage work is active during backup capture".to_string(),
-                    ),
                 },
             );
             return HandleOutcome::Continue;
@@ -166,9 +133,7 @@ impl EventLoop {
         let layout_is_changing = active_compactions > 0
             || !self.state.compaction.compacting_ssts.is_empty()
             || self.actors.flush_actor.is_inflight()
-            || self.publication.publication_gate.is_active()
-            // Its capture could not run until the barrier ends.
-            || self.actors.cloud_coordinator.metadata_mirror.is_waiting();
+            || self.publication.publication_gate.is_active();
         if self.publication.verification_barrier.token.is_some() || layout_is_changing {
             self.respond(
                 request_id,
@@ -337,20 +302,6 @@ impl EventLoop {
         }
 
         let deferred = self.publication.verification_barrier.release(token);
-        let retirements = self
-            .publication
-            .verification_barrier
-            .take_deferred_wal_retirements();
-        if !retirements.is_empty() {
-            self.retire_acked_local_wal_segments(&retirements);
-        }
-        for event in self
-            .publication
-            .verification_barrier
-            .take_deferred_storage_events()
-        {
-            self.handle_storage_event(event);
-        }
         if self.routing.pending_msg.is_none() {
             self.routing.pending_msg = deferred;
         }

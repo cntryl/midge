@@ -4,9 +4,7 @@ fn cloud_disk(engine: &Engine) -> cntryl_midge_storage::LocalStorageBudget {
     use crate::runtime::transaction_spill::SpillDiskBudget;
 
     // Scratch and WAL admission must use the same private disk budget.
-    let (_, disk) = engine
-        .transaction_memory_pool
-        .ordered_scratch_budgets(0, None);
+    let (_, disk) = engine.transaction_memory_pool.ordered_scratch_budgets(0);
     let SpillDiskBudget::Selected(storage) = disk else {
         panic!("missing selected cloud disk budget");
     };

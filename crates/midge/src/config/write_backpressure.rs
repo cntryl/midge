@@ -16,8 +16,10 @@ pub struct WriteBackpressureConfig {
     /// Maximum caller-side delay per submission. WAL and provider time are
     /// separately bounded by the original enclosing response deadline.
     pub max_admission_delay: Duration,
-    /// Shared flush/compaction encoded output bytes per second. No limit when
-    /// absent. Hard pressure bypasses throttling to preserve flush progress.
+    /// Encoded output bytes per second shared by compactions and local
+    /// flushes. No limit when absent. Hard pressure bypasses throttling to
+    /// preserve flush progress. A cloud flush is never paced: its staging and
+    /// publication share one storage deadline.
     pub background_write_bytes_per_second: Option<u64>,
 }
 

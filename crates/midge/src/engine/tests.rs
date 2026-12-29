@@ -25,9 +25,6 @@ mod writer_fence_wait;
 mod checkpoint_origins;
 
 #[cfg(feature = "internal-testing")]
-mod decoder_corpus;
-
-#[cfg(feature = "internal-testing")]
 mod flush_retry;
 
 fn selected_table_id(name: &str, family: u32) -> TableId {
@@ -988,7 +985,7 @@ fn should_report_error_when_lease_release_keeps_failing() {
     let started = std::time::Instant::now();
 
     // Act
-    let result = super::LeaseState::release_fencing_parts(None, Some(engine_lease), None, None);
+    let result = super::LeaseState::release_fencing_parts(None, Some(engine_lease), None);
 
     // Assert
     assert!(

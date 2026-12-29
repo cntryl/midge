@@ -396,7 +396,7 @@ impl WalActor {
             cf_state.memtable.clone(),
             cf_state.immutable_memtables.clone(),
             sst_view,
-            Arc::clone(state.recovery_sst_fs.as_ref().unwrap_or(&state.fs)),
+            Arc::clone(&state.fs),
             sst_path_prefix,
             state.is_memory_mode(),
             state.observed_time_millis(),

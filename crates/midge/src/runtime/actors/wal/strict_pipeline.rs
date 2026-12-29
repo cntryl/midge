@@ -230,8 +230,7 @@ impl WalActor {
                 "a strict sync receipt must be persisted on the segment it was captured on"
             );
             let proof_started = std::time::Instant::now();
-            let proof =
-                self.record_exact_sync_boundary(state, pending.root.as_ref(), pending.receipt);
+            let proof = self.record_exact_sync_boundary(state, pending.receipt);
             self.counters.record(|metrics| {
                 metrics.record_wal_sync_ledger_proof_latency(proof_started.elapsed());
             });

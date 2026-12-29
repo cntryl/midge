@@ -1,7 +1,7 @@
 // Responsibilities for this WAL actor slice stay within the actor namespace.
 use super::{TxnSequencePlan, WalActor, WalSyncReceipt, WalTransitionOperation};
 use crate::runtime::state::RuntimeState;
-use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
+use crate::runtime::wal_transition::WalSyncTicket;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::DurabilityPolicy;
@@ -278,7 +278,7 @@ impl WalActor {
             }
         }
 
-        self.record_exact_sync_boundary(state, group, receipt)?;
+        self.record_exact_sync_boundary(state, receipt)?;
         Ok(receipt)
     }
 
@@ -312,7 +312,6 @@ impl WalActor {
     pub(super) fn record_exact_sync_boundary(
         &mut self,
         state: &mut RuntimeState,
-        group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
         receipt: WalSyncReceipt,
     ) -> MidgeResult<()> {
         if let Some(bytes) = receipt.end_offset {
@@ -332,13 +331,9 @@ impl WalActor {
                 Some(_) => Err(MidgeError::Internal(
                     "WAL sync receipt differs from selected prefix".into(),
                 )),
-                None if state.wal.selected.is_some() => Err(MidgeError::Internal(
+                None => Err(MidgeError::Internal(
                     "journal writer lost its selected prefix".into(),
                 )),
-                None => match group {
-                    Some(group) => state.wal.history.record_sync_in_group(bytes, group),
-                    None => state.wal.history.record_sync(bytes),
-                },
             };
             if let Err(error) = recorded {
                 self.fence_transition(
@@ -410,171 +405,6 @@ impl WalActor {
                 "failpoint: WAL fsync completed before logical commit".to_string()
             ))
         );
-        Ok(())
-    }
-
-    /// Flush WAL buffers without fsync.
-    ///
-    /// `CloudAsync` durability uses local WAL as a staging file for upload.
-    /// We avoid fsync on every write, but do a flush+fsync only when sealing
-    /// a segment right before upload so the uploader reads a complete file.
-    #[cfg(test)]
-    pub fn flush_for_cloud_upload(
-        &mut self,
-        state: &mut RuntimeState,
-        ticket: &WalSealTicket,
-    ) -> MidgeResult<u64> {
-        self.flush_for_cloud_upload_within(
-            state,
-            &cntryl_midge_core::common::OperationDeadline::unbounded(),
-            ticket,
-        )
-    }
-
-    /// Flush and fsync a cloud-staging WAL within the shared operation deadline.
-    ///
-    /// The per-I/O timeout caps the shared remaining budget; a shorter caller
-    /// deadline still permits a fast sync. An accepted sync timeout is sticky:
-    /// the actor fences and retains the writer until admitted effects drain.
-    ///
-    /// Requires a [`WalSealTicket`]: the flush leaves the actor in the
-    /// `CloudFlush` transition until the paired rotate or cancel, so it may
-    /// only run inside a protocol-owned seal.
-    pub fn flush_for_cloud_upload_within(
-        &mut self,
-        state: &mut RuntimeState,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-        _ticket: &WalSealTicket,
-    ) -> MidgeResult<u64> {
-        self.ensure_filesystem_wal_available(state)?;
-        let pending = state.wal.pending_writes;
-        let open_max_sequence = self.open_segment_max_sequence();
-
-        self.begin_io_transition(WalTransitionOperation::CloudFlush)?;
-
-        if self.writer().is_some() {
-            let Some(io_timeout) = deadline.clamp_nonzero(self.storage_io_timeout) else {
-                self.finish_io_transition()?;
-                return Err(cntryl_midge_core::common::MidgeError::Timeout(format!(
-                    "operation deadline exhausted before WAL flush: remaining={:?}",
-                    deadline.remaining()
-                )));
-            };
-            // Sealing advances local_durable_seq, and cloud recovery treats a
-            // local sealed segment as complete. Fsync here (one barrier per
-            // sealed segment, not per write) so power loss cannot leave a
-            // torn sealed file.
-            let sync_result = Self::sync_failure_boundary().and_then(|()| {
-                self.writer_mut()
-                    .ok_or_else(|| {
-                        MidgeError::Internal("WAL writer disappeared during flush".into())
-                    })?
-                    .sync_with_timeout(io_timeout)
-            });
-            if let Err(error) = sync_result {
-                self.fence_transition(state, format!("WAL seal fsync failed: {error}"));
-                return Err(error);
-            }
-            self.counters.record(|m| {
-                m.record_wal_flush();
-            });
-        }
-
-        tracing::debug!(
-            pending_writes = pending,
-            flushed_seq = open_max_sequence,
-            "WAL flush (CloudAsync upload)"
-        );
-
-        Ok(open_max_sequence)
-    }
-
-    /// Submit the `CloudAsync` seal barrier to the WAL writer without waiting on
-    /// the event-loop thread. The returned prefix is the authority the caller
-    /// must match before rotating the segment.
-    pub(crate) fn submit_cloud_upload_flush(
-        &mut self,
-        state: &mut RuntimeState,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-        ticket: &WalSealTicket,
-    ) -> MidgeResult<(
-        cntryl_midge_durability::wal::traits::WalPendingSync,
-        cntryl_midge_durability::wal::traits::WalSyncPrefix,
-        u64,
-    )> {
-        self.ensure_filesystem_wal_available(state)?;
-        let open_max_sequence = self.open_segment_max_sequence();
-        self.begin_io_transition(WalTransitionOperation::CloudFlush)?;
-        let Some(io_timeout) = deadline.clamp_nonzero(self.storage_io_timeout) else {
-            self.finish_io_transition()?;
-            return Err(MidgeError::Timeout(format!(
-                "operation deadline exhausted before WAL flush: remaining={:?}",
-                deadline.remaining()
-            )));
-        };
-        let Some(writer) = self.writer() else {
-            self.finish_io_transition()?;
-            return Err(MidgeError::Internal(
-                "filesystem WAL writer disappeared during cloud flush".into(),
-            ));
-        };
-        if !writer.supports_sync_submission() {
-            self.finish_io_transition()?;
-            return Err(MidgeError::InvalidArgument(
-                "CloudAsync WAL writer does not support asynchronous sync submission".into(),
-            ));
-        }
-        let tail = writer.tail();
-        let prefix = cntryl_midge_durability::wal::traits::WalSyncPrefix {
-            barrier_id: ticket.prefix_operation_id(),
-            writer_epoch: self.current_epoch,
-            segment_id: state.wal.open_segment(),
-            first_sequence: tail.first_seq.unwrap_or(0),
-            last_sequence: tail.last_seq.unwrap_or(0),
-            end_offset: writer.current_pos(),
-        };
-        let submission = Self::sync_failure_boundary().and_then(|()| {
-            WalTransitionBoundary::BeforeFsync.check()?;
-            writer
-                .submit_sync_prefix(prefix, io_timeout, None)
-                .ok_or_else(|| {
-                    MidgeError::Internal("WAL writer lost asynchronous sync capability".into())
-                })?
-        });
-        match submission {
-            Ok(pending) => Ok((pending, prefix, open_max_sequence)),
-            Err(error) => {
-                self.fence_transition(state, format!("WAL seal fsync submission failed: {error}"));
-                Err(error)
-            }
-        }
-    }
-
-    /// Validate the completion of an admitted `CloudAsync` seal barrier. The
-    /// event loop performs lease revalidation before rotating.
-    pub(crate) fn finish_cloud_upload_flush(
-        &mut self,
-        state: &mut RuntimeState,
-        expected: cntryl_midge_durability::wal::traits::WalSyncPrefix,
-        completion: MidgeResult<cntryl_midge_durability::wal::traits::WalSyncCompletion>,
-    ) -> MidgeResult<()> {
-        let result = completion.and_then(|completion| {
-            if completion.prefix != expected {
-                return Err(MidgeError::Internal(
-                    "CloudAsync seal completion did not match its admitted prefix".into(),
-                ));
-            }
-            Self::after_fsync_boundary()?;
-            WalTransitionBoundary::AfterFsync.check()?;
-            Ok(())
-        });
-        if let Err(error) = result {
-            self.fence_transition(state, format!("WAL seal fsync failed: {error}"));
-            return Err(error);
-        }
-        self.counters.record(|metrics| {
-            metrics.record_wal_flush();
-        });
         Ok(())
     }
 
