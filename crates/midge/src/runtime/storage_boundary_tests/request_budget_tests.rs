@@ -155,6 +155,19 @@ struct State {
     versioned: bool,
     omit_receipts: bool,
     corrupt_upload: bool,
+    range_trace: Option<RangeTrace>,
+}
+
+#[derive(Default)]
+struct RangeTrace {
+    transfers: Vec<RangeTransfer>,
+    reject_next: bool,
+}
+
+struct RangeTransfer {
+    path: String,
+    bytes: u64,
+    failed: bool,
 }
 
 impl State {
@@ -226,6 +239,36 @@ fn respond(state: &mut State, request: Request) -> Response {
     state
         .requests
         .push((request.method.clone(), request.path.clone()));
+    if state.range_trace.is_none() || request.method != "GET" || header(&request, "range").is_none()
+    {
+        return respond_to_object(state, request);
+    }
+    let path = request.path.clone();
+    let reject = std::mem::take(&mut state.range_trace.as_mut().unwrap().reject_next);
+    let response = if reject {
+        state.dialect.precondition_failed()
+    } else {
+        respond_to_object(state, request)
+    };
+    let failed = response.status != 206;
+    state
+        .range_trace
+        .as_mut()
+        .unwrap()
+        .transfers
+        .push(RangeTransfer {
+            path,
+            bytes: if failed {
+                0
+            } else {
+                response.body.len() as u64
+            },
+            failed,
+        });
+    response
+}
+
+fn respond_to_object(state: &mut State, request: Request) -> Response {
     let dialect = state.dialect;
     if let Some(response) = state.list(&request) {
         return response;
@@ -297,6 +340,7 @@ impl Fixture {
             versioned: false,
             omit_receipts: false,
             corrupt_upload: false,
+            range_trace: None,
         }));
         let served = Arc::clone(&state);
         Self {

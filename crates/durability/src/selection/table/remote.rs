@@ -109,9 +109,10 @@ impl RemoteView {
         mut self,
         deadline: OperationDeadline,
         charge: ResourceReservation,
+        observer: Option<Arc<dyn ReadObserver>>,
     ) -> MidgeResult<super::PinnedTable> {
         self.fs = self.fs.with_deadline(deadline);
-        self.into_pin_with(Some(Arc::new(charge)), None)
+        self.into_pin_with(Some(Arc::new(charge)), observer)
     }
 
     fn into_pin_with(

@@ -4,6 +4,7 @@ use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use crossbeam::channel::{bounded, Receiver, Sender, TryRecvError};
 
 mod flush;
+mod ranges;
 
 enum Pause {
     Upload,

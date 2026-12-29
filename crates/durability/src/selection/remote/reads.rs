@@ -31,7 +31,7 @@ impl Writer {
         self
     }
 
-    /// Attribute provider reads from this writer's snapshots to their engine.
+    /// Attribute this writer's snapshot and compaction SST reads to its engine.
     #[must_use]
     pub fn with_read_observer(mut self, observer: Arc<dyn ReadObserver>) -> Self {
         self.read_observer = Some(observer);
@@ -159,6 +159,6 @@ impl CloudSelection {
         let charge = memory.reserve(bytes, "cloud compaction input")?;
         table
             .remote_view(staging, self.stores.sst.clone(), &deadline)?
-            .into_compaction_pin(deadline, charge)
+            .into_compaction_pin(deadline, charge, self.read_observer.clone())
     }
 }
