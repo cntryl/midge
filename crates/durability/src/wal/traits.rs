@@ -2,7 +2,7 @@
 //!
 //! Clean trait contracts for WAL implementations.
 
-use crate::wal::format::{SealedFacts, SegmentTail};
+use crate::wal::format::SegmentTail;
 use crate::wal::types::{WalPos, WalRecord};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use crossbeam::channel::{Receiver, RecvTimeoutError, Select, TryRecvError};
@@ -291,18 +291,6 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
-    /// Append an immutable segment footer on the writer worker without
-    /// waiting. A separate exact-prefix sync establishes its durability.
-    /// A rejected submission does not enqueue a footer write.
-    fn submit_footer(
-        &self,
-        _operation_id: u64,
-        _facts: &SealedFacts,
-        _timeout: Duration,
-        _group: Option<&crate::lease::WriterEffectGroup>,
-    ) -> Option<MidgeResult<crate::wal::footer_completion::WalPendingFooter>> {
-        None
-    }
     /// Install the authority fence held around each background storage effect.
     fn set_write_authority(&self, _authority: Option<WriteAuthority>) {}
 
@@ -348,47 +336,16 @@ pub trait WalWriter: Send + Sync {
 
     /// The records acknowledged into the segment so far.
     fn tail(&self) -> SegmentTail;
-
-    /// The facts that seal the segment as it stands: its digest and the
-    /// records in it. Waits, at most `timeout`, for queued writes to land;
-    /// performs no I/O of its own.
-    ///
-    /// # Errors
-    ///
-    /// The writer's failure, or `Timeout` when writes do not drain.
-    fn seal_facts(&self, timeout: Duration) -> MidgeResult<SealedFacts>;
-
-    /// Write the footer sealing `facts`, which must still describe the
-    /// segment, and sync it. The writer appends nothing afterwards.
-    ///
-    /// # Errors
-    ///
-    /// The write or sync error; the footer may or may not be durable.
-    fn write_footer(&self, facts: &SealedFacts, timeout: Duration) -> MidgeResult<()>;
 }
 
-/// The answers of a test writer that holds no segment: it tracks no
-/// records and refuses to seal.
+/// The answer of a test writer that holds no segment: it tracks no records.
 #[cfg(any(test, feature = "internal-testing"))]
 pub mod unsealable {
-    use crate::wal::format::{SealedFacts, SegmentTail};
-    use cntryl_midge_core::common::{MidgeError, MidgeResult};
+    use crate::wal::format::SegmentTail;
 
     #[must_use]
     pub fn tail() -> SegmentTail {
         SegmentTail::default()
-    }
-
-    pub fn seal() -> MidgeResult<SealedFacts> {
-        Err(MidgeError::Internal(
-            "this test WAL writer holds no segment to seal".to_string(),
-        ))
-    }
-
-    pub fn write_footer() -> MidgeResult<()> {
-        Err(MidgeError::Internal(
-            "this test WAL writer holds no segment to seal".to_string(),
-        ))
     }
 }
 

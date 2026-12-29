@@ -92,7 +92,6 @@ impl Payload {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OperationKind {
     Checkpoint,
-    JournalAppend,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -571,14 +570,6 @@ impl Operation {
         ledger.counters.snapshot_durable_bytes = bytes;
     }
 
-    pub(crate) fn journal_durable(&self, bytes: u64) {
-        self.ledger.lock().counters.journal_durable_bytes = bytes;
-    }
-
-    pub(crate) fn checkpoint_complete(&self) {
-        self.ledger.lock().counters.checkpoint_complete_count = 1;
-    }
-
     pub(crate) fn finish(mut self, succeeded: bool) {
         self.fold(succeeded, false);
         self.finished = true;
@@ -591,16 +582,9 @@ impl Operation {
         ledger.counters.operation_attempts = 1;
         ledger.counters.operation_failures = u64::from(!succeeded);
         ledger.counters.abandoned_operations = u64::from(abandoned);
-        match self.kind {
-            OperationKind::Checkpoint => {
-                ledger.counters.checkpoint_attempts = 1;
-                ledger.counters.checkpoint_elapsed_ns = ns;
-            }
-            OperationKind::JournalAppend => {
-                ledger.counters.journal_append_attempts = 1;
-                ledger.counters.journal_elapsed_ns = ns;
-            }
-        }
+        let OperationKind::Checkpoint = self.kind;
+        ledger.counters.checkpoint_attempts = 1;
+        ledger.counters.checkpoint_elapsed_ns = ns;
         self.owner.update(self.origin, self.medium, |bucket| {
             let active = bucket.active_operations.checked_sub(1);
             bucket.active_operations = active.unwrap_or(0);
@@ -608,9 +592,7 @@ impl Operation {
                 | ledger.overflow
                 | active.is_none()
                 | bucket.counters.fold(&ledger.counters)
-                | matches!(self.kind, OperationKind::Checkpoint)
-                    .then(|| bucket.checkpoint_latency.record(ns))
-                    .unwrap_or(false)
+                | bucket.checkpoint_latency.record(ns)
         });
     }
 }

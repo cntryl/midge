@@ -23,7 +23,6 @@ mod wire;
 
 const ROOT: &str = "ROOT";
 const STAGED_ROOT: &str = "ROOT.tmp";
-pub(crate) const RESERVED_NAMES: [&str; 3] = [namespace::NAMESPACE, ROOT, STAGED_ROOT];
 
 pub const MAX_ROOT_BYTES: usize = 64 * 1024;
 const CONTROL_LIMIT: usize = 64 * 1024 * 1024;

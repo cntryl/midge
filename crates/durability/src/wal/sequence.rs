@@ -1,12 +1,12 @@
 //! Sequence reservations (#843).
 //!
 //! Every sequence the engine hands out lies at or below the reservation the
-//! WAL ledger made durable (`LedgerEdit::Reserve`). A process that crashes
+//! selected root made durable. A process that crashes
 //! after handing out sequences it never wrote, or whose unsynced records a
 //! power loss drops, leaves the reservation behind, and the next process
 //! starts above it, so no sequence is ever handed out twice.
 //!
-//! This module is pure: callers persist reservations through the ledger.
+//! This module is pure: callers persist reservations in the root.
 
 use std::ops::RangeInclusive;
 
@@ -40,27 +40,6 @@ pub fn allocate(last: u64, reserved_through: u64, count: u64) -> Option<Allocati
     })
 }
 
-/// The reservation to persist before allocating `count` sequences after
-/// `last`, if one is due: when less than half a block would remain past the
-/// allocation, reserve a whole block past it. A large allocation reserves
-/// once, for itself and a block beyond.
-#[must_use]
-pub fn refill_due(last: u64, reserved_through: u64, count: u64) -> Option<u64> {
-    let end = last.saturating_add(count.max(1));
-    let remaining = reserved_through.checked_sub(end);
-    remaining
-        .is_none_or(|remaining| remaining < RESERVATION_BLOCK / 2)
-        .then(|| end.saturating_add(RESERVATION_BLOCK))
-}
-
-/// The last sequence that may be considered handed out when a process
-/// opens: everything recovery saw, every compaction generation, and every
-/// sequence an earlier process reserved, which it may have handed out.
-#[must_use]
-pub fn opening_last(state_sequence: u64, compaction_generation: u64, reserved: u64) -> u64 {
-    state_sequence.max(compaction_generation).max(reserved)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,49 +56,6 @@ mod tests {
         // Assert
         assert_eq!(within, Some(Allocation::Ready(11..=12)));
         assert_eq!(past, Some(Allocation::NeedsReservation { through: 13 }));
-    }
-
-    #[test]
-    fn should_refill_when_half_the_block_is_used() {
-        // Arrange
-        let reserved = RESERVATION_BLOCK;
-        let half = RESERVATION_BLOCK / 2;
-
-        // Act
-        let early = refill_due(0, reserved, half);
-        let due = refill_due(0, reserved, half + 1);
-
-        // Assert
-        assert_eq!(early, None);
-        assert_eq!(due, Some(half + 1 + RESERVATION_BLOCK));
-    }
-
-    #[test]
-    fn should_reserve_once_for_a_transaction_larger_than_the_remaining_block() {
-        // Arrange
-        let (last, reserved) = (100, 100 + RESERVATION_BLOCK);
-        let count = 3 * RESERVATION_BLOCK;
-
-        // Act
-        let through = refill_due(last, reserved, count).expect("a refill is due");
-        let allocation = allocate(last, through, count);
-
-        // Assert
-        assert_eq!(through, last + count + RESERVATION_BLOCK);
-        assert_eq!(allocation, Some(Allocation::Ready(101..=last + count)));
-    }
-
-    #[test]
-    fn should_open_above_everything_an_earlier_process_reserved() {
-        // Arrange
-        let (sequence, generation, reserved) = (40, 70, 1_000);
-
-        // Act
-        let last = opening_last(sequence, generation, reserved);
-
-        // Assert
-        assert_eq!(last, 1_000);
-        assert_eq!(opening_last(2_000, generation, reserved), 2_000);
     }
 
     #[test]

@@ -72,12 +72,6 @@ impl WalOpKind {
         )
     }
 
-    /// Whether the operation contains an encoded transaction batch.
-    #[must_use]
-    pub(crate) const fn is_transaction_batch(self) -> bool {
-        matches!(self.role(), WalOpRole::TransactionBatch)
-    }
-
     /// Convert operation to wire format (TLV encoding).
     #[inline]
     #[must_use]

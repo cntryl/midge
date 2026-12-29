@@ -66,7 +66,6 @@ pub mod __internal {
         pub use cntryl_midge_durability::metadata::accounting::{
             Bucket, Counters, LatencyHistogram, Medium, MetricsHandle, Origin, Snapshot,
         };
-        pub use cntryl_midge_durability::metadata::checkpoint_policy_probe::run_checkpoint_policy_probe;
 
         #[must_use]
         pub fn metrics_handle(engine: &crate::Engine) -> MetricsHandle {
@@ -167,10 +166,6 @@ pub mod __internal {
             PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode,
             RecoveryProgressFixtureResult,
         };
-        pub use cntryl_midge_durability::metadata::recovery_progress_fixture::{
-            run_journal_recovery_progress_fixture, JournalRecoveryProgressFixtureResult,
-        };
-        pub use cntryl_midge_durability::metadata::ManifestPersistence;
     }
     pub mod sst {
         /// Read-only SST point reader exposing exact decoder work to benchmarks.
@@ -267,28 +262,10 @@ pub mod __internal {
         pub use cntryl_midge_core::types::{EntryType, KeyState};
     }
     pub mod wal {
-        pub use cntryl_midge_durability::wal::{
-            parse_segment_file_name, parse_segment_object_key, segment_file_name,
-            segment_object_key, WalOpKind, WalRecord,
-        };
+        pub use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
         pub mod encoding {
             pub use cntryl_midge_durability::wal::encoding::{
                 decode, decode_view, encode, encode_into,
-            };
-        }
-        /// WAL segment format v2 (#843), for integration fixtures.
-        pub mod segment {
-            pub use cntryl_midge_durability::wal::format::link::ChainLink;
-            pub use cntryl_midge_durability::wal::format::segment::{
-                footer_link, header_epoch, is_footer_payload, records, SegmentBuilder,
-                SegmentHeader, HEADER_LEN,
-            };
-        }
-        /// The cloud WAL publication catalog (v2, #844): the only reader
-        /// and editor of catalog JSON for integration fixtures.
-        pub mod catalog {
-            pub use cntryl_midge_durability::wal::cloud_catalog::{
-                CatalogDecodeError, CatalogEntry, WalPublicationCatalog,
             };
         }
         pub mod frame {

@@ -754,6 +754,50 @@ fn should_keep_the_same_writer_until_the_verified_local_lease_is_released() {
 }
 
 #[test]
+fn should_refuse_every_inexact_format_marker_when_opening_a_store() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeError};
+
+    // Arrange
+    let initial = CrashDevice::new();
+    drop(journal(&initial));
+    let markers = [
+        "midge-format-version=4\n",
+        "midge-format-version=10\n",
+        "midge-format-version=12\n",
+        " midge-format-version=11\n",
+        "midge-format-version=11 \n",
+        "midge-format-version=11\n\n",
+        "midge-format-version=11\r\n",
+        "midge-format-version=11",
+        "midge-format-version=+11\n",
+        "midge-format-version=011\n",
+        "not-a-format-marker\n",
+    ];
+    let memory = ResourceBudget::new(1024 * 1024);
+
+    for marker in markers {
+        let mut files = initial.files();
+        files.insert("FORMAT".into(), marker.as_bytes().to_vec());
+        let device = CrashDevice::with_files(&files);
+
+        // Act
+        let read = local::read(&device.fs(), DATABASE);
+        let opened = local::open_leased(Arc::new(device.fs()), &memory, lease_options(), None);
+
+        // Assert
+        assert!(
+            matches!(read, Err(MidgeError::CompatibilityError(_))),
+            "{marker:?}: {read:?}"
+        );
+        assert!(
+            matches!(opened, Err(MidgeError::CompatibilityError(_))),
+            "{marker:?}"
+        );
+        assert_eq!(device.files(), files, "{marker:?}");
+    }
+}
+
+#[test]
 fn should_reject_a_damaged_or_legacy_store_before_claiming_a_writer_lease() {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use std::collections::BTreeMap;

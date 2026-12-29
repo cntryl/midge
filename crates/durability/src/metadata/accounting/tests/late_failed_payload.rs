@@ -30,7 +30,7 @@ fn observe_failed_completion(kind: PayloadKind, seal_while_held: bool) -> Eviden
     let handle = owner.handle();
     let before = handle.snapshot();
     let operation = owner.begin(
-        OperationKind::JournalAppend,
+        OperationKind::Checkpoint,
         Origin::Recovery,
         Medium::Persistent,
     );

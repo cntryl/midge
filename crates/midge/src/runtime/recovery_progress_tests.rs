@@ -1,5 +1,5 @@
-//! Cargo regressions driven by actual planner/replay, HEAD inventory and
-//! journal recovery work. No custom watchdog executable or clock is involved.
+//! Cargo regressions driven by actual replay and HEAD inventory work. No
+//! custom watchdog executable or clock is involved.
 
 use crate::runtime::recovery_progress_fixture::{
     prepare_recovery_progress_fixture, PreparedRecoveryProgressFixture,
@@ -178,40 +178,6 @@ fn should_credit_no_work_when_actual_first_recovery_io_remains_held_until_timeou
         assert_eq!(observed["completed_inventory_size_validations"], 0);
         assert_eq!(completed.load(Ordering::Acquire), 0);
     }
-    Ok(())
-}
-
-#[test]
-fn should_report_completed_work_when_actual_journal_replay_restores_exact_edit_frontiers(
-) -> MidgeResult<()> {
-    // Arrange
-    let root = tempfile::tempdir()?;
-    let completed = Arc::new(AtomicU64::new(0));
-    let phase = Arc::new(AtomicU64::new(1));
-
-    // Act
-    let result = with_listener(|| {
-        let _scope = workload_listener::RecoveryScope::enter_with_completion(
-            callback(&completed),
-            &phase,
-            "recovery",
-        );
-        cntryl_midge_durability::metadata::recovery_progress_fixture::run_journal_recovery_progress_fixture(
-            root.path(),
-        )
-    })?;
-
-    // Assert
-    assert_eq!(result.mismatches, 0);
-    assert_eq!(result.verified_edits, result.expected_edits);
-    assert_eq!(result.manifest_edit_checkpoint_id, result.max_edit_id);
-    assert_eq!(result.restored_cf_count, result.expected_edits);
-    assert_eq!(result.restored_frontier_count, result.expected_edits + 1);
-    assert!(result.completed_local_reads > 0);
-    assert!(result.completed_local_read_bytes >= result.journal_bytes);
-    assert_eq!(result.local_wal_bytes, 0);
-    assert_eq!(result.staged_wal_count, 0);
-    assert!(completed.load(Ordering::Acquire) > 0);
     Ok(())
 }
 

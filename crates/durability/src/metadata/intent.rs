@@ -2,15 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Crash-recovery phase marker for publish workflows.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PublicationPhase {
-    /// Output files are durable, but the manifest journal has not been made authoritative yet.
-    OutputDurable,
-    /// The manifest journal now reflects the new state; replay may finalize cleanup idempotently.
-    ManifestPublished,
-}
-
 /// File metadata embedded in persisted intent records.
 ///
 /// This is intentionally distinct from the richer manifest [`FileMeta`]. Its
@@ -113,55 +104,6 @@ impl From<&crate::metadata::manifest::FileMeta> for FileMeta {
             earliest_expiration_millis: *earliest_expiration_millis,
         }
     }
-}
-
-/// Intent log entry - records all state transitions for deterministic replay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IntentLogEntry {
-    SeqnoAllocated {
-        seqno: u64,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-    },
-    FlushPlanned {
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        seqno_range: (u64, u64),
-    },
-    CompactionPlanned {
-        input_files: Vec<String>,
-        output_level: u32,
-    },
-    FlushPublish {
-        phase: PublicationPhase,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        sequence: u64,
-        file_meta: FileMeta,
-    },
-    CompactionPublish {
-        phase: PublicationPhase,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        removed: Vec<String>,
-        added: Vec<FileMeta>,
-    },
-    MoveSstsPublish {
-        phase: PublicationPhase,
-        captured: Vec<crate::metadata::manifest::FileMeta>,
-        target_level: u32,
-    },
-    SstAdded {
-        file_meta: FileMeta,
-    },
-    CompactionApplied {
-        removed: Vec<String>,
-        added: Vec<FileMeta>,
-    },
-    WalSynced {
-        segment_id: u64,
-        seqno: u64,
-    },
-    CloudUploadComplete {
-        resource: String,
-        seqno: u64,
-    },
 }
 
 #[cfg(test)]

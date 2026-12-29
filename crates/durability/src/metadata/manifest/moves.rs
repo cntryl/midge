@@ -137,18 +137,14 @@ mod tests {
     }
 
     fn rejected_unchanged(mut manifest: Manifest, captured: Vec<FileMeta>) {
-        let before =
-            crate::metadata::codec::encode(crate::metadata::codec::MANIFEST, &manifest).unwrap();
+        let before = serde_json::to_value(&manifest).unwrap();
         assert!(manifest
             .apply_edit(&ManifestEdit::MoveSsts {
                 captured,
                 target_level: 1
             })
             .is_err());
-        assert_eq!(
-            crate::metadata::codec::encode(crate::metadata::codec::MANIFEST, &manifest).unwrap(),
-            before
-        );
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), before);
         assert!(manifest.retired_ssts.is_empty());
     }
 

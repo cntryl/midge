@@ -4,8 +4,6 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 pub struct WriterEffectError {
     pub error: MidgeError,
-    /// A failed authority check proves no effect only before admission.
-    pub(crate) started: bool,
 }
 
 pub fn with_writer_effect<T>(
@@ -19,15 +17,11 @@ pub fn with_writer_effect<T>(
             result = Some(operation());
         }
     });
-    status.map_err(|error| WriterEffectError {
-        error,
-        started: result.is_some(),
-    })?;
+    status.map_err(|error| WriterEffectError { error })?;
     result.ok_or_else(|| WriterEffectError {
         error: MidgeError::Internal(
             "writer authority completed without running its storage effect".into(),
         ),
-        started: false,
     })
 }
 
@@ -50,12 +44,11 @@ mod tests {
         // Assert
         let error = result.expect_err("authority refused before the effect");
         assert!(matches!(error.error, MidgeError::Fenced(_)));
-        assert!(!error.started);
         assert_eq!(effects.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn should_mark_effect_started_when_authority_fails_after_effect() {
+    fn should_report_the_refusal_when_authority_fails_after_effect() {
         // Arrange
         let effects = AtomicUsize::new(0);
 
@@ -71,7 +64,6 @@ mod tests {
         // Assert
         let error = result.expect_err("authority failed after the effect");
         assert!(matches!(error.error, MidgeError::Fenced(_)));
-        assert!(error.started);
         assert_eq!(effects.load(Ordering::SeqCst), 1);
     }
 
@@ -112,12 +104,11 @@ mod tests {
         // Assert
         let error = result.expect_err("authority skipped the effect callback");
         assert!(matches!(error.error, MidgeError::Internal(_)));
-        assert!(!error.started);
         assert_eq!(effects.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn should_mark_started_for_none_result_before_authority_failure() {
+    fn should_report_the_refusal_when_a_none_valued_effect_precedes_it() {
         // Arrange
         let effects = AtomicUsize::new(0);
 
@@ -136,7 +127,6 @@ mod tests {
         // Assert
         let error = result.expect_err("authority failed after a None-valued effect");
         assert!(matches!(error.error, MidgeError::Fenced(_)));
-        assert!(error.started);
         assert_eq!(effects.load(Ordering::SeqCst), 1);
     }
 }

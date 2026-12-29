@@ -15,7 +15,6 @@ mod moves;
 mod transitions;
 pub use moves::{validate_move_geometry, validate_sst_move};
 pub use transitions::PreparedManifestEdit;
-pub use transitions::{apply_column_family_lifecycle, FamilyLifecycleEdit};
 use transitions::{invalid_transition, EditValidator};
 
 /// Core manifest structure tracking all SSTs and metadata
