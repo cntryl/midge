@@ -9,7 +9,7 @@
 
 use super::policy::StorageBudgetPolicy;
 use super::state::DiskState;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// Opaque identity for one flush or compaction space reservation.
 ///
@@ -19,12 +19,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct StorageReservationToken(u64);
-
-#[derive(Debug, Clone, Copy)]
-struct CompactionReservation {
-    input_bytes: u64,
-    estimated_output_bytes: u64,
-}
 
 #[derive(Clone, Copy)]
 struct WriteCapacity {
@@ -49,8 +43,6 @@ pub enum ReservationResult {
 pub struct StorageBudgetActor {
     policy: StorageBudgetPolicy,
     disk_state: DiskState,
-    /// Queue of SST IDs waiting for upload (FIFO for LRU/FIFO strategies)
-    pending_evictions: VecDeque<(u64, u64)>, // (sst_id, size)
     /// Flush reservations indexed by their operation identity.
     flush_reservations: HashMap<StorageReservationToken, u64>,
     retained_flush_reservations: HashSet<StorageReservationToken>,
@@ -61,12 +53,10 @@ pub struct StorageBudgetActor {
     /// Capacity denied to a write before any WAL IO, waiting on reclamation.
     write_capacity_wait: Option<WriteCapacity>,
     /// Compaction reservations indexed by their operation identity.
-    compaction_reservations: HashMap<StorageReservationToken, CompactionReservation>,
+    compaction_reservations: HashMap<StorageReservationToken, u64>,
     /// Compactions that ended without proof that their staging is gone. Their
     /// space stays charged until the next startup.
     retained_compaction_reservations: HashSet<StorageReservationToken>,
-    /// Free space compaction staging leaves available for WAL growth.
-    compaction_wal_headroom: u64,
     /// Space ordinary writes leave available to seal, journal, and retire WAL.
     wal_control_headroom: u64,
     pub(crate) retiring_wal_bytes: u64,
@@ -94,7 +84,6 @@ impl StorageBudgetActor {
         Self {
             policy,
             disk_state: DiskState::new(),
-            pending_evictions: VecDeque::new(),
             flush_reservations: HashMap::new(),
             retained_flush_reservations: HashSet::new(),
             flush_headroom: None,
@@ -102,7 +91,6 @@ impl StorageBudgetActor {
             write_capacity_wait: None,
             compaction_reservations: HashMap::new(),
             retained_compaction_reservations: HashSet::new(),
-            compaction_wal_headroom: 0,
             wal_control_headroom: 0,
             retiring_wal_bytes: 0,
             next_reservation_id: 1,
@@ -150,12 +138,6 @@ impl StorageBudgetActor {
     pub fn reconcile_local_disk_usage(&mut self, sst_bytes: u64, wal_bytes: u64) {
         self.disk_state.sst_bytes = sst_bytes;
         self.disk_state.wal_bytes = wal_bytes;
-        self.check_watermarks();
-    }
-
-    pub fn release_local_sst_bytes(&mut self, bytes: u64) {
-        self.disk_state.sst_bytes = self.disk_state.sst_bytes.saturating_sub(bytes);
-        self.replenish_flush_headroom();
         self.check_watermarks();
     }
 
@@ -408,7 +390,7 @@ impl StorageBudgetActor {
         self.compaction_reservations
             .iter()
             .filter(|(token, _)| !self.retained_compaction_reservations.contains(token))
-            .map(|(_, reservation)| reservation.estimated_output_bytes)
+            .map(|(_, bytes)| *bytes)
     }
 
     fn flush_headroom_bytes(&self) -> u64 {
@@ -503,29 +485,6 @@ impl StorageBudgetActor {
         Ok(token)
     }
 
-    /// Complete exactly one flush reservation. Returns false for a duplicate
-    /// or unknown token and intentionally leaves accounting unchanged.
-    pub fn complete_flush_for(&mut self, token: StorageReservationToken, actual_size: u64) -> bool {
-        let Some(reserved_size) = self.flush_reservations.remove(&token) else {
-            tracing::warn!(?token, "ignoring unmatched flush completion reservation");
-            return false;
-        };
-        self.retained_flush_reservations.remove(&token);
-        self.disk_state.new_sst_reserve = self
-            .disk_state
-            .new_sst_reserve
-            .saturating_sub(reserved_size);
-        self.disk_state.sst_bytes = self.disk_state.sst_bytes.saturating_add(actual_size);
-        self.replenish_flush_headroom();
-        self.check_watermarks();
-        tracing::info!(
-            ?token,
-            actual_size,
-            "Flush completed; SST added to local storage"
-        );
-        true
-    }
-
     /// Release exactly one unpublished flush reservation.
     pub fn abort_flush_for(&mut self, token: StorageReservationToken) -> bool {
         let Some(reserved_size) = self.flush_reservations.remove(&token) else {
@@ -548,10 +507,6 @@ impl StorageBudgetActor {
         }
     }
 
-    pub(crate) fn set_compaction_wal_headroom(&mut self, bytes: u64) {
-        self.compaction_wal_headroom = bytes;
-    }
-
     /// Reserve reusable local staging. Cloud-only inputs do not need space.
     pub(crate) fn reserve_compaction_staging_with_token(
         &mut self,
@@ -561,13 +516,7 @@ impl StorageBudgetActor {
         let token = self.next_token();
         self.disk_state.compaction_reserve =
             self.disk_state.compaction_reserve.saturating_add(bytes);
-        self.compaction_reservations.insert(
-            token,
-            CompactionReservation {
-                input_bytes: 0,
-                estimated_output_bytes: bytes,
-            },
-        );
+        self.compaction_reservations.insert(token, bytes);
         self.check_watermarks();
         Ok(token)
     }
@@ -578,17 +527,14 @@ impl StorageBudgetActor {
         token: StorageReservationToken,
         required: u64,
     ) -> Result<(), ReservationResult> {
-        let reservation = self
+        let reserved = self
             .compaction_reservations
             .get(&token)
             .ok_or(ReservationResult::RejectNoSpace)?;
-        let additional = required.saturating_sub(reservation.estimated_output_bytes);
+        let additional = required.saturating_sub(*reserved);
         if additional > 0 {
             self.check_compaction_staging_growth(additional)?;
-            self.compaction_reservations
-                .get_mut(&token)
-                .expect("checked compaction token remains live")
-                .estimated_output_bytes = required;
+            self.compaction_reservations.insert(token, required);
             self.disk_state.compaction_reserve += additional;
             self.check_watermarks();
         }
@@ -600,108 +546,11 @@ impl StorageBudgetActor {
             return Ok(());
         }
         self.resize_flush_headroom(self.flush_headroom_target)?;
-        let available = self
-            .disk_state
-            .free_bytes(self.policy.max_local_bytes)
-            .saturating_sub(self.compaction_wal_headroom);
+        let available = self.disk_state.free_bytes(self.policy.max_local_bytes);
         if bytes > available {
             return Err(ReservationResult::RejectNoSpace);
         }
         Ok(())
-    }
-
-    /// Plan a compaction and return the reservation that must settle it.
-    pub fn plan_compaction_with_token(&mut self, input_sizes: &[u64]) -> StorageReservationToken {
-        let total_input: u64 = input_sizes.iter().sum();
-        // Estimate output as ~90% of input (conservative)
-        let estimated_output = total_input.saturating_mul(9) / 10;
-        let token = self.next_token();
-        self.disk_state.compaction_reserve = self
-            .disk_state
-            .compaction_reserve
-            .saturating_add(estimated_output);
-        self.compaction_reservations.insert(
-            token,
-            CompactionReservation {
-                input_bytes: total_input,
-                estimated_output_bytes: estimated_output,
-            },
-        );
-        self.check_watermarks();
-        tracing::info!(
-            ?token,
-            input_bytes = total_input,
-            reserve_bytes = estimated_output,
-            "Compaction planned"
-        );
-        token
-    }
-
-    /// Complete exactly one compaction reservation.
-    pub fn complete_compaction_for(
-        &mut self,
-        token: StorageReservationToken,
-        output_sizes: &[u64],
-    ) -> bool {
-        let Some(reservation) = self.compaction_reservations.remove(&token) else {
-            tracing::warn!(
-                ?token,
-                "ignoring unmatched compaction completion reservation"
-            );
-            return false;
-        };
-        self.retained_compaction_reservations.remove(&token);
-        let total_output: u64 = output_sizes.iter().sum();
-        self.disk_state.compaction_reserve = self
-            .disk_state
-            .compaction_reserve
-            .saturating_sub(reservation.estimated_output_bytes);
-        self.disk_state.sst_bytes = self
-            .disk_state
-            .sst_bytes
-            .saturating_sub(if self.ephemeral_sst_cache {
-                0
-            } else {
-                reservation.input_bytes
-            })
-            .saturating_add(total_output);
-        self.check_watermarks();
-        tracing::info!(?token, output_bytes = total_output, "Compaction completed");
-        true
-    }
-
-    /// Settle a compaction whose local manifest authority switched but whose
-    /// later publication steps failed. Inputs remain physically retained, so
-    /// account the new outputs without subtracting their bytes. This may
-    /// conservatively overcount after a later recovery cleanup, but it must
-    /// never undercount live disk use while both generations remain present.
-    pub fn retain_compaction_inputs_for(
-        &mut self,
-        token: StorageReservationToken,
-        output_sizes: &[u64],
-    ) -> bool {
-        let Some(reservation) = self.compaction_reservations.remove(&token) else {
-            tracing::warn!(
-                ?token,
-                "ignoring unmatched retained-input compaction reservation"
-            );
-            return false;
-        };
-        self.retained_compaction_reservations.remove(&token);
-        let total_output: u64 = output_sizes.iter().sum();
-        self.disk_state.compaction_reserve = self
-            .disk_state
-            .compaction_reserve
-            .saturating_sub(reservation.estimated_output_bytes);
-        self.disk_state.sst_bytes = self.disk_state.sst_bytes.saturating_add(total_output);
-        self.check_watermarks();
-        tracing::warn!(
-            ?token,
-            input_bytes = reservation.input_bytes,
-            output_bytes = total_output,
-            "compaction publication incomplete; retaining and accounting both input and output generations"
-        );
-        true
     }
 
     /// Release exactly one uncompleted compaction reservation.
@@ -714,7 +563,7 @@ impl StorageBudgetActor {
         self.disk_state.compaction_reserve = self
             .disk_state
             .compaction_reserve
-            .saturating_sub(reservation.estimated_output_bytes);
+            .saturating_sub(reservation);
         self.check_watermarks();
         true
     }
@@ -725,15 +574,6 @@ impl StorageBudgetActor {
         if self.compaction_reservations.contains_key(&token) {
             self.retained_compaction_reservations.insert(token);
         }
-    }
-
-    /// Complete a cloud upload
-    #[cfg(test)]
-    fn complete_cloud_upload(&mut self, sst_id: u64, actual_size: u64) {
-        // When cloud upload completes, the SST is stable in cloud.
-        // We can now consider it for local eviction.
-        self.pending_evictions.push_back((sst_id, actual_size));
-        tracing::info!("Cloud upload completed; SST marked for potential eviction");
     }
 
     /// Check watermarks and emit warnings if state changed
@@ -777,23 +617,6 @@ impl StorageBudgetActor {
     pub fn max_local_bytes(&self) -> u64 {
         self.policy.max_local_bytes
     }
-
-    pub(super) fn pending_eviction_count(&self) -> usize {
-        self.pending_evictions.len()
-    }
-
-    /// Get pending eviction queue
-    #[cfg(test)]
-    #[must_use]
-    pub fn pending_evictions(&self) -> Vec<(u64, u64)> {
-        self.pending_evictions.iter().copied().collect()
-    }
-
-    /// Pop the next SST for eviction
-    #[cfg(test)]
-    pub fn next_eviction(&mut self) -> Option<(u64, u64)> {
-        self.pending_evictions.pop_front()
-    }
 }
 
 #[cfg(test)]
@@ -810,13 +633,12 @@ mod tests {
             .reserve_for_flush_with_token(400)
             .expect("prepaid flush at full capacity");
         assert_eq!(actor.disk_state().total_committed(), 1000);
-        actor.complete_flush_for(token, 100);
+        assert!(actor.abort_flush_for(token));
         // Assert
         assert!(
             actor.admit_local_wal_bytes(1).is_err(),
-            "publication must retain room for the next pending flush"
+            "returned staging must retain room for the next pending flush"
         );
-        actor.release_local_sst_bytes(100);
         let next = actor
             .reserve_for_flush_with_token(400)
             .expect("reuse retired staging");
@@ -998,11 +820,10 @@ mod tests {
     }
 
     #[test]
-    fn should_preserve_write_headroom_when_compaction_claims_grow() {
+    fn should_keep_claims_bounded_when_compaction_staging_grows() {
         // Arrange
         let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
         actor.enable_ephemeral_sst_cache(1_000);
-        actor.set_compaction_wal_headroom(100);
         actor.admit_local_wal_bytes(100).unwrap();
         actor.set_flush_headroom(100).unwrap();
         let first = actor.reserve_compaction_staging_with_token(0).unwrap();
@@ -1011,7 +832,7 @@ mod tests {
         // Act
         actor.grow_compaction_staging(first, 300).unwrap();
         actor.grow_compaction_staging(second, 400).unwrap();
-        let rejected = actor.grow_compaction_staging(second, 401);
+        let rejected = actor.grow_compaction_staging(second, 501);
 
         // Assert
         assert_eq!(rejected, Err(ReservationResult::RejectNoSpace));
@@ -1019,29 +840,11 @@ mod tests {
         assert_eq!(actor.usage_snapshot().flush_headroom_reserved_bytes, 100);
         actor
             .admit_local_wal_bytes(100)
-            .expect("preserved WAL headroom");
+            .expect("unclaimed capacity");
         assert!(actor.abort_compaction_for(first));
         actor.grow_compaction_staging(second, 600).unwrap();
         assert_eq!(actor.disk_state().compaction_reserve, 600);
         assert_eq!(actor.disk_state().total_committed(), 900);
-    }
-
-    #[test]
-    fn should_keep_resident_bytes_charged_when_compaction_inputs_are_cloud_only() {
-        // Arrange
-        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
-        actor.enable_ephemeral_sst_cache(1_000);
-        actor.reconcile_local_disk_usage(100, 40);
-        let token = actor.plan_compaction_with_token(&[200]);
-
-        // Act
-        assert!(actor.complete_compaction_for(token, &[50]));
-
-        // Assert
-        assert_eq!(actor.disk_state().sst_bytes, 150);
-        assert_eq!(actor.disk_state().wal_bytes, 40);
-        actor.release_local_sst_bytes(50);
-        assert_eq!(actor.disk_state().total_committed(), 140);
     }
 
     #[test]
@@ -1106,43 +909,6 @@ mod tests {
     }
 
     #[test]
-    fn should_queue_evictions_on_cloud_upload() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024); // 1 MB
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act
-        actor.complete_cloud_upload(42, 50_000);
-
-        // Assert
-        let evictions = actor.pending_evictions();
-        assert_eq!(evictions.len(), 1);
-        assert_eq!(evictions[0], (42, 50_000));
-    }
-
-    // ===== E2E Disk Pressure Stress Tests (Section 9) =====
-
-    #[test]
-    fn should_handle_gradual_disk_pressure_buildup() {
-        // Arrange: Simulate gradual writes filling disk
-        let policy = StorageBudgetPolicy::new(1024 * 1024); // 1 MB
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Gradually add SSTs (no watermark transitions yet)
-        for _ in 0..3 {
-            let token = actor
-                .reserve_for_flush_with_token(250_000)
-                .expect("flush reservation should succeed");
-            assert!(actor.complete_flush_for(token, 240_000));
-        }
-
-        // Assert: Should have ~720KB of SST data, all fits comfortably (720KB < 1MB)
-        let state = actor.disk_state();
-        assert!(state.sst_bytes >= 600_000 && state.sst_bytes <= 800_000);
-        assert!(state.total_committed() < 1024 * 1024); // Still below max
-    }
-
-    #[test]
     fn should_wait_for_cloud_upload_at_critical_watermark() {
         // Arrange: 1MB disk, critical watermark at 95%
         // ((total as f64 / 1048576 as f64) * 100.0) as u32 >= 95
@@ -1194,47 +960,6 @@ mod tests {
     }
 
     #[test]
-    fn should_track_flush_completion() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Reserve, complete, verify accounting
-        let token = actor
-            .reserve_for_flush_with_token(50_000)
-            .expect("flush reservation should succeed");
-
-        let before_complete = actor.disk_state();
-        assert_eq!(before_complete.new_sst_reserve, 50_000);
-        assert_eq!(before_complete.sst_bytes, 0);
-
-        assert!(actor.complete_flush_for(token, 45_000));
-
-        // Assert: Reserve → SST conversion
-        let after_complete = actor.disk_state();
-        assert_eq!(after_complete.new_sst_reserve, 0);
-        assert_eq!(after_complete.sst_bytes, 45_000);
-    }
-
-    #[test]
-    fn should_release_full_flush_reservation_when_actual_output_exceeds_estimate() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-        let token = actor
-            .reserve_for_flush_with_token(10)
-            .expect("flush reservation should succeed");
-
-        // Act
-        assert!(actor.complete_flush_for(token, 20));
-
-        // Assert
-        let state = actor.disk_state();
-        assert_eq!(state.new_sst_reserve, 0);
-        assert_eq!(state.sst_bytes, 20);
-    }
-
-    #[test]
     fn should_release_flush_reservation_when_flush_fails() {
         // Arrange
         let policy = StorageBudgetPolicy::new(1024 * 1024);
@@ -1252,45 +977,13 @@ mod tests {
     }
 
     #[test]
-    fn should_finalize_compaction_publication_when_output_replaces_inputs() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-        actor.disk_state.sst_bytes = 300;
-
-        // Act
-        let token = actor.plan_compaction_with_token(&[100, 100]);
-        assert!(actor.complete_compaction_for(token, &[50]));
-
-        // Assert
-        let state = actor.disk_state();
-        assert_eq!(state.compaction_reserve, 0);
-        assert_eq!(state.sst_bytes, 150);
-    }
-
-    #[test]
-    fn should_account_both_generations_when_post_manifest_compaction_step_fails() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-        actor.disk_state.sst_bytes = 300;
-        let token = actor.plan_compaction_with_token(&[100, 100]);
-
-        // Act
-        assert!(actor.retain_compaction_inputs_for(token, &[50]));
-
-        // Assert
-        let state = actor.disk_state();
-        assert_eq!(state.compaction_reserve, 0);
-        assert_eq!(state.sst_bytes, 350);
-    }
-
-    #[test]
     fn should_release_compaction_reservation_when_compaction_is_aborted() {
         // Arrange
         let policy = StorageBudgetPolicy::new(1024 * 1024);
         let mut actor = StorageBudgetActor::new(policy);
-        let token = actor.plan_compaction_with_token(&[100, 100]);
+        let token = actor
+            .reserve_compaction_staging_with_token(180)
+            .expect("compaction staging");
 
         // Act
         assert!(actor.abort_compaction_for(token));
@@ -1313,12 +1006,10 @@ mod tests {
             .expect("second flush reservation should succeed");
 
         // Act
-        assert!(actor.complete_flush_for(second, 150));
+        assert!(actor.abort_flush_for(second));
 
         // Assert
-        let state = actor.disk_state();
-        assert_eq!(state.new_sst_reserve, 100);
-        assert_eq!(state.sst_bytes, 150);
+        assert_eq!(actor.disk_state().new_sst_reserve, 100);
         assert!(actor.abort_flush_for(first));
         assert_eq!(actor.disk_state().new_sst_reserve, 0);
     }
@@ -1328,17 +1019,18 @@ mod tests {
         // Arrange
         let policy = StorageBudgetPolicy::new(1024 * 1024);
         let mut actor = StorageBudgetActor::new(policy);
-        actor.disk_state.sst_bytes = 1_000;
-        let first = actor.plan_compaction_with_token(&[100]);
-        let second = actor.plan_compaction_with_token(&[200]);
+        let first = actor
+            .reserve_compaction_staging_with_token(90)
+            .expect("first staging");
+        let second = actor
+            .reserve_compaction_staging_with_token(180)
+            .expect("second staging");
 
         // Act
-        assert!(actor.complete_compaction_for(second, &[150]));
+        assert!(actor.abort_compaction_for(second));
 
         // Assert
-        let state = actor.disk_state();
-        assert_eq!(state.compaction_reserve, 90);
-        assert_eq!(state.sst_bytes, 950);
+        assert_eq!(actor.disk_state().compaction_reserve, 90);
         assert!(actor.abort_compaction_for(first));
         assert_eq!(actor.disk_state().compaction_reserve, 0);
     }
@@ -1353,133 +1045,12 @@ mod tests {
             .expect("flush reservation should succeed");
 
         // Act
-        assert!(actor.complete_flush_for(token, 90));
+        assert!(actor.abort_flush_for(token));
         let settled = actor.disk_state();
 
         // Assert
-        assert!(!actor.complete_flush_for(token, 90));
         assert!(!actor.abort_flush_for(token));
         assert_eq!(actor.disk_state().new_sst_reserve, settled.new_sst_reserve);
         assert_eq!(actor.disk_state().sst_bytes, settled.sst_bytes);
-    }
-
-    #[test]
-    fn should_recover_from_emergency_after_cloud_upload() {
-        // Arrange
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Reach emergency watermark (1028K = 98.0%)
-        actor.disk_state.sst_bytes = 1_028_000;
-        let result1 = actor.reserve_for_flush_with_token(10_000);
-        assert_eq!(result1, Err(ReservationResult::RejectNoSpace));
-
-        // Simulate cloud upload freeing 300KB
-        actor.complete_cloud_upload(1, 300_000);
-        actor.disk_state.sst_bytes = 728_000; // 69.4% usage
-
-        // Try reservation again
-        let result2 = actor.reserve_for_flush_with_token(50_000);
-
-        // Assert: Should recover to Normal watermark (<90%)
-        assert!(result2.is_ok());
-    }
-
-    #[test]
-    fn should_handle_concurrent_operations_under_pressure() {
-        // Arrange: Test complex scenario with simultaneous flushes and compaction
-        let policy = StorageBudgetPolicy::new(5 * 1024 * 1024); // 5 MB for more flexibility
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Build up with mixed operations
-        for i in 0..10 {
-            // Attempt flush (each 150KB reserve)
-            let flush_result = actor.reserve_for_flush_with_token(150_000);
-
-            // Complete flush if successful
-            if let Ok(token) = flush_result {
-                assert!(actor.complete_flush_for(token, 140_000));
-            }
-
-            // Every 3 flushes, simulate a compaction
-            if i % 3 == 2 && i > 0 {
-                let estimated_input =
-                    300_000 + (u64::try_from(i).expect("loop index fits in u64") * 50_000);
-                let token =
-                    actor.plan_compaction_with_token(&[estimated_input / 2, estimated_input / 2]);
-                assert!(actor.complete_compaction_for(token, &[estimated_input / 2]));
-            }
-        }
-
-        // Assert: 10 flushes each add 140_000 to sst_bytes; compactions at
-        // i=2,5,8 replace their input bytes with a smaller output, netting
-        // out to this exact figure (hand-traced from the loop above).
-        let state = actor.disk_state();
-        assert_eq!(state.sst_bytes, 575_000);
-        assert_eq!(state.compaction_reserve, 0, "all compactions settled");
-        assert_eq!(state.new_sst_reserve, 0, "all flushes settled");
-        assert_eq!(state.total_committed(), 575_000);
-    }
-
-    #[test]
-    fn should_track_pending_evictions_during_pressure() {
-        // Arrange: Simulate scenario where cloud uploads queue evictions
-        let policy = StorageBudgetPolicy::new(1024 * 1024);
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Create several SSTs and upload them
-        for sst_id in 1_u64..=5 {
-            actor.complete_cloud_upload(sst_id, 100_000);
-        }
-
-        // Assert: All uploads should be queued for eviction
-        let evictions = actor.pending_evictions();
-        assert_eq!(evictions.len(), 5);
-
-        // Verify FIFO order
-        for (idx, (sst_id, size)) in evictions.iter().enumerate() {
-            assert_eq!(*sst_id, (idx + 1) as u64);
-            assert_eq!(*size, 100_000);
-        }
-
-        // Verify we can pop them in order
-        for expected_sst_id in 1_u64..=5 {
-            let (sst_id, size) = actor.next_eviction().unwrap();
-            assert_eq!(sst_id, expected_sst_id);
-            assert_eq!(size, 100_000);
-        }
-
-        // Verify queue is empty
-        assert!(actor.next_eviction().is_none());
-    }
-
-    #[test]
-    fn should_correctly_calculate_metrics_under_sustained_load() {
-        // Arrange: Sustained high-load scenario
-        let policy = StorageBudgetPolicy::new(10 * 1024 * 1024); // 10 MB
-        let mut actor = StorageBudgetActor::new(policy);
-
-        // Act: Simulate sustained write load
-        let mut total_flushed = 0u64;
-        for i in 0..50 {
-            let flush_size = 100_000 + (i % 50_000);
-
-            if let Ok(token) = actor.reserve_for_flush_with_token(flush_size) {
-                let actual_size = flush_size - 10_000; // 10KB overhead
-                assert!(actor.complete_flush_for(token, actual_size));
-                total_flushed += actual_size;
-            }
-        }
-
-        // Assert: Metrics should accurately reflect all operations
-        let state = actor.disk_state();
-        assert_eq!(
-            state.sst_bytes, total_flushed,
-            "SST bytes should match total flushed"
-        );
-        assert!(
-            state.total_committed() >= total_flushed,
-            "Total committed should be >= SST bytes"
-        );
     }
 }

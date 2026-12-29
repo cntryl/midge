@@ -9,30 +9,13 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fault {
-    OpenSnapshot,
-    WriteSnapshot,
-    SyncJournal,
-    RenameSnapshot,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PayloadKind {
     Append,
     WriteAt,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct OfferedWrite {
-    pub path: String,
-    pub bytes: u64,
-    pub returned: bool,
-}
-
 #[derive(Default)]
 pub(super) struct Observations {
-    writes: Mutex<Vec<OfferedWrite>>,
-    fault: Mutex<Option<Fault>>,
     sync_hold: Mutex<Option<SyncHold>>,
     payload_error_gate: Mutex<Option<PayloadErrorGate>>,
 }
@@ -49,18 +32,6 @@ struct PayloadErrorGate {
 }
 
 impl Observations {
-    pub fn arm(&self, fault: Fault) {
-        *self.fault.lock() = Some(fault);
-    }
-
-    pub fn clear_writes(&self) {
-        self.writes.lock().clear();
-    }
-
-    pub fn writes(&self) -> Vec<OfferedWrite> {
-        self.writes.lock().clone()
-    }
-
     pub fn hold_next_successful_sync(
         &self,
         entered: crossbeam::channel::Sender<()>,
@@ -116,33 +87,6 @@ impl Observations {
         }
         Ok(())
     }
-
-    pub fn bytes_for(&self, path: &str, returned_only: bool) -> u64 {
-        self.writes
-            .lock()
-            .iter()
-            .filter(|write| write.path == path && (!returned_only || write.returned))
-            .map(|write| write.bytes)
-            .sum()
-    }
-
-    fn take_fault(&self, expected: Fault) -> bool {
-        let mut fault = self.fault.lock();
-        if *fault == Some(expected) {
-            *fault = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn record(&self, path: &FsPath, bytes: usize, returned: bool) {
-        self.writes.lock().push(OfferedWrite {
-            path: path.0.clone(),
-            bytes: u64::try_from(bytes).expect("actual offered payload length fits u64"),
-            returned,
-        });
-    }
 }
 
 pub(super) fn observe_fs(inner: Arc<dyn Fs>, observations: Arc<Observations>) -> Arc<dyn Fs> {
@@ -159,12 +103,7 @@ struct ObservedFs {
 
 struct ObservedFile<'a> {
     inner: Box<dyn File + 'a>,
-    path: FsPath,
     observations: Arc<Observations>,
-}
-
-fn snapshot_temporary(path: &FsPath) -> bool {
-    path.0 == super::fs_tests::SNAPSHOT_STAGE
 }
 
 impl ReadFs for ObservedFs {
@@ -192,7 +131,6 @@ impl cntryl_midge_core::io::PersistentHandleFs for ObservedFs {
             |inner| {
                 Box::new(ObservedFile {
                     inner,
-                    path: path.clone(),
                     observations: Arc::clone(&self.observations),
                 }) as Box<dyn File>
             },
@@ -243,15 +181,9 @@ impl Fs for ObservedFs {
     }
 
     fn open(&self, path: &FsPath, options: OpenOptions) -> FsResult<Box<dyn File + '_>> {
-        if snapshot_temporary(path) && self.observations.take_fault(Fault::OpenSnapshot) {
-            return Err(FsError::NoSpace(
-                "actual oracle snapshot open boundary".into(),
-            ));
-        }
         self.inner.open(path, options).map(|inner| {
             Box::new(ObservedFile {
                 inner,
-                path: path.clone(),
                 observations: Arc::clone(&self.observations),
             }) as Box<dyn File + '_>
         })
@@ -274,9 +206,6 @@ impl Fs for ObservedFs {
     }
 
     fn rename_atomic(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
-        if snapshot_temporary(from) && self.observations.take_fault(Fault::RenameSnapshot) {
-            return Err(FsError::Io("actual oracle snapshot rename boundary".into()));
-        }
         self.inner.rename_atomic(from, to)
     }
 }
@@ -293,19 +222,9 @@ impl cntryl_midge_core::io::ReadFile for ObservedFile<'_> {
 
 impl File for ObservedFile<'_> {
     fn write_at(&mut self, offset: u64, data: Bytes) -> FsResult<()> {
-        let offered = data.len();
-        let result = if snapshot_temporary(&self.path)
-            && self.observations.take_fault(Fault::WriteSnapshot)
-        {
-            Err(FsError::NoSpace(
-                "actual oracle snapshot write boundary".into(),
-            ))
-        } else {
-            self.inner.write_at(offset, data)
-        };
-        self.observations
-            .record(&self.path, offered, result.is_ok());
-        result.and_then(|()| self.observations.complete_payload(PayloadKind::WriteAt))
+        self.inner
+            .write_at(offset, data)
+            .and_then(|()| self.observations.complete_payload(PayloadKind::WriteAt))
     }
 
     fn truncate(&mut self, len: u64) -> FsResult<()> {
@@ -313,22 +232,13 @@ impl File for ObservedFile<'_> {
     }
 
     fn append(&mut self, data: Bytes) -> FsResult<u64> {
-        let offered = data.len();
-        let result = self.inner.append(data);
-        self.observations
-            .record(&self.path, offered, result.is_ok());
-        result.and_then(|offset| {
+        self.inner.append(data).and_then(|offset| {
             self.observations.complete_payload(PayloadKind::Append)?;
             Ok(offset)
         })
     }
 
     fn sync(&mut self, durability: Durability) -> FsResult<()> {
-        if self.path.0 == crate::metadata::files::JOURNAL
-            && self.observations.take_fault(Fault::SyncJournal)
-        {
-            return Err(FsError::Io("actual oracle journal sync boundary".into()));
-        }
         let result = self.inner.sync(durability);
         if result.is_ok() {
             self.observations.complete_sync();

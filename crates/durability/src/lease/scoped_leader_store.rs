@@ -5,7 +5,7 @@ use super::traits::{
     LeaderRecord,
 };
 use super::{ActiveWriterEffect, WriterEffectGroup, WriterEffectGroupContext, WriterEffectGroups};
-use super::{CloudMetadataGeneration, CloudMetadataHead, LeaderStore, LeaseError};
+use super::{LeaderStore, LeaseError};
 use cntryl_midge_core::common::DeadlineScope;
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,43 +127,6 @@ impl LeaderStore for StartupLeaderStore {
     ) -> Result<Option<LeaderRecord>, LeaseError> {
         self.within(timeout, "current leader read", |timeout| {
             self.inner.read_current_with_timeout(timeout)
-        })
-    }
-
-    fn read_committed_metadata(&self, timeout: Duration) -> Result<CloudMetadataHead, LeaseError> {
-        self.within(timeout, "committed metadata read", |timeout| {
-            self.inner.read_committed_metadata(timeout)
-        })
-    }
-
-    fn read_committed_metadata_for_writer(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> Result<CloudMetadataHead, LeaseError> {
-        self.within_operation(timeout, "writer's committed metadata read", |timeout| {
-            self.inner
-                .read_committed_metadata_for_writer(holder_id, epoch, timeout)
-        })
-    }
-
-    fn publish_committed_metadata(
-        &self,
-        holder_id: &str,
-        expected_epoch: u64,
-        expected_previous: Option<&CloudMetadataGeneration>,
-        generation: CloudMetadataGeneration,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        self.within_operation(timeout, "metadata publication", |timeout| {
-            self.inner.publish_committed_metadata(
-                holder_id,
-                expected_epoch,
-                expected_previous,
-                generation,
-                timeout,
-            )
         })
     }
 

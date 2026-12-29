@@ -693,7 +693,6 @@ fn event_key(event: &StorageEvent) -> String {
         StorageEvent::WriteComplete { key, .. }
         | StorageEvent::DeleteComplete { key, .. }
         | StorageEvent::HeadComplete { key, .. } => key.clone(),
-        other => panic!("unexpected completion event {other:?}"),
     }
 }
 

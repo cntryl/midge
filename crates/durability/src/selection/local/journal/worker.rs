@@ -4,7 +4,7 @@ use super::{invalid, AppendedGroup, CacheJournal, Journal, MidgeError, MidgeResu
 use crate::lease::WriterEffectGroup;
 use crate::wal::{
     append_completion::{AppendResult, WalAppendPrefix, WalPendingAppend},
-    format::{SealedFacts, SegmentTail},
+    format::SegmentTail,
     sequenced::SequencedWalUnit,
     spill::{Chunks, PendingSpill, SpillGroup},
     traits::{
@@ -766,13 +766,5 @@ impl WalWriter for JournalWriter {
         Err(WalAppendError::unchanged(invalid(
             "journal requires sequenced transactions",
         )))
-    }
-
-    fn seal_facts(&self, _: Duration) -> MidgeResult<SealedFacts> {
-        Err(invalid("journal rotation requires a selection"))
-    }
-
-    fn write_footer(&self, _: &SealedFacts, _: Duration) -> MidgeResult<()> {
-        Err(invalid("journal rotation requires a selection"))
     }
 }

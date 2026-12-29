@@ -5,8 +5,7 @@
 //!
 //! **On the hot path** for:
 //! - Local SST cache reads/writes
-//! - WAL segment fallback (before cloud upload)
-//! - Test backends via `HybridStorage`
+//! - Test backends
 //!
 //! Design is callback-driven to integrate with `CloudExecutor` and avoid blocking
 //! the main engine thread.

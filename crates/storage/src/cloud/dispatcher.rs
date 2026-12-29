@@ -17,8 +17,7 @@ pub struct CloudStorage {
     namespace: String,
     pub(super) callback_timeout: std::time::Duration,
     pub(super) startup_scope: Option<cntryl_midge_core::DeadlineScope>,
-    /// Counts uploads of callers that use this store directly. `HybridStorage`
-    /// counts its own, also when it writes through this store.
+    /// Counts the uploads that callers report through this store.
     direct_uploads: cntryl_midge_core::telemetry::CounterSink,
 }
 
@@ -87,7 +86,7 @@ impl CloudStorage {
         &self.direct_uploads
     }
 
-    /// Count one upload attempt that a caller submits without `HybridStorage`.
+    /// Count one upload attempt that a caller submits through this store.
     pub fn record_direct_upload(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.direct_uploads

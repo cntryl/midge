@@ -175,7 +175,7 @@ fn should_detect_late_accounting_when_a_persistent_file_outlives_its_operation()
     let handle = owner.handle();
     let before = handle.snapshot();
     let operation = owner.begin(
-        OperationKind::JournalAppend,
+        OperationKind::Checkpoint,
         Origin::Recovery,
         Medium::Persistent,
     );
@@ -194,7 +194,6 @@ fn should_detect_late_accounting_when_a_persistent_file_outlives_its_operation()
     file.append(Bytes::from_static(b"first"))
         .expect("actual append");
     file.sync(Durability::Durable).expect("actual file sync");
-    operation.journal_durable(5);
     operation.finish(true);
     let initial = handle.snapshot();
     assert!(
@@ -223,13 +222,6 @@ fn should_detect_late_accounting_when_a_persistent_file_outlives_its_operation()
         "issued/returned payload and sync admission/completion escaped"
     );
     assert!(final_owner.delta(&before).is_err());
-    assert_eq!(
-        final_owner
-            .bucket(Origin::Recovery, Medium::Persistent)
-            .counters
-            .journal_durable_bytes,
-        5
-    );
 }
 
 #[test]
@@ -243,7 +235,7 @@ fn should_detect_late_mutation_when_a_persistent_file_truncates_without_payload(
     let handle = owner.handle();
     let before = handle.snapshot();
     let operation = owner.begin(
-        OperationKind::JournalAppend,
+        OperationKind::Checkpoint,
         Origin::Recovery,
         Medium::Persistent,
     );
@@ -285,92 +277,4 @@ fn should_detect_late_mutation_when_a_persistent_file_truncates_without_payload(
     assert_eq!(counters.issued_bytes, [0; 3]);
     assert_eq!(counters.returned_write_bytes, [0; 3]);
     assert_eq!(counters.journal_durable_bytes, 0);
-}
-
-#[cfg(feature = "failpoints")]
-#[test]
-fn should_account_forced_checkpoint_failure_when_snapshot_commits_before_truncation() {
-    // Arrange: a real journal edit and checkpoint are attributed to the forced origin.
-    let directory = tempfile::tempdir().expect("create actual local filesystem");
-    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).expect("open actual Fs"));
-    let owner = Owner::new();
-    let store = crate::metadata::store::ManifestStore::new_with_accounting(
-        Arc::clone(&fs),
-        owner.clone(),
-        Medium::Persistent,
-    );
-    let edit = crate::metadata::ManifestEdit::CreateColumnFamily {
-        id: 7,
-        name: "forced-checkpoint".into(),
-        created_at: 1,
-    };
-    let edit_id = store
-        .append_for(Origin::CompactionBeforeGc, &edit)
-        .expect("durable actual journal");
-    let mut manifest = crate::metadata::Manifest::default();
-    manifest
-        .apply_edit(&edit)
-        .expect("valid manifest fixture edit");
-    manifest.note_applied_journal_edit(edit_id);
-    let journal_before =
-        std::fs::read(directory.path().join(crate::metadata::files::JOURNAL)).unwrap();
-    let baseline = owner.handle().snapshot();
-    let _gate = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let failure = fail::FailGuard::new(
-        "midge::manifest::after_snapshot_rename_before_journal_truncate",
-        "return",
-    )
-    .expect("arm existing durability failpoint");
-
-    // Act: the actual forced checkpoint publishes snapshot bytes, then fails.
-    let result = store.save_snapshot_for(Origin::CompactionBeforeGc, &manifest);
-    drop(failure);
-    let after = owner.handle().snapshot();
-    let delta = after
-        .delta(&baseline)
-        .expect("all failed-operation accounting was folded");
-    let recovered = crate::metadata::ManifestPersistence::load_with_fs_and_policy(
-        &fs,
-        crate::RecoveryPolicy::Strict,
-    )
-    .expect("actual durable snapshot plus retained journal recover");
-
-    // Assert: safe data and forced cost are separate from a successful checkpoint.
-    assert!(
-        matches!(&result, Err(cntryl_midge_core::common::MidgeError::Internal(message))
-            if message.contains("crash after manifest snapshot rename")),
-        "the actual post-rename failure must remain typed: {result:?}"
-    );
-    assert_eq!(
-        std::fs::read(directory.path().join(crate::metadata::files::JOURNAL)).unwrap(),
-        journal_before
-    );
-    let snapshot_bytes = std::fs::read(
-        directory
-            .path()
-            .join(crate::metadata::files::MANIFEST_SNAPSHOT),
-    )
-    .expect("read actual durable snapshot bytes");
-    let snapshot_len = u64::try_from(snapshot_bytes.len()).unwrap();
-    assert!(snapshot_len > 0);
-    assert_eq!(recovered.edit_checkpoint_id, edit_id);
-    assert_eq!(recovered.column_families.len(), 1);
-    assert_eq!(recovered.column_families[0].id, 7);
-    let forced = &delta
-        .bucket(Origin::CompactionBeforeGc, Medium::Persistent)
-        .counters;
-    assert_eq!(forced.operation_failures, 1);
-    assert_eq!(forced.checkpoint_attempts, 1);
-    assert_eq!(forced.snapshot_durable_count, 1);
-    assert_eq!(forced.checkpoint_complete_count, 0);
-    assert_eq!(forced.snapshot_durable_bytes, snapshot_len);
-    assert_eq!(forced.issued_bytes[0], snapshot_len);
-    assert_eq!(forced.returned_write_bytes[0], snapshot_len);
-    assert_eq!(
-        delta
-            .bucket(Origin::OrdinaryLocalFlush, Medium::Persistent)
-            .counters
-            .operation_attempts,
-        0
-    );
 }

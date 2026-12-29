@@ -2,7 +2,6 @@
 
 use crate::cloud::native_http::{NativeHttpServer, Request, Response};
 use crate::cloud::{CloudBackend, CloudStorage};
-use crate::hybrid::HybridStorage;
 use crate::{StorageBackend, StorageFileUpload, StoragePrecondition, StorageRequest};
 use base64::Engine as _;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -26,12 +25,6 @@ pub enum UploadFault {
     None,
     CorruptPart,
     MutatedSource,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum UploadPath {
-    Provider,
-    Hybrid,
 }
 
 impl Protocol {
@@ -240,30 +233,8 @@ fn perform_upload(
     size: u64,
     checksum: u32,
     expected_bytes: &[u8],
-    path: UploadPath,
     budget: &ResourceBudget,
-) -> MidgeResult<(MidgeResult<()>, Option<u64>, Option<u64>)> {
-    if matches!(path, UploadPath::Hybrid) {
-        let fs = cntryl_midge_core::io::RealFs::new(directory).map_err(FsError::into_midge)?;
-        let hybrid = HybridStorage::with_policy(
-            Arc::clone(storage),
-            crate::hybrid::policy::StorageBudgetPolicy::default(),
-        );
-        let result = hybrid
-            .publish_immutable_file(
-                crate::hybrid::backend::ImmutableFileSource {
-                    key: "object",
-                    fs: &fs,
-                    path: &cntryl_midge_core::io::FsPath::new("source"),
-                    size,
-                    checksum,
-                },
-                budget,
-            )
-            .map(drop);
-        return Ok((result, None, None));
-    }
-
+) -> MidgeResult<MidgeResult<()>> {
     let root = cntryl_midge_core::io::RealFs::new(directory).map_err(FsError::into_midge)?;
     let file = cntryl_midge_core::io::open_persistent_handle(
         &root,
@@ -303,35 +274,12 @@ fn perform_upload(
         )),
         Err(error) => Err(MidgeError::Internal(error.to_string())),
     };
-    Ok((result, None, None))
-}
-
-fn assert_upload_workspace_bounds(
-    maximum_read: Option<u64>,
-    through_hybrid: bool,
-    budget: &ResourceBudget,
-    storage: &dyn StorageBackend,
-) {
-    if let Some(maximum_read) = maximum_read {
-        assert!(maximum_read <= crate::FILE_UPLOAD_PART_BYTES as u64);
-    }
-    if through_hybrid {
-        let part_bounded_workspace = crate::FILE_UPLOAD_PART_BYTES
-            .saturating_mul(1 + storage.write_payload_copies())
-            .saturating_add(1024 * 1024);
-        assert!(
-            budget.peak() <= part_bounded_workspace,
-            "streaming upload peak {} exceeded the part-derived budget {part_bounded_workspace}",
-            budget.peak()
-        );
-    }
-    assert!(budget.peak() <= 16 * 1024 * 1024);
+    Ok(result)
 }
 
 pub fn upload_fixture(
     protocol: Protocol,
     fault: UploadFault,
-    path: UploadPath,
     source: impl FnOnce(&std::path::Path) -> MidgeResult<(Vec<u8>, u64, u32)>,
 ) -> MidgeResult<()> {
     let directory = std::env::temp_dir().join(format!("midge-multipart-{}", uuid::Uuid::new_v4()));
@@ -354,9 +302,9 @@ pub fn upload_fixture(
             return Some(response(500, Vec::new(), vec![]));
         }
         if request.method == "HEAD" || request.method == "GET" {
-            // HybridStorage probes the immutable key before upload. These
-            // fixtures start with an absent object; successful publication
-            // must rely on the returned receipt instead of a range readback.
+            // These fixtures start with an absent object; successful
+            // publication must rely on the returned receipt instead of a
+            // range readback.
             return Some(response(404, Vec::new(), vec![]));
         }
         if request.method == "DELETE" {
@@ -388,34 +336,25 @@ pub fn upload_fixture(
         String::new(),
     ));
     let budget = ResourceBudget::new(16 * 1024 * 1024);
-    let through_hybrid = matches!(path, UploadPath::Hybrid);
-    let (result, bytes_read, maximum_read) = perform_upload(
+    let result = perform_upload(
         &storage,
         directory.as_path(),
         finalized_size,
         finalized_checksum,
         &bytes,
-        path,
         &budget,
     )?;
-    if through_hybrid {
-        assert_eq!(budget.used(), 0);
-    }
     let state = uploaded.lock().unwrap();
     if fault == UploadFault::None {
         assert!(result.is_ok(), "upload failed: {result:?}");
         assert_eq!(state.bytes, bytes);
-        if let Some(bytes_read) = bytes_read {
-            assert_eq!(bytes_read, finalized_size);
-        }
         assert_eq!(state.range_gets, 0, "publication must not read back ranges");
-        let request_overhead = if through_hybrid { 3 } else { 2 };
         assert!(
             state.requests
                 <= usize::try_from(finalized_size)
                     .expect("finalized upload size fits in usize")
                     .div_ceil(crate::FILE_UPLOAD_PART_BYTES)
-                    + request_overhead,
+                    + 2,
             "unexpected provider request count: {}",
             state.requests
         );
@@ -426,7 +365,7 @@ pub fn upload_fixture(
             assert!(state.aborted);
         }
     }
-    assert_upload_workspace_bounds(maximum_read, through_hybrid, &budget, storage.as_ref());
+    assert!(budget.peak() <= 16 * 1024 * 1024);
     let _ = std::fs::remove_dir_all(&directory);
     Ok(())
 }
@@ -443,16 +382,11 @@ fn should_stream_exact_bytes_with_bounded_parts_when_native_providers_publish_la
     ] {
         // Act: run the production upload with bounded native parts.
         // Assert: the fixture checks exact committed bytes and peak admission.
-        upload_fixture(
-            protocol,
-            UploadFault::None,
-            UploadPath::Hybrid,
-            |directory| {
-                let bytes = vec![7; 64 * 1024 * 1024];
-                std::fs::write(directory.join("source"), &bytes)?;
-                Ok((bytes.clone(), bytes.len() as u64, crc32c::crc32c(&bytes)))
-            },
-        )?;
+        upload_fixture(protocol, UploadFault::None, |directory| {
+            let bytes = vec![7; 64 * 1024 * 1024];
+            std::fs::write(directory.join("source"), &bytes)?;
+            Ok((bytes.clone(), bytes.len() as u64, crc32c::crc32c(&bytes)))
+        })?;
     }
     Ok(())
 }
@@ -469,16 +403,11 @@ fn should_reject_corrupted_parts_before_commit_when_native_upload_integrity_fail
     ] {
         // Act: run the production upload after injecting a corrupt part.
         // Assert: the fixture requires rejection before remote commit.
-        upload_fixture(
-            protocol,
-            UploadFault::CorruptPart,
-            UploadPath::Provider,
-            |directory| {
-                let bytes = vec![7; 12 * 1024 * 1024];
-                std::fs::write(directory.join("source"), &bytes)?;
-                Ok((bytes.clone(), bytes.len() as u64, crc32c::crc32c(&bytes)))
-            },
-        )?;
+        upload_fixture(protocol, UploadFault::CorruptPart, |directory| {
+            let bytes = vec![7; 12 * 1024 * 1024];
+            std::fs::write(directory.join("source"), &bytes)?;
+            Ok((bytes.clone(), bytes.len() as u64, crc32c::crc32c(&bytes)))
+        })?;
     }
     Ok(())
 }
@@ -489,8 +418,6 @@ fn should_reject_corrupted_parts_before_commit_when_native_upload_integrity_fail
 struct CompletionError {
     status: u16,
     code: &'static str,
-    /// The object exists all the same when the error arrives.
-    committed: bool,
 }
 
 /// Upload `bytes` while the first completion answers `error`. Returns the
@@ -499,7 +426,6 @@ struct CompletionError {
 fn complete_with_error(
     error: CompletionError,
     bytes: &[u8],
-    path: UploadPath,
 ) -> MidgeResult<(MidgeResult<()>, usize)> {
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("source"), bytes)?;
@@ -507,29 +433,8 @@ fn complete_with_error(
     let observed = Arc::clone(&completions);
     let mut state = Uploaded::default();
     let server = NativeHttpServer::start(move |_, request| {
-        let etag = ("ETag", "\"object\"".to_string());
         if request.method == "HEAD" || request.method == "GET" {
-            if !state.committed {
-                return Some(response(404, Vec::new(), vec![]));
-            }
-            let Some(range) = header(&request, "range") else {
-                return Some(response(200, state.bytes.clone(), vec![etag]));
-            };
-            assert_eq!(header(&request, "if-match"), Some("\"object\""));
-            let (start, end) = range
-                .strip_prefix("bytes=")
-                .and_then(|range| range.split_once('-'))
-                .expect("bounded range");
-            let (start, end) = (
-                start.parse::<usize>().unwrap(),
-                end.parse::<usize>().unwrap(),
-            );
-            let content_range = format!("bytes {start}-{end}/{}", state.bytes.len());
-            return Some(response(
-                206,
-                state.bytes[start..=end].to_vec(),
-                vec![etag, ("Content-Range", content_range)],
-            ));
+            return Some(response(404, Vec::new(), vec![]));
         }
         if request.method == "DELETE" {
             return Some(response(204, Vec::new(), vec![]));
@@ -540,9 +445,6 @@ fn complete_with_error(
             let mut completions = observed.lock().unwrap();
             *completions += 1;
             if *completions == 1 {
-                if error.committed {
-                    serve_s3(&mut state, request, false);
-                }
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<Error><Code>{}</Code><Message>test</Message></Error>",
                     error.code
@@ -556,82 +458,17 @@ fn complete_with_error(
         Protocol::S3.backend(server.endpoint.clone()),
         String::new(),
     ));
-    let (result, _, _) = perform_upload(
+    let result = perform_upload(
         &storage,
         directory.path(),
         bytes.len() as u64,
         crc32c::crc32c(bytes),
         bytes,
-        path,
         &ResourceBudget::new(16 * 1024 * 1024),
     )?;
     drop(server);
     let completions = *completions.lock().unwrap();
     Ok((result, completions))
-}
-
-#[cfg(test)]
-fn two_parts() -> Vec<u8> {
-    vec![7; 2 * crate::FILE_UPLOAD_PART_BYTES]
-}
-
-#[test]
-fn should_retry_publication_when_s3_completion_fails_with_status_500() -> MidgeResult<()> {
-    // Arrange
-    let error = CompletionError {
-        status: 500,
-        code: "InternalError",
-        committed: false,
-    };
-
-    // Act
-    let (result, completions) = complete_with_error(error, &two_parts(), UploadPath::Hybrid)?;
-
-    // Assert
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(completions, 2);
-    Ok(())
-}
-
-#[test]
-fn should_retry_publication_when_s3_completion_reports_its_error_with_status_200() -> MidgeResult<()>
-{
-    for code in ["InternalError", "SlowDown", "ServiceUnavailable"] {
-        // Arrange: S3 can answer 200 first and put the error in the body.
-        let error = CompletionError {
-            status: 200,
-            code,
-            committed: false,
-        };
-
-        // Act
-        let (result, completions) = complete_with_error(error, &two_parts(), UploadPath::Hybrid)?;
-
-        // Assert
-        assert!(result.is_ok(), "{code}: {result:?}");
-        assert_eq!(completions, 2, "{code}");
-    }
-    Ok(())
-}
-
-#[test]
-fn should_recognize_committed_object_when_s3_completion_reports_an_error() -> MidgeResult<()> {
-    // Arrange: the object exists, as this upload's or another writer's.
-    for code in ["InternalError", "PreconditionFailed"] {
-        let error = CompletionError {
-            status: 200,
-            code,
-            committed: true,
-        };
-
-        // Act
-        let (result, completions) = complete_with_error(error, &two_parts(), UploadPath::Hybrid)?;
-
-        // Assert: its bytes were verified and nothing was uploaded again.
-        assert!(result.is_ok(), "{code}: {result:?}");
-        assert_eq!(completions, 1, "{code}");
-    }
-    Ok(())
 }
 
 #[test]
@@ -648,17 +485,11 @@ fn should_classify_completion_error_like_its_status_when_s3_answers_200() -> Mid
     ] {
         // Act
         let [expected, actual] = [status, 200].map(|status| {
-            let error = CompletionError {
-                status,
-                code,
-                committed: false,
-            };
-            complete_with_error(error, b"one part", UploadPath::Provider).map(
-                |(result, completions)| {
-                    assert_eq!(completions, 1, "{code}");
-                    result.expect_err("the completion fails").to_string()
-                },
-            )
+            let error = CompletionError { status, code };
+            complete_with_error(error, b"one part").map(|(result, completions)| {
+                assert_eq!(completions, 1, "{code}");
+                result.expect_err("the completion fails").to_string()
+            })
         });
 
         // Assert
