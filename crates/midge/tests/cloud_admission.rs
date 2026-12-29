@@ -1267,3 +1267,63 @@ mod cloud_small_memory {
             .expect("shutdown reader");
     }
 }
+
+mod commit_and_flush_order {
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use std::time::{Duration, Instant};
+
+    /// Alternate a small and a large commit, so that the large one replaces
+    /// the active memtable while its own append is still to come.
+    #[test]
+    fn should_accept_every_commit_when_one_fills_the_flush_staging_window() {
+        for memory_pool in [8 * 1024, 4 * 1024 * 1024] {
+            // Arrange: the small pool spills each commit, the large one does not.
+            let directory = tempfile::tempdir().expect("database directory");
+            let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "commit-order")
+                .local_storage_budget(1024 * 1024)
+                .transaction_memory_pool_size(memory_pool)
+                .build()
+                .expect("options");
+            let mut engine = Engine::open(options).expect("engine");
+            let family = engine.create_column_family("data").expect("family");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let value = |round: u32| {
+                vec![round.to_le_bytes()[0]; if round.is_multiple_of(2) { 24 } else { 96 } * 1024]
+            };
+
+            // Act: only backpressure may refuse a commit.
+            for round in 0_u32..40 {
+                loop {
+                    let mut write = engine
+                        .begin_tx(family.id(), TransactionMode::ReadWrite)
+                        .expect("begin write");
+                    let result = write
+                        .put(round.to_be_bytes().to_vec(), value(round), None)
+                        .and_then(|()| write.commit(WriteOptions::cloud_async()));
+                    match result {
+                        Ok(()) => break,
+                        Err(MidgeError::WriteStall(_) | MidgeError::NoSpace(_))
+                            if Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("pool={memory_pool} round={round}: {error:?}"),
+                    }
+                }
+            }
+
+            // Assert
+            let read = engine
+                .begin_tx(family.id(), TransactionMode::ReadOnly)
+                .expect("begin read");
+            for round in 0_u32..40 {
+                assert_eq!(
+                    read.get(&round.to_be_bytes()).expect("read"),
+                    Some(value(round).into())
+                );
+            }
+            drop(read);
+            engine.shutdown(Duration::from_secs(30)).expect("shutdown");
+        }
+    }
+}

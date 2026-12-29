@@ -6,7 +6,7 @@ use super::{
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{
-    remote::CloudSelection,
+    remote::{until_answered, CloudSelection},
     table::{PinnedTable, VerifiedTable},
     Catalog, RecoveredWal,
 };
@@ -74,7 +74,10 @@ impl PreparedCloudView {
                 ));
             }
         }
-        let view = SelectedTables::open_cloud(fs, &selected, family, 0, memory, deadline)?;
+        // The publication is already selected, and only this view can show it.
+        let view = until_answered(deadline, || {
+            SelectedTables::open_cloud(fs, &selected, family, 0, memory, deadline)
+        })?;
         Ok(Self {
             installed,
             selected,

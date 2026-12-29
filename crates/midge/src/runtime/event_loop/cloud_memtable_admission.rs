@@ -139,7 +139,8 @@ impl EventLoop {
         for cf_id in freeze {
             self.freeze_active_memtable(cf_id)?;
         }
-        self.schedule_next_flush_worker();
+        // The turn that ends this commit starts the flush. Started here, the
+        // flush would seal the WAL segment that the commit still has to use.
         Ok(true)
     }
 

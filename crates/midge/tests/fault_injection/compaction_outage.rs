@@ -289,11 +289,9 @@ fn should_resume_compaction_when_the_same_outage_interrupted_a_column_family_cre
     }
 }
 
-/// Prepare and settle each submit one control write. Delay only the
-/// settlement so that recovery must use the exact staged output.
-#[test]
-fn should_recover_compacted_bytes_when_settlement_lands_after_its_timeout() {
-    // Arrange
+/// Prepare and settle each submit one control write. Delay the settlement,
+/// and during an outage also refuse every control write that follows it.
+fn verify_late_settlement(outage: bool) {
     let _scenario = fail::FailScenario::setup();
     let fixture = Fixture::new();
     let cache = tempfile::tempdir().expect("create cache");
@@ -308,11 +306,16 @@ fn should_recover_compacted_bytes_when_settlement_lands_after_its_timeout() {
         .expect("control publication")
         .0;
     settlement.occurrence += 2;
-    fixture.store.set_schedule(Schedule::Scripted(
-        [(settlement.clone(), Fate::Late)].into(),
-    ));
+    let mut faults = std::collections::BTreeMap::from([(settlement.clone(), Fate::Late)]);
+    if outage {
+        faults.extend((1..1_000).map(|later| {
+            let mut request = settlement.clone();
+            request.occurrence += later;
+            (request, Fate::FailBefore(Failure::Server))
+        }));
+    }
+    fixture.store.set_schedule(Schedule::Scripted(faults));
 
-    // Act
     let result = engine.compact_all();
     fixture.store.set_schedule(Schedule::Eager);
     let staged = fixture.sst_objects();
@@ -324,17 +327,22 @@ fn should_recover_compacted_bytes_when_settlement_lands_after_its_timeout() {
     assert!(!outputs.is_empty());
     assert!(inputs.iter().all(|key| staged.contains(key)));
     assert!(
-        matches!(result, Err(MidgeError::OutcomeUnknown(_))),
-        "{result:?}"
+        if outage {
+            matches!(result, Err(MidgeError::OutcomeUnknown(_)))
+        } else {
+            result.is_ok()
+        },
+        "outage={outage}: {result:?}"
     );
     let prepared = fixture.store.object(CONTROL).unwrap();
     assert!(fixture.store.land_late(&settlement));
-    assert_ne!(fixture.store.object(CONTROL).unwrap(), prepared);
+    // Without an outage, a repeated settlement already won, so the late copy
+    // must change nothing. Otherwise recovery needs the exact staged output.
+    assert_eq!(fixture.store.object(CONTROL).unwrap() != prepared, outage);
     fixture.clock.advance(Duration::from_mins(5));
     let _ = engine.shutdown(SHUTDOWN);
     drop(engine);
 
-    // Assert
     let fresh = tempfile::tempdir().expect("empty cache");
     let mut reopened = fixture.open(fresh.path(), Duration::from_secs(30));
     assert_round(&reopened, 2);
@@ -352,6 +360,16 @@ fn should_recover_compacted_bytes_when_settlement_lands_after_its_timeout() {
     reopened
         .shutdown(SHUTDOWN)
         .expect("shutdown after cold recovery");
+}
+
+#[test]
+fn should_recover_compacted_bytes_when_settlement_lands_after_an_outage() {
+    verify_late_settlement(true);
+}
+
+#[test]
+fn should_settle_compaction_once_when_only_the_settlement_reply_is_late() {
+    verify_late_settlement(false);
 }
 
 #[test]

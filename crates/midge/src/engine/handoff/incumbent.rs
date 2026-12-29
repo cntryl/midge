@@ -283,7 +283,10 @@ impl Worker {
                     }
                     MidgeError::Timeout(_) => "checkpoint deadline expired".into(),
                     MidgeError::Fenced(_) => "writer lost authority or healthy storage".into(),
-                    _ => "writer could not establish the final recovery point".into(),
+                    _ => format!("writer could not establish the final recovery point: {error}")
+                        .chars()
+                        .take(180)
+                        .collect(),
                 };
                 let result = Record {
                     phase,

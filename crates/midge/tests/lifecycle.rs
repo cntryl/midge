@@ -1539,6 +1539,7 @@ mod backpressure {
     use cntryl_midge::{
         ColumnFamilyId, Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -1596,6 +1597,66 @@ mod backpressure {
         }
 
         observed_stalls
+    }
+
+    /// Keep the WAL busy with synced and buffered commits during `work`.
+    fn under_steady_writes(engine: &Engine, work: impl FnOnce()) {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for writer in 0..6_u32 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut round = 0_u32;
+                    while !stop.load(Ordering::Acquire) {
+                        round += 1;
+                        let options = if writer % 3 == 0 || round % 7 == 0 {
+                            WriteOptions::sync()
+                        } else {
+                            WriteOptions::buffered()
+                        };
+                        let mut write = engine
+                            .begin_tx(0, TransactionMode::ReadWrite)
+                            .expect("begin write");
+                        write
+                            .put(vec![u8::try_from(writer).unwrap()], vec![7; 2000], None)
+                            .expect("stage write");
+                        write.commit(options).expect("commit write");
+                    }
+                });
+            }
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            stop.store(true, Ordering::Release);
+            if let Err(panic) = finished {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    #[test]
+    fn should_finish_table_maintenance_when_commits_never_pause() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let options = OpenOptions::local(dir.path())
+            .storage_io_timeout(Duration::from_secs(5))
+            .runtime_response_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let engine = Engine::open(options).unwrap();
+        let family = engine.get_column_family("default").unwrap();
+        let mut finished = Vec::new();
+
+        // Act
+        under_steady_writes(&engine, || {
+            for _ in 0..10 {
+                finished.push(engine.flush_cf(&family));
+                finished.push(engine.compact_all());
+            }
+        });
+
+        // Assert
+        for result in finished {
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     #[test]

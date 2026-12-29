@@ -10,7 +10,7 @@ use cntryl_midge::{
 };
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LEASE: &str = "outage/midge_primary_lease.json";
 const SHUTDOWN: Duration = Duration::from_secs(20);
@@ -27,6 +27,7 @@ fn open(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> E
         .object_store_for_testing(Arc::new(store.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(5))
+        .storage_io_timeout(Duration::from_secs(2))
         .build()
         .expect("build simulated cloud options"),
     )
@@ -73,7 +74,15 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
                 let sequence = tx
                     .commit_with_sequence(WriteOptions::cloud_async())
                     .unwrap();
-                engine.wait_cloud_durable(sequence, SHUTDOWN)
+                // The writer keeps retrying while it can. Until it gives up, a
+                // wait reports that the commit is not durable yet.
+                let deadline = Instant::now() + Duration::from_mins(1);
+                loop {
+                    match engine.wait_cloud_durable(sequence, SHUTDOWN) {
+                        Ok(false) if Instant::now() < deadline => {}
+                        ended => break ended,
+                    }
+                }
             } else {
                 put(&engine, "during", WriteOptions::cloud_strict()).map(|()| true)
             };
@@ -86,9 +95,11 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
                 before,
                 "the CAS must have landed"
             );
+            // A wait may start after the writer has already stopped.
             assert!(
-                matches!(result, Err(MidgeError::OutcomeUnknown(_))),
-                "{result:?}"
+                matches!(result, Err(MidgeError::OutcomeUnknown(_)))
+                    || asynchronous && matches!(result, Err(MidgeError::Fenced(_))),
+                "asynchronous={asynchronous}: {result:?}"
             );
             assert!(matches!(later, Err(MidgeError::Fenced(_))), "{later:?}");
             drop(engine);

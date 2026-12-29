@@ -2093,7 +2093,13 @@ impl CompactionCoordinator {
         let refused_capture = pending.capture_exceeds_capacity(error);
         if refused_capture {
             Self::discard_selected_scratch(event_loop);
-        } else if !pending.move_sources.is_empty() {
+        } else if !pending.move_sources.is_empty()
+            && (!event_loop.state.manifest.is_selected()
+                || matches!(error, MidgeError::WriteConflict(_)))
+        {
+            // A selected publication that may have committed has already
+            // degraded the fence. A conflict means that the catalog changed
+            // under its only writer. Any other failure left it alone.
             event_loop.authority.compaction_fence.degrade();
         }
         let authoritative = pending.move_sources.is_empty()

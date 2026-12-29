@@ -481,8 +481,16 @@ fn should_recover_exact_original_identity_on_each_side_of_the_logical_move_edit(
         // Assert: neither failure can turn the reused live name into an orphan
         // or retired input. The selected ROOT determines the level on reopen.
         assert_eq!(current_level(&fixture, &name), level);
-        assert!(fixture.event_loop.authority.compaction_fence.is_degraded());
         assert_eq!(durable_level(&fixture, &name)?, level);
+        // Both outcomes are known, so compaction stays available.
+        assert!(!fixture.event_loop.authority.compaction_fence.is_degraded());
+        if level == 0 {
+            fixture
+                .event_loop
+                .launch_compaction(fixture.plan(&name, 0, 1))?;
+            fixture.drain();
+            assert_eq!(durable_level(&fixture, &name)?, 1);
+        }
         fixture.restart(&[(b"key", b"value")])?;
     }
     scenario.teardown();

@@ -571,6 +571,47 @@ fn should_return_retryable_create_when_drain_starts_strict_group() -> MidgeResul
 }
 
 #[test]
+fn should_start_a_due_flush_when_another_write_already_waits() -> MidgeResult<()> {
+    // Arrange: a flush becomes due while one strict group is held and the
+    // next write is queued behind it.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    event_loop.pipeline.inline_flush_worker = false;
+    let first = event_loop.routing.router.register(97_830, "flushed write");
+    event_loop.process_one(
+        write(97_830, &[b"flushed"], true),
+        &crossbeam::channel::never(),
+    );
+    applied_cut(&mut event_loop, &first);
+    let held = HeldSync::at("midge::wal::before_physical_sync");
+    event_loop.process_one(
+        write(97_831, &[b"held"], true),
+        &crossbeam::channel::never(),
+    );
+    wait_for_hold(&mut event_loop, &held);
+    event_loop.process_one(
+        write(97_832, &[b"waiting"], true),
+        &crossbeam::channel::never(),
+    );
+    assert!(event_loop.freeze_active_memtable(0)?.is_some());
+    assert!(!event_loop.actors.flush_actor.is_inflight());
+
+    // Act: settle the held group, and stop before the next write starts.
+    held.release.send(()).expect("release the held group");
+    let deadline = Instant::now() + RECEIPT_WATCHDOG;
+    while event_loop.routing.pending_msg.is_none() {
+        event_loop.progress_wal_pipeline();
+        assert!(Instant::now() < deadline, "the next write never got a turn");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Assert
+    assert!(event_loop.actors.flush_actor.is_inflight());
+    assert!(!event_loop.wal_group_in_flight());
+    Ok(())
+}
+
+#[test]
 fn should_drain_in_flight_group_before_rotate_given_pending_group() -> MidgeResult<()> {
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();

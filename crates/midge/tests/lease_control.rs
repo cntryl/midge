@@ -474,10 +474,11 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
     let replacement = Engine::prepare_replacement(opts, Duration::from_secs(10)).unwrap();
 
     // Act
-    assert!(replacement.promote(Duration::from_secs(10)).is_err());
+    let promoted = replacement.promote(Duration::from_secs(10)).map(drop);
+    assert!(promoted.is_err());
     assert!(
         back.epoch() >= 3,
-        "replacement died after acquiring the assignment"
+        "the replacement never acquired the assignment: {promoted:?}"
     );
     let restart = Process::new(back.device.clone(), &store, back.clock.fork());
     restart.clock.advance(PAST_EXPIRY);

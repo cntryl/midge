@@ -274,6 +274,11 @@ impl EventLoop {
         if self.wal_group_in_flight() {
             return;
         }
+        self.idle_wal_progress(drain_writes_from);
+    }
+
+    /// The steps that need every admitted WAL group to be settled.
+    pub(super) fn idle_wal_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.retry_cloud_local_wal_retirement();
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         self.wake_write_stall_waiters();

@@ -246,6 +246,21 @@ impl EventLoop {
         self.take_deferred_wal_message()
     }
 
+    /// Other requests may wait for the publication turn maintenance would take.
+    fn next_deferred_is_a_write(&self) -> bool {
+        self.pipeline
+            .wal_commits
+            .deferred
+            .front()
+            .is_some_and(|next| {
+                matches!(
+                    next.message,
+                    RuntimeMsg::ApplyTransaction { .. }
+                        | RuntimeMsg::ApplySpilledTransaction { .. }
+                )
+            })
+    }
+
     fn take_deferred_wal_message(&mut self) -> Option<RuntimeMsg> {
         let commits = &mut self.pipeline.wal_commits;
         let pending = commits.deferred.pop_front()?;
@@ -862,6 +877,15 @@ impl EventLoop {
             return;
         }
         self.pipeline.wal_commits.release_admitting();
+        if self.next_deferred_is_a_write() && self.has_actionable_work() {
+            // Under steady load the next group starts as soon as this write
+            // is restored. Due maintenance needs the WAL idle, so it goes
+            // first. It gets one bounded pass, then the write has its turn.
+            self.idle_wal_progress(None);
+            if self.wal_group_in_flight() || self.routing.pending_msg.is_some() {
+                return;
+            }
+        }
         self.routing.pending_msg = self.take_deferred_wal_message();
     }
 }
