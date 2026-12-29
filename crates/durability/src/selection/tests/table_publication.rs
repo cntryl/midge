@@ -111,6 +111,44 @@ fn should_share_one_rate_schedule_across_background_sst_writers() {
     assert!(charged >= written, "charged {charged} < written {written}");
 }
 
+#[test]
+fn should_charge_each_output_byte_once_when_a_value_spans_write_chunks() {
+    // Arrange: one value far larger than the file writer's chunk.
+    let directory = tempfile::tempdir().unwrap();
+    let journal = journal(&test_root(directory.path()));
+    let admitted = Arc::new(AtomicU64::new(0));
+    let limiter = Arc::new(BackgroundWriteLimiter::new(
+        1024 * 1024 * 1024,
+        Arc::new(AtomicBool::new(false)),
+        admitted.clone(),
+    ));
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)
+        .unwrap()
+        .with_write_limiter(Some(limiter));
+    let mut writer = factory
+        .create_for_compaction(ResourceBudget::new(32 * 1024 * 1024))
+        .unwrap();
+    writer
+        .add_sorted_with_meta(
+            b"key",
+            Some(&vec![b'v'; 1024 * 1024]),
+            1,
+            EntryType::Put,
+            None,
+        )
+        .unwrap();
+    let name = writer.output_name().unwrap();
+
+    // Act
+    writer.finish_to_path(Path::new(&name)).unwrap();
+
+    // Assert
+    let written = std::fs::metadata(directory.path().join(name))
+        .unwrap()
+        .len();
+    assert_eq!(admitted.load(Ordering::Relaxed), written);
+}
+
 /// Stage one output whose final name the arrangement may occupy first.
 #[cfg(unix)]
 fn publish_over(
