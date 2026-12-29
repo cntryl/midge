@@ -350,7 +350,7 @@ fn real_contender_is_denied(path: &Path) -> bool {
     let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(SETUP_BOUND);
     matches!(
         selected::store(path).acquire([8; 16], &deadline),
-        Err(crate::MidgeError::Busy(_))
+        Err(crate::MidgeError::LeaseHeld(_))
     )
 }
 

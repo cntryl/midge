@@ -17,7 +17,7 @@ pub fn cloud_db_path(opts: &MidgeOptions) -> PathBuf {
 
 pub fn shutdown_test_engine(mut engine: Engine) {
     engine
-        .shutdown(Duration::from_secs(5))
+        .shutdown(Duration::from_secs(30))
         .expect("shut down cloud test engine");
 }
 

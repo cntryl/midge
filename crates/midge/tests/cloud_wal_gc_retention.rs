@@ -424,9 +424,7 @@ fn proof_root(store: &cntryl_midge::__internal::simulation::SimulatedObjectStore
 
 #[test]
 fn should_keep_cloud_generations_when_disjoint_tables_promote_before_cold_restart() {
-    use cntryl_midge::__internal::simulation::{
-        Operation, Schedule, SimulatedClock, SimulatedObjectStore,
-    };
+    use cntryl_midge::__internal::simulation::{Schedule, SimulatedClock, SimulatedObjectStore};
     use std::collections::BTreeSet;
 
     // Arrange
@@ -467,16 +465,12 @@ fn should_keep_cloud_generations_when_disjoint_tables_promote_before_cold_restar
     // Assert
     assert_eq!(at_level(&reopened, 1), original);
     assert!(at_level(&reopened, 0).is_empty());
-    let mut checked = BTreeSet::new();
-    for (request, _) in &trace[start..] {
-        if let Some(name) = request.key.strip_prefix("deletion-proof/sst/") {
-            if name != "NAMESPACE" {
-                assert_eq!(request.operation, Operation::Head, "{request:?}");
-                checked.insert(name.to_owned());
-            }
-        }
-    }
-    assert_eq!(checked, original);
+    // A promotion changes only levels, so it needs nothing from the tables.
+    let touched: Vec<_> = trace[start..]
+        .iter()
+        .filter(|(request, _)| request.key.starts_with("deletion-proof/sst/"))
+        .collect();
+    assert!(touched.is_empty(), "{touched:?}");
     for key in [b"a", b"b", b"c"] {
         assert_value(&reopened, family.id(), key, Some(key));
     }

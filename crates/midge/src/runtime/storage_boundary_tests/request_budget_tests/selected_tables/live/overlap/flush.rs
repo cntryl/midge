@@ -133,7 +133,7 @@ fn verify_committed_table(
     let deadline = OperationDeadline::from_budget(TIMEOUT);
     assert!(matches!(
         store.acquire([8; 16], &deadline),
-        Err(MidgeError::Busy(_))
+        Err(MidgeError::LeaseHeld(_))
     ));
     clock.advance(Duration::from_secs(120));
     let writer = store.acquire([8; 16], &deadline)?;

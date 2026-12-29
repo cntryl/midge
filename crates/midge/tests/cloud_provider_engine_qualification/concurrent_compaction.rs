@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const DISK: u64 = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
-const HOLD: &str = "midge::compaction::after_remote_partition_evicted";
+const HOLD: &str = "midge::compaction::after_private_output_verified";
 
 #[test]
 fn should_publish_disjoint_sqrzl_rewrite_when_first_worker_is_held() {
@@ -126,8 +126,8 @@ fn should_backpressure_oversized_sqrzl_rewrite_when_staging_cannot_hold_both_cop
 
     // Assert
     assert!(
-        matches!(rejected, Err(MidgeError::ResourceLimit(ref reason))
-        if reason.contains("local compaction staging requires")),
+        matches!(rejected, Err(MidgeError::NoSpace(ref reason))
+        if reason.contains("cloud compaction requires disk capacity")),
         "{rejected:?}"
     );
     let after = constrained.metrics().get_storage_layout().unwrap();

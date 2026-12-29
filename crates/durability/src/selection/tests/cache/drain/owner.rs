@@ -301,7 +301,7 @@ fn should_never_release_a_cloud_writer_when_the_handoff_reply_is_unresolved() ->
 
     // Assert
     assert!(matches!(unresolved, Err(MidgeError::OutcomeUnknown(_))));
-    assert!(matches!(competing, Err(MidgeError::Busy(_))));
+    assert!(matches!(competing, Err(MidgeError::LeaseHeld(_))));
     assert_eq!(after.objects, before.objects);
     assert_eq!(landed, 1);
     assert_eq!(

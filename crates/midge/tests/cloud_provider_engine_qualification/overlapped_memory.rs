@@ -121,11 +121,14 @@ fn overlap(
 ) -> (usize, EngineMemorySnapshot) {
     std::thread::scope(|scope| {
         let compaction_hold =
-            HeldWorker::at("midge::compaction::after_remote_partition_evicted", "");
+            HeldWorker::at("midge::compaction::after_private_output_verified", "");
         let compaction = scope.spawn(|| engine.compact_all());
         compaction_hold.wait();
 
-        let flush_hold = HeldWorker::at("midge::sst::before_write_data_block", "midge-flush-");
+        let flush_hold = HeldWorker::at(
+            "midge::flush_worker::after_sst_finalization",
+            "midge-flush-",
+        );
         let flush_request = scope.spawn(|| engine.flush_cf(flush));
         flush_hold.wait();
 

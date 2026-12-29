@@ -118,7 +118,7 @@ fn should_replay_only_the_private_suffix_when_settling_a_prepared_cloud_flush() 
     };
     let prepared = store.read(&deadline)?;
     let busy = resume(12);
-    assert!(matches!(busy, Err(MidgeError::Busy(_))));
+    assert!(matches!(busy, Err(MidgeError::LeaseHeld(_))));
     assert_eq!(store.read(&deadline)?, prepared);
     clock.advance(EXPIRED);
     // Interrupt after the shared CAS but before the new private ROOT.

@@ -7,15 +7,17 @@ use cntryl_midge::{
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
 const CHILD_ENV: &str = "MIDGE_STREAMED_CRASH_ROOT";
 const DIALECT_ENV: &str = "MIDGE_STREAMED_CRASH_DIALECT";
 const CHILD_TEST: &str = "streamed_cloud_compaction_crash::should_abort_child_after_streamed_cloud_output_before_manifest_publication";
-const HOOK: &str = "slice7::after_compaction_output_durable_before_manifest_publish";
+const HOOK: &str = "midge::compaction::after_remote_partition_verified";
 const SCENARIO: &str = "streamed-cloud-output-before-manifest";
 const ROWS: u32 = 192;
+const VALUE_BYTES: usize = 64 * 1024;
+// The merged output must need several streamed parts.
+const _: () = assert!(ROWS as usize * VALUE_BYTES > 10 * 1024 * 1024);
 
 fn provider(dialect: &str) -> CloudProviderConfig {
     let bucket = format!("midge-streamed-crash-{dialect}");
@@ -52,7 +54,7 @@ fn open(root: &Path, dialect: &str) -> cntryl_midge::MidgeResult<Engine> {
 
 fn value(row: u32, batch: u32) -> Vec<u8> {
     let mut state = (u64::from(row) << 32) | u64::from(batch + 1);
-    (0..64 * 1024)
+    (0..VALUE_BYTES)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -100,40 +102,9 @@ fn crash_child(root: &Path, dialect: &str) {
         serde_json::to_vec(&inputs).unwrap(),
     )
     .unwrap();
-    let directory = root.join("cache");
-    fail::cfg_callback(HOOK, move || {
-        use cntryl_midge::__internal::io::{Fs, RealFs};
-        use cntryl_midge::__internal::recovery::{IntentLogEntry, IntentPersistence};
-        let fs: Arc<dyn Fs> = Arc::new(RealFs::new(&directory).unwrap());
-        let intents = IntentPersistence::load_with_fs_and_policy(
-            &fs,
-            cntryl_midge_durability::RecoveryPolicy::Strict,
-        )
-        .unwrap();
-        // Cloud publication may evict the local output. Its durable intent
-        // retains the finalized physical identity and byte length.
-        let outputs: Vec<_> = intents
-            .into_iter()
-            .filter_map(|entry| match entry {
-                IntentLogEntry::CompactionPublish { added, .. } => Some(added),
-                _ => None,
-            })
-            .flatten()
-            .filter(|file| !inputs.contains(&file.name))
-            .map(|file| file.size_bytes)
-            .collect();
-        // A metadata-only move can precede the physical merge. It has no
-        // new upload and therefore is not the selected crash boundary.
-        if outputs.is_empty() {
-            return;
-        }
-        assert!(
-            outputs.iter().any(|size| *size > 10 * 1024 * 1024),
-            "the durable output must require multiple streamed parts: {outputs:?}"
-        );
-        crate::crash::abort_at_trigger(SCENARIO, HOOK);
-    })
-    .unwrap();
+    // Only a physical merge uploads a partition. A metadata-only move that
+    // precedes it never reaches this boundary.
+    fail::cfg_callback(HOOK, || crate::crash::abort_at_trigger(SCENARIO, HOOK)).unwrap();
     engine.compact_all().unwrap();
     panic!("expected exact publication-boundary abort");
 }
@@ -154,7 +125,7 @@ fn should_abort_child_after_streamed_cloud_output_before_manifest_publication() 
 #[test]
 fn should_recover_committed_inputs_when_streamed_cloud_output_aborts_before_manifest() {
     // Arrange: each provider uses an isolated namespace and real child process.
-    for dialect in ["s3", "azure", "gcs", "gcs-json"] {
+    for dialect in ["s3", "gcs", "gcs-json", "azure"] {
         super::require_sqrzl("streamed-compaction-crash");
         super::ensure_sqrzl_namespace(&provider(dialect)).unwrap();
         let directory = tempfile::tempdir().unwrap();

@@ -456,12 +456,7 @@ impl EventLoop {
                 if self.pipeline.inline_flush_worker {
                     // Deterministic fixtures execute the same receipt protocol
                     // inline, rather than bypassing its transitions.
-                    while self.wal_group_in_flight() {
-                        self.progress_wal_pipeline();
-                        if self.wal_group_in_flight() {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                    }
+                    self.finish_inline_wal_group();
                 }
             }
             Err(error) => {
@@ -469,6 +464,18 @@ impl EventLoop {
             }
         }
         handled
+    }
+
+    /// Drive an inline fixture in the scheduler's order. A group can start a
+    /// seal, and only `progress_cloud_seal` completes one.
+    fn finish_inline_wal_group(&mut self) {
+        while self.wal_group_in_flight() {
+            self.progress_cloud_seal();
+            self.progress_wal_pipeline();
+            if self.wal_group_in_flight() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     pub(super) fn start_spilled_strict_pipeline(
@@ -564,12 +571,7 @@ impl EventLoop {
             reservation,
         });
         if self.pipeline.inline_flush_worker {
-            while self.wal_group_in_flight() {
-                self.progress_wal_pipeline();
-                if self.wal_group_in_flight() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            self.finish_inline_wal_group();
         }
     }
 

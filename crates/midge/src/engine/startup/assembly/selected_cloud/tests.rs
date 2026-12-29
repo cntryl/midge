@@ -194,7 +194,7 @@ fn should_leave_the_fresh_cache_empty_when_the_shared_grant_is_live() -> MidgeRe
     let refused = open(&contender, &store, host_cache(other.path()));
 
     // Assert
-    assert!(matches!(refused, Err(MidgeError::Busy(_))));
+    assert!(matches!(refused, Err(MidgeError::LeaseHeld(_))));
     assert!(fs::read_dir(other.path())?.next().is_none());
     assert_eq!(objects.image().objects, before.objects);
     assert!(engine.is_primary_lease_healthy());

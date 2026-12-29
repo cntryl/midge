@@ -408,6 +408,7 @@ impl Worker {
                     response,
                 } => {
                     let result = self.append(effect, prefix, &units);
+                    cntryl_midge_core::failpoints::fail_point!("midge::wal::before_append_receipt");
                     drop(units);
                     drop(charge);
                     let failed = result.is_err();
