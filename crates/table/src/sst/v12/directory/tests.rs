@@ -98,13 +98,80 @@ fn should_reject_a_shared_restart_when_the_search_scratch_holds_a_matching_prefi
     let mut records = directory.records.to_vec();
     records[directory.offset(RESTART_INTERVAL)] = 1;
     directory.records = records.into();
-    let mut scratch = vec![b'a', 15];
+    let pool = ResourceBudget::new(64 * 1024);
+    let memory = pool.clone().into();
+    directory.prepare_point_search(&memory, pool.limit());
+    let mut scratch = PointFenceScratch::new(&memory, directory.key_bound());
+    scratch.replace_tail(0, &[b'a', 15]).unwrap();
 
     // Act
-    let result = directory.seek(&[b'a', 16], u64::MAX, &mut scratch);
+    let result = directory.seek_point_for_lookup(&[b'a', 16], u64::MAX, &mut scratch);
 
     // Assert
+    assert_eq!(
+        pool.used(),
+        0,
+        "invalid decoded fences must not be retained"
+    );
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
+}
+
+#[test]
+fn should_seek_the_same_fences_when_the_decoded_index_can_be_retained() {
+    // Arrange
+    let fences = std::iter::once((vec![b'k', 0], 1))
+        .chain((1..=41).rev().map(|sequence| (vec![b'k', 2], sequence)))
+        .chain(std::iter::once((vec![b'k', 4], 1)))
+        .collect::<Vec<_>>();
+    let pool = ResourceBudget::new(64 * 1024);
+    let memory = pool.clone().into();
+    for depth in [0, 1] {
+        let mut directory = point_directory(depth, &fences);
+        let held = pool.reserve(pool.limit(), "concurrent scan").unwrap();
+        directory.prepare_point_search(&memory, pool.limit());
+        assert_eq!(directory.retained_len(), directory.decoded_len());
+        drop(held);
+        let mut checked = PointFenceScratch::new(&memory, directory.key_bound());
+        let fallback = directory
+            .seek_point_for_lookup(b"k\x02", 17, &mut checked)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.record.sequence, 17);
+        directory.prepare_point_search(&memory, pool.limit());
+
+        // Act and assert against the expected sorted fences.
+        for key in [b"k\x00", b"k\x01", b"k\x02", b"k\x03", b"k\x05"] {
+            for snapshot in [0, 1, 17, 41, u64::MAX] {
+                let expected = fences.iter().position(|(fence, sequence)| {
+                    fence.as_slice() > key.as_slice() || (fence == key && *sequence <= snapshot)
+                });
+                let found = directory
+                    .seek_point_for_lookup(key, snapshot, &mut checked)
+                    .unwrap();
+                assert_eq!(found.as_ref().map(|probe| probe.index), expected);
+                if let Some(found) = found {
+                    let index = found.index;
+                    assert_eq!(found.upper, fences[index].0);
+                    assert_eq!(found.record.sequence, fences[index].1);
+                    assert_eq!(found.record.child.ordinal as usize, index);
+                    if let Some((key, sequence)) = fences.get(index + 1) {
+                        let next = directory
+                            .next_point_for_lookup(index + 1, &mut checked)
+                            .unwrap();
+                        assert_eq!(next.upper, key);
+                        assert_eq!(next.record.sequence, *sequence);
+                    }
+                }
+            }
+        }
+        assert!(pool.used() > 0, "decoded fences did not get retained");
+        assert_eq!(
+            pool.used(),
+            directory.retained_len() - directory.decoded_len()
+        );
+        drop(directory);
+        assert_eq!(pool.used(), 0);
+    }
 }
 
 #[test]

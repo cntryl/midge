@@ -272,11 +272,18 @@ impl<'a> Reader<'a> {
         }
         // Do not hold the cache lock over I/O or memory admission. Both can
         // trigger eviction. The validated directory retains the page charge.
-        let root = self.read_root(handle, kind)?;
+        let mut root = self.read_root(handle, kind)?;
         // The block cache uses one third of the share. Limit the two roots
         // together to another third, leaving space for active reads.
-        if !root.cacheable || root.decoded_len() > self.memory.share().limit() / 6 {
+        let limit = self.memory.share().limit() / 6;
+        if !root.cacheable || root.decoded_len() > limit {
             return Ok(root);
+        }
+        let spare = limit - root.decoded_len();
+        if kind == Kind::PointIndex {
+            if let Some(root) = Arc::get_mut(&mut root) {
+                root.prepare_point_search(&self.memory, spare);
+            }
         }
         let mut roots = cache.roots.lock();
         Ok(Arc::clone(roots.slot(kind)?.get_or_insert(root)))
@@ -424,12 +431,14 @@ impl<'a> Reader<'a> {
         }
         // Directory pages have their own bounded parsed-view cache. Do not
         // also retain them in the generic block cache.
-        let directory = self.read_directory(child.handle, kind, Some(child.ordinal))?;
+        let mut directory = self.read_directory(child.handle, kind, Some(child.ordinal))?;
         if let Some(cache) = &self.cache {
-            cache
-                .directories
-                .lock()
-                .insert(key, Arc::clone(&directory), &self.memory);
+            cache.directories.lock().insert(
+                key,
+                &mut directory,
+                &self.memory,
+                kind == Kind::PointIndex,
+            );
         }
         Ok(directory)
     }
@@ -483,7 +492,7 @@ impl<'a> Reader<'a> {
                     .len()
                     .saturating_add(pages)
                     .saturating_add(directories),
-                |bytes, root| bytes.saturating_add(root.decoded_len()),
+                |bytes, root| bytes.saturating_add(root.retained_len()),
             )
     }
 
@@ -588,7 +597,7 @@ impl<'a> Reader<'a> {
     ) -> MidgeResult<bool> {
         *blocks += 1;
         let mut scratch = PointFenceScratch::new(&self.memory, dir.key_bound());
-        let Some(mut probe) = dir.seek_point(key, snapshot, &mut scratch)? else {
+        let Some(mut probe) = dir.seek_point_for_lookup(key, snapshot, &mut scratch)? else {
             return Ok(false);
         };
         loop {
@@ -631,7 +640,7 @@ impl<'a> Reader<'a> {
             if next == dir.count {
                 return Ok(false);
             }
-            probe = dir.next_probe(next, &mut scratch)?;
+            probe = dir.next_point_for_lookup(next, &mut scratch)?;
         }
     }
 

@@ -2,13 +2,18 @@
 //! fences and range summaries are independent, so a lookup can binary search
 //! without materializing a table-wide key arena.
 
-use super::{checked_end, invalid, size, BlockHandle, Buf, BufMut, Bytes, MidgeResult, Page};
+use super::{
+    checked_end, invalid, size, BlockHandle, Buf, BufMut, Bytes, MidgeResult, Page, ReadMemory,
+};
 use crate::sst::data_block::RESTART_INTERVAL;
 use crate::sst::encoding::{put_varint, take, take_varint};
+use std::cmp::Ordering;
 
 mod scratch;
+mod search;
 use scratch::FenceScratch;
 pub(super) use scratch::PointFenceScratch;
+use search::PointSearch;
 
 #[cfg(test)]
 mod tests;
@@ -138,6 +143,7 @@ pub(super) struct Directory {
     limit: u64,
     ordinal: u32,
     pub cacheable: bool,
+    point_search: Option<Box<PointSearch>>,
 }
 
 pub(super) struct PointRecord<'a> {
@@ -172,6 +178,14 @@ impl Directory {
         self.records.len()
     }
 
+    pub fn retained_len(&self) -> usize {
+        self.decoded_len() + self.point_search.as_deref().map_or(0, PointSearch::bytes)
+    }
+
+    pub fn prepare_point_search(&mut self, memory: &ReadMemory, allowance: usize) {
+        self.point_search = PointSearch::build(self, memory, allowance).map(Box::new);
+    }
+
     pub fn parse(page: &Page, limit: u64, points: bool) -> MidgeResult<Self> {
         let mut bytes = page.data();
         if bytes.len() < 16 {
@@ -203,6 +217,7 @@ impl Directory {
             limit,
             ordinal: page.ordinal,
             cacheable: page.cacheable,
+            point_search: None,
         };
         if dir.offset(0) != 0 || (0..count).any(|i| dir.offset(i) >= dir.offset(i + 1)) {
             return Err(invalid("directory offset order"));
@@ -282,26 +297,42 @@ impl Directory {
         Ok(fields)
     }
 
-    fn point_record(&self, mut fields: &[u8]) -> MidgeResult<PointRecord<'_>> {
+    fn point_record(&self, fields: &[u8]) -> MidgeResult<PointRecord<'_>> {
+        self.point_record_and_filter_offset(fields)
+            .map(|(record, _)| record)
+    }
+
+    fn point_record_and_filter_offset(
+        &self,
+        mut fields: &[u8],
+    ) -> MidgeResult<(PointRecord<'_>, usize)> {
         let sequence = fields.get_u64_le();
         let child = self.child(&mut fields)?;
-        let (bloom, continues) = if self.depth == 0 {
-            let mut offset = fields.get_u32_le() as usize;
+        let (bloom, filter_offset, continues) = if self.depth == 0 {
+            let filter_offset = fields.get_u32_le() as usize;
+            let mut offset = filter_offset;
             let length = fields.get_u32_le() as usize;
             let flags = fields.get_u8();
             if flags > 1 {
                 return Err(invalid("unknown boundary flags"));
             }
-            (take(&self.filters, &mut offset, length)?, flags != 0)
+            (
+                take(&self.filters, &mut offset, length)?,
+                filter_offset,
+                flags != 0,
+            )
         } else {
-            (&[][..], false)
+            (&[][..], 0, false)
         };
-        Ok(PointRecord {
-            sequence,
-            child,
-            bloom,
-            continues,
-        })
+        Ok((
+            PointRecord {
+                sequence,
+                child,
+                bloom,
+                continues,
+            },
+            filter_offset,
+        ))
     }
 
     pub fn point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
@@ -348,6 +379,29 @@ impl Directory {
             .map_or(self.count, |probe| probe.index))
     }
 
+    pub fn seek_point_for_lookup<'a>(
+        &'a self,
+        target: &[u8],
+        snapshot: u64,
+        scratch: &'a mut PointFenceScratch<'_>,
+    ) -> MidgeResult<Option<PointProbe<'a>>> {
+        if let Some(search) = &self.point_search {
+            return Ok(search.seek(&self.filters, target, snapshot));
+        }
+        self.seek_point(target, snapshot, scratch)
+    }
+
+    pub fn next_point_for_lookup<'a>(
+        &'a self,
+        index: usize,
+        scratch: &'a mut PointFenceScratch<'_>,
+    ) -> MidgeResult<PointProbe<'a>> {
+        if let Some(search) = &self.point_search {
+            return Ok(search.probe(&self.filters, index));
+        }
+        self.next_probe(index, scratch)
+    }
+
     /// Find the first (key ascending, sequence descending) fence at or
     /// beyond the target. Search independent fences in place, then decode
     /// at most one intervening interval. Only leaves need scratch.
@@ -357,11 +411,8 @@ impl Directory {
         snapshot: u64,
         scratch: &'a mut impl FenceScratch,
     ) -> MidgeResult<Option<PointProbe<'a>>> {
-        let before = |key: &[u8], sequence: u64| {
-            key.cmp(target)
-                .then_with(|| snapshot.cmp(&sequence))
-                .is_lt()
-        };
+        let before =
+            |key: &[u8], sequence: u64| compare_point(key, sequence, target, snapshot).is_lt();
         let stride = if self.depth == 0 { RESTART_INTERVAL } else { 1 };
         let (mut lo, mut hi) = (0, self.count.div_ceil(stride));
         let mut previous = None;
@@ -407,4 +458,8 @@ impl Directory {
             record,
         }))
     }
+}
+
+fn compare_point(key: &[u8], sequence: u64, target: &[u8], snapshot: u64) -> Ordering {
+    key.cmp(target).then_with(|| snapshot.cmp(&sequence))
 }

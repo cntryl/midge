@@ -44,15 +44,31 @@ impl DirectoryCache {
             .map(|entry| Arc::clone(&entry.directory))
     }
 
-    pub fn insert(&mut self, key: CacheKey, directory: Arc<Directory>, memory: &ReadMemory) {
-        let bytes = directory.decoded_len();
+    pub fn insert(
+        &mut self,
+        key: CacheKey,
+        directory: &mut Arc<Directory>,
+        memory: &ReadMemory,
+        points: bool,
+    ) {
+        let decoded = directory.decoded_len();
         if !directory.cacheable
-            || bytes > self.page_capacity
+            || decoded > self.page_capacity
             || self.entries.contains_key(&key)
             || !self.admit(memory)
         {
             return;
         }
+        if points {
+            if let Some(directory) = Arc::get_mut(directory) {
+                let spare = self
+                    .page_capacity
+                    .saturating_sub(self.bytes)
+                    .saturating_sub(decoded);
+                directory.prepare_point_search(memory, spare);
+            }
+        }
+        let bytes = directory.retained_len();
         while self.entries.len() >= self.entry_capacity
             || self.bytes.saturating_add(bytes) > self.page_capacity
         {
@@ -65,7 +81,13 @@ impl DirectoryCache {
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.order.push_back(key);
-        self.entries.insert(key, Entry { directory, bytes });
+        self.entries.insert(
+            key,
+            Entry {
+                directory: Arc::clone(directory),
+                bytes,
+            },
+        );
     }
 
     pub fn retained_bytes(&self) -> usize {
