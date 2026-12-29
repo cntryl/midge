@@ -100,8 +100,7 @@ fn interrupted_flush(
 }
 
 #[test]
-fn should_settle_a_prepared_cloud_flush_and_replay_only_the_later_private_suffix() -> MidgeResult<()>
-{
+fn should_replay_only_the_private_suffix_when_settling_a_prepared_cloud_flush() -> MidgeResult<()> {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let device = CrashDevice::new();
@@ -201,6 +200,8 @@ fn should_retain_both_selections_when_a_prepared_cloud_output_loses_its_proof() 
 
         // Act
         let refused = store.resume_cache(Arc::new(device.fs()), [12; 16], &memory, &deadline);
+        let fresh = CrashDevice::new();
+        let lost = store.start_fresh_cache(Arc::new(fresh.fs()), [13; 16], &memory, &deadline);
 
         // Assert
         assert!(
@@ -209,6 +210,8 @@ fn should_retain_both_selections_when_a_prepared_cloud_output_loses_its_proof() 
             refused.err()
         );
         assert_eq!(fixture.object(CloudObjectLayout::LEASE_OBJECT_KEY), control);
+        assert!(matches!(lost, Err(MidgeError::Corruption(_))));
+        assert!(fresh.files().is_empty());
         assert_eq!(device.files(), before);
         assert_eq!(memory.used(), 0);
     }
@@ -228,10 +231,12 @@ fn should_settle_only_shared_history_when_restarting_with_a_fresh_cache() -> Mid
     let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
 
     // Act
-    let mut writer = store.acquire([12; 16], &deadline)?;
-    writer.reserve([13; 16], 1024, 1024, &deadline)?;
-    let cache = writer.start_cache(Arc::new(fresh.fs()), [14; 16])?;
-    let replay = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
+    let (writer, cache, replay) = store.start_fresh_cache(
+        Arc::new(fresh.fs()),
+        [12; 16],
+        memory.recovery_memtables(),
+        &deadline,
+    )?;
     let selected = writer.read_selection()?;
 
     // Assert

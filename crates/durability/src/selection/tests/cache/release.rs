@@ -25,6 +25,186 @@ fn release_cache(
 }
 
 #[test]
+fn should_continue_above_the_shared_wal_reservation_when_opening_a_fresh_cache() -> MidgeResult<()>
+{
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let old = CrashDevice::new();
+    let (previous, _) = release_cache(&store, &old, &memory, &deadline);
+    let reopened = control(&cloud, &clock);
+    let device = CrashDevice::new();
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let before = cloud.image();
+    let limited =
+        reopened.start_fresh_cache(fs.clone(), [9; 16], &ResourceBudget::new(1), &deadline);
+    assert!(matches!(limited, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(cloud.image().objects, before.objects);
+    assert!(device.files().is_empty());
+    cloud.set_schedule(control_fault(Fate::FailAfter(Failure::Timeout)));
+
+    // Act
+    let (mut writer, cache, recovered) =
+        reopened.start_fresh_cache(fs.clone(), [10; 16], &memory, &deadline)?;
+    cloud.set_schedule(Schedule::Eager);
+    writer.check_cache_binding(&cache, &fs)?;
+    let worker = cache.into_writer(memory.clone())?;
+    let prefix = worker.selected_prefix().unwrap();
+    append_one(worker.as_ref(), prefix.through + 1);
+    writer.drain_cache(&memory, &deadline)?;
+    drop(worker);
+    writer.release(&deadline)?;
+    let mut rows = vec![];
+    reopened.replay(&deadline, |_, row| {
+        rows.push(row.seq);
+        Ok(())
+    })?;
+
+    // Assert
+    assert_eq!(recovered.root.generation, previous.generation + 1);
+    assert_eq!(recovered.root.epoch, previous.epoch + 1);
+    assert_eq!(recovered.root.wal, previous.wal);
+    assert_eq!(recovered.through, 3);
+    assert!(recovered.memtables[&0].contains_key_sequence(b"key", 2));
+    assert_eq!(prefix.through, previous.sequence_limit);
+    assert!(prefix.segment_id > previous.segment_limit);
+    assert_eq!(rows, [2, previous.sequence_limit + 2]);
+    drop(recovered);
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_refuse_nonempty_caches_or_live_grants_before_fresh_takeover() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let device = CrashDevice::new();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let mut cache = writer.start_cache(Arc::new(device.fs()), [8; 16])?;
+    let fresh = CrashDevice::new();
+    let before = cloud.image();
+    let foreign = CrashDevice::new();
+    Namespace::new([99; 16], [7; 16], Roles::CACHE)?.claim_local(&foreign.fs())?;
+
+    // Act
+    let denied = store.start_fresh_cache(Arc::new(fresh.fs()), [9; 16], &memory, &deadline);
+    assert!(matches!(denied, Err(MidgeError::Busy(_))));
+    assert!(fresh.files().is_empty());
+    cache.append(batch(1, 1), [Ok([row(2)])])?;
+    cache.sync_group([10; 16])?;
+    drop((cache, writer));
+    clock.advance(std::time::Duration::from_secs(34));
+    let mut mixed = device.files();
+    mixed.insert("FORMAT".into(), b"midge-format-version=10\n".to_vec());
+    for image in [
+        device.files(),
+        mixed,
+        foreign.files(),
+        [("residue".into(), vec![1])].into(),
+    ] {
+        let occupied = CrashDevice::with_files(&image);
+        let refused =
+            store.start_fresh_cache(Arc::new(occupied.fs()), [11; 16], &memory, &deadline);
+
+        // Assert
+        assert!(matches!(refused, Err(MidgeError::CompatibilityError(_))));
+        assert_eq!(occupied.files(), image);
+    }
+    assert_eq!(cloud.image().objects, before.objects);
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_keep_the_winning_cache_when_an_earlier_fresh_claim_lands_late() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (previous, _) = release_cache(&store, &CrashDevice::new(), &memory, &deadline);
+    let loser = CrashDevice::new();
+    let winner = CrashDevice::new();
+    cloud.set_schedule(control_fault(Fate::Late));
+
+    // Act
+    let pending = store.start_fresh_cache(Arc::new(loser.fs()), [9; 16], &memory, &deadline);
+    cloud.set_schedule(Schedule::Eager);
+    let partial = loser.files();
+    let (writer, cache, replay) =
+        store.start_fresh_cache(Arc::new(winner.fs()), [10; 16], &memory, &deadline)?;
+    let delayed = cloud.land_late_effects();
+    let retry = store.start_fresh_cache(Arc::new(loser.fs()), [11; 16], &memory, &deadline);
+    let selected = store.read(&deadline)?;
+
+    // Assert
+    assert!(matches!(pending, Err(MidgeError::OutcomeUnknown(_))));
+    assert_eq!(delayed, 1);
+    assert_eq!(selected.owner, [10; 16]);
+    assert_eq!(selected.epoch, previous.epoch + 1);
+    assert_eq!(selected, replay.root);
+    assert_eq!(
+        cache.selected()?.remote_ancestor,
+        Some(selected.identity()?)
+    );
+    assert!(replay.memtables[&0].contains_key_sequence(b"key", 2));
+    assert!(matches!(retry, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(loser.files(), partial);
+    drop((writer, cache, replay));
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_keep_the_shared_cut_when_fresh_cache_root_installation_fails() -> MidgeResult<()> {
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::unbounded();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (previous, _) = release_cache(&store, &CrashDevice::new(), &memory, &deadline);
+    let interrupted = CrashDevice::new();
+    let fault = interrupted.inject(Fault {
+        op: FaultOp::Rename,
+        path: "ROOT.tmp".into(),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let failed = store.start_fresh_cache(Arc::new(interrupted.fs()), [9; 16], &memory, &deadline);
+    assert!(failed.is_err() && interrupted.fired(fault));
+    interrupted.power_loss_with(|_| 0);
+    let claimed = store.read(&deadline)?;
+    clock.advance(std::time::Duration::from_secs(34));
+    let partial = interrupted.files();
+    let retry = store.start_fresh_cache(Arc::new(interrupted.fs()), [10; 16], &memory, &deadline);
+    let fresh = CrashDevice::new();
+    let (_, _, replay) =
+        store.start_fresh_cache(Arc::new(fresh.fs()), [11; 16], &memory, &deadline)?;
+
+    // Assert
+    assert_eq!(claimed.owner, [9; 16]);
+    assert!(matches!(retry, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(interrupted.files(), partial);
+    assert_eq!(replay.root.epoch, claimed.epoch + 1);
+    assert_eq!(replay.root.wal, previous.wal);
+    assert_eq!(replay.through, 3);
+    assert!(replay.memtables[&0].contains_key_sequence(b"key", 2));
+    Ok(())
+}
+
+#[test]
 fn should_resume_the_same_drained_cache_immediately_after_release() {
     // Arrange
     let cloud = SimulatedObjectStore::eager();

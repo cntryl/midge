@@ -1,20 +1,20 @@
-//! A private suffix is sealed at its last selected byte. Stage the entire
-//! chain first, then select it and a fresh reservation in one control CAS.
-//! Until private ROOT is durable, the control identifies the old cut so
-//! another restart can finish the transition without publishing it twice.
-use super::super::{Control, ObjectMetadata, Snapshot, StoragePrecondition};
+//! Recover selected cloud history and reserve fresh IDs in one control CAS.
+//! A surviving cache must also prove its ancestry and complete private suffix.
+//! Only that path can bridge an interrupted replacement of its old ROOT.
+use super::super::{Control, Snapshot, StoragePrecondition};
 use super::{
     history, invalid, local, validate_claim, BlockingCloud, CacheJournal, Catalog, ControlStore,
     Fs, FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace, OperationDeadline, Root,
     Selected, Writer,
 };
 use crate::lease::{LeaderRecord, LeaderStore, LeaseClock, LeaseError};
-use crate::selection::{recovery::materialize, RecoveredWal};
+use crate::selection::{namespace::Roles, recovery::materialize, RecoveredWal};
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
+use cntryl_midge_core::io::{FsError, FsPath};
 use std::sync::Arc;
 
 struct Takeover<'a> {
@@ -23,28 +23,49 @@ struct Takeover<'a> {
     cache: &'a Root,
     lease: Arc<FsLeaderStore>,
     previous_lease: LeaderRecord,
-    deadline: &'a OperationDeadline,
 }
 
-impl Takeover<'_> {
+impl<'a> Takeover<'a> {
+    fn verify(
+        fs: Arc<dyn Fs>,
+        namespace: Namespace,
+        cache: &'a Root,
+        snapshot: &Snapshot,
+        io: &BlockingCloud<'_>,
+    ) -> MidgeResult<Self> {
+        let lease = Arc::new(FsLeaderStore::with_timeout(
+            fs.clone(),
+            LeaseClock::default(),
+            DEFAULT_STORAGE_IO_TIMEOUT,
+        ));
+        let previous_lease = lease
+            .read_current()
+            .map_err(MidgeError::from)?
+            .ok_or_else(|| MidgeError::Fenced("missing private cache lease".into()))?;
+        validate_claim(io, cache, &snapshot.root, Some(&previous_lease))?;
+        Catalog::read(fs.as_ref(), cache)?;
+        crate::selection::history::cache_suffix(
+            fs.as_ref(),
+            cache,
+            snapshot.tip,
+            &snapshot.catalog,
+            |txn, _| snapshot.catalog.admit_append(txn),
+        )?;
+        Ok(Self {
+            fs,
+            namespace,
+            cache,
+            lease,
+            previous_lease,
+        })
+    }
+
     fn claim(
         &self,
-        store: &ControlStore,
-        old: &Control,
-        version: ObjectMetadata,
-        snapshot: Snapshot,
+        owner: Identity,
+        previous_epoch: u64,
+        publish: impl FnOnce() -> MidgeResult<Writer>,
     ) -> MidgeResult<Writer> {
-        let io = BlockingCloud::new(&store.cloud, self.deadline);
-        let owner = snapshot.root.owner;
-        let epoch = snapshot.root.epoch;
-        let proposal = Control {
-            selected: Selected::stage(&io, &snapshot.root)?,
-            owner,
-            epoch,
-            expires: store.expiration()?,
-            recovering_cache: Some(self.cache.identity()?),
-            ..old.successor()?
-        };
         let mut outcome = None;
         // Exclude a delayed local writer from the last comparison through
         // local acquisition. A losing CAS must not change the local lease.
@@ -53,7 +74,7 @@ impl Takeover<'_> {
             |current| {
                 let matches = Namespace::read_local(self.fs.as_ref())
                     .and_then(|namespace| {
-                        let root = local::read(self.fs.as_ref(), store.database)?;
+                        let root = local::read(self.fs.as_ref(), self.cache.database)?;
                         Ok(namespace == Some(self.namespace) && root == *self.cache)
                     })
                     .map_err(|e| LeaseError::Indeterminate(e.to_string()))?;
@@ -62,12 +83,7 @@ impl Takeover<'_> {
                         "private cache changed".into(),
                     ));
                 }
-                let installed = store.install(
-                    proposal,
-                    snapshot,
-                    &StoragePrecondition::IfMatch(version),
-                    self.deadline,
-                );
+                let installed = publish();
                 let confirmed = installed.is_ok();
                 outcome = Some(installed);
                 if !confirmed {
@@ -78,14 +94,15 @@ impl Takeover<'_> {
                 Ok(())
             },
             |_| Ok(()),
-            old.epoch,
+            previous_epoch,
         );
         let writer = outcome.transpose()?;
         let granted = grant.map_err(|e| e.into_writer_effect_error("private cache takeover"))?;
-        if granted.epoch != epoch {
+        let writer = writer.ok_or_else(|| invalid("missing cloud grant"))?;
+        if granted.epoch != writer.current.epoch {
             return Err(MidgeError::Fenced("mismatched private cache grant".into()));
         }
-        writer.ok_or_else(|| invalid("missing cloud grant"))
+        Ok(writer)
     }
 }
 
@@ -127,6 +144,31 @@ impl ControlStore {
         Ok(Some(charge))
     }
 
+    /// Start from shared history alone after cache loss or a clean release.
+    /// Unpublished private writes on a different cache cannot be recovered.
+    ///
+    /// # Errors
+    /// Requires an empty cache, a verified control selection, and a released
+    /// or expired grant. A failed claim can leave an incomplete namespace.
+    pub fn start_fresh_cache(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
+        if !fs
+            .list_dir(&FsPath::new("."))
+            .map_err(FsError::into_midge)?
+            .is_empty()
+        {
+            return Err(MidgeError::CompatibilityError(
+                "fresh cloud recovery requires an empty cache".into(),
+            ));
+        }
+        self.open_cache(fs, owner, memory, deadline, None)
+    }
+
     /// Resume a drained cache after clean release, or a selected private
     /// suffix after lease expiry and skew. Recovery uploads each uncovered WAL prefix
     /// before the replacement writer can accept new work. Retain all files
@@ -142,37 +184,37 @@ impl ControlStore {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
-        if owner == [0; 16] {
-            return Err(MidgeError::InvalidArgument("empty writer identity".into()));
-        }
         let namespace = Namespace::read_local(fs.as_ref())?
             .filter(|ns| ns.matches_local(self.database, true))
             .ok_or_else(|| invalid("foreign private cache"))?;
         let cache = local::read(fs.as_ref(), self.database)?;
+        self.open_cache(fs, owner, memory, deadline, Some((namespace, &cache)))
+    }
+
+    fn open_cache(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+        existing: Option<(Namespace, &Root)>,
+    ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
+        if owner == [0; 16] {
+            return Err(MidgeError::InvalidArgument("empty writer identity".into()));
+        }
         let (old, version, mut snapshot) = self.recover(deadline)?;
-        old.check_cache(&cache, &snapshot)?;
+        if let Some((_, cache)) = existing {
+            old.check_cache(cache, &snapshot)?;
+        }
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
             return Err(MidgeError::Busy("control lease is still live".into()));
         }
         let io = BlockingCloud::new(&self.cloud, deadline);
-        let lease = Arc::new(FsLeaderStore::with_timeout(
-            fs.clone(),
-            LeaseClock::default(),
-            DEFAULT_STORAGE_IO_TIMEOUT,
-        ));
-        let previous_lease = lease
-            .read_current()
-            .map_err(MidgeError::from)?
-            .ok_or_else(|| MidgeError::Fenced("missing private cache lease".into()))?;
-        validate_claim(&io, &cache, &snapshot.root, Some(&previous_lease))?;
-        Catalog::read(fs.as_ref(), &cache)?;
-        crate::selection::history::cache_suffix(
-            fs.as_ref(),
-            &cache,
-            snapshot.tip,
-            &snapshot.catalog,
-            |txn, _| snapshot.catalog.admit_append(txn),
-        )?;
+        let takeover = existing
+            .map(|(namespace, cache)| {
+                Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io)
+            })
+            .transpose()?;
 
         let previous = snapshot.root.clone();
         snapshot.root.owner = owner;
@@ -187,7 +229,9 @@ impl ControlStore {
         snapshot.root.predecessor = previous.identity()?;
         snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
         snapshot.root.extend(RESERVATION_BLOCK, 1024)?;
-        self.stage_suffix(fs.as_ref(), &cache, &mut snapshot, memory, deadline)?;
+        if let Some(prior) = &takeover {
+            self.stage_suffix(fs.as_ref(), prior.cache, &mut snapshot, memory, deadline)?;
+        }
         // Check private writes against the prepared cuts above. Materialize
         // only rows still uncovered by the proposed final family frontiers.
         let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
@@ -200,25 +244,46 @@ impl ControlStore {
             Ok(snapshot.root.clone())
         })?;
 
-        let takeover = Takeover {
-            fs: fs.clone(),
-            namespace,
-            cache: &cache,
-            lease,
-            previous_lease,
-            deadline,
+        let proposal = Control {
+            selected: Selected::stage(&io, &snapshot.root)?,
+            owner,
+            epoch: snapshot.root.epoch,
+            expires: self.expiration()?,
+            handoff: None,
+            recovering_cache: existing.map(|(_, cache)| cache.identity()).transpose()?,
+            ..old.successor()?
         };
-        let mut writer = takeover.claim(self, &old, version, snapshot)?;
+        let publish = || {
+            self.install(
+                proposal,
+                snapshot,
+                &StoragePrecondition::IfMatch(version),
+                deadline,
+            )
+        };
+        let attempt = *uuid::Uuid::new_v4().as_bytes();
+        let mut writer = if let Some(prior) = &takeover {
+            prior.claim(owner, old.epoch, publish)?
+        } else {
+            // Recheck emptiness and exclude another creator before changing
+            // cloud ownership. Only this attempt may finish the local claim.
+            Namespace::new(self.database, attempt, Roles::CACHE)?.claim_local(fs.as_ref())?;
+            publish()?
+        };
         drop(staging);
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;
+        let local_fs = fs.clone();
         let journal = writer.bind_cache(
             fs,
-            *uuid::Uuid::new_v4().as_bytes(),
-            Some((&cache, takeover.lease)),
+            attempt,
+            takeover.map(|prior| (prior.cache, prior.lease)),
         )?;
-        // Clear the transition proof before issuing a new acknowledgement.
-        writer.renew(deadline)?;
+        if existing.is_some() {
+            // Clear the transition proof before issuing a new acknowledgement.
+            writer.renew(deadline)?;
+        }
+        writer.check_cache_binding(&journal, &local_fs)?;
         Ok((writer, journal, recovered))
     }
 }
