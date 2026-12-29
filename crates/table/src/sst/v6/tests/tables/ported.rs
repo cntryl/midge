@@ -89,6 +89,39 @@ fn should_reject_nearly_all_absent_keys_when_data_block_blooms_are_checked() {
 }
 
 #[test]
+fn should_charge_retained_bloom_bytes_when_streaming_construction_finishes_blocks() {
+    // Arrange
+    const KEYS: u64 = 20_000;
+    let budget = ResourceBudget::new(1 << 30);
+    let builder = Builder {
+        table: [1; 16],
+        family: 4,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let mut sink = Vec::new();
+    let mut stream = builder.stream(&mut sink, &budget).unwrap();
+
+    // Act
+    for index in 0..KEYS {
+        stream
+            .push(tiny(present_key(index), index + 1, b"v"))
+            .unwrap();
+    }
+    let per_key = budget.used() / usize::try_from(KEYS).unwrap();
+    let mid_stream = budget.used();
+    stream.finish(&[]).unwrap();
+
+    // Assert: every finished page's retained fence and filter stays small.
+    assert!(mid_stream > 0);
+    assert!(
+        per_key <= 8,
+        "construction charges {per_key} bytes per key before finish"
+    );
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn should_load_only_the_point_partitions_touched_by_lookups() {
     // Arrange
     let object = metadata_table();
@@ -169,6 +202,40 @@ fn should_not_cache_an_index_when_its_lease_borrows_engine_memory() {
     assert_eq!(reader.resident_bytes(), resident);
     drop((reader, held));
     assert_eq!(root.used(), 0);
+}
+
+#[test]
+fn should_charge_retained_metadata_near_its_footprint_after_index_load() {
+    // Arrange
+    let object = metadata_table();
+    let budget = ResourceBudget::new(16 * 1024 * 1024);
+    let reader = open_with(&object, budget.clone().into()).unwrap();
+
+    // Act
+    for index in (0..50_000).step_by(1_000) {
+        assert_eq!(
+            reader.get(&metadata_key(index), u64::MAX, 0).unwrap(),
+            metadata_value(index)
+        );
+    }
+    let footprint = reader.resident_bytes();
+    let charged = budget.used();
+    drop(reader);
+
+    // Assert: never under-charged, and within a quarter plus fixed overhead.
+    assert!(
+        footprint > 80 * 1024,
+        "resident metadata is {footprint} bytes"
+    );
+    assert!(
+        charged >= footprint,
+        "charged {charged} < footprint {footprint}"
+    );
+    assert!(
+        charged <= footprint + footprint / 4 + 8192,
+        "charged {charged} for a {footprint}-byte footprint"
+    );
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
