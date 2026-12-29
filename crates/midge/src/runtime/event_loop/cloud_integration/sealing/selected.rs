@@ -59,10 +59,15 @@ impl EventLoop {
         &mut self,
         ticket: &crate::runtime::wal_transition::WalSealTicket,
     ) -> MidgeResult<CloudSealStage> {
+        let commits = self
+            .actors
+            .cloud_coordinator
+            .cloud_wal
+            .commit_links(ticket.segment_id());
         match self
             .actors
             .wal_actor
-            .submit_selected_seal(&mut self.state, ticket)
+            .submit_selected_seal(&mut self.state, ticket, commits)
         {
             Ok(reply) => Ok(CloudSealStage::Selected(reply)),
             Err(MidgeError::Busy(_)) => Ok(CloudSealStage::AwaitingControl),
@@ -214,6 +219,10 @@ impl EventLoop {
         self.pipeline
             .wal_transition
             .note_acknowledged(sealed.segment_id)?;
+        self.actors
+            .cloud_coordinator
+            .cloud_wal
+            .release_commit_links(sealed.segment_id);
         self.commit_contiguous_cloud_ack(&[sealed], sealed);
         self.pipeline.wal_transition.ensure_ready()
     }

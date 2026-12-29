@@ -10,6 +10,7 @@ use super::{
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::io::Fs;
+use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -23,6 +24,7 @@ mod compaction;
 mod family;
 mod flush;
 mod tables;
+mod tracing;
 pub use checkpoint::CloudCheckpoint;
 pub use compaction::{CloudCompaction, CloudCompactionHandle, CompactionPartitions};
 pub use family::{FamilyChange, FamilyEdit};
@@ -36,7 +38,7 @@ pub struct PrivateSeal {
 }
 
 enum Command {
-    Seal(Sender<MidgeResult<PrivateSeal>>),
+    Seal(Option<Arc<CommitLinks>>, Sender<MidgeResult<PrivateSeal>>),
     Inspect(
         Box<CloudCheckpoint>,
         ResourceBudget,
@@ -140,10 +142,27 @@ impl CacheOwner {
         self.mailbox.as_ref().ok_or_else(stopped)?.check(fs, epoch)
     }
 
+    /// Seal the open segment. Every upload attempt of that segment links to
+    /// `commits`, the traced commits it holds.
+    ///
     /// # Errors
     /// Refuses a closed owner or a full control queue before admission.
-    pub fn seal(&self) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
-        self.submit(Command::Seal)
+    pub fn seal(
+        &self,
+        commits: Option<Arc<CommitLinks>>,
+    ) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
+        self.submit(|reply| Command::Seal(commits, reply))
+    }
+
+    /// Where uploads of the control, WAL and table stores are counted.
+    #[must_use]
+    pub fn upload_counters(&self) -> Vec<CounterSink> {
+        self.mailbox.as_ref().map_or_else(Vec::new, |owner| {
+            let stores = &owner.stores;
+            [&stores.control, &stores.wal, &stores.sst]
+                .map(|store| store.direct_upload_counters().clone())
+                .into()
+        })
     }
 
     /// Bind a read-only inspection to the active provider and private cache.
@@ -359,12 +378,13 @@ impl Writer {
         });
         let (uploads, work) = bounded::<Body>(1);
         let gate = cntryl_midge_core::failpoints::worker_gate();
+        let counters = self.store.stores.wal.direct_upload_counters().clone();
         let body = thread::Builder::new()
             .name("midge-cache-upload".into())
             .spawn(move || {
                 gate.run(|| {
                     for job in work {
-                        let result = job.upload.stage(&memory, &job.deadline);
+                        let result = job.stage(&memory, &counters);
                         let _ = job.reply.send(result);
                     }
                 });
@@ -395,6 +415,7 @@ impl Writer {
 struct Body {
     upload: CacheUpload,
     deadline: OperationDeadline,
+    commits: Option<Arc<CommitLinks>>,
     reply: Sender<MidgeResult<StagedCacheWal>>,
 }
 
@@ -402,6 +423,8 @@ struct Body {
 /// Only the matching positive control receipt may complete its publication.
 struct PendingCut {
     cut: super::CacheCut,
+    // Telemetry only. Kept with the cut so a retry links to the same commits.
+    commits: Option<Arc<CommitLinks>>,
     completed: Sender<MidgeResult<CacheBarrier>>,
     failures: u32,
     due: Instant,
@@ -416,7 +439,7 @@ impl Command {
             work @ (Self::Flush(..) | Self::Compact(..) | Self::Reserve { .. }) => {
                 return Some(work)
             }
-            Self::Seal(reply) => {
+            Self::Seal(_, reply) => {
                 let _ = reply.send(Err(busy));
             }
             Self::Inspect(_, _, reply) => {
@@ -475,7 +498,9 @@ impl Coordinator {
                 request
             };
             match request {
-                Command::Seal(reply) => pending = self.seal(&reply, &deadline),
+                Command::Seal(commits, reply) => {
+                    pending = self.seal(commits, &reply, &deadline);
+                }
                 Command::Inspect(checkpoint, memory, reply) => {
                     let deadline = deadline.earlier(checkpoint.deadline);
                     let _ = reply.send(self.writer.capture_inspection(
@@ -544,6 +569,7 @@ impl Coordinator {
 
     fn seal(
         &mut self,
+        commits: Option<Arc<CommitLinks>>,
         reply: &Sender<MidgeResult<PrivateSeal>>,
         deadline: &OperationDeadline,
     ) -> Option<PendingCut> {
@@ -563,6 +589,7 @@ impl Coordinator {
         self.attempt(
             PendingCut {
                 cut,
+                commits,
                 completed,
                 failures: 0,
                 due: Instant::now(),
@@ -580,11 +607,18 @@ impl Coordinator {
         let result = self
             .writer
             .drive_publication(&pending.cut, deadline, |writer, upload| {
+                // The cut can also owe older segments, recovered from a
+                // previous process. No traced commit is in those.
+                let commits = pending
+                    .commits
+                    .clone()
+                    .filter(|_| pending.cut.sealed_segment() == Some(upload.segment()));
                 let (reply, receipt) = bounded(1);
                 self.uploads
                     .send(Body {
                         upload,
                         deadline: *deadline,
+                        commits,
                         reply,
                     })
                     .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;

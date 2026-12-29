@@ -16,7 +16,7 @@ fn drained_owner(store: &ControlStore, deadline: OperationDeadline) -> MidgeResu
     let worker = cache.into_writer(memory.clone())?;
     let owner = writer.into_cache_owner(memory, TIMEOUT)?;
     append_one(worker.as_ref(), 1);
-    let sealed = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let sealed = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let published = sealed.publication.recv_timeout(TIMEOUT).unwrap()?;
     assert_eq!(published.next, sealed.next);
     let checkpoint = CloudCheckpoint {
@@ -328,12 +328,12 @@ fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> Mid
     append_one(worker.as_ref(), 1);
 
     // Act
-    let first = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let first = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let denied = first.publication.recv_timeout(TIMEOUT).unwrap();
     let after_refusal = store.read(&deadline)?;
     append_one(worker.as_ref(), 4);
     drop(held);
-    let second = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let second = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let committed = second.publication.recv_timeout(TIMEOUT).unwrap()?;
     drop(worker);
     owner.release(&deadline)?;
@@ -370,7 +370,7 @@ fn should_complete_an_admitted_seal_when_its_waiter_disconnects() -> MidgeResult
     append_one(worker.as_ref(), 1);
 
     // Act
-    let cut = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let cut = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let first = cut.next;
     drop(cut);
     // Reservation is ordered behind publication but cannot publish a segment.
@@ -383,7 +383,7 @@ fn should_complete_an_admitted_seal_when_its_waiter_disconnects() -> MidgeResult
         rows.push(row.seq);
         Ok(())
     })?;
-    let idle = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let idle = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let barrier = idle.publication.recv_timeout(TIMEOUT).unwrap()?;
     drop(worker);
     owner.release(&deadline)?;

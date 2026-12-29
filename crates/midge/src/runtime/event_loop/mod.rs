@@ -257,6 +257,11 @@ impl EventLoop {
         if let Some(metadata) = &config.cloud_metadata_storage {
             state.diagnostics.attach(metadata.direct_upload_counters());
         }
+        if let Some(owner) = state.wal.cloud_owner() {
+            for uploads in owner.upload_counters() {
+                state.diagnostics.attach(&uploads);
+            }
+        }
     }
 
     #[cfg(test)]

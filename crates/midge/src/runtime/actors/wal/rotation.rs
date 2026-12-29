@@ -51,6 +51,7 @@ impl WalActor {
         &mut self,
         state: &mut RuntimeState,
         ticket: &WalSealTicket,
+        commits: Option<std::sync::Arc<cntryl_midge_core::telemetry::CommitLinks>>,
     ) -> MidgeResult<
         crossbeam::channel::Receiver<
             MidgeResult<cntryl_midge_durability::selection::remote::PrivateSeal>,
@@ -74,7 +75,7 @@ impl WalActor {
             .cloud_owner()
             .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))?;
         self.begin_io_transition(WalTransitionOperation::CloudFlush)?;
-        match owner.seal() {
+        match owner.seal(commits) {
             Ok(reply) => Ok(reply),
             Err(error @ MidgeError::Busy(_)) => {
                 self.cancel_reversible_cloud_flush(ticket)?;

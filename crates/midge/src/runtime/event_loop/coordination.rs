@@ -375,6 +375,11 @@ impl CloudWalUploadTracker {
         self.commit_links.segments.get(&segment_id).map(Arc::clone)
     }
 
+    /// The cloud now holds every segment through `segment_id`.
+    pub(super) fn release_commit_links(&mut self, segment_id: u64) {
+        self.commit_links.release_through(segment_id);
+    }
+
     /// Queue a freshly sealed segment for its first upload.
     pub(super) fn queue_sealed(&mut self, segment_id: u64, max_sequence: u64) {
         self.backlog.queue_sealed(segment_id, max_sequence);

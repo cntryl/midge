@@ -76,7 +76,7 @@ fn should_restore_only_the_captured_wal_when_copying_across_split_stores() -> Mi
         .into_writer(memory.clone())?;
     let owner = writer.into_cache_owner(memory.clone(), TIMEOUT)?;
     append_one(worker.as_ref(), 1);
-    let seal = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let seal = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let first = seal.publication.recv_timeout(TIMEOUT).unwrap()?;
     let cut = owner
         .capture_backup(BackupCapture {
@@ -92,7 +92,7 @@ fn should_restore_only_the_captured_wal_when_copying_across_split_stores() -> Mi
         .recv_timeout(TIMEOUT)
         .unwrap()?;
     append_one(worker.as_ref(), 4);
-    let later = owner.seal()?.recv_timeout(TIMEOUT).unwrap()?;
+    let later = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     later.publication.recv_timeout(TIMEOUT).unwrap()?;
     drop(worker);
     owner.release(&deadline)?;

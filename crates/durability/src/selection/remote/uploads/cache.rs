@@ -35,6 +35,14 @@ pub(in crate::selection) struct StagedCacheWal {
 }
 
 impl CacheUpload {
+    pub fn segment(&self) -> u64 {
+        self.prefix.segment
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.prefix.end
+    }
+
     /// Verify a previous upload or create and verify the sealed object.
     /// This never extends the shared history.
     ///
@@ -66,6 +74,11 @@ impl CacheUpload {
 }
 
 impl CacheCut {
+    /// The newest segment this cut must publish.
+    pub(in crate::selection) fn sealed_segment(&self) -> Option<u64> {
+        self.tip.map(|link| link.segment)
+    }
+
     fn check_position(&self, writer: &Writer) -> MidgeResult<()> {
         let active = self
             .root

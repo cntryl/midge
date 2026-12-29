@@ -71,11 +71,7 @@ impl EventLoop {
         op_count: usize,
     ) {
         let policy = durability_policy.unwrap_or_else(|| self.actors.wal_actor.durability_policy());
-        if self.state.wal.cloud_owner().is_some()
-            || !caller.is_upload_origin()
-            || op_count == 0
-            || policy == DurabilityPolicy::BestEffort
-        {
+        if !caller.is_upload_origin() || op_count == 0 || policy == DurabilityPolicy::BestEffort {
             return;
         }
         let segment_id = self.state.wal.open_segment();

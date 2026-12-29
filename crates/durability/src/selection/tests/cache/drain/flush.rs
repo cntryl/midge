@@ -146,7 +146,7 @@ fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -
     };
     append_one(worker.as_ref(), 1);
     let seal = owner
-        .seal()?
+        .seal(None)?
         .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
         .unwrap()?;
     let barrier = seal
