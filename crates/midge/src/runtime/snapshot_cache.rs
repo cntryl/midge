@@ -5,7 +5,8 @@
 //! remain valid at the newer cut; a slot ahead of the cut is already fully
 //! applied and carries its own sequence. No reader uses an allocated-only cut.
 
-use crate::runtime::{read_resources::ReadResources, read_snapshot::ReadSnapshot, RuntimeState};
+use crate::diagnostics::RuntimeDiagnostics;
+use crate::runtime::{read_snapshot::ReadSnapshot, RuntimeState};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use std::collections::HashMap;
@@ -49,7 +50,7 @@ impl SnapshotCache {
         &self,
         state: &RuntimeState,
         cf_id: u32,
-        resources: Option<&Arc<ReadResources>>,
+        diagnostics: Option<&Arc<RuntimeDiagnostics>>,
     ) {
         let Some(family) = state.column_families.get(&cf_id) else {
             return;
@@ -67,11 +68,9 @@ impl SnapshotCache {
                     family.memtable.clone(),
                     family.immutable_memtables.clone(),
                     view,
-                    Arc::clone(&state.fs),
-                    std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
                     state.is_memory_mode(),
                     state.observed_time_millis(),
-                    resources.cloned(),
+                    diagnostics.cloned(),
                 ))
             });
         self.publish_family(cf_id, state.applied_sequence, snapshot);

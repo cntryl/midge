@@ -20,17 +20,14 @@ impl EventLoop {
 
         let sst_view = self.state.manifest.read_view_for(cf_id);
 
-        let sst_path_prefix = std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR);
         let snapshot = super::super::ReadSnapshot::new_with_view_resources(
             cf_id,
             cf_state.memtable.clone(),
             cf_state.immutable_memtables.clone(),
             sst_view,
-            std::sync::Arc::clone(&self.state.fs),
-            sst_path_prefix,
             self.state.is_memory_mode(),
             self.state.observed_time_millis(),
-            self.authority.read_resources.clone(),
+            self.authority.read_diagnostics.clone(),
         );
         Some(snapshot)
     }

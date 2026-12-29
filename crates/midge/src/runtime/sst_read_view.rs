@@ -381,10 +381,6 @@ pub(crate) struct SstReadViewCache {
     dirty: bool,
     views: HashMap<cntryl_midge_core::types::ColumnFamilyId, Arc<SstReadView>>,
     files: HashMap<cntryl_midge_core::types::ColumnFamilyId, Vec<Arc<FileMeta>>>,
-    live_names: Arc<HashSet<String>>,
-    /// Set by every rebuild and cleared when the caller takes the new live
-    /// names, so pruning of dead readers happens only after a manifest change.
-    prune_pending: bool,
     #[cfg(test)]
     file_meta_clones: usize,
 }
@@ -401,8 +397,6 @@ impl SstReadViewCache {
             dirty: true,
             views: HashMap::new(),
             files: HashMap::new(),
-            live_names: Arc::new(HashSet::new()),
-            prune_pending: false,
             #[cfg(test)]
             file_meta_clones: 0,
         }
@@ -415,9 +409,7 @@ impl SstReadViewCache {
     fn refresh_if_dirty(&mut self, manifest: &Manifest) {
         if self.dirty {
             let mut grouped = HashMap::<u32, Vec<Arc<FileMeta>>>::new();
-            let mut live_names = HashSet::with_capacity(manifest.files.len());
             for file in &manifest.files {
-                live_names.insert(file.name.clone());
                 #[cfg(test)]
                 {
                     self.file_meta_clones = self.file_meta_clones.saturating_add(1);
@@ -449,9 +441,7 @@ impl SstReadViewCache {
                 }
             }
             self.files = grouped;
-            self.live_names = Arc::new(live_names);
             self.dirty = false;
-            self.prune_pending = true;
         }
     }
 
@@ -469,21 +459,6 @@ impl SstReadViewCache {
                 Arc::new(SstReadView::new(cf_id, Vec::new()))
             })
             .clone()
-    }
-
-    /// Returns the live SST names once per rebuild, or `None` when the view
-    /// has not been rebuilt since the last call. A rebuild that happened
-    /// inside `view_for` is still reported here, so no prune is lost.
-    pub(crate) fn take_rebuilt_live_names(
-        &mut self,
-        manifest: &Manifest,
-    ) -> Option<Arc<HashSet<String>>> {
-        self.refresh_if_dirty(manifest);
-        if std::mem::take(&mut self.prune_pending) {
-            Some(Arc::clone(&self.live_names))
-        } else {
-            None
-        }
     }
 
     #[cfg(test)]

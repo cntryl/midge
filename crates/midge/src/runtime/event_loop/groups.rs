@@ -1,16 +1,16 @@
 use super::{
     compaction, fencing, Arc, AuthorityReadResources, Duration, EventLoopDiagnostics, HashMap,
-    ReadResources, RefCell, RequestRouting, ResponseRouter, RuntimeResponse, Sender,
+    RefCell, RequestRouting, ResponseRouter, RuntimeResponse, Sender,
 };
 
 impl AuthorityReadResources {
     pub(super) fn new(
-        read_resources: Option<Arc<ReadResources>>,
+        read_diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
         config: &super::super::RuntimeConfig,
     ) -> Self {
         AuthorityReadResources {
             snapshot_cache: None,
-            read_resources,
+            read_diagnostics,
             fencing: fencing::RuntimeFence {
                 lease_validity: config.lease_validity.clone(),
                 lease_healthy: config.lease_healthy.clone(),

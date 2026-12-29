@@ -9,7 +9,7 @@
 //! that cannot be ordered against each other are visited together so the
 //! equal-sequence conflict check still sees both.
 
-use super::{Arc, FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable, SstStateReader};
+use super::{Arc, FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
 /// Whether a walk records read heat and read-path diagnostics. Conflict checks
@@ -116,22 +116,11 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
         }
-        let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.sst_view.selected {
-            let reader = tables.reader(file_meta, &snapshot.diagnostics)?;
-            let (state, covered, blocks) =
-                reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
-            (state, covered, true, blocks)
-        } else {
-            let reader = snapshot.sst_reader(file_meta)?;
-            let (state, traffic) = reader.get_raw_state_at_with_stats(key, self.snapshot_seq)?;
-            let covered = reader.max_covering_tombstone_seq(key, self.snapshot_seq);
-            (state, covered, traffic.sst_touched, traffic.blocks_read)
-        };
-        if touched {
-            self.ssts_touched = self.ssts_touched.saturating_add(1);
-            if file_meta.level == 0 {
-                self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
-            }
+        let reader = snapshot.scan_reader(file_meta)?;
+        let (state, covered, blocks) = reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
+        self.ssts_touched = self.ssts_touched.saturating_add(1);
+        if file_meta.level == 0 {
+            self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
         }
         self.blocks_read = self.blocks_read.saturating_add(blocks);
         ReadSnapshot::merge_best_state(&mut self.best_state, state)?;

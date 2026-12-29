@@ -4,7 +4,6 @@
 //! at a specific sequence number, allowing safe parallel reads.
 
 use crate::runtime::range_cover::RangeCoverSweep;
-use crate::runtime::read_resources::ReadResources;
 use crate::runtime::sst_read_view::{LevelRangeCandidates, RangeCandidates, SstReadView};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
@@ -13,8 +12,6 @@ use cntryl_midge_core::types::EntryType;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use cntryl_midge_durability::metadata::FileMeta;
 use cntryl_midge_table::memtable::SkipListMemtable;
-use cntryl_midge_table::sst::fs::SstFileIo;
-use cntryl_midge_table::sst::traits::SstStateReader;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -54,13 +51,8 @@ pub struct ReadSnapshotSources {
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Immutable indexed SST catalog for this column family.
     pub(crate) sst_view: Arc<SstReadView>,
-    /// SST filesystem handle (rooted at `db_path`)
-    pub sst_fs: Arc<dyn Fs>,
-    /// SST path prefix relative to the fs root (typically "sst")
-    pub sst_path_prefix: std::path::PathBuf,
     /// In-memory mode flag (skip SST reads when true)
     pub memory_mode: bool,
-    read_resources: Option<Arc<ReadResources>>,
     diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
 }
 
@@ -90,11 +82,8 @@ impl std::fmt::Debug for ReadSnapshot {
             .field("memtable", &"<memtable>")
             .field("immutable_memtables_len", &self.immutable_memtables.len())
             .field("sst_files_len", &self.sst_view.file_count())
-            .field("sst_fs", &"<dyn Fs>")
-            .field("sst_path_prefix", &self.sst_path_prefix)
             .field("memory_mode", &self.memory_mode)
             .field("read_time_millis", &self.read_time_millis)
-            .field("read_resources", &self.read_resources.is_some())
             .finish_non_exhaustive()
     }
 }

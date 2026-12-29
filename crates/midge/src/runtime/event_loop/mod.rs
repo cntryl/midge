@@ -32,7 +32,6 @@ mod groups;
 mod manifest;
 mod memtable_apply;
 mod read_path;
-mod resources;
 mod scheduler;
 mod shutdown;
 mod snapshot;
@@ -87,10 +86,10 @@ const BACKGROUND_COMPACTION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 use super::actors::{CompactionActor, FlushActor, WalActor};
 use super::durability::DurabilityCoordinator;
-use super::read_resources::ReadResources;
 use super::snapshot_cache::SnapshotCache;
 use super::state::RuntimeState;
 use super::{ResponseRouter, RuntimeMsg, RuntimeResponse};
+use crate::diagnostics::RuntimeDiagnostics;
 use crate::runtime::actors::compaction::publication::{
     CompactionPublishActor, CompactionPublishCompletion,
 };
@@ -149,7 +148,7 @@ struct PipelineCoordination {
 
 struct AuthorityReadResources {
     snapshot_cache: Option<Arc<SnapshotCache>>,
-    read_resources: Option<Arc<ReadResources>>,
+    read_diagnostics: Option<Arc<RuntimeDiagnostics>>,
     fencing: fencing::RuntimeFence,
     compaction_fence: compaction::CompactionPublicationFence,
 }
@@ -257,7 +256,8 @@ impl EventLoop {
         );
         Self::apply_runtime_state_config(&mut state, &config)?;
 
-        let read_resources = resources::assemble_read_resources(&state, &config);
+        // Memory mode reads no SSTs, so its snapshots count on their own.
+        let read_diagnostics = (!state.is_memory_mode()).then(|| Arc::clone(&state.diagnostics));
         state.writer_epoch = config.writer_epoch;
         let (flush_completion_tx, flush_worker_result_rx) =
             crossbeam::channel::unbounded::<FlushWorkerResult>();
@@ -267,7 +267,7 @@ impl EventLoop {
         let (actors, durability) = Self::create_actors(
             &state,
             &config,
-            read_resources.as_ref(),
+            read_diagnostics.as_ref(),
             &flush_completion_tx,
             compaction_publish_actor,
         )?;
@@ -316,7 +316,7 @@ impl EventLoop {
                 worker_msg_tx,
                 write_stall_waiters: WriteStallWaiters::default(),
             },
-            authority: AuthorityReadResources::new(read_resources, &config),
+            authority: AuthorityReadResources::new(read_diagnostics, &config),
             shutdown: ShutdownState {
                 shutting_down: false,
                 shutdown_cloud_drain_timeout: config.shutdown_cloud_drain_timeout,
@@ -333,7 +333,7 @@ impl EventLoop {
     fn create_actors(
         state: &RuntimeState,
         config: &super::RuntimeConfig,
-        read_resources: Option<&Arc<ReadResources>>,
+        read_diagnostics: Option<&Arc<RuntimeDiagnostics>>,
         flush_completion: &crossbeam::channel::Sender<FlushWorkerResult>,
         compaction_publish_actor: CompactionPublishActor,
     ) -> cntryl_midge_core::common::MidgeResult<(EventLoopActors, DurabilityCoordinator)> {
@@ -352,7 +352,7 @@ impl EventLoop {
             &flush_memory,
             config.flush_concurrency,
         )?;
-        let wal_actor = Self::open_and_configure_wal_actor(state, config, read_resources)?;
+        let wal_actor = Self::open_and_configure_wal_actor(state, config, read_diagnostics)?;
         let durability = Self::create_durability_coordinator(&wal_actor, &state.wal, config);
         let compaction_actor = Self::create_compaction_actor(
             config,
@@ -504,17 +504,17 @@ impl EventLoop {
         Ok(actor)
     }
 
-    /// Wires the WAL actor to the engine: its counters, the read caches its
-    /// transaction validation reads through, and the leader store it
+    /// Wires the WAL actor to the engine: its counters, the diagnostics its
+    /// transaction validation reports to, and the leader store it
     /// validates the writer epoch against at sync boundaries.
     fn configure_wal_actor(
         state: &RuntimeState,
         wal_actor: &mut WalActor,
         config: &super::RuntimeConfig,
-        read_resources: Option<&Arc<ReadResources>>,
+        read_diagnostics: Option<&Arc<RuntimeDiagnostics>>,
     ) {
         Self::attach_engine_counters(state, wal_actor, config);
-        wal_actor.set_read_resources(read_resources.cloned());
+        wal_actor.set_read_diagnostics(read_diagnostics.cloned());
         wal_actor.set_lease_validity(config.lease_validity.clone());
         if let Some(store) = config.leader_store.clone() {
             wal_actor.set_leader_store(store, config.leader_holder_id.clone().unwrap_or_default());
@@ -524,7 +524,7 @@ impl EventLoop {
     fn open_and_configure_wal_actor(
         state: &RuntimeState,
         config: &super::RuntimeConfig,
-        read_resources: Option<&Arc<ReadResources>>,
+        read_diagnostics: Option<&Arc<RuntimeDiagnostics>>,
     ) -> cntryl_midge_core::common::MidgeResult<WalActor> {
         let mut wal_actor = WalActor::open(
             state,
@@ -533,7 +533,7 @@ impl EventLoop {
             config.writer_epoch,
             config.storage_io_timeout,
         )?;
-        Self::configure_wal_actor(state, &mut wal_actor, config, read_resources);
+        Self::configure_wal_actor(state, &mut wal_actor, config, read_diagnostics);
         Ok(wal_actor)
     }
 
@@ -719,15 +719,6 @@ impl EventLoop {
         }
         cache.retain_families(|cf_id| self.state.column_families.contains_key(&cf_id));
         cache.finish_publication(self.state.applied_sequence);
-
-        if let Some(read_resources) = &self.authority.read_resources {
-            // Live names change only when the manifest is rebuilt into the
-            // view cache; plain write batches never need to prune.
-            let rebuilt = self.state.manifest.take_rebuilt_live_names();
-            if let Some(live_names) = rebuilt {
-                read_resources.prune_to_live_ssts(&live_names);
-            }
-        }
     }
 
     /// Publish committed DDL visibility separately from caller responses.
@@ -785,7 +776,7 @@ impl EventLoop {
     }
 
     fn publish_family_snapshot(&self, cache: &SnapshotCache, cf_id: u32) {
-        cache.publish_from_state(&self.state, cf_id, self.authority.read_resources.as_ref());
+        cache.publish_from_state(&self.state, cf_id, self.authority.read_diagnostics.as_ref());
     }
 
     pub(super) fn register_inline_response(

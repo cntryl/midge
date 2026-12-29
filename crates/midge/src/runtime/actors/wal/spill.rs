@@ -348,7 +348,7 @@ impl WalActor {
         }
         Self::validate_spilled_transaction(
             state,
-            self.read_resources.clone(),
+            self.read_diagnostics.clone(),
             source,
             &params.assertions,
             params.start_sequence,
@@ -413,14 +413,16 @@ impl WalActor {
         if assertions.is_empty() {
             return Ok(());
         }
-        let mut snapshots =
-            super::transaction_state::ValidationSnapshots::new(state, self.read_resources.clone());
+        let mut snapshots = super::transaction_state::ValidationSnapshots::new(
+            state,
+            self.read_diagnostics.clone(),
+        );
         Self::ensure_no_assertion_conflicts(state, &mut snapshots, assertions, start_sequence)
     }
 
     fn validate_spilled_transaction(
         state: &RuntimeState,
-        resources: Option<std::sync::Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>>,
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         assertions: &[crate::runtime::KeyAssertion],
         start_sequence: u64,
@@ -440,7 +442,7 @@ impl WalActor {
         // Assertions are enforced regardless of ConflictPolicy — see the
         // in-memory counterpart in validate_transaction_preconditions.
         // One snapshot per family serves assertions and conflict checks.
-        let mut snapshots = super::transaction_state::ValidationSnapshots::new(state, resources);
+        let mut snapshots = super::transaction_state::ValidationSnapshots::new(state, diagnostics);
         if !assertions.is_empty() {
             Self::ensure_no_assertion_conflicts(state, &mut snapshots, assertions, start_sequence)?;
         }
