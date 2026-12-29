@@ -151,7 +151,7 @@ mod failure_injection {
         armed_rx
     }
 
-    fn assert_uncertain_drop_fences_writes(point: &str) {
+    fn assert_uncertain_drop_fences_writes(point: &str, journal_is_certain: bool) {
         // Arrange: a drop journal write may have taken effect. The caller must
         // not lose a later accepted write.
         let _guard = failpoint_test_lock()
@@ -219,8 +219,12 @@ mod failure_injection {
             matches!(retry_create, Err(MidgeError::Fenced(_))),
             "{retry_create:?}"
         );
+        // A journal with a known ROOT still closes and keeps accepted writes.
         assert!(
-            matches!(shutdown_result, Err(MidgeError::Fenced(_))),
+            match &shutdown_result {
+                Ok(()) => journal_is_certain,
+                Err(error) => !journal_is_certain && matches!(error, MidgeError::Fenced(_)),
+            },
             "{shutdown_result:?}"
         );
         let reopened = reopened.expect("recover after uncertain drop");
@@ -242,7 +246,7 @@ mod failure_injection {
         // Arrange
         let point = "midge::io::staging::before_directory_sync";
         // Act
-        assert_uncertain_drop_fences_writes(point);
+        assert_uncertain_drop_fences_writes(point, false);
         // Assert: the helper checks fencing and recovered authority.
     }
 
@@ -251,7 +255,7 @@ mod failure_injection {
         // Arrange
         let point = "midge::selection::after_root_replace";
         // Act
-        assert_uncertain_drop_fences_writes(point);
+        assert_uncertain_drop_fences_writes(point, false);
         // Assert: the helper checks fencing and recovered authority.
     }
 
@@ -260,7 +264,7 @@ mod failure_injection {
         // Arrange
         let point = "midge::ddl::after_local_journal_before_memory";
         // Act
-        assert_uncertain_drop_fences_writes(point);
+        assert_uncertain_drop_fences_writes(point, true);
         // Assert: the helper checks fencing and recovered authority.
     }
 

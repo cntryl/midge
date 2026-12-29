@@ -432,6 +432,7 @@ fn should_continue_bounded_pages_when_one_old_ordinal_has_many_orphan_attempts()
     read_committed_metadata_bodies_within(&fixture.cloud, &head, &deadline).unwrap();
 }
 
+#[cfg(feature = "failpoints")]
 #[test]
 fn should_leave_old_metadata_for_the_next_run_when_a_capture_waits_for_the_lock() {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();

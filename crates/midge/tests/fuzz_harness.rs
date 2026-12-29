@@ -94,3 +94,54 @@ fn should_release_startup_workers_when_replaying_repeated_one_byte_intent_failur
         successor.shutdown(Duration::from_secs(5)).unwrap();
     }
 }
+
+#[test]
+fn should_refuse_recovery_when_fuzz_input_replaces_selected_wal_records() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let (name, header) = harness::seed_wal(directory.path());
+    let path = directory.path().join(&name);
+    let valid = std::fs::read(&path).unwrap();
+    let open = || Engine::open(OpenOptions::local(directory.path()).build().unwrap());
+
+    // Act
+    harness::overlay_wal_records(directory.path(), &name, header, &[0xff; 24]);
+    let refused = open();
+    std::fs::write(&path, &valid).unwrap();
+    let mut restored = open().expect("the original records permit an open");
+
+    // Assert
+    assert!(matches!(
+        refused,
+        Err(cntryl_midge::MidgeError::Corruption(_))
+    ));
+    let family = restored.get_column_family("default").unwrap();
+    let row = restored
+        .begin_tx(family.id(), cntryl_midge::TransactionMode::ReadOnly)
+        .and_then(|transaction| transaction.get(&[7]))
+        .unwrap();
+    assert_eq!(row.as_deref(), Some([7; 64].as_slice()));
+    restored.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn should_refuse_recovery_when_fuzz_input_replaces_a_selected_metadata_file() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    harness::seed_db(directory.path());
+    let open = || Engine::open(OpenOptions::local(directory.path()).build().unwrap());
+
+    for name in [harness::seed_manifest(directory.path()), "ROOT".into()] {
+        let valid = std::fs::read(directory.path().join(&name)).unwrap();
+
+        // Act
+        harness::write_relative(directory.path(), &name, b"fuzz");
+        let refused = open();
+        std::fs::write(directory.path().join(&name), &valid).unwrap();
+        let mut restored = open().expect("the original file permits an open");
+
+        // Assert
+        assert!(refused.is_err(), "accepted a damaged {name}");
+        restored.shutdown(Duration::from_secs(10)).unwrap();
+    }
+}

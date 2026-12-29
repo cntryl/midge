@@ -580,12 +580,13 @@ fn put_small_entries(engine: &Engine, entries: u32) {
             let mut transaction = engine
                 .begin_tx(family.id(), TransactionMode::ReadWrite)
                 .unwrap();
-            for index in batch * BATCH..(batch + 1) * BATCH {
-                transaction
-                    .put(scattered_key(index).to_vec(), Vec::new(), None)
-                    .unwrap();
-            }
-            match transaction.commit(WriteOptions::buffered()) {
+            // An unfinished flush may hold the memory for a put or a commit.
+            let result = (batch * BATCH..(batch + 1) * BATCH)
+                .try_for_each(|index| {
+                    transaction.put(scattered_key(index).to_vec(), Vec::new(), None)
+                })
+                .and_then(|()| transaction.commit(WriteOptions::buffered()));
+            match result {
                 Ok(()) => break,
                 Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));

@@ -11,10 +11,10 @@ fuzz_target!(|data: &[u8]| {
         .split_first()
         .map_or((0, data), |(&first, rest)| (first, rest));
     let path = if selector & 1 == 0 {
-        "manifest.journal"
+        common::seed_manifest(dir.path())
     } else {
-        "manifest.snapshot.json"
+        "ROOT".into()
     };
-    common::write_relative(dir.path(), path, body);
+    common::write_relative(dir.path(), &path, body);
     common::exercise_open_and_verify(dir.path());
 });

@@ -193,7 +193,6 @@ fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
             read_path: ReadPath::Resident,
         },
     )
-    .unwrap()
     .lease_clock_for_testing(std::sync::Arc::new(clock))
     .build()
     .unwrap();

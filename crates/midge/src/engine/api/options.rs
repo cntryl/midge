@@ -1088,7 +1088,7 @@ impl OpenOptionsBuilder {
 
     /// Override the CloudAsync drain budget used by deterministic shutdown
     /// fault-injection tests.
-    #[cfg(feature = "failpoints")]
+    #[cfg(any(feature = "internal-testing", test))]
     #[doc(hidden)]
     #[must_use]
     pub fn shutdown_cloud_drain_timeout_for_testing(mut self, timeout: Duration) -> Self {
