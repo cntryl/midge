@@ -62,7 +62,9 @@ pub(super) struct CacheGrant {
 
 #[derive(Default)]
 pub(super) struct Progress {
-    pub buffered: bool,
+    // Minimum transaction begin in the not-yet-selected suffix. Neither a
+    // row sequence nor a commit can prove a cut lies before a whole group.
+    pub buffered_from: Option<u64>,
     pub pending_families: Option<(Catalog, ResourceReservation)>,
     floors: BTreeMap<u32, u64>,
     preparing: Option<(u32, u64)>,
@@ -120,8 +122,9 @@ impl CacheAuthority {
         &self,
         writes: impl Iterator<Item = (u32, u64)>,
     ) -> MidgeResult<MutexGuard<'_, Progress>> {
-        let progress = self.progress.lock();
+        let mut progress = self.progress.lock();
         self.check()?;
+        let mut first = progress.buffered_from;
         for (family, begin) in writes {
             if progress
                 .floors
@@ -135,7 +138,9 @@ impl CacheAuthority {
                     "transaction overlaps a cloud family change".into(),
                 ));
             }
+            first = Some(first.map_or(begin, |previous| previous.min(begin)));
         }
+        progress.buffered_from = first;
         Ok(progress)
     }
 
@@ -153,7 +158,9 @@ impl CacheAuthority {
             .progress
             .try_lock()
             .ok_or_else(|| MidgeError::Busy("private cache has a write in progress".into()))?;
-        if progress.buffered || progress.preparing.is_some() {
+        if progress.buffered_from.is_some_and(|begin| begin <= through)
+            || progress.preparing.is_some()
+        {
             return Err(MidgeError::Busy(
                 "finish the private cache barrier before changing the family".into(),
             ));

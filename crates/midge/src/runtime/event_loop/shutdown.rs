@@ -633,6 +633,12 @@ impl EventLoop {
             if pending == 0 && !self.actors.flush_actor.is_inflight() {
                 return Ok(());
             }
+            // A selected cloud flush cannot retry against stale metadata.
+            // Leave the immutable and cache for recovery without releasing
+            // the shared claim or waiting out an unusable retry deadline.
+            if self.state.wal.cloud_owner().is_some() && !self.actors.flush_actor.is_inflight() {
+                self.state.ensure_metadata_current()?;
+            }
             if deadline.is_expired() {
                 return Err(MidgeError::Timeout(format!(
                     "cloud shutdown checkpoint timed out with {pending} immutable memtable(s) pending"
@@ -640,6 +646,13 @@ impl EventLoop {
             }
 
             self.schedule_next_flush_worker_during_shutdown();
+            if self.state.wal.cloud_owner().is_some()
+                && (self.pipeline.pending_cloud_seal.is_some()
+                    || self.pipeline.selected_publication.is_some())
+            {
+                self.drain_selected_cloud_within(deadline)?;
+                continue;
+            }
             if self.actors.flush_actor.is_inflight() {
                 let wait_for = deadline
                     .remaining()

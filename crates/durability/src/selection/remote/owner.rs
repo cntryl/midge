@@ -3,8 +3,8 @@
 //! durability. Upload work has no authority to select or renew a root.
 
 use super::{
-    CacheBarrier, CacheUpload, CloudSelection, MidgeError, MidgeResult, OperationDeadline,
-    ResourceBudget, StagedCacheWal, Writer,
+    CacheBarrier, CacheUpload, CloudSelection, CloudStorage, Identity, MidgeError, MidgeResult,
+    OperationDeadline, ResourceBudget, StagedCacheWal, Writer,
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod family;
+mod flush;
 pub use family::{FamilyChange, FamilyEdit};
+pub use flush::{CloudFlush, CloudFlushHandle};
 
 /// The private position can be installed while the upload is still pending.
 /// Never install the old position again when the cloud reply arrives.
@@ -27,6 +29,7 @@ pub struct PrivateSeal {
 enum Command {
     Seal(Sender<MidgeResult<PrivateSeal>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
+    Flush(Box<flush::Staged>, Sender<MidgeResult<flush::Receipt>>),
     Reserve {
         sequence: u64,
         segment: u64,
@@ -38,15 +41,21 @@ enum Command {
 /// One bounded mailbox per selected cloud writer. Shutdown must drain, close
 /// the private WAL worker, then request release. Drop alone never releases.
 pub struct CacheOwner {
+    mailbox: Option<Arc<Mailbox>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+struct Mailbox {
     authority: Weak<CacheAuthority>,
     epoch: u64,
-    requests: Option<Sender<Command>>,
-    threads: Vec<JoinHandle<()>>,
+    cloud: Weak<CloudStorage>,
+    database: Identity,
+    requests: Sender<Command>,
 }
 
 impl Drop for CacheOwner {
     fn drop(&mut self) {
-        self.requests.take();
+        self.mailbox.take();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -57,17 +66,7 @@ impl CacheOwner {
     /// # Errors
     /// Rejects stale ownership or a private writer for another filesystem.
     pub fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {
-        let cache = self
-            .authority
-            .upgrade()
-            .filter(|cache| epoch == self.epoch && Arc::ptr_eq(&cache.fs, fs))
-            .ok_or_else(|| MidgeError::Fenced("foreign private cache".into()))?;
-        cache.check()?;
-        cache
-            .worker
-            .get()
-            .ok_or_else(|| MidgeError::Fenced("private WAL worker unavailable".into()))?
-            .ensure_running()
+        self.mailbox.as_ref().ok_or_else(stopped)?.check(fs, epoch)
     }
 
     /// # Errors
@@ -106,11 +105,35 @@ impl CacheOwner {
         &self,
         command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
     ) -> MidgeResult<Receiver<MidgeResult<T>>> {
+        self.mailbox.as_ref().ok_or_else(stopped)?.submit(command)
+    }
+}
+
+fn stopped() -> MidgeError {
+    MidgeError::Fenced("cloud control worker stopped".into())
+}
+
+impl Mailbox {
+    fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {
+        let cache = self
+            .authority
+            .upgrade()
+            .filter(|cache| epoch == self.epoch && Arc::ptr_eq(&cache.fs, fs))
+            .ok_or_else(|| MidgeError::Fenced("foreign private cache".into()))?;
+        cache.check()?;
+        cache
+            .worker
+            .get()
+            .ok_or_else(|| MidgeError::Fenced("private WAL worker unavailable".into()))?
+            .ensure_running()
+    }
+
+    fn submit<T>(
+        &self,
+        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+    ) -> MidgeResult<Receiver<MidgeResult<T>>> {
         let (response, receipt) = bounded(1);
-        let stopped = || MidgeError::Fenced("cloud control worker stopped".into());
         self.requests
-            .as_ref()
-            .ok_or_else(stopped)?
             .try_send(command(response))
             .map_err(|error| match error {
                 TrySendError::Full(_) => MidgeError::Busy("cloud control queue full".into()),
@@ -159,6 +182,13 @@ impl Writer {
                 .ok_or_else(|| MidgeError::Fenced("no private WAL cache".into()))?,
         );
         let (requests, receiver) = bounded(1);
+        let mailbox = Arc::new(Mailbox {
+            authority,
+            epoch,
+            cloud: Arc::downgrade(&self.store.cloud),
+            database: self.selected.database,
+            requests,
+        });
         let (uploads, work) = bounded::<Body>(1);
         let body = thread::Builder::new()
             .name("midge-cache-upload".into())
@@ -179,9 +209,7 @@ impl Writer {
                 .run(&receiver);
             })?;
         Ok(CacheOwner {
-            epoch,
-            authority,
-            requests: Some(requests),
+            mailbox: Some(mailbox),
             threads: vec![control, body],
         })
     }
@@ -208,6 +236,10 @@ impl Coordinator {
                 Command::Family(edit, reply) => {
                     let deadline = deadline.earlier(edit.deadline);
                     let result = self.writer.edit_family(&edit, &deadline);
+                    let _ = reply.send(result);
+                }
+                Command::Flush(staged, reply) => {
+                    let result = self.writer.publish_flush(*staged, deadline);
                     let _ = reply.send(result);
                 }
                 Command::Reserve {

@@ -4,7 +4,9 @@ use super::{
     Arc, HashMap, HashSet, MidgeError, MidgeResult, RecentDeleteRange, RuntimeState,
     MAX_RECENT_DELETE_RANGES,
 };
-use crate::runtime::{read_snapshot::SelectedTables, sst_read_view::SstReadView};
+use crate::runtime::{
+    actors::flush::CloudFlushReceipt, read_snapshot::SelectedTables, sst_read_view::SstReadView,
+};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::OperationDeadline;
 use cntryl_midge_durability::{
@@ -215,6 +217,59 @@ impl RuntimeState {
         }
     }
 
+    fn check_cloud_edit(&self, selection: &CloudSelection) -> MidgeResult<()> {
+        let installed = self.cloud_selection()?;
+        let current = installed.root();
+        let next = selection.root();
+        self.wal.check_cloud_selection(&self.fs, selection)?;
+        if current.owner != next.owner
+            || current.database != next.database
+            || current.epoch != next.epoch
+            || next.epoch != self.writer_epoch
+            || next.generation <= current.generation
+            || next.manifest.id != next.publication
+            || next.intents.id != next.publication
+            || selection.has_pending_intents()
+            || selection.wal_through() < installed.wal_through()
+            // A newer WAL publication can precede the flush on the owner
+            // while its acknowledgement is still waiting in the mailbox.
+            // Installing a catalog never acknowledges that publication.
+            || selection.wal_through() > self.applied_sequence
+        {
+            return Err(MidgeError::Fenced(
+                "cloud catalog selection mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The worker verified the single L0 addition and every unchanged family
+    /// against the exact installed cut. Later WAL acks need no view refresh.
+    pub(crate) fn install_cloud_flush(&mut self, receipt: CloudFlushReceipt) -> MidgeResult<()> {
+        self.check_cloud_edit(receipt.selected())?;
+        let selection = Arc::clone(receipt.selected());
+        let flushed = receipt.table_id().family;
+        let view = receipt.into_view(self.cloud_selection()?)?;
+        let budget = self.local_view_budget()?;
+        self.install_views(
+            Selection::Cloud(selection),
+            &budget,
+            None,
+            move |state, family| {
+                if family == flushed {
+                    return Ok(Arc::clone(&view));
+                }
+                state
+                    .manifest
+                    .selected_views
+                    .as_ref()
+                    .and_then(|views| views.families.get(&family))
+                    .cloned()
+                    .ok_or_else(|| MidgeError::Fenced("missing cloud family view".into()))
+            },
+        )
+    }
+
     /// Catalog-only changes cannot replace a surviving family's SST handles.
     /// Reuse their verified views without any provider work on the runtime.
     pub(crate) fn install_cloud_family_change(
@@ -223,17 +278,8 @@ impl RuntimeState {
         edit: &ManifestEdit,
         publication: cntryl_midge_durability::selection::Identity,
     ) -> MidgeResult<()> {
-        let current = self.cloud_selection()?.root();
-        let next = selection.root();
-        self.wal.check_cloud_selection(&self.fs, &selection)?;
-        if current.owner != next.owner
-            || current.database != next.database
-            || current.epoch != next.epoch
-            || next.epoch != self.writer_epoch
-            || next.generation <= current.generation
-            || next.publication != publication
-            || next.manifest.id != publication
-            || next.intents.id != publication
+        self.check_cloud_edit(&selection)?;
+        if selection.root().publication != publication
             || selection.wal_through() != self.wal.frontiers.cloud_durable()
         {
             return Err(MidgeError::Fenced("cloud family selection mismatch".into()));

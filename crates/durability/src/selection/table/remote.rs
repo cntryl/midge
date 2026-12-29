@@ -84,6 +84,29 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
+    pub(super) fn upload(
+        &self,
+        local: &dyn Fs,
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+        memory: &super::ResourceBudget,
+    ) -> MidgeResult<()> {
+        let length = usize::try_from(self.length).map_err(|_| invalid("V6 upload extent"))?;
+        // The local read, the conditional request body and a possible
+        // receipt readback all count. A late callback retains its charge.
+        let charge = memory.reserve(length.saturating_mul(3), "cloud V6 upload")?;
+        let file = self.id.file(local)?;
+        let bytes = file
+            .read_at(0, self.length)
+            .map_err(super::FsError::into_midge)?;
+        if bytes.len() != length || crate::selection::digest(&bytes) != self.digest {
+            return Err(invalid("V6 bytes changed before upload"));
+        }
+        BlockingCloud::new(cloud, deadline)
+            .with_reservation(Arc::new(charge))
+            .put_immutable_terminal(&self.id.remote_key(), &bytes)
+    }
+
     /// Extra retained storage for the remote handle and its private copy of
     /// the key and provider identity. Local handles have no such copy.
     #[must_use]

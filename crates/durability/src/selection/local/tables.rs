@@ -68,7 +68,7 @@ impl<'a> TableFactory<'a> {
         )
     }
 
-    fn bind(
+    pub(in crate::selection) fn bind(
         fs: Arc<dyn Fs>,
         catalog: &'a Catalog,
         database: Identity,

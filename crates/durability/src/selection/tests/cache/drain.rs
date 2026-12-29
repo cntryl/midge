@@ -3,6 +3,7 @@ use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_storage::object_store::Operation;
 use std::time::Duration;
 
+mod flush;
 mod owner;
 mod split;
 

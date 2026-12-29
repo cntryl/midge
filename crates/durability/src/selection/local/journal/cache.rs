@@ -227,8 +227,12 @@ impl CacheJournal {
             self.family_charge = charge;
         }
         let result = operation(&mut self.journal);
-        progress.buffered = self.journal.log.prefix().ok() != self.journal.selector.selected.active
-            || self.journal.ready().is_err();
+        progress.buffered_from = match (self.journal.ready(), self.journal.log.prefix()) {
+            (Ok(()), Ok(prefix)) if Some(prefix) == self.journal.selector.selected.active => None,
+            (Ok(()), Ok(_)) => Some(progress.buffered_from.unwrap_or(0)),
+            // An uncertain suffix cannot authorize any overlapping publication.
+            _ => Some(0),
+        };
         let result = result?;
         self.check_completion()?;
         Ok(result)

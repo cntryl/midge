@@ -4,7 +4,7 @@
 //! bounded worker thread that performs only immutable build/publication I/O and
 //! returns deltas for the runtime to validate and install.
 
-use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_table::sst::SstFactory;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ const DEFAULT_FLUSH_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[path = "flush/build.rs"]
 mod build;
+mod cloud;
 mod local;
+pub(crate) use cloud::{CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask};
 pub(crate) use local::{LocalFlushCompletion, LocalFlushTask};
 #[cfg(all(test, feature = "failpoints"))]
 mod phase_tests;
@@ -242,6 +244,7 @@ pub(crate) struct FlushMirrorCompletion {
 
 pub(crate) enum FlushWorkerResult {
     Local(Box<LocalFlushCompletion>),
+    Cloud(Box<CloudFlushCompletion>),
     Build(FlushBuildCompletion),
     Publish(FlushPublishCompletion),
     Mirror(FlushMirrorCompletion),
@@ -251,6 +254,7 @@ impl FlushWorkerResult {
     pub(crate) fn identity(&self) -> FlushIdentity {
         match self {
             Self::Local(result) => result.identity,
+            Self::Cloud(result) => result.identity,
             Self::Build(result) => result.identity,
             Self::Publish(result) => result.identity,
             Self::Mirror(result) => result.delta.identity,
@@ -268,6 +272,7 @@ struct FlushBuildTask {
 
 enum FlushWorkerTask {
     Local(Box<local::Submission>),
+    Cloud(Box<CloudFlushTask>, OperationDeadline),
     Build(FlushBuildTask),
     Publish(Box<FlushPublishTask>),
     Mirror(Box<FlushMirrorTask>),
@@ -277,6 +282,7 @@ enum FlushWorkerTask {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlushPhase {
     Local,
+    Cloud,
     Build,
     Publish,
     Mirror(FlushMirrorPhase),
@@ -292,6 +298,26 @@ struct FlushOwner {
     identity: FlushIdentity,
     phase: Option<FlushPhase>,
     finished: Arc<AtomicBool>,
+}
+
+// Both selected paths may have committed before an interruption. Release
+// the frozen memtable before exposing the completion or its terminal flag.
+fn run_selected<T>(
+    finished: &AtomicBool,
+    output: &crossbeam::channel::Sender<FlushWorkerResult>,
+    execute: impl FnOnce() -> MidgeResult<T>,
+    complete: impl FnOnce(MidgeResult<T>) -> FlushWorkerResult,
+) {
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)).unwrap_or_else(|panic| {
+            tracing::error!(?panic, "selected flush worker panicked");
+            Err(MidgeError::OutcomeUnknown(
+                "interrupted selected flush publication".into(),
+            ))
+        });
+    let completion = complete(result);
+    finished.store(true, Ordering::Release);
+    let _ = output.send(completion);
 }
 
 /// Bounded reusable workers, with one owned pipeline per column family.
@@ -451,6 +477,7 @@ impl FlushActor {
         }
         let phase = match &task {
             FlushWorkerTask::Local(_) => FlushPhase::Local,
+            FlushWorkerTask::Cloud(..) => FlushPhase::Cloud,
             FlushWorkerTask::Build(_) => FlushPhase::Build,
             FlushWorkerTask::Publish(_) => FlushPhase::Publish,
             FlushWorkerTask::Mirror(task) => FlushPhase::Mirror(task.phase),
@@ -487,6 +514,7 @@ impl FlushActor {
     pub(crate) fn completion_is_ready(&self, completion: &FlushWorkerResult) -> bool {
         let (identity, phase) = match completion {
             FlushWorkerResult::Local(result) => (result.identity, FlushPhase::Local),
+            FlushWorkerResult::Cloud(result) => (result.identity, FlushPhase::Cloud),
             FlushWorkerResult::Build(result) => (result.identity, FlushPhase::Build),
             FlushWorkerResult::Publish(result) => (result.identity, FlushPhase::Publish),
             FlushWorkerResult::Mirror(result) => {
@@ -513,18 +541,45 @@ impl FlushActor {
         true
     }
 
-    pub(crate) fn submit_local(&mut self, task: LocalFlushTask) -> MidgeResult<()> {
+    fn selected_deadline(&self, timeout: std::time::Duration) -> MidgeResult<OperationDeadline> {
         if self.memory_mode {
             return Err(MidgeError::Fenced(
-                "local flush requires a durable runtime".into(),
+                "selected flush requires a durable runtime".into(),
             ));
         }
+        if timeout.is_zero() {
+            return Err(MidgeError::Timeout(
+                "selected flush admission expired".into(),
+            ));
+        }
+        Ok(OperationDeadline::from_budget(timeout))
+    }
+
+    pub(crate) fn submit_local(&mut self, task: LocalFlushTask) -> MidgeResult<()> {
+        let deadline = self.selected_deadline(task.timeout)?;
         self.submit_task(
             task.identity,
             FlushWorkerTask::Local(Box::new(local::Submission::new(
                 task,
                 Arc::clone(&self.fs),
-            )?)),
+                deadline,
+            ))),
+            false,
+        )
+    }
+
+    pub(crate) fn submit_cloud(&mut self, task: CloudFlushTask) -> MidgeResult<()> {
+        let deadline = self.selected_deadline(task.timeout)?;
+        if !Arc::ptr_eq(&self.fs, &task.flush.fs)
+            || task.identity.writer_epoch != task.flush.installed.writer_epoch()
+            || task.identity.cf_id != task.flush.family
+            || task.identity.sequence != task.flush.through
+        {
+            return Err(MidgeError::Fenced("foreign cloud flush task".into()));
+        }
+        self.submit_task(
+            task.identity,
+            FlushWorkerTask::Cloud(Box::new(task), deadline),
             false,
         )
     }
@@ -701,6 +756,9 @@ impl FlushActor {
     ) {
         match task {
             FlushWorkerTask::Local(task) => task.run(finished, completion_tx, budget),
+            FlushWorkerTask::Cloud(task, deadline) => {
+                task.run(finished, completion_tx, budget, &deadline);
+            }
             FlushWorkerTask::Build(mut task) => {
                 let started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

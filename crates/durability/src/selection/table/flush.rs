@@ -21,11 +21,25 @@ use std::sync::Arc;
 pub struct FrozenFlush<'a> {
     table: VerifiedTable,
     through: u64,
-    source: &'a SkipListMemtable,
+    source: Source<'a>,
     points: Fingerprint,
     budget: ResourceBudget,
     ranges: Vec<RangeTombstone>,
-    _charge: ResourceReservation,
+    range_charge: ResourceReservation,
+}
+
+enum Source<'a> {
+    Borrowed(&'a SkipListMemtable),
+    Held(Arc<SkipListMemtable>),
+}
+
+impl Source<'_> {
+    fn get(&self) -> &SkipListMemtable {
+        match self {
+            Self::Borrowed(source) => source,
+            Self::Held(source) => source,
+        }
+    }
 }
 
 fn point(hash: &mut Sha256, key: &[u8], seq: u64, value: Option<&[u8]>, expiry: Option<u64>) {
@@ -122,11 +136,11 @@ impl TableId {
         Ok(FrozenFlush {
             table,
             through,
-            source,
+            source: Source::Borrowed(source),
             points: expected,
             budget: budget.clone(),
             ranges,
-            _charge: charge,
+            range_charge: charge,
         })
     }
 }
@@ -139,6 +153,35 @@ impl FrozenFlush<'_> {
     #[must_use]
     pub fn id(&self) -> TableId {
         self.table.id()
+    }
+
+    // Hold the same frozen source and its range reservation across the
+    // worker boundary. The owner still checks the WAL and rechecks the
+    // frozen fingerprint before proposing a new frontier.
+    pub(in crate::selection) fn upload(
+        self,
+        source: Arc<SkipListMemtable>,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<FrozenFlush<'static>> {
+        if !std::ptr::eq(self.source.get(), source.as_ref()) {
+            return Err(invalid("wrong frozen cloud flush source"));
+        }
+        self.table
+            .upload(local.as_ref(), &cloud, deadline, &self.budget)?;
+        let table = self
+            .table
+            .bind_remote(local, cloud, deadline, &self.budget.clone().into())?;
+        Ok(FrozenFlush {
+            table,
+            through: self.through,
+            source: Source::Held(source),
+            points: self.points,
+            budget: self.budget,
+            ranges: self.ranges,
+            range_charge: self.range_charge,
+        })
     }
 
     /// Bind this exact checked output to the immutable uploaded generation.
@@ -175,12 +218,12 @@ impl FrozenFlush<'_> {
         }
         let covered = match row.op.role() {
             WalOpRole::ValueWrite => matches!(
-                self.source.get_raw_key_state_at(&row.key, row.seq),
+                self.source.get().get_raw_key_state_at(&row.key, row.seq),
                 KeyState::Value(value, seq, expiry, _) if seq == row.seq
                     && row.value.as_ref() == Some(&value) && expiry == row.expiration
             ),
             WalOpRole::PointDelete => matches!(
-                self.source.get_raw_key_state_at(&row.key, row.seq),
+                self.source.get().get_raw_key_state_at(&row.key, row.seq),
                 KeyState::Tombstone(seq) if seq == row.seq
             ),
             WalOpRole::RangeDelete => row.range_end.as_ref().is_some_and(|end| {
@@ -203,11 +246,11 @@ impl FrozenFlush<'_> {
     ) -> MidgeResult<()> {
         // A shared memtable reference permits interior mutation. Recheck after
         // WAL membership so a late insert cannot stand in for a missing row.
-        if frozen_points(self.source, &self.budget)? != self.points {
+        if frozen_points(self.source.get(), &self.budget)? != self.points {
             return Err(invalid("frozen points changed during flush"));
         }
         let mut count = 0;
-        self.source.visit_frozen_ranges(|_| {
+        self.source.get().visit_frozen_ranges(|_| {
             count += 1;
             Ok(())
         })?;

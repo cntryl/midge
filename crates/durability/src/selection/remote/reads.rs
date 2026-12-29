@@ -6,7 +6,7 @@ use crate::selection::table::{PinnedTable, TableId};
 use cntryl_midge_core::{common::resource_budget::ResourceReservation, io::Fs};
 
 pub struct CloudSelection {
-    cloud: Arc<CloudStorage>,
+    pub(super) cloud: Arc<CloudStorage>,
     root: Root,
     catalog: Catalog,
     writer_epoch: u64,

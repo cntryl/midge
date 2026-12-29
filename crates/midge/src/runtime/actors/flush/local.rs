@@ -1,6 +1,8 @@
 //! Build once on the bounded flush worker, then order prepare and commit
 //! through the same journal worker as the engine's WAL barriers.
-use super::{Arc, AtomicBool, FlushIdentity, FlushWorkerResult, MidgeError, MidgeResult, Ordering};
+use super::{
+    run_selected, Arc, AtomicBool, FlushIdentity, FlushWorkerResult, MidgeError, MidgeResult,
+};
 use cntryl_midge_core::{
     codec::CompressionPolicy,
     common::{resource_budget::ResourceBudget, OperationDeadline},
@@ -40,12 +42,8 @@ pub(super) struct Submission {
 }
 
 impl Submission {
-    pub(super) fn new(task: LocalFlushTask, fs: Arc<dyn Fs>) -> MidgeResult<Self> {
-        if task.timeout.is_zero() {
-            return Err(MidgeError::Timeout("local flush admission expired".into()));
-        }
-        let deadline = OperationDeadline::from_budget(task.timeout);
-        Ok(Self { task, fs, deadline })
+    pub(super) fn new(task: LocalFlushTask, fs: Arc<dyn Fs>, deadline: OperationDeadline) -> Self {
+        Self { task, fs, deadline }
     }
 
     pub(super) fn run(
@@ -55,20 +53,12 @@ impl Submission {
         budget: &ResourceBudget,
     ) {
         let identity = self.task.identity;
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(budget)))
-                .unwrap_or_else(|panic| {
-                    tracing::error!(?panic, "local flush worker panicked");
-                    Err(MidgeError::OutcomeUnknown(
-                        "interrupted local flush publication".into(),
-                    ))
-                });
-        drop(self);
-        finished.store(true, Ordering::Release);
-        let _ = output.send(FlushWorkerResult::Local(Box::new(LocalFlushCompletion {
-            identity,
-            result,
-        })));
+        run_selected(
+            finished,
+            output,
+            move || self.execute(budget),
+            |result| FlushWorkerResult::Local(Box::new(LocalFlushCompletion { identity, result })),
+        );
     }
 
     fn selected(&self) -> MidgeResult<LocalSelection> {

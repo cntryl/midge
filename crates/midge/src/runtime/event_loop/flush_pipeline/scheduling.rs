@@ -145,6 +145,7 @@ impl EventLoop {
             || self.state.is_memory_mode()
             || (self.state.manifest.is_selected()
                 && (self.wal_group_in_flight()
+                    || self.pipeline.selected_publication.is_some()
                     || self.publication.publication_gate.is_active()
                     || self.state.ensure_metadata_current().is_err()))
             || (self.pipeline.inline_flush_worker && self.publication.publication_gate.is_active())
@@ -211,6 +212,11 @@ impl EventLoop {
         else {
             return;
         };
+        // Leave the immutable queued while the shared WAL catches up. The
+        // publication receipt wakes the scheduler without occupying a worker.
+        if self.await_flush_coverage(flush_id) {
+            return;
+        }
         let Some(mut flush) = self.state.begin_immutable_flush(cf_id, flush_id) else {
             return;
         };
@@ -231,7 +237,7 @@ impl EventLoop {
             metrics.retries_total = metrics.retries_total.saturating_add(1);
         }
         if self.state.manifest.is_selected() {
-            if let Err(error) = self.submit_local_flush(identity, &flush) {
+            if let Err(error) = self.submit_selected_flush(identity, &flush) {
                 self.fail_flush_pipeline(flush.flush_id, None, &error);
             }
             return;
@@ -503,12 +509,19 @@ impl EventLoop {
         }
         let release_turn = local_turn
             && (!self.pipeline.inline_flush_worker
-                || matches!(&result, FlushWorkerResult::Local(_)));
-        let mut installed_local = None;
+                || matches!(
+                    &result,
+                    FlushWorkerResult::Local(_) | FlushWorkerResult::Cloud(_)
+                ));
+        let mut installed = None;
         let should_continue = match result {
             FlushWorkerResult::Local(completion) => {
-                installed_local = self.handle_local_flush(*completion);
-                installed_local.is_some()
+                installed = self.handle_local_flush(*completion);
+                installed.is_some()
+            }
+            FlushWorkerResult::Cloud(completion) => {
+                installed = self.handle_cloud_flush(*completion);
+                installed.is_some()
             }
             FlushWorkerResult::Build(completion) => self.handle_flush_build_completion(completion),
             FlushWorkerResult::Publish(completion) => {
@@ -527,7 +540,7 @@ impl EventLoop {
         self.restore_publication_deferred_message();
         // Compaction can only acquire the publication turn after the
         // verified flush is visible and the flush owner has released it.
-        if let Some(output) = installed_local {
+        if let Some(output) = installed {
             self.schedule_compaction_after_flush_publication(&output.name());
         }
         self.schedule_next_flush_worker();

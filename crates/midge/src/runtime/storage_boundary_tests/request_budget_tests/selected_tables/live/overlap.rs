@@ -3,8 +3,11 @@ use super::*;
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use crossbeam::channel::{bounded, Receiver, Sender, TryRecvError};
 
+mod flush;
+
 enum Pause {
     Upload,
+    Table,
     Publication,
     Control(Receiver<PauseAt>),
 }
@@ -22,6 +25,7 @@ fn paused_writer(
 ) -> (NativeHttpServer, Receiver<(String, Sender<()>)>) {
     let state = Arc::clone(&fixture.state);
     let wal = fixture.dialect.path(CloudObjectLayout::WAL_PREFIX);
+    let tables = fixture.dialect.path(CloudObjectLayout::SST_PREFIX);
     let root = fixture.dialect.path(CloudObjectLayout::LEASE_OBJECT_KEY);
     let (entered, held) = bounded(1);
     let mut uploaded = false;
@@ -35,6 +39,10 @@ fn paused_writer(
             }
             let point = match &pause {
                 Pause::Upload => segment.then_some(PauseAt::Request),
+                Pause::Table => request
+                    .path
+                    .starts_with(&tables)
+                    .then_some(PauseAt::Request),
                 Pause::Publication => publication.then_some(PauseAt::Request),
                 Pause::Control(armed) if request.path == root => armed.try_recv().ok(),
                 Pause::Control(_) => None,
