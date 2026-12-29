@@ -569,14 +569,14 @@ fn should_complete_one_cloud_flush_when_abandoned_barrier_callers_retry() -> Mid
     assert!(matches!(second, Err(MidgeError::Timeout(_))), "{second:?}");
     assert!(engine.is_primary_lease_healthy());
     assert_eq!(gate.publications().len(), 1);
-    assert_eq!(selected(objects)?.manifest, *empty);
+    assert_eq!(selected(objects)?.manifest, empty.manifest);
     assert_acknowledged_rows(engine, &cf)?;
     gate.release();
     engine.flush_cf(&cf)?;
     engine.flush_cf(&cf)?;
 
     // Assert: retries converge on the same immutable table through reopen.
-    assert_ne!(selected(objects)?.manifest, *empty);
+    assert_ne!(selected(objects)?.manifest, empty.manifest);
     assert_one_publication(engine, objects, gate)?;
     assert_acknowledged_rows(engine, &cf)?;
     assert!(engine.is_primary_lease_healthy());
