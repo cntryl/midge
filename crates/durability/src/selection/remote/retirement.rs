@@ -74,6 +74,7 @@ pub(super) struct Retirement {
     /// readers for its own.
     owns_root: bool,
     sweep: Option<sweep::Sweep>,
+    next_check: Option<Instant>,
     not_before: Option<Instant>,
 }
 
@@ -87,6 +88,7 @@ impl Retirement {
             pages: Vec::new(),
             owns_root: false,
             sweep: None,
+            next_check: None,
             not_before: None,
         }
     }
@@ -222,10 +224,16 @@ impl Retirement {
         })
     }
 
-    pub(super) fn wake(&self) -> Option<Instant> {
-        let soon = Instant::now() + IDLE_SLICE;
-        (self.sweep.is_some() || self.is_due())
-            .then(|| self.not_before.map_or(soon, |retry| retry.max(soon)))
+    pub(super) fn wake(&mut self) -> Option<Instant> {
+        if self.sweep.is_none() && !self.is_due() {
+            self.next_check = None;
+            return None;
+        }
+        // Keep the same deadline while the mailbox is handling requests.
+        let check = *self
+            .next_check
+            .get_or_insert_with(|| Instant::now() + IDLE_SLICE);
+        Some(self.not_before.map_or(check, |retry| retry.max(check)))
     }
 
     fn is_due(&self) -> bool {
@@ -308,9 +316,12 @@ impl Writer {
         }))
     }
 
-    /// Work only on an idle turn. The provider checks and deletions run on
-    /// their own thread, so a slow provider cannot delay a commit or renewal.
-    pub(super) fn reclaim_idle(&mut self, deadline: &OperationDeadline) {
+    /// Give reclamation a scheduled turn between control commands. Provider
+    /// checks and deletions run separately from commits and renewals.
+    pub(super) fn reclaim_due(&mut self, deadline: &OperationDeadline) {
+        // Poll or retry with a new interval after this turn, including while
+        // a sweep is in flight or all pending objects are pinned.
+        self.retirement.next_check = None;
         self.retirement.collect_sweep();
         if self.retirement.sweep.is_none()
             && self.retirement.is_due()

@@ -473,20 +473,20 @@ struct Coordinator {
 impl Coordinator {
     fn run(mut self, requests: &Receiver<Command>) {
         let mut pending: Option<PendingCut> = None;
-        while let Ok(request) = self.writer.receive_until(
-            requests,
-            self.timeout,
-            pending
+        loop {
+            let due = pending
                 .as_ref()
                 .map(|cut| cut.due)
-                .or_else(|| self.writer.retirement.wake()),
-        ) {
+                .or_else(|| self.writer.retirement.wake());
+            let Ok(request) = self.writer.receive_until(requests, self.timeout, due) else {
+                break;
+            };
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
                 if let Some(cut) = pending.take() {
                     pending = self.attempt(cut, &deadline);
                 } else {
-                    self.writer.reclaim_idle(&deadline);
+                    self.writer.reclaim_due(&deadline);
                 }
                 continue;
             };

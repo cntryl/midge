@@ -33,6 +33,87 @@ fn drained_owner(store: &ControlStore, deadline: OperationDeadline) -> MidgeResu
     })
 }
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_reclaim_replaced_cloud_metadata_when_control_publications_stay_queued() -> MidgeResult<()>
+{
+    use std::time::Instant;
+
+    const HOLD: &str = "midge::selection::after_control_put";
+
+    // Arrange: replace a manifest owned by this writer, then keep its old
+    // cut pinned until the first real control update is in flight.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    writer.create_family("before", [10; 16], &deadline)?;
+    let pinned = writer.read_selection()?;
+    let retired = format!(
+        "db/{}",
+        crate::selection::catalog::metadata_path(&pinned.root().manifest)?.0
+    );
+    writer.create_family("after", [11; 16], &deadline)?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    let cache = writer.start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?;
+    let worker = cache.into_writer(memory.clone())?;
+    let owner = writer.into_cache_owner(memory, TIMEOUT)?;
+    let (entered, publishing) = crossbeam::channel::bounded(1);
+    fail::cfg_callback(HOLD, move || {
+        let (release, released) = crossbeam::channel::bounded(1);
+        if entered.send(release).is_ok() {
+            let _ = released.recv_timeout(TIMEOUT);
+        }
+    })
+    .unwrap();
+
+    // Act: every transition has another real reservation waiting in the
+    // mailbox. Keep the first publication held past the retirement interval.
+    let first = owner.reserve(32, 4)?;
+    let finish_first = publishing.recv_timeout(TIMEOUT).unwrap();
+    let second = owner.reserve(64, 4)?;
+    assert!(cloud.keys().contains(&retired));
+    drop(pinned);
+    std::thread::sleep(Duration::from_millis(120));
+    finish_first.send(()).unwrap();
+    let first = first.recv_timeout(TIMEOUT).unwrap()?;
+    let finish_second = publishing.recv_timeout(TIMEOUT).unwrap();
+    let third = owner.reserve(96, 4)?;
+    let until = Instant::now() + Duration::from_secs(2);
+    while cloud.keys().contains(&retired) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reclaimed_under_load = !cloud.keys().contains(&retired);
+    assert!(third.is_empty());
+    finish_second.send(()).unwrap();
+    let second = second.recv_timeout(TIMEOUT).unwrap()?;
+    publishing.recv_timeout(TIMEOUT).unwrap().send(()).unwrap();
+    let third = third.recv_timeout(TIMEOUT).unwrap()?;
+    fail::remove(HOLD);
+    let selected = store.read(&deadline)?;
+    drop(worker);
+    owner.release(&deadline)?;
+
+    // Assert: retirement progressed before the queue drained, and all
+    // reservations and their currently selected metadata remain usable.
+    assert!(
+        reclaimed_under_load,
+        "the retired manifest waited for an empty mailbox"
+    );
+    assert_eq!(
+        [
+            first.sequence_limit,
+            second.sequence_limit,
+            third.sequence_limit
+        ],
+        [32, 64, 96]
+    );
+    assert_eq!(selected.sequence_limit, third.sequence_limit);
+    Ok(())
+}
+
 #[test]
 fn should_fence_snapshot_admission_when_the_control_owner_stops_before_the_wal_worker(
 ) -> MidgeResult<()> {
