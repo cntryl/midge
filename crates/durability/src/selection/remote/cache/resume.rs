@@ -11,7 +11,10 @@ use super::{
 use crate::lease::{LeaderRecord, LeaderStore, LeaseClock, LeaseError};
 use crate::selection::{recovery::materialize, RecoveredWal};
 use crate::wal::sequence::RESERVATION_BLOCK;
-use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+use cntryl_midge_core::common::{
+    resource_budget::{ResourceBudget, ResourceReservation},
+    DEFAULT_STORAGE_IO_TIMEOUT,
+};
 use std::sync::Arc;
 
 struct Takeover<'a> {
@@ -87,6 +90,43 @@ impl Takeover<'_> {
 }
 
 impl ControlStore {
+    // The selected prepare may hold the only copy of unlogged rows. Validate
+    // every output against its pinned generation and digest before advancing
+    // any frontier. Only the takeover CAS can install the resulting catalog.
+    fn stage_pending(
+        &self,
+        snapshot: &mut Snapshot,
+        fs: &Arc<dyn Fs>,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Option<ResourceReservation>> {
+        if snapshot.catalog.pending_count() == 0 {
+            return Ok(None);
+        }
+        let read_memory = memory.clone().into();
+        for output in snapshot.catalog.pending_outputs() {
+            output
+                .clone()
+                .bind_remote(fs.clone(), self.cloud.clone(), deadline, &read_memory)?;
+        }
+        let (mut next, (), charge) =
+            snapshot
+                .catalog
+                .edit(&snapshot.root, &self.edit_memory, |catalog| {
+                    while let Some(id) = catalog.next_pending() {
+                        catalog.settle(id)?;
+                    }
+                    Ok(())
+                })?;
+        let io = BlockingCloud::new(&self.cloud, deadline);
+        for table in next.selected_tables() {
+            table.check_remote(&io)?;
+        }
+        next.stage_cloud_edit(&io, &snapshot.catalog, &mut snapshot.root)?;
+        snapshot.catalog = next;
+        Ok(Some(charge))
+    }
+
     /// Resume a drained cache after clean release, or a selected private
     /// suffix after lease expiry and skew. Recovery uploads each uncovered WAL prefix
     /// before the replacement writer can accept new work. Retain all files
@@ -148,6 +188,9 @@ impl ControlStore {
         snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
         snapshot.root.extend(RESERVATION_BLOCK, 1024)?;
         self.stage_suffix(fs.as_ref(), &cache, &mut snapshot, memory, deadline)?;
+        // Check private writes against the prepared cuts above. Materialize
+        // only rows still uncovered by the proposed final family frontiers.
+        let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
         let recovered = materialize(memory, |visit| {
             let tip = history::walk(&io, &snapshot.root, &snapshot.catalog, visit)?;
@@ -166,6 +209,7 @@ impl ControlStore {
             deadline,
         };
         let mut writer = takeover.claim(self, &old, version, snapshot)?;
+        drop(staging);
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;
         let journal = writer.bind_cache(

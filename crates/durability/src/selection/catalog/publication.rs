@@ -25,7 +25,11 @@ impl Catalog {
             .tables
             .values()
             .map(|p| &p.table)
-            .chain(self.intents.pending.values().flat_map(|p| &p.outputs))
+            .chain(self.pending_outputs())
+    }
+
+    pub(in crate::selection) fn pending_outputs(&self) -> impl Iterator<Item = &VerifiedTable> {
+        self.intents.pending.values().flat_map(|p| &p.outputs)
     }
     pub(in crate::selection) fn frozen(&self, family: u32, begin: u64) -> bool {
         self.intents
