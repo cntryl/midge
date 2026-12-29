@@ -46,6 +46,8 @@ enum Claim {
 #[derive(Default)]
 struct GateState {
     claim: Claim,
+    /// Matching requests to let through before claiming one.
+    skip: usize,
     reached: Option<Observation>,
     released: bool,
     finished: bool,
@@ -65,7 +67,9 @@ pub(super) struct Control {
 
 impl Control {
     pub fn arm(&self) {
-        self.gate.lock().unwrap().claim = Claim::Armed;
+        let mut state = self.gate.lock().unwrap();
+        state.claim = Claim::Armed;
+        state.skip = usize::from(matches!(self.target, Target::IntentClearManifest));
     }
 
     pub fn stop_renewals(&self) {
@@ -132,9 +136,14 @@ impl Control {
         let mut state = self.gate.lock().unwrap();
         let selected = match self.target {
             Target::Wal => method == "PUT" && is_wal_path(path),
-            Target::IntentClearManifest => method == "PUT" && path.contains("/manifest/"),
+            Target::IntentClearManifest => method == "PUT" && is_manifest_path(path),
         };
-        if matches!(state.claim, Claim::Armed) && selected {
+        // A compaction stages its intent's manifest first; the next one
+        // installs the outputs and clears that intent.
+        if matches!(state.claim, Claim::Armed) && selected && state.skip > 0 {
+            state.skip -= 1;
+            false
+        } else if matches!(state.claim, Claim::Armed) && selected {
             state.claim = Claim::Claimed;
             true
         } else {
@@ -151,7 +160,7 @@ impl Control {
     ) -> io::Result<()> {
         if self.deny_manifest_readbacks.load(Ordering::Acquire)
             && observation.method == "GET"
-            && observation.path.contains("/manifest/")
+            && is_manifest_path(&observation.path)
         {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -310,9 +319,17 @@ impl Proxy {
 }
 
 pub(super) fn is_wal_path(path: &str) -> bool {
+    path.contains("/wal/")
+}
+
+pub(super) fn is_manifest_path(path: &str) -> bool {
+    path.contains("/MANIFEST-")
+}
+
+pub(super) fn is_table_path(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
-        .is_some_and(|extension| extension == "wal")
+        .is_some_and(|extension| extension == "sst")
 }
 
 impl Drop for Proxy {
