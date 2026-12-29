@@ -15,10 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod cursor;
+mod directories;
 mod inspect;
 mod merge;
 mod walk;
 pub use cursor::{RawCursor, SnapshotCursor};
+use directories::DirectoryCache;
 pub use inspect::{Boundary, IndexEntry, Properties};
 
 /// One immutable handle backs the tail and all later reads. A remote caller
@@ -33,11 +35,14 @@ pub struct Reader<'a> {
     tail: Bytes,
     tail_start: u64,
     _tail_charge: ResourceReservation,
+    #[cfg(test)]
+    directory_validations: AtomicU64,
 }
 
 struct ReaderCache {
     pages: BlockCache,
     roots: Mutex<Roots>,
+    directories: Mutex<DirectoryCache>,
 }
 
 #[derive(Default)]
@@ -96,13 +101,21 @@ impl<'a> Reader<'a> {
             return Err(invalid("short tail read"));
         }
         let footer = Footer::decode(&tail[tail.len() - FOOTER_SIZE..], len, table)?;
+        // Split the existing page allowance between data and parsed child
+        // directories. Roots and in-flight reads have separate headroom.
         let capacity = memory.share().limit() / 3;
+        let directory_capacity = capacity / 4;
         let reader = Self {
             family,
             file,
             cache: Some(ReaderCache {
-                pages: BlockCache::new(capacity as u64, 1, CachePolicyType::Lru),
+                pages: BlockCache::new(
+                    (capacity - directory_capacity) as u64,
+                    1,
+                    CachePolicyType::Lru,
+                ),
                 roots: Mutex::new(Roots::default()),
+                directories: Mutex::new(DirectoryCache::new(directory_capacity)),
             }),
             reads: ReadCounts::default(),
             memory,
@@ -110,6 +123,8 @@ impl<'a> Reader<'a> {
             tail,
             tail_start,
             _tail_charge: charge,
+            #[cfg(test)]
+            directory_validations: AtomicU64::new(0),
         };
         reader.reads.index_bytes.store(extent, Ordering::Relaxed);
         reader.properties()?;
@@ -214,7 +229,7 @@ impl<'a> Reader<'a> {
         let root = self.read_root(handle, kind)?;
         // The block cache uses one third of the share. Limit the two roots
         // together to another third, leaving space for active reads.
-        if root.decoded_len() > self.memory.share().limit() / 6 {
+        if !root.cacheable || root.decoded_len() > self.memory.share().limit() / 6 {
             return Ok(root);
         }
         let mut roots = cache.roots.lock();
@@ -223,11 +238,32 @@ impl<'a> Reader<'a> {
 
     fn read_root(&self, handle: BlockHandle, kind: Kind) -> MidgeResult<Arc<Directory>> {
         let page = self.frame(handle, kind, None)?;
-        Ok(Arc::new(Directory::parse(
+        Ok(Arc::new(self.parse_directory(
             &page,
             handle.offset,
             kind == Kind::PointIndex,
         )?))
+    }
+
+    fn parse_directory(&self, page: &Page, limit: u64, points: bool) -> MidgeResult<Directory> {
+        let directory = Directory::parse(page, limit, points)?;
+        #[cfg(test)]
+        self.directory_validations.fetch_add(1, Ordering::Relaxed);
+        Ok(directory)
+    }
+
+    #[cfg(test)]
+    pub(super) fn directory_validations(&self) -> u64 {
+        self.directory_validations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn point_index_depth(&self) -> MidgeResult<u32> {
+        let Some(handle) = self.footer.points else {
+            return Ok(0);
+        };
+        let page = self.frame(handle, Kind::PointIndex, None)?;
+        Ok(Directory::parse(&page, handle.offset, true)?.depth)
     }
 
     fn evict_cache(&self) -> bool {
@@ -236,6 +272,7 @@ impl<'a> Reader<'a> {
         };
         let roots = std::mem::take(&mut *cache.roots.lock());
         let mut removed = roots.points.is_some() || roots.ranges.is_some();
+        removed |= cache.directories.lock().evict_all();
         // Bound this pass even if other readers keep adding pages.
         let mut remaining = cache.pages.size_bytes();
         while remaining > 0 {
@@ -251,19 +288,50 @@ impl<'a> Reader<'a> {
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
         // The cache belongs to this exact table version. A child identity
         // includes its kind, ordinal and full extent within that table.
-        let identity = (u64::from(child.ordinal) << 32) | ((kind as u64) << 28) | child.handle.size;
-        let key = CacheKey::for_data(identity, child.handle.offset);
+        let key = Self::child_key(child, kind);
         if let Some(hit) = self.cache.as_ref().and_then(|cache| cache.pages.get(&key)) {
             return Ok(Arc::new(Page {
                 ordinal: child.ordinal,
                 data: hit.data,
+                cacheable: true,
             }));
         }
         let page = self.read_child(child, kind)?;
-        if let Some(cache) = &self.cache {
-            cache.pages.put(key, &page.data);
+        if page.cacheable {
+            if let Some(cache) = &self.cache {
+                cache.pages.put(key, &page.data);
+            }
         }
         Ok(page)
+    }
+
+    fn child_key(child: Child, kind: Kind) -> CacheKey {
+        let identity = (u64::from(child.ordinal) << 32) | ((kind as u64) << 28) | child.handle.size;
+        CacheKey::for_data(identity, child.handle.offset)
+    }
+
+    fn directory_child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Directory>> {
+        if !matches!(kind, Kind::PointIndex | Kind::RangeIndex) {
+            return Err(invalid("non-directory child"));
+        }
+        let key = Self::child_key(child, kind);
+        if let Some(cache) = &self.cache {
+            if let Some(directory) = cache.directories.lock().get(&key) {
+                return Ok(directory);
+            }
+        }
+        // Directory pages have their own bounded parsed-view cache. Do not
+        // also retain them in the generic block cache.
+        let page = self.read_child(child, kind)?;
+        let directory =
+            Arc::new(self.parse_directory(&page, child.handle.offset, kind == Kind::PointIndex)?);
+        if let Some(cache) = &self.cache {
+            cache
+                .directories
+                .lock()
+                .insert(key, Arc::clone(&directory), &self.memory);
+        }
+        Ok(directory)
     }
 
     fn read_child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
@@ -292,13 +360,18 @@ impl<'a> Reader<'a> {
             return self.tail.len();
         };
         let pages = usize::try_from(cache.pages.size_bytes()).unwrap_or(usize::MAX);
+        let directories = cache.directories.lock().retained_bytes();
         let roots = cache.roots.lock();
         [roots.points.as_ref(), roots.ranges.as_ref()]
             .into_iter()
             .flatten()
-            .fold(self.tail.len().saturating_add(pages), |bytes, root| {
-                bytes.saturating_add(root.decoded_len())
-            })
+            .fold(
+                self.tail
+                    .len()
+                    .saturating_add(pages)
+                    .saturating_add(directories),
+                |bytes, root| bytes.saturating_add(root.decoded_len()),
+            )
     }
 
     /// Read traffic for the tail plus external partition loads, data page
@@ -384,8 +457,7 @@ impl<'a> Reader<'a> {
         };
         loop {
             if dir.depth != 0 {
-                let page = self.child(record.child, Kind::PointIndex)?;
-                let child = Directory::parse(&page, record.child.handle.offset, true)?;
+                let child = self.directory_child(record.child, Kind::PointIndex)?;
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("point tree depth"));
                 }
@@ -456,8 +528,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             } else {
-                let page = self.child(record.child, Kind::RangeIndex)?;
-                let child = Directory::parse(&page, record.child.handle.offset, false)?;
+                let child = self.directory_child(record.child, Kind::RangeIndex)?;
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("range tree depth"));
                 }

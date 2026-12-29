@@ -93,6 +93,7 @@ pub fn encode_frame(
 pub struct Page {
     pub ordinal: u32,
     data: Bytes,
+    pub(super) cacheable: bool,
 }
 
 struct Decoded {
@@ -150,6 +151,7 @@ pub fn decode_frame(
         return Err(invalid("codec length differs from page header"));
     }
     let charge = memory.reserve(decoded, "SST V6 decoded page")?;
+    let cacheable = !memory.is_borrowed(&charge);
     let data = decompress_block(payload, codec)?;
     if data.len() != decoded {
         return Err(invalid("incomplete codec output"));
@@ -160,6 +162,7 @@ pub fn decode_frame(
             _charge: charge,
         }),
         ordinal: actual,
+        cacheable,
     }))
 }
 

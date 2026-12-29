@@ -133,6 +133,7 @@ pub(super) struct Directory {
     offsets: Bytes,
     limit: u64,
     ordinal: u32,
+    pub cacheable: bool,
 }
 
 pub(super) struct PointRecord<'a> {
@@ -189,6 +190,7 @@ impl Directory {
             offsets: page.data.slice_ref(offsets),
             limit,
             ordinal: page.ordinal,
+            cacheable: page.cacheable,
         };
         if dir.offset(0) != 0 || (0..count).any(|i| dir.offset(i) >= dir.offset(i + 1)) {
             return Err(invalid("directory offset order"));

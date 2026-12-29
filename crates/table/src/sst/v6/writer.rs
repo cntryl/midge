@@ -1,6 +1,6 @@
 use super::directory::{self, Child, Fence, MAX_DEPTH, PARTITION};
 use super::{
-    encode_frame, invalid, BlockHandle, BufMut, CompressionPolicy, Footer, Kind, MidgeError,
+    encode_frame, invalid, BlockHandle, BufMut, Bytes, CompressionPolicy, Footer, Kind, MidgeError,
     MidgeResult, Point, FOOTER_SIZE,
 };
 use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
@@ -99,7 +99,9 @@ impl<W: Write> Output<W> {
             }
             used += bytes;
             stats.ranges += 1;
-            stats.observe(&row.start, &row.end, row.seq);
+            stats.observe(&row.start, &row.end, row.seq, |key| {
+                Ok(Bytes::copy_from_slice(key))
+            })?;
         }
         if start < ranges.len() {
             self.range_page(&ranges[start..], &mut level)?;
@@ -269,30 +271,42 @@ impl Level {
 pub(super) struct Stats {
     pub(super) points: u64,
     pub(super) ranges: u64,
-    lower: Option<Vec<u8>>,
-    upper: Vec<u8>,
+    lower: Option<Bytes>,
+    upper: Bytes,
     min: u64,
     max: u64,
     pub(super) expiry: Option<u64>,
 }
 
 impl Stats {
-    pub(super) fn observe(&mut self, low: &[u8], high: &[u8], seq: u64) {
+    pub(super) fn observe(
+        &mut self,
+        low: &[u8],
+        high: &[u8],
+        seq: u64,
+        retain: impl Fn(&[u8]) -> MidgeResult<Bytes>,
+    ) -> MidgeResult<()> {
         if self.lower.is_none() {
             self.min = seq;
         }
         self.min = self.min.min(seq);
         self.max = self.max.max(seq);
         if self.lower.as_deref().is_none_or(|old| old > low) {
-            self.lower = Some(low.to_vec());
+            self.lower = Some(retain(low)?);
         }
-        if high > self.upper.as_slice() {
-            self.upper = high.to_vec();
+        if high > self.upper.as_ref() {
+            self.upper = retain(high)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn encoded_bound(&self) -> usize {
+        // Fixed fields, followed by two keys with at most five bytes per length.
+        49 + 2 * 5 + self.lower.as_ref().map_or(0, Bytes::len) + self.upper.len()
     }
 
     pub(super) fn encode(&self, family: u32, pages: u32) -> MidgeResult<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_bound());
         out.put_u32_le(family);
         out.put_u32_le(pages);
         for value in [
@@ -409,7 +423,10 @@ impl<W: Write> Stream<W> {
     }
 
     fn append(&mut self, row: Point, size: usize) -> MidgeResult<()> {
-        self.stats.observe(&row.key, &row.key, row.sequence);
+        self.stats
+            .observe(&row.key, &row.key, row.sequence, |key| {
+                Ok(Bytes::copy_from_slice(key))
+            })?;
         self.stats.points += 1;
         if let Some(expiry) = row.expiration {
             self.stats.expiry = Some(self.stats.expiry.map_or(expiry, |old| old.min(expiry)));

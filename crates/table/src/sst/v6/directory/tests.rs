@@ -24,6 +24,7 @@ fn point_directory(depth: u32, fences: &[(Vec<u8>, u64)]) -> Directory {
     let page = Page {
         data: encode(depth, &rows).unwrap().into(),
         ordinal: u32::try_from(rows.len()).unwrap(),
+        cacheable: true,
     };
     Directory::parse(&page, u64::from(page.ordinal) * 32, true).unwrap()
 }

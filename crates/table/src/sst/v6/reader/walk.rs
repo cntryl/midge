@@ -3,12 +3,21 @@
 
 use super::{
     decode_range_tombstones, invalid, range_tombstone_memory_bound, sequence, BlockHandle,
-    BloomView, Bytes, Directory, KeyState, Kind, MidgeResult, Page, Reader, FOOTER_SIZE,
+    BloomView, Bytes, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, Reader,
+    ResourceReservation, FOOTER_SIZE,
 };
 use crate::sst::fs::reader_io::visit_point_page;
-use crate::sst::v6::writer::Stats;
+use crate::sst::v6::{writer::Stats, Decoded};
 use cntryl_midge_core::types::{resolve_same_sequence, RangeTombstone, VersionContent};
 use std::collections::BTreeMap;
+
+fn retain_bound(reader: &Reader<'_>, key: &[u8]) -> MidgeResult<Bytes> {
+    let charge = reader.reserve_walk(key.len(), "V6 verification bound")?;
+    Ok(Bytes::from_owner(Decoded {
+        data: Bytes::copy_from_slice(key),
+        _charge: charge,
+    }))
+}
 
 #[derive(Default)]
 struct Run {
@@ -25,7 +34,7 @@ struct Proof {
     pages: u32,
     previous: Option<(Bytes, KeyState)>,
     duplicate_expected: bool,
-    last_start: Option<Vec<u8>>,
+    last_start: Option<Bytes>,
 }
 
 impl Proof {
@@ -84,7 +93,13 @@ impl Proof {
         Ok(())
     }
 
-    fn point(&mut self, key: Bytes, state: KeyState, first: bool) -> MidgeResult<()> {
+    fn point(
+        &mut self,
+        key: Bytes,
+        state: KeyState,
+        first: bool,
+        reader: &Reader<'_>,
+    ) -> MidgeResult<()> {
         let seq = sequence(&state);
         if let Some((old, value)) = &self.previous {
             let same = old == &key && sequence(value) == seq;
@@ -103,11 +118,29 @@ impl Proof {
             }
         }
         self.stats.points += 1;
-        self.stats.observe(&key, &key, seq);
+        self.stats
+            .observe(&key, &key, seq, |bound| retain_bound(reader, bound))?;
         if let KeyState::Value(_, _, Some(expires), _) = state {
             self.stats.expiry = Some(self.stats.expiry.map_or(expires, |old| old.min(expires)));
         }
         self.previous = Some((key, state));
+        Ok(())
+    }
+
+    fn range(&mut self, row: &RangeTombstone, reader: &Reader<'_>) -> MidgeResult<()> {
+        if row.start >= row.end
+            || self
+                .last_start
+                .as_deref()
+                .is_some_and(|old| old > row.start.as_slice())
+        {
+            return Err(invalid("unordered or empty range"));
+        }
+        self.last_start = Some(retain_bound(reader, &row.start)?);
+        self.stats.observe(&row.start, &row.end, row.seq, |bound| {
+            retain_bound(reader, bound)
+        })?;
+        self.stats.ranges += 1;
         Ok(())
     }
 }
@@ -133,27 +166,44 @@ struct RangeWalk<'a> {
 
 #[derive(Default)]
 struct Bounds {
-    first: Option<Vec<u8>>,
-    end: Vec<u8>,
+    first: Option<Bytes>,
+    end: Bytes,
     min: u64,
     max: u64,
 }
 
 impl Bounds {
-    fn add(&mut self, first: &[u8], end: &[u8], min: u64, max: u64) {
+    fn add(
+        &mut self,
+        first: &[u8],
+        end: &[u8],
+        min: u64,
+        max: u64,
+        reader: &Reader<'_>,
+    ) -> MidgeResult<()> {
         if self.first.is_none() {
-            self.first = Some(first.to_vec());
+            self.first = Some(retain_bound(reader, first)?);
             self.min = min;
         }
-        if self.end.as_slice() < end {
-            self.end = end.to_vec();
+        if self.end.as_ref() < end {
+            self.end = retain_bound(reader, end)?;
         }
         self.min = self.min.min(min);
         self.max = self.max.max(max);
+        Ok(())
     }
 }
 
 impl Reader<'_> {
+    // Retrying a whole walk would deliver already visited rows twice.
+    fn reserve_walk(&self, bytes: usize, label: &'static str) -> MidgeResult<ResourceReservation> {
+        let result = self.memory.reserve(bytes, label);
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
+            return self.memory.reserve(bytes, label);
+        }
+        result
+    }
+
     /// Visit physical point versions, including deletions, in either direction.
     /// Returning false cancels the walk before the next row is fetched.
     ///
@@ -234,6 +284,9 @@ impl Reader<'_> {
                     proof: Some(&mut proof),
                 },
             )?;
+            // The last value pins its entire data page. No range comparison
+            // can refer back to this point version.
+            proof.previous = None;
         }
         if let Some(handle) = self.footer.ranges {
             self.walk_ranges(
@@ -247,9 +300,11 @@ impl Reader<'_> {
                 },
                 &mut Bounds::default(),
             )?;
+            proof.last_start = None;
         }
         let properties = self.frame(self.footer.properties, Kind::Properties, None)?;
         proof.record(Kind::Properties, 0, self.footer.properties, &properties)?;
+        let _encoded = self.reserve_walk(proof.stats.encoded_bound(), "V6 verified properties")?;
         if properties.data() != proof.stats.encode(self.family, proof.pages)? {
             return Err(invalid("properties differ from table contents"));
         }
@@ -271,7 +326,7 @@ impl Reader<'_> {
         if let Some(proof) = walk.proof.as_deref_mut() {
             proof.record(Kind::PointIndex, dir.depth, handle, &page)?;
         }
-        let _scratch = self.memory.reserve(dir.key_bound(), "V6 scan fence")?;
+        let _scratch = self.reserve_walk(dir.key_bound(), "V6 scan fence")?;
         let mut upper = Vec::with_capacity(dir.key_bound());
         for i in order(dir.count, walk.reverse) {
             let record = dir.point(i, &mut upper)?;
@@ -306,7 +361,7 @@ impl Reader<'_> {
                             {
                                 return Err(invalid("Bloom filter misses a stored key"));
                             }
-                            proof.point(key.clone(), state.clone(), first)?;
+                            proof.point(key.clone(), state.clone(), first, self)?;
                         }
                         first = false;
                         (walk.visit)(&key, state)
@@ -370,25 +425,14 @@ impl Reader<'_> {
                 if let Some(proof) = walk.proof.as_deref_mut() {
                     proof.record(Kind::Ranges, 0, child.handle, &data)?;
                 }
-                let _charge = self
-                    .memory
-                    .reserve(range_tombstone_memory_bound(data.data()), "V6 scan ranges")?;
+                let _charge =
+                    self.reserve_walk(range_tombstone_memory_bound(data.data()), "V6 scan ranges")?;
                 let ranges = decode_range_tombstones(data.data())?;
                 for index in order(ranges.len(), walk.reverse) {
                     let row = &ranges[index];
                     if let Some(proof) = walk.proof.as_deref_mut() {
-                        if row.start >= row.end
-                            || proof
-                                .last_start
-                                .as_ref()
-                                .is_some_and(|old| old > &row.start)
-                        {
-                            return Err(invalid("unordered or empty range"));
-                        }
-                        proof.last_start = Some(row.start.clone());
-                        proof.stats.observe(&row.start, &row.end, row.seq);
-                        proof.stats.ranges += 1;
-                        summary.add(&row.start, &row.end, row.seq, row.seq);
+                        proof.range(row, self)?;
+                        summary.add(&row.start, &row.end, row.seq, row.seq, self)?;
                     }
                     if !(walk.visit)(row)? {
                         return Ok(false);
@@ -403,7 +447,7 @@ impl Reader<'_> {
                 {
                     return Err(invalid("range summary differs from child"));
                 }
-                bounds.add(record.start, record.end, record.min, record.max);
+                bounds.add(record.start, record.end, record.min, record.max, self)?;
             }
         }
         Ok(true)

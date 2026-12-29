@@ -3,6 +3,8 @@ use cntryl_midge_core::io::{FsError, FsResult, ReadFile};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod memory;
+
 #[derive(Clone)]
 struct Object {
     bytes: Bytes,
