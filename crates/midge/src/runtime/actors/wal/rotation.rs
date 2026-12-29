@@ -35,6 +35,92 @@ use cntryl_midge_durability::wal::FsWalFactoryIo;
 use std::sync::Arc;
 
 impl WalActor {
+    pub(crate) fn check_cloud_position(&self, state: &RuntimeState) -> MidgeResult<()> {
+        let selected = self
+            .writer()
+            .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix);
+        if selected != state.wal.selected
+            || selected.is_none_or(|prefix| prefix.writer_epoch != self.current_epoch)
+        {
+            return Err(MidgeError::Fenced("private WAL position changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_selected_seal(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+    ) -> MidgeResult<
+        crossbeam::channel::Receiver<
+            MidgeResult<cntryl_midge_durability::selection::remote::PrivateSeal>,
+        >,
+    > {
+        self.ensure_transition_authority(state)?;
+        if let Err(error) = self.check_cloud_position(state) {
+            self.fence_transition(state, error.to_string());
+            return Err(error);
+        }
+        if ticket.segment_id() != state.wal.open_segment()
+            || ticket.next_segment_id() != state.wal.next_segment_id()
+            || ticket.max_sequence() != self.open_segment_max_sequence()
+        {
+            let error = MidgeError::Internal("private seal ticket changed".into());
+            self.fence_transition(state, error.to_string());
+            return Err(error);
+        }
+        let owner = state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))?;
+        self.begin_io_transition(WalTransitionOperation::CloudFlush)?;
+        match owner.seal() {
+            Ok(reply) => Ok(reply),
+            Err(error @ MidgeError::Busy(_)) => {
+                self.cancel_reversible_cloud_flush(ticket)?;
+                Err(error)
+            }
+            Err(error) => {
+                self.fence_with_cause(state, error.to_string(), true);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn finish_selected_seal(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+        next: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+    ) -> MidgeResult<WalRotationReceipt> {
+        self.begin_io_transition(WalTransitionOperation::Rotate)?;
+        self.mark_transition_sealed(ticket.segment_id());
+        self.ensure_transition_authority(state)?;
+        if state.wal.open_segment() != ticket.segment_id()
+            || next.writer_epoch != self.current_epoch
+            || next.segment_id != ticket.next_segment_id()
+            || next.through != ticket.max_sequence()
+            || next.end_offset == 0
+            || self
+                .writer()
+                .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix)
+                != Some(next)
+        {
+            return Err(MidgeError::Internal(
+                "private WAL seal receipt mismatch".into(),
+            ));
+        }
+        self.finish_io_transition()?;
+        state.wal.selected = Some(next);
+        self.counters
+            .record(cntryl_midge_core::telemetry::metrics::Metrics::record_wal_flush);
+        Ok(WalRotationReceipt {
+            sealed_segment: ticket.segment_id(),
+            next_segment: next.segment_id,
+            max_sequence: next.through,
+        })
+    }
+
     /// Prepare the reversible rotation steps and submit the footer append to
     /// the writer worker. The event loop retains both the returned pending
     /// effect and the prepared ledger edit until the footer append and its

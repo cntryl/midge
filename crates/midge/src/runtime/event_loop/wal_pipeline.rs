@@ -14,8 +14,10 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod reservation;
+
 pub(super) const MAX_INFLIGHT_GROUP_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DEFERRED_CALLERS: usize = 128;
+pub(super) const MAX_DEFERRED_CALLERS: usize = 128;
 
 struct PendingGroup {
     batch: CoalescedTransactionBatch,
@@ -54,6 +56,7 @@ struct DeferredMutation {
 
 pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
+    grant: Option<reservation::PendingGrant>,
     deferred: VecDeque<DeferredMutation>,
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
@@ -75,6 +78,7 @@ impl WalCommitPipeline {
     pub(super) fn with_budgets(memory: ResourceBudget, queued_memory: ResourceBudget) -> Self {
         Self {
             pending: None,
+            grant: None,
             deferred: VecDeque::new(),
             memory,
             queued_memory,
@@ -84,10 +88,13 @@ impl WalCommitPipeline {
     }
 
     pub(super) fn has_pending_group(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.grant.is_some()
     }
 
     pub(super) fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> Option<usize> {
+        if let Some(grant) = &self.grant {
+            return Some(select.recv(&grant.receipt));
+        }
         let io = self.pending.as_ref()?.io.as_ref()?;
         Some(io.register_receipt(select))
     }
@@ -613,6 +620,7 @@ impl EventLoop {
     }
 
     pub(super) fn progress_wal_pipeline(&mut self) {
+        self.progress_cache_grant();
         self.progress_memtable_apply_group();
         if self.pipeline.memtable_apply.is_pending() {
             return;

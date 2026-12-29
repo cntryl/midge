@@ -108,6 +108,14 @@ impl EventLoop {
             return None;
         }
         self.actors.wal_actor.open_tail().last_seq.or_else(|| {
+            if self.state.wal.cloud_owner().is_some() {
+                return self
+                    .state
+                    .wal
+                    .selected
+                    .filter(|_| self.state.wal.pending_writes == 0)
+                    .map(|prefix| prefix.through);
+            }
             let open = self.state.wal.history.ledger().open_member().open;
             (self.state.wal.pending_writes == 0).then_some(open.prev.last_seq)
         })

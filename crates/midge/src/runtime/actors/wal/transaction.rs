@@ -15,6 +15,7 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::frame::{
     WAL_FRAME_HEADER_LEN, WAL_MAX_RECORD_LEN, WAL_MAX_VALUE_LEN,
 };
+use cntryl_midge_durability::wal::traits::SelectedWalPrefix;
 use cntryl_midge_durability::wal::DurabilityPolicy;
 #[cfg(all(test, feature = "failpoints"))]
 use std::sync::atomic::Ordering;
@@ -633,6 +634,41 @@ impl WalActor {
         }
     }
 
+    fn transaction_sequences(operations: usize) -> Option<u64> {
+        // Begin, one sequence per operation, then commit.
+        u64::try_from(operations).ok()?.checked_add(2)
+    }
+
+    fn required_grant(
+        last: u64,
+        prefix: SelectedWalPrefix,
+        count: u64,
+    ) -> Option<SelectedWalPrefix> {
+        use cntryl_midge_durability::wal::sequence::{allocate, Allocation, RESERVATION_BLOCK};
+        match allocate(last, prefix.sequence_limit, count)? {
+            Allocation::Ready(_) => None,
+            Allocation::NeedsReservation { through } => Some(SelectedWalPrefix {
+                sequence_limit: through.saturating_add(RESERVATION_BLOCK).min(u64::MAX - 1),
+                ..prefix
+            }),
+        }
+    }
+
+    pub(in crate::runtime) fn private_grant_for(
+        state: &RuntimeState,
+        operations: usize,
+    ) -> Option<SelectedWalPrefix> {
+        state.wal.cloud_owner()?;
+        if operations == 0 {
+            return None;
+        }
+        Self::required_grant(
+            state.sequence,
+            state.wal.selected?,
+            Self::transaction_sequences(operations)?,
+        )
+    }
+
     pub(super) fn allocate_transaction_sequences(
         &self,
         state: &mut RuntimeState,
@@ -643,15 +679,9 @@ impl WalActor {
             ops_count > 0,
             "append_transaction requires at least one operation"
         );
-        // The begin marker, one sequence per operation, the commit marker.
-        let count = u64::try_from(ops_count)
-            .ok()
-            .and_then(|ops| ops.checked_add(2))
-            .ok_or_else(|| {
-                MidgeError::ResourceLimit(
-                    "transaction operation count exceeds sequence space".into(),
-                )
-            })?;
+        let count = Self::transaction_sequences(ops_count).ok_or_else(|| {
+            MidgeError::ResourceLimit("transaction operation count exceeds sequence space".into())
+        })?;
         self.ensure_sequence_reservation(state, count)?;
         let range = state.allocate_sequences(count)?;
         let txn_id = match state.next_txn_id() {
@@ -672,7 +702,6 @@ impl WalActor {
     }
 
     fn ensure_sequence_reservation(&self, state: &mut RuntimeState, count: u64) -> MidgeResult<()> {
-        use cntryl_midge_durability::wal::sequence::{allocate, Allocation, RESERVATION_BLOCK};
         let Some(writer) = self.writer() else {
             return Ok(());
         };
@@ -688,16 +717,18 @@ impl WalActor {
             ));
         }
         state.wal.selected = Some(prefix);
-        if let Some(Allocation::NeedsReservation { through }) =
-            allocate(state.sequence, prefix.sequence_limit, count)
-        {
-            let limit = through.saturating_add(RESERVATION_BLOCK).min(u64::MAX - 1);
+        if let Some(grant) = Self::required_grant(state.sequence, prefix, count) {
+            if state.wal.cloud_owner().is_some() {
+                return Err(MidgeError::WriteStall(
+                    "private WAL awaits a shared reservation".into(),
+                ));
+            }
             let confirmed = writer
-                .reserve_sequences(limit, self.storage_io_timeout)
+                .reserve_sequences(grant.sequence_limit, self.storage_io_timeout)
                 .ok_or_else(|| MidgeError::Busy("journal reservation unavailable".into()))??;
-            if confirmed.sequence_limit < through
+            if confirmed.sequence_limit < state.sequence.saturating_add(count)
                 || confirmed
-                    != (cntryl_midge_durability::wal::traits::SelectedWalPrefix {
+                    != (SelectedWalPrefix {
                         sequence_limit: confirmed.sequence_limit,
                         ..prefix
                     })

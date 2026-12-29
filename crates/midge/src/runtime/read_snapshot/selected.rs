@@ -5,7 +5,10 @@ use super::{
     SkipListMemtable, SstFileIo, SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
-use cntryl_midge_durability::selection::{Catalog, RecoveredWal};
+use cntryl_midge_durability::selection::{
+    table::{PinnedTable, VerifiedTable},
+    Catalog, RecoveredWal,
+};
 use cntryl_midge_table::sst::{
     cache::CacheFill,
     read_memory::{IdleReadMemory, ReadMemory, ReadShare},
@@ -44,13 +47,62 @@ impl SelectedTables {
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
     ) -> MidgeResult<Arc<SstReadView>> {
+        Self::open_pinned(
+            catalog,
+            family,
+            replayed_through,
+            budget,
+            pools,
+            |table, memory| table.pin_local(fs, memory),
+        )
+    }
+
+    pub(crate) fn open_cloud(
+        fs: &Arc<dyn Fs>,
+        selected: &cntryl_midge_durability::selection::remote::CloudSelection,
+        family: u32,
+        replayed_through: u64,
+        memory: &crate::runtime::memory::EngineMemory,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> MidgeResult<Arc<SstReadView>> {
+        let check = || {
+            if deadline.is_expired() {
+                return Err(MidgeError::Timeout(
+                    "cloud snapshot admission expired".into(),
+                ));
+            }
+            Ok(())
+        };
+        check()?;
+        let view = Self::open_pinned(
+            selected.catalog(),
+            family,
+            replayed_through,
+            &memory.foreground,
+            Some(memory),
+            |table, _| selected.pin(table.id(), fs.clone(), deadline),
+        )?;
+        check()?;
+        Ok(view)
+    }
+
+    fn open_pinned(
+        catalog: &Catalog,
+        family: u32,
+        replayed_through: u64,
+        budget: &ResourceBudget,
+        pools: Option<&crate::runtime::memory::EngineMemory>,
+        pin: impl Fn(&VerifiedTable, &ReadMemory) -> MidgeResult<PinnedTable>,
+    ) -> MidgeResult<Arc<SstReadView>> {
         let mut through = replayed_through.max(catalog.family_frontier(family)?);
         let tables = || {
             catalog
                 .tables()
                 .filter(|(_, table)| table.id().family == family)
         };
-        let count = tables().count();
+        let (count, handles) = tables().fold((0_usize, 0_usize), |(count, bytes), (_, table)| {
+            (count + 1, bytes.saturating_add(table.remote_pin_bytes()))
+        });
         // Include the reader, shared file metadata, and index slots. The
         // tail and all decoded pages charge themselves when a reader opens.
         let fixed = std::mem::size_of::<Reader<'static>>()
@@ -59,6 +111,7 @@ impl SelectedTables {
             + 16 * std::mem::size_of::<usize>();
         let bytes = count
             .saturating_mul(fixed)
+            .saturating_add(handles)
             .saturating_add(size_of::<Self>() + size_of::<SstReadView>());
         let mut index = budget.reserve(bytes, "selected SST index")?;
         let readers = Arc::new(cache::Readers::new(count));
@@ -73,7 +126,7 @@ impl SelectedTables {
         );
         let mut files = Vec::with_capacity(count);
         for (level, table) in tables() {
-            let pin = table.pin_local(fs, &memory)?;
+            let pin = pin(table, &memory)?;
             let reader = pin.reader(memory.clone())?;
             let properties = reader.properties()?;
             let name = table.id().name();
@@ -114,6 +167,36 @@ impl SelectedTables {
     }
 }
 
+impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
+    type Error = MidgeError;
+
+    fn try_from(input: super::CloudSnapshot<'_>) -> MidgeResult<Self> {
+        let super::CloudSnapshot {
+            fs,
+            selected,
+            recovered,
+            family,
+            read_time_millis,
+            deadline,
+            memory,
+        } = input;
+        if selected.root() != &recovered.root {
+            return Err(MidgeError::WriteConflict(
+                "cloud replay and table selections differ".into(),
+            ));
+        }
+        let view =
+            SelectedTables::open_cloud(&fs, selected, family, recovered.through, memory, deadline)?;
+        Ok(Self::from_recovered_view(
+            fs,
+            recovered,
+            family,
+            read_time_millis,
+            view,
+        ))
+    }
+}
+
 impl ReadSnapshot {
     /// Reconstruct the immutable view from the same root used for WAL replay.
     /// The caller pins that cut until the selected file handles are open.
@@ -134,12 +217,28 @@ impl ReadSnapshot {
             budget,
             None,
         )?;
+        Ok(Self::from_recovered_view(
+            fs,
+            recovered,
+            family,
+            read_time_millis,
+            view,
+        ))
+    }
+
+    fn from_recovered_view(
+        fs: Arc<dyn Fs>,
+        recovered: &RecoveredWal,
+        family: u32,
+        read_time_millis: u64,
+        view: Arc<SstReadView>,
+    ) -> Self {
         let memtable = recovered
             .memtables
             .get(&family)
             .cloned()
             .unwrap_or_else(|| Arc::new(SkipListMemtable::new()));
-        Ok(Self::new_with_view_resources(
+        Self::new_with_view_resources(
             family,
             memtable,
             Vec::new(),
@@ -149,7 +248,7 @@ impl ReadSnapshot {
             false,
             read_time_millis,
             None,
-        ))
+        )
     }
 
     pub(crate) fn selected_through(&self) -> u64 {

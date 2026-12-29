@@ -250,6 +250,7 @@ impl EventLoop {
     pub(super) fn progress_pass(&mut self, msg_rx: &Receiver<RuntimeMsg>) {
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         if self.publication.verification_barrier.token.is_some() {
+            self.progress_selected_publication();
             self.wake_write_stall_waiters();
             self.wake_flush_waiters_for_terminal_fencing();
             // Mutations stay deferred behind the barrier, so sync only what
@@ -270,6 +271,7 @@ impl EventLoop {
     pub(super) fn background_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.progress_cloud_seal();
         self.progress_wal_pipeline();
+        self.progress_selected_publication();
         if self.wal_group_in_flight() {
             return;
         }
@@ -518,6 +520,7 @@ impl EventLoop {
         let validation = validation_rx.as_ref().map(|rx| select.recv(rx));
         let storage = storage_rx.as_ref().map(|rx| select.recv(rx));
         let wal = self.pipeline.wal_commits.register_receipt(&mut select);
+        self.register_selected_receipt(&mut select);
         self.pipeline
             .memtable_apply
             .register_completion(&mut select);

@@ -18,6 +18,9 @@ use cntryl_midge_table::{
 use std::sync::Arc;
 use std::time::Duration;
 
+mod live;
+mod snapshot;
+
 const ID: TableId = TableId {
     database: [9; 16],
     family: 4,

@@ -496,6 +496,32 @@ impl WalActor {
         self.io = WalIoState::Open { fs, writer };
     }
 
+    /// Stop the private WAL before asking the cloud owner to release.
+    /// Dropping the writer joins its worker and reports the closed tip.
+    pub(crate) fn close_private_wal(&mut self, state: &RuntimeState) -> MidgeResult<()> {
+        let WalIoState::Open { fs, writer } = &self.io else {
+            return Err(MidgeError::Fenced("private WAL not open".into()));
+        };
+        let owner = state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing private WAL owner".into()))?;
+        owner.check(fs, self.current_epoch)?;
+        if state.wal.pending_writes != 0
+            || self.open_segment_max_sequence() != 0
+            || writer.selected_prefix() != state.wal.selected
+        {
+            return Err(MidgeError::Busy("private WAL not drained".into()));
+        }
+        self.io = WalIoState::Fenced {
+            fs: fs.clone(),
+            reason: "private WAL closed".into(),
+            sealed_segment: None,
+            authority_lost: false,
+        };
+        Ok(())
+    }
+
     fn writer(&self) -> Option<&dyn WalWriter> {
         match &self.io {
             WalIoState::Open { writer, .. }
@@ -809,7 +835,7 @@ impl WalActor {
         let io = if let Some(writer) =
             state
                 .wal
-                .take_local_writer(&state.fs, writer_epoch, storage_io_timeout)?
+                .take_selected_writer(&state.fs, writer_epoch, storage_io_timeout)?
         {
             WalIoState::Open {
                 fs: state.fs.clone(),

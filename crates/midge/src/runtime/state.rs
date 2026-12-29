@@ -41,6 +41,17 @@ pub(crate) struct LocalStartup<'a> {
     pub timeout: Duration,
 }
 
+pub(crate) struct CloudStartup<'a> {
+    pub db_path: &'a std::path::Path,
+    pub fs: Arc<dyn Fs>,
+    pub writer: cntryl_midge_durability::selection::remote::Writer,
+    pub cache: cntryl_midge_durability::selection::local::CacheJournal,
+    pub replay: cntryl_midge_durability::selection::RecoveredWal,
+    pub memory: &'a super::memory::EngineMemory,
+    pub timeout: Duration,
+    pub deadline: cntryl_midge_core::common::OperationDeadline,
+}
+
 const MAX_RECENT_DELETE_RANGES: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct RecentDeleteRange {
@@ -296,7 +307,7 @@ pub struct WalState {
     /// Active prefix confirmed by the journal worker. A ledger-backed writer
     /// derives its segment from the ledger instead.
     pub(crate) selected: Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix>,
-    local_journal: Option<Box<selected_wal::LocalJournal>>,
+    journal: Option<Box<selected_wal::SelectedJournal>>,
     /// The segment ledger for ledger-backed and in-memory writers.
     pub(crate) history: crate::runtime::wal_history::WalHistory,
 }
@@ -309,7 +320,7 @@ impl WalState {
             frontiers: crate::runtime::frontiers::WalFrontiers::default(),
             appended_bytes: 0,
             selected: None,
-            local_journal: None,
+            journal: None,
             history,
         }
     }
@@ -317,6 +328,10 @@ impl WalState {
     /// Record cloud durability through `sequence`, and over the sequences
     /// no record holds below the open segment (#843).
     pub(crate) fn advance_cloud_through(&mut self, sequence: u64) {
+        if self.cloud_owner().is_some() {
+            self.frontiers.advance_cloud_to(sequence);
+            return;
+        }
         let open = self.history.ledger().open_member().open;
         self.frontiers
             .advance_cloud_over(sequence, open.prev.last_seq, open.first_seq);
@@ -524,7 +539,7 @@ pub struct RecoveryStats {
 /// The manifest and its derived SST read view share one invalidation owner.
 pub struct ManifestRuntimeState {
     manifest: Manifest,
-    selected_views: Option<snapshots::LocalViews>,
+    selected_views: Option<snapshots::SelectedViews>,
     read_views: std::cell::RefCell<crate::runtime::sst_read_view::SstReadViewCache>,
 }
 
@@ -1619,9 +1634,9 @@ impl RuntimeState {
         epoch: u64,
     ) -> MidgeResult<Option<crate::runtime::wal_history::SealedSegment>> {
         if let Some(prefix) = self.wal.selected {
-            // Local selection already sealed the old tail and reserved the
-            // next range under the new lease. Never start a second ledger.
-            self.wal.check_local_epoch(epoch)?;
+            // Selection already sealed the old tail and reserved the next
+            // range under the new lease. Never start a second ledger.
+            self.wal.check_journal_epoch(epoch)?;
             if self.sequence > prefix.through {
                 return Err(MidgeError::Fenced("recovery exceeds journal floor".into()));
             }

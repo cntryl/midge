@@ -36,6 +36,9 @@ impl RuntimeDispatcher {
         let Some(msg) = event_loop.gate_message_for_flush_publication(msg) else {
             return HandleOutcome::Continue;
         };
+        let Some(msg) = event_loop.gate_cache_grant(msg) else {
+            return HandleOutcome::Continue;
+        };
 
         match msg {
             RuntimeMsg::CheckWriteStall { request_id, cf_id } => {

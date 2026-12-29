@@ -30,6 +30,18 @@ pub struct ReadSnapshot {
     pub read_time_millis: u64,
 }
 
+/// Inputs for one recovered cloud family. The selection owns the provider,
+/// while the runtime owns the shared read, index and replay memory pools.
+pub(crate) struct CloudSnapshot<'a> {
+    pub fs: Arc<dyn Fs>,
+    pub selected: &'a cntryl_midge_durability::selection::remote::CloudSelection,
+    pub recovered: &'a cntryl_midge_durability::selection::RecoveredWal,
+    pub family: u32,
+    pub read_time_millis: u64,
+    pub deadline: &'a cntryl_midge_core::common::OperationDeadline,
+    pub memory: &'a crate::runtime::memory::EngineMemory,
+}
+
 /// Shared immutable sources. Capturing a new TTL read time only clones an Arc.
 #[doc(hidden)]
 pub struct ReadSnapshotSources {

@@ -1,14 +1,16 @@
-//! Assemble the local runtime directly from the verified WAL and family
+//! Assemble the runtime directly from the verified WAL and family
 //! catalog. Do not run ledger replay, directory repair or legacy cleanup.
 use super::{
-    recovery::RecoveredStartup, Arc, ColumnFamilyState, HashMap, LocalStartup, MidgeError,
-    MidgeResult, RuntimePersistence, RuntimeState, WalRecoveryState, WalState,
+    recovery::RecoveredStartup, Arc, CloudStartup, ColumnFamilyState, HashMap, LocalStartup,
+    MidgeError, MidgeResult, RuntimePersistence, RuntimeState, WalRecoveryState, WalState,
 };
 use crate::runtime::memory::EngineMemory;
 use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_durability::selection::{local, RecoveredWal};
+use cntryl_midge_core::io::Fs;
+use cntryl_midge_durability::selection::{local, Catalog, RecoveredWal, Root};
 use cntryl_midge_durability::RecoveryPolicy;
+use std::path::Path;
 
 #[cfg(test)]
 impl TryFrom<LocalStartup<'_>> for RuntimeState {
@@ -44,10 +46,107 @@ impl RuntimeState {
         if selected.root().owner != owner || !selected.belongs_to(&fs) {
             return Err(MidgeError::Fenced("foreign local journal".into()));
         }
-        let epoch = selected.root().epoch;
-        let recovered = local_recovery(&selected, replay)?;
+        // The new local claim may rotate the WAL or reserve fresh IDs, but
+        // it must preserve the exact catalog used to filter replay.
+        let root = selected.root();
+        if replay.root.database != root.database
+            || replay.root.manifest != root.manifest
+            || replay.root.intents != root.intents
+        {
+            return Err(MidgeError::Fenced(
+                "catalog changed after local replay".into(),
+            ));
+        }
+        let recovered = selected_recovery(root, selected.catalog(), replay, 0)?;
         wal.frontiers =
             crate::runtime::frontiers::WalFrontiers::recovered_at(recovered.wal.recovered_sequence);
+        let mut state = Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, pools)?;
+        let budget = state.local_view_budget()?;
+        state.install_local_views(selected, &budget)?;
+        Ok(state)
+    }
+}
+
+impl TryFrom<CloudStartup<'_>> for RuntimeState {
+    type Error = MidgeError;
+
+    fn try_from(startup: CloudStartup<'_>) -> MidgeResult<Self> {
+        let CloudStartup {
+            db_path,
+            fs,
+            writer,
+            cache,
+            replay,
+            memory,
+            timeout,
+            deadline,
+        } = startup;
+        if deadline.is_expired() {
+            return Err(MidgeError::Timeout("cloud startup deadline expired".into()));
+        }
+        writer.check_cache_binding(&cache, &fs)?;
+        let selected = writer.read_selection()?;
+        let root = selected.root();
+        if root != &replay.root {
+            return Err(MidgeError::WriteConflict(
+                "cloud startup cut changed".into(),
+            ));
+        }
+        if root.epoch != selected.writer_epoch()
+            || root.active.is_some()
+            || root.remote_ancestor.is_some()
+        {
+            return Err(MidgeError::Fenced(
+                "foreign cloud recovery selection".into(),
+            ));
+        }
+        if selected.has_pending_intents() {
+            return Err(MidgeError::Fenced(
+                "unsettled cloud publication at startup".into(),
+            ));
+        }
+        // Validate the cut before transferring the sole append worker and
+        // cloud writer to the runtime.
+        let cloud_through = selected.wal_through();
+        let recovered = selected_recovery(root, selected.catalog(), replay, cloud_through)?;
+        let private = cache.into_writer(memory.wal.clone())?;
+        let owner = writer.into_cache_owner(memory.wal.clone(), timeout)?;
+        let mut wal = WalState::with_cache(private, owner)?;
+        wal.check_cloud_selection(&fs, &selected)?;
+        let prefix = wal
+            .selected
+            .ok_or_else(|| MidgeError::Fenced("missing private WAL prefix".into()))?;
+        let visible = recovered.wal.recovered_sequence;
+        if prefix.writer_epoch != root.epoch
+            || prefix.sequence_limit != root.sequence_limit
+            || prefix.segment_id > root.segment_limit
+            || prefix.through > root.sequence_limit
+            || visible > prefix.through
+        {
+            return Err(MidgeError::Fenced(
+                "cloud recovery outside the private WAL grant".into(),
+            ));
+        }
+        // Only the verified remote tip proves cloud durability. Neither a
+        // private suffix nor a sequence reservation extends that proof.
+        wal.frontiers = crate::runtime::frontiers::WalFrontiers::recovered_at(visible);
+        wal.frontiers.reset_cloud_for_recovery(cloud_through);
+        let mut state =
+            Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, Some(memory))?;
+        state.install_cloud_views(selected, memory, &deadline)?;
+        Ok(state)
+    }
+}
+
+impl RuntimeState {
+    fn assemble_selected(
+        db_path: &Path,
+        fs: Arc<dyn Fs>,
+        wal: WalState,
+        epoch: u64,
+        recovered: RecoveredStartup,
+        pools: Option<&EngineMemory>,
+    ) -> MidgeResult<Self> {
         let mut state = Self::assemble_recovery(
             db_path,
             RuntimePersistence::Durable,
@@ -60,8 +159,6 @@ impl RuntimeState {
         state.wal = wal;
         state.writer_epoch = epoch;
         state.memory = pools.cloned();
-        let budget = state.local_view_budget()?;
-        state.install_local_views(selected, &budget)?;
         Ok(state)
     }
 
@@ -75,25 +172,16 @@ impl RuntimeState {
     }
 }
 
-fn local_recovery(
-    selected: &local::LocalSelection,
+fn selected_recovery(
+    root: &Root,
+    catalog: &Catalog,
     mut replay: RecoveredWal,
+    cloud_through: u64,
 ) -> MidgeResult<RecoveredStartup> {
-    // The new claim can rotate the WAL and reserve fresh IDs. It must
-    // preserve the exact catalog against which replay filtered the rows.
-    let root = selected.root();
-    if replay.root.database != root.database
-        || replay.root.manifest != root.manifest
-        || replay.root.intents != root.intents
-    {
-        return Err(MidgeError::Fenced(
-            "catalog changed after local replay".into(),
-        ));
-    }
-    let mut recovered_sequence = replay.through;
+    let mut recovered_sequence = replay.through.max(cloud_through);
     let mut column_families = HashMap::new();
-    for (family, name) in selected.catalog().families() {
-        recovered_sequence = recovered_sequence.max(selected.catalog().family_frontier(family)?);
+    for (family, name) in catalog.families() {
+        recovered_sequence = recovered_sequence.max(catalog.family_frontier(family)?);
         let mut state = ColumnFamilyState::new(family, name.into());
         if let Some(recovered) = replay.memtables.remove(&family) {
             state.memtable = recovered;
@@ -107,7 +195,7 @@ fn local_recovery(
     }
     Ok(RecoveredStartup {
         opened_in_salvage_mode: false,
-        // install_local_views reserves the projection and installs all
+        // install_views reserves the projection and installs all
         // family frontiers and file metadata together before admission.
         manifest: super::Manifest::default(),
         // Selected intents belong to the catalog and have no independent

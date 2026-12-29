@@ -184,6 +184,7 @@ struct PipelineCoordination {
     durability: DurabilityCoordinator,
     wal_transition: crate::runtime::wal_transition::WalTransitionProtocol,
     pending_cloud_seal: Option<cloud_integration::sealing::PendingCloudSeal>,
+    selected_publication: Option<cloud_integration::sealing::SelectedPublication>,
     flush_worker_result_rx: crossbeam::channel::Receiver<FlushWorkerResult>,
     deferred_flush_results: std::collections::VecDeque<FlushWorkerResult>,
     pending_flush_mirrors: std::collections::VecDeque<flush_pipeline::PendingFlushMirror>,
@@ -362,6 +363,7 @@ impl EventLoop {
                 durability,
                 wal_transition: crate::runtime::wal_transition::WalTransitionProtocol::new(),
                 pending_cloud_seal: None,
+                selected_publication: None,
                 flush_worker_result_rx,
                 deferred_flush_results: std::collections::VecDeque::new(),
                 pending_flush_mirrors: std::collections::VecDeque::new(),
@@ -496,6 +498,11 @@ impl EventLoop {
         recovered_cloud_wal: &RecoveredCloudWalConfig,
         startup_scope: Option<&cntryl_midge_core::common::DeadlineScope>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            check_startup_scope(startup_scope, "private WAL initialization")?;
+            owner.check(&self.state.fs, self.state.writer_epoch)?;
+            return self.actors.wal_actor.check_cloud_position(&self.state);
+        }
         if let Some(storage) = hybrid_storage {
             if storage.wal_control_headroom() != 0 {
                 let bytes = self
@@ -624,6 +631,21 @@ impl EventLoop {
     ) -> cntryl_midge_core::common::MidgeResult<Option<crate::runtime::wal_history::SealedSegment>>
     {
         Self::check_existing_levels(state, &config.compaction_levels)?;
+        let private = state.wal.cloud_owner().is_some();
+        let selected_cloud = state.wal.selected.is_some()
+            && config.wal_durability_policy
+                == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync;
+        if private != selected_cloud
+            || (private
+                && (state.is_memory_mode()
+                    || config.hybrid_storage.is_some()
+                    || !config.recovered_cloud_wal_segments.is_empty()
+                    || !config.recovered_local_wal_segments.is_empty()))
+        {
+            return Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(
+                "private WAL requires a selected CloudAsync runtime without legacy recovery".into(),
+            ));
+        }
         state.begin_wal_epoch(config.writer_epoch)
     }
 
@@ -784,6 +806,9 @@ impl EventLoop {
     /// Whether work accepted earlier may still finish. An unsettled
     /// column-family change refuses new work only.
     fn check_accepted_work_authority(&self) -> cntryl_midge_core::common::MidgeResult<()> {
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            owner.check(&self.state.fs, self.state.writer_epoch)?;
+        }
         if self.state.manifest.is_selected() {
             self.state.ensure_metadata_current()?;
         }
@@ -813,6 +838,9 @@ impl EventLoop {
         &self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            owner.check(&self.state.fs, self.state.writer_epoch)?;
+        }
         self.authority.fencing.validate_lease_within(deadline)
     }
 

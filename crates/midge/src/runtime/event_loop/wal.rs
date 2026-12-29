@@ -71,7 +71,11 @@ impl EventLoop {
         op_count: usize,
     ) {
         let policy = durability_policy.unwrap_or_else(|| self.actors.wal_actor.durability_policy());
-        if !caller.is_upload_origin() || op_count == 0 || policy == DurabilityPolicy::BestEffort {
+        if self.state.wal.cloud_owner().is_some()
+            || !caller.is_upload_origin()
+            || op_count == 0
+            || policy == DurabilityPolicy::BestEffort
+        {
             return;
         }
         let segment_id = self.state.wal.open_segment();
@@ -596,15 +600,18 @@ impl WalCoordinator {
         // the cloud holds it once every segment before the open one is
         // durable, which the newest inflight segment's acknowledgement
         // proves.
-        let open_first_seq = event_loop
-            .state
-            .wal
-            .history
-            .ledger()
-            .open_member()
-            .open
-            .first_seq;
-        if inflight_segment.is_none() && sequence < open_first_seq {
+        if inflight_segment.is_none()
+            && event_loop.state.wal.cloud_owner().is_none()
+            && sequence
+                < event_loop
+                    .state
+                    .wal
+                    .history
+                    .ledger()
+                    .open_member()
+                    .open
+                    .first_seq
+        {
             inflight_segment = event_loop.pipeline.durability.newest_inflight_segment();
         }
         if !wait_for_ack || event_loop.state.wal.frontiers.cloud_durable() >= sequence {

@@ -467,6 +467,12 @@ impl EventLoop {
         msg: RuntimeMsg,
         batch: &mut CoalescedTransactionBatch,
     ) -> bool {
+        // Finish the current prefix before changing its grant. The next
+        // dispatch reserves for this request in FIFO order.
+        if self.cache_grant_needed(&msg).is_some() {
+            self.routing.pending_msg = Some(msg);
+            return false;
+        }
         match msg {
             RuntimeMsg::ApplyTransaction {
                 request_id,

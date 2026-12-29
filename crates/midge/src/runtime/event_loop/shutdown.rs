@@ -244,7 +244,7 @@ impl EventLoop {
         // of otherwise uncovered WAL segments. If remote WAL durability or an
         // earlier flush failed, retain WAL authority and report the shutdown
         // failure instead of attempting the authority switch.
-        if cloud_async && shutdown_error.is_none() {
+        if cloud_async && shutdown_error.is_none() && self.state.wal.cloud_owner().is_none() {
             if let Err(error) = trace_shutdown_phase(
                 "active-cloud-memtable-checkpoint",
                 Some(&cloud_shutdown_deadline),
@@ -260,6 +260,9 @@ impl EventLoop {
             &mut shutdown_error,
         );
         self.state.invalidate_unsettled_flush_accounting();
+        if self.state.wal.cloud_owner().is_some() && shutdown_error.is_none() {
+            shutdown_error = self.release_selected_cloud(&cloud_shutdown_deadline).err();
+        }
 
         // Flush completion and other worker progress can restore a deferred
         // caller into `pending_msg` while shutdown drains. The run loop exits
@@ -278,6 +281,22 @@ impl EventLoop {
         }
 
         HandleOutcome::Break
+    }
+
+    fn release_selected_cloud(
+        &mut self,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        if self.state.column_families.keys().any(|&family| {
+            self.state
+                .family_awaits_flush_for_durability(family, self.state.applied_sequence)
+        }) {
+            return Err(MidgeError::WriteStall(
+                "unlogged cloud writes require a flush".into(),
+            ));
+        }
+        self.actors.wal_actor.close_private_wal(&self.state)?;
+        self.state.wal.release_cloud(deadline)
     }
 
     fn drain_cloud_uploads_before_final_seal(
@@ -471,6 +490,9 @@ impl EventLoop {
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> Option<MidgeError> {
+        if self.state.wal.cloud_owner().is_some() {
+            return self.drain_selected_cloud_within(deadline).err();
+        }
         let storage = self
             .actors
             .cloud_coordinator

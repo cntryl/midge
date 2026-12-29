@@ -88,6 +88,19 @@ impl EventLoop {
         event: cntryl_midge_storage::StorageEvent,
         deadline: Option<&OperationDeadline>,
     ) {
+        // Only the cache owner's exact receipt can discharge a selected cut.
+        if self.state.wal.cloud_owner().is_some()
+            && matches!(
+                event,
+                cntryl_midge_storage::StorageEvent::CloudAck { .. }
+                    | cntryl_midge_storage::StorageEvent::CloudFail { .. }
+                    | cntryl_midge_storage::StorageEvent::CloudWalPublicationComplete { .. }
+                    | cntryl_midge_storage::StorageEvent::CloudWalPruneComplete { .. }
+                    | cntryl_midge_storage::StorageEvent::CloudWalPruneAttemptFailed { .. }
+            )
+        {
+            return;
+        }
         if self.publication.verification_barrier.is_active()
             && !Self::is_verification_safe_storage_event(&event)
         {
@@ -303,6 +316,21 @@ impl EventLoop {
             }
         }
 
+        if self.state.wal.cloud_owner().is_some() {
+            // The selected history retains its own immutable WAL. Never retire
+            // these segments through the legacy file ledger.
+            for segment in ready_segments {
+                if let Err(error) = self
+                    .pipeline
+                    .wal_transition
+                    .retire_cloud_durable(segment.segment_id)
+                {
+                    self.fence_cloud_ack_transition(ready_segments, &error);
+                    return;
+                }
+            }
+            return;
+        }
         let ready_ids: Vec<u64> = ready_segments
             .iter()
             .map(|segment| segment.segment_id)

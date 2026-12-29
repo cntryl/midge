@@ -5,6 +5,9 @@ use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use std::time::Instant;
 
+mod selected;
+pub(in crate::runtime::event_loop) use selected::SelectedPublication;
+
 struct CloudSealPlan {
     segment_id: u64,
     next_segment_id: u64,
@@ -24,6 +27,7 @@ pub(in crate::runtime::event_loop) struct PendingCloudSeal {
 }
 
 enum CloudSealStage {
+    Selected(selected::SealReceipt),
     PrefixSync {
         physical: cntryl_midge_durability::wal::traits::WalPendingSync,
         expected: cntryl_midge_durability::wal::traits::WalSyncPrefix,
@@ -79,11 +83,20 @@ impl EventLoop {
             plan.next_segment_id,
             plan.expected_max_sequence,
         )?;
-        let submitted =
+        let submitted = if self.state.wal.cloud_owner().is_some() {
             self.actors
                 .wal_actor
-                .submit_cloud_upload_flush(&mut self.state, &deadline, &ticket);
-        let (physical, expected, submitted_max) = match submitted {
+                .submit_selected_seal(&mut self.state, &ticket)
+                .map(|receipt| (CloudSealStage::Selected(receipt), ticket.max_sequence()))
+        } else {
+            self.actors
+                .wal_actor
+                .submit_cloud_upload_flush(&mut self.state, &deadline, &ticket)
+                .map(|(physical, expected, through)| {
+                    (CloudSealStage::PrefixSync { physical, expected }, through)
+                })
+        };
+        let (stage, submitted_max) = match submitted {
             Ok(submitted) => submitted,
             Err(error) => {
                 self.settle_failed_seal_step(ticket, &error);
@@ -99,7 +112,7 @@ impl EventLoop {
         }
         self.pipeline.pending_cloud_seal = Some(PendingCloudSeal {
             ticket,
-            stage: Some(CloudSealStage::PrefixSync { physical, expected }),
+            stage: Some(stage),
             plan,
             deadline,
             started: Instant::now(),
@@ -116,14 +129,36 @@ impl EventLoop {
         sequence: u64,
         wait_for_ack: bool,
     ) -> cntryl_midge_core::common::MidgeResult<bool> {
+        let waiter = CloudSealWaiter {
+            request_id,
+            sequence,
+            wait_for_ack,
+        };
+        if let Some(publication) = self.pipeline.selected_publication.as_mut() {
+            use crate::runtime::event_loop::wal_pipeline::MAX_DEFERRED_CALLERS;
+            if admission.is_expired() {
+                return Err(cntryl_midge_core::common::MidgeError::Timeout(
+                    "cloud seal admission expired".into(),
+                ));
+            }
+            if publication.following.len() >= MAX_DEFERRED_CALLERS {
+                let router = &self.routing.router;
+                publication
+                    .following
+                    .retain(|queued| router.registered_at(queued.request_id).is_some());
+                if publication.following.len() >= MAX_DEFERRED_CALLERS {
+                    return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+                        "deferred cloud seal queue full".into(),
+                    ));
+                }
+            }
+            publication.following.push(waiter);
+            return Ok(true);
+        }
         let started = self.start_cloud_seal_within(admission)?;
         if started {
             if let Some(pending) = self.pipeline.pending_cloud_seal.as_mut() {
-                pending.waiters.push(CloudSealWaiter {
-                    request_id,
-                    sequence,
-                    wait_for_ack,
-                });
+                pending.waiters.push(waiter);
             }
         }
         Ok(started)
@@ -164,6 +199,7 @@ impl EventLoop {
             return;
         };
         match stage {
+            CloudSealStage::Selected(receipt) => self.progress_selected_seal(pending, receipt),
             CloudSealStage::PrefixSync { physical, expected } => {
                 self.progress_cloud_seal_prefix(pending, physical, expected);
             }
@@ -183,6 +219,10 @@ impl EventLoop {
             return;
         };
         let terminal = match &stage {
+            CloudSealStage::Selected(receipt) => !matches!(
+                receipt.try_recv(),
+                Err(crossbeam::channel::TryRecvError::Empty)
+            ),
             CloudSealStage::PrefixSync { physical, .. }
             | CloudSealStage::FooterSync { physical, .. } => physical.try_complete().is_some(),
             CloudSealStage::FooterAppend { physical, .. } => physical.try_complete().is_some(),
@@ -427,6 +467,15 @@ impl EventLoop {
             self.fail_cloud_seal_waiters(waiters, &error);
             return;
         }
+        self.route_cloud_seal_waiters(plan, started, waiters);
+    }
+
+    fn route_cloud_seal_waiters(
+        &mut self,
+        plan: &CloudSealPlan,
+        started: Instant,
+        waiters: Vec<CloudSealWaiter>,
+    ) {
         self.state.diagnostics.record(|metrics| {
             metrics.record_cloud_async_wal_segment_sealed(
                 plan.bytes_buffered,
@@ -520,6 +569,18 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
         sync: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<Option<(u64, u64)>> {
+        if self.state.wal.cloud_owner().is_some() {
+            self.drain_selected_cloud_within(deadline)?;
+            let cut = (
+                self.state.wal.open_segment(),
+                self.actors.wal_actor.open_segment_max_sequence(),
+            );
+            if !self.start_cloud_seal_within(deadline)? {
+                return Ok(None);
+            }
+            self.drain_selected_cloud_within(deadline)?;
+            return Ok(Some(cut));
+        }
         let Some(plan) = self.prepare_cloud_seal(deadline)? else {
             return Ok(None);
         };
@@ -608,11 +669,6 @@ impl EventLoop {
         // A fenced protocol refuses before reading the ledger, which may
         // already have recorded the rotation that fenced it.
         self.pipeline.wal_transition.ensure_ready()?;
-        let Some(storage) = self.actors.cloud_coordinator.hybrid_storage.clone() else {
-            return Err(cntryl_midge_core::common::MidgeError::Internal(
-                "CloudAsync requires HybridStorage".to_string(),
-            ));
-        };
         if self.state.is_memory_mode() || self.state.wal.pending_writes == 0 {
             return Ok(None);
         }
@@ -625,7 +681,7 @@ impl EventLoop {
         self.validate_accepted_wal_authority_within(deadline)?;
 
         let segment_id = self.state.wal.open_segment();
-        let next_segment_id = self.state.wal.history.ledger().next_segment_id();
+        let next_segment_id = self.state.wal.next_segment_id();
         let expected_max_sequence = self.actors.wal_actor.open_segment_max_sequence();
         if self.pipeline.durability.current_key() != segment_id {
             let error = cntryl_midge_core::common::MidgeError::Internal(format!(
@@ -636,12 +692,25 @@ impl EventLoop {
             return Err(error);
         }
         let bytes_buffered = self.actors.wal_actor.bytes_since_sync() as u64;
-        let existing_bytes = self
-            .state
-            .fs
-            .metadata(&cntryl_midge_durability::wal::segment_key(segment_id))
-            .map_or(0, |metadata| metadata.len);
-        storage.ensure_wal_upload_capacity(existing_bytes.max(bytes_buffered))?;
+        if self.state.wal.cloud_owner().is_none() {
+            let Some(storage) = self.actors.cloud_coordinator.hybrid_storage.as_ref() else {
+                return Err(cntryl_midge_core::common::MidgeError::Internal(
+                    "CloudAsync requires HybridStorage".to_string(),
+                ));
+            };
+            let existing_bytes = self
+                .state
+                .fs
+                .metadata(&cntryl_midge_durability::wal::segment_key(segment_id))
+                .map_or(0, |metadata| metadata.len);
+            storage.ensure_wal_upload_capacity(existing_bytes.max(bytes_buffered))?;
+        } else if self.pipeline.selected_publication.is_some()
+            || self.pipeline.durability.newest_inflight_segment().is_some()
+        {
+            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+                "private WAL publication in progress".into(),
+            ));
+        }
         Ok(Some(CloudSealPlan {
             segment_id,
             next_segment_id,
@@ -702,10 +771,12 @@ impl EventLoop {
         self.pipeline
             .durability
             .record_cloud_segment_inflight(segment_id, max_sequence);
-        self.actors
-            .cloud_coordinator
-            .cloud_wal
-            .queue_sealed(segment_id, max_sequence);
+        if self.state.wal.cloud_owner().is_none() {
+            self.actors
+                .cloud_coordinator
+                .cloud_wal
+                .queue_sealed(segment_id, max_sequence);
+        }
         self.pipeline.wal_transition.note_queued(segment_id)?;
         WalTransitionBoundary::AfterSegmentRegistration.check()?;
         WalTransitionBoundary::BeforeAccountingTransfer.check()?;
@@ -733,10 +804,12 @@ impl EventLoop {
         self.pipeline
             .durability
             .record_cloud_segment_inflight(segment_id, max_sequence);
-        self.actors
-            .cloud_coordinator
-            .cloud_wal
-            .queue_sealed(segment_id, max_sequence);
+        if self.state.wal.cloud_owner().is_none() {
+            self.actors
+                .cloud_coordinator
+                .cloud_wal
+                .queue_sealed(segment_id, max_sequence);
+        }
         if let Err(registration_error) = self.pipeline.wal_transition.note_queued(segment_id) {
             tracing::error!(%registration_error, segment_id, "failed to retain sealed WAL transition obligation");
         }
@@ -865,6 +938,9 @@ impl EventLoop {
         if !self.actors.wal_actor.is_cloud_async() {
             return Ok(());
         }
+        if self.state.wal.cloud_owner().is_some() {
+            return self.pipeline.wal_transition.ensure_ready();
+        }
         let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage else {
             return Err(cntryl_midge_core::common::MidgeError::Internal(
                 "CloudAsync requires HybridStorage".to_string(),
@@ -910,6 +986,7 @@ impl EventLoop {
     /// loop spinning.
     pub(in crate::runtime::event_loop) fn background_cloud_seal_can_start(&self) -> bool {
         !self.pipeline.wal_transition.is_fenced()
+            && self.pipeline.selected_publication.is_none()
             && self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
     }
 
@@ -920,7 +997,9 @@ impl EventLoop {
         if !self.background_cloud_seal_can_start() {
             return;
         }
-        if self.actors.cloud_coordinator.hybrid_storage.is_none() {
+        if self.state.wal.cloud_owner().is_none()
+            && self.actors.cloud_coordinator.hybrid_storage.is_none()
+        {
             return;
         }
 

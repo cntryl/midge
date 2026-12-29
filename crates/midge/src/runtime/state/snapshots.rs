@@ -6,20 +6,37 @@ use super::{
 };
 use crate::runtime::{read_snapshot::SelectedTables, sst_read_view::SstReadView};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::OperationDeadline;
 use cntryl_midge_durability::{
     metadata::{ColumnFamilyMeta, FileMeta, ManifestEdit},
-    selection::{local::LocalSelection, table::VerifiedTable, Catalog},
+    selection::{local::LocalSelection, remote::CloudSelection, table::VerifiedTable, Catalog},
 };
+
+enum Selection {
+    Local(Arc<LocalSelection>),
+    Cloud(Arc<CloudSelection>),
+}
+
+impl Selection {
+    fn local(&self) -> MidgeResult<&Arc<LocalSelection>> {
+        match self {
+            Self::Local(local) => Ok(local),
+            Self::Cloud(_) => Err(MidgeError::Fenced(
+                "local edit against a cloud selection".into(),
+            )),
+        }
+    }
+}
 
 /// A generation is installed only after every referenced family is readable.
 /// Snapshots retain their own view Arcs when the next generation replaces it.
-pub(super) struct LocalViews {
-    selection: Arc<LocalSelection>,
+pub(super) struct SelectedViews {
+    selection: Selection,
     families: HashMap<u32, Arc<SstReadView>>,
     _projection: ResourceReservation,
 }
 
-impl LocalViews {
+impl SelectedViews {
     pub(super) fn view_for(&self, family: u32) -> Arc<SstReadView> {
         // The caller has already resolved this family in the live runtime.
         // Never consult the legacy path cache for an unknown incarnation.
@@ -30,7 +47,7 @@ impl LocalViews {
     }
 
     fn check_successor(&self, next: &LocalSelection) -> MidgeResult<()> {
-        let current = self.selection.root();
+        let current = self.selection.local()?.root();
         let proposed = next.root();
         if current.database != proposed.database
             || current.owner != proposed.owner
@@ -50,7 +67,7 @@ impl LocalViews {
 
     fn reusable(&self, next: &LocalSelection, family: u32) -> Option<Arc<SstReadView>> {
         let view = self.families.get(&family)?;
-        let old = self.selection.catalog();
+        let old = self.selection.local().ok()?.catalog();
         let new = next.catalog();
         let belongs = |(_, table): &(u32, &VerifiedTable)| table.id().family == family;
         (old.family_frontier(family).ok()? == new.family_frontier(family).ok()?
@@ -67,8 +84,9 @@ impl RuntimeState {
         self.manifest
             .selected_views
             .as_ref()
-            .map(|views| &views.selection)
-            .ok_or_else(|| MidgeError::Fenced("no installed local selection".into()))
+            .ok_or_else(|| MidgeError::Fenced("no installed local selection".into()))?
+            .selection
+            .local()
     }
 
     /// A DDL transaction stages its next family set without touching the
@@ -104,7 +122,7 @@ impl RuntimeState {
             })
         {
             return Err(MidgeError::WriteConflict(
-                "local family catalog changed".into(),
+                "selected family catalog changed".into(),
             ));
         }
         Ok(count)
@@ -133,12 +151,67 @@ impl RuntimeState {
             ));
         }
         self.wal.check_local_epoch(root.epoch)?;
-        let previous = self.manifest.selected_views.as_ref();
-        if let Some(old) = previous {
+        if let Some(old) = self.manifest.selected_views.as_ref() {
             old.check_successor(&selection)?;
         }
-        let catalog = selection.catalog();
-        catalog.validate_root(root)?;
+        selection.catalog().validate_root(root)?;
+        self.install_views(
+            Selection::Local(selection.clone()),
+            budget,
+            ddl,
+            move |state, family| {
+                if let Some(view) = state
+                    .manifest
+                    .selected_views
+                    .as_ref()
+                    .and_then(|views| views.reusable(&selection, family))
+                {
+                    return Ok(view);
+                }
+                SelectedTables::open(
+                    state.fs.as_ref(),
+                    selection.catalog(),
+                    family,
+                    0,
+                    budget,
+                    state.memory.as_ref(),
+                )
+            },
+        )
+    }
+
+    /// Startup owns a checked, replayed cloud selection. Admission is atomic
+    /// across all its families, including those with no resident WAL rows.
+    pub(super) fn install_cloud_views(
+        &mut self,
+        selection: Arc<CloudSelection>,
+        memory: &crate::runtime::memory::EngineMemory,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        if self.manifest.selected_views.is_some() {
+            return Err(MidgeError::Fenced("cloud startup already installed".into()));
+        }
+        self.install_views(
+            Selection::Cloud(selection.clone()),
+            &memory.foreground,
+            None,
+            move |state, family| {
+                SelectedTables::open_cloud(&state.fs, &selection, family, 0, memory, deadline)
+            },
+        )
+    }
+
+    fn install_views(
+        &mut self,
+        selection: Selection,
+        budget: &ResourceBudget,
+        ddl: Option<&ManifestEdit>,
+        open: impl Fn(&Self, u32) -> MidgeResult<Arc<SstReadView>>,
+    ) -> MidgeResult<()> {
+        let (root, catalog) = match &selection {
+            Selection::Local(cut) => (cut.root(), cut.catalog()),
+            Selection::Cloud(cut) => (cut.root(), cut.catalog()),
+        };
         let count = self.check_view_families(catalog, ddl)?;
         // The runtime owns a separate projection for compaction planning.
         // Charge the family slots, names and file metadata before cloning.
@@ -148,8 +221,11 @@ impl RuntimeState {
             .saturating_mul(slot)
             .saturating_add(usize::try_from(root.manifest.length).unwrap_or(usize::MAX))
             .saturating_add(tables.saturating_mul(size_of::<FileMeta>()));
-        let mut projection = budget.reserve(bytes, "local runtime manifest")?;
-        let mut projected = selection.runtime_manifest()?;
+        let mut projection = budget.reserve(bytes, "selected runtime manifest")?;
+        let mut projected = match &selection {
+            Selection::Local(cut) => cut.runtime_manifest()?,
+            Selection::Cloud(cut) => cut.runtime_manifest(),
+        };
         let mut families = HashMap::with_capacity(count);
         let mut files = Vec::with_capacity(tables);
         for (family, _) in catalog.families() {
@@ -158,31 +234,24 @@ impl RuntimeState {
                     "flush exceeds the applied cut".into(),
                 ));
             }
-            let view = match previous.and_then(|views| views.reusable(&selection, family)) {
-                Some(view) => view,
-                None => SelectedTables::open(
-                    self.fs.as_ref(),
-                    catalog,
-                    family,
-                    0,
-                    budget,
-                    self.memory.as_ref(),
-                )?,
-            };
+            let view = open(self, family)?;
             for file in view.files() {
                 let extra = file
                     .name
                     .len()
                     .saturating_add(file.smallest_key.as_ref().map_or(0, Vec::len))
                     .saturating_add(file.largest_key.as_ref().map_or(0, Vec::len));
-                projection.resize(projection.bytes().saturating_add(extra), "local SST bounds")?;
+                projection.resize(
+                    projection.bytes().saturating_add(extra),
+                    "selected SST bounds",
+                )?;
                 files.push(file.clone());
             }
             families.insert(family, view);
         }
         projected.files = files;
         self.manifest.manifest = projected;
-        self.manifest.selected_views = Some(LocalViews {
+        self.manifest.selected_views = Some(SelectedViews {
             selection,
             families,
             _projection: projection,

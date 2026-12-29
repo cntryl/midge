@@ -135,7 +135,6 @@ impl WalFrontiers {
     }
 
     /// Record cloud durability through `sequence`.
-    #[cfg(test)]
     pub(crate) fn advance_cloud_to(&mut self, sequence: u64) {
         self.cloud_durable = self.cloud_durable.max(sequence);
     }
