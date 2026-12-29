@@ -27,11 +27,14 @@ impl SegmentWriter<cntryl_midge_core::io::stream::FileWriter> {
         let start = self.end;
         if let Err(error) = append(self).and_then(|()| self.flush()) {
             self.failed = true;
-            self.dst.rollback_append(start).map_err(|rollback| {
-                MidgeError::RecoveryFailed(format!(
-                    "WAL append failed ({error}), rollback failed ({rollback})"
-                ))
-            })?;
+            self.dst
+                .rollback_append(start)
+                .and_then(|()| self.dst.sync(cntryl_midge_core::io::Durability::Durable))
+                .map_err(|rollback| {
+                    MidgeError::RecoveryFailed(format!(
+                        "WAL append failed ({error}), rollback failed ({rollback})"
+                    ))
+                })?;
             return Err(error);
         }
         Ok(())

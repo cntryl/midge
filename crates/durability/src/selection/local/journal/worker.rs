@@ -230,7 +230,13 @@ impl Worker {
             self.log
                 .write(writes, |journal| journal.append_sequenced(prefix, units))
         })
-        .map_err(WalAppendError::unknown)?;
+        .map_err(|error| match error {
+            // The segment returns the original error only after durably
+            // truncating the failed append. A failed rollback or a lost
+            // writer-effect acknowledgement carries its own error.
+            MidgeError::NoSpace(_) => WalAppendError::unchanged(error),
+            error => WalAppendError::unknown(error),
+        })?;
         let completion = group.completion();
         let mut progress = self.progress.lock();
         for unit in units {
