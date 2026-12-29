@@ -3,21 +3,52 @@ use super::*;
 
 #[test]
 fn should_fence_stale_views_when_the_committed_cloud_table_cannot_be_pinned() -> MidgeResult<()> {
+    check_failed_pin(Publication::Flush)
+}
+
+#[test]
+fn should_fence_writes_when_a_committed_cloud_compaction_cannot_be_pinned() -> MidgeResult<()> {
+    check_failed_pin(Publication::Compaction)
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Flush,
+    Compaction,
+}
+
+fn check_failed_pin(publication: Publication) -> MidgeResult<()> {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
     let (arm, armed) = bounded(2);
     let (server, held) = paused_writer(&fixture, Pause::Control(armed));
     let (runtime, handle) = start_writer(&fixture, &server)?;
-    let first = strict(&handle, b"frozen")?;
-    let (_, pinned) = handle.snapshot_cache.load_family(0).unwrap();
-    arm.send(PauseAt::Reply).unwrap();
-    arm.send(PauseAt::Reply).unwrap();
+    strict(&handle, b"frozen")?;
     let request_id = next_request_id()?;
-    let msg = RuntimeMsg::FlushMemtable {
-        request_id,
-        cf_id: 0,
-        caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+    let msg = match publication {
+        Publication::Flush => RuntimeMsg::FlushMemtable {
+            request_id,
+            cf_id: 0,
+            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+        },
+        Publication::Compaction => {
+            super::super::flush::flush(&handle, 0)?;
+            strict(&handle, b"second")?;
+            super::super::flush::flush(&handle, 0)?;
+            RuntimeMsg::CompactAll { request_id }
+        }
     };
+    let (cut, pinned) = handle.snapshot_cache.load_family(0).unwrap();
+    let inputs: Vec<_> = fixture
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .cloned()
+        .collect();
+    arm.send(PauseAt::Reply).unwrap();
+    arm.send(PauseAt::Reply).unwrap();
     let receipt = handle.router.register(request_id, msg.kind_name());
 
     // Act
@@ -33,7 +64,7 @@ fn should_fence_stale_views_when_the_committed_cloud_table_cannot_be_pinned() ->
         let (key, (_, version)) = state
             .objects
             .iter_mut()
-            .find(|(key, _)| key.starts_with(&prefix))
+            .find(|(key, _)| key.starts_with(&prefix) && !inputs.contains(key))
             .unwrap();
         let generation = *version;
         *version += 1;
@@ -69,26 +100,37 @@ fn should_fence_stale_views_when_the_committed_cloud_table_cannot_be_pinned() ->
         matches!(shutdown, Err(MidgeError::Fenced(_))),
         "{shutdown:?}"
     );
-    assert_eq!(pinned.get(b"frozen", first)?, Some(b"live".to_vec()));
-    verify_committed_table(&fixture, first)
+    assert_eq!(pinned.get(b"frozen", cut)?, Some(b"live".to_vec()));
+    if matches!(publication, Publication::Compaction) {
+        assert_eq!(pinned.get(b"second", cut)?, Some(b"live".to_vec()));
+    }
+    verify_committed_table(&fixture, cut, publication)
 }
 
-fn verify_committed_table(fixture: &Fixture, sequence: u64) -> MidgeResult<()> {
+fn verify_committed_table(
+    fixture: &Fixture,
+    sequence: u64,
+    publication: Publication,
+) -> MidgeResult<()> {
     use crate::runtime::{read_snapshot::CloudSnapshot, ReadSnapshot};
     use cntryl_midge_core::simulation::clock::SimulatedClock;
     use std::time::Duration;
 
     let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
     let clock = SimulatedClock::new();
-    clock.advance(Duration::from_secs(120));
     let store = ControlStore::new(
         Arc::new(CloudStorage::new(fixture.backend(), "db".into())),
         ID.database,
-        Arc::new(clock),
+        Arc::new(clock.clone()),
         Duration::from_secs(60),
         Duration::from_secs(1),
     )?;
     let deadline = OperationDeadline::from_budget(TIMEOUT);
+    assert!(matches!(
+        store.acquire([8; 16], &deadline),
+        Err(MidgeError::Busy(_))
+    ));
+    clock.advance(Duration::from_secs(120));
     let writer = store.acquire([8; 16], &deadline)?;
     let selected = writer.read_selection()?;
     assert_eq!(selected.catalog().family_frontier(0)?, sequence);
@@ -104,6 +146,10 @@ fn verify_committed_table(fixture: &Fixture, sequence: u64) -> MidgeResult<()> {
         deadline: &deadline,
     })?;
     assert_eq!(view.get(b"frozen", sequence)?, Some(b"live".to_vec()));
+    if matches!(publication, Publication::Compaction) {
+        assert!(selected.catalog().tables().all(|(level, _)| level > 0));
+        assert_eq!(view.get(b"second", sequence)?, Some(b"live".to_vec()));
+    }
     assert_eq!(view.get(b"forbidden", u64::MAX)?, None);
     Ok(())
 }

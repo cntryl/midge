@@ -214,3 +214,48 @@ fn should_retain_both_selections_when_a_prepared_cloud_output_loses_its_proof() 
     }
     Ok(())
 }
+
+#[test]
+fn should_settle_only_shared_history_when_restarting_with_a_fresh_cache() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let lost = CrashDevice::new();
+    let clock = SimulatedClock::new();
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
+    let store = interrupted_flush(&fixture, &lost, &clock, &deadline)?;
+    clock.advance(EXPIRED);
+    let fresh = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+
+    // Act
+    let mut writer = store.acquire([12; 16], &deadline)?;
+    writer.reserve([13; 16], 1024, 1024, &deadline)?;
+    let cache = writer.start_cache(Arc::new(fresh.fs()), [14; 16])?;
+    let replay = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
+    let selected = writer.read_selection()?;
+
+    // Assert
+    assert!(!selected.has_pending_intents());
+    assert_eq!(selected.catalog().family_frontier(0)?, 4);
+    assert_eq!(selected.catalog().family_id("kept"), Some(1));
+    assert_eq!(selected.wal_through(), 3);
+    assert_eq!(selected.root(), &replay.root);
+    assert_eq!(
+        cache.selected()?.remote_ancestor,
+        Some(replay.root.identity()?)
+    );
+    assert!(replay.memtables.is_empty());
+    let snapshot = ReadSnapshot::try_from(CloudSnapshot {
+        fs: Arc::new(fresh.fs()),
+        selected: &selected,
+        recovered: &replay,
+        family: 0,
+        read_time_millis: 0,
+        memory: &memory,
+        deadline: &deadline,
+    })?;
+    assert_eq!(snapshot.get(b"k", 4)?, Some(b"v".to_vec()));
+    assert_eq!(snapshot.get(b"unlogged", 4)?, Some(b"v".to_vec()));
+    assert_eq!(snapshot.get(b"later", 7)?, None);
+    Ok(())
+}

@@ -62,6 +62,33 @@ fn restart_tables<'a>(
 }
 
 #[test]
+fn should_checkpoint_unlogged_rows_when_releasing_a_selected_cloud_cache() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let (store, runtime, handle) = start_tables(&fixture, &device, &memory)?;
+    let unlogged = put(&handle, b"unlogged", DurabilityPolicy::BestEffort)?;
+    let logged = put(&handle, b"logged", DurabilityPolicy::Strict)?;
+
+    // Act
+    handle.shutdown(TIMEOUT)?;
+    drop((runtime, handle));
+    let startup = restart_tables(&fixture, &device, &store, &memory)?;
+    let through = startup.writer.catalog().family_frontier(0)?;
+    let (_runtime, handle) = start(startup)?;
+    let (cut, current) = handle.snapshot_cache.load_family(0).unwrap();
+
+    // Assert
+    assert!(logged > unlogged);
+    assert_eq!(through, logged);
+    assert_eq!(cut, logged);
+    assert_eq!(current.get(b"unlogged", cut)?, Some(b"live".to_vec()));
+    assert_eq!(current.get(b"logged", cut)?, Some(b"live".to_vec()));
+    handle.shutdown(TIMEOUT)
+}
+
+#[test]
 fn should_keep_the_pinned_cloud_inputs_when_reopening_compacted_tables() -> MidgeResult<()> {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
