@@ -154,8 +154,11 @@ impl EventLoop {
             self.sync_current_wal()?;
         }
         // Seal this cut through the same transition as an ordinary rotation.
-        // A different family may still need the segment after the flush.
-        if self.actors.wal_actor.open_tail().record_count != 0 {
+        // A different family may still need the segment after the flush. A full
+        // history leaves the segment open: only a flush can make room for it.
+        if self.actors.wal_actor.open_tail().record_count != 0
+            && !self.actors.wal_actor.history_pressure().full
+        {
             self.rotate_local_wal_transition()?;
         }
         let task = LocalFlushTask {

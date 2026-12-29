@@ -219,3 +219,84 @@ fn should_resume_the_remaining_flush_when_recovery_stops_after_compaction() {
         .tables()
         .any(|(level, file)| level == 0 && file.id() == table));
 }
+
+/// A full history refuses only the next seal. Every takeover still has room
+/// to link its predecessor, and one flush of the blocker frees all of it.
+#[test]
+fn should_reopen_when_the_selected_wal_history_is_full() {
+    use cntryl_midge_core::common::MidgeError;
+
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(64 * 1024 * 1024);
+    let mut log = journal(&device);
+    log.reserve([20; 16], 1 << 20, 1 << 20).unwrap();
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let mut sealed = 0_u64;
+    let refused = loop {
+        let mut id = [21; 16];
+        id[..8].copy_from_slice(&sealed.to_le_bytes());
+        match log.rotate(id) {
+            Ok(_) => sealed += 1,
+            Err(error) => break error,
+        }
+    };
+
+    // Act
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    log.sync_group([22; 16]).unwrap();
+    lose_writer(&device, log);
+    for owner in [[23; 16], [24; 16], [25; 16]] {
+        let (resumed, _) = local::open(Arc::new(device.fs()), owner, &memory, TIMEOUT).unwrap();
+        lose_writer(&device, resumed);
+    }
+    let (mut resumed, replay) =
+        local::open(Arc::new(device.fs()), [26; 16], &memory, TIMEOUT).unwrap();
+    let still_full = resumed.rotate([27; 16]).map(drop);
+    let factory = local::TableFactory::new(&resumed, 0, 4096, CompressionPolicy::None).unwrap();
+    let flush = factory
+        .flush(&replay.memtables[&0], replay.through, &memory)
+        .unwrap();
+    resumed.prepare_flush([28; 16], flush).unwrap();
+    resumed.commit_intent([28; 16], [29; 16]).unwrap();
+    resumed.retire_covered([30; 16]).unwrap();
+    let drained = resumed.rotate([31; 16]).map(drop);
+
+    // Assert
+    assert!(sealed > 80, "only {sealed} segments fit");
+    assert!(matches!(refused, MidgeError::Busy(_)), "{refused}");
+    assert_eq!(replay.through, 6);
+    assert!(matches!(still_full, Err(MidgeError::Busy(_))));
+    drained.unwrap();
+    lose_writer(&device, resumed);
+    assert_eq!(recovered(&device).1, Vec::<u64>::new());
+}
+
+/// A session has no fixed number of rotations. The store starts with a
+/// reservation of four segments, and nothing else asks for more.
+#[test]
+fn should_keep_rotating_when_the_first_segment_reservation_is_used_up() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let mut log = journal(&device);
+    let first = log.reserve([20; 16], 1, 0).unwrap();
+
+    // Act
+    for id in 1..=8 {
+        log.rotate([id; 16]).unwrap();
+    }
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.sync_group([30; 16]).unwrap();
+    let cut = lose_writer(&device, log);
+    let (resumed, replay) = local::open(Arc::new(device.fs()), [24; 16], &memory, TIMEOUT).unwrap();
+
+    // Assert
+    assert!(first.segments.is_none());
+    let active = cut.active.unwrap().segment;
+    assert_eq!(active, 9);
+    assert!(active <= cut.segment_limit);
+    assert_eq!(replay.through, 3);
+    let next = lose_writer(&device, resumed).active.unwrap().segment;
+    assert!(next > cut.segment_limit);
+}

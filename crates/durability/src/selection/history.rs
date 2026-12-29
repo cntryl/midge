@@ -27,6 +27,15 @@ pub(super) use private::PrivateHistory;
 const MAGIC: [u8; 8] = *b"MDGEWH11";
 const MAX_PAGES: u8 = 14;
 
+/// Flush the oldest families once the history reaches this many pages.
+const PRESSURE_PAGES: u8 = 4;
+/// Stop sealing for convenience here. The remaining pages are for takeover,
+/// which must always be able to link the segment of the previous writer.
+const SEAL_PAGES: u8 = 12;
+/// Unit tests fill the entire history. Production pages are bounded only by
+/// their encoded size.
+const PAGE_ENTRIES: usize = if cfg!(test) { 8 } else { MAX_ROOT_BYTES };
+
 #[must_use]
 pub fn history_path(id: Identity) -> FsPath {
     FsPath::new(format!("HISTORY-{}", hex::encode(id)))
@@ -35,8 +44,18 @@ pub fn history_path(id: Identity) -> FsPath {
 #[derive(Serialize, Deserialize)]
 struct Sealed {
     end: u64,
-    summary: Summary,
+    link: Link,
     version: Option<String>,
+}
+
+impl Sealed {
+    fn prefix(&self) -> Prefix {
+        Prefix {
+            segment: self.link.segment,
+            digest: self.link.digest,
+            end: self.end,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,8 +104,10 @@ impl Page {
 
     fn append(mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
         self.entries.push(entry);
-        if let Ok(bytes) = wire::encode(MAGIC, &self) {
-            return Ok(bytes);
+        if self.entries.len() <= PAGE_ENTRIES {
+            if let Ok(bytes) = wire::encode(MAGIC, &self) {
+                return Ok(bytes);
+            }
         }
         if self.entries.len() == 1 || self.depth == MAX_PAGES {
             return Err(invalid("WAL history requires a checkpoint"));
@@ -104,9 +125,9 @@ pub(super) fn extend(
     root: &Root,
     id: Identity,
     end: u64,
-    summary: Summary,
+    link: Link,
     budget: Option<&mut PrivateHistory>,
-) -> MidgeResult<Reference> {
+) -> MidgeResult<(Reference, u8)> {
     let mut page = match &root.wal {
         Some(reference) => Page::read(fs, root, reference)?,
         None => Page {
@@ -121,16 +142,17 @@ pub(super) fn extend(
     let bytes = page.append(
         Sealed {
             end,
-            summary,
+            link,
             version: None,
         },
         root.wal.clone(),
     )?;
+    let depth = wire::decode::<Page>(MAGIC, &bytes)?.depth;
     let reference = store_page(fs, id, bytes, budget)?;
     let mut candidate = root.clone();
     candidate.wal = Some(reference.clone());
     check_extent(fs, &candidate)?;
-    Ok(reference)
+    Ok((reference, depth))
 }
 
 fn store_page(
@@ -209,7 +231,7 @@ pub(super) fn inventory(
         let size = fs.metadata(&path).map_err(FsError::into_midge)?.len;
         visit(path, size)?;
         for entry in page.entries {
-            visit(segment_path(entry.summary.link.segment), entry.end)?;
+            visit(segment_path(entry.link.segment), entry.end)?;
         }
     }
     let active = root.active.ok_or_else(|| invalid("missing local prefix"))?;
@@ -231,7 +253,7 @@ pub(super) fn sealed_segment(
 ) -> MidgeResult<(Prefix, Option<Link>)> {
     let mut previous = anchor(root);
     for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
-        let link = entry.summary.link;
+        let link = entry.link;
         if link.segment == segment {
             let prefix = Prefix {
                 segment,
@@ -255,7 +277,7 @@ pub(super) fn visit_prefixes(
     let active = root.active.ok_or_else(|| invalid("missing active WAL"))?;
     let mut previous = anchor(root);
     for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
-        let link = entry.summary.link;
+        let link = entry.link;
         if entry.end == 0
             || link.digest == [0; 32]
             || link.segment <= previous.map_or(0, |p| p.segment)
@@ -311,14 +333,14 @@ fn walk_segments(
         Ok::<_, MidgeError>(result)
     };
     for entry in pages.iter().flat_map(|page| &page.entries) {
-        let link = entry.summary.link;
+        let link = entry.link;
         let prefix = Prefix {
             segment: link.segment,
             digest: link.digest,
             end: entry.end,
         };
-        if scan(prefix)? != entry.summary {
-            return Err(invalid("sealed WAL summary or family maxima"));
+        if scan(prefix)?.link != link {
+            return Err(invalid("sealed WAL link"));
         }
     }
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
@@ -373,7 +395,7 @@ pub(super) fn verify_bounded_suffix(
         || pages
             .iter()
             .flat_map(|page| &page.entries)
-            .any(|entry| Some(entry.summary.link) == remote_tip);
+            .any(|entry| Some(entry.link) == remote_tip);
     if !matches {
         return Err(invalid("private WAL diverges from selected remote history"));
     }
@@ -390,7 +412,7 @@ pub(super) fn unpublished_prefixes(
 ) -> MidgeResult<()> {
     let covered = remote_tip.map_or(0, |link| link.segment);
     for entry in pages(fs, root)?.into_iter().flat_map(|page| page.entries) {
-        let link = entry.summary.link;
+        let link = entry.link;
         if link.segment > covered {
             visit(Prefix {
                 segment: link.segment,
@@ -449,11 +471,7 @@ pub(super) fn shared_prefix(
     let mut suffix = pages(fs, root)?;
     let mut found = false;
     for page in &mut suffix {
-        if let Some(index) = page
-            .entries
-            .iter()
-            .position(|entry| entry.summary.link == tip)
-        {
+        if let Some(index) = page.entries.iter().position(|entry| entry.link == tip) {
             page.entries.drain(..=index);
             found = true;
             break;
@@ -472,25 +490,120 @@ pub(super) fn shared_prefix(
     }))
 }
 
-pub(super) fn checkpoint(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Option<Checkpoint>> {
-    let catalog = super::Catalog::read(fs, root)?;
-    let suffix = pages(fs, root)?;
-    walk(fs, root, &suffix, |txn, _| {
-        catalog.needs_replay(txn).map(|_| ())
-    })?;
-    covered(&catalog, suffix)
+/// Known shape of the selected history. The writer has to flush families
+/// before the pages run out, starting with the one that blocks retirement.
+#[derive(Default)]
+pub(super) struct Retained {
+    pages: u8,
+    /// The oldest retained segment and the last commit of each of its
+    /// families. Later checkpoints only compare it until all are flushed.
+    oldest: Option<Summary>,
 }
 
-fn covered(catalog: &super::Catalog, mut suffix: Vec<Page>) -> MidgeResult<Option<Checkpoint>> {
+impl Retained {
+    pub(super) fn read(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Self> {
+        let pages = match &root.wal {
+            Some(reference) => Page::read(fs, root, reference)?.depth,
+            None => 0,
+        };
+        Ok(Self {
+            pages,
+            oldest: None,
+        })
+    }
+
+    pub(super) fn resize(&mut self, pages: u8) {
+        self.pages = pages;
+    }
+
+    pub(super) fn admit_seal(&self) -> MidgeResult<()> {
+        if self.pages >= SEAL_PAGES {
+            return Err(MidgeError::Busy(
+                "flush the oldest families before sealing another WAL segment".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn pressure(
+        &self,
+        catalog: &super::Catalog,
+    ) -> MidgeResult<crate::wal::traits::HistoryPressure> {
+        let flush = self.pages >= PRESSURE_PAGES;
+        let blocker = match &self.oldest {
+            Some(oldest) if flush => catalog.first_uncovered(&oldest.maxima)?,
+            _ => None,
+        };
+        Ok(crate::wal::traits::HistoryPressure {
+            flush,
+            full: self.pages >= SEAL_PAGES,
+            blocker,
+        })
+    }
+}
+
+/// Only a fully verified segment can retire. Stop at the first one with an
+/// uncovered family, so that the cost does not follow the retained suffix.
+pub(super) fn checkpoint(
+    fs: &dyn ReadFs,
+    root: &Root,
+    catalog: &super::Catalog,
+    retained: &mut Retained,
+) -> MidgeResult<Option<Checkpoint>> {
+    let mut previous = anchor(root);
+    covered(pages(fs, root)?, |entry| {
+        let summary = match retained
+            .oldest
+            .take()
+            .filter(|known| known.link == entry.link)
+        {
+            Some(known) => known,
+            None => scan_entry(fs, root, entry, previous, catalog)?,
+        };
+        previous = Some(entry.link);
+        let covered = catalog.covers(&summary.maxima)?;
+        if !covered {
+            retained.oldest = Some(summary);
+        }
+        Ok(covered)
+    })
+}
+
+fn scan_entry(
+    fs: &dyn ReadFs,
+    root: &Root,
+    entry: &Sealed,
+    previous: Option<Link>,
+    catalog: &super::Catalog,
+) -> MidgeResult<Summary> {
+    let file = super::local::required_file(fs, &segment_path(entry.link.segment))?;
+    let summary = wal::scan_stream(
+        &mut FileReader::new(file).map_err(MidgeError::Io)?,
+        root,
+        entry.prefix(),
+        previous,
+        WAL_MAX_RECORD_LEN,
+        |txn, _| catalog.needs_replay(txn).map(drop),
+    )?;
+    if summary.link != entry.link {
+        return Err(invalid("sealed WAL link"));
+    }
+    Ok(summary)
+}
+
+fn covered(
+    mut suffix: Vec<Page>,
+    mut is_covered: impl FnMut(&Sealed) -> MidgeResult<bool>,
+) -> MidgeResult<Option<Checkpoint>> {
     let mut anchor = None;
     for page in &mut suffix {
         let mut count = 0;
         for entry in &page.entries {
-            if !catalog.covers(&entry.summary.maxima)? {
+            if !is_covered(entry)? {
                 break;
             }
             count += 1;
-            anchor = Some(entry.summary.link);
+            anchor = Some(entry.link);
         }
         page.entries.drain(..count);
         if !page.entries.is_empty() {
@@ -527,13 +640,15 @@ impl Checkpoint {
         fs: &dyn Fs,
         candidate: &mut Root,
         mut budget: Option<&mut PrivateHistory>,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<u8> {
+        let depth = u8::try_from(self.suffix.len()).map_err(|_| invalid("history depth"))?;
         self.rewrite(candidate, |id, bytes| {
             store_page(fs, id, bytes, budget.as_deref_mut())
         })?;
         fs.sync_dir(&FsPath::new("."), Durability::Durable)
             .map_err(FsError::into_midge)?;
-        check_extent(fs, candidate)
+        check_extent(fs, candidate)?;
+        Ok(depth)
     }
 }
 
@@ -541,7 +656,7 @@ impl Checkpoint {
 /// first row. Callers discard staged recovery if the second pass fails.
 ///
 /// # Errors
-/// Fails closed on broken references, gaps, incorrect maxima or corruption.
+/// Fails closed on broken references, gaps, incorrect links or corruption.
 pub fn replay(
     fs: &dyn ReadFs,
     database: Identity,
@@ -563,4 +678,37 @@ pub fn replay(
         Ok(())
     })?;
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_hold_hundreds_of_segments_when_every_page_field_is_at_its_maximum() {
+        // Arrange
+        let reference = Reference::from_bytes(Kind::WalHistory, [255; 16], b"page", None);
+        let entry = || Sealed {
+            end: u64::MAX,
+            link: Link {
+                segment: u64::MAX,
+                last_sequence: u64::MAX,
+                digest: [255; 32],
+            },
+            version: None,
+        };
+        let page = |count: usize| Page {
+            database: [255; 16],
+            id: [255; 16],
+            depth: MAX_PAGES,
+            previous: Some(reference.clone()),
+            entries: std::iter::repeat_with(entry).take(count).collect(),
+        };
+
+        // Act
+        let fits = wire::encode(MAGIC, &page(200));
+
+        // Assert
+        assert!(fits.is_ok());
+    }
 }

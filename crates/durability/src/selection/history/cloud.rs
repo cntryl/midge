@@ -141,7 +141,7 @@ pub(in crate::selection) fn extend(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     prefix: Prefix,
-    summary: Summary,
+    link: Link,
     version: String,
 ) -> MidgeResult<()> {
     if objects::version(&identity(io, prefix)?)? != version {
@@ -161,7 +161,7 @@ pub(in crate::selection) fn extend(
     page.id = id;
     let entry = Sealed {
         end: prefix.end,
-        summary,
+        link,
         version: Some(version),
     };
     let bytes = page.append(entry, candidate.wal.clone())?;
@@ -182,7 +182,7 @@ pub(in crate::selection) fn copy_to(
     root.wal = None;
     for mut page in pages {
         for entry in &mut page.entries {
-            let link = entry.summary.link;
+            let link = entry.link;
             let prefix = Prefix {
                 segment: link.segment,
                 digest: link.digest,
@@ -207,6 +207,14 @@ pub(in crate::selection) fn copy_to(
     Ok(())
 }
 
+fn entry_identity(io: &BlockingCloud<'_>, entry: &Sealed) -> MidgeResult<ObjectMetadata> {
+    let head = identity(io, entry.prefix())?;
+    if entry.version.as_ref() != Some(&objects::version(&head)?) {
+        return Err(invalid("changed sealed WAL version"));
+    }
+    Ok(head)
+}
+
 pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
@@ -214,25 +222,31 @@ pub(in crate::selection) fn retire(
     mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
 ) -> MidgeResult<bool> {
     let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
-    let mut covered = true;
-    verify_pages(
-        io,
-        candidate,
-        catalog,
-        &pages,
-        WAL_MAX_RECORD_LEN,
-        |_, _, _| Ok(()),
-        |prefix, head, summary| {
-            // A gap keeps the entire suffix authoritative, even if later
-            // members are individually covered.
-            covered = covered && catalog.covers(&summary.maxima)?;
-            if covered {
-                prepare(prefix, head)?;
-            }
-            Ok(())
-        },
-    )?;
-    let Some(checkpoint) = super::covered(catalog, pages)? else {
+    let mut previous = super::anchor(candidate);
+    // An uncovered member keeps the entire suffix authoritative, even if
+    // later members are individually covered. Do not download any of them.
+    let checkpoint = super::covered(pages, |entry| {
+        let head = entry_identity(io, entry)?;
+        let summary = scan(
+            io,
+            candidate,
+            entry.prefix(),
+            previous,
+            head.clone(),
+            WAL_MAX_RECORD_LEN,
+            |txn, _| catalog.needs_replay(txn).map(drop),
+        )?;
+        if summary.link != entry.link {
+            return Err(invalid("selected cloud WAL link"));
+        }
+        previous = Some(entry.link);
+        let covered = catalog.covers(&summary.maxima)?;
+        if covered {
+            prepare(entry.prefix(), &head)?;
+        }
+        Ok(covered)
+    })?;
+    let Some(checkpoint) = checkpoint else {
         return Ok(false);
     };
     checkpoint.rewrite(candidate, |id, bytes| {
@@ -275,15 +289,7 @@ pub(in crate::selection) fn verify_bounded(
     visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
-    verify_pages(
-        io,
-        root,
-        catalog,
-        &pages,
-        max_frame_bytes,
-        visit,
-        |_, _, _| Ok(()),
-    )
+    verify_pages(io, root, catalog, &pages, max_frame_bytes, visit)
 }
 
 fn verify_pages(
@@ -293,35 +299,24 @@ fn verify_pages(
     pages: &[Page],
     max_frame_bytes: usize,
     mut visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
-    mut observe: impl FnMut(Prefix, &ObjectMetadata, &Summary) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
     let mut remaining: u64 = pages.iter().map(|page| page.entries.len() as u64).sum();
     for entry in pages.iter().flat_map(|page| &page.entries) {
-        let link = entry.summary.link;
-        let prefix = Prefix {
-            segment: link.segment,
-            digest: link.digest,
-            end: entry.end,
-        };
-        let head = identity(io, prefix)?;
-        if entry.version.as_ref() != Some(&objects::version(&head)?) {
-            return Err(invalid("changed sealed WAL version"));
-        }
-        observe(prefix, &head, &entry.summary)?;
+        let head = entry_identity(io, entry)?;
         let actual = scan(
             io,
             root,
-            prefix,
+            entry.prefix(),
             previous,
             head,
             max_frame_bytes,
             |txn, row| visit(txn, row, catalog.needs_replay(txn)?.then_some(remaining)),
         )?;
-        if actual != entry.summary {
-            return Err(invalid("selected cloud WAL family maxima or link"));
+        if actual.link != entry.link {
+            return Err(invalid("selected cloud WAL link"));
         }
-        previous = Some(link);
+        previous = Some(entry.link);
         remaining -= 1;
     }
     Ok(previous)

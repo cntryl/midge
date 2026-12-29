@@ -112,11 +112,8 @@ impl RuntimeState {
             .immutable_flushes
             .iter_mut()
             .find(|flush| flush.flush_id == flush_id)?;
-        if flush.phase == ImmutableFlushPhase::RetryPending {
-            if !flush.retry.is_ready() {
-                return None;
-            }
-            self.flush_metrics.retries_total = self.flush_metrics.retries_total.saturating_add(1);
+        if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
+            return None;
         }
         flush.phase = if flush.built.is_some() || flush.local_output.is_some() {
             ImmutableFlushPhase::Publishing
@@ -354,6 +351,31 @@ impl RuntimeState {
 
     pub(crate) fn total_memtable_hard_limit(&self) -> usize {
         self.limits.memtable_flush_threshold.saturating_mul(2)
+    }
+
+    /// The family to flush so that the oldest WAL segment can retire. Until a
+    /// checkpoint has named it, take the family with the oldest unflushed row.
+    /// One such flush at a time: each result can name a different family.
+    pub(crate) fn history_pressure_flush_family(&self, blocker: Option<u32>) -> Option<u32> {
+        if self
+            .column_families
+            .values()
+            .any(|cf| !cf.immutable_flushes.is_empty())
+        {
+            return None;
+        }
+        let dirty = |cf_id: &u32| {
+            self.column_families
+                .get(cf_id)
+                .is_some_and(|cf| cf.memtable.size_bytes() > 0)
+        };
+        blocker.filter(dirty).or_else(|| {
+            self.column_families
+                .iter()
+                .filter(|(cf_id, _)| dirty(cf_id))
+                .min_by_key(|(cf_id, cf)| (cf.active_memtable_started_at_wal_bytes, **cf_id))
+                .map(|(cf_id, _)| *cf_id)
+        })
     }
 
     pub(crate) fn aggregate_pressure_flush_family(

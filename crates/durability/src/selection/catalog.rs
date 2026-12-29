@@ -431,13 +431,17 @@ impl Catalog {
     }
 
     pub(super) fn covers(&self, maxima: &BTreeMap<u32, u64>) -> MidgeResult<bool> {
+        self.first_uncovered(maxima).map(|family| family.is_none())
+    }
+
+    pub(super) fn first_uncovered(&self, maxima: &BTreeMap<u32, u64>) -> MidgeResult<Option<u32>> {
         for (&family, &last) in maxima {
             if matches!(self.live.frontiers.get(family)?, FamilyFrontier::Live{through_sequence} if through_sequence < last)
             {
-                return Ok(false);
+                return Ok(Some(family));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     pub(super) fn create(&mut self, name: &str) -> MidgeResult<u32> {

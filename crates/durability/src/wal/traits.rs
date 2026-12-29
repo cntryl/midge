@@ -83,6 +83,17 @@ pub struct SelectedWalPrefix {
     pub sequence_limit: u64,
 }
 
+/// How close the selected WAL history is to its fixed page limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryPressure {
+    /// Flush the oldest family, even if no size threshold is due.
+    pub flush: bool,
+    /// Do not seal another segment until a flush retires one.
+    pub full: bool,
+    /// A family that still needs the oldest segment, when it is known.
+    pub blocker: Option<u32>,
+}
+
 /// Physical completion for precisely the requested prefix. The device may
 /// have covered later bytes too; those bytes are never added to this receipt.
 #[doc(hidden)]
@@ -199,6 +210,11 @@ pub trait WalWriter: Send + Sync {
     /// Other writers require the caller to persist the ledger proof.
     fn selected_prefix(&self) -> Option<SelectedWalPrefix> {
         None
+    }
+
+    /// Writers with a bounded segment history report how full it is.
+    fn history_pressure(&self) -> HistoryPressure {
+        HistoryPressure::default()
     }
 
     /// Extend a local journal's confirmed sequence reservation. This edit

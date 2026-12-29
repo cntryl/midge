@@ -1,8 +1,8 @@
 //! Local startup claims exactly one verified history. An old or damaged
 //! database must fail before the lease store creates any lock files.
 use super::{
-    invalid, read, Fs, FsLeaderStore, Genesis, Identity, Journal, LocalClaim, LocalReplay,
-    MidgeError, MidgeResult, Namespace, Restart, Selector,
+    invalid, journal::SEGMENTS, read, Fs, FsLeaderStore, Genesis, Identity, Journal, LocalClaim,
+    LocalReplay, MidgeError, MidgeResult, Namespace, Restart, Selector,
 };
 use crate::lease::{FileSystemLease, LeaseClock, LeaseError, LeaseGuard, PrimaryLease};
 use crate::selection::{namespace::Roles, RecoveredWal};
@@ -10,8 +10,6 @@ use crate::wal::recovery::streaming::StreamingReplayLimits;
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, DeadlineScope};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-
-const SEGMENTS: u64 = 1024;
 
 fn identity() -> Identity {
     *uuid::Uuid::new_v4().as_bytes()

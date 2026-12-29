@@ -219,7 +219,7 @@ impl Writer {
             &io.wal,
             &mut candidate,
             staged.prefix,
-            staged.proof.summary.clone(),
+            staged.proof.summary.link,
             staged.proof.version.clone(),
         )?;
         self.publish_verified(candidate, deadline)?;
@@ -258,7 +258,7 @@ impl ControlStore {
                 &io.wal,
                 &mut snapshot.root,
                 prefix,
-                staged.proof.summary,
+                link,
                 staged.proof.version,
             )?;
             snapshot.tip = Some(link);

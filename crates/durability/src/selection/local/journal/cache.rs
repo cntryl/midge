@@ -217,10 +217,12 @@ impl CacheJournal {
                 // Here the new remote grant already selects the entire old WAL.
                 let syncs = crate::wal::syncs::PublicationSyncs::default();
                 super::super::replace(&fs, &lease, namespace, Some(old), &initial, &syncs)?;
+                let history = crate::selection::history::Retained::read(fs.as_ref(), &initial)?;
                 (
                     log,
                     Selector {
                         private_history: None,
+                        history,
                         fs,
                         lease,
                         syncs,

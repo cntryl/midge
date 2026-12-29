@@ -2546,6 +2546,29 @@ fn should_not_select_wal_bytes_flush_candidate_when_only_segments_advance() {
 }
 
 #[test]
+fn should_flush_the_blocking_family_first_when_the_wal_history_fills() {
+    // Arrange: the default family started later, but it blocks retirement.
+    let mut state = state_with_unflushed_default_family(100);
+    let mut older = crate::runtime::state::ColumnFamilyState::new(7, "older".into());
+    older
+        .memtable
+        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 2, None)
+        .expect("seed older family");
+    older.active_memtable_started_at_wal_bytes = 1;
+    state.column_families.insert(7, older);
+
+    // Act
+    let blocker = state.history_pressure_flush_family(Some(0));
+    let unknown = state.history_pressure_flush_family(None);
+    let already_flushed = state.history_pressure_flush_family(Some(99));
+
+    // Assert
+    assert_eq!(blocker, Some(0));
+    assert_eq!(unknown, Some(7));
+    assert_eq!(already_flushed, Some(7));
+}
+
+#[test]
 fn should_sync_database_root_when_creating_wal_and_sst_directories() {
     // Arrange: `wal/` and `sst/` must be durable before the first write,
     // not only because some later step happens to sync the root (#519).

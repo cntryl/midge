@@ -8,8 +8,8 @@ use crate::wal::{
     sequenced::SequencedWalUnit,
     spill::{Chunks, PendingSpill, SpillGroup},
     traits::{
-        SelectedWalPrefix, WalAppendError, WalPendingSync, WalSyncCompletion, WalSyncPrefix,
-        WalWriter, WriteAuthority,
+        HistoryPressure, SelectedWalPrefix, WalAppendError, WalPendingSync, WalSyncCompletion,
+        WalSyncPrefix, WalWriter, WriteAuthority,
     },
     writer_authority::PendingWriterEffect,
     WalRecord,
@@ -131,6 +131,7 @@ struct Progress {
     tail: SegmentTail,
     position: u64,
     selected: SelectedWalPrefix,
+    pressure: HistoryPressure,
     stopped: bool,
 }
 
@@ -327,7 +328,9 @@ impl Worker {
             end_offset: next.end,
             ..expected
         };
+        let pressure = self.log.journal().history_pressure()?;
         let mut progress = self.progress.lock();
+        progress.pressure = pressure;
         progress.tail = SegmentTail::default();
         progress.position = next.end;
         progress.selected = selected;
@@ -485,6 +488,7 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
     let progress = Arc::new(Mutex::new(Progress {
         tail: SegmentTail::default(),
         position: active.end,
+        pressure: journal.history_pressure()?,
         stopped: false,
         selected: SelectedWalPrefix {
             writer_epoch: root.epoch,
@@ -697,6 +701,10 @@ impl WalWriter for JournalWriter {
 
     fn selected_prefix(&self) -> Option<SelectedWalPrefix> {
         Some(self.progress.lock().selected)
+    }
+
+    fn history_pressure(&self) -> HistoryPressure {
+        self.progress.lock().pressure
     }
 
     fn reserve_sequences(

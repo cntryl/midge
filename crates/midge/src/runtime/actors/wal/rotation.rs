@@ -469,6 +469,12 @@ impl WalActor {
         ticket: &WalSealTicket,
         prefix: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
     ) -> MidgeResult<WalRotationReceipt> {
+        // Refuse before the first effect. The open segment stays writable.
+        if self.history_pressure().full {
+            return Err(MidgeError::Busy(
+                "flush the oldest families before sealing another WAL segment".into(),
+            ));
+        }
         self.begin_io_transition(WalTransitionOperation::Rotate)?;
         self.mark_transition_sealed(prefix.segment_id);
         let result = self

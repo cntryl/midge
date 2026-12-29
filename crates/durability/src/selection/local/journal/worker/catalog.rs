@@ -408,6 +408,7 @@ impl Worker {
                     }
                     let outcome = result?;
                     self.retirement.defer(journal, &previous, tables);
+                    self.progress.lock().pressure = journal.history_pressure()?;
                     Ok(outcome)
                 });
                 self.catalog_reply(&response, result)

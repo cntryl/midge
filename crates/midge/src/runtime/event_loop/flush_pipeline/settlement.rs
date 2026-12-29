@@ -272,6 +272,13 @@ impl EventLoop {
             }
         };
         let mut attempted_cfs = std::collections::HashSet::new();
+        let history = self.actors.wal_actor.history_pressure();
+        if history.flush {
+            if let Some(cf_id) = self.state.history_pressure_flush_family(history.blocker) {
+                attempted_cfs.insert(cf_id);
+                frozen_count = frozen_count.saturating_add(self.try_auto_freeze(cf_id));
+            }
+        }
         // The eventual flush stops an idle family pinning the WAL recovery
         // floor. Cloud measures the gap in segments, bounding the WAL
         // catalog. Local measures it in WAL bytes appended since the memtable

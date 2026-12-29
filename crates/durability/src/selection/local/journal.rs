@@ -133,6 +133,9 @@ pub struct Journal {
     selected_through: u64,
 }
 
+/// Segment IDs reserved at a time by a local writer.
+pub(super) const SEGMENTS: u64 = 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Restart {
     pub owner: Identity,
@@ -185,14 +188,16 @@ fn install(
                         .take()
                         .ok_or_else(|| invalid("repeated WAL installation"))?;
                     let previous = summary.link;
-                    candidate.wal = Some(super::history::extend(
+                    let (wal, pages) = super::history::extend(
                         fs,
                         current,
                         publication,
                         end,
-                        summary,
+                        previous,
                         selector.private_history.as_mut(),
-                    )?);
+                    )?;
+                    candidate.wal = Some(wal);
+                    selector.history.resize(pages);
                     cntryl_midge_core::failpoints::fail_point!(
                         "midge::wal::before_replacement_writer",
                         |_| Err(MidgeError::RecoveryFailed(
@@ -324,6 +329,14 @@ impl Journal {
         })
     }
 
+    /// The remote owner, not a flush, retires the history of a cloud cache.
+    fn history_pressure(&self) -> MidgeResult<crate::wal::traits::HistoryPressure> {
+        if self.selector.selected.remote_ancestor.is_some() {
+            return Ok(crate::wal::traits::HistoryPressure::default());
+        }
+        self.selector.history.pressure(&self.catalog)
+    }
+
     pub(super) fn ready(&self) -> MidgeResult<()> {
         if self.selector.fenced {
             return Err(MidgeError::Fenced("journal publication unresolved".into()));
@@ -419,7 +432,8 @@ impl Journal {
     /// Rejects exhausted reservations. On failed I/O the journal is fenced
     /// and all potentially referenced objects are retained.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<&Root> {
-        let candidate = self.proposal(publication)?;
+        let mut candidate = self.proposal(publication)?;
+        self.selector.history.admit_seal()?;
         let current = &self.selector.selected;
         let next = self
             .log
@@ -430,6 +444,12 @@ impl Journal {
             .ok_or_else(|| {
                 MidgeError::Busy("extend the segment reservation before rotating".into())
             })?;
+        // Extend the next reservation in the ROOT that this rotation replaces
+        // anyway. The new segment itself still uses the current one. A cloud
+        // cache can only extend its range through the shared ROOT.
+        if current.remote_ancestor.is_none() && current.segment_limit - next < SEGMENTS / 2 {
+            candidate.extend(0, SEGMENTS)?;
+        }
         self.selector.fenced = true;
         let prefix = sync_wal(&mut self.log, &self.counters)?;
         self.log = install(
@@ -444,7 +464,7 @@ impl Journal {
         Ok(&self.selector.selected)
     }
 
-    fn edit_catalog<T>(
+    pub(in crate::selection) fn edit_catalog<T>(
         &mut self,
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
@@ -507,7 +527,9 @@ impl Journal {
         // The staged catalog is immutable and validated. Compute coverage
         // from it before the one ROOT replacement that commits this flush.
         if retire_covered && candidate.wal.is_some() {
-            if let Some(checkpoint) = super::history::checkpoint(fs, &candidate)? {
+            if let Some(checkpoint) =
+                super::history::checkpoint(fs, &candidate, &catalog, &mut selector.history)?
+            {
                 self.stage_checkpoint(checkpoint, &mut candidate)?;
             }
         }
@@ -597,7 +619,9 @@ impl Journal {
         let selector = &mut self.selector;
         let current = &selector.selected;
         let fs = selector.fs.as_ref();
-        let Some(checkpoint) = super::history::checkpoint(fs, current)? else {
+        let Some(checkpoint) =
+            super::history::checkpoint(fs, current, &self.catalog, &mut selector.history)?
+        else {
             return Ok(current.retired);
         };
         let mut candidate = successor(current, publication)?;
@@ -630,7 +654,8 @@ impl Journal {
                         .ok_or_else(|| invalid("repeated retirement"))
                         .and_then(|checkpoint| {
                             checkpoint.stage(fs, candidate, selector.private_history.as_mut())
-                        });
+                        })
+                        .map(|pages| selector.history.resize(pages));
                 },
             )
             .map_err(|e| e.into_writer_effect_error("retirement"))?;

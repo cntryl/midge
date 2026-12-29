@@ -103,6 +103,7 @@ pub(super) struct Selector {
     syncs: PublicationSyncs,
     namespace: Namespace,
     selected: Root,
+    history: super::history::Retained,
     fenced: bool,
 }
 
@@ -125,7 +126,9 @@ impl Selector {
         }
         let syncs = PublicationSyncs::default();
         replace(&fs, &lease, owner, None, &initial, &syncs)?;
+        let history = super::history::Retained::read(fs.as_ref(), &initial)?;
         Ok(Self {
+            history,
             private_history: None,
             fs,
             lease,
@@ -149,8 +152,10 @@ impl Selector {
         if !namespace.matches_local(database, selected.remote_ancestor.is_some()) {
             return Err(invalid("wrong local ownership"));
         }
+        let history = super::history::Retained::read(fs.as_ref(), &selected)?;
         Ok(Self {
             private_history: None,
+            history,
             fs,
             lease,
             namespace,

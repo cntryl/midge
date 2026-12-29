@@ -1233,6 +1233,13 @@ impl WalActor {
             .unwrap_or_default()
     }
 
+    /// How close the retained segment history is to its limit.
+    pub(crate) fn history_pressure(&self) -> cntryl_midge_durability::wal::traits::HistoryPressure {
+        self.writer()
+            .map(cntryl_midge_durability::wal::WalWriter::history_pressure)
+            .unwrap_or_default()
+    }
+
     /// The highest sequence the open segment holds, or zero when it holds
     /// none: what a seal ticket names.
     pub(crate) fn open_segment_max_sequence(&self) -> u64 {

@@ -627,3 +627,35 @@ fn should_refuse_a_catalog_edit_after_another_writer_takes_the_lease() {
     assert_eq!(selected.catalog().family_id("stale"), None);
     assert_eq!(selected.catalog().family_id("current"), Some(1));
 }
+
+#[test]
+fn should_name_the_blocking_family_when_the_sealed_history_fills() {
+    // Arrange: family 0 pins the first segment. Family 1 has nothing to flush.
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(64 * 1024 * 1024);
+    let mut log = journal(&device);
+    log.create_family("idle", [9; 16]).unwrap();
+    log.reserve([20; 16], 1 << 20, 1 << 10).unwrap();
+    let (writer, handle) = log.into_writer_with_catalog(memory.clone()).unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let initial = writer.history_pressure();
+
+    // Act
+    let refused = loop {
+        let rotated = writer.rotate_selected(writer.selected_prefix().unwrap(), TIMEOUT);
+        if let Err(error) = rotated.unwrap() {
+            break error;
+        }
+    };
+    let full = writer.history_pressure();
+    append_one(writer.as_ref(), 1 << 19);
+    let accepted = writer.sync_with_timeout(TIMEOUT);
+
+    // Assert
+    assert!(!initial.flush && !initial.full, "{initial:?}");
+    assert!(matches!(refused, MidgeError::Busy(_)), "{refused}");
+    assert!(full.flush && full.full, "{full:?}");
+    accepted.unwrap();
+    drop(handle);
+}

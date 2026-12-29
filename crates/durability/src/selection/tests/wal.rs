@@ -1155,3 +1155,46 @@ fn should_stop_before_the_first_bad_transaction_without_resynchronizing_or_claim
         .salvage_active(&mut Cursor::new(&bytes), None, |_| panic!("wrong header"))
         .is_err());
 }
+
+/// One segment holds a row from more families than a history page could list.
+/// No family is flushed, so every sealed segment has to stay reachable.
+#[test]
+fn should_reopen_every_row_when_a_sealed_segment_holds_thousands_of_families() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+
+    // Arrange
+    const FAMILIES: u32 = 16_000;
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.reserve([20; 16], 1 << 20, 1 << 10).unwrap();
+    log.edit_catalog([21; 16], |catalog| {
+        (1..FAMILIES).try_for_each(|id| catalog.create(&format!("f{id}")).map(drop))
+    })
+    .unwrap();
+
+    // Act
+    let mut sequence = 1;
+    for publication in [[22; 16], [23; 16]] {
+        for family in 0..FAMILIES {
+            let txn = Transaction {
+                family,
+                ..batch(sequence, 1)
+            };
+            let record = TxnBatchRecord {
+                cf_id: family,
+                ..row(sequence + 1)
+            };
+            log.append(txn, [Ok([record])]).unwrap();
+            sequence = txn.commit + 1;
+        }
+        log.rotate(publication).unwrap();
+    }
+    drop(log);
+    let memory = ResourceBudget::new(256 * 1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(device.fs());
+    let (_, recovered) = local::open(fs, [8; 16], &memory, DEFAULT_STORAGE_IO_TIMEOUT).unwrap();
+
+    // Assert
+    assert_eq!(recovered.memtables.len(), FAMILIES as usize);
+    assert_eq!(recovered.through, sequence - 1);
+}
