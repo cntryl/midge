@@ -76,8 +76,10 @@ A handoff consumes the incumbent and names one target and one final cut.
 The target checks that offer and conditionally accepts it. A unique attempt
 ID distinguishes identical competing requests even if a reply is lost.
 Release and handoff require the private cache to close with an empty
-active segment and a sealed tip matching the shared chain. The engine
-must still drain writers, upload the final segment and flush unlogged rows.
+active segment and a sealed tip matching the shared chain. The selected
+runtime drains the final segment and checkpoints families with unlogged
+rows before clean release. It refuses release after a committed table
+change fails to open. Planned transfer still needs engine integration.
 
 Both journals can extend sequence and segment reservations without selecting
 buffered data. [Cloud upload workers](../../crates/durability/src/selection/remote/uploads.rs)
@@ -96,8 +98,17 @@ requires the same owner and epoch, a proven remote ancestor and an exact
 overlap at the remote tip. It replays only the unpublished selected suffix.
 After expiry, [writer takeover](../../crates/durability/src/selection/remote/cache/resume.rs)
 stages the uncovered suffix and conditionally selects it with the fresh
-reservation. The runtime still needs to schedule drains and renewal, extend
-the active cache reservation and connect backpressure and acknowledgement waiters.
+reservation. A fresh cache requires an empty directory and recovers shared
+history only. Both paths check every prepared output against its provider
+generation and digest before publishing the new grant. A failed claim
+can leave a partial local namespace. Preserve it for inspection.
+
+The [control owner](../../crates/durability/src/selection/remote/owner.rs)
+orders renewal, reservation, WAL publication and catalog changes. Flush
+and compaction workers upload verified V6 candidates. The owner rechecks
+their inputs against the selected catalog before preparing and committing
+an edit. The runtime installs readers pinned to the confirmed generations.
+Earlier snapshots keep their original sources and read sequence.
 
 [WAL recovery](../../crates/durability/src/selection/recovery.rs) can
 materialize local, shared or same-cache rows into the engine's memtable

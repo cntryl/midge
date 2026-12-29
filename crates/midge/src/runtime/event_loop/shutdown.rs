@@ -244,7 +244,7 @@ impl EventLoop {
         // of otherwise uncovered WAL segments. If remote WAL durability or an
         // earlier flush failed, retain WAL authority and report the shutdown
         // failure instead of attempting the authority switch.
-        if cloud_async && shutdown_error.is_none() && self.state.wal.cloud_owner().is_none() {
+        if cloud_async && shutdown_error.is_none() {
             if let Err(error) = trace_shutdown_phase(
                 "active-cloud-memtable-checkpoint",
                 Some(&cloud_shutdown_deadline),
@@ -287,6 +287,9 @@ impl EventLoop {
         &mut self,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        // A committed edit may have failed to install its readers, even
+        // when there are no outstanding immutable memtables to drain.
+        self.state.ensure_metadata_current()?;
         if self.state.column_families.keys().any(|&family| {
             self.state
                 .family_awaits_flush_for_durability(family, self.state.applied_sequence)
@@ -600,6 +603,15 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         let mut cf_ids: Vec<_> = self.state.column_families.keys().copied().collect();
+        if self.state.wal.cloud_owner().is_some() {
+            self.state.ensure_metadata_current()?;
+            // The selected WAL already covers every logged row. Only a
+            // family with unlogged commits needs a table before release.
+            cf_ids.retain(|&family| {
+                self.state
+                    .family_awaits_flush_for_durability(family, self.state.applied_sequence)
+            });
+        }
         cf_ids.sort_unstable();
         for cf_id in cf_ids {
             if deadline.is_expired() {
