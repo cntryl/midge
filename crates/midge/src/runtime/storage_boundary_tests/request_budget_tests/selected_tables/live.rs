@@ -11,6 +11,7 @@ use cntryl_midge_core::{
 use cntryl_midge_durability::wal::DurabilityPolicy;
 
 mod families;
+mod flush;
 mod overlap;
 
 fn start(startup: CloudStartup<'_>) -> MidgeResult<(Runtime, RuntimeHandle)> {
