@@ -115,6 +115,31 @@ pub struct FileWriter {
 }
 
 impl FileWriter {
+    /// Return the original handle without retrying a failed write or sync.
+    /// Any bytes still buffered are discarded.
+    #[must_use]
+    pub fn into_file(self) -> Box<dyn File> {
+        self.file
+    }
+
+    /// Discard an interrupted append back to a previously flushed offset.
+    ///
+    /// # Errors
+    /// Rejects offsets beyond the last complete write and propagates errors
+    /// truncating the same file handle that accepted the partial write.
+    pub fn rollback_append(&mut self, offset: u64) -> io::Result<()> {
+        if offset > self.position {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rollback past the flushed file extent",
+            ));
+        }
+        self.buffer.clear();
+        self.file.truncate(offset).map_err(FsError::into_io)?;
+        self.position = offset;
+        Ok(())
+    }
+
     /// Flush pending chunks and sync the same file handle.
     ///
     /// # Errors

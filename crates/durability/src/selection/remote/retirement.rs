@@ -11,6 +11,11 @@ use std::sync::Weak;
 
 mod objects;
 
+const IDLE_SLICE: Duration = Duration::from_millis(50);
+
+/// Unpublished proofs are dropped together if the CAS is refused or uncertain.
+pub(super) struct WalBatch(Vec<Candidate>);
+
 pub(super) struct Cut {
     generation: u64,
     _charge: ResourceReservation,
@@ -79,24 +84,46 @@ impl Retirement {
         metadata: ObjectMetadata,
         digest: Fingerprint,
     ) {
-        let bytes = 2 * size_of::<Candidate>()
+        if let Ok(Some(proof)) = self.prepare(previous, tier, key, metadata, digest) {
+            self.pending.push(proof);
+        }
+    }
+
+    pub(super) fn defer_wal(&mut self, batch: WalBatch) {
+        self.pending.extend(batch.0);
+    }
+
+    fn prepare(
+        &self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        metadata: ObjectMetadata,
+        digest: Fingerprint,
+    ) -> MidgeResult<Option<Candidate>> {
+        // Avoid holding proof memory and reading an entire retired object
+        // from a provider that cannot enforce the generation on delete.
+        if !metadata.supports_generation_delete() {
+            return Ok(None);
+        }
+        // Include growth in the staging vector and the eventual idle queue.
+        let slots = if matches!(tier, Tier::Wal) { 4 } else { 2 };
+        let bytes = slots * size_of::<Candidate>()
             + key.capacity()
             + metadata.etag.capacity()
             + metadata
                 .generation
                 .as_ref()
                 .map_or(0, |version| version.id().len());
-        let Ok(charge) = self.memory.reserve(bytes, "retired cloud object") else {
-            return;
-        };
-        self.pending.push(Candidate {
+        let charge = self.memory.reserve(bytes, "retired cloud object")?;
+        Ok(Some(Candidate {
             previous,
             tier,
             key,
             metadata,
             digest,
             _charge: charge,
-        });
+        }))
     }
 
     pub(super) fn defer_tables(
@@ -119,7 +146,7 @@ impl Retirement {
     }
 
     pub(super) fn wake(&self) -> Option<Instant> {
-        (!self.pending.is_empty()).then(|| Instant::now() + Duration::from_millis(50))
+        (!self.pending.is_empty()).then(|| Instant::now() + IDLE_SLICE)
     }
 
     fn ready_index(&mut self) -> Option<usize> {
@@ -145,6 +172,31 @@ impl Retirement {
 }
 
 impl Writer {
+    pub(super) fn stage_wal_retirement(
+        &self,
+        io: &super::BlockingCloud<'_>,
+        candidate: &mut super::Root,
+        catalog: &Catalog,
+    ) -> MidgeResult<Option<WalBatch>> {
+        let mut batch = Vec::new();
+        let advanced = super::history::retire(io, candidate, catalog, |prefix, metadata| {
+            // A predecessor may still have readers for its own segments.
+            if prefix.segment > self.segment_floor {
+                if let Some(proof) = self.retirement.prepare(
+                    self.selected.generation,
+                    Tier::Wal,
+                    super::history::key(prefix),
+                    metadata.clone(),
+                    prefix.digest,
+                )? {
+                    batch.push(proof);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(advanced.then_some(WalBatch(batch)))
+    }
+
     fn retirement_authority(
         &self,
         io: &super::BlockingCloud<'_>,
@@ -161,6 +213,16 @@ impl Writer {
     /// Work only on an idle turn. A pending WAL and lease renewal have
     /// priority over reclamation. An unconfirmed generation stays intact.
     pub(super) fn reclaim_idle(&mut self, deadline: &OperationDeadline) {
+        self.reclaim(deadline, IDLE_SLICE);
+    }
+
+    pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
+        if deadline.remaining() >= IDLE_SLICE {
+            self.reclaim(deadline, deadline.remaining());
+        }
+    }
+
+    fn reclaim(&mut self, deadline: &OperationDeadline, slice: Duration) {
         // A private restart validates the entire ancestor catalog, including
         // its table inventory and WAL. Advance the private pin durably before
         // freeing any of it, using the normal journal deadline.
@@ -171,7 +233,7 @@ impl Writer {
         {
             return;
         }
-        let deadline = deadline.earlier(OperationDeadline::from_budget(Duration::from_millis(50)));
+        let deadline = deadline.earlier(OperationDeadline::from_budget(slice));
         if self.check_staging(&deadline).is_err() {
             return;
         }
@@ -213,13 +275,18 @@ impl Writer {
                     &io.sst
                 }
             };
-            let _ = objects::verify_and_delete(
+            let result = objects::verify_and_delete(
                 provider,
                 &candidate.key,
                 &candidate.metadata,
                 candidate.digest,
                 &self.store.edit_memory,
             );
+            if result.is_err() && deadline.is_expired() {
+                // The next turn must still recheck the original generation.
+                self.retirement.pending.push(candidate);
+                break;
+            }
         }
     }
 }

@@ -26,7 +26,6 @@ pub(crate) struct MetadataPublicationLock {
     state: Arc<Mutex<MetadataPublicationState>>,
     /// When a capture last found the lock taken, until one gets it.
     capture_refused: Arc<Mutex<Option<Instant>>>,
-    format_10_writer: Arc<Mutex<crate::runtime::hybrid_persistence::Format10Writer>>,
     cuts: Arc<Mutex<cut::CutRegistry>>,
     capture_memory: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
     capture_slots: Arc<OnceLock<cntryl_midge_core::common::resource_budget::ResourceBudget>>,
@@ -150,21 +149,6 @@ impl MetadataPublicationLock {
         self.capture_refused
             .lock()
             .is_some_and(|refused| refused.elapsed() < CAPTURE_PRIORITY)
-    }
-
-    /// FORMAT 10 staging can recycle a terminal predecessor while this turn
-    /// owns the read-to-CAS interval. FORMAT 9 keeps its optimistic pipeline.
-    pub(crate) fn lock_format_10_writer(
-        &self,
-        timeout: std::time::Duration,
-    ) -> cntryl_midge_core::common::MidgeResult<
-        MutexGuard<'_, crate::runtime::hybrid_persistence::Format10Writer>,
-    > {
-        self.format_10_writer.try_lock_for(timeout).ok_or_else(|| {
-            cntryl_midge_core::common::MidgeError::Timeout(
-                "FORMAT 10 publication waits for staging authority".into(),
-            )
-        })
     }
 
     #[cfg(test)]

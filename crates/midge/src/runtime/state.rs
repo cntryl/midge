@@ -17,7 +17,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cntryl_midge_core::io::traits::{Fs, FsError, FsPath};
+use cntryl_midge_core::io::traits::Fs;
+#[cfg(test)]
+use cntryl_midge_core::io::traits::{FsError, FsPath};
 
 mod accounting;
 mod flush;
@@ -86,6 +88,9 @@ pub(crate) struct ImmutableFlush {
     /// Earliest WAL segment that can contain this generation's records.
     /// Missing provenance must veto retirement until the generation publishes.
     pub memtable: Arc<SkipListMemtable>,
+    /// A completed local candidate, still owned by this frozen generation
+    /// after a definite failure to publish its prepare record.
+    pub local_output: Option<Arc<cntryl_midge_durability::selection::table::VerifiedTable>>,
     pub sst_name: Option<String>,
     pub sst_seq: Option<u64>,
     pub sequence: u64,
@@ -99,12 +104,31 @@ pub(crate) struct ImmutableFlush {
     pub retry: crate::runtime::retry_schedule::RetrySchedule,
 }
 
+/// A selected worker starts publishing immediately after staging. Expose the
+/// finished build even while its publication is blocked on storage.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FlushBuildMetrics(Arc<parking_lot::Mutex<BuildTotals>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildTotals {
+    count: u64,
+    total_ns: u64,
+    max_ns: u64,
+}
+
+impl FlushBuildMetrics {
+    pub(crate) fn record(&self, elapsed_ns: u64) {
+        let mut totals = self.0.lock();
+        totals.count = totals.count.saturating_add(1);
+        totals.total_ns = totals.total_ns.saturating_add(elapsed_ns);
+        totals.max_ns = totals.max_ns.max(elapsed_ns);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FlushRuntimeMetrics {
     pub enqueued_total: u64,
-    pub build_count: u64,
-    pub build_ns_total: u64,
-    pub build_ns_max: u64,
+    pub builds: FlushBuildMetrics,
     pub publish_count: u64,
     pub publish_ns_total: u64,
     pub publish_ns_max: u64,
@@ -125,6 +149,12 @@ pub(crate) struct FlushRuntimeMetrics {
 }
 
 impl FlushRuntimeMetrics {
+    pub(crate) fn record_publish(&mut self, elapsed_ns: u64) {
+        self.publish_count = self.publish_count.saturating_add(1);
+        self.publish_ns_total = self.publish_ns_total.saturating_add(elapsed_ns);
+        self.publish_ns_max = self.publish_ns_max.max(elapsed_ns);
+    }
+
     #[cfg(feature = "otel")]
     fn note_caller(&mut self, caller: cntryl_midge_core::telemetry::CallerSpan) {
         if let Some(cf_id) = caller.family() {
@@ -425,6 +455,7 @@ pub enum RuntimePersistence {
 }
 
 impl RuntimePersistence {
+    #[cfg(test)]
     const fn from_memory_mode(memory_mode: bool) -> Self {
         if memory_mode {
             Self::Memory
@@ -696,6 +727,7 @@ struct TransactionCoordination {
     pending_started_at: Option<std::time::Instant>,
 }
 
+#[cfg(test)]
 struct RecoveryLoadState {
     opened_in_salvage_mode: bool,
     manifest: Manifest,
@@ -958,6 +990,7 @@ impl RuntimeState {
     ) -> cntryl_midge_core::types::RuntimeMetricsSnapshot {
         let root_syncs = self.wal.root_sync_counts();
         let admission = &self.write_pressure.admission;
+        let builds = *self.flush_metrics.builds.0.lock();
         cntryl_midge_core::types::RuntimeMetricsSnapshot {
             wal_root_file_sync_attempts: root_syncs.file_attempts,
             wal_root_file_syncs: root_syncs.file_completed,
@@ -1016,9 +1049,9 @@ impl RuntimeState {
             flush_queue_depth: gauges.flush_queue_depth,
             flush_inflight: gauges.flush_inflight,
             flush_enqueued_total: self.flush_metrics.enqueued_total,
-            flush_build_count: self.flush_metrics.build_count,
-            flush_build_ns_total: self.flush_metrics.build_ns_total,
-            flush_build_ns_max: self.flush_metrics.build_ns_max,
+            flush_build_count: builds.count,
+            flush_build_ns_total: builds.total_ns,
+            flush_build_ns_max: builds.max_ns,
             flush_publish_count: self.flush_metrics.publish_count,
             flush_publish_ns_total: self.flush_metrics.publish_ns_total,
             flush_publish_ns_max: self.flush_metrics.publish_ns_max,
@@ -1168,6 +1201,7 @@ impl RuntimeState {
     /// Create the WAL and SST directories below `root`. `Fs::create_dir_all`
     /// is durable: each new entry survives a crash before the first
     /// acknowledged write, whatever else syncs the database root (#519).
+    #[cfg(test)]
     fn ensure_directories(root: &dyn Fs, memory_mode: bool) -> MidgeResult<()> {
         if !memory_mode {
             for directory in ["wal", cntryl_midge_table::sst::fs::SST_DIR] {
@@ -1390,6 +1424,20 @@ impl RuntimeState {
 
     #[cfg(test)]
     pub fn create_cf(&mut self, name: String) -> MidgeResult<u32> {
+        if self.manifest.is_selected() {
+            use cntryl_midge_core::common::{OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT};
+            let edit = crate::runtime::ddl::create_edit(self, &name)?;
+            crate::runtime::ddl::execute_within(
+                self,
+                &edit,
+                &OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT),
+            )?;
+            return Ok(self
+                .manifest
+                .get_column_family_by_name(&name)
+                .expect("published family")
+                .id);
+        }
         let id = self.manifest.next_cf_id()?;
         self.manifest.apply_edit(
             &cntryl_midge_durability::metadata::ManifestEdit::CreateColumnFamily {

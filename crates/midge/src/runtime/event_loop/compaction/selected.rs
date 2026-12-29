@@ -20,7 +20,13 @@ impl CompactionCoordinator {
         owner: &ManifestPublicationOwner,
     ) -> MidgeResult<()> {
         pending.expected_phase = CompactionPublishPhase::SelectedCommitted;
-        pending.token.attempt = 1;
+        if event_loop.actors.compaction_actor.active_trivial_move() {
+            pending.move_sources = event_loop
+                .actors
+                .compaction_actor
+                .captured_input_metadata()
+                .to_vec();
+        }
         let publication = &mut event_loop.publication;
         if let Err(error) = publication.compaction_publication.install(
             &publication.publication_gate,
@@ -30,6 +36,13 @@ impl CompactionCoordinator {
             publication.publication_gate.release(owner);
             return Err(error);
         }
+        Self::submit_publication_phase(event_loop, CompactionPublishPhase::SelectedCommitted)
+    }
+
+    pub(super) fn dispatch_selected(
+        event_loop: &mut EventLoop,
+        admission: OperationDeadline,
+    ) -> MidgeResult<()> {
         event_loop.state.ensure_metadata_current()?;
         event_loop.check_lease_health()?;
         let pending = event_loop
@@ -38,6 +51,11 @@ impl CompactionCoordinator {
             .get()
             .ok_or_else(|| MidgeError::Fenced("lost selected compaction owner".into()))?;
         let token = &pending.token;
+        if token.is_promotion() == pending.move_sources.is_empty() {
+            return Err(MidgeError::Fenced(
+                "inconsistent compaction promotion".into(),
+            ));
+        }
         let state = &event_loop.state;
         let owner = state.wal.cloud_owner();
         let database = if owner.is_some() {
@@ -66,11 +84,7 @@ impl CompactionCoordinator {
             })
             .collect::<MidgeResult<Vec<_>>>()?;
         let timeout = event_loop.pipeline.storage_io_timeout;
-        let deadline = OperationDeadline::from_budget(
-            pending
-                .manual_deadline
-                .map_or(timeout, |limit| timeout.min(limit.remaining())),
-        );
+        let deadline = OperationDeadline::from_budget(timeout.min(admission.remaining()));
         let worker = &mut event_loop.actors.compaction_publish_actor;
         if let Some(owner) = owner {
             let memory = state
@@ -80,12 +94,20 @@ impl CompactionCoordinator {
             worker.submit_cloud(CloudPublication {
                 token: token.clone(),
                 handle: owner.compaction_handle(),
+                promotion_source: token
+                    .is_promotion()
+                    .then(|| state.manifest.read_view_for(token.cf_id)),
+                scratch: pending
+                    .outputs
+                    .first()
+                    .and_then(|output| output.scratch.clone()),
                 task: CloudCompaction {
                     installed: state.cloud_selection()?.clone(),
                     fs: state.fs.clone(),
                     family: token.cf_id,
                     inputs: token.input_ssts.clone(),
                     level: token.target_level,
+                    promote: token.is_promotion(),
                     outputs,
                 },
                 memory,
@@ -129,6 +151,13 @@ impl CompactionCoordinator {
             Self::finish_failed_publication(event_loop, &error);
             return;
         }
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::compaction::inject_failure_after_manifest_batch",
+            |_| Self::finish_failed_publication(
+                event_loop,
+                &MidgeError::NoSpace("compaction acknowledgement failed".into())
+            )
+        );
         event_loop
             .state
             .metadata_accounting()
@@ -136,6 +165,7 @@ impl CompactionCoordinator {
                 Origin::CompactionBeforeGc,
                 event_loop.state.metadata_medium(),
             );
+        cntryl_midge_core::failpoints::fail_point!("slice6::after_manifest_persist_before_sst_gc");
         event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             &pending.token.input_ssts,

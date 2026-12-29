@@ -10,7 +10,7 @@ use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use cntryl_midge_table::memtable::size_bound;
 use cntryl_midge_table::sst::{
     traits::DynSstWriter,
-    v6::{Builder, Point, Stream},
+    v6::{Builder, Stream},
 };
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -34,6 +34,47 @@ impl Write for Sink {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+impl Sink {
+    // The open descriptor may no longer name the file at this path.
+    // Reuse the two charged writer buffers for a bounded comparison.
+    fn discard_failed(self) -> Result<(), FsError> {
+        let Some(writer) = self.file else {
+            return Ok(());
+        };
+        let file = writer.into_file();
+        let path = FsPath::new(self.name);
+        let current = self.fs.open_read(&path)?;
+        let len = file.len()?;
+        if current.len()? != len {
+            return Ok(());
+        }
+        let mut offset = 0;
+        while offset < len {
+            let bytes = (len - offset).min(64 * 1024);
+            let original = file.read_at(offset, bytes)?;
+            if original.len() as u64 != bytes || current.read_at(offset, bytes)? != original {
+                return Ok(());
+            }
+            offset += bytes;
+        }
+        drop(current);
+        drop(file);
+        self.fs.remove_file(&path)
+    }
+
+    fn sync(&mut self) -> MidgeResult<()> {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::sst::inject_no_space_on_finish_to_path",
+            |_| Err(MidgeError::NoSpace("V6 table finalization failed".into()))
+        );
+        self.file
+            .as_mut()
+            .ok_or_else(|| invalid("missing V6 output"))?
+            .sync(Durability::Durable)
+            .map_err(MidgeError::Io)
     }
 }
 
@@ -92,11 +133,10 @@ impl Output {
         if footer.length > self.bound as u64 {
             return Err(invalid("V6 output exceeds its admitted extent"));
         }
-        sink.file
-            .as_mut()
-            .ok_or_else(|| invalid("missing V6 output"))?
-            .sync(Durability::Durable)
-            .map_err(MidgeError::Io)?;
+        if let Err(error) = sink.sync() {
+            let _ = sink.discard_failed();
+            return Err(error);
+        }
         Ok(sink)
     }
 }
@@ -160,16 +200,8 @@ impl DynSstWriter for Output {
         expiration: Option<u64>,
     ) -> MidgeResult<()> {
         let len = value.map_or(0, <[u8]>::len);
-        let _copy = self
-            .budget
-            .reserve(key.len().saturating_add(len), "V6 input row")?;
-        self.stream.push(Point {
-            key: key.to_vec(),
-            value: value.map(<[u8]>::to_vec),
-            sequence: seq,
-            op_type,
-            expiration,
-        })?;
+        self.stream
+            .push_borrowed(key, value, seq, op_type, expiration)?;
         self.bound = self
             .bound
             .saturating_add(size_bound::point_bytes(key.len(), len));

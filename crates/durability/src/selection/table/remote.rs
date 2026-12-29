@@ -188,7 +188,10 @@ impl VerifiedTable {
             .map_err(crate::selection::objects::unselected_error)
     }
 
-    fn issued_metadata(&self, cloud: &Arc<CloudStorage>) -> Option<ObjectMetadata> {
+    pub(in crate::selection) fn issued_metadata(
+        &self,
+        cloud: &Arc<CloudStorage>,
+    ) -> Option<ObjectMetadata> {
         let version = self.remote.as_ref()?;
         if !version.issuer.ptr_eq(&Arc::downgrade(cloud)) || version.readers.is_none() {
             return None;

@@ -476,6 +476,10 @@ pub(crate) struct RawRows {
 }
 
 impl RawRows {
+    pub(crate) fn exhausted(&self) -> bool {
+        self.decoder.data_end == Some(self.decoder.offset)
+    }
+
     pub(crate) fn next(
         &mut self,
         block: &Bytes,
@@ -912,25 +916,25 @@ impl SstStateScan {
             &mut pending,
             self.snapshot_seq,
             (!self.raw_state).then_some(self.now_millis),
-            || self.next_raw_entry(),
+            |_| self.next_raw_entry(),
         );
         self.pending_entry = pending;
         result
     }
 }
 
-/// Both formats use the same point ordering, duplicate checks and TTL rules.
-/// Keep one entry of lookahead when the visible run ends on a block boundary.
+/// A request for another version of the same key may stop at a proven page
+/// boundary. Asking for a new key must advance past that boundary.
 pub(crate) fn next_snapshot_state(
     pending: &mut Option<ScanEntry>,
     snapshot: u64,
     now: Option<u64>,
-    mut next: impl FnMut() -> MidgeResult<Option<ScanEntry>>,
+    mut next: impl FnMut(Option<&[u8]>) -> MidgeResult<Option<ScanEntry>>,
 ) -> MidgeResult<Option<(Bytes, KeyState)>> {
     loop {
         let Some(mut entry) = pending
             .take()
-            .map_or_else(&mut next, |entry| Ok(Some(entry)))?
+            .map_or_else(|| next(None), |entry| Ok(Some(entry)))?
         else {
             return Ok(None);
         };
@@ -940,7 +944,7 @@ pub(crate) fn next_snapshot_state(
             if entry.sequence <= snapshot {
                 SstFileIo::merge_newer_state(&mut best, SstFileIo::state_from_scan_entry(entry))?;
             }
-            let Some(following) = next()? else {
+            let Some(following) = next(Some(&key))? else {
                 break;
             };
             if following.key != key {

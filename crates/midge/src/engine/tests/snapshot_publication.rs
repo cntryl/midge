@@ -104,11 +104,12 @@ fn should_report_unknown_outcome_when_shutdown_blocks_cloud_confirmation_after_a
         let value = vec![7; 16 * 1024];
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(b"k".to_vec(), value.clone(), None)?;
-        let has_run = std::fs::read_dir(directory.path().join("txn")).is_ok_and(|mut entries| {
-            entries.any(|entry| {
-                entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
-            })
-        });
+        let has_run =
+            std::fs::read_dir(directory.path().join("cache/txn")).is_ok_and(|mut entries| {
+                entries.any(|entry| {
+                    entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
+                })
+            });
         assert_eq!(has_run, spilled);
 
         // Act: close submission after the applied value is visible but before

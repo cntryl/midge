@@ -388,12 +388,18 @@ impl EventLoop {
     }
 
     fn drain_local_shutdown_flush_pipeline(&mut self) {
-        while self.actors.flush_actor.is_inflight()
-            || !self.pipeline.pending_flush_mirrors.is_empty()
-        {
+        loop {
             self.reap_cloud_wal_prune_worker();
             self.drain_flush_worker_results();
             self.retry_flush_mirrors_if_due();
+            if self.state.manifest.is_selected() && self.state.wal.cloud_owner().is_none() {
+                self.schedule_next_flush_worker_during_shutdown();
+            }
+            if !self.actors.flush_actor.is_inflight()
+                && self.pipeline.pending_flush_mirrors.is_empty()
+            {
+                break;
+            }
             match self
                 .pipeline
                 .flush_worker_result_rx
@@ -468,6 +474,8 @@ impl EventLoop {
             if shutdown_error.is_none() {
                 *shutdown_error = Some(error);
             }
+        } else if !cloud_async && shutdown_error.is_none() {
+            self.discard_unpublished_local_flushes();
         }
 
         // Stop compaction only after the final checkpoint has settled. Its
@@ -525,7 +533,13 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> Option<MidgeError> {
         if self.state.wal.cloud_owner().is_some() {
-            return self.drain_selected_cloud_within(deadline).err();
+            let result = self.drain_selected_cloud_within(deadline);
+            if result.is_err() && deadline.is_expired() {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::shutdown::after_cloud_upload_drain_timeout"
+                );
+            }
+            return result.err();
         }
         let storage = self
             .actors

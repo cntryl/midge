@@ -42,6 +42,7 @@ impl RuntimeState {
             timeout,
         } = startup;
         let counters = journal.wal_counters();
+        let recovered_intents = journal.recovered_intents();
         let mut wal = WalState::try_from((journal, memory.clone()))?;
         let selected = Arc::new(wal.local_catalog()?.selected(timeout)?);
         if selected.root().owner != owner || !selected.belongs_to(&fs) {
@@ -65,6 +66,7 @@ impl RuntimeState {
         state.diagnostics.attach(&counters);
         let budget = state.local_view_budget()?;
         state.install_local_views(selected, &budget)?;
+        state.record_intent_replay(recovered_intents);
         Ok(state)
     }
 }
@@ -116,6 +118,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         let recovered = selected_recovery(root, selected.catalog(), replay, cloud_through)?;
         diagnostics.attach(&cache.wal_counters());
         let syncs = cache.root_syncs();
+        let recovered_intents = writer.recovered_intents();
         let private = cache.into_writer(memory.wal.clone())?;
         let owner = writer.into_cache_owner(memory.wal.clone(), timeout)?;
         let mut wal = WalState::with_cache(private, owner, syncs)?;
@@ -154,6 +157,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
                 })?;
         }
         state.install_cloud_views(selected, memory, &deadline)?;
+        state.record_intent_replay(recovered_intents);
         Ok(state)
     }
 }
@@ -242,6 +246,44 @@ mod tests {
         selection::wal::Transaction,
         wal::{encoding::TxnBatchRecord, WalOpKind},
     };
+
+    #[test]
+    fn should_keep_selected_views_when_asked_to_reload_standalone_metadata() -> MidgeResult<()> {
+        // Arrange
+        let device = CrashDevice::new();
+        let memory = ResourceBudget::new(2 * 1024 * 1024);
+        let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
+        let (mut journal, _) = local::open(Arc::new(device.fs()), [1; 16], &memory, timeout)?;
+        let live = journal.create_family("events", [2; 16])?;
+        drop(journal);
+        let mut state = RuntimeState::try_from(LocalStartup {
+            db_path: std::path::Path::new("selected"),
+            fs: Arc::new(device.fs()),
+            owner: [3; 16],
+            memory: &memory,
+            timeout,
+        })?;
+        let before = device.files();
+
+        // Act
+        let reload = state.reload_persisted_metadata();
+        let save = state.clear_flush_publication_intent("unpublished.sst");
+
+        // Assert
+        assert!(matches!(reload, Err(MidgeError::Fenced(_))), "{reload:?}");
+        assert!(matches!(save, Err(MidgeError::Fenced(_))), "{save:?}");
+        assert!(state.manifest.is_selected());
+        assert_eq!(
+            state
+                .manifest
+                .get_column_family_by_name("events")
+                .unwrap()
+                .id,
+            live
+        );
+        assert_eq!(before, device.files());
+        Ok(())
+    }
 
     #[test]
     fn should_recover_the_live_family_incarnation_when_the_latest_id_was_dropped() -> MidgeResult<()>

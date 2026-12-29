@@ -1,5 +1,6 @@
 use super::*;
 use crate::{MemoryBudget, SharedMemoryBudget};
+use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultId, FaultOp};
 
 const MIB: usize = 1024 * 1024;
 
@@ -40,6 +41,161 @@ impl CloudRestart {
         self.private.power_loss(1);
         self.clock.advance(std::time::Duration::from_hours(1));
     }
+}
+
+// The first unlink after cache admission is the verified checkpoint's
+// scratch output. Its random immutable name is only known once staged.
+struct BlockCheckpointUnlink {
+    private: CrashDevice,
+    fault: std::sync::OnceLock<FaultId>,
+}
+
+impl std::fmt::Debug for BlockCheckpointUnlink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCheckpointUnlink")
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+fn unlink_fault(path: String) -> Fault {
+    Fault {
+        op: FaultOp::RemoveFile,
+        path,
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    }
+}
+
+impl crate::runtime::StartupObserver for BlockCheckpointUnlink {
+    fn observe(&self, event: crate::runtime::StartupEvent) {
+        if matches!(event, crate::runtime::StartupEvent::LeaseAcquired { .. }) {
+            self.fault
+                .set(self.private.inject(unlink_fault(String::new())))
+                .unwrap();
+        }
+    }
+}
+
+fn failed_checkpoint_unlink(path: &Path) -> MidgeResult<(CloudRestart, String)> {
+    let mut cloud = CloudRestart::new();
+    let writer = Engine::open(cloud.options(path).build()?)?;
+    let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.put(b"scratch".to_vec(), vec![17; 240 * 1024], None)?;
+    let through = tx.commit_with_sequence(WriteOptions::cloud_strict())?;
+    cloud.crash(writer);
+    let observer = Arc::new(BlockCheckpointUnlink {
+        private: cloud.private.clone(),
+        fault: std::sync::OnceLock::new(),
+    });
+    let mut recovered = Engine::open(
+        cloud
+            .options(path)
+            .startup_observer_for_testing(observer.clone())
+            .cloud_wal_recovery_memory_budget(4 * MIB)
+            .build()?,
+    )?;
+    assert!(cloud.private.fired(*observer.fault.get().unwrap()));
+    let metrics = recovered.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.manifest_flush_frontiers[&0], Some(through));
+    let layout = recovered.metrics().get_storage_layout()?;
+    let name = layout
+        .levels
+        .iter()
+        .flat_map(|level| &level.files)
+        .next()
+        .unwrap()
+        .name
+        .clone();
+    let retained = cloud.private.files()[&name].len() as u64;
+    assert!(retained > 0);
+    assert!(
+        metrics
+            .local_storage
+            .unwrap()
+            .usage
+            .flush_staging_reserved_bytes
+            >= retained
+    );
+    recovered.shutdown(TIMEOUT)?;
+    Ok((cloud, name))
+}
+
+#[test]
+fn should_retry_checkpoint_scratch_unlink_when_the_selected_remote_table_is_identical(
+) -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let (cloud, name) = failed_checkpoint_unlink(path)?;
+    let expected = cloud.private.files()[&name].clone();
+    let fault = cloud.private.inject(unlink_fault(name.clone()));
+
+    // Act
+    let mut blocked = Engine::open(cloud.options(path).build()?)?;
+    let usage = blocked
+        .metrics()
+        .get_runtime_metrics()?
+        .local_storage
+        .unwrap()
+        .usage;
+    blocked.shutdown(TIMEOUT)?;
+    drop(blocked);
+    let retained = cloud.private.files().get(&name).cloned();
+    let mut recovered = Engine::open(cloud.options(path).build()?)?;
+
+    // Assert
+    assert!(
+        cloud.private.fired(fault),
+        "restart must retry the failed unlink"
+    );
+    assert_eq!(retained.as_ref(), Some(&expected));
+    assert_eq!(usage.startup_residue_bytes, expected.len() as u64);
+    assert!(!cloud.private.files().contains_key(&name));
+    let metrics = recovered.metrics().get_runtime_metrics()?;
+    assert_eq!(
+        metrics.local_storage.unwrap().usage.startup_residue_bytes,
+        0
+    );
+    let read = recovered.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(
+        read.get(b"scratch")?.as_deref(),
+        Some(vec![17; 240 * 1024].as_slice())
+    );
+    drop(read);
+    recovered.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_keep_checkpoint_scratch_when_a_replacement_has_the_same_length() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let (mut cloud, name) = failed_checkpoint_unlink(path)?;
+    let mut files = cloud.private.files();
+    files.get_mut(&name).unwrap()[0] ^= 1;
+    cloud.private = CrashDevice::with_files(&files);
+
+    // Act
+    let mut recovered = Engine::open(cloud.options(path).build()?)?;
+    let usage = recovered
+        .metrics()
+        .get_runtime_metrics()?
+        .local_storage
+        .unwrap()
+        .usage;
+
+    // Assert
+    assert_eq!(cloud.private.files()[&name], files[&name]);
+    assert_eq!(usage.startup_residue_bytes, files[&name].len() as u64);
+    let read = recovered.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(
+        read.get(b"scratch")?.as_deref(),
+        Some(vec![17; 240 * 1024].as_slice())
+    );
+    drop(read);
+    recovered.shutdown(TIMEOUT)
 }
 
 #[test]
@@ -92,6 +248,85 @@ fn should_recover_every_accepted_large_key_when_cloud_strict_crashes_before_flus
     assert_eq!(read.get(&key)?.as_deref(), expected);
     drop(read);
     recovered.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remaining_disk(
+) -> MidgeResult<()> {
+    use cntryl_midge_table::memtable::size_bound::{
+        flush_staging_bytes, point_bytes, FIXED_SST_BYTES,
+    };
+
+    // Arrange: retain an acknowledged, unsealed private transaction. Its SST
+    // fits the requested working limit only when the WAL is ignored.
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let mut cloud = CloudRestart::new();
+    let writer = Engine::open(
+        cloud
+            .options(path)
+            .cloud_write_policy(crate::CloudWritePolicy {
+                wal_seal_min_segment_bytes: usize::MAX,
+                wal_seal_max_flush_delay: std::time::Duration::from_hours(1),
+                wal_seal_max_pending_writes: usize::MAX,
+                ..Default::default()
+            })
+            .build()?,
+    )?;
+    let key = b"recover";
+    let value = vec![17; 224 * 1024];
+    let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.put(key.to_vec(), value.clone(), None)?;
+    tx.commit(WriteOptions::cloud_async())?;
+    cloud.crash(writer);
+    let retained: u64 = cloud
+        .private
+        .files()
+        .iter()
+        .filter(|(name, _)| name.starts_with("WAL-"))
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum();
+    assert!(retained >= value.len() as u64);
+    let staging = flush_staging_bytes(FIXED_SST_BYTES + point_bytes(key.len(), value.len()));
+    let limit = staging + retained / 2;
+    let options = cloud
+        .options(path)
+        .local_storage_budget(limit)
+        .cloud_wal_recovery_memory_budget(4 * MIB)
+        .build()?;
+
+    // Act
+    let recovered = Engine::open(options);
+
+    // Assert: no local output or remote SST may consume the unavailable bytes.
+    assert!(
+        matches!(recovered, Err(MidgeError::NoSpace(_))),
+        "{:?}",
+        recovered.err()
+    );
+    assert!(cloud
+        .objects
+        .keys()
+        .iter()
+        .all(|key| !key.starts_with("sst/")));
+    assert!(cloud
+        .private
+        .files()
+        .keys()
+        .all(|name| std::path::Path::new(name)
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("sst"))));
+    cloud.clock.advance(std::time::Duration::from_hours(1));
+    let mut retried = Engine::open(
+        cloud
+            .options(path)
+            .cloud_wal_recovery_memory_budget(4 * MIB)
+            .build()?,
+    )?;
+    let read = retried.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(read.get(key)?.as_deref(), Some(value.as_slice()));
+    drop(read);
+    retried.shutdown(TIMEOUT)
 }
 
 #[test]

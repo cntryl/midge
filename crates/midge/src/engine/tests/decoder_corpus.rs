@@ -167,7 +167,7 @@ fn should_match_eight_real_file_seeds_per_persisted_decoder() -> MidgeResult<()>
     Ok(())
 }
 
-fn write_current_fixture(directory: &Path) -> MidgeResult<()> {
+fn write_v5_fixture(directory: &Path) -> MidgeResult<()> {
     let fs = test_root(directory);
     std::fs::create_dir_all(directory.join("sst"))?;
     metadata::ensure_or_create_format_marker(&fs, directory)?;
@@ -217,7 +217,7 @@ fn write_current_fixture(directory: &Path) -> MidgeResult<()> {
 }
 
 #[test]
-fn should_reopen_format_nine_sst_v5_fixture_with_exact_finalized_identity() -> MidgeResult<()> {
+fn should_preserve_the_legacy_decoder_corpus_when_refusing_format_nine() -> MidgeResult<()> {
     // Arrange
     let temporary = tempfile::tempdir()?;
     let directory = seed_root().map_or_else(
@@ -225,24 +225,22 @@ fn should_reopen_format_nine_sst_v5_fixture_with_exact_finalized_identity() -> M
         |root| root.join("compatibility/v9_populated_v5_sst_db"),
     );
     std::fs::create_dir_all(&directory)?;
-    write_current_fixture(&directory)?;
+    write_v5_fixture(&directory)?;
+    let before = fixture_image(&directory)?;
+
     // Act
-    let report = crate::StorageVerifier::verify_path(&directory)?;
-    let mut engine = crate::Engine::open(crate::OpenOptions::local(&directory).build()?)?;
-    let cf = engine.get_column_family("default").unwrap();
-    let transaction = engine.begin_tx(cf.id(), crate::TransactionMode::ReadOnly)?;
-    let value = transaction.get(b"fixture/alpha")?;
-    drop(transaction);
-    engine.shutdown(std::time::Duration::from_secs(5))?;
-    // Assert
-    assert_eq!(value.as_deref(), Some(b"value-alpha".as_slice()));
-    assert_eq!(report.sst_files_verified, 1);
-    if let Some(root) = seed_root() {
-        std::fs::write(
-            root.join("verification_healthy_v5.json"),
-            serde_json::to_vec_pretty(&report).unwrap(),
-        )?;
-    } else {
+    let report = crate::StorageVerifier::verify_path(&directory);
+    let open = crate::Engine::open(crate::OpenOptions::local(&directory).build()?);
+
+    // Assert: neither path can import, migrate, or rewrite the legacy cut.
+    assert!(matches!(report, Err(MidgeError::CompatibilityError(_))));
+    assert!(matches!(open, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(fixture_image(&directory)?, before);
+    assert_eq!(
+        metadata::codec::encode(metadata::codec::MANIFEST, &Manifest::default())?,
+        include_bytes!("../../../tests/fixtures/compatibility/v9_empty_db/manifest.snapshot.json")
+    );
+    if seed_root().is_none() {
         let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/compatibility/v9_populated_v5_sst_db");
         for file in [
@@ -257,4 +255,23 @@ fn should_reopen_format_nine_sst_v5_fixture_with_exact_finalized_identity() -> M
         }
     }
     Ok(())
+}
+
+fn fixture_image(
+    root: &Path,
+) -> std::io::Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut image = std::collections::BTreeMap::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path.clone());
+                image.insert(path, Vec::new());
+            } else {
+                image.insert(path.clone(), std::fs::read(path)?);
+            }
+        }
+    }
+    Ok(image)
 }

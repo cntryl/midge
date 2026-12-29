@@ -21,6 +21,11 @@ pub enum CatalogEdit {
         level: u32,
         outputs: Vec<VerifiedTable>,
     },
+    Promote {
+        inputs: Vec<Identity>,
+        family: u32,
+        level: u32,
+    },
     CommitIntent(Identity),
     RetireCovered,
 }
@@ -46,6 +51,7 @@ impl Publication {
             self.edit,
             CatalogEdit::PrepareFlush { .. }
                 | CatalogEdit::PrepareCompaction { .. }
+                | CatalogEdit::Promote { .. }
                 | CatalogEdit::CommitIntent(_)
         ) || old.generation >= current.generation
             || old.database != current.database
@@ -79,7 +85,7 @@ impl CatalogEdit {
         match self {
             Self::PrepareFlush { through, .. } => *through < first_sequence,
             // Replacing immutable tables leaves the flush frontier intact.
-            Self::PrepareCompaction { .. } | Self::CommitIntent(_) => true,
+            Self::PrepareCompaction { .. } | Self::Promote { .. } | Self::CommitIntent(_) => true,
             _ => false,
         }
     }
@@ -87,6 +93,7 @@ impl CatalogEdit {
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
             Self::CreateFamily(name) => name.capacity(),
+            Self::Promote { inputs, .. } => inputs.capacity().saturating_mul(size_of::<Identity>()),
             Self::PrepareCompaction {
                 inputs, outputs, ..
             } => inputs
@@ -137,6 +144,18 @@ impl CatalogEdit {
                     table_memory,
                 )?;
                 remaining(deadline)?;
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::intent::inject_no_space_on_save",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "prepare flush intent".into()
+                    ))
+                );
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::manifest::inject_no_space_on_add_sst_edit",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "failpoint: no space for flush preparation".into()
+                    ))
+                );
                 let candidate = successor(&journal.selector.selected, id)?;
                 journal.prepare_flush_at(candidate, proof, operation)?;
             }
@@ -145,12 +164,36 @@ impl CatalogEdit {
                 level,
                 outputs,
             } => {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::intent::inject_no_space_on_save",
+                    |_| Err(super::MidgeError::NoSpace(
+                        "compaction intent admission failed".into()
+                    ))
+                );
                 let candidate = successor(&journal.selector.selected, id)?;
                 journal.prepare_compaction_at(candidate, inputs, level, outputs, operation)?;
+            }
+            Self::Promote {
+                inputs,
+                family,
+                level,
+            } => {
+                let candidate = successor(&journal.selector.selected, id)?;
+                journal.publish_catalog(candidate, false, operation, |catalog| {
+                    catalog.promote(&inputs, family, level)
+                })?;
             }
             Self::CommitIntent(intent) => {
                 let candidate = successor(&journal.selector.selected, id)?;
                 let flush = journal.catalog.is_flush(intent);
+                if flush {
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::flush_worker::inject_no_space_on_commit",
+                        |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                            "commit flush intent".into()
+                        ))
+                    );
+                }
                 let remove_only = journal.catalog.remove_only(intent);
                 journal.publish_catalog(candidate, flush, operation, |catalog| {
                     catalog.settle(intent)

@@ -858,11 +858,11 @@ struct FlushWork {
 
 impl FlushWork {
     fn capture(fixture: &Fixture) -> Self {
-        let metrics = &fixture.el.state.flush_metrics;
+        let metrics = fixture.el.state.runtime_metrics_snapshot();
         Self {
-            build_ns: metrics.build_ns_total,
-            publish_ns: metrics.publish_ns_total,
-            retries: metrics.retries_total,
+            build_ns: metrics.flush_build_ns_total,
+            publish_ns: metrics.flush_publish_ns_total,
+            retries: metrics.flush_retries_total,
             metadata: fixture.el.state.metadata_accounting().handle().snapshot(),
         }
     }

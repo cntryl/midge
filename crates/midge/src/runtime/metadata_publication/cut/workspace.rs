@@ -5,7 +5,6 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::metadata::files;
 use cntryl_midge_durability::metadata::intent_persistence::IntentPersistence;
-use cntryl_midge_durability::metadata::local_authority::{LocalMetadataAuthority, Stream};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -23,27 +22,6 @@ impl MetadataPublicationLock {
         let encoded = bodies.values().try_fold(0_usize, |sum, body| {
             sum.checked_add(body.len()).ok_or_else(overflow)
         })?;
-        if bodies
-            .get(files::FORMAT)
-            .is_some_and(|format| format == b"midge-format-version=10\n")
-        {
-            let stream = LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Manifest)?;
-            let manifest = cntryl_midge_durability::metadata::codec::manifest_workspace::decoded_format_10_workspace_bound(
-                stream.base,
-                stream.segments,
-                deadline,
-            )?;
-            let required = encoded
-                .checked_mul(super::RAW_CAPTURE_BYTES_PER_ENCODED_BYTE)
-                .and_then(|bytes| bytes.checked_add(manifest.bytes))
-                .and_then(|v| v.checked_add(4096))
-                .ok_or_else(overflow)?;
-            return grow_reservation(
-                memory,
-                required,
-                "selected FORMAT 10 typed decode workspace",
-            );
-        }
         let snapshot = bodies.get(files::MANIFEST_SNAPSHOT).ok_or_else(|| {
             MidgeError::Corruption("selected metadata lacks manifest snapshot".into())
         })?;
@@ -80,59 +58,6 @@ impl MetadataPublicationLock {
         bodies: &BTreeMap<String, Vec<u8>>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
-        if bodies
-            .get(files::FORMAT)
-            .is_some_and(|format| format == b"midge-format-version=10\n")
-        {
-            let encoded = bodies.values().try_fold(0_usize, |sum, body| {
-                sum.checked_add(body.len()).ok_or_else(overflow)
-            })?;
-            let manifest_stream =
-                LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Manifest)?;
-            let manifest = cntryl_midge_durability::metadata::codec::manifest_workspace::decoded_format_10_workspace_bound(
-                manifest_stream.base,
-                manifest_stream.segments,
-                deadline,
-            )?;
-            let intent_stream = LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Intent)?;
-            let intents = IntentPersistence::decoded_format_10_workspace_bound(
-                intent_stream.base,
-                intent_stream
-                    .segments
-                    .into_iter()
-                    .map(|(_, _, payload)| payload),
-                deadline,
-            )?;
-            let compact =
-                SelectedTerminalWitnesses::allocation_bytes(memory, intents.publication_entries)?;
-            let required = required_private_workspace(encoded, &manifest, &intents)?
-                .checked_add(compact)
-                .ok_or_else(overflow)?;
-            let limit = self
-                .capture_memory
-                .get()
-                .expect("capture pool admitted source")
-                .limit();
-            if required > limit {
-                return Err(MidgeError::ResourceLimit(format!(
-                    "FORMAT 10 metadata typed workspace requires {required} bytes beyond its configured maintenance pool of {limit} bytes"
-                )));
-            }
-            if required > memory.bytes() {
-                Arc::get_mut(memory)
-                    .ok_or_else(|| {
-                        MidgeError::Internal(
-                            "metadata preflight workspace was already shared".into(),
-                        )
-                    })?
-                    .resize(
-                        required,
-                        "typed FORMAT 10 metadata decode and publication workspace",
-                    )?;
-            }
-            self.warn_near_capacity(encoded, memory.bytes(), limit);
-            return Ok(());
-        }
         let snapshot = bodies
             .get(files::MANIFEST_SNAPSHOT)
             .ok_or_else(|| MidgeError::Corruption("metadata cut lacks manifest snapshot".into()))?;
@@ -191,25 +116,6 @@ impl MetadataPublicationLock {
             );
         }
     }
-}
-
-fn grow_reservation(
-    memory: &Arc<ResourceReservation>,
-    required: usize,
-    purpose: &'static str,
-) -> MidgeResult<Option<ResourceReservation>> {
-    let limit = memory.limit();
-    if required > limit {
-        return Err(MidgeError::ResourceLimit(format!(
-            "{purpose} requires {required} bytes beyond its configured maintenance pool of {limit} bytes"
-        )));
-    }
-    if required <= memory.bytes() {
-        return Ok(None);
-    }
-    memory
-        .reserve_related(required - memory.bytes(), purpose)
-        .map(Some)
 }
 
 fn required_private_workspace(

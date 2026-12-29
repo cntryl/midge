@@ -5,47 +5,19 @@ fn capture_fixture() -> MidgeResult<(ConcurrentFixture, ResourceBudget, String)>
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
     let input = fixture.file(1, 1, b"a", b"accepted", 1)?;
     fixture.persist()?;
-    fixture
-        .event_loop
-        .actors
-        .cloud_coordinator
-        .cloud_metadata_storage = Some(Arc::new(
-        cntryl_midge_storage::cloud::CloudStorage::with_mock(),
-    ));
     let memory = ResourceBudget::new(1024 * 1024);
-    fixture
-        .event_loop
-        .publication
-        .metadata_publication_lock
-        .configure_capture_memory(memory.clone());
+    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
+    *lock = lock.with_phase_memory(memory.clone());
     Ok((fixture, memory, input))
 }
 
-fn wait_for_capture_retry(fixture: &mut ConcurrentFixture) {
+pub(super) fn wait_for_capture_retry(fixture: &mut ConcurrentFixture) {
     let until = Instant::now() + HANG_LIMIT;
     while !CompactionCoordinator::has_pending_capture(&fixture.event_loop) {
         fixture.progress();
         assert!(
             Instant::now() < until,
             "capture did not retain its contention"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn wait_for_phase_retry(fixture: &mut ConcurrentFixture) {
-    let until = Instant::now() + HANG_LIMIT;
-    while fixture
-        .event_loop
-        .publication
-        .compaction_publication
-        .get()
-        .is_none_or(|pending| pending.waiting_phase().is_none())
-    {
-        fixture.progress();
-        assert!(
-            Instant::now() < until,
-            "publication did not retain its refused phase"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -106,29 +78,129 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
 }
 
 #[test]
-fn should_not_rewrite_compaction_intent_when_capture_cannot_fit() -> MidgeResult<()> {
-    cntryl_midge_core::failpoints::with_read_gate(|| {
-        // Arrange: the durable OutputDurable intent exists, but no metadata
-        // capture can ever fit in the configured one-byte pool.
-        let (mut fixture, _, input) = capture_fixture()?;
-        fixture.event_loop.publication.metadata_publication_lock = fixture
-            .event_loop
-            .publication
-            .metadata_publication_lock
-            .with_phase_memory(ResourceBudget::new(1));
-        let plan = fixture.plan(&input, 1, 2);
-        fixture.event_loop.launch_compaction(plan)?;
-        wait_for_phase_retry(&mut fixture);
-        let intent_path = fixture
-            .event_loop
-            .state
-            .db_path
-            .join(cntryl_midge_durability::metadata::files::INTENT_LOG);
-        let before = std::fs::read(&intent_path)?;
-        let phases = fixture.event_loop.state.intent_log.len();
+fn should_release_publication_when_selected_capture_exceeds_idle_capacity() -> MidgeResult<()> {
+    // Arrange
+    let direct = ResourceBudget::new(1);
+    let limited_by_parent = ResourceBudget::new(1024).child_with_parent_headroom(1024 * 1024, 1023);
 
-        // Act: repeated intrinsic refusals retry the same accepted publication.
+    // Act
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        assert_permanent_capture_refusal(&direct, false)?;
+        assert_permanent_capture_refusal(&limited_by_parent, false)?;
+        assert_permanent_capture_refusal(&direct, true)
+    })?;
+
+    // Assert
+    assert_eq!(direct.used(), 0);
+    assert_eq!(limited_by_parent.used(), 0);
+    Ok(())
+}
+
+fn assert_permanent_capture_refusal(memory: &ResourceBudget, promote: bool) -> MidgeResult<()> {
+    // Arrange. The compute worker has not yet submitted a catalog edit.
+    let (mut fixture, _, input) = capture_fixture()?;
+    if promote {
+        fixture
+            .event_loop
+            .actors
+            .compaction_actor
+            .set_execution_limits(64 * 1024, 16 * 1024 * 1024);
+    }
+    let original = fixture.sst_files()?;
+    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
+    *lock = lock.with_phase_memory(memory.clone());
+    let catalog = fixture.event_loop.state.wal.local_catalog()?.clone();
+    let before = catalog.selected(HANG_LIMIT)?.root().clone();
+    let request = 91_973;
+    let caller = fixture
+        .event_loop
+        .routing
+        .router
+        .register(request, "CompactAll");
+    fixture
+        .event_loop
+        .state
+        .pending_compaction_waits
+        .insert(request, OperationDeadline::from_budget(HANG_LIMIT));
+    fixture
+        .event_loop
+        .launch_compaction(fixture.plan(&input, 1, 2))?;
+    let completed = fixture.workers.recv_timeout(HANG_LIMIT).unwrap();
+    assert!(matches!(
+        completed,
+        RuntimeMsg::CompactionComplete {
+            succeeded: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        fixture
+            .event_loop
+            .actors
+            .compaction_actor
+            .active_trivial_move(),
+        promote
+    );
+    if !promote {
+        assert!(fixture.sst_files()?.len() > original.len());
+    }
+
+    // Act. The event loop polls the joined worker even after its notification.
+    let until = Instant::now() + HANG_LIMIT;
+    let answer = loop {
+        fixture.progress();
+        if let Ok(answer) = caller.try_recv() {
+            break answer;
+        }
+        assert!(
+            Instant::now() < until,
+            "capture refusal did not reach the caller"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+
+    // Assert. There is no command to reconcile or reason to retain the slot.
+    assert!(
+        matches!(
+            answer,
+            RuntimeResponse::Error {
+                error: MidgeError::ResourceLimit(_),
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let event_loop = &fixture.event_loop;
+    assert!(!event_loop.publication.compaction_publication.is_active());
+    assert!(!event_loop.publication.publication_gate.is_active());
+    assert!(!event_loop.actors.compaction_publish_actor.is_inflight());
+    assert_eq!(event_loop.actors.compaction_actor.active_count(), 0);
+    assert!(!event_loop.state.compaction.compacting_ssts.contains(&input));
+    assert!(!event_loop.authority.compaction_fence.is_degraded());
+    assert_eq!(fixture.sst_files()?, original);
+    let unchanged = catalog.selected(HANG_LIMIT)?;
+    assert_eq!(unchanged.root(), &before);
+    assert_eq!(unchanged.catalog().pending_count(), 0);
+    drop((unchanged, catalog));
+    fixture.assert_rows(&[(b"a", b"accepted")])?;
+    fixture.restart(&[(b"a", b"accepted")])
+}
+
+#[test]
+fn should_not_rewrite_compaction_intent_when_capture_attempts_expire_under_contention(
+) -> MidgeResult<()> {
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange
+        let (mut fixture, memory, input) = capture_fixture()?;
+        let held = memory.reserve(memory.limit(), "held metadata workspace")?;
+        let catalog = fixture.event_loop.state.wal.local_catalog()?.clone();
+        let before = catalog.selected(HANG_LIMIT)?.root().clone();
+        start_waiting_publication(&mut fixture, &input)?;
+        let computed = fixture.sst_files()?;
+
+        // Act. A different owner can free this memory between attempts.
         for _ in 0..3 {
+            expire_publication_attempt(&mut fixture);
             fixture
                 .event_loop
                 .publication
@@ -137,28 +209,19 @@ fn should_not_rewrite_compaction_intent_when_capture_cannot_fit() -> MidgeResult
                 .unwrap()
                 .retry_phase_in_for_test(Duration::ZERO);
             CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
-            assert_eq!(std::fs::read(&intent_path)?, before);
-            assert_eq!(fixture.event_loop.state.intent_log.len(), phases);
+            wait_for_capture_retry(&mut fixture);
+            let current = catalog.selected(HANG_LIMIT)?;
+            assert_eq!(current.root(), &before);
+            assert_eq!(current.catalog().pending_count(), 0);
+            assert_eq!(fixture.sst_files()?, computed);
+            assert!(fixture.event_loop.state.manifest_has_file(&input));
         }
-
-        // Act: the same phase becomes admissible.
-        fixture.event_loop.publication.metadata_publication_lock = fixture
-            .event_loop
-            .publication
-            .metadata_publication_lock
-            .with_phase_memory(ResourceBudget::new(16 * 1024 * 1024));
-        fixture
-            .event_loop
-            .publication
-            .compaction_publication
-            .get_mut()
-            .unwrap()
-            .retry_phase_in_for_test(Duration::ZERO);
-        CompactionCoordinator::retry_pending_publication(&mut fixture.event_loop);
+        drop(held);
         fixture.drain();
 
         // Assert
         assert!(!fixture.event_loop.state.manifest_has_file(&input));
+        drop(catalog);
         fixture.restart(&[(b"a", b"accepted")])
     })
 }
@@ -208,12 +271,7 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
             "{answer:?}"
         );
         assert!(fixture.event_loop.state.manifest_has_file(&input));
-        assert!(fixture
-            .event_loop
-            .state
-            .host_sst_dir()
-            .join(&input)
-            .exists());
+        assert!(fixture.event_loop.state.db_path.join(&input).exists());
         assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
         assert!(!fixture.event_loop.publication.publication_gate.is_active());
         fixture.assert_rows(&[(b"a", b"accepted")])?;
@@ -351,7 +409,7 @@ fn should_not_try_a_failed_phase_again_when_this_process_cannot_settle_it() -> M
         let event_loop = &mut fixture.event_loop;
         let outage = MidgeError::Internal("store failure".into());
         let fenced = MidgeError::Fenced("another writer took over".into());
-        let phase = CompactionPublishPhase::OutputDurable;
+        let phase = CompactionPublishPhase::SelectedCommitted;
         let kept = |event_loop: &mut EventLoop, error: &MidgeError| {
             CompactionCoordinator::retry_failed_phase(event_loop, phase, error)
         };

@@ -32,13 +32,19 @@ fn should_reject_storage_verification_in_memory_mode() {
 fn should_not_create_storage_directories_when_offline_verification_runs() {
     // Arrange
     let dir = tempfile::tempdir().unwrap();
-    Engine::open(OpenOptions::local(dir.path()).build().unwrap()).unwrap()
-        .shutdown(Duration::from_secs(5)).unwrap();
-    let contents = || std::fs::read_dir(dir.path()).unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            (entry.file_name(), std::fs::read(entry.path()).unwrap())
-        }).collect::<std::collections::BTreeMap<_, _>>();
+    Engine::open(OpenOptions::local(dir.path()).build().unwrap())
+        .unwrap()
+        .shutdown(Duration::from_secs(5))
+        .unwrap();
+    let contents = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     let before = contents();
 
     // Act

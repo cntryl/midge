@@ -10,34 +10,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
-fn should_refuse_v10_maintenance_mirror_when_metadata_reload_is_required() -> MidgeResult<()> {
-    // Arrange
-    let mut event_loop = create_test_cloud_event_loop(StorageBudgetPolicy::default())?;
-    let format_10 = cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION + 1;
-    event_loop.state.manifest_store = Arc::new(
-        cntryl_midge_durability::metadata::store::ManifestStore::new_with_format(
-            Arc::clone(&event_loop.state.fs),
-            cntryl_midge_durability::metadata::accounting::Owner::new(),
-            cntryl_midge_durability::metadata::accounting::Medium::Persistent,
-            format_10,
-        ),
-    );
-    event_loop.state.fence_metadata_until_reloaded();
-    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+fn should_refuse_maintenance_mirror_when_metadata_reload_is_required() -> MidgeResult<()> {
+    for inline in [false, true] {
+        // Arrange
+        let mut event_loop = create_test_cloud_event_loop(StorageBudgetPolicy::default())?;
+        event_loop.pipeline.inline_flush_worker = inline;
+        let (completed, _results) = crossbeam::channel::unbounded();
+        event_loop.pipeline.worker_msg_tx = Some(completed);
+        event_loop.state.fence_metadata_until_reloaded();
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
 
-    // Act
-    let result = event_loop.start_metadata_mirror(MirrorContinuation::Retention, deadline);
+        // Act
+        let result = event_loop.start_metadata_mirror(MirrorContinuation::Retention, deadline);
 
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::Fenced(_))
-    ));
-    assert!(!event_loop
-        .actors
-        .cloud_coordinator
-        .metadata_mirror
-        .is_running());
+        // Assert
+        assert!(
+            matches!(&result, Err(cntryl_midge_core::common::MidgeError::Fenced(message))
+            if message.contains("stale metadata")),
+            "admitted stale metadata (inline={inline}): {result:?}"
+        );
+        assert!(!event_loop
+            .actors
+            .cloud_coordinator
+            .metadata_mirror
+            .is_running());
+    }
     Ok(())
 }
 

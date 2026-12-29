@@ -396,13 +396,10 @@ impl EngineStartup {
             });
         }
         check_scope(scope, "memory engine initialization")?;
-        let state = RuntimeState::recover(
+        let state = RuntimeState::in_memory(
             &storage_path.db_path,
-            true,
             storage_path.root.clone(),
-            cntryl_midge_durability::RecoveryPolicy::Strict,
             lease.writer_epoch,
-            None,
             scope,
         )?;
         let runtime_config = RuntimeStorageMaterialization::local_runtime_config(

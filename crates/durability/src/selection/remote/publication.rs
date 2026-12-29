@@ -113,28 +113,11 @@ impl Writer {
         let io = self.store.io(deadline);
         let catalog = Catalog::read_cloud(&io.control, &io.sst, &self.selected)?;
         self.check_staging(deadline)?;
-        if let Some(wal) = history::retire(&io.wal, &mut candidate, &catalog, self.segment_floor)? {
-            let generation = self.selected.generation;
+        if let Some(wal) = self.stage_wal_retirement(&io.wal, &mut candidate, &catalog)? {
             self.publish_verified(candidate, deadline)?;
-            self.defer_owned_wal(generation, wal);
+            self.retirement.defer_wal(wal);
         }
         Ok(self.selected.retired)
-    }
-
-    pub(super) fn defer_owned_wal(
-        &mut self,
-        generation: u64,
-        retired: Vec<(crate::selection::Prefix, super::ObjectMetadata)>,
-    ) {
-        for (prefix, identity) in retired {
-            self.retirement.defer(
-                generation,
-                super::retirement::Tier::Wal,
-                history::key(prefix),
-                identity,
-                prefix.digest,
-            );
-        }
     }
 
     // Only this writer knows every outstanding pin on its own output. A

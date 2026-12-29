@@ -108,16 +108,19 @@ impl RuntimeState {
         if self.is_memory_mode() {
             return Ok(());
         }
+        if self.manifest.is_selected() {
+            return Err(cntryl_midge_core::common::MidgeError::Fenced(
+                "only the catalog owner can reload selected metadata".into(),
+            ));
+        }
+        self.reload_standalone_metadata()
+    }
+
+    fn reload_standalone_metadata(&mut self) -> MidgeResult<()> {
         // Strict: only startup may salvage-heal (see RuntimeState::load_manifest).
         // Load both before assigning either: a manifest fresher than its
         // intents is as unsafe to publish from as two stale files.
         let loaded = (|| {
-            if self.manifest_store.uses_format_10() {
-                cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::sync_selected_head(
-                    &self.fs,
-                )
-                .map_err(|error| error.to_string())?;
-            }
             let manifest =
                 cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
                     &self.fs,
@@ -185,22 +188,23 @@ impl RuntimeState {
     ) -> MidgeResult<()> {
         self.ensure_metadata_current()?;
         if !self.is_memory_mode() {
-            let format_10 = self.manifest_store.uses_format_10();
+            if self.manifest.is_selected() {
+                return Err(cntryl_midge_core::common::MidgeError::Fenced(
+                    "only the catalog owner can persist selected intents".into(),
+                ));
+            }
             let saved = self.manifest_store.with_write_authority(|| {
                 cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                    &self.fs, intents, format_10,
+                    &self.fs, intents, false,
                 )
             });
             if let Err(error) = saved {
-                if format_10 {
-                    self.fence_metadata_until_reloaded();
-                }
                 // The root carries the startup deadline: an expired budget is
                 // a timeout, not an internal failure of the save.
                 self.check_startup_scope("intent log save")?;
                 let lost_authority =
                     crate::runtime::actors::wal::WalActor::is_authority_failure(&error);
-                return Err(if format_10 || lost_authority {
+                return Err(if lost_authority {
                     error
                 } else {
                     cntryl_midge_core::common::MidgeError::Internal(error.to_string())

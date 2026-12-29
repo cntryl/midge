@@ -100,6 +100,19 @@ fn fingerprint(file: &dyn ReadFile, length: u64, memory: &ReadMemory) -> MidgeRe
 }
 
 impl TableId {
+    // This extracts a lookup key only. Callers compare the complete canonical
+    // name, including the database and family, against the verified entry.
+    pub(in crate::selection) fn lookup_key(name: &str) -> MidgeResult<Identity> {
+        let suffix = name
+            .strip_suffix(".sst")
+            .and_then(|stem| stem.rsplit_once('-'))
+            .ok_or_else(|| invalid("invalid V6 filename"))?
+            .1;
+        let mut table = [0; 16];
+        hex::decode_to_slice(suffix, &mut table).map_err(|_| invalid("invalid V6 table ID"))?;
+        Ok(table)
+    }
+
     fn validate(self) -> MidgeResult<()> {
         if self.table == [0; 16] || self.database == [0; 16] {
             return Err(invalid("empty table or database identity"));

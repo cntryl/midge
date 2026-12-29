@@ -236,7 +236,12 @@ fn replace(
                         Ok(())
                     },
                     Some(&|event| syncs.record(event)),
-                )
+                )?;
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::selection::after_root_replace",
+                    |_| Err(MidgeError::Io(std::io::Error::other("lost ROOT receipt")))
+                );
+                Ok(())
             })();
         },
     );

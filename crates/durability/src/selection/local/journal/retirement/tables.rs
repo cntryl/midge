@@ -166,8 +166,12 @@ impl Tables {
                 if views.contains(&proof.id().name()) {
                     return true;
                 }
-                if proof.check_contents(fs).is_ok() {
-                    let _ = fs.remove_file(&FsPath::new(proof.id().name()));
+                if proof.check_contents(fs).is_ok()
+                    && fs.remove_file(&FsPath::new(proof.id().name())).is_ok()
+                {
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::compaction::after_input_sst_gc"
+                    );
                 }
             }
             false

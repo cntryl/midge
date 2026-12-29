@@ -59,6 +59,7 @@ pub(crate) enum CompactionMode {
 /// verification remains on the worker, as does exact source validation/upload.
 #[derive(Clone)]
 pub(crate) struct PreparedCompactionOutput {
+    pub(crate) scratch: Option<Arc<local::CloudStaging>>,
     pub(crate) metadata: cntryl_midge_durability::metadata::intent::FileMeta,
     /// Proof of the exact V6 candidate read back on the compute worker.
     pub(crate) local: Option<cntryl_midge_durability::selection::table::VerifiedTable>,
@@ -104,6 +105,26 @@ struct CompactionOutputWork<'a> {
 }
 
 impl CompactionOutputWork<'_> {
+    fn record_selected(
+        self,
+        factory: &cntryl_midge_durability::selection::local::TableFactory<'_>,
+        name: &str,
+        level: u32,
+        budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) -> MidgeResult<()> {
+        let mut output = local::verify(factory, name, level, budget)?;
+        let private = self.local.and_then(|compute| compute.scratch.as_ref());
+        if let (Some(scratch), Some(proof)) = (private, &output.local) {
+            scratch.completed(proof);
+            output.scratch = Some(scratch.clone());
+        }
+        self.prepared.lock().insert(name.to_owned(), output);
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::compaction::after_private_output_verified"
+        );
+        Ok(())
+    }
+
     fn resources(
         self,
         plan: &crate::compaction::CompactionPlan,
@@ -340,6 +361,7 @@ impl CompactionStorage for cntryl_midge_storage::HybridStorage {
             fs.remove_file(&fs_path).map_err(FsError::into_midge)?;
         }
         Ok(PreparedCompactionOutput {
+            scratch: None,
             metadata,
             local: None,
             proof: Some(proof),
@@ -416,6 +438,7 @@ fn stage_local_output_partition(
     let (metadata, _size, _crc) =
         summarize_output_partition(fs, cf_id, level, name, path, admission)?;
     Ok(PreparedCompactionOutput {
+        scratch: None,
         metadata,
         local: None,
         proof: None,
@@ -798,9 +821,7 @@ impl CompactionJobActor {
             }
             plan.target_sst_size = plan.target_sst_size.min(target_limit);
         }
-        // A selected compaction publishes replacement identities. Moving
-        // existing names belongs to the legacy intent protocol only.
-        let trivial_move = local.is_none() && moves::eligible(&plan, &state.manifest.files);
+        let trivial_move = moves::eligible(&plan, &state.manifest.files, local.is_some());
         self.prepare_compaction(state, &plan, if trivial_move { None } else { sba })?;
         if trivial_move {
             self.active_operation = ActiveCompactionOperation::Move;
@@ -1417,7 +1438,12 @@ impl CompactionJobActor {
                 staging_token: self.storage_reservation,
             },
         )
-        .inspect_err(|_| cleanup_failed_prepared_outputs(&self.prepared_outputs, sba))?;
+        .inspect_err(|_| {
+            if let Some(compute) = local {
+                compute.failed(self.active_manual_deadline);
+            }
+            cleanup_failed_prepared_outputs(&self.prepared_outputs, sba);
+        })?;
 
         tracing::info!(
             input_count = plan.input_files.len(),
@@ -1445,15 +1471,16 @@ impl CompactionJobActor {
             .as_ref()
             .map_or(factory, |table| table as &dyn SstFactory);
         let output_fs = factory.output_fs();
+        let private = work.local.and_then(|compute| compute.scratch.as_ref());
+        let resources = work.resources(plan, source_fan_in, storage.map(Arc::as_ref));
+        let budget = resources.budget.clone();
         let sink =
             |name: &str,
              path: &std::path::Path,
              budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
              finalized: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
                 if let Some(table) = &selected {
-                    let output = local::verify(table, name, plan.target_level, budget)?;
-                    work.prepared.lock().insert(name.to_owned(), output);
-                    return Ok(());
+                    return work.record_selected(table, name, plan.target_level, budget);
                 }
                 record_staged_output_partition(
                     storage.map(Arc::as_ref),
@@ -1480,39 +1507,35 @@ impl CompactionJobActor {
         let compute_abort = (abort_check.is_some() || work.manual_deadline.is_some())
             .then_some(&combined_abort as &dyn Fn() -> bool);
         let staging = storage.zip(work.staging_token);
+        let capacity = private
+            .map(|scratch| scratch.capacity())
+            .or_else(|| staging.map(|(storage, _)| storage.max_local_bytes()));
         let claimed = std::cell::Cell::new(0);
         let reserve = |required: usize| {
+            if let (Some(compute), Some(scratch)) = (work.local, private) {
+                compute.make_room(scratch, &budget, work.manual_deadline)?;
+            }
             if required > claimed.get() {
-                let (storage, token) = staging.expect("staging growth requires an active token");
-                let capacity = storage.max_local_bytes();
-                if required as u64 > capacity {
-                    return Err(MidgeError::ResourceLimit(format!(
-                        "local compaction staging requires {required} bytes, exceeding {capacity}-byte capacity"
-                    )));
+                if let Some(scratch) = private {
+                    scratch.reserve(required as u64)?;
+                } else if let Some((storage, token)) = staging {
+                    Self::grow_output_staging(storage.as_ref(), token, required)?;
                 }
-                storage
-                    .grow_staging(token, required as u64)
-                    .map_err(|pressure| {
-                        MidgeError::WriteStall(format!(
-                            "local compaction staging requires {required} bytes: {pressure:?}"
-                        ))
-                    })?;
                 claimed.set(required);
             }
             Ok(())
         };
         let output_ssts = crate::compaction::execute_compaction_at_target(
             plan,
-            work.resources(plan, source_fan_in, storage.map(Arc::as_ref)),
+            resources,
             factory,
             output_dir,
             compute_abort,
             output_sink,
             crate::compaction::CompactionStaging {
-                output_size_limit: staging.map(|(storage, _)| {
-                    usize::try_from(storage.max_local_bytes() / 2).unwrap_or(usize::MAX)
-                }),
-                reserve: staging.map(|_| &reserve as &dyn Fn(usize) -> MidgeResult<()>),
+                output_size_limit: capacity
+                    .map(|limit| usize::try_from(limit / 2).unwrap_or(usize::MAX)),
+                reserve: capacity.map(|_| &reserve as &dyn Fn(usize) -> MidgeResult<()>),
                 resident_scratch: 0,
             },
         )
@@ -1535,6 +1558,26 @@ impl CompactionJobActor {
             ));
         }
         Ok(output_ssts)
+    }
+
+    fn grow_output_staging(
+        storage: &dyn CompactionStorage,
+        token: cntryl_midge_storage::hybrid::actor::StorageReservationToken,
+        required: usize,
+    ) -> MidgeResult<()> {
+        let capacity = storage.max_local_bytes();
+        if required as u64 > capacity {
+            return Err(MidgeError::ResourceLimit(format!(
+                "local compaction staging requires {required} bytes, exceeding {capacity}-byte capacity"
+            )));
+        }
+        storage
+            .grow_staging(token, required as u64)
+            .map_err(|pressure| {
+                MidgeError::WriteStall(format!(
+                    "local compaction staging requires {required} bytes: {pressure:?}"
+                ))
+            })
     }
 
     fn run_async_compaction(
@@ -1632,6 +1675,9 @@ impl CompactionJobActor {
             };
             let succeeded = error.is_none();
             if !succeeded {
+                if let Some(compute) = &local {
+                    compute.failed(manual_deadline);
+                }
                 cleanup_failed_prepared_outputs(&prepared_outputs, hybrid_storage.as_ref());
             }
             store_compaction_worker_error(&worker_error, error.as_ref());

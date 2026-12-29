@@ -211,12 +211,10 @@ pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     catalog: &Catalog,
-    segment_floor: u64,
-) -> MidgeResult<Option<Vec<(Prefix, ObjectMetadata)>>> {
+    mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
+) -> MidgeResult<bool> {
     let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
-    // Limit temporary proof storage independently of the length of the
-    // selected history. Old epochs may still be pinned by their readers.
-    let mut owned = Vec::new();
+    let mut covered = true;
     verify_pages(
         io,
         candidate,
@@ -224,21 +222,24 @@ pub(in crate::selection) fn retire(
         &pages,
         WAL_MAX_RECORD_LEN,
         |_, _, _| Ok(()),
-        |prefix, head| {
-            if prefix.segment > segment_floor && owned.len() < 64 {
-                owned.push((prefix, head.clone()));
+        |prefix, head, summary| {
+            // A gap keeps the entire suffix authoritative, even if later
+            // members are individually covered.
+            covered = covered && catalog.covers(&summary.maxima)?;
+            if covered {
+                prepare(prefix, head)?;
             }
+            Ok(())
         },
     )?;
     let Some(checkpoint) = super::covered(catalog, pages)? else {
-        return Ok(None);
+        return Ok(false);
     };
     checkpoint.rewrite(candidate, |id, bytes| {
         objects::store(io, Kind::WalHistory, id, &bytes)
     })?;
     check_extent(io, candidate)?;
-    owned.retain(|(prefix, _)| prefix.segment <= candidate.retired);
-    Ok(Some(owned))
+    Ok(true)
 }
 
 pub(in crate::selection) fn walk(
@@ -274,7 +275,15 @@ pub(in crate::selection) fn verify_bounded(
     visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
-    verify_pages(io, root, catalog, &pages, max_frame_bytes, visit, |_, _| {})
+    verify_pages(
+        io,
+        root,
+        catalog,
+        &pages,
+        max_frame_bytes,
+        visit,
+        |_, _, _| Ok(()),
+    )
 }
 
 fn verify_pages(
@@ -284,7 +293,7 @@ fn verify_pages(
     pages: &[Page],
     max_frame_bytes: usize,
     mut visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
-    mut observe: impl FnMut(Prefix, &ObjectMetadata),
+    mut observe: impl FnMut(Prefix, &ObjectMetadata, &Summary) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
     let mut remaining: u64 = pages.iter().map(|page| page.entries.len() as u64).sum();
@@ -299,7 +308,7 @@ fn verify_pages(
         if entry.version.as_ref() != Some(&objects::version(&head)?) {
             return Err(invalid("changed sealed WAL version"));
         }
-        observe(prefix, &head);
+        observe(prefix, &head, &entry.summary)?;
         let actual = scan(
             io,
             root,

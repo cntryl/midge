@@ -55,11 +55,12 @@ impl CompactionCoordinator {
                 "logical move completion changed its accepted sources".into(),
             ));
         }
-        if cntryl_midge_durability::metadata::manifest::validate_sst_move(
-            &event_loop.state.manifest.files,
-            captured,
-            target,
-        )? {
+        let validate = if event_loop.state.manifest.is_selected() {
+            cntryl_midge_durability::metadata::manifest::validate_move_geometry
+        } else {
+            cntryl_midge_durability::metadata::manifest::validate_sst_move
+        };
+        if validate(&event_loop.state.manifest.files, captured, target)? {
             return Err(MidgeError::Fenced(
                 "logical move source was already promoted before publication".into(),
             ));

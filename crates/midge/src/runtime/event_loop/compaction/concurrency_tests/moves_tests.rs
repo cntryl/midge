@@ -34,7 +34,7 @@ impl cntryl_midge_table::sst::SstFactory for NoRewriteFactory {
 
 fn move_fixture() -> MidgeResult<(ConcurrentFixture, String)> {
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
-    let name = fixture.file(0, 1, b"key", b"value", 1)?;
+    let name = fixture.file(0, 1, b"key", b"value", 2)?;
     fixture.persist()?;
     let factory = Arc::new(NoRewriteFactory(cntryl_midge_core::io::subdirectory(
         Arc::clone(&fixture.event_loop.state.fs),
@@ -51,35 +51,10 @@ fn move_fixture() -> MidgeResult<(ConcurrentFixture, String)> {
 }
 
 fn range_tombstone_file(fixture: &mut ConcurrentFixture) -> MidgeResult<String> {
-    let name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    let factory = FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(Arc::clone(&fixture.event_loop.state.fs), "sst"),
-        64 * 1024,
-    );
-    let mut writer = factory.create()?;
-    writer.add_sorted_with_meta(b"m", Some(b"stale"), 1, EntryType::Put, None)?;
-    writer.add_range_tombstone(b"a", b"z", 2)?;
-    let finalized = writer
-        .finish_to_path_with_summary(std::path::Path::new(&name))?
-        .expect("range tombstone SST summary");
-    let summary = finalized.summary.expect("range tombstone key bounds");
-    fixture.event_loop.state.manifest.test_mut().files.push(
-        cntryl_midge_durability::metadata::FileMeta {
-            name: name.clone(),
-            level: 0,
-            cf_id: 0,
-            sst_seq: 1,
-            size_bytes: finalized.size_bytes,
-            content_crc32c: Some(finalized.content_crc32c),
-            smallest_key: Some(summary.smallest_key),
-            largest_key: Some(summary.largest_key),
-            smallest_seq: Some(summary.smallest_seq),
-            largest_seq: Some(summary.largest_seq),
-            key_bounds_complete: true,
-            ..Default::default()
-        },
-    );
-    Ok(name)
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"m".to_vec(), b"stale".to_vec(), 1, None)?;
+    source.delete_range_with_seq(b"a", b"z", 2)?;
+    fixture.flush_table(0, source, 2)
 }
 
 fn current_level(fixture: &ConcurrentFixture, name: &str) -> u32 {
@@ -87,8 +62,22 @@ fn current_level(fixture: &ConcurrentFixture, name: &str) -> u32 {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, name);
     assert!(fixture.event_loop.state.manifest.retired_ssts.is_empty());
-    assert!(fixture.directory.path().join("sst").join(name).exists());
+    assert!(fixture.directory.path().join(name).exists());
     files[0].level
+}
+
+fn durable_level(fixture: &ConcurrentFixture, name: &str) -> MidgeResult<u32> {
+    use cntryl_midge_durability::selection::{local, Catalog};
+    let fs = fixture.event_loop.state.fs.as_ref();
+    let root = local::salvage_wal(fs, |_| Ok(()))?;
+    let catalog = Catalog::read(fs, &root)?;
+    assert_eq!(catalog.pending_count(), 0);
+    let mut tables = catalog.tables();
+    let (level, table) = tables.next().expect("one live SST");
+    assert!(tables.next().is_none());
+    assert_eq!(table.id().name(), name);
+    assert!(!catalog.retired(table.id().table));
+    Ok(level)
 }
 
 struct HeldPublication {
@@ -123,7 +112,7 @@ fn should_promote_existing_l0_identity_without_reading_or_writing_sst_bytes() ->
     // Arrange
     let (mut fixture, name) = move_fixture()?;
     fixture.assert_rows(&[(b"key", b"value")])?;
-    let original = std::fs::read(fixture.directory.path().join("sst").join(&name))?;
+    let original = std::fs::read(fixture.directory.path().join(&name))?;
     // Act
     fixture
         .event_loop
@@ -133,10 +122,10 @@ fn should_promote_existing_l0_identity_without_reading_or_writing_sst_bytes() ->
     // The refusing factory proves no compaction reader/writer was constructed.
     assert_eq!(current_level(&fixture, &name), 1);
     assert_eq!(
-        std::fs::read(fixture.directory.path().join("sst").join(&name))?,
+        std::fs::read(fixture.directory.path().join(&name))?,
         original
     );
-    assert!(fixture.event_loop.state.intent_log.is_empty());
+    assert_eq!(durable_level(&fixture, &name)?, 1);
     fixture.assert_rows(&[(b"key", b"value")])?;
     fixture.restart(&[(b"key", b"value")])?;
     scenario.teardown();
@@ -173,13 +162,13 @@ fn should_preserve_range_tombstone_visibility_after_identity_move() -> MidgeResu
         .unwrap()
         .clone();
     assert!(
-        !cntryl_midge_durability::metadata::manifest::validate_sst_move(
+        !cntryl_midge_durability::metadata::manifest::validate_move_geometry(
             &fixture.event_loop.state.manifest.files,
             &[source],
             1,
         )?
     );
-    let path = fixture.directory.path().join("sst").join(&name);
+    let path = fixture.directory.path().join(&name);
     let original = std::fs::read(&path)?;
 
     // Act
@@ -203,7 +192,7 @@ fn should_retain_live_identity_when_logical_move_is_canceled_before_publication(
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange: the real move worker returns existing immutable names.
         let (mut fixture, name) = move_fixture()?;
-        let original = std::fs::read(fixture.directory.path().join("sst").join(&name))?;
+        let original = std::fs::read(fixture.directory.path().join(&name))?;
         fixture
             .event_loop
             .launch_compaction(fixture.plan(&name, 0, 1))?;
@@ -223,9 +212,9 @@ fn should_retain_live_identity_when_logical_move_is_canceled_before_publication(
         // Assert: the canceled logical edit leaves its exact live SST intact.
         assert_eq!(current_level(&fixture, &name), 0);
         assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 0);
-        assert!(fixture.event_loop.state.intent_log.is_empty());
+        assert_eq!(durable_level(&fixture, &name)?, 0);
         assert_eq!(
-            std::fs::read(fixture.directory.path().join("sst").join(&name))?,
+            std::fs::read(fixture.directory.path().join(&name))?,
             original
         );
         fixture.assert_rows(&[(b"key", b"value")])?;
@@ -260,7 +249,7 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
         // before the worker has returned.
         fixture.drain();
         let level_after_expiry = current_level(&fixture, &name);
-        let intents_after_expiry = fixture.event_loop.state.intent_log.len();
+        let committed_after_expiry = durable_level(&fixture, &name)?;
         let refused = fixture.event_loop.authority.compaction_fence.is_degraded();
         fixture
             .event_loop
@@ -268,7 +257,7 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
         fixture.drain();
 
         // Assert
-        assert_eq!((level_after_expiry, intents_after_expiry), (0, 0));
+        assert_eq!((level_after_expiry, committed_after_expiry), (0, 0));
         assert!(!refused, "nothing was written, so nothing is unsettled");
         assert_eq!(current_level(&fixture, &name), 1);
         fixture.restart(&[(b"key", b"value")])
@@ -277,6 +266,16 @@ fn should_admit_later_compactions_when_a_move_expired_before_recording_its_inten
 
 #[test]
 fn should_delete_rewritten_files_when_the_caller_expired_before_publication() -> MidgeResult<()> {
+    assert_expired_rewrite_cleanup(false)
+}
+
+#[test]
+fn should_preserve_replaced_scratch_when_the_caller_expired_before_publication() -> MidgeResult<()>
+{
+    assert_expired_rewrite_cleanup(true)
+}
+
+fn assert_expired_rewrite_cleanup(replaced: bool) -> MidgeResult<()> {
     cntryl_midge_core::failpoints::with_read_gate(|| {
         // Arrange: the rewrite finished computing, but its caller has timed out.
         let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
@@ -300,6 +299,20 @@ fn should_delete_rewritten_files_when_the_caller_expired_before_publication() ->
             }
         ));
         let computed = fixture.sst_files()?;
+        let candidate = computed
+            .difference(&before)
+            .next()
+            .expect("new output")
+            .clone();
+        let path = fixture.directory.path().join(&candidate);
+        let mut expected = before;
+        let mut replacement = std::fs::read(&path)?;
+        if replaced {
+            // Keep the exact original extent but replace some of its bytes.
+            replacement[0] ^= 1;
+            std::fs::write(&path, &replacement)?;
+            expected.insert(candidate);
+        }
         fixture
             .event_loop
             .actors
@@ -310,30 +323,33 @@ fn should_delete_rewritten_files_when_the_caller_expired_before_publication() ->
         fixture.drain();
 
         // Assert
-        assert!(computed.len() > before.len(), "the rewrite wrote a file");
-        assert_eq!(fixture.sst_files()?, before);
+        assert_eq!(fixture.sst_files()?, expected);
+        if replaced {
+            assert_eq!(std::fs::read(&path)?, replacement);
+        }
         fixture.assert_rows(&[(b"key", b"v2")])?;
         fixture.restart(&[(b"key", b"v2")])
     })
 }
 
 #[test]
-fn should_refuse_later_compactions_when_a_move_intent_may_have_been_recorded() -> MidgeResult<()> {
+fn should_refuse_later_compactions_when_a_move_commit_loses_its_receipt() -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
     // Arrange
     let (mut fixture, name) = move_fixture()?;
-    fail::cfg("midge::intent::inject_no_space_on_save", "return").unwrap();
+    fail::cfg("midge::compaction::lose_promotion_receipt", "return").unwrap();
 
     // Act
     fixture
         .event_loop
         .launch_compaction(fixture.plan(&name, 0, 1))?;
     fixture.drain();
-    fail::remove("midge::intent::inject_no_space_on_save");
+    fail::remove("midge::compaction::lose_promotion_receipt");
 
     // Assert
     assert_eq!(current_level(&fixture, &name), 0);
+    assert_eq!(durable_level(&fixture, &name)?, 1);
     assert!(fixture.event_loop.authority.compaction_fence.is_degraded());
     fixture.restart(&[(b"key", b"value")])?;
     scenario.teardown();
@@ -397,7 +413,7 @@ fn should_retain_live_objects_when_move_publication_acquires_conflicting_target_
 ) -> MidgeResult<()> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
-    // Arrange: hold the actual publication worker after its durable intent.
+    // Arrange: hold the actual publication worker before its ROOT edit.
     let (mut fixture, source) = move_fixture()?;
     let held = HeldPublication::new();
     fixture
@@ -413,30 +429,33 @@ fn should_retain_live_objects_when_move_publication_acquires_conflicting_target_
         std::thread::sleep(Duration::from_millis(1));
     }
     // Act: simulate another committed edit making the captured target stale.
-    let target = fixture.file(1, 2, b"key", b"older", 0)?;
+    let target = fixture.file(1, 2, b"key", b"older", 1)?;
     fixture.persist()?;
     held.release.send(()).unwrap();
     fixture.drain();
     fail::remove("slice7::after_compaction_output_durable_before_manifest_publish");
-    // Assert: failed publication retains both live objects and rejects the
-    // ambiguous restart without manufacturing a physical deletion obligation.
+    // Assert: a stale compare cannot install the losing level change or
+    // manufacture retirement. The winning selection is unambiguous on disk.
     assert!(fixture.event_loop.authority.compaction_fence.is_degraded());
     assert_eq!(fixture.event_loop.state.manifest.files.len(), 2);
     assert!(fixture.event_loop.state.manifest.retired_ssts.is_empty());
-    let ConcurrentFixture {
-        event_loop,
-        guard,
-        lease,
-        directory,
-        ..
-    } = fixture;
-    drop(event_loop);
-    guard.release();
-    lease.release()?;
-    assert!(crate::Engine::open(crate::OpenOptions::local(directory.path()).build()?).is_err());
-    for name in [source, target] {
-        assert!(directory.path().join("sst").join(name).exists());
+    let cut = fixture
+        .event_loop
+        .state
+        .wal
+        .local_catalog()?
+        .selected(HANG_LIMIT)?;
+    assert_eq!(cut.catalog().pending_count(), 0);
+    for (name, level) in [(source, 0), (target, 1)] {
+        assert!(fixture.directory.path().join(&name).exists());
+        assert!(cut
+            .catalog()
+            .tables()
+            .any(|(actual, table)| actual == level && table.id().name() == name));
     }
+    drop(cut);
+    fixture.assert_rows(&[(b"key", b"value")])?;
+    fixture.restart(&[(b"key", b"value")])?;
     scenario.teardown();
     Ok(())
 }
@@ -460,19 +479,10 @@ fn should_recover_exact_original_identity_on_each_side_of_the_logical_move_edit(
         fixture.drain();
         fail::remove(point);
         // Assert: neither failure can turn the reused live name into an orphan
-        // or retired input. Startup replays the journal before the move intent.
+        // or retired input. The selected ROOT determines the level on reopen.
         assert_eq!(current_level(&fixture, &name), level);
         assert!(fixture.event_loop.authority.compaction_fence.is_degraded());
-        let recovered =
-            cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
-                &fixture.event_loop.state.fs,
-                cntryl_midge_durability::RecoveryPolicy::Strict,
-            )
-            .map_err(MidgeError::Internal)?;
-        assert_eq!(recovered.files.len(), 1);
-        assert_eq!(recovered.files[0].name, name);
-        assert_eq!(recovered.files[0].level, level);
-        assert!(recovered.retired_ssts.is_empty());
+        assert_eq!(durable_level(&fixture, &name)?, level);
         fixture.restart(&[(b"key", b"value")])?;
     }
     scenario.teardown();

@@ -244,6 +244,7 @@ fn should_release_a_capacity_waiter_when_a_flush_returns_reserved_space() -> Mid
     )?;
     let storage = Arc::clone(el.actors.cloud_coordinator.hybrid_storage.as_ref().unwrap());
     storage.enable_ephemeral_sst_cache(1_000);
+    el.actors.wal_actor.set_storage_budget(&storage);
     storage.admit_local_wal_bytes(75)?;
     storage.admit_local_scratch_bytes(475)?;
     let flush = storage
@@ -9230,6 +9231,7 @@ fn should_head_each_compaction_output_once_when_publishing_prepared_remote_outpu
     el.actors.compaction_actor.insert_prepared_output_for_test(
         &output_sst,
         crate::runtime::actors::compaction::PreparedCompactionOutput {
+            scratch: None,
             local: None,
             metadata: cntryl_midge_durability::metadata::intent::FileMeta {
                 name: output_sst.clone(),

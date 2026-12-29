@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub(crate) struct CloudFlushTask {
     pub identity: FlushIdentity,
+    pub builds: super::FlushBuildMetrics,
     pub handle: CloudFlushHandle,
     pub flush: CloudFlush,
     pub timeout: Duration,
@@ -22,6 +23,7 @@ pub(crate) struct CloudFlushTask {
 
 pub(crate) struct CloudFlushCompletion {
     pub identity: FlushIdentity,
+    pub publish_ns: Option<u64>,
     pub result: MidgeResult<CloudFlushReceipt>,
 }
 
@@ -52,11 +54,19 @@ impl CloudFlushTask {
         deadline: &OperationDeadline,
     ) {
         let identity = self.identity;
+        let builds = self.builds.clone();
         run_selected(
             finished,
             output,
-            move || self.execute(budget, deadline),
-            |result| FlushWorkerResult::Cloud(Box::new(CloudFlushCompletion { identity, result })),
+            Some(&builds),
+            move |on_staged| self.execute(budget, deadline, on_staged),
+            |result, publish_ns| {
+                FlushWorkerResult::Cloud(Box::new(CloudFlushCompletion {
+                    identity,
+                    publish_ns,
+                    result,
+                }))
+            },
         );
     }
 
@@ -64,6 +74,7 @@ impl CloudFlushTask {
         self,
         budget: &ResourceBudget,
         deadline: &OperationDeadline,
+        on_staged: impl FnOnce(),
     ) -> MidgeResult<CloudFlushReceipt> {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_build");
         if deadline.is_expired() {
@@ -71,7 +82,9 @@ impl CloudFlushTask {
         }
         let installed = Arc::clone(&self.flush.installed);
         let fs = Arc::clone(&self.flush.fs);
-        let (selected, table) = self.handle.publish(self.flush, budget, deadline)?;
+        let (selected, table) = self
+            .handle
+            .publish_observed(self.flush, budget, deadline, on_staged)?;
         // The remote edit is durable. A failed open must keep the source
         // frozen and force reconciliation, never a second publication.
         check_flush_delta(

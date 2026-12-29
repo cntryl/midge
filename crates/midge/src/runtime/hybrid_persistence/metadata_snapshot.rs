@@ -306,9 +306,6 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
             "committed metadata has zero generation ordinal".into(),
         ));
     }
-    if generation.uses_format_10() {
-        return read_format_10_bodies(cloud, generation, deadline, reservation);
-    }
     if super::metadata_chain::is_chain(generation) {
         let bodies = super::metadata_chain::read_with_cut_reserved(
             cloud,
@@ -392,71 +389,12 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
     Ok(bodies)
 }
 
-fn read_format_10_bodies(
-    cloud: &CloudStorage,
-    generation: &CloudMetadataGeneration,
-    deadline: &OperationDeadline,
-    reservation: Option<Arc<ResourceReservation>>,
-) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
-    cntryl_midge_durability::lease::cloud::validate_metadata_generation(generation)
-        .map_err(|error| MidgeError::Corruption(error.to_string()))?;
-    let mut io = BlockingCloud::new(cloud, deadline);
-    if let Some(reservation) = reservation {
-        io = io.with_reservation(reservation);
-    }
-    let mut bodies = BTreeMap::new();
-    for object in &generation.objects {
-        if object.file_name == cntryl_midge_durability::metadata::files::CLOUD_CUT_PROOF {
-            continue;
-        }
-        let missing = || {
-            MidgeError::Corruption(format!(
-                "committed cloud FORMAT 10 object '{}' is missing",
-                object.file_name
-            ))
-        };
-        let data = io
-            .get_exact_len(&object.object_key, object.len)?
-            .ok_or_else(missing)?;
-        if u64::try_from(data.len()).unwrap_or(u64::MAX) != object.len
-            || crc32c::crc32c(&data) != object.crc32c
-        {
-            return Err(MidgeError::Corruption(format!(
-                "committed cloud FORMAT 10 object '{}' mismatches its identity",
-                object.file_name
-            )));
-        }
-        bodies.insert(object.file_name.clone(), data);
-    }
-    let horizon =
-        cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::validate_cloud_bodies(&bodies)?;
-    if horizon != generation.manifest_horizon {
-        return Err(MidgeError::Corruption(
-            "cloud FORMAT 10 HEAD differs from the selected manifest horizon".into(),
-        ));
-    }
-    cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::validate_cloud_format_10_bodies(&bodies)?;
-    Ok(bodies)
-}
-
 pub(crate) fn decode_generation_manifest(
     generation: &CloudMetadataGeneration,
     bodies: &BTreeMap<String, Vec<u8>>,
     deadline: &OperationDeadline,
 ) -> MidgeResult<Manifest> {
-    let manifest = if generation.uses_format_10() {
-        use cntryl_midge_durability::metadata::local_authority::{LocalMetadataAuthority, Stream};
-        let stream = LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Manifest)?;
-        let scope = DeadlineScope::new(*deadline);
-        ManifestPersistence::decode_format_10_stream(
-            stream.base,
-            stream.checkpoint,
-            stream.segments,
-            Some(&scope),
-        )?
-    } else {
-        decode_manifest_bodies(bodies, deadline)?
-    };
+    let manifest = decode_manifest_bodies(bodies, deadline)?;
     if manifest.edit_checkpoint_id != generation.manifest_horizon {
         return Err(MidgeError::Corruption(format!(
             "committed manifest horizon {} differs from shared pointer horizon {}",
@@ -500,14 +438,6 @@ pub(crate) struct CloudMetadataMirrorContext<'a> {
 pub(super) fn capture_local_metadata(
     context: &CloudMetadataMirrorContext<'_>,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
-    if cntryl_midge_durability::metadata::format::is_format_10(context.fs)? {
-        return Ok(super::capture_selected_format10_closure(
-            context.fs,
-            context.publication_lock,
-            context.deadline,
-        )?
-        .bodies);
-    }
     let mut local = BTreeMap::new();
     for name in files::CLOUD_MIRRORED {
         if context.deadline.is_expired() {
@@ -715,14 +645,6 @@ pub(crate) fn mirror_control_metadata_within(
     context: CloudMetadataMirrorContext<'_>,
     mut validate_lease: impl FnMut(&OperationDeadline) -> MidgeResult<()>,
 ) -> MidgeResult<()> {
-    let format_10 = cntryl_midge_durability::metadata::format::is_format_10(context.fs)?;
-    let mut writer = format_10
-        .then(|| {
-            context
-                .publication_lock
-                .lock_format_10_writer(context.deadline.remaining())
-        })
-        .transpose()?;
     let timeout = if context.lock_wait_budget.is_zero() {
         if context.deadline.is_expired() {
             return Err(MidgeError::Timeout(
@@ -747,40 +669,26 @@ pub(crate) fn mirror_control_metadata_within(
     let mut guard = context.publication_lock.lock_for(timeout).ok_or_else(|| {
         MidgeError::Timeout("metadata mirror timed out acquiring publication lock".into())
     })?;
-    mirror_under_lock(
-        &context,
-        writer.as_deref_mut(),
-        &mut guard.cached,
-        &mut validate_lease,
-    )?;
+    mirror_under_lock(&context, &mut guard.cached, &mut validate_lease)?;
     if let Some(cached) = &guard.cached {
         let generation = cached.generation.clone();
         super::metadata_retention::collect_after_commit(
             &context,
             &generation,
             &mut guard.retention,
-            writer.as_deref(),
         );
     }
     Ok(())
 }
 
-/// `uncached` asks the store itself, after a switch that may have moved the
-/// pointer without the writer learning of it.
 fn selected_generation(
     context: &CloudMetadataMirrorContext<'_>,
-    uncached: bool,
 ) -> MidgeResult<Option<CloudMetadataGeneration>> {
-    let store = context.authority.store;
-    let head = if uncached {
-        store.read_committed_metadata(context.deadline.remaining())
-    } else {
-        store.read_committed_metadata_for_writer(
-            context.authority.holder_id,
-            context.authority.writer_epoch,
-            context.deadline.remaining(),
-        )
-    };
+    let head = context.authority.store.read_committed_metadata_for_writer(
+        context.authority.holder_id,
+        context.authority.writer_epoch,
+        context.deadline.remaining(),
+    );
     match head.map_err(|error| error.into_validation_error("cloud metadata pointer read"))? {
         CloudMetadataHead::Committed(generation) => Ok(Some(generation)),
         CloudMetadataHead::Uncommitted => Ok(None),
@@ -792,7 +700,6 @@ fn selected_generation(
 
 fn mirror_under_lock(
     context: &CloudMetadataMirrorContext<'_>,
-    writer: Option<&mut super::Format10Writer>,
     cache: &mut Option<MetadataMirrorCache>,
     validate_lease: &mut impl FnMut(&OperationDeadline) -> MidgeResult<()>,
 ) -> MidgeResult<()> {
@@ -806,20 +713,7 @@ fn mirror_under_lock(
             context.deadline.remaining(),
         )
         .map_err(|error| error.into_validation_error("metadata publication lease"))?;
-    let mut previous = selected_generation(context, false)?;
-    if let Some(writer) = writer {
-        while writer.settle_unanswered(context, previous.as_ref())? {
-            validate_lease(context.deadline)?;
-            previous = selected_generation(context, true)?;
-        }
-        return mirror_format10_under_lock(
-            context,
-            writer,
-            cache,
-            previous.as_ref(),
-            validate_lease,
-        );
-    }
+    let previous = selected_generation(context)?;
     let local = capture_local_metadata(context)?;
     let candidate = decode_manifest_bodies(&local, context.deadline)?;
     let cached = cache.as_ref().filter(|cached| {
@@ -885,110 +779,6 @@ fn mirror_under_lock(
     Ok(())
 }
 
-fn mirror_format10_under_lock(
-    context: &CloudMetadataMirrorContext<'_>,
-    writer: &mut super::Format10Writer,
-    cache: &mut Option<MetadataMirrorCache>,
-    previous: Option<&CloudMetadataGeneration>,
-    validate_lease: &mut impl FnMut(&OperationDeadline) -> MidgeResult<()>,
-) -> MidgeResult<()> {
-    let captured = super::capture_selected_format10_closure(
-        context.fs,
-        context.publication_lock,
-        context.deadline,
-    )?;
-    let stream = cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::read_cloud_stream(
-        &captured.bodies,
-        cntryl_midge_durability::metadata::local_authority::Stream::Manifest,
-    )?;
-    let scope = DeadlineScope::new(*context.deadline);
-    let candidate = ManifestPersistence::decode_format_10_stream(
-        stream.base,
-        stream.checkpoint,
-        stream
-            .segments
-            .iter()
-            .map(|(first, last, payload)| (*first, *last, *payload)),
-        Some(&scope),
-    )?;
-    if candidate.edit_checkpoint_id != captured.horizon {
-        return Err(MidgeError::Corruption(
-            "captured FORMAT 10 HEAD differs from its decoded manifest horizon".into(),
-        ));
-    }
-    let cached = cache.as_ref().filter(|cached| {
-        previous
-            .is_some_and(|generation| cached.matches(generation, context.authority.writer_epoch))
-    });
-    let old_bodies = previous
-        .filter(|_| cached.is_none())
-        .map(|generation| {
-            read_committed_metadata_bodies_within(context.cloud, generation, context.deadline)
-        })
-        .transpose()?;
-    if let Some(previous) = previous {
-        if validate_cached_successor(
-            context,
-            previous,
-            &candidate,
-            &captured.bodies,
-            cached,
-            old_bodies.as_ref(),
-        )? {
-            verify_unchanged_publication(context, previous)?;
-            *cache = Some(MetadataMirrorCache::new(
-                previous.clone(),
-                context.authority.writer_epoch,
-                candidate,
-                &captured.bodies,
-            ));
-            return Ok(());
-        }
-    }
-
-    let id = previous
-        .map_or(Some(SharedGenerationId::FIRST), |generation| {
-            generation.id.checked_next()
-        })
-        .ok_or_else(|| {
-            MidgeError::ResourceLimit("shared metadata generation ordinal exhausted".into())
-        })?;
-    let publication_id = uuid::Uuid::new_v4();
-    if let Some(previous) = previous {
-        super::metadata_retention::reclaim_format10_stages(context, previous, Some(writer))?;
-    }
-    let (horizon, objects) = super::publish_format10_closure(
-        context.cloud,
-        context.deadline,
-        publication_id,
-        context.authority.writer_epoch,
-        &captured.bodies,
-        None,
-        &captured.reservation,
-    )?;
-    if horizon != candidate.edit_checkpoint_id {
-        return Err(MidgeError::Corruption(
-            "captured FORMAT 10 HEAD differs from its decoded manifest horizon".into(),
-        ));
-    }
-    validate_lease(context.deadline)?;
-    let generation = CloudMetadataGeneration {
-        id,
-        manifest_horizon: horizon,
-        objects,
-    };
-    writer.begin_switch(publication_id, previous, &generation);
-    commit_metadata_generation(context, previous, generation.clone())?;
-    writer.finish_switch(context);
-    *cache = Some(MetadataMirrorCache::new(
-        generation,
-        context.authority.writer_epoch,
-        candidate,
-        &captured.bodies,
-    ));
-    Ok(())
-}
-
 fn validate_cached_successor(
     context: &CloudMetadataMirrorContext<'_>,
     previous: &CloudMetadataGeneration,
@@ -1016,72 +806,6 @@ fn validate_cached_successor(
 mod tests {
     use super::*;
 
-    #[test]
-    fn should_reject_unreferenced_cloud_object_when_descriptor_exceeds_selected_head(
-    ) -> MidgeResult<()> {
-        // Arrange: upload a real v10 closure and verify it through the same
-        // bounded, identity-aware reader used during provider recovery.
-        use cntryl_midge_durability::lease::CloudMetadataObject;
-        use cntryl_midge_durability::metadata::{codec, local_authority::LocalMetadataAuthority};
-        use cntryl_midge_storage::StoragePrecondition;
-
-        let root: Arc<dyn cntryl_midge_core::io::Fs> =
-            Arc::new(cntryl_midge_core::io::MockFs::new());
-        let manifest = codec::encode(codec::MANIFEST, &Manifest::default())?;
-        let local =
-            LocalMetadataAuthority::initialize(Arc::clone(&root), "test-cut", &manifest, b"[]")?;
-        let cloud = CloudStorage::new(
-            Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new()),
-            "format-ten".into(),
-        );
-        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(5));
-        let io = BlockingCloud::new(&cloud, &deadline);
-        let operation_id = uuid::Uuid::new_v4();
-        let put = |file_name: String, data: Vec<u8>| {
-            let object = CloudMetadataObject {
-                object_key: format!("metadata/generations/{operation_id}/{file_name}"),
-                file_name,
-                len: data.len() as u64,
-                crc32c: crc32c::crc32c(&data),
-            };
-            io.put_with_precondition(&object.object_key, data, &StoragePrecondition::IfAbsent)?;
-            Ok::<_, MidgeError>(object)
-        };
-        let mut objects = vec![put(
-            files::FORMAT.into(),
-            b"midge-format-version=10\n".to_vec(),
-        )?];
-        let selected = LocalMetadataAuthority::selected_relative_paths_from(root.as_ref())?;
-        assert_eq!(selected, local.selected_relative_paths());
-        for name in selected {
-            let bytes = cntryl_midge_core::io::read_all(root.as_ref(), &FsPath::new(&name))
-                .map_err(cntryl_midge_core::io::FsError::into_midge)?;
-            objects.push(put(name, bytes.to_vec())?);
-        }
-        let mut descriptor = CloudMetadataGeneration {
-            id: SharedGenerationId::FIRST,
-            manifest_horizon: 0,
-            objects,
-        };
-        assert_eq!(
-            read_committed_metadata_bodies_within(&cloud, &descriptor, &deadline)?.len(),
-            4
-        );
-        descriptor.objects.push(put(
-            "metadata/generations/test-cut/manifest/00000000000000000002-00000000000000000001-00000000000000000001.seg".into(),
-            b"unselected metadata".to_vec(),
-        )?);
-
-        // Act
-        let result = read_committed_metadata_bodies_within(&cloud, &descriptor, &deadline);
-
-        // Assert
-        assert!(matches!(
-            result,
-            Err(MidgeError::Corruption(message)) if message.contains("objects selected by HEAD")
-        ));
-        Ok(())
-    }
     use cntryl_midge_core::io::Fs;
     use cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore;
 
@@ -1225,63 +949,21 @@ mod tests {
     }
 
     #[test]
-    fn should_publish_only_the_selected_format10_closure_before_pointer_cas() -> MidgeResult<()> {
-        // Arrange: replace the local metadata authority with a validated
-        // FORMAT 10 HEAD and immutable manifest/intent bases.
+    fn should_reject_an_unsupported_marker_before_replacing_committed_metadata() {
+        // Arrange
         let fixture = Fixture::new();
-        let manifest = cntryl_midge_durability::metadata::codec::encode(
-            cntryl_midge_durability::metadata::codec::MANIFEST,
-            &Manifest::default(),
-        )?;
-        cntryl_midge_durability::metadata::local_authority::LocalMetadataAuthority::initialize(
-            Arc::clone(&fixture.fs),
-            "runtime-selected-generation",
-            &manifest,
-            b"[]",
-        )?;
-        cntryl_midge_core::io::staging::stage_bytes_typed(
-            &fixture.fs,
-            &FsPath::new("FORMAT.tmp"),
-            &FsPath::new(files::FORMAT),
+        fixture.mirror().unwrap();
+        let previous = fixture.generation();
+        std::fs::write(
+            fixture.directory.path().join(files::FORMAT),
             b"midge-format-version=10\n",
-            || Ok(()),
-        )?;
-
-        // Act: exercise the production mirror, conditional pointer CAS and
-        // committed-body reader.
-        fixture.mirror()?;
-        let selected = fixture.generation();
-        let bodies = read_committed_metadata_bodies_within(
-            &fixture.cloud,
-            &selected,
-            &OperationDeadline::from_budget(std::time::Duration::from_secs(5)),
-        )?;
-
-        // Assert: exactly FORMAT, HEAD and the two HEAD-selected bases were
-        // uploaded and selected. A second mirror reuses the same pointer.
-        assert!(selected.uses_format_10());
-        assert_eq!(selected.manifest_horizon, 0);
-        assert_eq!(selected.objects.len(), 4);
-        assert_eq!(bodies.len(), 4);
-        assert_eq!(bodies[files::FORMAT], b"midge-format-version=10\n".to_vec());
-        assert!(bodies.contains_key("metadata/HEAD"));
-        assert!(
-            bodies.contains_key("metadata/generations/runtime-selected-generation/manifest/base")
-        );
-        assert!(bodies.contains_key("metadata/generations/runtime-selected-generation/intent/base"));
-        for object in &selected.objects {
-            let (publication, suffix) = object
-                .object_key
-                .strip_prefix("metadata/generations/")
-                .and_then(|path| path.split_once('/'))
-                .expect("canonical immutable key");
-            assert!(uuid::Uuid::parse_str(publication)
-                .is_ok_and(|parsed| parsed.to_string() == publication));
-            assert_eq!(suffix, object.file_name);
-        }
-        fixture.mirror()?;
-        assert_eq!(fixture.generation(), selected);
-        Ok(())
+        )
+        .unwrap();
+        // Act
+        let publication = fixture.mirror();
+        // Assert
+        assert!(matches!(publication, Err(MidgeError::Corruption(_))));
+        assert_eq!(fixture.generation(), previous);
     }
 
     #[test]

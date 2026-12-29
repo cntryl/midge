@@ -305,6 +305,13 @@ impl<'a> Reader<'a> {
     }
 
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
+        self.cached_child(child, kind, true)
+    }
+
+    fn cached_child(&self, child: Child, kind: Kind, insert: bool) -> MidgeResult<Arc<Page>> {
+        if let Some(observer) = self.observer.get() {
+            observer.sst_metrics().record_candidate_blocks_checked(1);
+        }
         // The cache belongs to this exact table version. A child identity
         // includes its kind, ordinal and full extent within that table.
         let key = Self::child_key(child, kind);
@@ -325,7 +332,7 @@ impl<'a> Reader<'a> {
             }));
         }
         let page = self.read_child(child, kind)?;
-        if page.cacheable {
+        if insert && page.cacheable {
             if let Some(cache) = &self.cache {
                 cache.pages.put(key, &page.data);
             }
@@ -439,6 +446,20 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Propagates read, budget, integrity and equal-sequence conflicts.
     pub fn raw_state_at(&self, key: &[u8], snapshot: u64) -> MidgeResult<(KeyState, Option<u64>)> {
+        self.raw_state_at_with_stats(key, snapshot)
+            .map(|(state, cover, _)| (state, cover))
+    }
+
+    /// Return the point, covering deletion and logical blocks visited.
+    /// Each lookup counts its own index and data pages, including cache hits.
+    ///
+    /// # Errors
+    /// Propagates the same errors as [`Self::raw_state_at`].
+    pub fn raw_state_at_with_stats(
+        &self,
+        key: &[u8],
+        snapshot: u64,
+    ) -> MidgeResult<(KeyState, Option<u64>, u64)> {
         let result = self.lookup(key, snapshot, true);
         if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
             return self.lookup(key, snapshot, false);
@@ -451,7 +472,7 @@ impl<'a> Reader<'a> {
         key: &[u8],
         snapshot: u64,
         cache_roots: bool,
-    ) -> MidgeResult<(KeyState, Option<u64>)> {
+    ) -> MidgeResult<(KeyState, Option<u64>, u64)> {
         let directory = |handle, kind| {
             if cache_roots {
                 self.root_directory(handle, kind)
@@ -460,16 +481,24 @@ impl<'a> Reader<'a> {
             }
         };
         let mut best = KeyState::Absent;
+        let mut blocks = 0;
         if let Some(handle) = self.footer.points {
             let dir = directory(handle, Kind::PointIndex)?;
-            self.point(&dir, key, snapshot, &mut best)?;
+            self.point(&dir, key, snapshot, &mut best, &mut blocks)?;
         }
         let mut cover = None;
         if let Some(handle) = self.footer.ranges {
             let dir = directory(handle, Kind::RangeIndex)?;
-            self.covering(&dir, key, snapshot, sequence(&best), &mut cover)?;
+            self.covering(
+                &dir,
+                key,
+                snapshot,
+                sequence(&best),
+                &mut cover,
+                &mut blocks,
+            )?;
         }
-        Ok((best, cover))
+        Ok((best, cover, blocks))
     }
 
     fn point(
@@ -478,7 +507,9 @@ impl<'a> Reader<'a> {
         key: &[u8],
         snapshot: u64,
         best: &mut KeyState,
+        blocks: &mut u64,
     ) -> MidgeResult<bool> {
+        *blocks += 1;
         let _scratch = self.memory.reserve(dir.key_bound(), "V6 point fence")?;
         let mut upper = Vec::with_capacity(dir.key_bound());
         let Some((mut index, mut record)) = dir.seek_point(key, snapshot, &mut upper)? else {
@@ -490,7 +521,7 @@ impl<'a> Reader<'a> {
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("point tree depth"));
                 }
-                if self.point(&child, key, snapshot, best)? {
+                if self.point(&child, key, snapshot, best, blocks)? {
                     return Ok(true);
                 }
             } else {
@@ -508,6 +539,7 @@ impl<'a> Reader<'a> {
                         return Ok(true);
                     }
                 }
+                *blocks += 1;
                 let page = self.child(record.child, Kind::Points)?;
                 let (_, done) = SstFileIo::merge_point_run(
                     &page.data,
@@ -538,7 +570,9 @@ impl<'a> Reader<'a> {
         snapshot: u64,
         point_sequence: u64,
         cover: &mut Option<u64>,
+        blocks: &mut u64,
     ) -> MidgeResult<()> {
+        *blocks += 1;
         for index in 0..dir.count {
             let record = dir.range(index)?;
             if record.start > key {
@@ -551,6 +585,7 @@ impl<'a> Reader<'a> {
                 continue;
             }
             if dir.depth == 0 {
+                *blocks += 1;
                 let page = self.child(record.child, Kind::Ranges)?;
                 let _ranges =
                     self.reserve_walk(range_tombstone_memory_bound(page.data()), "V6 range page")?;
@@ -567,7 +602,7 @@ impl<'a> Reader<'a> {
                 if child.depth + 1 != dir.depth {
                     return Err(invalid("range tree depth"));
                 }
-                self.covering(&child, key, snapshot, point_sequence, cover)?;
+                self.covering(&child, key, snapshot, point_sequence, cover, blocks)?;
             }
         }
         Ok(())

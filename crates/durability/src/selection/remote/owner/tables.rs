@@ -24,6 +24,18 @@ impl CacheOwner {
 }
 
 impl TableHandle {
+    pub(super) fn discard_staging(
+        &self,
+        fs: &Arc<dyn Fs>,
+        installed: &CloudSelection,
+        candidate: &crate::selection::table::VerifiedTable,
+    ) -> MidgeResult<()> {
+        self.check_selection(installed, fs)?;
+        installed
+            .catalog()
+            .discard_candidate(fs.as_ref(), candidate)
+    }
+
     pub(super) fn check(
         &self,
         installed: &CloudSelection,
@@ -35,6 +47,21 @@ impl TableHandle {
                 "cloud table publication expired".into(),
             ));
         }
+        self.check_selection(installed, fs)?;
+        // A provider read must not keep the control worker alive during shutdown.
+        installed.stores.check_prefix(
+            &installed.stores.sst,
+            installed.root().database,
+            installed.namespace,
+            deadline,
+        )
+    }
+
+    pub(super) fn check_selection(
+        &self,
+        installed: &CloudSelection,
+        fs: &Arc<dyn Fs>,
+    ) -> MidgeResult<()> {
         let mailbox = self.mailbox.upgrade().ok_or_else(stopped)?;
         mailbox.check(fs, installed.writer_epoch())?;
         if mailbox.database != installed.root().database
@@ -48,14 +75,7 @@ impl TableHandle {
                 "unresolved cloud table intent".into(),
             ));
         }
-        // A provider read must not keep the control worker alive during shutdown.
-        drop(mailbox);
-        installed.stores.check_prefix(
-            &installed.stores.sst,
-            installed.root().database,
-            installed.namespace,
-            deadline,
-        )
+        Ok(())
     }
 
     pub(super) fn submit<T>(
@@ -80,6 +100,20 @@ impl TableHandle {
 }
 
 impl Writer {
+    pub(super) fn check_table_edit(
+        &mut self,
+        installed: &CloudSelection,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        self.cache_worker(deadline)?;
+        if !installed.matches_catalog(self) {
+            return Err(MidgeError::WriteConflict(
+                "cloud table catalog changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_table_edit(
         &mut self,
         installed: &CloudSelection,
@@ -87,12 +121,7 @@ impl Writer {
         prepare: impl FnOnce(&mut Self, Identity) -> MidgeResult<()>,
         verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
     ) -> MidgeResult<Arc<CloudSelection>> {
-        self.cache_worker(deadline)?;
-        if !installed.matches_catalog(self) {
-            return Err(MidgeError::WriteConflict(
-                "cloud table catalog changed".into(),
-            ));
-        }
+        self.check_table_edit(installed, deadline)?;
         let intent = *uuid::Uuid::new_v4().as_bytes();
         let publication = *uuid::Uuid::new_v4().as_bytes();
         if let Err(error) = prepare(self, intent) {
@@ -105,34 +134,44 @@ impl Writer {
         // Once prepare may be selected, any missing final proof requires
         // recovery before either the writer or its private cache can advance.
         let flush = self.catalog.is_flush(intent);
+        if flush {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::flush::after_publication_intent_before_manifest"
+            );
+        }
         let remove_only = self.catalog.remove_only(intent);
         self.publish_catalog(publication, deadline, flush, |catalog| {
             catalog.settle(intent)
         })
-        .and_then(|()| {
-            if remove_only {
-                cntryl_midge_core::failpoints::fail_point!(
-                    "midge::compaction::remove_only_committed"
-                );
-            }
-            self.read_selection()
-        })
-        .and_then(|selected| {
-            let root = selected.root();
-            if root.publication != publication
-                || root.manifest.id != publication
-                || root.intents.id != publication
-                || selected.has_pending_intents()
-            {
-                return Err(invalid("cloud table receipt mismatch"));
-            }
-            verify(&selected)?;
-            Ok(selected)
-        })
-        .map_err(|error| self.unresolved_table_edit(&error))
+        .map_err(|error| self.unresolved_table_edit(&error))?;
+        if remove_only {
+            cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
+        }
+        self.table_receipt(publication, verify)
     }
 
-    fn unresolved_table_edit(&mut self, error: &MidgeError) -> MidgeError {
+    pub(super) fn table_receipt(
+        &mut self,
+        publication: Identity,
+        verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
+    ) -> MidgeResult<Arc<CloudSelection>> {
+        self.read_selection()
+            .and_then(|selected| {
+                let root = selected.root();
+                if root.publication != publication
+                    || root.manifest.id != publication
+                    || root.intents.id != publication
+                    || selected.has_pending_intents()
+                {
+                    return Err(invalid("cloud table receipt mismatch"));
+                }
+                verify(&selected)?;
+                Ok(selected)
+            })
+            .map_err(|error| self.unresolved_table_edit(&error))
+    }
+
+    pub(super) fn unresolved_table_edit(&mut self, error: &MidgeError) -> MidgeError {
         self.fenced = true;
         if let Some(cache) = &self.cache {
             cache.fence();

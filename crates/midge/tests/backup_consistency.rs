@@ -245,7 +245,10 @@ fn should_preserve_cross_family_frontier_given_concurrent_backup_capture() {
         assert!(backup
             .objects
             .iter()
-            .any(|object| std::path::Path::new(&object.path).extension().is_some_and(|ext| ext == "sst") && artifact.join(&object.path).is_file()));
+            .any(|object| std::path::Path::new(&object.path)
+                .extension()
+                .is_some_and(|ext| ext == "sst")
+                && artifact.join(&object.path).is_file()));
         backup
     });
     assert!(writer.durability_frontier > 0);

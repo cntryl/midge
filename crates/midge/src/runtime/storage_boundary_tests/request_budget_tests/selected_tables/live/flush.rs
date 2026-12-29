@@ -253,6 +253,9 @@ fn should_keep_the_pinned_cloud_inputs_when_reopening_compacted_tables() -> Midg
     let first = put(&handle, b"alpha", DurabilityPolicy::Strict)?;
     flush(&handle, 0)?;
     let (cut, pinned) = handle.snapshot_cache.load_family(0).unwrap();
+    // Overlap the first run so the job must create a replacement while
+    // snapshots keep both original remote object generations pinned.
+    put(&handle, b"alpha", DurabilityPolicy::Strict)?;
     let second = put(&handle, b"beta", DurabilityPolicy::Strict)?;
     flush(&handle, 0)?;
     let (before, inputs) = handle.snapshot_cache.load_family(0).unwrap();
@@ -286,6 +289,12 @@ fn should_keep_the_pinned_cloud_inputs_when_reopening_compacted_tables() -> Midg
     assert_eq!(frontier, second);
     assert_eq!(levels.len(), 1, "{levels:?}");
     assert!(!levels.contains(&0), "{levels:?}");
+    let originals = inputs.sst_view.pinned_sst_names();
+    let replacements = installed.sst_view.pinned_sst_names();
+    assert_eq!(originals.len(), 2);
+    assert_eq!(replacements.len(), 1);
+    assert!(originals.is_disjoint(&replacements));
+    assert_eq!(current.sst_view.pinned_sst_names(), replacements);
     assert_eq!(cut, first);
     assert_eq!(before, second);
     // A snapshot pairs the read cut with sources that include a shared

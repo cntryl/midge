@@ -287,6 +287,19 @@ impl StorageRequest {
 }
 
 impl StorageObjectMetadata {
+    /// Whether a conditional delete names this exact generation. S3 and
+    /// Azure only accept an `ETag`, which may recur on identical content.
+    #[must_use]
+    pub fn supports_generation_delete(&self) -> bool {
+        match &self.generation {
+            Some(ObjectGeneration::Gcs(id)) => id.parse::<u64>().is_ok_and(|n| n > 0),
+            Some(ObjectGeneration::FileSystem(stamp)) => {
+                !stamp.is_empty() && self.etag.strip_prefix("fs:") == Some(stamp.as_str())
+            }
+            _ => false,
+        }
+    }
+
     /// Only a GCS generation can be sent as `x-goog-if-generation-match`.
     #[must_use]
     pub fn gcs_generation(&self) -> Option<&str> {
@@ -823,12 +836,14 @@ mod identity_tests {
 
             // Act
             let same_version = metadata.same_version(&no_version);
+            let can_delete_generation = metadata.supports_generation_delete();
             let condition = crate::StoragePrecondition::IfMatch(metadata)
                 .headers()
                 .unwrap();
 
             // Assert
             assert!(!same_version);
+            assert!(!can_delete_generation);
             assert_eq!(condition, [("If-Match".into(), "tag".into())]);
         }
     }

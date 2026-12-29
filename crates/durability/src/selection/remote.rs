@@ -37,7 +37,7 @@ pub use handoff::Handoff;
 pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
-    CloudFlushHandle, CloudReadLease, FamilyChange, FamilyEdit, PrivateSeal,
+    CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateSeal,
 };
 pub use reads::CloudSelection;
 pub use stores::RemoteStores;
@@ -203,6 +203,7 @@ pub struct Writer {
     catalog: Catalog,
     retirement: retirement::Retirement,
     owned_catalog: Option<[ObjectMetadata; 2]>,
+    recovered_intents: usize,
     tip: Option<Link>,
     sequence_floor: u64,
     segment_floor: u64,
@@ -534,6 +535,7 @@ impl ControlStore {
             store: self.clone(),
             retirement: retirement::Retirement::new(&self.edit_memory),
             owned_catalog: None,
+            recovered_intents: 0,
             current,
             version,
             tip: snapshot.tip,
@@ -570,6 +572,12 @@ impl ControlStore {
 }
 
 impl Writer {
+    /// Pending edits reconciled by this writer's successful takeover CAS.
+    #[must_use]
+    pub fn recovered_intents(&self) -> usize {
+        self.recovered_intents
+    }
+
     fn check_staging(&self, deadline: &OperationDeadline) -> MidgeResult<()> {
         self.check()?;
         self.store
@@ -610,7 +618,7 @@ impl Writer {
             .stage_cloud_edit(&io.control, &self.catalog, &mut candidate)
             .map_err(super::objects::unselected_error)?;
         let retired = if retire_covered && candidate.wal.is_some() {
-            history::retire(&io.wal, &mut candidate, &catalog, self.segment_floor)?
+            self.stage_wal_retirement(&io.wal, &mut candidate, &catalog)?
         } else {
             None
         };
@@ -626,7 +634,7 @@ impl Writer {
         self.publish_verified(candidate, deadline)?;
         self.defer_owned_catalog(previous_generation, previous, versions);
         if let Some(wal) = retired {
-            self.defer_owned_wal(previous_generation, wal);
+            self.retirement.defer_wal(wal);
         }
         self.retirement
             .defer_tables(previous_generation, &mut catalog, &self.store.stores.sst);
@@ -646,7 +654,7 @@ impl Writer {
             .store
             .edit_memory
             .reserve(name.len(), "FORMAT 11 family name")?;
-        self.edit_families(publication, deadline, |catalog| catalog.create(name))
+        self.edit_families(publication, deadline, false, |catalog| catalog.create(name))
     }
 
     /// # Errors
@@ -663,7 +671,9 @@ impl Writer {
             .as_ref()
             .map(|cache| self.pin_private_family(cache, id, u64::MAX, deadline, |_, _| Ok(())))
             .transpose()?;
-        self.edit_families(publication, deadline, |catalog| catalog.drop_family(id))
+        self.edit_families(publication, deadline, true, |catalog| {
+            catalog.drop_family(id)
+        })
     }
 
     /// Extend the shared reservation before allocating any ID in the new range.

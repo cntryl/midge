@@ -114,7 +114,7 @@ fn should_keep_staged_creates_invisible_when_the_writer_crashes_before_submissio
 }
 
 #[test]
-fn should_retry_a_refused_create_and_flush_when_the_confirmed_reply_is_lost() {
+fn should_persist_the_retried_family_when_the_confirmed_create_reply_is_lost() {
     // Arrange
     let cache = tempfile::tempdir().unwrap();
     let store = SimulatedObjectStore::versioned(Schedule::Eager);

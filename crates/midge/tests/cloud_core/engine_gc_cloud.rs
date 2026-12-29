@@ -47,6 +47,9 @@ fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
     );
 
     assert_eq!(selected_sst_names(&engine), before_objects);
+    let snapshot = engine
+        .begin_tx(cf.id(), TransactionMode::ReadOnly)
+        .expect("pin the input generations");
 
     // Act: retire every overlapping input in the selected catalog.
     engine.compact_all().expect("compact_all");
@@ -57,14 +60,21 @@ fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
     assert!(compacted.is_subset(&after_objects));
     assert!(
         before_objects.is_subset(&after_objects),
-        "publication defers physical collection"
+        "the pinned read view still owns every input"
     );
+    assert_eq!(
+        snapshot.get(b"cloudsst_key_0199").unwrap().as_deref(),
+        Some(b"cloud_value_3".as_slice())
+    );
+    drop(snapshot);
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
     reset_dir(&db_path.join("cache"));
-    for retired in &before_objects {
-        std::fs::remove_file(cloud_sst_dir.join(retired)).expect("remove retired input");
-    }
+    assert_eq!(
+        sst_object_names(&cloud_sst_dir),
+        compacted,
+        "shutdown must reclaim unpinned inputs from this writer"
+    );
 
     // Assert: a fresh reader requires only the compacted outputs.
     let engine = Engine::open(options).expect("reopen without retired inputs");

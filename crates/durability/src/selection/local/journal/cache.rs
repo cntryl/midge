@@ -258,6 +258,7 @@ impl CacheJournal {
             sealed_tip: previous,
             journal: Journal {
                 edit_memory: super::ResourceBudget::new(crate::selection::CONTROL_LIMIT),
+                recovered_intents: 0,
                 counters: super::CounterSink::default(),
                 catalog: families,
                 selector,

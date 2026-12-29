@@ -23,6 +23,7 @@ struct OutputSetCleanup {
 }
 
 struct FinishedPartition {
+    writer_named: bool,
     name: String,
     path: std::path::PathBuf,
     summary: Option<cntryl_midge_table::sst::traits::FinalizedSst>,
@@ -49,14 +50,18 @@ impl OutputSetCleanup {
         sink: Option<&crate::compaction::CompactionOutputSink<'_>>,
     ) -> MidgeResult<()> {
         if let Some(FinishedPartition {
+            writer_named,
             name,
             path,
             summary,
         }) = finished
         {
-            // Record cleanup ownership before a fallible sink can publish or
-            // reject this finalized non-authoritative partition.
-            self.record(path.clone());
+            // A V6 writer reserves its identity before writing. The selected
+            // sink owns cleanup by proof, including after a partition has
+            // been evicted and the path may name a different file.
+            if !writer_named || sink.is_none() {
+                self.record(path.clone());
+            }
             if let Some(sink) = sink {
                 sink(&name, &path, budget, summary.as_ref())?;
             }
@@ -159,7 +164,9 @@ fn finish_partition(
     }
     ensure_output_fits_local_staging(writer.as_ref(), staging.output_size_limit)?;
     ensure_compaction_not_aborted(abort_check)?;
-    let name = writer.output_name().unwrap_or_else(|| {
+    let reserved = writer.output_name();
+    let writer_named = reserved.is_some();
+    let name = reserved.unwrap_or_else(|| {
         cntryl_midge_core::cloud_layout::compaction_file_name(
             identity.cf_id,
             identity.target_level,
@@ -191,6 +198,7 @@ fn finish_partition(
         ));
     }
     Ok(Some(FinishedPartition {
+        writer_named,
         name,
         path,
         summary,

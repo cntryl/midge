@@ -896,6 +896,89 @@ mod cloud_many_families {
 
     #[cfg(feature = "failpoints")]
     #[test]
+    fn should_charge_cloud_compaction_outputs_until_the_private_scratch_is_removed() {
+        // Arrange
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let options = OpenOptions::cloud_simulated(path, "bucket", "compaction-staging")
+            .local_storage_budget(1024 * 1024)
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.get_column_family("default").unwrap();
+        let values = incompressible_values(4, 16 * 1024);
+        for value in &values {
+            commit_after_reclaiming_wal(&engine, &cf, value, &[]);
+            engine.flush_cf(&cf).unwrap();
+        }
+        let (entered, waiting) = crossbeam::channel::bounded(1);
+        let (release, resume) = crossbeam::channel::bounded(1);
+        let timeout = Duration::from_secs(15);
+        let hook = "midge::compaction::after_remote_partition_verified";
+        fail::cfg_callback(hook, move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(timeout);
+        })
+        .unwrap();
+        let staging = || {
+            engine
+                .metrics()
+                .get_runtime_metrics()
+                .unwrap()
+                .local_storage
+                .unwrap()
+                .usage
+                .compaction_staging_reserved_bytes
+        };
+        let scratch = || {
+            let mut files = BTreeMap::new();
+            collect_file_sizes(&path.join("cache"), &mut files);
+            files
+                .into_iter()
+                .filter(|(name, _)| {
+                    name.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+                })
+                .map(|(_, bytes)| bytes)
+                .sum::<u64>()
+        };
+
+        // Act
+        let (physical, reserved) = std::thread::scope(|scope| {
+            let compact = scope.spawn(|| engine.compact_all());
+            waiting
+                .recv_timeout(timeout)
+                .expect("uploaded compaction output");
+            let observation = (scratch(), staging());
+            fail::remove(hook);
+            release.send(()).unwrap();
+            compact.join().unwrap().unwrap();
+            observation
+        });
+
+        // Assert
+        assert!(physical > 0);
+        assert!(
+            reserved >= physical,
+            "staging {reserved} below actual file bytes {physical}"
+        );
+        assert_eq!(scratch(), 0);
+        assert_eq!(staging(), 0);
+        engine.shutdown(timeout).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        let read = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        assert_eq!(
+            read.get(b"key").unwrap().as_deref(),
+            Some(values[3].as_slice())
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
     fn should_keep_accepted_cloud_flush_waiters_when_another_worker_holds_staging() {
         use cntryl_midge::{RuntimeMetricsSnapshot, StorageAdmissionKind};
 

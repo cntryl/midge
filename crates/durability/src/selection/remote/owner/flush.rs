@@ -11,6 +11,7 @@ use crate::selection::{
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::{codec::CompressionPolicy, common::DeadlineScope, io::FsPath};
+use cntryl_midge_storage::hybrid::backend::FlushStaging;
 use cntryl_midge_table::memtable::SkipListMemtable;
 
 pub struct CloudFlush {
@@ -40,13 +41,32 @@ pub(super) struct Staged {
 
 pub(super) type Receipt = (Arc<CloudSelection>, TableId);
 
+/// A build can leave private bytes even if it fails before verification.
+/// Release their reservation only after confirming the path is gone.
+struct ScratchCharge<'a> {
+    fs: &'a dyn Fs,
+    candidate: Option<TableId>,
+    reservation: Option<FlushStaging>,
+}
+
+impl Drop for ScratchCharge<'_> {
+    fn drop(&mut self) {
+        let (Some(id), Some(reservation)) = (self.candidate, self.reservation.as_mut()) else {
+            return;
+        };
+        if !matches!(self.fs.exists(&FsPath::new(id.name())), Ok(false)) {
+            reservation.retain();
+        }
+    }
+}
+
 impl CacheOwner {
     /// A flush worker can submit a proof without prolonging the owner's life.
     #[must_use]
     pub fn flush_handle(&self) -> CloudFlushHandle {
         CloudFlushHandle {
             control: self.table_handle(),
-            storage: None,
+            storage: self.storage_budget(),
             scope: None,
             earlier: Vec::new(),
         }
@@ -54,15 +74,6 @@ impl CacheOwner {
 }
 
 impl CloudFlushHandle {
-    #[must_use]
-    pub fn with_storage(
-        mut self,
-        storage: Option<cntryl_midge_storage::LocalStorageBudget>,
-    ) -> Self {
-        self.storage = storage;
-        self
-    }
-
     /// Recovery uploads remain owned by the startup worker until it joins
     /// them. A cancelled open cannot submit a new edit after staging.
     #[must_use]
@@ -93,12 +104,28 @@ impl CloudFlushHandle {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
+        self.publish_observed(task, memory, deadline, || {})
+    }
+
+    /// Signal the transition from building verified remote objects to
+    /// publishing their immutable proofs through the control worker.
+    ///
+    /// # Errors
+    /// Propagates the same staging and publication failures as [`Self::publish`].
+    pub fn publish_observed(
+        &self,
+        task: CloudFlush,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+        on_staged: impl FnOnce(),
+    ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
         self.control.check(&task.installed, &task.fs, deadline)?;
         if task.installed.catalog().family_frontier(task.family)? >= task.through {
             return Err(MidgeError::WriteConflict("stale cloud flush cut".into()));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
-        let staged = task.stage(&self.earlier, memory, self.storage.as_ref(), deadline)?;
+        let staged = task.stage(self, memory, deadline)?;
+        on_staged();
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
@@ -116,9 +143,8 @@ impl CloudFlushHandle {
 impl CloudFlush {
     fn stage(
         self,
-        earlier: &[Arc<SkipListMemtable>],
+        owner: &CloudFlushHandle,
         memory: &ResourceBudget,
-        storage: Option<&cntryl_midge_storage::LocalStorageBudget>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Staged> {
         let factory = TableFactory::bind(
@@ -129,12 +155,12 @@ impl CloudFlush {
             self.page_bytes,
             self.compression.clone(),
         )?;
-        let count = earlier.len() + 1;
+        let count = owner.output_count();
         let proof_bytes = size_of::<FrozenFlush<'_>>() + 2 * size_of::<VerifiedTable>();
         let mut charge = memory.reserve(count.saturating_mul(proof_bytes), "cloud flush proofs")?;
         let mut proofs = Vec::with_capacity(count);
-        for source in earlier.iter().chain(std::iter::once(&self.memtable)) {
-            let proof = self.stage_part(&factory, source, memory, storage, deadline)?;
+        for source in owner.earlier.iter().chain(std::iter::once(&self.memtable)) {
+            let proof = self.stage_part(&factory, source, memory, owner, deadline)?;
             let pins = proof.verified().remote_pin_bytes().saturating_mul(2);
             charge.resize(charge.bytes().saturating_add(pins), "cloud flush proofs")?;
             proofs.push(proof);
@@ -152,13 +178,15 @@ impl CloudFlush {
         factory: &TableFactory<'_>,
         source: &Arc<SkipListMemtable>,
         memory: &ResourceBudget,
-        storage: Option<&cntryl_midge_storage::LocalStorageBudget>,
+        owner: &CloudFlushHandle,
         deadline: &OperationDeadline,
     ) -> MidgeResult<FrozenFlush<'static>> {
         if deadline.is_expired() {
             return Err(MidgeError::Timeout("cloud flush staging expired".into()));
         }
-        let mut staging = storage
+        let reservation = owner
+            .storage
+            .as_ref()
             .map(|budget| {
                 let bytes = cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
                     source.encoded_size_upper_bound(),
@@ -166,22 +194,32 @@ impl CloudFlush {
                 budget.reserve_flush_staging(bytes)
             })
             .transpose()?;
-        let flush = factory.flush(source, self.through, memory)?;
+        let mut scratch = ScratchCharge {
+            fs: self.fs.as_ref(),
+            candidate: None,
+            reservation,
+        };
+        let flush = factory.flush_observed(source, self.through, memory, |id| {
+            scratch.candidate = Some(id);
+        })?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
-        let path = FsPath::new(flush.id().name());
+        let candidate = flush.verified().clone();
         let proof = flush.upload(
             source.clone(),
             self.fs.clone(),
             self.installed.stores.sst.clone(),
             deadline,
         );
-        // This exclusive scratch file is never selected by the private
-        // journal. Remote objects, including uncertain uploads, stay intact.
-        if self.fs.remove_file(&path).is_err() {
-            if let Some(reservation) = &mut staging {
-                reservation.retain();
-            }
+        // Upload may have raced replacement or a lost cache lease. Remove only
+        // this worker's exact local bytes, leaving remote objects untouched.
+        if owner
+            .control
+            .discard_staging(&self.fs, &self.installed, &candidate)
+            .is_ok()
+        {
+            scratch.candidate = None;
         }
+        drop(scratch);
         let proof = proof?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
         Ok(proof)

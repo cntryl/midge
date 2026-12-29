@@ -1,12 +1,12 @@
 use super::directory::{self, Child, Fence, MAX_DEPTH, PARTITION};
 use super::{
-    encode_frame, invalid, BlockHandle, BufMut, Bytes, CompressionPolicy, Footer, Kind, MidgeError,
+    invalid, write_frame, BlockHandle, BufMut, Bytes, CompressionPolicy, Footer, Kind, MidgeError,
     MidgeResult, Point, FOOTER_SIZE,
 };
 use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
 use crate::sst::fs::factory_io::BlockPipeline;
 use crate::sst::types::{encode_range_tombstones, validate_range_tombstone_size};
-use cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE;
+use cntryl_midge_core::codec::{CompressionAlgo, MAX_DECOMPRESSED_BLOCK_SIZE};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use std::io::Write;
@@ -26,6 +26,7 @@ struct Output<W> {
     offset: u64,
     ordinal: u32,
     config: Builder,
+    charge: Option<ResourceReservation>,
 }
 
 impl<W: Write> Output<W> {
@@ -33,13 +34,36 @@ impl<W: Write> Output<W> {
         // Repeated uncached probes pay the decoder setup cost on every
         // small routing page. Keep those pages raw unless a codec is fixed.
         let small_index = kind == Kind::PointIndex && data.len() <= POINT_LEAF_TARGET;
-        let policy = match &self.config.compression {
+        let mut policy = match &self.config.compression {
             CompressionPolicy::Adaptive { .. } if small_index => &CompressionPolicy::None,
             policy => policy,
         };
-        let bytes = encode_frame(kind, self.ordinal, data, policy)?;
+        // Oversized singleton pages have a separate codec lifetime. Adaptive
+        // encoding may write raw under pressure, but a fixed codec must fit.
+        let oversized = kind == Kind::Points && data.len() > self.config.page_bytes;
+        let buffers = match policy {
+            CompressionPolicy::None | CompressionPolicy::Fixed(CompressionAlgo::None) => 0,
+            CompressionPolicy::Fixed(_) => 2,
+            CompressionPolicy::Adaptive { .. } => 3,
+        };
+        let _codec = if let Some(charge) = self.charge.as_ref().filter(|_| oversized) {
+            let bytes = data.len().saturating_mul(buffers);
+            match charge.reserve_related(bytes, "V6 oversized page codec") {
+                Ok(reservation) => Some(reservation),
+                Err(MidgeError::ResourceLimit(_))
+                    if matches!(policy, CompressionPolicy::Adaptive { .. }) =>
+                {
+                    policy = &CompressionPolicy::None;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let bytes = write_frame(&mut self.sink, kind, self.ordinal, data, policy)?;
         let child = Child {
-            handle: BlockHandle::new(self.offset, bytes.len() as u64),
+            handle: BlockHandle::new(self.offset, bytes as u64),
             ordinal: self.ordinal,
         };
         self.offset = self
@@ -50,7 +74,6 @@ impl<W: Write> Output<W> {
             .ordinal
             .checked_add(1)
             .ok_or_else(|| invalid("ordinal overflow"))?;
-        self.sink.write_all(&bytes).map_err(MidgeError::Io)?;
         Ok(child)
     }
 
@@ -339,7 +362,6 @@ pub struct Stream<W> {
     level: Level,
     pending: Option<(Point, usize)>,
     failed: bool,
-    charge: Option<ResourceReservation>,
     page_bytes: usize,
     peak_page_bytes: usize,
     max_key_bytes: usize,
@@ -361,7 +383,7 @@ impl<W: Write> Stream<W> {
     }
 
     fn admit(&mut self, extra: usize) -> MidgeResult<()> {
-        if let Some(charge) = &mut self.charge {
+        if let Some(charge) = &mut self.output.charge {
             let target = self
                 .peak_page_bytes
                 .saturating_add(self.max_key_bytes.saturating_mul(8))
@@ -374,19 +396,77 @@ impl<W: Write> Stream<W> {
         Ok(())
     }
 
+    fn admit_point(
+        &mut self,
+        key_len: usize,
+        value_len: usize,
+        key_capacity: usize,
+        value_capacity: usize,
+    ) -> MidgeResult<usize> {
+        if self.failed {
+            return Err(invalid("interrupted table build"));
+        }
+        self.failed = true;
+        crate::sst::encoding::validate_entry_size(key_len, value_len)?;
+        // Charge an oversized value once while it is pending. Its standalone
+        // page is allocated only on append, after the source can be released.
+        let value_bytes = if value_len > self.output.config.page_bytes {
+            value_capacity
+        } else {
+            value_capacity.saturating_mul(4)
+        };
+        let bytes = key_capacity
+            .saturating_mul(8)
+            .saturating_add(value_bytes)
+            .saturating_add(256);
+        self.max_key_bytes = self.max_key_bytes.max(key_len);
+        let pending = self.pending.as_ref().map_or(0, |(_, size)| *size);
+        self.peak_page_bytes = self
+            .peak_page_bytes
+            .max(self.page_bytes.saturating_add(pending));
+        self.admit(bytes)?;
+        Ok(bytes)
+    }
+
+    /// Copy a borrowed physical version under this stream's reservation.
+    ///
+    /// # Errors
+    /// Returns the same ordering, encoding and resource errors as [`Self::push`].
+    pub fn push_borrowed(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        sequence: u64,
+        op_type: EntryType,
+        expiration: Option<u64>,
+    ) -> MidgeResult<()> {
+        let len = value.map_or(0, <[u8]>::len);
+        let bytes = self.admit_point(key.len(), len, key.len(), len)?;
+        let row = Point {
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+            sequence,
+            op_type,
+            expiration,
+        };
+        self.push_admitted(row, bytes)
+    }
+
     /// Supply the next physical version in ascending key, descending sequence order.
     ///
     /// # Errors
     /// Refuses invalid or conflicting data, failed writes and exhausted memory.
     pub fn push(&mut self, row: Point) -> MidgeResult<()> {
-        if self.failed {
-            return Err(invalid("interrupted table build"));
-        }
-        self.failed = true;
-        crate::sst::encoding::validate_entry_size(
+        let bytes = self.admit_point(
             row.key.len(),
             row.value.as_ref().map_or(0, Vec::len),
+            row.key.capacity(),
+            row.value.as_ref().map_or(0, Vec::capacity),
         )?;
+        self.push_admitted(row, bytes)
+    }
+
+    fn push_admitted(&mut self, row: Point, bytes: usize) -> MidgeResult<()> {
         if (row.op_type == EntryType::Delete) != row.value.is_none() {
             return Err(invalid("point kind disagrees with value"));
         }
@@ -398,23 +478,6 @@ impl<W: Write> Stream<W> {
                 return Err(invalid("conflicting equal-sequence versions"));
             }
         }
-        let bytes = row
-            .key
-            .capacity()
-            .saturating_mul(8)
-            .saturating_add(
-                row.value
-                    .as_ref()
-                    .map_or(0, Vec::capacity)
-                    .saturating_mul(4),
-            )
-            .saturating_add(256);
-        self.max_key_bytes = self.max_key_bytes.max(row.key.len());
-        let pending = self.pending.as_ref().map_or(0, |(_, size)| *size);
-        self.peak_page_bytes = self
-            .peak_page_bytes
-            .max(self.page_bytes.saturating_add(pending));
-        self.admit(bytes)?;
         if let Some((previous, size)) = self.pending.replace((row, bytes)) {
             self.append(previous, size)?;
         }
@@ -423,6 +486,19 @@ impl<W: Write> Stream<W> {
     }
 
     fn append(&mut self, row: Point, size: usize) -> MidgeResult<()> {
+        if let Some(value) = row
+            .value
+            .as_ref()
+            .filter(|v| v.len() > self.output.config.page_bytes)
+        {
+            // The owned row and exactly sized singleton block overlap here.
+            // Keep the block covered even after drain_page clears its Vec.
+            self.peak_page_bytes = self
+                .peak_page_bytes
+                .max(self.page_bytes.saturating_add(size));
+            let pending = self.pending.as_ref().map_or(0, |(_, size)| *size);
+            self.admit(pending.saturating_add(value.len()))?;
+        }
         self.stats
             .observe(&row.key, &row.key, row.sequence, |key| {
                 Ok(Bytes::copy_from_slice(key))
@@ -524,13 +600,13 @@ impl Builder {
                 offset: 0,
                 ordinal: 0,
                 config: self.clone(),
+                charge,
             },
             stats: Stats::default(),
             blocks: BlockPipeline::new(),
             level: Level::default(),
             pending: None,
             failed: false,
-            charge,
             page_bytes: 0,
             peak_page_bytes: 0,
             max_key_bytes: 0,

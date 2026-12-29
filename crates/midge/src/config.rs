@@ -8,7 +8,8 @@ pub(crate) const DEFAULT_CLOUD_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from
 pub(crate) const DEFAULT_MAX_IMMUTABLE_MEMTABLES: usize = 10;
 /// Target size of an SST data block before compression, for every goal. Flush
 /// and compaction both write it, and `OpenOptions::block_size` reports it.
-pub(crate) const SST_BLOCK_SIZE: usize = 64 * 1024;
+pub(crate) const SST_BLOCK_SIZE: usize =
+    cntryl_midge_durability::selection::local::TableFactory::DEFAULT_PAGE_BYTES;
 const RUNTIME_RESPONSE_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
 
 /// Derive the enclosing runtime deadline from the storage deadline.

@@ -2,6 +2,9 @@
 
 mod common;
 
+#[path = "common/selected_history.rs"]
+mod selected_fixture;
+
 #[path = "common/cloud_sst_fixture.rs"]
 mod cloud_sst_fixture;
 
@@ -55,7 +58,7 @@ mod failure_injection {
     use cntryl_midge::{
         Engine, EngineHealth, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
-    use serde::Serialize;
+    use cntryl_midge_core::simulation::crash_fs::{CrashDevice, FaultId};
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use tempfile::TempDir;
@@ -63,7 +66,7 @@ mod failure_injection {
     static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     #[test]
-    fn should_leave_column_family_absent_when_create_manifest_append_fails() {
+    fn should_leave_column_family_absent_when_create_catalog_staging_fails() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -72,14 +75,14 @@ mod failure_injection {
         let db_path = temp_dir.path();
         let engine = open_local_engine(db_path);
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_no_space_on_append_edit", "return")
+        fail::cfg("midge::selection::before_catalog_staging", "return")
             .expect("configure manifest append no-space failpoint");
 
         // Act
         let first_attempt = engine.create_column_family("create-atomic");
         let absent_after_failure = engine.get_column_family("create-atomic").is_none();
         let second_attempt = engine.create_column_family("create-atomic");
-        fail::remove("midge::manifest::inject_no_space_on_append_edit");
+        fail::remove("midge::selection::before_catalog_staging");
         scenario.teardown();
 
         // Assert
@@ -97,7 +100,7 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_keep_column_family_usable_when_drop_manifest_append_fails() {
+    fn should_keep_column_family_usable_when_drop_catalog_staging_fails() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -113,13 +116,13 @@ mod failure_injection {
             .flush_cf(&cf)
             .expect("flush before testing durable drop publication");
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_no_space_on_append_edit", "return")
+        fail::cfg("midge::selection::before_catalog_staging", "return")
             .expect("configure manifest append no-space failpoint");
 
         // Act
         let drop_result = engine.drop_column_family(cf.id());
         let value_after_failure = read_cf_value(&engine, &cf, b"key");
-        fail::remove("midge::manifest::inject_no_space_on_append_edit");
+        fail::remove("midge::selection::before_catalog_staging");
         scenario.teardown();
 
         // Assert
@@ -141,10 +144,10 @@ mod failure_injection {
         let (armed_tx, armed_rx) = crossbeam::channel::bounded(1);
         let point = point.to_string();
         fail::cfg_callback("midge::ddl::before_local_commit", move || {
-            fail::cfg(&point, "1*return->off").expect("arm DDL journal failure");
+            fail::cfg(&point, "1*return->off").expect("arm DDL publication failure");
             let _ = armed_tx.try_send(());
         })
-        .expect("configure DDL journal failure boundary");
+        .expect("configure DDL publication failure boundary");
         armed_rx
     }
 
@@ -191,10 +194,10 @@ mod failure_injection {
         scenario.teardown();
 
         // Assert: neither family nor metadata can advance until restart has
-        // resolved which complete journal records survived.
+        // resolved which ROOT survived.
         assert!(
             armed.try_recv().is_ok(),
-            "drop must reach the DDL journal failure boundary"
+            "drop must reach the DDL publication failure boundary"
         );
         assert!(
             matches!(drop_result, Err(MidgeError::OutcomeUnknown(_))),
@@ -216,7 +219,10 @@ mod failure_injection {
             matches!(retry_create, Err(MidgeError::Fenced(_))),
             "{retry_create:?}"
         );
-        assert!(shutdown_result.is_ok(), "{shutdown_result:?}");
+        assert!(
+            matches!(shutdown_result, Err(MidgeError::Fenced(_))),
+            "{shutdown_result:?}"
+        );
         let reopened = reopened.expect("recover after uncertain drop");
         assert_eq!(
             read_cf_value(&reopened, &default_cf(&reopened), b"retained"),
@@ -232,18 +238,18 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_not_acknowledge_lost_writes_when_drop_journal_sync_fails() {
+    fn should_not_acknowledge_lost_writes_when_drop_root_sync_fails() {
         // Arrange
-        let point = "midge::manifest::inject_required_sync_failure";
+        let point = "midge::io::staging::before_directory_sync";
         // Act
         assert_uncertain_drop_fences_writes(point);
         // Assert: the helper checks fencing and recovered authority.
     }
 
     #[test]
-    fn should_fence_when_drop_journal_marker_write_fails() {
+    fn should_fence_when_drop_root_receipt_is_lost() {
         // Arrange
-        let point = "midge::manifest::inject_fsync_marker_write_failure";
+        let point = "midge::selection::after_root_replace";
         // Act
         assert_uncertain_drop_fences_writes(point);
         // Assert: the helper checks fencing and recovered authority.
@@ -323,7 +329,7 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_fence_until_reopen_when_create_journal_sync_fails() {
+    fn should_fence_until_reopen_when_create_root_sync_fails() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -331,13 +337,12 @@ mod failure_injection {
         let temp_dir = TempDir::new().expect("temp dir");
         let mut engine = open_local_engine(temp_dir.path());
         let scenario = fail::FailScenario::setup();
-        let armed =
-            arm_ddl_failpoint_at_local_commit("midge::manifest::inject_required_sync_failure");
+        let armed = arm_ddl_failpoint_at_local_commit("midge::io::staging::before_directory_sync");
 
         // Act
         let create_result = engine.create_column_family("uncertain-create");
         fail::remove("midge::ddl::before_local_commit");
-        fail::remove("midge::manifest::inject_required_sync_failure");
+        fail::remove("midge::io::staging::before_directory_sync");
         let retry = engine.create_column_family("uncertain-create");
         let default = default_cf(&engine);
         let write = engine
@@ -346,9 +351,11 @@ mod failure_injection {
                 tx.put(b"during-fence".to_vec(), b"value".to_vec(), None)?;
                 tx.commit(WriteOptions::sync())
             });
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown");
+        let shutdown = engine.shutdown(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(shutdown, Err(MidgeError::Fenced(_))),
+            "{shutdown:?}"
+        );
         drop(engine);
         let mut reopened = open_local_engine(temp_dir.path());
         let family = reopened
@@ -370,7 +377,7 @@ mod failure_injection {
         // reopening restores a usable, single authoritative family.
         assert!(
             armed.try_recv().is_ok(),
-            "create must reach the DDL journal failure boundary"
+            "create must reach the DDL publication failure boundary"
         );
         assert!(
             matches!(create_result, Err(MidgeError::OutcomeUnknown(_))),
@@ -912,14 +919,27 @@ mod failure_injection {
         let error = engine
             .flush_cf(&cf)
             .expect_err("flush should fail when intent persistence runs out of space");
-
-        // Assert
-        assert_no_space_like(&error);
+        let mut candidates = table_names_in(db_path);
+        assert_eq!(candidates.len(), 1);
+        let candidate = db_path.join(candidates.pop_first().unwrap());
+        let mut changed = std::fs::read(&candidate).unwrap();
+        changed[0] ^= 1;
+        let replaced = candidate.clone();
+        let bytes = changed.clone();
+        let hook = "midge::flush_worker::before_discard_unpublished";
+        fail::cfg_callback(hook, move || std::fs::write(&replaced, &bytes).unwrap()).unwrap();
+        shutdown_engine(engine);
+        fail::remove(hook);
         fail::remove("midge::intent::inject_no_space_on_save");
         scenario.teardown();
 
-        shutdown_engine(engine);
-
+        // Assert
+        assert_no_space_like(&error);
+        assert_eq!(
+            std::fs::read(&candidate).unwrap(),
+            changed,
+            "same-length replacement must survive"
+        );
         let reopened = open_local_engine(db_path);
         let reopened_cf = default_cf(&reopened);
         for index in 0..10 {
@@ -958,18 +978,22 @@ mod failure_injection {
         // Act
         let error = engine
             .flush_cf(&cf)
-            .expect_err("flush should fail when manifest journal append runs out of space");
+            .expect_err("flush should fail when preparing the selected catalog runs out of space");
 
         // Assert
         assert_no_space_like(&error);
         assert!(
-            count_sst_files(db_path) >= 1,
-            "flush should have produced an SST before manifest append failed"
+            count_sst_files(db_path) == 1,
+            "flush should retain the verified file after failed preparation"
         );
+        shutdown_engine(engine);
         fail::remove("midge::manifest::inject_no_space_on_add_sst_edit");
         scenario.teardown();
-
-        shutdown_engine(engine);
+        assert_eq!(
+            count_sst_files(db_path),
+            0,
+            "shutdown must reclaim the exact unselected output"
+        );
 
         let reopened = open_local_engine(db_path);
         let reopened_cf = default_cf(&reopened);
@@ -985,12 +1009,12 @@ mod failure_injection {
             .expect("runtime metrics");
         assert_eq!(
             metrics.sst_count, 0,
-            "recovery should not publish the flush SST when manifest append never succeeded"
+            "an unsuccessful prepare cannot introduce a selected table"
         );
         assert_eq!(
             count_sst_files(db_path),
             0,
-            "recovery should delete the orphan flush SST tracked by the intent log"
+            "recovery must not recreate an abandoned flush table"
         );
         assert_eq!(metrics.health, EngineHealth::Healthy);
     }
@@ -1016,15 +1040,8 @@ mod failure_injection {
             .expect_err("flush should fail when manifest publication runs out of space");
         assert_no_space_like(&error);
 
-        let failed_sst_name = std::fs::read_dir(db_path.join("sst"))
-            .expect("read failed flush outputs")
-            .map(|entry| entry.expect("read failed-flush directory entry"))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .find(|name| {
-                std::path::Path::new(name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
-            })
+        let failed_sst_name = table_names_in(db_path)
+            .pop_first()
             .expect("failed publication should retain its durable SST output");
 
         fail::remove("midge::manifest::inject_no_space_on_add_sst_edit");
@@ -1098,6 +1115,8 @@ mod failure_injection {
             .flush_cf(&cf)
             .expect_err("oldest publication should fail");
         assert_no_space_like(&first_error);
+        let retained = table_names_in(temp_dir.path());
+        assert_eq!(retained.len(), 1);
         fail::remove("midge::manifest::inject_no_space_on_add_sst_edit");
 
         let mut later = engine
@@ -1117,30 +1136,13 @@ mod failure_injection {
         scenario.teardown();
 
         // Assert
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let mut names: Vec<_> = layout
-            .levels
-            .iter()
-            .flat_map(|level| level.files.iter())
-            .map(|file| file.name.clone())
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "000000_00_00000000000000000001.sst".to_string(),
-                "000000_00_00000000000000000002.sst".to_string(),
-            ],
-            "the retained oldest immutable and younger flush need distinct stable identities"
-        );
-        // A deferred snapshot need not contain the two publications yet.
-        // Reopen the actual snapshot+journal authority, then require its next
-        // SST identity rather than inspecting snapshot-only state.
+        let names = manifest_sst_file_names(&engine);
+        assert_eq!(names.len(), 2);
+        assert!(retained.is_subset(&names));
+        assert_eq!(names, table_names_in(temp_dir.path()));
         shutdown_engine(engine);
         let reopened = open_local_engine(temp_dir.path());
+        assert_eq!(manifest_sst_file_names(&reopened), names);
         let cf = default_cf(&reopened);
         let mut tx = reopened
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -1149,26 +1151,16 @@ mod failure_injection {
             .unwrap();
         tx.commit(WriteOptions::sync()).unwrap();
         reopened.flush_cf(&cf).unwrap();
-        let layout = reopened.metrics().get_storage_layout().unwrap();
-        let mut recovered_names: Vec<_> = layout
-            .levels
-            .iter()
-            .flat_map(|level| level.files.iter())
-            .map(|file| file.name.clone())
-            .collect();
-        recovered_names.sort();
-        assert_eq!(
-            recovered_names,
-            vec![
-                "000000_00_00000000000000000001.sst".to_string(),
-                "000000_00_00000000000000000002.sst".to_string(),
-                "000000_00_00000000000000000003.sst".to_string(),
-            ]
-        );
+        let recovered_names = manifest_sst_file_names(&reopened);
+        assert_eq!(recovered_names.len(), 3);
+        assert!(names.is_subset(&recovered_names));
+        assert_eq!(recovered_names, table_names_in(temp_dir.path()));
+        assert_visible(&reopened, &cf, b"successor", b"value");
+        assert_visible(&reopened, &cf, b"younger", &vec![0x42; 512 * 1024]);
     }
 
     #[test]
-    fn should_retry_frozen_memtable_when_sst_sequence_journal_recovers() {
+    fn should_retry_frozen_memtable_when_sst_creation_recovers() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -1179,30 +1171,21 @@ mod failure_injection {
         seed_range(&engine, &cf, 0..6, "journal-retry");
 
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_no_space_on_append_edit", "return")
-            .expect("configure manifest journal failure");
-        let error = engine
-            .flush_cf(&cf)
-            .expect_err("SST sequence reservation should fail");
+        fail::cfg("midge::sst::inject_no_space_on_create", "return")
+            .expect("configure create failure");
+        let error = engine.flush_cf(&cf).expect_err("SST creation should fail");
         assert_no_space_like(&error);
-        fail::remove("midge::manifest::inject_no_space_on_append_edit");
+        assert!(table_names_in(temp_dir.path()).is_empty());
+        fail::remove("midge::sst::inject_no_space_on_create");
         scenario.teardown();
 
         // Act
         wait_for_sst_count(&engine, 1);
 
         // Assert
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let names: Vec<_> = layout
-            .levels
-            .iter()
-            .flat_map(|level| level.files.iter())
-            .map(|file| file.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["000000_00_00000000000000000001.sst"]);
+        let names = manifest_sst_file_names(&engine);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names, table_names_in(temp_dir.path()));
     }
 
     #[test]
@@ -1239,6 +1222,336 @@ mod failure_injection {
                 .map(|level| level.file_count)
                 .sum::<usize>(),
             1
+        );
+    }
+
+    fn private_candidate(device: &CrashDevice) -> String {
+        let mut candidates = device.files().into_keys().filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+        });
+        let candidate = candidates.next().expect("one private writer");
+        assert!(
+            candidates.next().is_none(),
+            "the previous partition must be evicted"
+        );
+        candidate
+    }
+
+    fn private_storage_usage(engine: &Engine) -> cntryl_midge::LocalStorageUsage {
+        engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("runtime metrics")
+            .local_storage
+            .expect("private disk budget")
+            .usage
+    }
+
+    fn replace_private_candidate(device: &CrashDevice, name: &str, contents: Bytes) {
+        use cntryl_midge_core::io::{Durability, Fs, FsPath, OpenMode, OpenOptions as FileOptions};
+
+        let fs = device.fs();
+        let path = FsPath::new(format!("{name}.replacement"));
+        let options = FileOptions {
+            mode: OpenMode::ReadWrite,
+            create: true,
+            create_new: true,
+            truncate: false,
+        };
+        let mut other = fs.open(&path, options).unwrap();
+        other.write_at(0, contents).unwrap();
+        other.sync(Durability::Durable).unwrap();
+        drop(other);
+        // The original descriptor remains open. Its eventual sync failure
+        // cannot authorize deletion of the new inode installed here.
+        fs.rename_atomic(&path, &FsPath::new(name)).unwrap();
+    }
+
+    fn fail_private_sync(
+        device: &CrashDevice,
+        fail_unlink: bool,
+    ) -> (String, FaultId, Option<FaultId>) {
+        use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultOp};
+
+        let name = private_candidate(device);
+        let inject = |op, effect| {
+            device.inject(Fault {
+                op,
+                path: name.clone(),
+                nth: 1,
+                effect,
+                error: FaultError::Io,
+            })
+        };
+        let sync = inject(FaultOp::Sync, FaultEffect::After);
+        let unlink = fail_unlink.then(|| inject(FaultOp::RemoveFile, FaultEffect::Before));
+        (name, sync, unlink)
+    }
+
+    #[test]
+    fn should_charge_failed_flush_scratch_when_sync_and_rollback_unlink_fail() {
+        assert_failed_flush_scratch(false);
+    }
+
+    #[test]
+    fn should_preserve_replaced_flush_scratch_when_original_descriptor_sync_fails() {
+        assert_failed_flush_scratch(true);
+    }
+
+    fn assert_failed_flush_scratch(replace: bool) {
+        use cntryl_midge_storage::simulation::{Schedule, SimulatedObjectStore};
+        use std::sync::Arc;
+
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let directory = TempDir::new().unwrap();
+        let device = CrashDevice::new();
+        let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+        let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "failed-scratch")
+            .background_compaction(false)
+            .filesystem_for_testing(Arc::new(device.fs()))
+            .object_store_for_testing(Arc::new(objects.process()))
+            .build()
+            .unwrap();
+        let engine = Engine::open(options.clone()).unwrap();
+        let cf = default_cf(&engine);
+        let mut tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .unwrap();
+        tx.put(b"durable".to_vec(), b"original".to_vec(), None)
+            .unwrap();
+        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        let private = device.clone();
+        let observed = Arc::new(OnceLock::new());
+        let armed = observed.clone();
+        let hook = "midge::sst::inject_no_space_on_finish_to_path";
+        let replacement = b"foreign output";
+        fail::cfg_callback(hook, move || {
+            armed.get_or_init(|| {
+                let failure = fail_private_sync(&private, !replace);
+                if replace {
+                    replace_private_candidate(
+                        &private,
+                        &failure.0,
+                        Bytes::from_static(replacement),
+                    );
+                }
+                failure
+            });
+        })
+        .unwrap();
+
+        // Act
+        engine.flush_cf(&cf).expect_err("the first build must fail");
+        fail::remove(hook);
+        scenario.teardown();
+        engine
+            .flush_cf(&cf)
+            .expect("a separate candidate can publish");
+        let usage = private_storage_usage(&engine);
+
+        // Assert
+        let (name, sync, unlink) = observed.get().unwrap();
+        assert!(device.fired(*sync));
+        let abandoned = device.files().remove(name).expect("preserve private bytes");
+        if replace {
+            assert_eq!(abandoned.as_slice(), replacement);
+        } else {
+            assert!(device.fired(unlink.unwrap()));
+        }
+        assert!(!abandoned.is_empty());
+        assert!(
+            usage.flush_staging_reserved_bytes >= abandoned.len() as u64,
+            "uncharged failed output: {usage:?}"
+        );
+        shutdown_engine(engine);
+        let reopened = Engine::open(options).unwrap();
+        let usage = private_storage_usage(&reopened);
+        assert_eq!(usage.startup_residue_bytes, abandoned.len() as u64);
+        assert_eq!(device.files()[name], abandoned);
+        assert_visible(&reopened, &default_cf(&reopened), b"durable", b"original");
+    }
+
+    #[test]
+    fn should_charge_failed_compaction_scratch_when_second_partition_rollback_fails() {
+        assert_compaction_sync_failure(true);
+    }
+
+    #[test]
+    fn should_release_failed_compaction_scratch_when_first_partition_rollback_succeeds() {
+        assert_compaction_sync_failure(false);
+    }
+
+    fn assert_compaction_sync_failure(after_spill: bool) {
+        use cntryl_midge_storage::simulation::{Schedule, SimulatedObjectStore};
+        use std::sync::Arc;
+
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let directory = TempDir::new().unwrap();
+        let device = CrashDevice::new();
+        let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+        let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "partition-sync")
+            .background_compaction(false)
+            .target_sst_size_for_testing(64)
+            .filesystem_for_testing(Arc::new(device.fs()))
+            .object_store_for_testing(Arc::new(objects.process()))
+            .build()
+            .unwrap();
+        let engine = Engine::open(options.clone()).unwrap();
+        let cf = default_cf(&engine);
+        for index in 0..4_u8 {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(vec![index], vec![index; 512], None).unwrap();
+            tx.put(b"shared".to_vec(), vec![index], None).unwrap();
+            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            engine.flush_cf(&cf).unwrap();
+        }
+        let inputs = manifest_sst_file_names(&engine);
+        assert_eq!(inputs.len(), 4);
+        let first = Arc::new(OnceLock::new());
+        let verified = first.clone();
+        let private = device.clone();
+        let completed = "midge::compaction::after_private_output_verified";
+        fail::cfg_callback(completed, move || {
+            verified.get_or_init(|| private_candidate(&private));
+        })
+        .unwrap();
+        let observed = Arc::new(OnceLock::new());
+        let armed = observed.clone();
+        let private = device.clone();
+        let ready = first.clone();
+        let finish = "midge::sst::inject_no_space_on_finish_to_path";
+        fail::cfg_callback(finish, move || {
+            if ready.get().is_some() == after_spill {
+                armed.get_or_init(|| fail_private_sync(&private, after_spill));
+            }
+        })
+        .unwrap();
+
+        // Act
+        let result = engine.compact_all();
+        fail::remove(finish);
+        fail::remove(completed);
+        scenario.teardown();
+
+        // Assert
+        let (name, sync, unlink) = observed.get().expect("armed the intended writer");
+        assert!(device.fired(*sync));
+        result.expect_err("compaction must report failed sync");
+        assert_eq!(manifest_sst_file_names(&engine), inputs);
+        let files = device.files();
+        let usage = private_storage_usage(&engine);
+        let residue = if after_spill {
+            assert!(device.fired(unlink.unwrap()));
+            assert!(!files.contains_key(first.get().unwrap()));
+            let bytes = files[name].len() as u64;
+            assert!(bytes > 0);
+            assert!(
+                usage.compaction_staging_reserved_bytes >= bytes,
+                "uncharged partition: {usage:?}"
+            );
+            bytes
+        } else {
+            assert!(first.get().is_none());
+            assert!(!files.contains_key(name));
+            assert_eq!(
+                usage.compaction_staging_reserved_bytes, 0,
+                "leaked staging: {usage:?}"
+            );
+            0
+        };
+        shutdown_engine(engine);
+        let reopened = Engine::open(options).unwrap();
+        assert_eq!(manifest_sst_file_names(&reopened), inputs);
+        let usage = private_storage_usage(&reopened);
+        assert_eq!(usage.startup_residue_bytes, residue);
+        assert_visible(&reopened, &default_cf(&reopened), b"shared", &[3]);
+    }
+
+    #[test]
+    fn should_preserve_replaced_flush_scratch_when_its_upload_is_rejected() {
+        assert_replaced_flush_scratch(true);
+    }
+
+    #[test]
+    fn should_preserve_replaced_flush_scratch_when_its_upload_succeeds() {
+        assert_replaced_flush_scratch(false);
+    }
+
+    fn assert_replaced_flush_scratch(reject: bool) {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-flush")
+            .background_compaction(false)
+            .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = default_cf(&engine);
+        let mut tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .unwrap();
+        tx.put(b"preserved".to_vec(), b"original".to_vec(), None)
+            .unwrap();
+        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        let cache = root.join("cache");
+        let (sender, observed) = std::sync::mpsc::channel();
+        // Before reading the candidate the upload must fail. Once the worker
+        // owns the verified buffer, replacing the local file cannot change it.
+        let hook = if reject {
+            "midge::flush_worker::after_sst_finalization"
+        } else {
+            "midge::cloud::inject_fail_sst_upload"
+        };
+        fail::cfg_callback(hook, move || {
+            let path = cache.join(table_names_in(&cache).pop_first().unwrap());
+            let mut replacement = std::fs::read(&path).unwrap();
+            replacement[0] ^= 1;
+            std::fs::write(&path, &replacement).unwrap();
+            sender.send((path, replacement)).unwrap();
+        })
+        .unwrap();
+
+        // Act
+        let result = engine.flush_cf(&cf);
+        fail::remove(hook);
+        scenario.teardown();
+        let (scratch, replacement) = observed.try_recv().expect("flush output reached the hook");
+        let usage = private_storage_usage(&engine);
+        let _ = engine.shutdown(std::time::Duration::from_secs(5));
+        drop(engine);
+
+        // Assert
+        assert_eq!(result.is_err(), reject, "{result:?}");
+        assert_eq!(
+            std::fs::read(&scratch).expect("preserve replacement"),
+            replacement
+        );
+        assert!(usage.flush_staging_reserved_bytes >= replacement.len() as u64);
+        clock.advance(std::time::Duration::from_mins(5));
+        let reopened = Engine::open(options).unwrap();
+        assert_visible(&reopened, &default_cf(&reopened), b"preserved", b"original");
+        assert_eq!(std::fs::read(scratch).unwrap(), replacement);
+        assert_eq!(
+            private_storage_usage(&reopened).startup_residue_bytes,
+            replacement.len() as u64
         );
     }
 
@@ -1395,423 +1708,147 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_refuse_replay_when_intent_log_cannot_be_cleared() {
+    fn should_refuse_replay_when_intent_clear_cannot_be_written() {
+        assert_replay_write_failure("midge::catalog::before_intents_write");
+    }
+
+    #[test]
+    fn should_fail_strict_open_when_intent_clear_cannot_be_synced() {
+        assert_replay_write_failure("midge::catalog::before_intents_sync");
+    }
+
+    #[test]
+    fn should_refuse_replay_when_manifest_checkpoint_cannot_be_written() {
+        assert_replay_write_failure("midge::catalog::before_manifest_write");
+    }
+
+    #[test]
+    fn should_fail_strict_open_when_manifest_checkpoint_cannot_be_synced() {
+        assert_replay_write_failure("midge::catalog::before_manifest_sync");
+    }
+
+    fn assert_replay_write_failure(hook: &str) {
+        use cntryl_midge_core::{io::RealFs, simulation::clock::SimulatedClock};
+        use cntryl_midge_durability::selection::local;
+        use std::time::Duration;
+
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine(db_path);
-        let cf = default_cf(&engine);
-
-        seed_range(&engine, &cf, 0..10, "replay-intent-clear");
-
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        let (prepared, table) = crate::selected_fixture::selected_history(path, false);
+        let bytes = std::fs::read(path.join(&table)).unwrap();
+        let clock = SimulatedClock::new();
+        let open = || {
+            clock.advance(Duration::from_mins(5));
+            Engine::open(
+                OpenOptions::local(path)
+                    .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
+                    .background_compaction(false)
+                    .build()
+                    .unwrap(),
+            )
+        };
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_no_space_on_add_sst_edit", "return")
-            .expect("configure manifest append no-space failpoint");
+        fail::cfg(hook, "return").unwrap();
+
+        // Act
+        let error = open().err().expect("failed recovery must refuse startup");
+        fail::remove(hook);
+        scenario.teardown();
+
+        // Assert
+        assert_no_space_like(&error);
+        let fs = RealFs::open_existing(path).unwrap();
+        let selected = local::read(&fs, prepared.database).unwrap();
+        assert_eq!(selected.manifest, prepared.manifest);
+        assert_eq!(selected.intents, prepared.intents);
+        let catalog = local::Catalog::read(&fs, &selected).unwrap();
+        assert_eq!(catalog.pending_count(), 1);
+        assert_eq!(catalog.family_frontier(0).unwrap(), 0);
+        assert_eq!(catalog.tables().count(), 0);
+        assert_eq!(std::fs::read(path.join(&table)).unwrap(), bytes);
+        for restart in 0..2 {
+            let engine = open().expect("resume the exact selected intent");
+            let recovered = engine.metrics().get_recovery_metrics().unwrap();
+            assert_eq!(
+                recovered.intent_log_entries_replayed,
+                u64::from(restart == 0)
+            );
+            assert_eq!(manifest_sst_file_names(&engine), [table.clone()].into());
+            assert_visible(&engine, &default_cf(&engine), b"key", b"old");
+            shutdown_engine(engine);
+        }
+    }
+
+    #[test]
+    fn should_recover_best_effort_rows_when_a_prepared_flush_cannot_commit() {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        let mut engine = open_local_engine(path);
+        let cf = default_cf(&engine);
+        for index in 0..12 {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(
+                format!("checkpoint-{index}").into_bytes(),
+                vec![index],
+                None,
+            )
+            .unwrap();
+            tx.commit(WriteOptions::best_effort()).unwrap();
+        }
+        let scenario = fail::FailScenario::setup();
+        let hook = "midge::flush_worker::inject_no_space_on_commit";
+        fail::cfg(hook, "return").unwrap();
 
         // Act
         let error = engine
             .flush_cf(&cf)
-            .expect_err("flush should fail when manifest append runs out of space");
+            .expect_err("selected preparation requires reconciliation");
+        fail::remove(hook);
+        scenario.teardown();
+
+        // Assert
+        assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error}");
         assert_no_space_like(&error);
-        fail::remove("midge::manifest::inject_no_space_on_add_sst_edit");
-        scenario.teardown();
-        shutdown_engine(engine);
-
-        let replay_scenario = fail::FailScenario::setup();
-        fail::cfg("midge::intent::inject_no_space_on_save", "return")
-            .expect("configure intent save no-space failpoint");
-        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
-        fail::remove("midge::intent::inject_no_space_on_save");
-        replay_scenario.teardown();
-
-        // Assert
-        assert!(
-            reopened.is_err(),
-            "strict startup must refuse failed repair"
-        );
-        assert_eq!(count_sst_files(db_path), 0);
-    }
-
-    #[derive(Serialize)]
-    struct TestIntentFileMeta {
-        name: String,
-        level: u32,
-        size_bytes: u64,
-        cf_id: u32,
-        #[serde(serialize_with = "crate::common::metadata_fixtures::serialize_key_bound")]
-        smallest_key: Option<Vec<u8>>,
-        #[serde(serialize_with = "crate::common::metadata_fixtures::serialize_key_bound")]
-        largest_key: Option<Vec<u8>>,
-        smallest_seq: Option<u64>,
-        largest_seq: Option<u64>,
-    }
-
-    #[derive(Serialize)]
-    enum TestIntentLogEntry {
-        SstAdded { file_meta: TestIntentFileMeta },
-    }
-
-    #[derive(Serialize)]
-    struct TestManifestFile {
-        name: String,
-        level: u32,
-        size_bytes: u64,
-        cf_id: u32,
-        #[serde(serialize_with = "crate::common::metadata_fixtures::serialize_key_bound")]
-        smallest_key: Option<Vec<u8>>,
-        #[serde(serialize_with = "crate::common::metadata_fixtures::serialize_key_bound")]
-        largest_key: Option<Vec<u8>>,
-        smallest_seq: Option<u64>,
-        largest_seq: Option<u64>,
-    }
-
-    #[derive(Serialize)]
-    struct TestFrontier {
-        cf_id: u32,
-        through_sequence: u64,
-    }
-
-    #[derive(Serialize)]
-    struct TestManifestFixture {
-        flushed_through: Vec<TestFrontier>,
-        ssts: Vec<String>,
-        files: Vec<TestManifestFile>,
-        column_families: Vec<TestColumnFamilyMeta>,
-        next_sst_seqs: std::collections::BTreeMap<u32, u64>,
-    }
-
-    #[derive(Serialize)]
-    struct TestColumnFamilyMeta {
-        id: u32,
-        name: String,
-        created_at: u64,
-        deleted_at: Option<u64>,
-    }
-
-    #[test]
-    fn should_fail_strict_open_when_replay_cannot_clear_intent_log() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine(db_path);
-        let cf = default_cf(&engine);
-
-        seed_range(&engine, &cf, 0..10, "replay-intent-strict");
-
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_no_space_on_add_sst_edit", "return")
-            .expect("configure manifest append no-space failpoint");
-
-        // Act
-        let error = engine
-            .flush_cf(&cf)
-            .expect_err("flush should fail when manifest append runs out of space");
-        assert_no_space_like(&error);
-        fail::remove("midge::manifest::inject_no_space_on_add_sst_edit");
-        scenario.teardown();
-        shutdown_engine(engine);
-
-        let replay_scenario = fail::FailScenario::setup();
-        fail::cfg("midge::intent::inject_no_space_on_save", "return")
-            .expect("configure intent save no-space failpoint");
-        let Err(error) = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-        else {
-            panic!("strict open should fail when replay cannot clear intent log");
-        };
-        fail::remove("midge::intent::inject_no_space_on_save");
-        replay_scenario.teardown();
-
-        // Assert
-        match error {
-            MidgeError::RecoveryFailed(message) => assert!(
-                message.contains("intent log"),
-                "expected replay intent cleanup context, got: {message}"
-            ),
-            other => panic!("expected RecoveryFailed, got: {other}"),
-        }
-    }
-
-    #[test]
-    fn should_refuse_replay_when_manifest_checkpoint_cannot_be_saved() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine(db_path);
-        let cf = default_cf(&engine);
-
-        for index in 0..12 {
-            let key = format!("replay-checkpoint-{index:02}");
-            let value = format!("value-{index:02}");
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin write tx");
-            tx.put(key.into_bytes(), value.into_bytes(), None)
-                .expect("put best-effort value");
-            tx.commit(WriteOptions::best_effort())
-                .expect("commit best-effort value");
-        }
-        engine.flush_cf(&cf).expect("flush replay checkpoint seed");
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let file = layout
-            .levels
-            .iter()
-            .flat_map(|level| level.files.iter())
-            .find(|file| file.cf_id == cf.id())
-            .cloned()
-            .expect("flushed file layout");
-        shutdown_engine(engine);
-
-        let empty_manifest = TestManifestFixture {
-            flushed_through: vec![TestFrontier {
-                cf_id: 0,
-                through_sequence: 0,
-            }],
-            ssts: Vec::new(),
-            files: Vec::new(),
-            column_families: Vec::new(),
-            next_sst_seqs: std::collections::BTreeMap::new(),
-        };
-        std::fs::write(
-            db_path.join("manifest.json"),
-            crate::common::metadata_fixtures::manifest(&empty_manifest),
-        )
-        .expect("write empty manifest");
-        std::fs::write(db_path.join("manifest.journal"), b"").expect("truncate manifest journal");
-        let _ = std::fs::remove_file(db_path.join("manifest.snapshot.json"));
-
-        let replay_intent = vec![TestIntentLogEntry::SstAdded {
-            file_meta: TestIntentFileMeta {
-                name: file.name.clone(),
-                level: file.level,
-                size_bytes: file.size_bytes,
-                cf_id: file.cf_id,
-                smallest_key: file.smallest_key.clone(),
-                largest_key: file.largest_key.clone(),
-                smallest_seq: file.smallest_seq,
-                largest_seq: file.largest_seq,
-            },
-        }];
-        std::fs::write(
-            db_path.join("intent_log.json"),
-            crate::common::metadata_fixtures::intents(&replay_intent),
-        )
-        .expect("write replay intent log");
-
-        // Act
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_checkpoint_save",
-            "return",
-        )
-        .expect("configure manifest checkpoint no-space failpoint");
-        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
-        fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
-        scenario.teardown();
-
-        // Assert
-        assert!(
-            reopened.is_err(),
-            "strict startup must refuse failed checkpoint"
-        );
-    }
-
-    #[test]
-    fn should_fail_strict_open_when_replay_cannot_checkpoint_manifest() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine(db_path);
-        let cf = default_cf(&engine);
-
-        for index in 0..12 {
-            let key = format!("replay-checkpoint-strict-{index:02}");
-            let value = format!("value-{index:02}");
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin write tx");
-            tx.put(key.into_bytes(), value.into_bytes(), None)
-                .expect("put best-effort value");
-            tx.commit(WriteOptions::best_effort())
-                .expect("commit best-effort value");
-        }
-        engine.flush_cf(&cf).expect("flush replay checkpoint seed");
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout");
-        let file = layout
-            .levels
-            .iter()
-            .flat_map(|level| level.files.iter())
-            .find(|file| file.cf_id == cf.id())
-            .cloned()
-            .expect("flushed file layout");
-        shutdown_engine(engine);
-
-        let empty_manifest = TestManifestFixture {
-            flushed_through: vec![TestFrontier {
-                cf_id: 0,
-                through_sequence: 0,
-            }],
-            ssts: Vec::new(),
-            files: Vec::new(),
-            column_families: Vec::new(),
-            next_sst_seqs: std::collections::BTreeMap::new(),
-        };
-        std::fs::write(
-            db_path.join("manifest.json"),
-            crate::common::metadata_fixtures::manifest(&empty_manifest),
-        )
-        .expect("write empty manifest");
-        std::fs::write(db_path.join("manifest.journal"), b"").expect("truncate manifest journal");
-        let _ = std::fs::remove_file(db_path.join("manifest.snapshot.json"));
-
-        let replay_intent = vec![TestIntentLogEntry::SstAdded {
-            file_meta: TestIntentFileMeta {
-                name: file.name.clone(),
-                level: file.level,
-                size_bytes: file.size_bytes,
-                cf_id: file.cf_id,
-                smallest_key: file.smallest_key.clone(),
-                largest_key: file.largest_key.clone(),
-                smallest_seq: file.smallest_seq,
-                largest_seq: file.largest_seq,
-            },
-        }];
-        std::fs::write(
-            db_path.join("intent_log.json"),
-            crate::common::metadata_fixtures::intents(&replay_intent),
-        )
-        .expect("write replay intent log");
-
-        // Act
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_checkpoint_save",
-            "return",
-        )
-        .expect("configure manifest checkpoint no-space failpoint");
-        let Err(error) = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-        else {
-            panic!("strict open should fail when replay cannot checkpoint manifest");
-        };
-        fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
-        scenario.teardown();
-
-        // Assert
-        match error {
-            MidgeError::RecoveryFailed(message) => assert!(
-                message.contains("manifest checkpoint"),
-                "expected replay checkpoint context, got: {message}"
-            ),
-            other => panic!("expected RecoveryFailed, got: {other}"),
-        }
-    }
-
-    #[test]
-    fn should_recover_flushed_best_effort_data_when_manifest_checkpoint_save_hits_no_space() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = Engine::open(
-            OpenOptions::local(db_path)
+        let staged = table_names_in(path);
+        assert_eq!(staged.len(), 1);
+        assert!(manifest_sst_file_names(&engine).is_empty());
+        let _ = engine.shutdown(std::time::Duration::from_secs(5));
+        drop(engine);
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        clock.advance(std::time::Duration::from_mins(5));
+        let reopened = Engine::open(
+            OpenOptions::local(path)
+                .lease_clock_for_testing(std::sync::Arc::new(clock))
                 .background_compaction(false)
                 .build()
                 .unwrap(),
         )
         .unwrap();
-        let cf = default_cf(&engine);
-        let mut families = vec![cf.clone()];
-        for n in 1..4 {
-            families.push(
-                engine
-                    .create_column_family(&format!("checkpoint-primer-{n}"))
-                    .unwrap(),
+        let recovered = reopened.metrics().get_recovery_metrics().unwrap();
+        assert_eq!(recovered.intent_log_entries_replayed, 1);
+        assert_eq!(manifest_sst_file_names(&reopened), staged);
+        let cf = default_cf(&reopened);
+        for index in 0..12 {
+            assert_visible(
+                &reopened,
+                &cf,
+                format!("checkpoint-{index}").as_bytes(),
+                &[index],
             );
         }
-        // Reach the deferred checkpoint trigger without hitting L0 pressure.
-        // These real flushes precede the best-effort writes under test.
-        for n in 0..15 {
-            let family = &families[n % 4];
-            let mut tx = engine
-                .begin_tx(family.id(), TransactionMode::ReadWrite)
-                .unwrap();
-            tx.put(format!("primer-{n}").into_bytes(), b"primer".to_vec(), None)
-                .unwrap();
-            tx.commit(WriteOptions::sync()).unwrap();
-            engine.flush_cf(family).unwrap();
-        }
-
-        for index in 0..12 {
-            let key = format!("checkpoint-flush-{index:02}");
-            let value = format!("value-{index:02}");
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin write tx");
-            tx.put(key.into_bytes(), value.into_bytes(), None)
-                .expect("put best-effort value");
-            tx.commit(WriteOptions::best_effort())
-                .expect("commit best-effort value");
-        }
-
-        // Act
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_checkpoint_save",
-            "return",
-        )
-        .expect("configure manifest checkpoint no-space failpoint");
-        engine.flush_cf(&cf).expect("flush should still succeed");
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
         assert_eq!(
-            metrics.health,
-            EngineHealth::Degraded,
-            "checkpoint failure should degrade the live engine until restart"
-        );
-        fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
-        scenario.teardown();
-
-        shutdown_engine(engine);
-
-        let reopened = open_local_engine(db_path);
-        let reopened_cf = default_cf(&reopened);
-
-        // Assert
-        for index in 0..12 {
-            let key = format!("checkpoint-flush-{index:02}");
-            let value = format!("value-{index:02}");
-            assert_visible(&reopened, &reopened_cf, key.as_bytes(), value.as_bytes());
-        }
-
-        let reopened_metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(reopened_metrics.health, EngineHealth::Healthy);
-        assert!(
-            reopened_metrics.sst_count >= 1,
-            "journal replay should recover the flushed SST into the manifest"
+            reopened.metrics().get_runtime_metrics().unwrap().health,
+            EngineHealth::Healthy
         );
     }
 
@@ -1898,7 +1935,7 @@ mod failure_injection {
         let engine = open_local_engine_with_target(db_path, 128);
         let cf = default_cf(&engine);
 
-        seed_compaction_batches(&engine, &cf, "cmp-recover", 4, 25);
+        seed_compaction_batches(&engine, &cf, "cmp-recover", 4, 25, WriteOptions::sync());
 
         let initial_layout = engine
             .metrics()
@@ -1919,22 +1956,19 @@ mod failure_injection {
 
         // Act
         let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("configure manifest batch append no-space failpoint");
+        fail::cfg("midge::selection::before_root_replace", "return")
+            .expect("reject the prepared catalog before ROOT selection");
         engine
             .compact_all()
             .expect_err("compact_all must report the manifest batch failure");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
+        fail::remove("midge::selection::before_root_replace");
         scenario.teardown();
         let live_retry = engine.compact_all();
 
         // Assert
         assert!(matches!(live_retry, Err(MidgeError::Fenced(_))));
 
-        shutdown_engine(engine);
+        shutdown_fenced_compaction(engine);
 
         let reopened = open_local_engine_with_target(db_path, 128);
         let reopened_cf = default_cf(&reopened);
@@ -1950,7 +1984,7 @@ mod failure_injection {
                 .levels
                 .iter()
                 .all(|level| level.level == 0 || level.file_count == 0),
-            "OutputDurable recovery must not publish a compaction whose manifest batch failed"
+            "a failed prepare must not install any output"
         );
         assert_eq!(
             recovered_layout
@@ -1959,7 +1993,7 @@ mod failure_injection {
                 .map(|level| level.file_count)
                 .sum::<usize>(),
             initial_sst_count,
-            "rollback must retain every authoritative input and remove the orphan output set"
+            "the prior selection must contain every input and no replacements"
         );
 
         reopened
@@ -2035,8 +2069,19 @@ mod failure_injection {
                 .expect("commit compaction seed");
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
-        let initial_sst_count = count_sst_files(db_path);
+        let original = table_names_in(db_path);
+        let initial_sst_count = original.len();
+        assert_eq!(initial_sst_count, 6);
+        let (observed, snapshots) = std::sync::mpsc::channel();
+        let root = db_path.to_path_buf();
         let scenario = fail::FailScenario::setup();
+        fail::cfg_callback(
+            "slice6::after_compaction_update_before_manifest_persist",
+            move || {
+                observed.send(table_names_in(&root)).unwrap();
+            },
+        )
+        .unwrap();
         fail::cfg("midge::intent::inject_no_space_on_save", "return")
             .expect("configure intent save failure");
 
@@ -2045,9 +2090,11 @@ mod failure_injection {
             .compact_all()
             .expect_err("compact_all must report the intent persistence failure");
 
-        // Assert: execution produced an output, but no intent or manifest entry
-        // owns it, so startup cleanup must remove exactly that residue.
-        assert!(count_sst_files(db_path) > initial_sst_count);
+        // Assert: the original writer can prove rejection before any ROOT
+        // owns those outputs. A fresh process cannot infer ownership by name.
+        let computed = snapshots.try_recv().unwrap();
+        assert!(computed.is_superset(&original) && computed.len() > initial_sst_count);
+        assert_eq!(table_names_in(db_path), original);
         assert_eq!(
             engine
                 .metrics()
@@ -2091,22 +2138,22 @@ mod failure_injection {
         let db_path = temp_dir.path();
         let engine = open_local_engine_with_target(db_path, 128);
         let cf = default_cf(&engine);
-        for batch in 0..6 {
-            for index in 0..25 {
-                let key = format!("phase-save-b{batch}-k{index:02}");
-                let value = format!("value-b{batch}-k{index:02}");
-                let mut tx = engine
-                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                    .expect("begin compaction seed");
-                tx.put(key.into_bytes(), value.into_bytes(), None)
-                    .expect("put compaction seed");
-                tx.commit(WriteOptions::best_effort())
-                    .expect("commit compaction seed");
-            }
-            engine.flush_cf(&cf).expect("flush compaction seed");
-        }
+        seed_compaction_batches(
+            &engine,
+            &cf,
+            "phase-save",
+            6,
+            25,
+            WriteOptions::best_effort(),
+        );
         let initial_sst_count = count_sst_files(db_path);
         assert!(initial_sst_count >= 6);
+        let foreign = db_path.join("sst");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let inputs = table_names_in(db_path);
+        for name in &inputs {
+            std::fs::write(foreign.join(name), b"unrelated").unwrap();
+        }
         let scenario = fail::FailScenario::setup();
         fail::cfg(
             "midge::compaction::inject_failure_after_manifest_batch",
@@ -2119,9 +2166,11 @@ mod failure_injection {
             .compact_all()
             .expect_err("compact_all must report the phase-save failure");
 
-        // Assert: the batch journal already made the output authoritative. The
-        // live engine must not roll that decision back or retain obsolete local
-        // inputs just because advancing the publication phase failed.
+        // Assert: the selected ROOT already owns the replacement. The
+        // writer can retire only its original root-relative inputs.
+        for name in &inputs {
+            assert_eq!(std::fs::read(foreign.join(name)).unwrap(), b"unrelated");
+        }
         let live_layout = engine
             .metrics()
             .get_storage_layout()
@@ -2148,11 +2197,15 @@ mod failure_injection {
                 < initial_sst_count,
             "authority switch must remove the selected input batch"
         );
-        assert_eq!(
-            count_sst_files(db_path),
-            live_manifest_sst_count,
-            "local inputs removed by the authoritative manifest must be reclaimed"
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while count_sst_files(db_path) != live_manifest_sst_count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retired inputs were not reclaimed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(table_names_in(db_path), manifest_sst_file_names(&engine));
         fail::remove("midge::compaction::inject_failure_after_manifest_batch");
         scenario.teardown();
         let followup = engine.compact_all();
@@ -2161,13 +2214,7 @@ mod failure_injection {
 
         let reopened = open_local_engine_with_target(db_path, 128);
         let reopened_cf = default_cf(&reopened);
-        for batch in 0..6 {
-            for index in 0..25 {
-                let key = format!("phase-save-b{batch}-k{index:02}");
-                let value = format!("value-b{batch}-k{index:02}");
-                assert_visible(&reopened, &reopened_cf, key.as_bytes(), value.as_bytes());
-            }
-        }
+        assert_compaction_batches_visible(&reopened, &reopened_cf, "phase-save", 6, 25);
         let recovered_layout = reopened
             .metrics()
             .get_storage_layout()
@@ -2178,7 +2225,7 @@ mod failure_injection {
                 .levels
                 .iter()
                 .any(|level| level.level > 0 && level.file_count > 1),
-            "intent replay must preserve the complete journal-authoritative partition set"
+            "reopen must preserve the complete selected partition set"
         );
         assert_eq!(count_sst_files(db_path), live_manifest_sst_count);
     }
@@ -2205,35 +2252,47 @@ mod failure_injection {
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::compaction::inject_no_space_on_intent_clear",
-            "return",
-        )
-        .expect("configure compaction intent-clear failure");
+        let inputs = manifest_sst_file_names(&engine);
+        // Prepare succeeds. The next ROOT would both publish the outputs
+        // and remove the intent. A failed rename must do neither.
+        fail::cfg("midge::selection::before_root_replace", "1*off->return").unwrap();
 
         // Act
         engine
             .compact_all()
             .expect_err("compact_all must report the intent-clear failure");
-        let live_layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("live partitioned layout");
-        assert!(
-            live_layout
-                .levels
-                .iter()
-                .any(|level| level.level > 0 && level.file_count > 1),
-            "intent-clear failure fixture must publish multiple outputs"
+        let pending = read_selected_catalog(db_path);
+        assert_eq!(pending.pending_count(), 1);
+        assert_eq!(
+            pending
+                .tables()
+                .map(|(_, table)| table.id().name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            inputs
         );
-        fail::remove("midge::compaction::inject_no_space_on_intent_clear");
+        let staged: std::collections::BTreeSet<_> = table_names_in(db_path)
+            .difference(&inputs)
+            .cloned()
+            .collect();
+        assert!(staged.len() > 1, "intent must cover multiple outputs");
+        fail::remove("midge::selection::before_root_replace");
         scenario.teardown();
         let followup = engine.compact_all();
 
         // Assert
         assert!(matches!(followup, Err(MidgeError::Fenced(_))));
-        shutdown_engine(engine);
+        shutdown_fenced_compaction(engine);
         let reopened = open_local_engine_with_target(db_path, 64);
+        let recovered = read_selected_catalog(db_path);
+        assert_eq!(recovered.pending_count(), 0);
+        assert_eq!(
+            recovered
+                .tables()
+                .filter(|(level, _)| *level == 1)
+                .map(|(_, table)| table.id().name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            staged
+        );
         let reopened_cf = default_cf(&reopened);
         for batch in 0..4 {
             let key = format!("clear-save-{batch}");
@@ -2272,17 +2331,23 @@ mod failure_injection {
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::inject_required_sync_failure", "return")
-            .expect("configure ambiguous manifest sync failure");
+        fail::cfg_callback(
+            "slice7::after_compaction_output_durable_before_manifest_publish",
+            || {
+                fail::cfg("midge::io::staging::before_directory_sync", "1*return->off").unwrap();
+            },
+        )
+        .expect("lose the directory sync after the commit rename");
 
         // Act
         engine
             .compact_all()
             .expect_err("compact_all must report the required sync failure");
-        fail::remove("midge::manifest::inject_required_sync_failure");
+        fail::remove("midge::io::staging::before_directory_sync");
+        fail::remove("slice7::after_compaction_output_durable_before_manifest_publish");
         scenario.teardown();
         let fenced_retry = engine.compact_all();
-        shutdown_engine(engine);
+        shutdown_fenced_compaction(engine);
         let recovered = open_local_engine(db_path);
         shutdown_engine(recovered);
         let reopened = open_local_engine(db_path);
@@ -2671,20 +2736,25 @@ mod failure_injection {
         assert!(manifest_sst_file_names(&reopened).is_disjoint(&initial_remote_files));
     }
 
-    /// Four disjoint level-zero files move to level one by metadata alone. The
-    /// move fails at `point` after its intent is durable, then the family is
-    /// dropped and the database closes cleanly. With `keep_intent` the drop
-    /// cannot save the intent log, so the move intent outlives its family, as
-    /// it always did in older versions.
+    /// A failed promotion can be observed on either side of its single ROOT
+    /// update. Dropping the family must consume exactly the selected objects.
     fn reopen_after_dropping_family_with_failed_move(
         point: &str,
-        keep_intent: bool,
+        expected_level: u32,
     ) -> (TempDir, cntryl_midge::MidgeResult<Engine>) {
         let _guard = failpoint_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
-        let engine = open_local_engine(temp_dir.path());
+        // Fail on an edit covering all four disjoint objects. The latency
+        // profile would publish only three in its first L0 batch.
+        let options = OpenOptions::local(temp_dir.path())
+            .goal(cntryl_midge::Goal::Economy)
+            .background_compaction(false)
+            .build()
+            .expect("build four-input promotion");
+        assert_eq!(options.l0_compaction_trigger(), 4);
+        let engine = Engine::open(options).expect("open promotion fixture");
         let kept = default_cf(&engine);
         write_cf_value(&engine, &kept, b"kept", b"value");
         let family = engine
@@ -2699,25 +2769,36 @@ mod failure_injection {
             );
             engine.flush_cf(&family).expect("flush disjoint file");
         }
+        let original = manifest_sst_file_names(&engine);
+        assert_eq!(original.len(), 4);
         let scenario = fail::FailScenario::setup();
         fail::cfg(point, "return").expect("configure move failure");
         let moved = engine.compact_all();
         fail::remove(point);
         assert!(moved.is_err(), "the move must fail at {point}");
 
-        if keep_intent {
-            fail::cfg("midge::intent::inject_no_space_on_save", "return")
-                .expect("configure intent save failure");
-        }
+        assert_eq!(manifest_sst_file_names(&engine), original);
+        let layout = engine
+            .metrics()
+            .get_storage_layout()
+            .expect("level after move");
+        let level = layout
+            .levels
+            .iter()
+            .find(|level| level.level == expected_level)
+            .expect("expected selected level");
+        assert_eq!(level.files.len(), 4);
+        assert!(level.files.iter().all(|file| original.contains(&file.name)));
         engine
             .drop_column_family(family.id())
             .expect("drop column family after the failed move");
-        fail::remove("midge::intent::inject_no_space_on_save");
+        assert!(manifest_sst_file_names(&engine).is_disjoint(&original));
         scenario.teardown();
         shutdown_engine(engine);
         let report = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
             .expect("verify the closed database");
-        assert_eq!(report.intent_entries_loaded, usize::from(keep_intent));
+        assert!(report.authoritative);
+        assert_eq!(report.intent_entries_loaded, 0);
         let reopened = Engine::open(
             OpenOptions::local(temp_dir.path())
                 .background_compaction(false)
@@ -2729,7 +2810,7 @@ mod failure_injection {
 
     fn assert_dropped_family_stays_gone(reopened: cntryl_midge::MidgeResult<Engine>) {
         let reopened =
-            reopened.expect("a leftover move intent of a dropped family must not block open");
+            reopened.expect("a failed promotion of a dropped family must not block open");
         assert!(reopened
             .get_column_family("dropped-after-failed-move")
             .is_none());
@@ -2742,7 +2823,7 @@ mod failure_injection {
         let failure = "midge::manifest::inject_no_space_on_move_edit";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, true);
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, 0);
 
         // Assert
         assert_dropped_family_stays_gone(reopened);
@@ -2754,7 +2835,7 @@ mod failure_injection {
         let failure = "midge::compaction::inject_failure_after_manifest_batch";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, true);
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, 1);
 
         // Assert
         assert_dropped_family_stays_gone(reopened);
@@ -2766,10 +2847,25 @@ mod failure_injection {
         let failure = "midge::manifest::inject_no_space_on_move_edit";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, false);
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, 0);
 
         // Assert
-        assert_dropped_family_stays_gone(reopened);
+        let reopened = reopened.expect("open dropped family database");
+        assert!(reopened
+            .get_column_family("dropped-after-failed-move")
+            .is_none());
+        let recreated = reopened
+            .create_column_family("dropped-after-failed-move")
+            .expect("reuse the dropped name");
+        for batch in 0..4 {
+            assert!(read_cf_value(
+                &reopened,
+                &recreated,
+                format!("disjoint-{batch}").as_bytes()
+            )
+            .is_none());
+        }
+        assert_visible(&reopened, &default_cf(&reopened), b"kept", b"value");
     }
 
     #[test]
@@ -2863,88 +2959,79 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        // A complete partition batch must cross the real journal-byte policy
-        // boundary; a small compaction no longer checkpoints on every job.
         let engine = open_local_engine_with_target(db_path, 64);
         let cf = default_cf(&engine);
-
         seed_checkpoint_compaction_batches(&engine, &cf);
+        let inputs = manifest_sst_file_names(&engine);
+        let original = selected_local_root(db_path);
+        assert_eq!(inputs.len(), 6);
 
-        let initial_layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("initial storage layout");
-        assert!(
-            !initial_layout
-                .levels
-                .iter()
-                .any(|level| level.level > 0 && level.file_count > 0),
-            "expected only L0 files before compaction"
-        );
-
-        // Act
+        // Act: persist a multi-page prepared batch, then reject its commit
+        // while the second ROOT is staged, before the atomic rename.
         let scenario = fail::FailScenario::setup();
-        let checkpoint_before = std::fs::read(db_path.join("manifest.snapshot.json"))
-            .expect("read original compaction checkpoint");
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_checkpoint_save",
-            "return",
-        )
-        .expect("configure manifest checkpoint no-space failpoint");
-        engine
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = db_path.to_path_buf();
+        let boundary = "slice7::after_compaction_output_durable_before_manifest_publish";
+        fail::cfg_callback(boundary, move || {
+            sender.send(selected_local_root(&path)).unwrap();
+            fail::cfg("midge::selection::before_root_replace", "1*return->off").unwrap();
+        })
+        .unwrap();
+        let error = engine
             .compact_all()
-            .expect_err("compact_all must report the checkpoint save failure");
-        assert_eq!(
-            std::fs::read(db_path.join("manifest.snapshot.json")).unwrap(),
-            checkpoint_before,
-            "failed pre-rename staging must retain the previous checkpoint"
-        );
-        assert!(
-            std::fs::metadata(db_path.join("manifest.journal"))
-                .unwrap()
-                .len()
-                >= 16_384,
-            "the durable compaction batch must reach the actual byte-triggered checkpoint"
-        );
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("runtime metrics")
-                .health,
-            EngineHealth::Degraded,
-            "checkpoint failure should degrade the live engine until restart"
-        );
-        fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
+            .expect_err("required commit rename failed");
+        fail::remove(boundary);
+        fail::remove("midge::selection::before_root_replace");
         scenario.teardown();
+        let prepared = receiver.try_recv().expect("observed a prepared selection");
 
-        shutdown_engine(engine);
+        // Assert
+        assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error}");
+        assert!(prepared.generation > original.generation);
+        assert_ne!(prepared.intents, original.intents);
+        assert!(
+            prepared.intents.length > 4096,
+            "partition evidence must cross a page"
+        );
+        assert_eq!(selected_local_root(db_path), prepared);
+        let cut = read_selected_catalog(db_path);
+        assert_eq!(cut.pending_count(), 1);
+        assert!(cut
+            .tables()
+            .all(|(level, table)| level == 0 && inputs.contains(&table.id().name())));
+        let outputs = table_names_in(db_path)
+            .difference(&inputs)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(outputs.len() > 1);
+        assert_eq!(
+            engine.metrics().get_runtime_metrics().unwrap().health,
+            EngineHealth::Degraded
+        );
+        shutdown_fenced_compaction(engine);
 
         let reopened = open_local_engine(db_path);
         let reopened_cf = default_cf(&reopened);
-
-        // Assert
         assert_compaction_overlap_anchor(&reopened, &reopened_cf, 5);
         assert_compaction_batches_visible(&reopened, &reopened_cf, "checkpoint-compaction", 6, 25);
-
-        let recovered_layout = reopened
-            .metrics()
-            .get_storage_layout()
-            .expect("recovered storage layout");
-        assert_eq!(recovered_layout.health, EngineHealth::Healthy);
-        assert!(
-            recovered_layout
+        let layout = reopened.metrics().get_storage_layout().unwrap();
+        assert_eq!(layout.health, EngineHealth::Healthy);
+        assert_eq!(read_selected_catalog(db_path).pending_count(), 0);
+        assert_eq!(
+            layout
                 .levels
                 .iter()
-                .any(|level| level.level > 0 && level.file_count > 0),
-            "journal replay should recover the compaction result into higher levels"
+                .filter(|level| level.level == 1)
+                .flat_map(|level| &level.files)
+                .map(|file| file.name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            outputs
         );
     }
 
     #[test]
-    fn should_report_committed_create_when_post_commit_checkpoint_fails() {
-        // Arrange: the create commits, then the auxiliary snapshot checkpoint
-        // fails. The DDL must still succeed and the failure must be visible.
+    fn should_preserve_committed_create_when_the_next_root_sync_fails() {
+        // Arrange
         let _guard = failpoint_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2956,14 +3043,22 @@ mod failure_injection {
         )
         .expect("open engine");
         let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::manifest::persist", "return").expect("configure persist failure");
+        let created = engine.create_column_family("after-commit");
+        let point = "midge::io::staging::before_directory_sync";
+        let armed = arm_ddl_failpoint_at_local_commit(point);
 
         // Act
-        let created = engine.create_column_family("after-commit");
-        fail::remove("midge::manifest::persist");
+        let later = engine.create_column_family("later");
+        fail::remove("midge::ddl::before_local_commit");
+        fail::remove(point);
         scenario.teardown();
 
         // Assert
+        armed.try_recv().expect("second DDL reached publication");
+        assert!(
+            matches!(later, Err(MidgeError::OutcomeUnknown(_))),
+            "{later:?}"
+        );
         let handle = created.expect("a committed create must not report failure");
         assert_eq!(handle.name(), "after-commit");
         assert!(engine.get_column_family("after-commit").is_some());
@@ -2974,11 +3069,19 @@ mod failure_injection {
                 .expect("metrics")
                 .health,
             EngineHealth::Degraded,
-            "a failed post-commit checkpoint must be recorded as a persistence anomaly"
+            "a failed ROOT sync must be recorded as a persistence anomaly"
         );
-        engine
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown");
+        let shutdown = engine.shutdown(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(shutdown, Err(MidgeError::Fenced(_))),
+            "{shutdown:?}"
+        );
+        drop(engine);
+        let reopened = open_local_engine(temp_dir.path());
+        assert_eq!(
+            reopened.get_column_family("after-commit").unwrap().id(),
+            handle.id()
+        );
     }
 
     fn failpoint_test_lock() -> &'static Mutex<()> {
@@ -3023,6 +3126,14 @@ mod failure_injection {
                 .expect("build small-target options"),
         )
         .expect("open small-target engine")
+    }
+
+    fn shutdown_fenced_compaction(mut engine: Engine) {
+        let shutdown = engine.shutdown(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(shutdown, Err(MidgeError::Fenced(_))),
+            "{shutdown:?}"
+        );
     }
 
     fn shutdown_engine(mut engine: Engine) {
@@ -3143,6 +3254,7 @@ mod failure_injection {
         prefix: &str,
         batch_count: usize,
         keys_per_batch: usize,
+        options: WriteOptions,
     ) {
         for batch in 0..batch_count {
             for index in 0..keys_per_batch {
@@ -3153,8 +3265,7 @@ mod failure_injection {
                     .expect("begin batch tx");
                 tx.put(key.into_bytes(), value.into_bytes(), None)
                     .expect("put compaction seed");
-                tx.commit(WriteOptions::sync())
-                    .expect("commit compaction seed");
+                tx.commit(options).expect("commit compaction seed");
             }
             engine.flush_cf(cf).expect("flush compaction seed");
         }
@@ -3223,7 +3334,7 @@ mod failure_injection {
     }
 
     fn count_sst_files(db_path: &Path) -> usize {
-        sst_file_names(db_path).len()
+        table_names_in(db_path).len()
     }
 
     fn manifest_sst_file_names(engine: &Engine) -> std::collections::BTreeSet<String> {
@@ -3244,110 +3355,73 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_not_delete_sst_referenced_by_dropped_journal_edit_when_runtime_publish_hits_corrupt_journal(
-    ) {
-        // Arrange: two ordinary flushes naturally defer their checkpoint;
-        // one of those durable AddSst journal records then goes bad.
+    fn should_not_replace_or_collect_selected_tables_when_runtime_publish_hits_corrupt_manifest() {
+        // Arrange
         let _guard = failpoint_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let open = || {
-            Engine::open(
-                OpenOptions::local(db_path)
-                    .background_compaction(false)
-                    .build()
-                    .expect("build options"),
-            )
-        };
-        let engine = open().expect("open engine");
-        let cf = default_cf(&engine);
-        write_cf_value(&engine, &cf, b"a", b"value-a");
-        engine.flush_cf(&cf).expect("flush a");
-        write_cf_value(&engine, &cf, b"b", b"value-b");
-        engine.flush_cf(&cf).expect("flush b");
-        let flushed = sst_file_names(db_path);
-        assert_eq!(flushed.len(), 2, "both flushes should publish an SST");
-        assert!(
-            corrupt_first_add_sst_journal_record(db_path) >= 2,
-            "journal should hold both flush batches"
-        );
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path();
+        let mut engine = open_local_engine(path);
+        let family = default_cf(&engine);
+        for (key, value) in [(b"a", b"value-a"), (b"b", b"value-b")] {
+            write_cf_value(&engine, &family, key, value);
+            engine.flush_cf(&family).unwrap();
+        }
+        write_cf_value(&engine, &family, b"c", b"value-c");
+        let selected = selected_local_root(path);
+        let manifest =
+            cntryl_midge_durability::selection::local::metadata_path(&selected.manifest).unwrap();
+        let manifest_path = path.join(manifest.0);
+        let original = std::fs::read(&manifest_path).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 1;
+        let objects: Vec<_> = manifest_sst_file_names(&engine)
+            .into_iter()
+            .map(|name| (name.clone(), std::fs::read(path.join(name)).unwrap()))
+            .collect();
+        assert_eq!(objects.len(), 2);
+        std::fs::write(&manifest_path, &corrupt).unwrap();
 
-        // Act: a later runtime publication must not heal the journal, and a
-        // later open must not delete SSTs the damaged journal still names.
-        write_cf_value(&engine, &cf, b"c", b"value-c");
-        let _ = engine.flush_cf(&cf);
-        shutdown_engine(engine);
-        let healed_by_runtime = journal_corrupt_copies(db_path);
-        assert!(open().is_err(), "strict reopen must refuse corrupt journal");
+        // Act
+        let flush = engine.flush_cf(&family);
+        let _ = engine.shutdown(std::time::Duration::from_secs(10));
+        drop(engine);
 
         // Assert
         assert!(
-            healed_by_runtime.is_empty(),
-            "runtime publication repaired the corrupt journal: {healed_by_runtime:?}"
+            flush.is_err(),
+            "a corrupted predecessor must not be replaced"
         );
-        for name in &flushed {
-            assert!(
-                sst_retained(db_path, name),
-                "SST {name} named by a durable journal edit was deleted"
-            );
+        assert_eq!(selected_local_root(path).manifest, selected.manifest);
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), corrupt);
+        assert!(Engine::open(OpenOptions::local(path).build().unwrap()).is_err());
+        for (name, bytes) in objects {
+            assert_eq!(std::fs::read(path.join(name)).unwrap(), bytes);
+        }
+        std::fs::write(manifest_path, original).unwrap();
+        let recovered = open_local_engine(path);
+        for (key, value) in [(b"a", b"value-a"), (b"b", b"value-b"), (b"c", b"value-c")] {
+            assert_visible(&recovered, &family, key, value);
         }
     }
 
-    fn corrupt_first_add_sst_journal_record(db_path: &Path) -> usize {
-        let journal_path = db_path.join("manifest.journal");
-        let mut bytes = std::fs::read(&journal_path).expect("read manifest journal");
-        let mut offset = 0usize;
-        let mut batches = 0usize;
-        while offset + 5 <= bytes.len() {
-            let record_type = bytes[offset];
-            let len = u32::from_le_bytes(
-                bytes[offset + 1..offset + 5]
-                    .try_into()
-                    .expect("record length"),
-            ) as usize;
-            let crc_at = offset + 5 + len;
-            let is_add_sst = bytes[offset + 5..crc_at]
-                .windows(6)
-                .any(|window| window == b"AddSst");
-            if record_type == 8 && is_add_sst {
-                if batches == 0 {
-                    bytes[crc_at] ^= 0xFF;
-                }
-                batches += 1;
-            }
-            offset = crc_at + 4;
-        }
-        std::fs::write(&journal_path, &bytes).expect("rewrite manifest journal");
-        batches
+    fn selected_local_root(path: &Path) -> cntryl_midge_durability::selection::Root {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(path).unwrap();
+        cntryl_midge_durability::selection::local::salvage_wal(&fs, |_| Ok(())).unwrap()
     }
 
-    fn journal_corrupt_copies(db_path: &Path) -> Vec<String> {
-        std::fs::read_dir(db_path)
-            .expect("read db dir")
-            .map(|entry| entry.expect("read preserved journal directory entry"))
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with("manifest.journal.corrupt."))
-            .collect()
-    }
-
-    fn sst_retained(db_path: &Path, name: &str) -> bool {
-        if db_path.join("sst").join(name).exists() {
-            return true;
-        }
-        let dirs = match std::fs::read_dir(db_path.join("salvage-retained")) {
-            Ok(dirs) => dirs,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-            Err(error) => panic!("list retained SST directory: {error}"),
-        };
-        dirs.map(|dir| dir.expect("read retained SST directory entry"))
-            .any(|dir| dir.path().join(name).exists())
+    fn read_selected_catalog(path: &Path) -> cntryl_midge_durability::selection::Catalog {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(path).unwrap();
+        cntryl_midge_durability::selection::Catalog::read(&fs, &selected_local_root(path)).unwrap()
     }
 
     fn sst_file_names(db_path: &Path) -> std::collections::BTreeSet<String> {
-        let sst_dir = db_path.join("sst");
-        let entries = match std::fs::read_dir(&sst_dir) {
+        table_names_in(&db_path.join("sst"))
+    }
+
+    fn table_names_in(directory: &Path) -> std::collections::BTreeSet<String> {
+        let entries = match std::fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return std::collections::BTreeSet::new()
@@ -4149,7 +4223,7 @@ mod chaos_real {
     }
 
     #[test]
-    fn should_reject_a_zeroed_selected_manifest_and_recover_when_its_exact_bytes_are_restored() {
+    fn should_reject_reopen_when_the_selected_manifest_is_zeroed() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -4953,20 +5027,8 @@ mod chaos_real {
 }
 
 mod chaos_intent_log {
-    //! Crash Testing: WAL-Compaction Integration and Durability
-    //!
-    //! Validates end-to-end WAL and compaction alignment. This test complements crash tests
-    //! from Slice 7 by ensuring the complete pipeline (WAL â†’ memtable â†’ flush â†’ SST â†’ compaction
-    //! â†’ manifest) maintains durability guarantees when crashes occur.
-    //!
-    //! Slice 8 specifically validates:
-    //! 1. WAL entries are preserved across compaction
-    //! 2. Compaction state is correctly recovery-safe at all points
-    //! 3. Intent log enables safe deferral of GC operations
-    //!
-    //! **Storage Modes**: Local\
-    //! **Pattern**: Parent spawns child crash process, recovers, validates all data intact
-
+    //! Verify that a durable FORMAT 11 compaction survives process death
+    //! between publication and garbage collection.
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -5004,20 +5066,14 @@ mod chaos_intent_log {
         // Act: Spawn child that performs WAL writes, flush, compaction, then crashes
         run_child_crash_after_manifest_persist(db_path);
 
-        // Stale the leader file to allow reopen
-        expire_crashed_process_lease(db_path);
-
-        // Assert: All data recoverable after crash + reopen
+        // Assert
         {
             let engine = open_local_engine(db_path);
             let default_cf = default_cf(&engine);
 
             // Read what was committed before crash
             let committed = read_committed_records(db_path);
-            assert!(
-                !committed.is_empty(),
-                "should have committed records before crash"
-            );
+            assert_eq!(committed.len(), 500);
 
             // Verify all committed data is present after recovery
             for record in &committed {
@@ -5025,8 +5081,9 @@ mod chaos_intent_log {
                     .begin_tx(default_cf.id(), TransactionMode::ReadOnly)
                     .expect("begin query tx");
                 let result = query_tx.get(&record.key).expect("query should succeed");
-                assert!(
-                    result.is_some(),
+                assert_eq!(
+                    result.as_deref(),
+                    Some(record.value.as_slice()),
                     "key {:?} should be recoverable after WAL + compaction crash",
                     String::from_utf8_lossy(&record.key)
                 );
@@ -5158,36 +5215,6 @@ mod chaos_intent_log {
     // RECOVERY HELPERS (matching chaos_compaction.rs patterns)
     // ============================================================================
 
-    fn expire_crashed_process_lease(db_path: &Path) {
-        let leader_path = db_path.join(".midge_leader");
-        if !leader_path.exists() {
-            return;
-        }
-
-        let mut content = fs::read_to_string(&leader_path).expect("read leader record");
-        if content.contains("acquired_at: ") {
-            content = content
-                .lines()
-                // Drop the checksum line rather than recompute it: a record
-                // with no checksum field is valid-but-unchecked (backward
-                // compatibility with pre-checksum records), so this keeps the
-                // rewritten timestamp from being rejected as corrupt.
-                .filter(|line| !line.starts_with("checksum: "))
-                .map(|line| {
-                    if line.starts_with("acquired_at: ") {
-                        "acquired_at: 1970-01-01T00:00:00Z".to_string()
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            content.push('\n');
-            fs::write(&leader_path, content).expect("rewrite leader record as stale");
-        }
-        crash::clear_crashed_process_acquisition_lock(db_path);
-    }
-
     fn read_committed_records(db_path: &Path) -> Vec<CommitRecord> {
         let committed_log = db_path.join("commits.ndjson");
         if !committed_log.exists() {
@@ -5203,8 +5230,11 @@ mod chaos_intent_log {
     }
 
     fn open_local_engine(db_path: &Path) -> Engine {
+        let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+        clock.advance(std::time::Duration::from_mins(5));
         Engine::open(
             OpenOptions::local(db_path)
+                .lease_clock_for_testing(std::sync::Arc::new(clock))
                 .background_compaction(false)
                 .build()
                 .expect("build options"),
@@ -5220,28 +5250,14 @@ mod chaos_intent_log {
 }
 
 mod chaos_compaction {
-    //! Crash Testing: Compaction Durability Under Faults
-    //!
-    //! Tests crash recovery for the compaction lifecycle:
-    //! - Crash after compaction update but before manifest persistence
-    //! - Crash after manifest persistence but before SST garbage collection
-    //!
-    //! These tests validate that the compaction sequence maintains invariants:
-    //! 1. All data remains recoverable after each crash point
-    //! 2. Manifest updates are atomic (either fully applied or rolled back)
-    //! 3. Input SSTs are only deleted after manifest is safely persisted
-    //!
-    //! **Storage Modes**: Local only (requires filesystem verification)
-    //!
-    //! Naming convention:
-    //! should_<behavior>_`when_crashing`_<`at_point`>
+    //! Crash before preparation, after preparation and after atomic commit.
+    //! The selected catalog and actual files must agree at each boundary.
 
     use std::collections::BTreeSet;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::thread;
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -5250,6 +5266,7 @@ mod chaos_compaction {
     use tempfile::TempDir;
 
     use crate::common::crash;
+    use cntryl_midge_durability::selection::{local, Catalog};
 
     const CHILD_TEST_NAME: &str =
         "chaos_compaction::should_crash_in_child_when_compaction_crash_scenario_requested";
@@ -5267,8 +5284,8 @@ mod chaos_compaction {
     // COMPACTION CRASH SCENARIOS
     // ============================================================================
 
-    /// Crash BEFORE manifest persist: manifest update in memory, but not durable.
-    /// Recovery should restore compaction state from WAL, not manifest.
+    /// Recovery rolls the exact prepared replacement forward. Until then,
+    /// every original input must remain live and physically present.
     #[test]
     fn should_retain_input_ssts_given_compaction_failure_before_manifest_publish() {
         // Arrange: Create engine and write enough data to trigger compaction
@@ -5290,22 +5307,33 @@ mod chaos_compaction {
             "every authoritative input must survive the pre-publication crash: inputs={input_names:?}, disk={disk_before_reopen:?}"
         );
 
+        let prepared = selected_catalog(db_path);
+        assert_eq!(prepared.pending_count(), 1);
+        assert_eq!(
+            prepared
+                .tables()
+                .map(|(_, table)| table.id().name())
+                .collect::<BTreeSet<_>>(),
+            input_names
+        );
+        let replacements: BTreeSet<_> = disk_before_reopen
+            .difference(&input_names)
+            .cloned()
+            .collect();
+        assert!(
+            !replacements.is_empty(),
+            "missing durable compaction outputs"
+        );
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
-        let recovered_layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("storage layout after pre-publication recovery");
-        let manifest_names = manifest_sst_names(&recovered_layout);
-        assert_eq!(
-            manifest_names, input_names,
-            "rollback must leave the original inputs as the complete manifest authority"
-        );
-        assert_eq!(
-            sst_names_on_disk(db_path),
-            manifest_names,
-            "startup must remove the unowned compaction output without deleting inputs"
-        );
+        let layout = engine.metrics().get_storage_layout().unwrap();
+        assert_eq!(manifest_sst_names(&layout), replacements);
+        assert_eq!(selected_catalog(db_path).pending_count(), 0);
+        let files = sst_names_on_disk(db_path);
+        assert!(replacements.is_subset(&files));
+        for name in files.difference(&replacements) {
+            assert!(input_names.contains(name) && layout.obsolete_files.contains(name));
+        }
 
         for record in &committed {
             let tx = engine
@@ -5327,7 +5355,7 @@ mod chaos_compaction {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
 
-        // Act: Write data and flush to create L0 files, then crash during compaction â†’ manifest
+        // Act: abort after output creation, before any publication request.
         let committed = run_child_crash_at_compaction_before_persist(db_path);
 
         // Assert
@@ -5339,7 +5367,13 @@ mod chaos_compaction {
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
 
-        // All committed data must be recoverable through WAL
+        let inputs = read_compaction_input_names(db_path);
+        assert_eq!(selected_catalog(db_path).pending_count(), 0);
+        assert_eq!(
+            manifest_sst_names(&engine.metrics().get_storage_layout().unwrap()),
+            inputs
+        );
+        assert!(inputs.is_subset(&sst_names_on_disk(db_path)));
         for record in &committed {
             let tx = engine
                 .begin_tx(default_cf.id(), TransactionMode::ReadOnly)
@@ -5348,7 +5382,7 @@ mod chaos_compaction {
             assert_eq!(
                 actual,
                 Some(Bytes::copy_from_slice(&record.value)),
-                "key {:?} must be recoverable from WAL after crash before manifest persist",
+                "key {:?} must be recoverable from the original selected inputs",
                 String::from_utf8_lossy(&record.key)
             );
         }
@@ -5378,6 +5412,8 @@ mod chaos_compaction {
             "GC failure must retain every obsolete input at the crash boundary: inputs={input_names:?}, disk={disk_before_reopen:?}"
         );
 
+        let committed_cut = selected_catalog(db_path);
+        assert_eq!(committed_cut.pending_count(), 0);
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
         let recovered_layout = engine
@@ -5385,6 +5421,13 @@ mod chaos_compaction {
             .get_storage_layout()
             .expect("storage layout after post-publication recovery");
         let manifest_names = manifest_sst_names(&recovered_layout);
+        assert_eq!(
+            committed_cut
+                .tables()
+                .map(|(_, table)| table.id().name())
+                .collect::<BTreeSet<_>>(),
+            manifest_names
+        );
         let disk_after_reopen = sst_names_on_disk(db_path);
         let compacted_inputs = input_names
             .difference(&manifest_names)
@@ -5466,182 +5509,69 @@ mod chaos_compaction {
         let db_path = PathBuf::from(std::env::var_os(ENV_DB_PATH).expect("db path env"));
 
         // Act
-        match scenario.to_string_lossy().as_ref() {
-            "crash_before_manifest_publish" => {
-                child_create_data_and_compact_with_crash_before_publish(&db_path);
-            }
-            "crash_before_manifest_persist" => {
-                child_create_data_and_compact_with_crash_before_persist(&db_path);
-            }
-            "crash_before_sst_gc" => child_create_data_and_compact_with_crash_before_gc(&db_path),
-            other => panic!("unknown compaction crash scenario: {other}"),
-        }
-
-        // Assert - should not reach here
-        panic!("child scenario returned without abort");
-    }
-
-    fn child_create_data_and_compact_with_crash_before_persist(db_path: &Path) {
-        // Configure failpoint to crash after compaction update but before manifest persist
-        crash::configure_abort_failpoint(
-            "slice6::after_compaction_update_before_manifest_persist",
-            "crash_before_manifest_persist",
-        );
-
-        // Write data and trigger compaction
-        let engine = open_local_engine(db_path);
-        let default_cf = default_cf(&engine);
-
-        // Write multiple batches to create L0 files
-        for batch in 0..5 {
+        let scenario = scenario.to_string_lossy();
+        crash::configure_abort_failpoint(crash_trigger(&scenario), &scenario);
+        let engine = open_local_engine(&db_path);
+        let family = default_cf(&engine);
+        let mut log = fs::File::create(db_path.join("commits.ndjson")).expect("commit log");
+        let batches = if scenario == "crash_before_manifest_persist" {
+            5
+        } else {
+            4
+        };
+        for batch in 0..batches {
             let mut tx = engine
-                .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-                .expect("begin batch tx");
+                .begin_tx(family.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            let mut rows = Vec::new();
             for i in 0..100 {
-                let key = format!("compaction_key_batch{batch:02}_{i:04}");
-                tx.put(key.as_bytes().to_vec(), b"compaction_value".to_vec(), None)
-                    .expect("put");
-                // Record this commit
-                let committed_log = db_path.join("commits.ndjson");
-                let record = CommitRecord {
-                    key: key.as_bytes().to_vec(),
-                    value: b"compaction_value".to_vec(),
-                };
-                let json = serde_json::to_string(&record).expect("serialize record");
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&committed_log)
-                    .expect("open commits log")
-                    .write_all(format!("{json}\n").as_bytes())
-                    .expect("write commit record");
+                let key = format!("compaction_key_batch{batch:02}_{i:04}").into_bytes();
+                let value = b"compaction_value".to_vec();
+                tx.put(key.clone(), value.clone(), None).unwrap();
+                rows.push(CommitRecord { key, value });
             }
-            tx.commit(WriteOptions::buffered()).expect("commit batch");
-            engine.flush_cf(&default_cf).expect("flush batch");
-        }
-
-        // Trigger compaction - will crash at slice6::after_compaction_update_before_manifest_persist
-        engine.compact_all().expect("compact_all");
-
-        // Should have panicked and aborted before reaching here
-        panic!("expected crash at manifest persist failpoint");
-    }
-
-    fn child_create_data_and_compact_with_crash_before_publish(db_path: &Path) {
-        crash::configure_abort_failpoint(
-            "slice7::after_compaction_output_durable_before_manifest_publish",
-            "crash_before_manifest_publish",
-        );
-
-        let engine = open_local_engine(db_path);
-        let default_cf = default_cf(&engine);
-
-        for batch in 0..4 {
-            let mut tx = engine
-                .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-                .expect("begin batch tx");
-            for i in 0..100 {
-                let key = format!("compaction_prepublish_key_batch{batch:02}_{i:04}");
-                tx.put(key.as_bytes().to_vec(), b"compaction_value".to_vec(), None)
-                    .expect("put");
-                let committed_log = db_path.join("commits.ndjson");
-                let record = CommitRecord {
-                    key: key.as_bytes().to_vec(),
-                    value: b"compaction_value".to_vec(),
-                };
-                let json = serde_json::to_string(&record).expect("serialize record");
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&committed_log)
-                    .expect("open commits log")
-                    .write_all(format!("{json}\n").as_bytes())
-                    .expect("write commit record");
-            }
-            tx.commit(WriteOptions::buffered()).expect("commit batch");
-            engine.flush_cf(&default_cf).expect("flush batch");
-        }
-
-        write_compaction_input_names(&engine, db_path);
-
-        engine.compact_all().expect("compact_all");
-
-        panic!("expected crash at manifest publish failpoint");
-    }
-
-    fn child_create_data_and_compact_with_crash_before_gc(db_path: &Path) {
-        // Configure failpoint to crash after manifest persist but before GC deletion
-        crash::configure_abort_failpoint(
-            "slice6::after_manifest_persist_before_sst_gc",
-            "crash_before_sst_gc",
-        );
-
-        // Write data and trigger compaction
-        let engine = open_local_engine(db_path);
-        let default_cf = default_cf(&engine);
-
-        // Write multiple batches to create L0 files
-        for batch in 0..4 {
-            let mut tx = engine
-                .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-                .expect("begin batch tx");
-            for i in 0..100 {
-                let key = format!("compaction_key_batch{batch:02}_{i:04}");
-                tx.put(key.as_bytes().to_vec(), b"compaction_value".to_vec(), None)
-                    .expect("put");
-                // Record this commit
-                let committed_log = db_path.join("commits.ndjson");
-                let record = CommitRecord {
-                    key: key.as_bytes().to_vec(),
-                    value: b"compaction_value".to_vec(),
-                };
-                let json = serde_json::to_string(&record).expect("serialize record");
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&committed_log)
-                    .expect("open commits log")
-                    .write_all(format!("{json}\n").as_bytes())
-                    .expect("write commit record");
-            }
+            // All runs overlap so the crash crosses a physical rewrite.
             tx.put(
                 b"compaction-overlap-anchor".to_vec(),
                 b"compaction_value".to_vec(),
                 None,
             )
-            .expect("put shared physical-compaction anchor");
-            tx.commit(WriteOptions::buffered()).expect("commit batch");
-            engine.flush_cf(&default_cf).expect("flush batch");
+            .unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
+            engine.flush_cf(&family).unwrap();
+            for row in rows {
+                writeln!(log, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+            }
         }
-
-        write_compaction_input_names(&engine, db_path);
-
-        // Trigger compaction - will crash at slice6::after_manifest_persist_before_sst_gc
+        log.sync_all().unwrap();
+        write_compaction_input_names(&engine, &db_path, batches);
         engine.compact_all().expect("compact_all");
 
-        // Should have panicked and aborted before reaching here
-        panic!("expected crash at GC deletion failpoint");
+        // Assert
+        panic!("child scenario returned without abort");
     }
 
-    // ============================================================================
-    // HELPER FUNCTIONS
-    // ============================================================================
+    fn selected_catalog(db_path: &Path) -> Catalog {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(db_path).unwrap();
+        let root = local::salvage_wal(&fs, |_| {
+            panic!("flushed inputs must be the only recovery source")
+        })
+        .unwrap();
+        Catalog::read(&fs, &root).unwrap()
+    }
 
     fn run_child_crash_at_compaction_before_persist(db_path: &Path) -> Vec<CommitRecord> {
         run_child_expect_abort("crash_before_manifest_persist", db_path);
-        expire_crashed_process_lease(db_path);
         read_committed_records(db_path)
     }
 
     fn run_child_crash_at_output_durable_before_publish(db_path: &Path) -> Vec<CommitRecord> {
         run_child_expect_abort("crash_before_manifest_publish", db_path);
-        expire_crashed_process_lease(db_path);
         read_committed_records(db_path)
     }
 
     fn run_child_crash_at_manifest_persist_before_gc(db_path: &Path) -> Vec<CommitRecord> {
         run_child_expect_abort("crash_before_sst_gc", db_path);
-        expire_crashed_process_lease(db_path);
         read_committed_records(db_path)
     }
 
@@ -5672,37 +5602,6 @@ mod chaos_compaction {
         }
     }
 
-    fn expire_crashed_process_lease(db_path: &Path) {
-        thread::sleep(Duration::from_millis(100)); // Let filesystem settle
-        let leader_path = db_path.join(".midge_leader");
-        if !leader_path.exists() {
-            return;
-        }
-
-        let mut content = fs::read_to_string(&leader_path).expect("read leader record");
-        if content.contains("acquired_at: ") {
-            content = content
-                .lines()
-                // Drop the checksum line rather than recompute it: a record
-                // with no checksum field is valid-but-unchecked (backward
-                // compatibility with pre-checksum records), so this keeps the
-                // rewritten timestamp from being rejected as corrupt.
-                .filter(|line| !line.starts_with("checksum: "))
-                .map(|line| {
-                    if line.starts_with("acquired_at: ") {
-                        "acquired_at: 1970-01-01T00:00:00Z".to_string()
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            content.push('\n');
-            fs::write(&leader_path, content).expect("rewrite leader record as stale");
-        }
-        crash::clear_crashed_process_acquisition_lock(db_path);
-    }
-
     fn read_committed_records(db_path: &Path) -> Vec<CommitRecord> {
         let committed_log = db_path.join("commits.ndjson");
         if !committed_log.exists() {
@@ -5717,7 +5616,7 @@ mod chaos_compaction {
             .collect()
     }
 
-    fn write_compaction_input_names(engine: &Engine, db_path: &Path) {
+    fn write_compaction_input_names(engine: &Engine, db_path: &Path, batches: usize) {
         let layout = engine
             .metrics()
             .get_storage_layout()
@@ -5725,8 +5624,8 @@ mod chaos_compaction {
         let names = manifest_sst_names(&layout);
         assert_eq!(
             names.len(),
-            4,
-            "fixture must expose exactly the four L0 files selected by compaction"
+            batches,
+            "fixture must expose exactly the flushed L0 files"
         );
         assert!(
             layout
@@ -5759,7 +5658,7 @@ mod chaos_compaction {
     }
 
     fn sst_names_on_disk(db_path: &Path) -> BTreeSet<String> {
-        fs::read_dir(db_path.join("sst"))
+        fs::read_dir(db_path)
             .expect("read SST directory")
             .map(|entry| entry.expect("read SST directory entry"))
             .filter(|entry| {
@@ -5778,8 +5677,14 @@ mod chaos_compaction {
     }
 
     fn open_local_engine(db_path: &Path) -> Engine {
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        if db_path.join("ROOT").is_file() {
+            clock.advance(Duration::from_mins(5));
+        }
         Engine::open(
             OpenOptions::local(db_path)
+                .goal(cntryl_midge::Goal::Economy)
+                .lease_clock_for_testing(std::sync::Arc::new(clock))
                 .background_compaction(false)
                 .build()
                 .expect("build options"),
@@ -6234,6 +6139,7 @@ mod background_flush_pipeline {
 }
 
 mod shutdown_orchestration {
+    use cntryl_midge::__internal::simulation::SimulatedClock;
     use cntryl_midge::{
         CloudWritePolicy, Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
@@ -6277,7 +6183,7 @@ mod shutdown_orchestration {
     }
 
     #[test]
-    fn should_release_primary_lease_given_shutdown_timeout_when_shutdown_completes() {
+    fn should_release_the_private_cache_when_a_timed_out_cloud_shutdown_completes() {
         // Arrange
         let _test_guard = SHUTDOWN_TEST_LOCK
             .lock()
@@ -6338,7 +6244,7 @@ mod shutdown_orchestration {
             .recv_timeout(Duration::from_secs(30))
             .expect("runtime cloud drain reached its deadline");
         let cleanup_while_upload_blocked = engine.shutdown(Duration::from_millis(500));
-        let competing = Engine::open(cloud_options(&db_path, Arc::clone(&lease_loss_calls)));
+        let competing = Engine::open(reopen_options(&db_path, Arc::clone(&lease_loss_calls)));
 
         // Assert
         assert!(matches!(first_shutdown, Err(MidgeError::Timeout(_))));
@@ -6371,18 +6277,14 @@ mod shutdown_orchestration {
         // Assert: every later caller observes the runtime's terminal error rather
         // than a synthetic cleanup success.
         let terminal_message = match terminal_shutdown {
-            Err(MidgeError::Timeout(message)) => message,
+            Err(MidgeError::OutcomeUnknown(message)) => message,
             other => panic!("expected terminal cloud-drain error, got {other:?}"),
         };
-        assert!(terminal_message.contains("cloud uploads"));
+        assert!(terminal_message.contains("private WAL drain"));
         assert!(matches!(
             replayed_shutdown,
-            Err(MidgeError::Timeout(message)) if message == terminal_message
+            Err(MidgeError::OutcomeUnknown(message)) if message == terminal_message
         ));
-        assert!(
-            !db_path.join(".midge_leader.lock").exists(),
-            "completed shutdown cleanup must remove the acquisition lock"
-        );
         fail::remove(BLOCKED_UPLOAD_FAILPOINT);
         fail::remove(CLOUD_DRAIN_TIMEOUT_FAILPOINT);
         scenario.teardown();
@@ -6475,7 +6377,7 @@ mod shutdown_orchestration {
         ));
         let blocked_until = Instant::now() + Duration::from_millis(500);
         loop {
-            let competing = Engine::open(cloud_options(&db_path, Arc::clone(&lease_loss_calls)));
+            let competing = Engine::open(reopen_options(&db_path, Arc::clone(&lease_loss_calls)));
             assert!(
                 matches!(competing, Err(MidgeError::LeaseHeld(_))),
                 "drop reaper released the lease before WAL upload exit: {:?}",
@@ -6524,22 +6426,34 @@ mod shutdown_orchestration {
         db_path: &Path,
         lease_loss_calls: Arc<AtomicUsize>,
     ) -> cntryl_midge::OpenOptions {
-        cloud_options_with_drain_timeout(db_path, lease_loss_calls, Duration::from_millis(100))
+        cloud_options_with_drain_timeout(
+            db_path,
+            lease_loss_calls,
+            Duration::from_millis(100),
+            SimulatedClock::new(),
+        )
     }
 
     fn reopen_options(
         db_path: &Path,
         lease_loss_calls: Arc<AtomicUsize>,
     ) -> cntryl_midge::OpenOptions {
-        cloud_options_with_drain_timeout(db_path, lease_loss_calls, Duration::from_secs(5))
+        // The previous owner's final publication has an unknown outcome.
+        // A standby past the grant's expiry must still respect the private
+        // cache lock until the last accepted worker actually exits.
+        let clock = SimulatedClock::new();
+        clock.advance(Duration::from_mins(5));
+        cloud_options_with_drain_timeout(db_path, lease_loss_calls, Duration::from_secs(5), clock)
     }
 
     fn cloud_options_with_drain_timeout(
         db_path: &Path,
         lease_loss_calls: Arc<AtomicUsize>,
         shutdown_cloud_drain_timeout: Duration,
+        clock: SimulatedClock,
     ) -> cntryl_midge::OpenOptions {
         OpenOptions::cloud_simulated(db_path, "shutdown-bucket", "shutdown/")
+            .lease_clock_for_testing(Arc::new(clock))
             .drop_transaction_wait_timeout(Duration::from_millis(20))
             .background_compaction(false)
             .cloud_write_policy(CloudWritePolicy {
@@ -6557,23 +6471,12 @@ mod shutdown_orchestration {
             .expect("build cloud shutdown options")
     }
 
-    fn local_wal_files(db_path: &Path) -> BTreeSet<String> {
-        let wal_dir = db_path.join("wal");
-        let entries = match std::fs::read_dir(&wal_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(error) => panic!("list WAL directory: {error}"),
-        };
-        entries
-            .map(|entry| entry.expect("read WAL directory entry"))
-            .filter_map(|entry| {
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-                    Err(error) => panic!("read WAL metadata: {error}"),
-                };
-                (metadata.is_file() && metadata.len() > 0)
-                    .then(|| entry.file_name().to_string_lossy().into_owned())
+    fn local_wal_files(db_path: &Path) -> BTreeSet<(std::path::PathBuf, Vec<u8>)> {
+        crate::common::sealed_wal_segment_files(db_path)
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).expect("read the sealed private WAL");
+                (path, bytes)
             })
             .collect()
     }
@@ -6638,6 +6541,8 @@ mod compaction_snapshot_publication {
                 )
                 .expect("put compaction seed");
             }
+            tx.put(b"snapshot-overlap".to_vec(), b"anchor".to_vec(), None)
+                .expect("force a physical rewrite of the overlapping inputs");
             tx.commit(WriteOptions::buffered()).expect("commit batch");
             engine.flush_cf(&cf).expect("flush L0 generation");
         }
@@ -7293,7 +7198,7 @@ mod transaction_crash_boundaries {
     fn child_abort_after_rotation_writer_reopen_failure(db_path: &Path) {
         child_abort_after_rotation_transition_failure(
             db_path,
-            "midge::wal::inject_fail_after_ledger_rotate_before_writer_create",
+            "midge::wal::before_replacement_writer",
             "after_rotation_writer_reopen_failure",
         );
     }
@@ -7301,7 +7206,7 @@ mod transaction_crash_boundaries {
     fn child_abort_after_rotation_writer_install_before_commit(db_path: &Path) {
         child_abort_after_rotation_transition_failure(
             db_path,
-            "midge::wal::inject_fail_after_writer_create_before_commit",
+            "midge::wal::after_replacement_writer",
             "after_rotation_writer_install_before_commit",
         );
     }
@@ -7322,9 +7227,12 @@ mod transaction_crash_boundaries {
         let scenario = fail::FailScenario::setup();
         fail::cfg(failpoint, "return").expect("configure replacement writer transition failure");
 
-        engine
-            .flush_cf(&default_cf)
-            .expect("SST flush should complete before background WAL rotation fails");
+        // The selected WAL is sealed before the frozen table can publish.
+        let result = engine.flush_cf(&default_cf);
+        assert!(
+            matches!(result, Err(cntryl_midge::MidgeError::RecoveryFailed(_))),
+            "{result:?}"
+        );
         assert_eq!(
             engine
                 .metrics()
@@ -7754,6 +7662,8 @@ mod cloud_crash_recovery {
                 child_cloud_orphan_sweep_before_delete(&db_path);
             }
             #[cfg(feature = "failpoints")]
+            name @ ("flush_scratch" | "compaction_scratch") => child_cloud_scratch(&db_path, name),
+            #[cfg(feature = "failpoints")]
             "cloud_metadata_retention_before_delete" => {
                 child_cloud_metadata_retention_before_delete(&db_path);
             }
@@ -8016,6 +7926,52 @@ mod cloud_crash_recovery {
         for index in 0..17 {
             let key = format!("cloud-buffered-crash-key-{index:04}");
             assert_value_visible(&reopened, key.as_bytes(), b"cloud-buffered-crash-value");
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_charge_abandoned_table_scratch_when_cloud_publication_crashes() {
+        for scenario in ["flush_scratch", "compaction_scratch"] {
+            // Arrange
+            let directory = TempDir::new().unwrap();
+            let root = directory.path();
+            run_child_expect_abort(scenario, root);
+            let cache = root.join("cache");
+            let abandoned = std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+                })
+                .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                .collect::<Vec<_>>();
+            assert!(!abandoned.is_empty(), "no output at {scenario}");
+            let expected: u64 = abandoned.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+            assert!(expected > 0);
+
+            // Act
+            let engine = reopen_cloud_engine(root, None);
+            let storage = engine
+                .metrics()
+                .get_runtime_metrics()
+                .unwrap()
+                .local_storage
+                .unwrap();
+
+            // Assert: charge the exact retained bytes, never spend them as
+            // headroom or confuse an unselected output with a live table.
+            assert_eq!(storage.usage.startup_residue_bytes, expected, "{scenario}");
+            assert!(storage.total_committed_bytes >= expected + storage.usage.wal_bytes);
+            assert_eq!(
+                storage.free_bytes + storage.total_committed_bytes,
+                storage.max_local_bytes
+            );
+            for (path, bytes) in abandoned {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+            assert_value_visible(&engine, b"private-scratch", &[3; 4096]);
         }
     }
 
@@ -8284,6 +8240,32 @@ mod cloud_crash_recovery {
         record_acknowledged_sequence(db_path, through);
 
         abort_after_marking_ready(db_path, "cloud_async_active_after_ack");
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn child_cloud_scratch(db_path: &Path, scenario: &str) {
+        let engine = open_cloud_engine(db_path, None);
+        let cf = default_cf(&engine);
+        if scenario == "compaction_scratch" {
+            for value in 0..3 {
+                commit_value(
+                    &engine,
+                    b"private-scratch",
+                    &[value; 4096],
+                    WriteOptions::cloud_strict(),
+                );
+                engine.flush_cf(&cf).unwrap();
+            }
+        }
+        commit_value(
+            &engine,
+            b"private-scratch",
+            &[3; 4096],
+            WriteOptions::cloud_strict(),
+        );
+        crash::configure_abort_failpoint(cloud_crash_trigger(scenario), scenario);
+        engine.flush_cf(&cf).unwrap();
+        engine.compact_all().unwrap();
     }
 
     #[cfg(feature = "failpoints")]
@@ -8742,6 +8724,8 @@ mod cloud_crash_recovery {
                 "manual::buffered_eventual_flush_after_publish"
             }
             "cloud_orphan_sweep_before_delete" => "midge::cloud::before_retired_table_delete",
+            "flush_scratch" => "midge::flush_worker::after_sst_finalization",
+            "compaction_scratch" => "midge::compaction::after_remote_partition_verified",
             "cloud_metadata_retention_before_delete" => {
                 "midge::cloud::before_metadata_retention_delete"
             }
@@ -9183,6 +9167,276 @@ mod cloud_remote_sst_compaction_recovery {
     }
 
     #[test]
+    fn should_preserve_replaced_private_output_when_the_next_partition_needs_space() {
+        // Arrange
+        let _guard = FAILPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "changed-private-partition")
+            .background_compaction(false)
+            .target_sst_size_for_testing(64)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.create_column_family("data").unwrap();
+        for index in 0..4_u8 {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(vec![index], vec![index; 512], None).unwrap();
+            tx.put(b"shared".to_vec(), vec![index], None).unwrap();
+            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            engine.flush_cf(&cf).unwrap();
+        }
+        let remote = root.join("cloud_store/sst");
+        let inputs = sst_names(&remote);
+        assert_eq!(inputs.len(), 4);
+        let selected = crate::common::selected_cloud_root(root);
+        let cache = root.join("cache");
+        assert_eq!(sst_names(&cache), BTreeSet::new());
+        let (sender, observed) = std::sync::mpsc::channel();
+        let boundary = "midge::compaction::after_private_output_verified";
+        let replaced = std::sync::atomic::AtomicBool::new(false);
+        fail::cfg_callback(boundary, move || {
+            if replaced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let files = sst_names(&cache);
+            assert_eq!(files.len(), 1);
+            let first = cache.join(files.first().unwrap());
+            let other = cache.join("foreign");
+            std::fs::write(&other, b"unrelated").unwrap();
+            std::fs::rename(other, &first).unwrap();
+            sender.send(first).unwrap();
+        })
+        .unwrap();
+
+        // Act
+        let result = engine.compact_all();
+        fail::remove(boundary);
+        scenario.teardown();
+        let changed = observed
+            .try_recv()
+            .expect("replaced the first private partition");
+
+        // Assert
+        result.expect_err("the next partition must reject the changed scratch file");
+        assert_eq!(
+            std::fs::read(&changed).expect("preserve foreign output"),
+            b"unrelated"
+        );
+        assert_eq!(crate::common::selected_cloud_root(root), selected);
+        assert_eq!(sst_names(&remote), inputs);
+        engine.shutdown(Duration::from_secs(30)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).expect("reopen with the same private cache");
+        assert_eq!(std::fs::read(&changed).unwrap(), b"unrelated");
+        assert_eq!(sst_names(&remote), inputs);
+        let cf = reopened.get_column_family("data").unwrap();
+        let tx = reopened
+            .begin_tx(cf.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        for index in 0..4_u8 {
+            assert_eq!(
+                tx.get(&[index]).unwrap().as_deref(),
+                Some([index; 512].as_slice())
+            );
+        }
+        assert_eq!(tx.get(b"shared").unwrap().as_deref(), Some([3].as_slice()));
+    }
+
+    #[test]
+    fn should_refuse_a_replaced_remote_generation_when_an_earlier_partition_was_evicted() {
+        // Arrange
+        let _guard = FAILPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "changed-partition")
+            .background_compaction(false)
+            .target_sst_size_for_testing(64)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.create_column_family("data").unwrap();
+        for index in 0..4_u8 {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(vec![index], vec![index; 512], None).unwrap();
+            tx.put(b"shared".to_vec(), vec![index], None).unwrap();
+            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            engine.flush_cf(&cf).unwrap();
+        }
+        let remote = root.join("cloud_store/sst");
+        let inputs = sst_names(&remote);
+        assert_eq!(inputs.len(), 4);
+        let before = inputs.clone();
+        let cache = root.join("cache");
+        let (sender, observed) = std::sync::mpsc::channel();
+        let boundary = "midge::compaction::after_private_output_verified";
+        let replaced = std::sync::atomic::AtomicBool::new(false);
+        fail::cfg_callback(boundary, move || {
+            let files = sst_names(&remote);
+            let Some(name) = files.difference(&before).next() else {
+                return;
+            };
+            if replaced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            assert!(!cache.join(name).exists());
+            let staged = remote.join(name);
+            let other = remote.join("changed");
+            let mut bytes = std::fs::read(&staged).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&other, &bytes).unwrap();
+            std::fs::rename(other, &staged).unwrap();
+            sender.send((staged, bytes)).unwrap();
+        })
+        .unwrap();
+
+        // Act
+        let result = engine.compact_all();
+        fail::remove(boundary);
+        scenario.teardown();
+        let (changed, bytes) = observed.try_recv().expect("evicted a verified partition");
+
+        // Assert
+        assert!(result.is_err(), "a stale generation must not be selected");
+        engine.shutdown(Duration::from_secs(30)).unwrap();
+        drop(engine);
+        assert_eq!(std::fs::read(&changed).unwrap(), bytes);
+        let mut remaining = sst_names(&root.join("cloud_store/sst"));
+        assert!(remaining.remove(changed.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(
+            remaining, inputs,
+            "reclaim only this job's other generations"
+        );
+        crate::cloud_wal_fixture::reset_dir(&root.join("cache"));
+        let reopened = Engine::open(options).unwrap();
+        let cf = reopened.get_column_family("data").unwrap();
+        let tx = reopened
+            .begin_tx(cf.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        for index in 0..4_u8 {
+            assert_eq!(
+                tx.get(&[index]).unwrap().as_deref(),
+                Some([index; 512].as_slice())
+            );
+        }
+        assert_eq!(tx.get(b"shared").unwrap().as_deref(), Some([3].as_slice()));
+    }
+
+    #[test]
+    fn should_preserve_replaced_private_scratch_when_cloud_compaction_is_rejected() {
+        assert_replaced_private_scratch(true);
+    }
+
+    #[test]
+    fn should_preserve_replaced_private_scratch_when_cloud_compaction_is_published() {
+        assert_replaced_private_scratch(false);
+    }
+
+    fn assert_replaced_private_scratch(reject: bool) {
+        // Arrange
+        let _guard = FAILPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-private-scratch")
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.create_column_family("data").unwrap();
+        for key in [b"first".as_slice(), b"second"] {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(key.to_vec(), b"preserved".to_vec(), None).unwrap();
+            tx.put(b"overlap".to_vec(), key.to_vec(), None).unwrap();
+            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            engine.flush_cf(&cf).unwrap();
+        }
+        let remote = root.join("cloud_store/sst");
+        let inputs = sst_names(&remote);
+        assert_eq!(inputs.len(), 2);
+        let cache = root.join("cache");
+        let selected = inputs.clone();
+        let (sender, observed) = std::sync::mpsc::channel();
+        let boundary = "midge::compaction::after_remote_partition_verified";
+        let refusal = "midge::compaction::before_control_submission";
+        fail::cfg_callback(boundary, move || {
+            let files = sst_names(&remote);
+            let name = files.difference(&selected).next().expect("uploaded output");
+            let scratch = cache.join(name);
+            let other = cache.join("foreign");
+            std::fs::write(&other, b"unrelated").unwrap();
+            std::fs::rename(other, &scratch).unwrap();
+            sender.send(scratch).unwrap();
+        })
+        .unwrap();
+        if reject {
+            fail::cfg(refusal, "return").unwrap();
+        }
+
+        // Act
+        let result = engine.compact_all();
+        fail::remove(boundary);
+        fail::remove(refusal);
+        scenario.teardown();
+        let scratch = observed
+            .try_recv()
+            .expect("replaced the verified local output");
+        if reject {
+            assert!(
+                matches!(result, Err(cntryl_midge::MidgeError::NoSpace(_))),
+                "{result:?}"
+            );
+        } else {
+            result.expect("the verified remote generation remains intact");
+        }
+        engine.shutdown(Duration::from_secs(30)).unwrap();
+        drop(engine);
+
+        // Assert
+        assert_eq!(
+            std::fs::read(&scratch).expect("preserve foreign bytes"),
+            b"unrelated"
+        );
+        let objects = sst_names(&root.join("cloud_store/sst"));
+        if reject {
+            assert_eq!(objects, inputs);
+        } else {
+            assert_eq!(objects.len(), 1);
+            assert!(objects.is_disjoint(&inputs));
+        }
+        crate::cloud_wal_fixture::reset_dir(&root.join("cache"));
+        let reopened = Engine::open(options).unwrap();
+        let cf = reopened.get_column_family("data").unwrap();
+        let tx = reopened
+            .begin_tx(cf.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        for key in [b"first".as_slice(), b"second"] {
+            assert_eq!(
+                tx.get(key).unwrap().as_deref(),
+                Some(b"preserved".as_slice())
+            );
+        }
+        assert_eq!(
+            tx.get(b"overlap").unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+    }
+
+    #[test]
     fn should_roll_back_proven_remote_compaction_orphan_when_local_output_is_corrupt() {
         // Arrange
         let _guard = FAILPOINT_TEST_LOCK
@@ -9232,8 +9486,8 @@ mod cloud_remote_sst_compaction_recovery {
             let mut bytes = std::fs::read(&path).expect("verified remote output");
             assert_eq!(std::fs::read(&local).expect("staged local output"), bytes);
             bytes[0] ^= 1;
-            std::fs::write(&local, bytes).expect("corrupt local scratch");
-            observed.send((path, local)).unwrap();
+            std::fs::write(&local, &bytes).expect("corrupt local scratch");
+            observed.send((path, local, bytes)).unwrap();
         })
         .expect("corrupt the local copy during rollback");
 
@@ -9241,9 +9495,9 @@ mod cloud_remote_sst_compaction_recovery {
         engine.compact_all().expect_err("publication must fail");
         fail::remove(failure);
         fail::remove(cleanup);
-        let (remote_output, local_output) = staged.try_recv().expect("rollback ran");
+        let (remote_output, local_output, changed) = staged.try_recv().expect("rollback ran");
         assert!(!remote_output.exists());
-        assert!(!local_output.exists());
+        assert_eq!(std::fs::read(&local_output).unwrap(), changed);
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
         drop(engine);
         let mut reopened = Engine::open(options).expect("strict rollback with intact inputs");
@@ -9251,7 +9505,7 @@ mod cloud_remote_sst_compaction_recovery {
         // Assert
         assert_eq!(sst_names(&remote_directory), inputs);
         assert!(!remote_output.exists());
-        assert!(!local_output.exists());
+        assert_eq!(std::fs::read(&local_output).unwrap(), changed);
         let cf = reopened.get_column_family("data").expect("recovered CF");
         let tx = reopened
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -9330,6 +9584,17 @@ mod cloud_remote_sst_compaction_recovery {
             "a failed job keeps every input and reclaims the partitions it uploaded"
         );
         assert!(sst_names(&directory.path().join("cache")).is_empty());
+        let usage = engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("staging metrics")
+            .local_storage
+            .expect("private budget")
+            .usage;
+        assert_eq!(
+            usage.compaction_staging_reserved_bytes, 0,
+            "a verified rollback must release its compaction reservation"
+        );
         engine
             .shutdown(Duration::from_secs(30))
             .expect("shutdown interrupted engine");
@@ -9430,6 +9695,11 @@ mod engine_gc_cloud {
         // Arm only the remote SST delete boundary. The compacted output upload
         // and manifest authority switch remain real simulated-cloud operations.
         let scenario = fail::FailScenario::setup();
+        let (attempt, attempts) = std::sync::mpsc::channel();
+        fail::cfg_callback("midge::cloud::before_retired_table_delete", move || {
+            attempt.send(()).expect("record attempted provider delete");
+        })
+        .unwrap();
         fail::cfg("midge::cloud::inject_fail_sst_delete", "return")
             .expect("configure cloud delete outage failpoint");
 
@@ -9466,6 +9736,7 @@ mod engine_gc_cloud {
         let after_objects = sst_object_names(&cloud_sst_dir);
         let retained: Vec<_> = before_objects.intersection(&after_objects).collect();
 
+        fail::remove("midge::cloud::before_retired_table_delete");
         fail::remove("midge::cloud::inject_fail_sst_delete");
         scenario.teardown();
 
@@ -9473,7 +9744,12 @@ mod engine_gc_cloud {
         // because their delete genuinely failed and was retained for retry,
         // not silently skipped or corrupted.
         assert!(
-            !retained.is_empty(),
+            attempts.try_recv().is_ok(),
+            "no retired object reached conditional deletion"
+        );
+        assert_eq!(
+            retained.len(),
+            before_objects.len(),
             "expected the orphaned cloud objects whose delete failed to remain \
              in cloud storage for retry, got {after_objects:?}"
         );
@@ -9643,19 +9919,19 @@ mod external_adopter_smoke {
 
         // Act
         let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("configure compaction publish failpoint");
+        fail::cfg("midge::selection::before_root_replace", "return")
+            .expect("configure compaction publish failpoint");
         engine
             .compact_all()
             .expect_err("compact_all must report the injected publication failure");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
+        fail::remove("midge::selection::before_root_replace");
         scenario.teardown();
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown before reopen");
+        let shutdown = engine.shutdown(Duration::from_secs(2));
+        assert!(
+            matches!(shutdown, Err(cntryl_midge::MidgeError::Fenced(_))),
+            "{shutdown:?}"
+        );
+        drop(engine);
 
         let reopened = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(db_path)

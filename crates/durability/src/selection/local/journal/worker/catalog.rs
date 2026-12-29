@@ -7,7 +7,7 @@ use super::{
 };
 use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
-use crate::selection::{local, Catalog, Identity, Root, MAX_ROOT_BYTES};
+use crate::selection::{local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES};
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_table::sst::v6::TAIL_BYTES;
@@ -166,6 +166,13 @@ pub(super) struct Publication {
 }
 
 pub(super) enum CatalogRequest {
+    Discard {
+        effect: PendingWriterEffect,
+        deadline: OperationDeadline,
+        candidate: Box<VerifiedTable>,
+        response: Sender<MidgeResult<()>>,
+        _charge: ResourceReservation,
+    },
     Read {
         effect: PendingWriterEffect,
         deadline: OperationDeadline,
@@ -180,6 +187,25 @@ pub(super) enum CatalogRequest {
 }
 
 impl CatalogHandle {
+    /// Discard the exact local output of a compute task rejected before publication.
+    ///
+    /// # Errors
+    /// Refuses changed files, selected or retired tables and stale writers.
+    pub fn discard_candidate(&self, output: &VerifiedTable, timeout: Duration) -> MidgeResult<()> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        let charge = self.memory.reserve(
+            size_of::<VerifiedTable>().saturating_add(output.remote_pin_bytes()),
+            "unsubmitted compaction proof",
+        )?;
+        self.submit(deadline, |effect, response| CatalogRequest::Discard {
+            effect,
+            deadline,
+            candidate: Box::new(output.clone()),
+            response,
+            _charge: charge,
+        })
+    }
+
     /// Attribute this task's prepared and settled table edits to its original
     /// owner and origin, even if the writer finishes after a caller timeout.
     #[must_use]
@@ -268,6 +294,37 @@ impl CatalogHandle {
 }
 
 impl Worker {
+    fn discard_candidate(
+        &self,
+        candidate: &VerifiedTable,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<()> {
+        let Log::Local(journal) = &self.log else {
+            return Err(invalid("discard requires a local journal"));
+        };
+        journal.ready()?;
+        let selector = &journal.selector;
+        let root = &selector.selected;
+        let fs = selector.fs.as_ref();
+        let mut result = Err(invalid("unconfirmed candidate ownership"));
+        selector
+            .lease
+            .with_writer_epoch(
+                &selector.lease.journal_holder(root.owner),
+                root.epoch,
+                remaining(deadline)?.min(DEFAULT_STORAGE_IO_TIMEOUT),
+                &mut || {
+                    if local::check_namespace(fs, selector.namespace).is_ok()
+                        && local::read(fs, root.database).is_ok_and(|current| current == *root)
+                    {
+                        result = journal.catalog.discard_candidate(fs, candidate);
+                    }
+                },
+            )
+            .map_err(|error| error.into_writer_effect_error("discard compaction candidate"))?;
+        result
+    }
+
     fn catalog_reply<T>(&self, response: &Sender<MidgeResult<T>>, result: MidgeResult<T>) -> bool {
         let failed = self.log.journal().selector.fenced
             || result.as_ref().is_err_and(|error| {
@@ -285,6 +342,16 @@ impl Worker {
 
     pub(super) fn catalog(&mut self, request: CatalogRequest) -> bool {
         match request {
+            CatalogRequest::Discard {
+                effect,
+                deadline,
+                candidate,
+                response,
+                _charge,
+            } => {
+                let result = with_effect(effect, || self.discard_candidate(&candidate, deadline));
+                self.catalog_reply(&response, result)
+            }
             CatalogRequest::Read {
                 effect,
                 deadline,

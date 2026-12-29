@@ -77,8 +77,7 @@ impl PendingCompactionPublication {
 
 impl CompactionCoordinator {
     /// Keep the pending publication and run `phase` again later. Returns false
-    /// when only a reopen can settle it: this process lost its authority, or
-    /// is shutting down.
+    /// when admission is impossible, authority is lost or shutdown has begun.
     pub(super) fn retry_failed_phase(
         event_loop: &mut EventLoop,
         phase: CompactionPublishPhase,
@@ -98,6 +97,9 @@ impl CompactionCoordinator {
         else {
             return false;
         };
+        if pending.capture_exceeds_capacity(error) {
+            return false;
+        }
         pending.expected_phase = phase;
         pending.capture_retry = None;
         // The caller is answered below. Its deadline must not end this work.

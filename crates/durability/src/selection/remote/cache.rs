@@ -88,18 +88,20 @@ impl Writer {
         &mut self,
         publication: Identity,
         deadline: &OperationDeadline,
+        retire_covered: bool,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let cache = self.cache.clone();
         let memory = self.store.edit_memory.clone();
-        let (value, families) = self.edit_catalog(publication, deadline, |catalog| {
-            let value = edit(catalog)?;
-            let families = cache
-                .as_ref()
-                .map(|_| catalog.cache_families(publication, &memory))
-                .transpose()?;
-            Ok((value, families))
-        })?;
+        let (value, families) =
+            self.publish_catalog(publication, deadline, retire_covered, |catalog| {
+                let value = edit(catalog)?;
+                let families = cache
+                    .as_ref()
+                    .map(|_| catalog.cache_families(publication, &memory))
+                    .transpose()?;
+                Ok((value, families))
+            })?;
         if let (Some(cache), Some(families)) = (cache, families) {
             cache.install_families(families);
         }

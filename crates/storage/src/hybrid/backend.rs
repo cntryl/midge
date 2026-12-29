@@ -66,7 +66,7 @@ mod proofs;
 mod publication;
 mod queues;
 mod reservations;
-pub use reservations::{FlushStaging, LocalStorageBudget};
+pub use reservations::{CompactionStaging, FlushStaging, LocalStorageBudget};
 mod upload_body;
 mod upload_intake;
 mod uploads;

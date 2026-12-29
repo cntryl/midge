@@ -33,6 +33,15 @@ impl Encoded {
 }
 
 impl Catalog {
+    pub(in crate::selection) fn live_table_named(
+        &self,
+        name: &str,
+    ) -> Option<&super::VerifiedTable> {
+        let key = crate::selection::table::TableId::lookup_key(name).ok()?;
+        let table = &self.live.tables.get(&key)?.table;
+        (table.id().name() == name).then_some(table)
+    }
+
     pub(in crate::selection) fn live_table(
         &self,
         id: crate::selection::table::TableId,

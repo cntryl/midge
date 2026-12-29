@@ -1,12 +1,10 @@
 //! Public flush barriers over a genuinely held cloud publication worker.
 
 use super::*;
-use crate::engine::startup::lease_selection::{
-    create_lease_with_validity_and_timeout_and_ttl, test_lease_root, CreatedLease,
-};
+use crate::engine::startup::lease_selection::CreatedLease;
 use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::{RuntimeConfig, RuntimeState};
-use cntryl_midge_durability::lease::LeaseHeartbeat;
+use cntryl_midge_durability::lease::{CloudLeaseConfig, CloudStorageLease, LeaseHeartbeat};
 use cntryl_midge_storage::{
     StorageBackend, StorageCallback, StorageEvent, StorageOutcome, StorageRequest,
 };
@@ -159,11 +157,16 @@ impl RetryFixture {
 
     fn with_timeouts(storage_io: Duration, runtime_response: Duration) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
-        let options = OpenOptions::cloud_simulated(directory.path(), "flush-retry", "db")
-            .background_compaction(false)
-            .storage_io_timeout(storage_io)
-            .runtime_response_timeout(runtime_response)
-            .build()?;
+        let config = CloudLeaseConfig {
+            bucket: "flush-retry".into(),
+            prefix: "db".into(),
+        };
+        let options =
+            OpenOptions::cloud_simulated(directory.path(), &config.bucket, &config.prefix)
+                .background_compaction(false)
+                .storage_io_timeout(storage_io)
+                .runtime_response_timeout(runtime_response)
+                .build()?;
         let gate = Arc::new(PublicationGate::default());
         let (storage, events) = fixture_storage(directory.path(), &gate, storage_io)?;
         let state = RuntimeState::try_new(
@@ -171,26 +174,36 @@ impl RetryFixture {
             false,
             cntryl_midge_durability::RecoveryPolicy::Strict,
         )?;
-        let created = create_lease_with_validity_and_timeout_and_ttl(
-            options.storage(),
-            &test_lease_root(options.storage()),
-            None,
-            options.lease_clock_skew_tolerance(),
-            options.storage_io_timeout(),
-            options.lease_ttl(),
-            &options.lease_clock(),
-        )?;
+        // This fixture injects heartbeat health and monotonic expiry separately.
+        let cloud = Arc::new(
+            cntryl_midge_storage::cloud::CloudStorage::from_object_store(
+                Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
+                    cntryl_midge_storage::simulated::simulated_cloud_root(directory.path()),
+                )?),
+                storage_io,
+            ),
+        );
+        let lease = Arc::new(
+            CloudStorageLease::new_provider_backed_with_clock_skew_tolerance_and_ttl(
+                config,
+                cloud.clone(),
+                options.lease_clock_skew_tolerance(),
+                options.lease_ttl(),
+                options.lease_clock(),
+            ),
+        );
+        let created = CreatedLease {
+            validity: Some(lease.lease_validity()),
+            lease,
+        };
         let guard = Arc::clone(&created.lease).try_acquire()?;
         let healthy = Arc::new(AtomicBool::new(true));
         install_write_authority(&storage, &created, &healthy)?;
         CloudPersistence::new(Arc::clone(&storage))
             .fence_cloud_wal_catalog(created.lease.epoch())?;
         let mut config = fixture_config(&options, &created, &healthy, &storage, events);
-        config.cloud_metadata_storage = Some(fixture_metadata_storage(
-            directory.path(),
-            &state,
-            &created,
-        )?);
+        initialize_fixture_metadata(&cloud, &state, &created)?;
+        config.cloud_metadata_storage = Some(cloud);
         config.sst_read_fs = Some(Arc::new(
             cntryl_midge_storage::remote_sst::RemoteSstFs::new(
                 Arc::new(
@@ -240,19 +253,11 @@ impl Drop for RetryFixture {
     }
 }
 
-fn fixture_metadata_storage(
-    directory: &std::path::Path,
+fn initialize_fixture_metadata(
+    cloud: &cntryl_midge_storage::cloud::CloudStorage,
     state: &RuntimeState,
     created: &CreatedLease,
-) -> MidgeResult<Arc<cntryl_midge_storage::cloud::CloudStorage>> {
-    let cloud = Arc::new(
-        cntryl_midge_storage::cloud::CloudStorage::from_object_store(
-            Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-                cntryl_midge_storage::simulated::simulated_cloud_root(directory),
-            )?),
-            WORKER_WAIT,
-        ),
-    );
+) -> MidgeResult<()> {
     cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(
         &state.fs,
         &state.manifest,
@@ -264,7 +269,7 @@ fn fixture_metadata_storage(
         .expect("simulated cloud lease has a shared leader store");
     crate::runtime::hybrid_persistence::mirror_control_metadata_within(
         crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
-            cloud: &cloud,
+            cloud,
             fs: state.fs.as_ref(),
             publication_lock: &crate::runtime::MetadataPublicationLock::default(),
             lock_wait_budget: WORKER_WAIT,
@@ -276,8 +281,7 @@ fn fixture_metadata_storage(
             },
         },
         |_| Ok(()),
-    )?;
-    Ok(cloud)
+    )
 }
 
 fn fixture_storage(

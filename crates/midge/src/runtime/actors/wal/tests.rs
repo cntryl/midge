@@ -3307,6 +3307,16 @@ fn should_exit_after_flushing_past_failed_strict_sync_in_child() {
         crate::WriteOptions::best_effort(),
     )
     .expect("best-effort put");
+    engine
+        .flush_cf(&family)
+        .expect("select earlier best-effort");
+    put_one(
+        &engine,
+        &family,
+        b"unselected",
+        crate::WriteOptions::best_effort(),
+    )
+    .expect("unflushed best-effort put");
     let mut tx = engine
         .begin_tx(family.id(), crate::TransactionMode::ReadWrite)
         .expect("strict transaction");
@@ -3322,6 +3332,7 @@ fn should_exit_after_flushing_past_failed_strict_sync_in_child() {
         "{commit:?}"
     );
 
+    let selected = std::fs::read(path.join("ROOT")).expect("selection after failed sync");
     let mut later = engine
         .begin_tx(family.id(), crate::TransactionMode::ReadWrite)
         .expect("later best-effort transaction");
@@ -3339,20 +3350,26 @@ fn should_exit_after_flushing_past_failed_strict_sync_in_child() {
     let _ = engine.shutdown(std::time::Duration::from_secs(30));
 
     // Assert
-    std::fs::write(
-        path.join("failed-sync-flushed"),
-        format!("{flushed:?}|{later_write:?}"),
-    )
-    .expect("flush marker");
+    assert!(
+        matches!(flushed, Err(MidgeError::RecoveryFailed(_))),
+        "{flushed:?}"
+    );
+    assert!(
+        matches!(later_write, Err(MidgeError::RecoveryFailed(_))),
+        "{later_write:?}"
+    );
+    assert_eq!(
+        std::fs::read(path.join("ROOT")).expect("fenced selection"),
+        selected
+    );
     std::process::exit(76);
 }
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_publish_best_effort_write_when_flushed_after_failed_strict_sync() {
-    // Arrange: a child process writes a best-effort key, has a strict
-    // spilled commit fail on its sync after the WAL append, flushes the
-    // family and shuts down.
+fn should_keep_only_selected_best_effort_writes_when_strict_sync_fails() {
+    // Arrange: the child flushes one best-effort row and leaves a second
+    // in memory before failing the sync of a strict spilled transaction.
     let directory = tempfile::tempdir().expect("database directory");
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
@@ -3370,20 +3387,13 @@ fn should_publish_best_effort_write_when_flushed_after_failed_strict_sync() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let flushed = std::fs::read_to_string(directory.path().join("failed-sync-flushed"))
-        .expect("flush marker");
 
     // Act
     let mut reopened =
         crate::Engine::open(partial_spill_options(directory.path())).expect("restart");
 
-    // Assert: none of the failed unit reached the memtable, so a flush past
-    // its commit drops it whole on replay; the best-effort write the flush
-    // published survives.
-    assert!(
-        flushed.starts_with("Ok(())|Err(RecoveryFailed(\"local WAL is poisoned:"),
-        "{flushed}"
-    );
+    // Assert: a poisoned journal cannot select an unflushed row or the
+    // appended strict suffix. Its earlier immutable publication survives.
     {
         let tx = reopened
             .begin_tx(0, crate::TransactionMode::ReadOnly)
@@ -3392,14 +3402,12 @@ fn should_publish_best_effort_write_when_flushed_after_failed_strict_sync() {
             tx.get(b"best-effort").expect("read best-effort").as_deref(),
             Some(b"after-partial-apply".as_slice())
         );
-        let present = FAILED_SYNC_KEYS
-            .iter()
-            .map(|key| tx.get(key).expect("read failed key").is_some())
-            .collect::<Vec<_>>();
-        assert!(
-            present.iter().all(|found| *found) || present.iter().all(|found| !found),
-            "{present:?}"
-        );
+        for key in FAILED_SYNC_KEYS
+            .into_iter()
+            .chain([b"unselected".as_slice(), b"after-failed-sync"])
+        {
+            assert_eq!(tx.get(key).expect("read rejected key"), None);
+        }
     }
     reopened
         .shutdown(std::time::Duration::from_secs(30))

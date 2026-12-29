@@ -107,27 +107,71 @@ fn wait_for_retirement(root: &std::path::Path, original: &Root, through: u64) ->
 }
 
 #[test]
+fn should_retire_owned_wal_when_only_its_dropped_family_needed_replay() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut writer = Engine::open(options(root)).unwrap();
+    let family = writer.create_column_family("discard").unwrap();
+    put(&writer, family.id(), b"published", b"discarded");
+    let selected = selected_cloud_root(root);
+    let files = wal_objects(root);
+    assert_eq!(files.len(), 1);
+    let through = writer
+        .metrics()
+        .get_durability_frontiers()
+        .wal_cloud_durable_seq;
+    assert!(through > 0 && selected.wal.is_some());
+
+    // Act
+    writer
+        .drop_column_family_discarding_unflushed(family.id())
+        .unwrap();
+    let dropped = selected_cloud_root(root);
+    writer.shutdown(Duration::from_secs(30)).unwrap();
+    drop(writer);
+
+    // Assert
+    assert!(dropped.wal.is_none(), "drop did not retire covered history");
+    assert!(dropped.retired > selected.retired);
+    assert!(dropped.anchor_sequence >= through);
+    assert!(files.keys().all(|path| !path.exists()));
+    clear_caches(root);
+    let mut reopened = Engine::open(options(root)).unwrap();
+    assert!(reopened.get_column_family("discard").is_none());
+    reopened.shutdown(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
 fn should_remove_exact_unpinned_remote_wal_when_the_writer_retires_its_own_history() {
     // Arrange, Act, Assert
-    assert_same_owner_reclamation(true);
+    assert_same_owner_reclamation(true, 1);
 }
 
 #[test]
 fn should_remove_exact_unpinned_remote_wal_when_shutdown_follows_retirement_immediately() {
     // Arrange, Act, Assert
-    assert_same_owner_reclamation(false);
+    assert_same_owner_reclamation(false, 1);
 }
 
-fn assert_same_owner_reclamation(wait_for_idle: bool) {
+#[test]
+fn should_reclaim_every_owned_wal_when_one_flush_retires_more_than_64_segments() {
+    // Arrange, Act, Assert
+    assert_same_owner_reclamation(false, 65);
+}
+
+fn assert_same_owner_reclamation(wait_for_idle: bool, segments: u32) {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let mut writer = Engine::open(options(root)).unwrap();
     let cf = writer.get_column_family("default").unwrap();
-    put(&writer, cf.id(), b"published", b"value");
+    for index in 0..segments {
+        put(&writer, cf.id(), &index.to_be_bytes(), b"value");
+    }
     let selected = selected_cloud_root(root);
     let files = wal_objects(root);
-    assert_eq!(files.len(), 1);
+    assert_eq!(files.len(), segments as usize);
     let through = writer
         .metrics()
         .get_durability_frontiers()
@@ -157,7 +201,9 @@ fn assert_same_owner_reclamation(wait_for_idle: bool) {
     );
     clear_caches(root);
     let mut reopened = Engine::open(options(root)).unwrap();
-    assert_value(&reopened, cf.id(), b"published", Some(b"value"));
+    for index in 0..segments {
+        assert_value(&reopened, cf.id(), &index.to_be_bytes(), Some(b"value"));
+    }
     reopened.shutdown(Duration::from_secs(30)).unwrap();
 }
 
@@ -182,7 +228,9 @@ fn should_reclaim_only_this_writers_tables_when_a_predecessor_may_still_have_rea
             .iter()
             .flat_map(|level| &level.files)
             .filter(|file| file.cf_id == cf.id());
-        let path = root.join("cloud_store/sst").join(&tables.next().unwrap().name);
+        let path = root
+            .join("cloud_store/sst")
+            .join(&tables.next().unwrap().name);
         assert!(tables.next().is_none());
         assert!(path.is_file());
         (cf.id(), path)
@@ -372,6 +420,67 @@ fn proof_root(store: &cntryl_midge::__internal::simulation::SimulatedObjectStore
         "deletion-proof/".into(),
         Duration::from_secs(20),
     )))
+}
+
+#[test]
+fn should_keep_cloud_generations_when_disjoint_tables_promote_before_cold_restart() {
+    use cntryl_midge::__internal::simulation::{
+        Operation, Schedule, SimulatedClock, SimulatedObjectStore,
+    };
+    use std::collections::BTreeSet;
+
+    // Arrange
+    let cache = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = Engine::open(current_proof_options(cache.path(), &store, &clock)).unwrap();
+    let family = engine.create_column_family("promote").unwrap();
+    let at_level = |engine: &Engine, number| -> BTreeSet<_> {
+        engine
+            .metrics()
+            .get_storage_layout()
+            .unwrap()
+            .levels
+            .into_iter()
+            .filter(|level| level.level == number)
+            .flat_map(|level| level.files)
+            .filter(|table| table.cf_id == family.id())
+            .map(|table| table.name)
+            .collect()
+    };
+    for key in [b"a", b"b", b"c"] {
+        put(&engine, family.id(), key, key);
+        engine.flush_cf(&family).unwrap();
+    }
+    let original = at_level(&engine, 0);
+    assert_eq!(original.len(), 3);
+    let start = store.trace().len();
+
+    // Act
+    engine.compact_all().unwrap();
+    let trace = store.trace();
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let fresh = tempfile::tempdir().unwrap();
+    let mut reopened = Engine::open(current_proof_options(fresh.path(), &store, &clock)).unwrap();
+
+    // Assert
+    assert_eq!(at_level(&reopened, 1), original);
+    assert!(at_level(&reopened, 0).is_empty());
+    let mut checked = BTreeSet::new();
+    for (request, _) in &trace[start..] {
+        if let Some(name) = request.key.strip_prefix("deletion-proof/sst/") {
+            if name != "NAMESPACE" {
+                assert_eq!(request.operation, Operation::Head, "{request:?}");
+                checked.insert(name.to_owned());
+            }
+        }
+    }
+    assert_eq!(checked, original);
+    for key in [b"a", b"b", b"c"] {
+        assert_value(&reopened, family.id(), key, Some(key));
+    }
+    reopened.shutdown(Duration::from_secs(30)).unwrap();
 }
 
 #[test]

@@ -63,6 +63,7 @@ pub(super) fn publish(
         })?;
         let task = CloudFlushTask {
             identity,
+            builds: state.flush_metrics.builds.clone(),
             handle: handle.clone().for_recovery(scope.cloned(), earlier),
             timeout: deadline.remaining(),
             memory: memory.clone(),
@@ -72,7 +73,7 @@ pub(super) fn publish(
                 family,
                 through: sequence,
                 memtable,
-                page_bytes: 32 * 1024,
+                page_bytes: crate::config::SST_BLOCK_SIZE,
                 compression: opts.compression_policy().clone(),
             },
         };

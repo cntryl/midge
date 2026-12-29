@@ -1,7 +1,5 @@
 //! Reclaim only manifest versions that can no longer become selected history.
 
-use super::format10_admission::{AdmissionPhase, AdmissionRecord, Format10AdmissionStore};
-use super::format10_writer::Format10Writer;
 use super::metadata_snapshot::CloudMetadataMirrorContext;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{CloudMetadataGeneration, CloudMetadataHead};
@@ -17,7 +15,6 @@ const RETAIN_ORDINALS: u64 = 3;
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const LIST_BUDGET: usize = 4;
 const CANDIDATE_BUDGET: usize = 8;
-const BLOCK_ATTEMPTS: usize = 3;
 
 /// Idle maintenance observes already selected history. It must not publish a
 /// new cut merely to reclaim old ones, or write-idle history never converges.
@@ -64,9 +61,7 @@ pub(crate) fn collect_selected_metadata_within(
         }
     };
     if let CloudMetadataHead::Committed(generation) = head {
-        // This turn does not exclude a running publication, so it must leave
-        // the slots of its own epoch alone.
-        collect_after_commit(context, &generation, &mut guard.retention, None);
+        collect_after_commit(context, &generation, &mut guard.retention);
     }
     Ok(())
 }
@@ -78,7 +73,6 @@ pub(crate) struct MetadataRetentionState {
     last_run: Option<Instant>,
     cursor: u64,
     continuation: Option<String>,
-    format_10_last_run: Option<Instant>,
     pub(crate) totals: RetentionCounters,
     pub(crate) interval: Duration,
 }
@@ -89,7 +83,6 @@ impl Default for MetadataRetentionState {
             last_run: None,
             cursor: 0,
             continuation: None,
-            format_10_last_run: None,
             totals: RetentionCounters::default(),
             interval: INTERVAL,
         }
@@ -123,17 +116,6 @@ impl MetadataRetentionState {
         }
         Some(cutoff)
     }
-
-    fn begin_format_10(&mut self) -> bool {
-        if self
-            .format_10_last_run
-            .is_some_and(|last| last.elapsed() < self.interval)
-        {
-            return false;
-        }
-        self.format_10_last_run = Some(Instant::now());
-        true
-    }
 }
 
 /// The caller holds the publication lock. Readers hold that same lock from
@@ -143,17 +125,8 @@ pub(super) fn collect_after_commit(
     context: &CloudMetadataMirrorContext<'_>,
     generation: &CloudMetadataGeneration,
     state: &mut MetadataRetentionState,
-    writer: Option<&Format10Writer>,
 ) {
     if context.publication_lock.pending_captures() != 0 {
-        return;
-    }
-    if generation.uses_format_10() {
-        if state.begin_format_10() {
-            if let Err(error) = reclaim_format10_stages(context, generation, writer) {
-                tracing::debug!(%error, "retaining unsettled FORMAT 10 stages");
-            }
-        }
         return;
     }
     if !super::metadata_chain::is_chain(generation) {
@@ -223,141 +196,6 @@ pub(super) fn collect_after_commit(
         retained = state.totals.retained,
         "cloud manifest retention counters"
     );
-}
-
-/// Release the slots of publications that can never be selected. The caller
-/// holds the local publication lock, which keeps captured provider reads and
-/// pointer selection clear of cleanup.
-///
-/// A slot is judged by who could still select it:
-/// - An earlier epoch cannot. This writer has claimed the pointer.
-/// - This epoch cannot either, if `writer` is held and has no unanswered switch
-///   for the slot. Without `writer`, its publication may still be running.
-pub(super) fn reclaim_format10_stages(
-    context: &CloudMetadataMirrorContext<'_>,
-    generation: &CloudMetadataGeneration,
-    writer: Option<&Format10Writer>,
-) -> MidgeResult<()> {
-    let admission = Format10AdmissionStore::new(context.cloud, context.deadline);
-    let protected = generation
-        .objects
-        .iter()
-        .map(|object| object.object_key.as_str())
-        .collect::<BTreeSet<_>>();
-    let io = BlockingCloud::new(context.cloud, context.deadline);
-    for mut record in admission.list_slots()?.into_iter().flatten() {
-        if record.writer_epoch > context.authority.writer_epoch
-            || record
-                .objects
-                .iter()
-                .any(|object| protected.contains(object.object_key.as_str()))
-        {
-            continue;
-        }
-        // Startup resolves a pending migration before any of this runs.
-        let abandoned = record.writer_epoch < context.authority.writer_epoch
-            || writer.is_some_and(|writer| !writer.may_select(record.publication_id));
-        if record.phase != AdmissionPhase::Finished && !abandoned {
-            continue;
-        }
-        validate_current(context, generation)?;
-        if record.phase == AdmissionPhase::Pending {
-            if let Err(error) = block_late_uploads(context, &io, &record) {
-                // The slot stays reserved. Another one may be free, so this
-                // must not fail the publication that is about to stage.
-                tracing::warn!(%error, slot = record.slot, "retaining FORMAT 10 slot of a failed upload");
-                continue;
-            }
-            validate_current(context, generation)?;
-            admission.delete_blocked(&record)?;
-            continue;
-        }
-        if record.phase == AdmissionPhase::Uploaded {
-            record = admission.finish(record.publication_id)?;
-        }
-        let mut removed = BTreeSet::new();
-        for object in &record.objects {
-            if let Some(identity) = io.range_identity(&object.object_key)? {
-                remove_format_10_member(context, generation, object, identity)?;
-            }
-            removed.insert(object.object_key.clone());
-        }
-        validate_current(context, generation)?;
-        admission.delete_finished(&record, &removed)?;
-    }
-    Ok(())
-}
-
-/// Put an empty object at every planned key. An upload is create-only, so one
-/// that is still on its way then fails, instead of leaving a body that no slot
-/// accounts for. The empty objects stay: removing one would let the upload in.
-fn block_late_uploads(
-    context: &CloudMetadataMirrorContext<'_>,
-    io: &BlockingCloud<'_>,
-    record: &AdmissionRecord,
-) -> MidgeResult<()> {
-    for object in &record.objects {
-        block_late_upload(context, io, &object.object_key)?;
-    }
-    Ok(())
-}
-
-fn block_late_upload(
-    context: &CloudMetadataMirrorContext<'_>,
-    io: &BlockingCloud<'_>,
-    key: &str,
-) -> MidgeResult<()> {
-    for _ in 0..BLOCK_ATTEMPTS {
-        let precondition = match io.range_identity(key)? {
-            Some(identity) if identity.size == 0 => return Ok(()),
-            Some(identity) => StoragePrecondition::IfMatch(identity),
-            None => StoragePrecondition::IfAbsent,
-        };
-        let request = request(context, key)?.with_precondition(precondition);
-        let timeout = request.remaining_timeout();
-        let (tx, rx) = std::sync::mpsc::channel();
-        context
-            .cloud
-            .submit_write_receipt_request(request, Vec::new(), tx);
-        // The upload may have won the key, or the reply may be lost. The next
-        // look at the key decides either way.
-        if let Ok(Ok(Some(receipt))) = rx.recv_timeout(timeout) {
-            if receipt.matches(&[]) {
-                return Ok(());
-            }
-        }
-    }
-    Err(MidgeError::OutcomeUnknown(format!(
-        "abandoned FORMAT 10 upload '{key}' could not be blocked"
-    )))
-}
-
-fn remove_format_10_member(
-    context: &CloudMetadataMirrorContext<'_>,
-    generation: &CloudMetadataGeneration,
-    object: &cntryl_midge_durability::lease::CloudMetadataObject,
-    identity: StorageObjectMetadata,
-) -> MidgeResult<()> {
-    let key = &object.object_key;
-    if identity.size == 0 {
-        // This key was blocked before its writer marked the slot uploaded.
-        return Ok(());
-    }
-    if identity.size != object.len
-        || crc32c::crc32c(&read_identity(context, key, &identity)?) != object.crc32c
-    {
-        return Err(MidgeError::Corruption(
-            "reserved FORMAT 10 object changed before cleanup".into(),
-        ));
-    }
-    validate_current(context, generation)?;
-    cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_metadata_retention_delete");
-    if !delete_identity(context, key, identity)? {
-        return Err(MidgeError::OutcomeUnknown(
-            "reserved FORMAT 10 body deletion remains unproven".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn reclaim_candidate(

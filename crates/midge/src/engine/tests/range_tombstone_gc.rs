@@ -15,7 +15,7 @@ fn should_reclaim_covered_history_after_snapshot_release() -> MidgeResult<()> {
     engine.compact_all()?;
     let disjoint_sst = find_sst_containing(&engine, b"z")?;
     assert!(
-        manifest_file(&engine, &disjoint_sst)?
+        manifest_file(&engine, &disjoint_sst)
             .expect("disjoint SST is published")
             .key_bounds_complete
     );
@@ -35,7 +35,7 @@ fn should_reclaim_covered_history_after_snapshot_release() -> MidgeResult<()> {
     let deleted_snapshot = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(deleted_snapshot.get(b"h")?, None);
     drop(deleted_snapshot);
-    assert!(manifest_contains(&engine, &disjoint_sst)?);
+    assert!(manifest_file(&engine, &disjoint_sst).is_some());
     let retained = inspect_published_ssts(&engine)?;
     assert!(retained
         .range_markers
@@ -70,7 +70,7 @@ fn should_reclaim_covered_history_after_snapshot_release() -> MidgeResult<()> {
         .versions
         .iter()
         .any(|version| { version.key == b"z" && version.value.as_deref() == Some(b"outside") }));
-    assert!(manifest_contains(&engine, &disjoint_sst)?);
+    assert!(manifest_file(&engine, &disjoint_sst).is_some());
     assert_eq!(
         reclaimed
             .versions
@@ -99,18 +99,15 @@ fn put_and_flush(
 }
 
 fn find_sst_containing(engine: &Engine, key: &[u8]) -> MidgeResult<String> {
-    let factory = sst_factory(engine);
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(&engine.db_path)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    for file in manifest.files {
-        let reader = factory.open(std::path::Path::new(&file.name))?;
+    for file in default_view(engine).files() {
+        let reader = open_table(engine, &file.name)?;
         let cursor = reader.raw_version_cursor(None, None)?;
         if cursor
             .collect::<MidgeResult<Vec<_>>>()?
             .iter()
             .any(|version| version.key == key)
         {
-            return Ok(file.name);
+            return Ok(file.name.clone());
         }
     }
     Err(MidgeError::Internal(format!(
@@ -119,17 +116,14 @@ fn find_sst_containing(engine: &Engine, key: &[u8]) -> MidgeResult<String> {
     )))
 }
 
-fn manifest_contains(engine: &Engine, name: &str) -> MidgeResult<bool> {
-    Ok(manifest_file(engine, name)?.is_some())
-}
-
 fn manifest_file(
     engine: &Engine,
     name: &str,
-) -> MidgeResult<Option<cntryl_midge_durability::metadata::FileMeta>> {
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(&engine.db_path)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    Ok(manifest.files.into_iter().find(|file| file.name == name))
+) -> Option<cntryl_midge_durability::metadata::FileMeta> {
+    default_view(engine)
+        .files()
+        .find(|file| file.name == name)
+        .cloned()
 }
 
 #[derive(Default)]
@@ -139,13 +133,13 @@ struct PublishedSstState {
 }
 
 fn inspect_published_ssts(engine: &Engine) -> MidgeResult<PublishedSstState> {
-    let factory = sst_factory(engine);
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(&engine.db_path)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
     let mut state = PublishedSstState::default();
-    for file in manifest.files {
-        let reader = factory.open(std::path::Path::new(&file.name))?;
-        state.range_markers.extend(reader.range_tombstones());
+    for file in default_view(engine).files() {
+        let reader = open_table(engine, &file.name)?;
+        reader.visit_ranges(false, |range| {
+            state.range_markers.push(range.clone());
+            Ok(true)
+        })?;
         state.versions.extend(
             reader
                 .raw_version_cursor(None, None)?
@@ -155,12 +149,11 @@ fn inspect_published_ssts(engine: &Engine) -> MidgeResult<PublishedSstState> {
     Ok(state)
 }
 
-fn sst_factory(engine: &Engine) -> cntryl_midge_table::sst::FsSstFactoryIo {
-    cntryl_midge_table::sst::FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(
-            Arc::clone(&engine.root),
-            cntryl_midge_table::sst::fs::SST_DIR,
-        ),
-        64 * 1024,
-    )
+fn open_table<'a>(
+    engine: &'a Engine,
+    name: &str,
+) -> MidgeResult<cntryl_midge_table::sst::v6::Reader<'a>> {
+    let memory = cntryl_midge_core::common::resource_budget::ResourceBudget::new(4 * 1024 * 1024);
+    let table = selected_table_id(name, 0).verify(engine.root.as_ref(), memory.clone().into())?;
+    table.open_local(engine.root.as_ref(), memory.into())
 }

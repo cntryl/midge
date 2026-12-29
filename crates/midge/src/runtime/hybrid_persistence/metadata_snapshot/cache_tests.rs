@@ -1,10 +1,9 @@
 use super::*;
 use cntryl_midge_durability::lease::PrimaryLease;
 use cntryl_midge_storage::cloud::{
-    CloudBackend, CloudCallback, CloudEvent, CloudOutcome, CloudRequestOptions, MockCloudBackend,
+    CloudBackend, CloudCallback, CloudEvent, CloudRequestOptions, MockCloudBackend,
 };
 use cntryl_midge_storage::cloud::{CloudReadCapability, CloudWriteCapability};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -122,8 +121,17 @@ struct ReceiptBackend {
     inner: MockCloudBackend,
     reads: AtomicUsize,
     writes: AtomicUsize,
-    generations: std::sync::Mutex<HashMap<String, u64>>,
     put_requests: PutRequestHistory,
+}
+
+impl ReceiptBackend {
+    fn record_put(&self, key: &str, headers: &[(String, String)]) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.put_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((key.to_string(), headers.to_vec()));
+    }
 }
 
 impl CloudReadCapability for ReceiptBackend {
@@ -162,34 +170,8 @@ impl CloudWriteCapability for ReceiptBackend {
         headers: Vec<(String, String)>,
         callback: CloudCallback,
     ) {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.put_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((key.to_string(), headers.clone()));
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.inner.submit_put(key, bytes, headers, tx);
-        let event = rx.recv().expect("mock PUT completion");
-        match event {
-            CloudEvent::Put {
-                result: CloudOutcome::Ok(()),
-                ..
-            } => {
-                let mut generations = self
-                    .generations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let generation = generations.entry(key.to_string()).or_default();
-                *generation = generation.saturating_add(1);
-                let _ = callback.send(CloudEvent::Put {
-                    key: key.into(),
-                    result: CloudOutcome::Ok(()),
-                });
-            }
-            event => {
-                let _ = callback.send(event);
-            }
-        }
+        self.record_put(key, &headers);
+        self.inner.submit_put(key, bytes, headers, callback);
     }
     fn write_with_receipt(
         &self,
@@ -198,37 +180,22 @@ impl CloudWriteCapability for ReceiptBackend {
         options: CloudRequestOptions,
         callback: CloudCallback,
     ) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.submit_put(key, bytes.clone(), options.headers_with_deadline(), tx);
-        match rx.recv().expect("mock PUT completion") {
-            CloudEvent::Put {
-                result: CloudOutcome::Ok(()),
-                ..
-            } => {
-                let generations = self
-                    .generations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let generation = generations
-                    .get(key)
-                    .copied()
-                    .expect("successful mock PUT has a generation");
-                let _ = callback.send(CloudEvent::PutReceipt {
-                    key: key.into(),
-                    result: CloudOutcome::Ok(Some(cntryl_midge_storage::StorageWriteReceipt {
-                        metadata: cntryl_midge_storage::StorageObjectMetadata {
-                            size: bytes.len() as u64,
-                            etag: format!("mock-gen-{generation}"),
-                            generation: None,
-                        },
-                        content_crc32c: crc32c::crc32c(&bytes),
-                    })),
-                });
-            }
-            event => {
-                let _ = callback.send(event);
-            }
-        }
+        let headers = options.headers_with_deadline();
+        self.record_put(key, &headers);
+        let content_crc32c = crc32c::crc32c(&bytes);
+        let result = self
+            .inner
+            .put_with_metadata(key, bytes, &headers)
+            .map(|metadata| {
+                Some(cntryl_midge_storage::StorageWriteReceipt {
+                    metadata,
+                    content_crc32c,
+                })
+            });
+        let _ = callback.send(CloudEvent::PutReceipt {
+            key: key.into(),
+            result,
+        });
     }
 }
 impl cntryl_midge_storage::cloud::CloudDeleteCapability for ReceiptBackend {
@@ -295,7 +262,6 @@ fn should_bound_changed_metadata_publication_to_two_requests_when_receipts_are_c
         inner: MockCloudBackend::new(),
         reads: AtomicUsize::new(0),
         writes: AtomicUsize::new(0),
-        generations: std::sync::Mutex::new(HashMap::new()),
         put_requests: std::sync::Mutex::new(Vec::new()),
     });
     let cloud = Arc::new(CloudStorage::new(backend.clone(), "metadata-cache".into()));

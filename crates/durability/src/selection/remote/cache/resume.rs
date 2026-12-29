@@ -422,6 +422,7 @@ impl ControlStore {
         }
         // Check private writes against the prepared cuts above. Materialize
         // only rows still uncovered by the proposed final family frontiers.
+        let recovered_intents = snapshot.catalog.pending_count();
         let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
         let recovered = replay(&snapshot, &io.wal)?;
@@ -475,6 +476,7 @@ impl ControlStore {
             (writer, lock, CacheClaim::Fresh(claim))
         };
         drop(staging);
+        writer.recovered_intents = recovered_intents;
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;
         let local_fs = fs.clone();

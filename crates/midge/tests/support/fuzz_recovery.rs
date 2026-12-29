@@ -12,6 +12,18 @@ pub fn seed_db(path: &Path) {
     finish_open(result);
 }
 
+// A newly seeded, empty FORMAT 11 database has exactly one intent stream.
+// Catch fixture drift instead of mutating an unselected file.
+pub fn seed_intents(path: &Path) -> String {
+    let mut intents = std::fs::read_dir(path)
+        .expect("read seeded directory")
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("INTENTS-"));
+    let name = intents.next().expect("seed intent stream");
+    assert!(intents.next().is_none(), "ambiguous seed intent stream");
+    name
+}
+
 pub fn write_relative(path: &Path, relative: &str, data: &[u8]) {
     let file_path = path.join(relative);
     if let Some(parent) = file_path.parent() {

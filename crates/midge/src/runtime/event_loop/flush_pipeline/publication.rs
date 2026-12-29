@@ -157,18 +157,9 @@ impl EventLoop {
         &mut self,
         completion: FlushPublishCompletion,
     ) -> bool {
-        self.state.flush_metrics.publish_count =
-            self.state.flush_metrics.publish_count.saturating_add(1);
-        self.state.flush_metrics.publish_ns_total = self
-            .state
+        self.state
             .flush_metrics
-            .publish_ns_total
-            .saturating_add(completion.publish_ns);
-        self.state.flush_metrics.publish_ns_max = self
-            .state
-            .flush_metrics
-            .publish_ns_max
-            .max(completion.publish_ns);
+            .record_publish(completion.publish_ns);
         if let Err(error) = self.validate_flush_completion(completion.identity) {
             // Busy and Timeout both mean the store did not answer: authority
             // is unknown, not lost.
@@ -223,10 +214,6 @@ impl EventLoop {
         }
         match completion.result {
             Ok(delta) => {
-                let frozen = self
-                    .state
-                    .immutable_flush_by_id(completion.identity.flush_id)
-                    .map(|(_, flush)| (flush.started_at, flush.span.clone()));
                 if let Err(error) = self.commit_flush_metadata(&delta) {
                     self.state.fence_metadata_until_reloaded();
                     self.fail_flush_pipeline(
@@ -236,17 +223,10 @@ impl EventLoop {
                     );
                     return true;
                 }
-                if let Some((frozen_at, span)) = frozen {
-                    span.record("midge.flush.bytes", number(delta.file_meta.size_bytes));
-                    span.record("midge.sst.files_written", 1_i64);
-                    self.state
-                        .diagnostics
-                        .record(|m| m.record_flush_latency(frozen_at.elapsed()));
-                    #[cfg(feature = "otel")]
-                    self.state
-                        .diagnostics
-                        .record(|m| m.record_flush_bytes(delta.file_meta.size_bytes));
-                }
+                self.record_published_flush(
+                    completion.identity.flush_id,
+                    delta.file_meta.size_bytes,
+                );
                 if let Err(error) = self.submit_flush_mirror(delta, completion.reservation) {
                     self.fail_flush_pipeline(
                         completion.identity.flush_id,
@@ -264,6 +244,18 @@ impl EventLoop {
             ),
         }
         true
+    }
+
+    pub(super) fn record_published_flush(&self, flush_id: u64, bytes: u64) {
+        if let Some((_, flush)) = self.state.immutable_flush_by_id(flush_id) {
+            flush.span.record("midge.flush.bytes", number(bytes));
+            flush.span.record("midge.sst.files_written", 1_i64);
+            self.state.diagnostics.record(|m| {
+                m.record_flush_latency(flush.started_at.elapsed());
+                #[cfg(feature = "otel")]
+                m.record_flush_bytes(bytes);
+            });
+        }
     }
 
     pub(super) fn commit_flush_metadata(

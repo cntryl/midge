@@ -33,6 +33,9 @@ fn check_failed_pin(publication: Publication) -> MidgeResult<()> {
         },
         Publication::Compaction => {
             super::super::flush::flush(&handle, 0)?;
+            // An overlapping key forces a replacement with an independently
+            // pinned generation. Disjoint runs only change catalog levels.
+            strict(&handle, b"frozen")?;
             strict(&handle, b"second")?;
             super::super::flush::flush(&handle, 0)?;
             RuntimeMsg::CompactAll { request_id }
@@ -59,18 +62,20 @@ fn check_failed_pin(publication: Publication) -> MidgeResult<()> {
     // The conditional commit is already visible. Simulate a changed
     // generation only during the worker's subsequent open.
     let prefix = fixture.dialect.path(CloudObjectLayout::SST_PREFIX);
-    let (key, generation) = {
+    let replacement = {
         let mut state = fixture.state.lock().unwrap();
-        let (key, (_, version)) = state
+        state
             .objects
             .iter_mut()
             .find(|(key, _)| key.starts_with(&prefix) && !inputs.contains(key))
-            .unwrap();
-        let generation = *version;
-        *version += 1;
-        (key.clone(), generation)
+            .map(|(key, (_, version))| {
+                let generation = *version;
+                *version += 1;
+                (key.clone(), generation)
+            })
     };
     committed.send(()).unwrap();
+    let (key, generation) = replacement.expect("publication must upload a fresh SST");
     let result = receipt.recv_timeout(TIMEOUT).unwrap();
     fixture
         .state

@@ -48,7 +48,78 @@ impl Drop for FlushStaging {
     }
 }
 
+/// One compaction's cumulative local bytes until its scratch is removed.
+pub struct CompactionStaging {
+    budget: LocalStorageBudget,
+    token: Option<actor::StorageReservationToken>,
+}
+
+impl CompactionStaging {
+    /// Reserve the new total before writing another output.
+    pub fn grow(&mut self, total_bytes: u64) -> MidgeResult<()> {
+        let token = self.token.ok_or_else(|| {
+            MidgeError::Internal("cannot extend retained compaction staging".into())
+        })?;
+        self.budget
+            .grow_compaction_staging(token, total_bytes)
+            .map_err(|_| MidgeError::NoSpace("cloud compaction requires disk capacity".into()))
+    }
+
+    /// Keep unconfirmed scratch charged even after the worker exits.
+    pub fn retain(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.budget
+                .budget_actor
+                .lock()
+                .retain_failed_compaction(token);
+        }
+    }
+}
+
+impl Drop for CompactionStaging {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            let _ = self.budget.budget_actor.lock().abort_compaction_for(token);
+        }
+    }
+}
+
 impl LocalStorageBudget {
+    pub fn reserve_compaction_staging(&self, bytes: u64) -> MidgeResult<CompactionStaging> {
+        let token = self
+            .compaction_token(bytes)
+            .map_err(|_| MidgeError::NoSpace("cloud compaction requires disk capacity".into()))?;
+        Ok(CompactionStaging {
+            budget: self.clone(),
+            token: Some(token),
+        })
+    }
+
+    fn compaction_token(
+        &self,
+        bytes: u64,
+    ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
+        if bytes == 0 {
+            return self
+                .budget_actor
+                .lock()
+                .reserve_compaction_staging_with_token(0);
+        }
+        self.observe_admission(StorageAdmissionKind::Compaction, bytes, |actor| {
+            actor.reserve_compaction_staging_with_token(bytes)
+        })
+    }
+
+    fn grow_compaction_staging(
+        &self,
+        token: actor::StorageReservationToken,
+        required: u64,
+    ) -> Result<(), actor::ReservationResult> {
+        self.observe_admission(StorageAdmissionKind::Compaction, required, |actor| {
+            actor.grow_compaction_staging(token, required)
+        })
+    }
+
     /// Check the queue before the serialized publication gate is available.
     #[must_use]
     pub fn check_flush_capacity(&self, bytes: u64) -> bool {
@@ -74,15 +145,22 @@ impl LocalStorageBudget {
 
     #[must_use]
     pub fn new(max_local_bytes: u64, wal_bytes: u64) -> Self {
+        let budget = Self::for_recovery(max_local_bytes, wal_bytes);
+        budget.configure_wal_control_headroom();
+        budget
+    }
+
+    /// Charge existing WAL bytes immediately. Recovery owns the disk until
+    /// it enables WAL control headroom before admitting live writes.
+    #[must_use]
+    pub fn for_recovery(max_local_bytes: u64, wal_bytes: u64) -> Self {
         let policy = crate::hybrid::policy::StorageBudgetPolicy::new(max_local_bytes);
         let mut actor = actor::StorageBudgetActor::new(policy);
         actor.enable_ephemeral_sst_cache(max_local_bytes);
         actor.reconcile_local_disk_usage(0, wal_bytes);
-        let budget = Self {
+        Self {
             budget_actor: std::sync::Arc::new(parking_lot::Mutex::new(actor)),
-        };
-        budget.configure_wal_control_headroom();
-        budget
+        }
     }
 }
 
@@ -448,16 +526,7 @@ impl HybridStorage {
         &self,
         bytes: u64,
     ) -> Result<actor::StorageReservationToken, actor::ReservationResult> {
-        if bytes == 0 {
-            return self
-                .budget_actor
-                .lock()
-                .reserve_compaction_staging_with_token(0);
-        }
-        self.local_budget()
-            .observe_admission(StorageAdmissionKind::Compaction, bytes, |actor| {
-                actor.reserve_compaction_staging_with_token(bytes)
-            })
+        self.local_budget().compaction_token(bytes)
     }
 
     /// Set the WAL growth capacity that new compaction staging must leave free.
@@ -471,10 +540,7 @@ impl HybridStorage {
         token: actor::StorageReservationToken,
         required: u64,
     ) -> Result<(), actor::ReservationResult> {
-        self.local_budget()
-            .observe_admission(StorageAdmissionKind::Compaction, required, |actor| {
-                actor.grow_compaction_staging(token, required)
-            })
+        self.local_budget().grow_compaction_staging(token, required)
     }
 
     /// Settle the exact compaction reservation after manifest publication.

@@ -56,6 +56,7 @@ pub(super) struct CacheAuthority {
     closed: Mutex<Option<ClosedCache>>,
     pub fs: Arc<dyn Fs>,
     pub worker: OnceLock<CacheHandle>,
+    pub storage: OnceLock<cntryl_midge_storage::LocalStorageBudget>,
     progress: Mutex<Progress>,
 }
 
@@ -150,6 +151,7 @@ impl CacheAuthority {
             validity,
             closed: Mutex::new(None),
             worker: OnceLock::new(),
+            storage: OnceLock::new(),
             progress: Mutex::default(),
         })
     }

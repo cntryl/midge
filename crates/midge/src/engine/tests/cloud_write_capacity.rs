@@ -1,5 +1,18 @@
 use super::*;
 
+fn cloud_disk(engine: &Engine) -> cntryl_midge_storage::LocalStorageBudget {
+    use crate::runtime::transaction_spill::SpillDiskBudget;
+
+    // Scratch and WAL admission must use the same private disk budget.
+    let (_, disk) = engine
+        .transaction_memory_pool
+        .ordered_scratch_budgets(0, None);
+    let SpillDiskBudget::Selected(storage) = disk else {
+        panic!("missing selected cloud disk budget");
+    };
+    storage
+}
+
 #[test]
 fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained() -> MidgeResult<()>
 {
@@ -11,9 +24,9 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
             .background_compaction(false)
             .build()?,
     )?;
-    let storage = engine.lease_state.storage.as_ref().expect("hybrid storage");
-    let flush = storage
-        .reserve_for_flush_with_token(128 * 1024)
+    let storage = cloud_disk(&engine);
+    let mut flush = storage
+        .reserve_flush_staging(128 * 1024)
         .expect("live flush reservation");
     let scratch_bytes = storage
         .budget_snapshot()
@@ -30,7 +43,8 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
     assert!(!engine.wait_for_write_stall_clear(0, Duration::from_millis(25))?);
 
     // Act: the failed unlink keeps its charge without a remaining producer of free space.
-    storage.retain_failed_flush(flush);
+    flush.retain();
+    drop(flush);
     let cleared = engine.wait_for_write_stall_clear(0, Duration::from_secs(2))?;
     let retry = storage.admit_write_wal(96 * 1024, || 0);
 
@@ -60,11 +74,10 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
             .background_compaction(false)
             .build()?,
     )?;
-    let storage = engine.lease_state.storage.as_ref().expect("hybrid storage");
+    let storage = cloud_disk(&engine);
     let free = storage.budget_snapshot().free_bytes;
-    let staging = storage
-        .reserve_compaction_staging_with_token(free - 32 * 1024)
-        .expect("compaction staging");
+    let mut staging = storage.reserve_compaction_staging(0)?;
+    staging.grow(free - 32 * 1024)?;
     let write = || {
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(b"key".to_vec(), vec![7; 32 * 1024], None)?;
@@ -73,7 +86,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
 
     // Act
     let during = write();
-    storage.compaction_aborted_with_token(staging);
+    drop(staging);
     let after = write();
 
     // Assert
@@ -179,7 +192,11 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
     let _scenario = fail::FailScenario::setup();
     fail::cfg("midge::cloud::inject_fail_wal_upload", "return").expect("failing uploads");
     let directory = tempfile::tempdir()?;
-    let options = || upload_memory_options(&directory, "owed-segment");
+    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    let options = || {
+        upload_memory_options(&directory, "owed-segment")
+            .lease_clock_for_testing(Arc::new(clock.clone()))
+    };
     let mut engine = Engine::open(
         options()
             .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
@@ -189,6 +206,8 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
     let stopped = engine.shutdown(Duration::from_secs(60));
     drop(engine);
     fail::remove("midge::cloud::inject_fail_wal_upload");
+    // The failed drain leaves the old grant live until expiry.
+    clock.advance(Duration::from_hours(1));
 
     // Act: a new write is refused with a stall until the owed segment is queued.
     let reopened = Engine::open(options().build()?)?;

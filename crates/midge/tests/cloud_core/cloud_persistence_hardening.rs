@@ -16,36 +16,58 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CORRUPT_WAL_CHILD_TEST_NAME: &str =
-    "cloud_persistence_hardening::should_abort_in_child_process_when_remote_wal_corruption_scenario_requested";
-const CORRUPT_WAL_ENV_DB_PATH: &str = "MIDGE_CORRUPT_REMOTE_WAL_DB_PATH";
-const CORRUPT_WAL_SCENARIO: &str = "remote_wal_corruption_after_strict_ack";
-const CORRUPT_WAL_TRIGGER: &str = "manual::remote_wal_corruption_after_strict_ack";
+const WAL_CHILD: &str =
+    "cloud_persistence_hardening::should_abort_in_child_process_when_remote_wal_is_selected";
+const WAL_PATH: &str = "MIDGE_REMOTE_WAL_DB_PATH";
+const WAL_CASE: &str = "MIDGE_REMOTE_WAL_CASE";
+const WAL_TRIGGER: &str = "manual::remote_wal_after_strict_ack";
+const STRICT: &str = "strict";
+const PREFIX: &str = "prefix";
+const RANGE: &str = "range";
+const SHARED: &str = "shared";
+const PARTIAL: &str = "partial";
 
 #[test]
-fn should_abort_in_child_process_when_remote_wal_corruption_scenario_requested() {
+fn should_abort_in_child_process_when_remote_wal_is_selected() {
     // Arrange
-    let Some(db_path) = std::env::var_os(CORRUPT_WAL_ENV_DB_PATH) else {
+    let Some(db_path) = std::env::var_os(WAL_PATH) else {
         return;
     };
-    let engine = Engine::open(cloud_open_options(Path::new(&db_path)))
-        .expect("open cloud engine in crash child");
-    put_default(
-        &engine,
-        b"prefix-key",
-        b"prefix-value",
-        WriteOptions::cloud_strict(),
-    );
-    put_default(
-        &engine,
-        b"truncated-key",
-        b"truncated-value",
-        WriteOptions::cloud_strict(),
-    );
+    let db_path = Path::new(&db_path);
+    let case = std::env::var(WAL_CASE).unwrap();
+    let engine = Engine::open(cloud_open_options(db_path)).expect("open cloud engine in child");
 
     // Act
+    match case.as_str() {
+        STRICT => put_default(
+            &engine,
+            b"strict-remote-key",
+            b"strict-remote-value",
+            WriteOptions::cloud_strict(),
+        ),
+        PREFIX => {
+            put_default(
+                &engine,
+                b"prefix-key",
+                b"prefix-value",
+                WriteOptions::cloud_strict(),
+            );
+            put_default(
+                &engine,
+                b"truncated-key",
+                b"truncated-value",
+                WriteOptions::cloud_strict(),
+            );
+        }
+        RANGE => write_range_deletion(&engine),
+        SHARED => flush_one_family(&engine, db_path),
+        PARTIAL => write_after_retirement(&engine, db_path),
+        other => panic!("unknown WAL case {other}"),
+    }
+
     // Assert
-    crash::abort_at_trigger(CORRUPT_WAL_SCENARIO, CORRUPT_WAL_TRIGGER);
+    assert!(selected_cloud_root(db_path).wal.is_some());
+    crash::abort_at_trigger(&case, WAL_TRIGGER);
 }
 
 #[test]
@@ -53,21 +75,10 @@ fn should_recover_cloud_strict_write_from_authoritative_remote_wal_after_local_c
     // Arrange
     let opts = opts_for_mode("cloud");
     let db_path = cloud_db_path(&opts);
-    let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-    put_default(
-        &engine,
-        b"strict-remote-key",
-        b"strict-remote-value",
-        WriteOptions::cloud_strict(),
-    );
-    engine
-        .shutdown(std::time::Duration::from_secs(5))
-        .expect("shutdown before reopen");
-    reset_dir(&db_path.join("cache"));
+    let options = crash_after_wal(&db_path, STRICT);
 
     // Act
-    let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+    let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
     assert_eq!(
@@ -116,10 +127,7 @@ fn should_fail_closed_when_selected_cloud_wal_history_is_torn() {
     // Arrange
     let opts = opts_for_mode("cloud");
     let db_path = cloud_db_path(&opts);
-    // A clean shutdown may flush the WAL and retire the history under test.
-    run_remote_wal_corruption_child(&db_path);
-    let clock = SimulatedClock::new();
-    clock.advance(Duration::from_mins(20));
+    let options = crash_after_wal(&db_path, PREFIX);
     let selected = selected_cloud_root(&db_path);
     let history = selected.wal.expect("published WAL history");
     let shared = db_path.join("cloud_store");
@@ -129,13 +137,7 @@ fn should_fail_closed_when_selected_cloud_wal_history_is_torn() {
     fs::write(&path, &torn).unwrap();
     let control = shared.join("midge_primary_lease.json");
     let before = fs::read(&control).unwrap();
-    reset_dir(&db_path.join("cache"));
-
     // Act
-    let options = OpenOptions::cloud_simulated(&db_path, "test-bucket", "test-prefix/")
-        .lease_clock_for_testing(Arc::new(clock))
-        .build()
-        .unwrap();
     let error = expect_engine_open_error(options);
 
     // Assert
@@ -197,39 +199,41 @@ fn should_retire_remote_wal_when_a_cloud_table_covers_the_last_write() {
     let opts = opts_for_mode("cloud");
     let db_path = cloud_db_path(&opts);
     let remote_wal_dir = db_path.join("cloud_store").join("wal");
-    let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-    put_default(
-        &engine,
-        b"remote-pruned-after-flush",
-        b"covered-by-sst",
-        WriteOptions::cloud_strict(),
-    );
-    let pinned = remote_wal_segments(&remote_wal_dir);
-    assert_ne!(pinned, [] as [std::path::PathBuf; 0]);
+    let options = crash_after_wal(&db_path, STRICT);
+    let segments = remote_wal_segments(&remote_wal_dir);
+    let [pinned] = segments.as_slice() else {
+        panic!("expected one strict WAL segment, found {segments:?}");
+    };
+    let original = fs::read(pinned).expect("read predecessor WAL");
     let before = selected_cloud_root(&db_path);
     assert!(before.wal.is_some());
+
+    // Act. A new owner can retire the covered WAL from ROOT but cannot
+    // exclude readers holding the predecessor's selection.
+    let mut engine = Engine::open(options.clone()).expect("take over cloud engine");
     let sequence = engine.cloud_durable_sequence().unwrap();
     let default_cf = default_cf(&engine);
-
-    // Act
     engine.flush_cf(&default_cf).expect("flush default cf");
     wait_for_retirement(&db_path, sequence);
+    let after = selected_cloud_root(&db_path);
+    assert!(after.epoch > before.epoch);
+    assert_ne!(after.owner, before.owner);
+    assert!(after.retired > before.retired);
     engine
         .shutdown(std::time::Duration::from_secs(5))
         .expect("shutdown before reopen");
     reset_dir(&db_path.join("cache"));
-    let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+    let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
-    assert!(
-        pinned.iter().all(|path| path.exists()),
-        "old readers may still hold the predecessor cut"
-    );
-    assert!(selected_cloud_root(&db_path).retired > before.retired);
     assert_eq!(
-        get_default(&reopened, b"remote-pruned-after-flush"),
-        Some(Bytes::from_static(b"covered-by-sst"))
+        fs::read(pinned).expect("preserve predecessor WAL"),
+        original
+    );
+    assert!(selected_cloud_root(&db_path).retired >= after.retired);
+    assert_eq!(
+        get_default(&reopened, b"strict-remote-key"),
+        Some(Bytes::from_static(b"strict-remote-value"))
     );
     assert!(
         sst_files(&db_path.join("cache")).is_empty(),
@@ -296,29 +300,23 @@ fn should_ignore_reintroduced_manifest_covered_remote_wal_after_restart() {
     shutdown_test_engine(reopened);
 }
 
-#[test]
-fn should_recover_delete_range_given_remote_wal_only_when_local_cache_is_lost() {
-    // Arrange
-    let opts = opts_for_mode("cloud");
-    let db_path = cloud_db_path(&opts);
-    let remote_wal_dir = db_path.join("cloud_store").join("wal");
-    let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-    let default_cf = default_cf(&engine);
+fn write_range_deletion(engine: &Engine) {
+    let default_cf = default_cf(engine);
 
     put_default(
-        &engine,
+        engine,
         b"range-10",
         b"covered-before-delete",
         WriteOptions::cloud_strict(),
     );
     put_default(
-        &engine,
+        engine,
         b"range-15",
         b"covered-before-delete",
         WriteOptions::cloud_strict(),
     );
     put_default(
-        &engine,
+        engine,
         b"range-25",
         b"outside-delete-range",
         WriteOptions::cloud_strict(),
@@ -330,24 +328,22 @@ fn should_recover_delete_range_given_remote_wal_only_when_local_cache_is_lost() 
         .expect("delete range");
     tx.commit(WriteOptions::cloud_strict())
         .expect("commit delete range");
-    assert!(
-        !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
-        "cloud-strict writes should create remote WAL before flush"
+}
+
+#[test]
+fn should_recover_delete_range_given_remote_wal_only_when_local_cache_is_lost() {
+    // Arrange
+    let db_path = cloud_db_path(&opts_for_mode("cloud"));
+    let options = crash_after_wal(&db_path, RANGE);
+    assert_eq!(
+        remote_wal_segments(&db_path.join("cloud_store/wal")).len(),
+        4
     );
 
-    // Act: leave the range deletion and preceding values WAL-only.
-    let remote_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1);
-    engine
-        .shutdown(std::time::Duration::from_secs(5))
-        .expect("shutdown before reopen");
-    reset_dir(&db_path.join("cache"));
-    let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+    // Act
+    let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
-    assert!(
-        !remote_segments.is_empty(),
-        "unflushed range deletion must remain in authoritative remote WAL"
-    );
     assert_eq!(get_default(&reopened, b"range-10"), None);
     assert_eq!(get_default(&reopened, b"range-15"), None);
     assert_eq!(
@@ -357,34 +353,29 @@ fn should_recover_delete_range_given_remote_wal_only_when_local_cache_is_lost() 
     shutdown_test_engine(reopened);
 }
 
-#[test]
-fn should_preserve_remote_wal_when_unflushed_column_family_still_depends_on_it_given_partial_gc() {
-    // Arrange
-    let opts = opts_for_mode("cloud");
-    let db_path = cloud_db_path(&opts);
+fn flush_one_family(engine: &Engine, db_path: &Path) {
     let remote_wal_dir = db_path.join("cloud_store").join("wal");
-    let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-    let default_cf = default_cf(&engine);
+    let default_cf = default_cf(engine);
     let other_cf = engine
         .create_column_family("other")
         .expect("create other cf");
 
     put_cf(
-        &engine,
+        engine,
         &default_cf,
         b"default-buffered",
         b"default-value",
         WriteOptions::cloud_async(),
     );
     put_cf(
-        &engine,
+        engine,
         &other_cf,
         b"other-buffered",
         b"other-value",
         WriteOptions::cloud_async(),
     );
     put_cf(
-        &engine,
+        engine,
         &default_cf,
         b"default-strict",
         b"default-strict-value",
@@ -395,16 +386,28 @@ fn should_preserve_remote_wal_when_unflushed_column_family_still_depends_on_it_g
         "shared remote WAL segment should exist before partial flush"
     );
 
-    // Act
     engine.flush_cf(&default_cf).expect("flush default cf");
     wait_for_no_remote_wal_prune(&remote_wal_dir);
-    engine
-        .shutdown(std::time::Duration::from_secs(5))
-        .expect("shutdown before reopen");
-    reset_dir(&db_path.join("cache"));
-    let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+}
+
+#[test]
+fn should_preserve_remote_wal_when_unflushed_column_family_still_depends_on_it_given_partial_gc() {
+    // Arrange
+    let db_path = cloud_db_path(&opts_for_mode("cloud"));
+    let options = crash_after_wal(&db_path, SHARED);
+
+    // Act
+    let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
+    assert_eq!(
+        get_default(&reopened, b"default-buffered"),
+        Some(Bytes::from_static(b"default-value"))
+    );
+    assert_eq!(
+        get_default(&reopened, b"default-strict"),
+        Some(Bytes::from_static(b"default-strict-value"))
+    );
     assert_eq!(
         get_cf(&reopened, "other", b"other-buffered"),
         Some(Bytes::from_static(b"other-value")),
@@ -413,17 +416,12 @@ fn should_preserve_remote_wal_when_unflushed_column_family_still_depends_on_it_g
     shutdown_test_engine(reopened);
 }
 
-#[test]
-fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopening() {
-    // Arrange
-    let opts = opts_for_mode("cloud");
-    let db_path = cloud_db_path(&opts);
+fn write_after_retirement(engine: &Engine, db_path: &Path) {
     let remote_wal_dir = db_path.join("cloud_store").join("wal");
-    let mut engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-    let default_cf = default_cf(&engine);
+    let default_cf = default_cf(engine);
 
     put_default(
-        &engine,
+        engine,
         b"covered-before-partial-cleanup",
         b"covered-value",
         WriteOptions::cloud_strict(),
@@ -434,25 +432,33 @@ fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopen
     );
     let sequence = engine.cloud_durable_sequence().unwrap();
     engine.flush_cf(&default_cf).expect("flush covered value");
-    wait_for_retirement(&db_path, sequence);
-    let previous = remote_wal_segments(&remote_wal_dir);
+    wait_for_retirement(db_path, sequence);
+    crate::cloud_wal_fixture::wait_for_remote_wal_condition(&remote_wal_dir, <[PathBuf]>::is_empty);
 
-    // Act: a later strict write remains WAL-backed after the earlier segment was pruned.
+    // A later strict write remains WAL-backed after the earlier segment was pruned.
     put_default(
-        &engine,
+        engine,
         b"retained-after-partial-cleanup",
         b"retained-value",
         WriteOptions::cloud_strict(),
     );
-    let retained_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, previous.len() + 1);
-    let selected = selected_cloud_root(&db_path);
+    let selected = selected_cloud_root(db_path);
     assert!(selected.anchor_sequence >= sequence);
     assert!(selected.wal.is_some(), "new strict write must be selected");
-    engine
-        .shutdown(std::time::Duration::from_secs(5))
-        .expect("shutdown before reopen");
-    reset_dir(&db_path.join("cache"));
-    let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+}
+
+#[test]
+fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopening() {
+    // Arrange
+    let db_path = cloud_db_path(&opts_for_mode("cloud"));
+    let options = crash_after_wal(&db_path, PARTIAL);
+    assert_eq!(
+        remote_wal_segments(&db_path.join("cloud_store/wal")).len(),
+        1
+    );
+
+    // Act
+    let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
     assert_eq!(
@@ -464,10 +470,6 @@ fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopen
         get_default(&reopened, b"retained-after-partial-cleanup"),
         Some(Bytes::from_static(b"retained-value")),
         "later unflushed data should recover from the retained remote WAL"
-    );
-    assert!(
-        !retained_segments.is_empty(),
-        "test must prove at least one later remote WAL segment survived partial cleanup"
     );
     shutdown_test_engine(reopened);
 }
@@ -501,9 +503,7 @@ fn should_refuse_corrupt_authoritative_remote_wal_without_mutating_it() {
     // Arrange
     let opts = opts_for_mode("cloud");
     let db_path = cloud_db_path(&opts);
-    run_remote_wal_corruption_child(&db_path);
-    let clock = SimulatedClock::new();
-    clock.advance(Duration::from_mins(20));
+    let options = crash_after_wal(&db_path, PREFIX);
 
     let remote_wal_dir = db_path.join("cloud_store").join("wal");
     let corrupt_remote_wal = remote_wal_segments(&remote_wal_dir)
@@ -513,13 +513,7 @@ fn should_refuse_corrupt_authoritative_remote_wal_without_mutating_it() {
     fs::write(&corrupt_remote_wal, b"broken").unwrap();
     let corrupt_authoritative_bytes =
         fs::read(&corrupt_remote_wal).expect("read corrupt authoritative WAL bytes");
-    reset_dir(&db_path.join("cache"));
-
     // Act
-    let options = OpenOptions::cloud_simulated(&db_path, "test-bucket", "test-prefix/")
-        .lease_clock_for_testing(Arc::new(clock))
-        .build()
-        .unwrap();
     let Err(strict_error) = Engine::open(options) else {
         panic!("strict cloud reopen should fail on corrupt authoritative WAL");
     };
@@ -539,22 +533,28 @@ fn should_refuse_corrupt_authoritative_remote_wal_without_mutating_it() {
     );
 }
 
-fn run_remote_wal_corruption_child(db_path: &Path) {
+// A clean shutdown checkpoints active memtables and can reclaim this WAL.
+fn crash_after_wal(db_path: &Path, case: &str) -> OpenOptions {
     let current_exe = std::env::current_exe().expect("current test executable");
     let mut command = Command::new(current_exe);
     command
         .arg("--exact")
-        .arg(CORRUPT_WAL_CHILD_TEST_NAME)
+        .arg(WAL_CHILD)
         .arg("--nocapture")
         .arg("--test-threads=1")
-        .env(CORRUPT_WAL_ENV_DB_PATH, db_path);
-    let evidence = tempfile::tempdir().expect("separate crash evidence");
-    crash::run_child_expect_abort(
-        &mut command,
-        CORRUPT_WAL_SCENARIO,
-        CORRUPT_WAL_TRIGGER,
-        evidence.path(),
-    );
+        .env(WAL_PATH, db_path)
+        .env(WAL_CASE, case);
+    crash::run_child_expect_abort(&mut command, case, WAL_TRIGGER, db_path);
+    assert!(selected_cloud_root(db_path).wal.is_some());
+    let tables = crate::cloud_sst_fixture::sst_object_names(&db_path.join("cloud_store/sst"));
+    assert_eq!(tables.is_empty(), matches!(case, STRICT | PREFIX | RANGE));
+    reset_dir(&db_path.join("cache"));
+    let clock = SimulatedClock::new();
+    clock.advance(Duration::from_mins(20));
+    OpenOptions::cloud_simulated(db_path, "test-bucket", "test-prefix/")
+        .lease_clock_for_testing(Arc::new(clock))
+        .build()
+        .unwrap()
 }
 
 #[test]

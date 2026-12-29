@@ -324,6 +324,11 @@ impl BlockPipeline {
         if self.current_first_key.is_none() {
             self.current_first_key = Some(entry.key.clone());
         }
+        if prepared.encoded_len() > target_block_size {
+            // A singleton page needs exactly one restart offset and count.
+            // Include both now so appending them cannot double a large Vec.
+            self.current_block.reserve_exact(prepared.encoded_len() + 8);
+        }
         prepared.append_to(&mut self.current_block);
         self.current_block_keys.push(entry.key.clone());
         self.previous_key.clone_from(&entry.key);

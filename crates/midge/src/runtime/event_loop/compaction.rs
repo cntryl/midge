@@ -596,6 +596,9 @@ pub(super) struct CompactionCompleteRequest {
 #[derive(Clone)]
 pub(crate) struct PendingCompactionPublication {
     capture_retry: Option<CaptureRetry>,
+    // The worker owns copies of the immutable proof list and file names
+    // until the publication returns its receipt.
+    selected_capture: Option<Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>>,
     phase_retry: PhaseRetry,
     /// The actor can release the job before the final intent clear settles.
     #[cfg(feature = "otel")]
@@ -869,6 +872,9 @@ impl CompactionCoordinator {
         // never-reused generation and referenced by no manifest or
         // intent. Reclaim them now, or every retry of a deterministically
         // failing plan leaks another set of remote objects.
+        if event_loop.state.manifest.is_selected() {
+            Self::discard_selected_scratch(event_loop);
+        }
         let orphaned = event_loop
             .actors
             .compaction_actor
@@ -927,9 +933,9 @@ impl CompactionCoordinator {
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                if !event_loop.state.manifest.is_selected()
-                    && !event_loop.actors.compaction_actor.active_trivial_move()
-                {
+                if event_loop.state.manifest.is_selected() {
+                    Self::discard_selected_scratch(event_loop);
+                } else if !event_loop.actors.compaction_actor.active_trivial_move() {
                     Self::delete_refused_outputs(event_loop, output_ssts);
                 }
                 return Err(error);
@@ -969,6 +975,21 @@ impl CompactionCoordinator {
             return Err(error);
         }
         Self::submit_publication_phase(event_loop, CompactionPublishPhase::OutputDurable)
+    }
+
+    fn discard_selected_scratch(event_loop: &EventLoop) {
+        if event_loop.actors.compaction_actor.active_trivial_move()
+            || event_loop.state.ensure_metadata_current().is_err()
+            || event_loop.check_lease_health().is_err()
+        {
+            return;
+        }
+        let outputs = event_loop.actors.compaction_actor.take_prepared_outputs();
+        PreparedCompactionOutput::discard_unsubmitted(
+            &event_loop.state,
+            &outputs,
+            OperationDeadline::from_budget(event_loop.pipeline.storage_io_timeout),
+        );
     }
 
     fn delete_refused_outputs(event_loop: &mut EventLoop, output_ssts: &[String]) {
@@ -1041,6 +1062,7 @@ impl CompactionCoordinator {
         }
         let pending = PendingCompactionPublication {
             capture_retry: None,
+            selected_capture: None,
             phase_retry: PhaseRetry::default(),
             #[cfg(feature = "otel")]
             span: event_loop.actors.compaction_actor.active_span().cloned(),
@@ -1807,6 +1829,9 @@ impl CompactionCoordinator {
         pending.token.attempt = pending.token.attempt.checked_add(1).ok_or_else(|| {
             MidgeError::Fenced("compaction publication attempt number exhausted".into())
         })?;
+        if phase == CompactionPublishPhase::SelectedCommitted {
+            return Self::dispatch_selected(event_loop, deadline);
+        }
         let checkpoint = (phase == CompactionPublishPhase::ManifestPublished
             && !event_loop.state.is_memory_mode()
             && event_loop
@@ -1876,6 +1901,11 @@ impl CompactionCoordinator {
     ) {
         event_loop.authority.compaction_fence.degrade();
         event_loop.publish_snapshot();
+        if event_loop.state.manifest.is_selected() {
+            // Only the ROOT owner can retire these immutable inputs. Bare
+            // names do not identify their generations or prove them unpinned.
+            return;
+        }
         if let (Some(hybrid), Some(token)) = (
             &event_loop.actors.cloud_coordinator.hybrid_storage,
             reservation,
@@ -2060,7 +2090,10 @@ impl CompactionCoordinator {
             .active_manual_compaction();
         let input_ssts = &pending.token.input_ssts;
         let output_ssts = &pending.token.output_ssts;
-        if !pending.move_sources.is_empty() {
+        let refused_capture = pending.capture_exceeds_capacity(error);
+        if refused_capture {
+            Self::discard_selected_scratch(event_loop);
+        } else if !pending.move_sources.is_empty() {
             event_loop.authority.compaction_fence.degrade();
         }
         let authoritative = pending.move_sources.is_empty()
@@ -2105,9 +2138,18 @@ impl CompactionCoordinator {
                 error,
             );
         }
-        let wait_error = error.replay();
-        Self::record_publish_failure(event_loop, pending.token.request_id, error);
-        Self::complete_pending_waits(event_loop, false, Some(&wait_error));
+        if refused_capture {
+            // As with compute admission, pressure is not a storage failure.
+            // Report it even while an unrelated compaction is still active.
+            event_loop
+                .state
+                .diagnostics
+                .record(cntryl_midge_core::telemetry::metrics::Metrics::record_compaction_failure);
+            Self::fail_pending_compaction_waits(event_loop, error);
+        } else {
+            Self::record_publish_failure(event_loop, pending.token.request_id, error);
+            Self::complete_pending_waits(event_loop, false, Some(error));
+        }
         event_loop.restore_publication_deferred_message();
         event_loop.schedule_next_flush_worker();
         event_loop.drain_auto_flush_memtables();

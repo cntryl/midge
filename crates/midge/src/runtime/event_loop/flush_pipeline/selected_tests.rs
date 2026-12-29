@@ -126,6 +126,9 @@ fn should_launch_background_compaction_when_a_selected_flush_reaches_the_trigger
 
     // Act
     FlushCoordinator::flush_memtable(&mut runtime, 42, 0);
+    let build = recv_flush_result(&runtime);
+    assert!(matches!(build, FlushWorkerResult::LocalBuilt(_)));
+    runtime.handle_flush_worker_result(build);
     let result = recv_flush_result(&runtime);
     runtime.handle_flush_worker_result(result);
 
@@ -161,6 +164,9 @@ fn should_fence_the_frozen_rows_when_installing_a_committed_flush_fails() -> Mid
         FlushCoordinator::flush_memtable(&mut runtime, request_id, 0);
         (request_id, response)
     });
+    let build = recv_flush_result(&runtime);
+    assert!(matches!(build, FlushWorkerResult::LocalBuilt(_)));
+    runtime.handle_flush_worker_result(build);
     let result = recv_flush_result(&runtime);
     let FlushWorkerResult::Local(completion) = &result else {
         panic!("expected a local flush")

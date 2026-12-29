@@ -3,8 +3,8 @@
 use super::{Arc, EventLoop, FlushIdentity, ImmutableFlush};
 use crate::runtime::{
     actors::flush::{
-        CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask, LocalFlushCompletion,
-        LocalFlushTask,
+        CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask, LocalBuildCompletion,
+        LocalBuildTask, LocalFlushCompletion, LocalFlushTask,
     },
     event_loop::coordination::ManifestPublicationOwner,
 };
@@ -19,6 +19,42 @@ enum FlushSelection {
 }
 
 impl EventLoop {
+    /// Called only after local WAL sync and flush worker shutdown. The
+    /// journal checks the candidate digest, current lease and all selected
+    /// references before removal. Leave uncertain or unlogged data alone.
+    pub(in crate::runtime::event_loop) fn discard_unpublished_local_flushes(&self) {
+        let Ok(catalog) = self.state.wal.local_catalog() else {
+            return;
+        };
+        if self.state.ensure_metadata_current().is_err() {
+            return;
+        }
+        let deadline =
+            cntryl_midge_core::OperationDeadline::from_budget(self.pipeline.storage_io_timeout);
+        for (&id, family) in &self.state.column_families {
+            for flush in &family.immutable_flushes {
+                let Some(output) = &flush.local_output else {
+                    continue;
+                };
+                if deadline.is_expired()
+                    || flush.writer_epoch != self.state.writer_epoch
+                    || self.state.wal.frontiers.local_durable() < flush.sequence
+                    || self
+                        .state
+                        .family_awaits_flush_for_durability(id, flush.sequence)
+                {
+                    continue;
+                }
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::flush_worker::before_discard_unpublished"
+                );
+                if let Err(error) = catalog.discard_candidate(output, deadline.remaining()) {
+                    tracing::warn!(%error, "retaining unpublished flush output");
+                }
+            }
+        }
+    }
+
     pub(super) fn await_flush_coverage(&mut self, flush_id: u64) -> bool {
         if self.state.wal.cloud_owner().is_none()
             || self.state.wal.pending_writes == 0
@@ -55,6 +91,18 @@ impl EventLoop {
                 "invalid selected flush authority".into(),
             ));
         }
+        // A local candidate is an independent immutable file. Acquire the
+        // shared publication turn only after the worker has verified it.
+        if self.state.wal.cloud_owner().is_none() && flush.local_output.is_none() {
+            return self.actors.flush_actor.submit_local_build(LocalBuildTask {
+                identity,
+                builds: self.state.flush_metrics.builds.clone(),
+                memtable: flush.memtable.clone(),
+                installed: Arc::clone(self.state.local_selection()?),
+                page_bytes: crate::config::SST_BLOCK_SIZE,
+                compression: self.pipeline.compression.clone(),
+            });
+        }
         let owner = ManifestPublicationOwner::Flush {
             flush_id: identity.flush_id,
         };
@@ -70,9 +118,8 @@ impl EventLoop {
                 .ok_or_else(|| MidgeError::Fenced("missing cloud flush budget".into()))?;
             self.actors.flush_actor.submit_cloud(CloudFlushTask {
                 identity,
-                handle: owner
-                    .flush_handle()
-                    .with_storage(self.actors.wal_actor.storage_budget().cloned()),
+                builds: self.state.flush_metrics.builds.clone(),
+                handle: owner.flush_handle(),
                 memory,
                 timeout: self.pipeline.storage_io_timeout,
                 flush: CloudFlush {
@@ -81,7 +128,7 @@ impl EventLoop {
                     family: identity.cf_id,
                     through: identity.sequence,
                     memtable: flush.memtable.clone(),
-                    page_bytes: 32 * 1024,
+                    page_bytes: crate::config::SST_BLOCK_SIZE,
                     compression: self.pipeline.compression.clone(),
                 },
             })?;
@@ -113,6 +160,10 @@ impl EventLoop {
         }
         let task = LocalFlushTask {
             identity,
+            table: flush
+                .local_output
+                .clone()
+                .ok_or_else(|| MidgeError::Fenced("missing verified flush candidate".into()))?,
             memtable: flush.memtable.clone(),
             catalog: self.state.wal.local_catalog()?.with_accounting(
                 self.state.metadata_accounting(),
@@ -120,8 +171,6 @@ impl EventLoop {
                 self.state.metadata_medium(),
             ),
             installed: Arc::clone(self.state.local_selection()?),
-            page_bytes: 32 * 1024,
-            compression: self.pipeline.compression.clone(),
             timeout: self.pipeline.storage_io_timeout,
         };
         self.actors.flush_actor.submit_local(task)
@@ -166,8 +215,31 @@ impl EventLoop {
                 }
             }
         }
+        self.record_published_flush(identity.flush_id, bytes);
         self.settle_installed_flush(identity, &output.name(), bytes, None, false);
         Ok(output)
+    }
+
+    pub(super) fn handle_local_build(&mut self, completion: LocalBuildCompletion) -> bool {
+        let identity = completion.identity;
+        let staged = completion.result.and_then(|table| {
+            self.validate_flush_owner(identity)?;
+            let (_, flush) = self
+                .state
+                .immutable_flush_by_id_mut(identity.flush_id)
+                .ok_or_else(|| MidgeError::Fenced("missing immutable flush owner".into()))?;
+            if table.id().family != identity.cf_id || flush.local_output.is_some() {
+                return Err(MidgeError::Fenced("stale local flush candidate".into()));
+            }
+            flush.local_output = Some(table);
+            flush.phase = super::ImmutableFlushPhase::Queued;
+            Ok(())
+        });
+        if let Err(error) = staged {
+            self.fail_flush_pipeline(identity.flush_id, None, &error);
+            return false;
+        }
+        true
     }
 
     pub(super) fn handle_local_flush(
@@ -176,6 +248,7 @@ impl EventLoop {
     ) -> Option<TableId> {
         self.finish_selected_flush(
             completion.identity,
+            completion.publish_ns,
             completion
                 .result
                 .map(|(cut, id)| FlushSelection::Local(cut, id)),
@@ -188,6 +261,7 @@ impl EventLoop {
     ) -> Option<TableId> {
         self.finish_selected_flush(
             completion.identity,
+            completion.publish_ns,
             completion.result.map(FlushSelection::Cloud),
         )
     }
@@ -195,8 +269,12 @@ impl EventLoop {
     fn finish_selected_flush(
         &mut self,
         identity: FlushIdentity,
+        publish_ns: Option<u64>,
         result: MidgeResult<FlushSelection>,
     ) -> Option<TableId> {
+        if let Some(elapsed) = publish_ns {
+            self.state.flush_metrics.record_publish(elapsed);
+        }
         let result = result.and_then(|selected| {
             self.install_selected_flush(identity, selected)
                 .map_err(|error| {

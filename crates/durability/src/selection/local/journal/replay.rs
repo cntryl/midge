@@ -139,7 +139,12 @@ impl Journal {
         workspace: &ResourceBudget,
         compression: &CompressionPolicy,
     ) -> MidgeResult<()> {
-        let factory = TableFactory::new(self, family, 32 * 1024, compression.clone())?;
+        let factory = TableFactory::new(
+            self,
+            family,
+            TableFactory::DEFAULT_PAGE_BYTES,
+            compression.clone(),
+        )?;
         let mut proofs = sources
             .iter()
             .map(|table| factory.flush(table, through, workspace))

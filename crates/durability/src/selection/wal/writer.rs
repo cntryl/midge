@@ -16,6 +16,28 @@ pub struct SegmentWriter<W> {
     failed: bool,
 }
 
+impl SegmentWriter<cntryl_midge_core::io::stream::FileWriter> {
+    /// The journal holds the writer lease through both append and rollback.
+    /// Preserve every prior flushed group, including any buffered commits.
+    /// Neither a successful rollback nor a failed one unpoisons the writer.
+    pub(in crate::selection) fn append_and_flush(
+        &mut self,
+        append: impl FnOnce(&mut Self) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        let start = self.end;
+        if let Err(error) = append(self).and_then(|()| self.flush()) {
+            self.failed = true;
+            self.dst.rollback_append(start).map_err(|rollback| {
+                MidgeError::RecoveryFailed(format!(
+                    "WAL append failed ({error}), rollback failed ({rollback})"
+                ))
+            })?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl<W: Write> SegmentWriter<W> {
     pub(in crate::selection) fn is_empty(&self) -> bool {
         !self.failed && self.progress.maxima.is_empty()
@@ -85,6 +107,18 @@ impl<W: Write> SegmentWriter<W> {
             .end
             .checked_add(frame.len() as u64)
             .ok_or_else(|| invalid("WAL offset overflow"))?;
+        if self.end != 0 {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::wal::partial_write_then_no_space",
+                |_| {
+                    self.dst
+                        .write_all(&frame[..frame.len() / 2])
+                        .map_err(MidgeError::Io)?;
+                    self.dst.flush().map_err(MidgeError::Io)?;
+                    Err(MidgeError::NoSpace("after partial WAL frame write".into()))
+                }
+            );
+        }
         self.dst.write_all(frame).map_err(MidgeError::Io)?;
         self.end = end;
         self.hash.update(frame);

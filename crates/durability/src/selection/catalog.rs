@@ -105,8 +105,43 @@ impl Encoded {
             (&root.intents, &self.intents),
         ] {
             let mut file = new_file(fs, &metadata_path(reference)?)?;
+            if reference == &root.manifest {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::catalog::before_manifest_write",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "manifest write".into()
+                    ))
+                );
+            } else {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::catalog::before_intents_write",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "intents write".into()
+                    ))
+                );
+            }
             file.write_at(0, bytes::Bytes::copy_from_slice(bytes))
                 .map_err(FsError::into_midge)?;
+            if reference == &root.manifest {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::catalog::before_manifest_sync",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "manifest sync".into()
+                    ))
+                );
+            } else {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::catalog::before_intents_sync",
+                    |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                        "intents sync".into()
+                    ))
+                );
+            }
+            if reference.kind == Kind::Manifest {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::selection::before_manifest_sync"
+                );
+            }
             file.sync(Durability::Durable)
                 .map_err(FsError::into_midge)?;
         }

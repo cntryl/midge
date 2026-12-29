@@ -35,6 +35,12 @@ pub(crate) struct CompactionPublicationToken {
     pub started_at: Option<std::time::Instant>,
 }
 
+impl CompactionPublicationToken {
+    pub(crate) fn is_promotion(&self) -> bool {
+        !self.input_ssts.is_empty() && self.input_ssts == self.output_ssts
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPublishPhase {
     /// FORMAT 11 atomically selects replacement tables and settles its intent.

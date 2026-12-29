@@ -99,6 +99,56 @@ fn should_refuse_a_stale_replacement_when_another_compaction_retires_the_inputs(
 }
 
 #[test]
+fn should_keep_all_referenced_objects_when_discarding_rejected_work() -> MidgeResult<()> {
+    // Arrange
+    let device = CrashDevice::new();
+    let budget = ResourceBudget::new(8 * 1024 * 1024);
+    let (_writer, catalog) = flushed(&device, &budget)?;
+    let task = candidate(&catalog, &budget)?;
+    let selected = task.installed.catalog().tables().next().unwrap().1;
+    let output = &task.outputs[0];
+    let intent = [10; 16];
+    catalog.publish(
+        task.installed.root(),
+        intent,
+        CatalogEdit::PrepareCompaction {
+            inputs: vec![selected.id().table],
+            level: 1,
+            outputs: vec![output.clone()],
+        },
+        TIMEOUT,
+    )?;
+
+    // Act
+    let live = catalog.discard_candidate(selected, TIMEOUT);
+    let prepared = catalog.discard_candidate(output, TIMEOUT);
+    let cut = catalog.selected(TIMEOUT)?;
+    assert!(cut.catalog().pending(intent));
+    catalog.publish(
+        cut.root(),
+        [11; 16],
+        CatalogEdit::CommitIntent(intent),
+        TIMEOUT,
+    )?;
+    let retired = catalog.discard_candidate(selected, TIMEOUT);
+
+    // Assert
+    assert!(live.is_err() && prepared.is_err() && retired.is_err());
+    let after = catalog.selected(TIMEOUT)?;
+    assert!(after.catalog().retired(selected.id().table));
+    assert!(after.catalog().tables().eq([(1, output)]));
+    for table in [selected, output] {
+        let fs = device.fs();
+        let reader = table.open_local(&fs, budget.clone().into())?;
+        assert!(matches!(
+            reader.get(b"key", 3, 0)?,
+            KeyState::Value(value, 2, None, _) if value.as_ref() == b"live"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn should_refuse_publication_when_the_verified_table_is_missing_or_belongs_to_another_job(
 ) -> MidgeResult<()> {
     // Arrange

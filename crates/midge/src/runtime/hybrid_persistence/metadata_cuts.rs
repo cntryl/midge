@@ -1,6 +1,5 @@
 //! Optimistic metadata publication of locally ordered, immutable control cuts.
 
-use super::format10_writer::Format10Writer;
 use super::metadata_snapshot::{ManifestSuccessor, MetadataMirrorCache};
 use super::{decode_generation_manifest, CloudMetadataMirrorContext};
 use crate::runtime::CapturedMetadataCut;
@@ -37,21 +36,7 @@ pub(crate) fn mirror_captured_control_metadata_within(
     }
     let local = cut.bodies();
     cut.proof.validate(local)?;
-    let format_10 = local
-        .get(cntryl_midge_durability::metadata::files::FORMAT)
-        .is_some_and(|format| format == b"midge-format-version=10\n");
-    let mut writer = format_10
-        .then(|| {
-            context
-                .publication_lock
-                .lock_format_10_writer(context.deadline.remaining())
-        })
-        .transpose()?;
-    let candidate = if format_10 {
-        decode_format10_cut_manifest(local, context.deadline)?
-    } else {
-        super::metadata_snapshot::decode_manifest_bodies(local, context.deadline)?
-    };
+    let candidate = super::metadata_snapshot::decode_manifest_bodies(local, context.deadline)?;
     let successor = ManifestSuccessor::new(&candidate, context.publication_lock, context.deadline)?;
     let mut fresh = false;
     loop {
@@ -59,26 +44,13 @@ pub(crate) fn mirror_captured_control_metadata_within(
         let selected = selected_with_admission(&context, fresh)?;
         if covered(&selected, cut)? {
             cut.mark_committed();
-            collect_if_idle(&context, selected.generation.as_ref(), writer.as_deref());
+            collect_if_idle(&context, selected.generation.as_ref());
             return Ok(());
         }
         if let Some(cache) = &selected.cache {
             successor.validate(&cache.manifest)?;
         }
-        if let Some(writer) = &mut writer {
-            if writer.settle_unanswered(&context, selected.generation.as_ref())? {
-                fresh = true;
-                continue;
-            }
-        }
-        let (generation, publication_id) = stage_cut(
-            &context,
-            local,
-            &candidate,
-            &selected,
-            cut,
-            writer.as_deref(),
-        )?;
+        let generation = stage_cut(&context, local, &candidate, &selected, cut)?;
         let mut staged = MetadataMirrorCache::new(
             generation.clone(),
             context.authority.writer_epoch,
@@ -89,9 +61,6 @@ pub(crate) fn mirror_captured_control_metadata_within(
         staged.terminal_witnesses = cut.terminal_witnesses();
         cut.remember_staged(staged.clone());
         validate_publication_authority(&context, &mut validate_lease)?;
-        if let (Some(writer), Some(publication_id)) = (&mut writer, publication_id) {
-            writer.begin_switch(publication_id, selected.generation.as_ref(), &generation);
-        }
         match context.authority.store.publish_committed_metadata(
             context.authority.holder_id,
             context.authority.writer_epoch,
@@ -103,14 +72,12 @@ pub(crate) fn mirror_captured_control_metadata_within(
                 // A native validated checksum receipt, or the store's exact
                 // pinned readback, proves this cut selected even when a later
                 // cut has already advanced the pointer before this returns.
-                finish_switch(&context, writer.as_deref_mut());
                 install_cache(&context, staged)?;
                 cut.mark_committed();
-                collect_if_idle(&context, Some(&generation), writer.as_deref());
+                collect_if_idle(&context, Some(&generation));
                 return Ok(());
             }
             Err(LeaseError::AcquisitionFailed(_)) => {
-                finish_switch(&context, writer.as_deref_mut());
                 fresh = true;
             }
             Err(
@@ -121,17 +88,10 @@ pub(crate) fn mirror_captured_control_metadata_within(
                 // Unknown effects remain owned unless an exact later selected
                 // body proves coverage. Do not retry their write blindly.
                 resolve_uncertain(&context, cut, error, &mut validate_lease)?;
-                finish_switch(&context, writer.as_deref_mut());
                 return Ok(());
             }
             Err(error) => return Err(error.into_validation_error("captured metadata publication")),
         }
-    }
-}
-
-fn finish_switch(context: &CloudMetadataMirrorContext<'_>, writer: Option<&mut Format10Writer>) {
-    if let Some(writer) = writer {
-        writer.finish_switch(context);
     }
 }
 
@@ -266,7 +226,7 @@ fn load_selected_cut(
     generation: CloudMetadataGeneration,
     memory: std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
 ) -> MidgeResult<SelectedCut> {
-    let (bodies, chain_cut) = if super::metadata_chain::is_chain(&generation) {
+    let (bodies, cut) = if super::metadata_chain::is_chain(&generation) {
         super::metadata_chain::read_with_cut_reserved(
             context.cloud,
             &generation,
@@ -283,11 +243,6 @@ fn load_selected_cut(
             )?,
             None,
         )
-    };
-    let cut = if generation.uses_format_10() {
-        read_format10_cut_proof(context, &generation, &bodies, &memory)?
-    } else {
-        chain_cut
     };
     let decode_memory = context.publication_lock.reserve_selected_decode_workspace(
         &memory,
@@ -310,36 +265,6 @@ fn load_selected_cut(
         _memory: Some(memory),
         _decode_memory: decode_memory,
     })
-}
-
-fn read_format10_cut_proof(
-    context: &CloudMetadataMirrorContext<'_>,
-    generation: &CloudMetadataGeneration,
-    bodies: &BTreeMap<String, Vec<u8>>,
-    memory: &std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
-) -> MidgeResult<Option<crate::runtime::MetadataCutProof>> {
-    let Some(object) = generation.objects.iter().find(|object| {
-        object.file_name == cntryl_midge_durability::metadata::files::CLOUD_CUT_PROOF
-    }) else {
-        return Ok(None);
-    };
-    if object.len > cntryl_midge_durability::metadata::files::MAX_CLOUD_CUT_PROOF_BYTES as u64 {
-        return Err(MidgeError::ResourceLimit(
-            "cloud metadata cut proof exceeds its byte bound".into(),
-        ));
-    }
-    let bytes = cntryl_midge_storage::cloud::BlockingCloud::new(context.cloud, context.deadline)
-        .with_reservation(std::sync::Arc::clone(memory))
-        .get_exact_len(&object.object_key, object.len)?
-        .ok_or_else(|| {
-            MidgeError::Corruption("committed FORMAT 10 metadata cut proof is missing".into())
-        })?;
-    if crc32c::crc32c(&bytes) != object.crc32c {
-        return Err(MidgeError::Corruption(
-            "committed FORMAT 10 metadata cut proof mismatches its checksum".into(),
-        ));
-    }
-    crate::runtime::MetadataCutProof::decode_cloud_body(&bytes, bodies).map(Some)
 }
 
 fn covered(selected: &SelectedCut, cut: &CapturedMetadataCut) -> MidgeResult<bool> {
@@ -370,8 +295,7 @@ fn stage_cut(
     candidate: &cntryl_midge_durability::metadata::Manifest,
     selected: &SelectedCut,
     cut: &CapturedMetadataCut,
-    writer: Option<&Format10Writer>,
-) -> MidgeResult<(CloudMetadataGeneration, Option<uuid::Uuid>)> {
+) -> MidgeResult<CloudMetadataGeneration> {
     let id = selected
         .generation
         .as_ref()
@@ -381,69 +305,23 @@ fn stage_cut(
         .ok_or_else(|| {
             MidgeError::ResourceLimit("shared metadata generation ordinal exhausted".into())
         })?;
-    let publication_id = writer.map(|_| uuid::Uuid::new_v4());
-    let objects = if let Some(publication_id) = publication_id {
-        if let Some(previous) = &selected.generation {
-            let _turn = context
-                .publication_lock
-                .lock_for(context.deadline.remaining())
-                .ok_or_else(|| {
-                    MidgeError::Timeout("FORMAT 10 staging waits for retention authority".into())
-                })?;
-            super::metadata_retention::reclaim_format10_stages(context, previous, writer)?;
-        }
-        let proof_body = cut.proof.cloud_body()?;
-        let (horizon, objects) = super::publish_format10_closure(
-            context.cloud,
-            context.deadline,
-            publication_id,
-            context.authority.writer_epoch,
-            local,
-            Some(&proof_body),
-            &cut.memory_reservation(),
-        )?;
-        if horizon != candidate.edit_checkpoint_id {
-            return Err(MidgeError::Corruption(
-                "captured FORMAT 10 manifest horizon changed before publication".into(),
-            ));
-        }
-        objects
-    } else {
-        super::metadata_chain::publish_with_cut(
-            context,
-            local,
-            selected.generation.as_ref(),
-            selected.bodies.as_ref(),
-            selected.cache.as_ref().map(|cache| &cache.fingerprints),
-            id,
-            Some(cut),
-        )?
-    };
+    let objects = super::metadata_chain::publish_with_cut(
+        context,
+        local,
+        selected.generation.as_ref(),
+        selected.bodies.as_ref(),
+        selected.cache.as_ref().map(|cache| &cache.fingerprints),
+        id,
+        Some(cut),
+    )?;
     cntryl_midge_core::failpoints::fail_point!(
         "midge::cloud::after_metadata_chain_upload_before_pointer_cas"
     );
-    Ok((
-        CloudMetadataGeneration {
-            id,
-            manifest_horizon: candidate.edit_checkpoint_id,
-            objects,
-        },
-        publication_id,
-    ))
-}
-
-fn decode_format10_cut_manifest(
-    bodies: &BTreeMap<String, Vec<u8>>,
-    deadline: &OperationDeadline,
-) -> MidgeResult<cntryl_midge_durability::metadata::Manifest> {
-    use cntryl_midge_durability::metadata::local_authority::{LocalMetadataAuthority, Stream};
-    let stream = LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Manifest)?;
-    cntryl_midge_durability::metadata::ManifestPersistence::decode_format_10_stream(
-        stream.base,
-        stream.checkpoint,
-        stream.segments,
-        Some(&cntryl_midge_core::common::DeadlineScope::new(*deadline)),
-    )
+    Ok(CloudMetadataGeneration {
+        id,
+        manifest_horizon: candidate.edit_checkpoint_id,
+        objects,
+    })
 }
 
 fn install_cache(
@@ -489,7 +367,6 @@ fn resolve_uncertain(
 fn collect_if_idle(
     context: &CloudMetadataMirrorContext<'_>,
     generation: Option<&CloudMetadataGeneration>,
-    writer: Option<&Format10Writer>,
 ) {
     let Some(generation) = generation else {
         return;
@@ -498,11 +375,6 @@ fn collect_if_idle(
         return;
     };
     if context.publication_lock.pending_captures() == 0 {
-        super::metadata_retention::collect_after_commit(
-            context,
-            generation,
-            &mut guard.retention,
-            writer,
-        );
+        super::metadata_retention::collect_after_commit(context, generation, &mut guard.retention);
     }
 }

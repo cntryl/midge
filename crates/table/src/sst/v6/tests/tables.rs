@@ -409,6 +409,49 @@ fn should_write_the_same_v6_bytes_when_sorted_rows_arrive_one_at_a_time() {
 }
 
 #[test]
+fn should_preserve_large_values_when_adaptive_compression_cannot_fit_the_writer_budget() {
+    // Arrange
+    let pool = ResourceBudget::new(576 * 1024);
+    let builder = Builder {
+        table: [1; 16],
+        family: 4,
+        page_bytes: 4096,
+        compression: CompressionPolicy::default(),
+    };
+    let mut bytes = vec![];
+    let value = vec![7; 256 * 1024];
+    let mut writer = builder.stream(&mut bytes, &pool).unwrap();
+
+    // Act
+    writer.push(point(b"a", 1, 1)).unwrap();
+    writer
+        .push_borrowed(b"b", Some(&value), 9, EntryType::Put, Some(42))
+        .unwrap();
+    writer.push(point(b"c", 2, 2)).unwrap();
+    writer.finish(&[]).unwrap();
+
+    // Assert
+    assert!((2 * value.len()..=pool.limit()).contains(&pool.peak()));
+    assert_eq!(pool.used(), 0);
+    let object = Object {
+        bytes: bytes.into(),
+        requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let reader = Reader::open(
+        Box::new(object),
+        [1; 16],
+        4,
+        ResourceBudget::new(1024 * 1024).into(),
+    )
+    .unwrap();
+    reader.verify().unwrap();
+    assert!(
+        matches!(reader.get(b"b", 9, 41).unwrap(), KeyState::Value(v, 9, Some(42), _) if v[..] == value)
+    );
+    assert_eq!(reader.get(b"b", 9, 42).unwrap(), KeyState::Tombstone(9));
+}
+
+#[test]
 fn should_disallow_finishing_after_a_conflicting_row_or_exhausted_budget() {
     for (budget, value) in [(1024 * 1024, 1), (4096, 42)] {
         // Arrange
@@ -471,6 +514,39 @@ fn should_stream_physical_versions_within_compaction_memory_across_partition_bou
     assert_eq!(remaining[2].key, 2049_u32.to_be_bytes());
     assert!(object.requests.load(Ordering::Relaxed) < 12);
     assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn should_return_one_visible_version_when_a_key_spans_distinct_sequence_pages() {
+    // Arrange
+    let mut rows = vec![point(b"a", 1, 1)];
+    rows.extend((1..=20).rev().map(|sequence| point(b"b", sequence, 2)));
+    rows.push(point(b"c", 1, 3));
+    let object = table(rows, &[]);
+    let pool = ResourceBudget::new(256 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+    reader.verify().unwrap();
+    assert!(reader.properties().unwrap().data_pages > 3);
+
+    // Act
+    for snapshot in [1, 11, 20] {
+        for reverse in [false, true] {
+            let scan = reader.state_scan(None, None, reverse, snapshot, 0).unwrap();
+            let visible: Vec<_> = scan
+                .map(|item| match item.unwrap() {
+                    (key, KeyState::Value(_, sequence, ..)) => (key[0], sequence),
+                    _ => panic!("expected a visible value"),
+                })
+                .collect();
+
+            // Assert
+            let mut expected = [(b'a', 1), (b'b', snapshot), (b'c', 1)];
+            if reverse {
+                expected.reverse();
+            }
+            assert_eq!(visible, expected, "snapshot={snapshot}, reverse={reverse}");
+        }
+    }
 }
 
 #[test]

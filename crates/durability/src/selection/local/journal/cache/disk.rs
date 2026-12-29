@@ -2,6 +2,7 @@
 
 use super::{CacheJournal, LeaderStore, Prefix, Selector, DEFAULT_STORAGE_IO_TIMEOUT};
 use crate::selection::local::{check_namespace, read};
+use crate::selection::table::VerifiedTable;
 use cntryl_midge_core::{
     io::{FsError, FsPath},
     MidgeError, MidgeResult,
@@ -19,27 +20,57 @@ impl CacheJournal {
     ///
     /// # Errors
     /// Refuses an unreadable cache inventory or unrepresentable total.
-    pub fn attach_storage_budget(&mut self, limit: u64) -> MidgeResult<LocalStorageBudget> {
+    pub(in crate::selection) fn attach_storage_budget<'a>(
+        &mut self,
+        limit: u64,
+        selected: impl Fn(&str) -> Option<&'a VerifiedTable>,
+    ) -> MidgeResult<LocalStorageBudget> {
+        self.check()?;
         let fs = &self.journal.selector.fs;
-        let mut bytes = 0_u64;
+        let mut wal = 0_u64;
+        let mut scratch = 0_u64;
         for entry in fs
             .list_dir(&FsPath::new("."))
             .map_err(FsError::into_midge)?
         {
-            if entry.is_dir
-                || !(entry.name.starts_with("WAL-") || entry.name.starts_with("HISTORY-"))
-            {
+            if entry.is_dir {
                 continue;
             }
+            // Selected cloud tables live remotely. A local output can survive
+            // a crash or a failed unlink, but a name alone never authorizes
+            // us to delete it. Account its full extent until proven removed.
+            let bytes = if entry.name.starts_with("WAL-") || entry.name.starts_with("HISTORY-") {
+                &mut wal
+            } else if std::path::Path::new(&entry.name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+            {
+                if selected(&entry.name).is_some_and(|output| self.discard_scratch(output)) {
+                    continue;
+                }
+                &mut scratch
+            } else {
+                continue;
+            };
             let size = fs
                 .metadata(&FsPath::new(entry.name))
                 .map_err(FsError::into_midge)?
                 .len;
-            bytes = bytes
+            *bytes = bytes
                 .checked_add(size)
-                .ok_or_else(|| MidgeError::NoSpace("private WAL inventory overflow".into()))?;
+                .ok_or_else(|| MidgeError::NoSpace("private cache inventory overflow".into()))?;
         }
-        let budget = LocalStorageBudget::new(limit, bytes);
+        let budget = LocalStorageBudget::for_recovery(limit, wal);
+        budget.reconcile_startup_scratch_residue(scratch)?;
+        let authority = self
+            .authority
+            .upgrade()
+            .ok_or_else(|| MidgeError::Fenced("private cache closed".into()))?;
+        authority.check()?;
+        authority
+            .storage
+            .set(budget.clone())
+            .map_err(|_| MidgeError::Fenced("duplicate private cache budget".into()))?;
         self.journal.selector.private_history =
             Some(crate::selection::history::PrivateHistory::new(
                 budget.clone(),
@@ -50,6 +81,33 @@ impl CacheJournal {
             pending: Vec::new(),
         });
         Ok(budget)
+    }
+
+    fn discard_scratch(&self, table: &VerifiedTable) -> bool {
+        let selector = &self.journal.selector;
+        let root = &selector.selected;
+        let fs = selector.fs.as_ref();
+        if selector.fenced || self.check().is_err() {
+            return false;
+        }
+        let mut removed = false;
+        let _ = selector.lease.with_writer_epoch(
+            &selector.lease.journal_holder(root.owner),
+            root.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut || {
+                if check_namespace(fs, selector.namespace).is_ok()
+                    && read(fs, root.database).is_ok_and(|current| current == *root)
+                    && table.check_contents(fs).is_ok()
+                    && self.check().is_ok()
+                {
+                    let path = FsPath::new(table.id().name());
+                    removed =
+                        fs.remove_file(&path).is_ok() || matches!(fs.exists(&path), Ok(false));
+                }
+            },
+        );
+        removed
     }
 }
 

@@ -2628,7 +2628,10 @@ mod local_wal_retention {
         let after_run1 = selected_root(temp.path());
         assert!(after_run1.wal.is_none());
         assert!(after_run1.retired >= 2);
-        assert_eq!(crate::common::sealed_wal_segment_files(temp.path()), [] as [std::path::PathBuf; 0]);
+        assert_eq!(
+            crate::common::sealed_wal_segment_files(temp.path()),
+            [] as [std::path::PathBuf; 0]
+        );
 
         // Act: run 2 seals one segment that an idle family keeps.
         let mut engine = Engine::open(options(temp.path())).expect("reopen");

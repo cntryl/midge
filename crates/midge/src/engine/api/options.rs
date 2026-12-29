@@ -1135,7 +1135,7 @@ impl OpenOptionsBuilder {
     /// the TTL. The holder's local validity stays monotonic, but a provider
     /// lease also checks its own document's expiry by this clock when it
     /// renews or publishes, so advancing a live holder's clock fences it.
-    #[cfg(any(feature = "internal-testing", all(test, feature = "failpoints")))]
+    #[cfg(any(feature = "internal-testing", test))]
     #[doc(hidden)]
     #[must_use]
     pub fn lease_clock_for_testing(mut self, clock: Arc<dyn crate::Clock>) -> Self {

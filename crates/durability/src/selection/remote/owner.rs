@@ -24,7 +24,7 @@ mod family;
 mod flush;
 mod tables;
 pub use checkpoint::CloudCheckpoint;
-pub use compaction::{CloudCompaction, CloudCompactionHandle};
+pub use compaction::{CloudCompaction, CloudCompactionHandle, CompactionPartitions};
 pub use family::{FamilyChange, FamilyEdit};
 pub use flush::{CloudFlush, CloudFlushHandle};
 
@@ -105,6 +105,19 @@ impl Drop for CacheOwner {
 }
 
 impl CacheOwner {
+    /// All workers staging private files, including recovery before engine
+    /// admission, share the inventory attached to this exact cache.
+    #[must_use]
+    pub fn storage_budget(&self) -> Option<cntryl_midge_storage::LocalStorageBudget> {
+        self.mailbox
+            .as_ref()?
+            .authority
+            .upgrade()?
+            .storage
+            .get()
+            .cloned()
+    }
+
     /// A previously accepted WAL is waiting for its immutable upload to recover.
     #[must_use]
     pub fn retrying_upload(&self) -> bool {
@@ -297,6 +310,28 @@ impl Writer {
         Ok(self.bound_cache(journal, fs)?.lock.retain())
     }
 
+    /// Account for existing cache files and retry cleanup of scratch copies
+    /// only when this writer still selects their exact remote generation.
+    ///
+    /// # Errors
+    /// Refuses stale bindings and unreadable or over-budget inventories.
+    pub fn attach_storage_budget(
+        &self,
+        journal: &mut CacheJournal,
+        fs: &Arc<dyn Fs>,
+        limit: u64,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<cntryl_midge_storage::LocalStorageBudget> {
+        self.bound_cache(journal, fs)?;
+        let io = cntryl_midge_storage::cloud::BlockingCloud::new(&self.store.stores.sst, deadline);
+        journal.attach_storage_budget(limit, |name| {
+            let table = self.catalog.live_table_named(name)?;
+            table.check_remote(&io).ok()?;
+            self.check().ok()?;
+            Some(table)
+        })
+    }
+
     /// Transfer the unique writer after binding its ordered private WAL worker.
     ///
     /// # Errors
@@ -485,7 +520,7 @@ impl Coordinator {
                     return;
                 }
                 Command::Reclaim(limit, reply) => {
-                    self.writer.reclaim_idle(&deadline.earlier(limit));
+                    self.writer.reclaim_before_close(&deadline.earlier(limit));
                     let _ = reply.send(Ok(()));
                 }
                 Command::Release(reply) => {

@@ -18,14 +18,9 @@ use cntryl_midge_storage::{StorageBackend, StorageObjectMetadata};
 use std::sync::Arc;
 
 mod catalog;
-pub(crate) mod format10_admission;
-mod format10_closure;
-mod format10_writer;
 pub(crate) mod metadata_chain;
 mod metadata_cuts;
 mod metadata_retention;
-pub(crate) use format10_closure::{capture_selected_format10_closure, publish_format10_closure};
-pub(crate) use format10_writer::Format10Writer;
 pub(crate) use metadata_cuts::mirror_captured_control_metadata_within;
 pub(crate) mod metadata_snapshot;
 mod orphan_sweep;

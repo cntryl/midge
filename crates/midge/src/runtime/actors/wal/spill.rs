@@ -101,6 +101,11 @@ impl WalActor {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, None)?)?;
         }
         let _memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, None)?;
+        // Synchronous spills bypass the strict pipeline's admission check.
+        // Refuse a busy writer before queuing the WAL receiver or its rows.
+        if effective_durability != DurabilityPolicy::BestEffort {
+            self.validate_writer_admission(state)?;
+        }
         let sequence_plan = self.allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         let op_bytes = Self::preflight_spilled_ops(

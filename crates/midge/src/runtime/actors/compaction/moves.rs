@@ -1,7 +1,7 @@
 use crate::compaction::{strategy::CompactionPurpose, CompactionPlan};
 use cntryl_midge_durability::metadata::FileMeta;
 
-pub(super) fn eligible(plan: &CompactionPlan, files: &[FileMeta]) -> bool {
+pub(super) fn eligible(plan: &CompactionPlan, files: &[FileMeta], selected: bool) -> bool {
     if !matches!(plan.purpose, CompactionPurpose::Merge)
         || !plan.target_files.is_empty()
         || plan.source_files.is_empty()
@@ -34,12 +34,10 @@ pub(super) fn eligible(plan: &CompactionPlan, files: &[FileMeta]) -> bool {
     {
         return false;
     }
-    matches!(
-        cntryl_midge_durability::metadata::manifest::validate_sst_move(
-            files,
-            &captured,
-            plan.target_level
-        ),
-        Ok(false)
-    )
+    let validate = if selected {
+        cntryl_midge_durability::metadata::manifest::validate_move_geometry
+    } else {
+        cntryl_midge_durability::metadata::manifest::validate_sst_move
+    };
+    matches!(validate(files, &captured, plan.target_level), Ok(false))
 }

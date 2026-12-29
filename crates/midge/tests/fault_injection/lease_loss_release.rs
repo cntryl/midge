@@ -20,8 +20,8 @@ fn options(path: &std::path::Path) -> MidgeResult<OpenOptions> {
 }
 
 fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult<()> {
-    // Arrange: the writer stalls just before it appends an accepted flush to
-    // the manifest journal, and one lease renewal stalls past the TTL.
+    // Arrange: hold a finalized candidate before the writer can select its
+    // flush intent, and stall one lease renewal past the TTL.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
@@ -31,9 +31,9 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
     let (entered, waiting) = crossbeam::channel::bounded(1);
     let (resume, held) = crossbeam::channel::bounded::<()>(1);
     let paused = Arc::new(AtomicBool::new(false));
-    fail::cfg_callback("midge::flush_worker::before_manifest_persist", move || {
+    fail::cfg_callback("midge::flush_worker::before_publication", move || {
         if !paused.swap(true, Ordering::AcqRel) {
-            entered.send(()).expect("report the stalled append");
+            entered.send(()).expect("report the stalled publication");
             let _ = held.recv();
         }
     })
@@ -52,7 +52,7 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
     let flush = std::thread::spawn(move || gate.run(|| flusher.flush_cf(&family)));
     waiting
         .recv_timeout(Duration::from_secs(5))
-        .expect("flush reached its manifest append");
+        .expect("flush reached its catalog publication");
 
     // Act: a standby opens as soon as the first writer has lost its lease.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -90,6 +90,13 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
         "takeover {takeover:?} after the loss; successor flush {first_flush:?}; \
          late flush {late_flush:?}; second write {second_write:?}; shutdown {shutdown:?}"
     );
+    assert!(
+        late_flush.is_err(),
+        "superseded publisher succeeded; {context}"
+    );
+    first_flush?;
+    second_write?;
+    shutdown?;
     let reopened = reopened.unwrap_or_else(|error| panic!("reopen failed: {error}; {context}"));
     let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
     for key in [b"a", b"b", b"c"] {
@@ -103,7 +110,7 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
 }
 
 #[test]
-fn should_keep_the_database_usable_when_a_late_renewal_releases_the_lease_during_a_manifest_append()
+fn should_keep_the_database_usable_when_a_late_renewal_releases_the_lease_during_flush_publication()
 {
     // Arrange: the renewal returns after the TTL and releases the lease early.
     let renewal = TTL + TTL / 4;
@@ -116,7 +123,7 @@ fn should_keep_the_database_usable_when_a_late_renewal_releases_the_lease_during
 }
 
 #[test]
-fn should_keep_the_database_usable_when_the_lease_expires_during_a_manifest_append() {
+fn should_keep_the_database_usable_when_the_lease_expires_during_flush_publication() {
     // Arrange: the renewal outlasts the takeover, so the successor waits out
     // the full TTL and skew tolerance.
     let renewal = TTL * 4;

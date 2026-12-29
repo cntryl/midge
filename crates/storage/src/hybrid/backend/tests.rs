@@ -24,6 +24,30 @@ use std::time::{Duration, Instant};
 const PROVIDER_FIXTURE_OBJECT_KEY: &str = "control/provider-error-shape.bin";
 
 #[test]
+fn should_keep_compaction_bytes_charged_when_output_cleanup_is_unconfirmed() {
+    // Arrange
+    let disk = LocalStorageBudget::new(512 * 1024, 0);
+    let available = disk.budget_snapshot().free_bytes;
+    let mut staging = disk.reserve_compaction_staging(1024).unwrap();
+    staging.grow(4096).unwrap();
+
+    // Act
+    let refused = staging.grow(available + 1);
+    staging.retain();
+    drop(staging);
+    let retained = disk.budget_snapshot();
+
+    // Assert
+    assert!(matches!(
+        refused,
+        Err(cntryl_midge_core::MidgeError::NoSpace(_))
+    ));
+    assert_eq!(retained.usage.compaction_staging_reserved_bytes, 4096);
+    assert_eq!(retained.free_bytes, available - 4096);
+    assert!(disk.reserve_compaction_staging(available).is_err());
+}
+
+#[test]
 fn should_explain_local_working_storage_when_cloud_uploads_resume() {
     // Arrange
     let (_cloud, storage) = hybrid_with_mock_cloud();

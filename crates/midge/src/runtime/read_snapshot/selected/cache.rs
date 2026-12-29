@@ -3,6 +3,7 @@
 use super::{Arc, HashMap, MidgeError, MidgeResult, ReadMemory, Reader};
 use cntryl_midge_durability::selection::table::PinnedTable;
 use cntryl_midge_table::sst::read_memory::{IdleReadMemory, ReadShare};
+use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 use parking_lot::Mutex;
 
 struct Slot {
@@ -36,17 +37,24 @@ impl Readers {
         );
     }
 
-    pub(super) fn get(&self, name: &str, memory: &ReadMemory) -> MidgeResult<Arc<Reader<'static>>> {
+    pub(super) fn get(
+        &self,
+        name: &str,
+        memory: &ReadMemory,
+        diagnostics: &crate::diagnostics::RuntimeDiagnostics,
+    ) -> MidgeResult<Arc<Reader<'static>>> {
         let pin = {
             let slots = self.slots.lock();
             let slot = slots.get(name).ok_or_else(|| {
                 MidgeError::Corruption("table outside the selected family".into())
             })?;
             if let Some(reader) = &slot.reader {
+                diagnostics.sst_metrics().record_reader_cache_hit();
                 return Ok(Arc::clone(reader));
             }
             slot.pin.clone()
         };
+        diagnostics.sst_metrics().record_reader_cache_miss();
         // Opening can trigger another eviction. No lock spans I/O.
         let reader = Arc::new(pin.reader(memory.clone())?);
         let mut slots = self.slots.lock();

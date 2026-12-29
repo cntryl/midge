@@ -2853,8 +2853,10 @@ fn row_after_shutdown_and_lost_disk(
     panic: bool,
 ) -> (crate::MidgeResult<()>, Duration, Option<bytes::Bytes>) {
     let directory = tempfile::tempdir().expect("engine directory");
+    let clock = Arc::new(cntryl_midge_core::simulation::clock::SimulatedClock::new());
     let options = || {
         crate::OpenOptions::cloud_simulated(directory.path(), "shutdown-panic", "db")
+            .lease_clock_for_testing(clock.clone())
             .background_compaction(false)
             .build()
             .expect("cloud options")
@@ -2900,7 +2902,8 @@ fn row_after_shutdown_and_lost_disk(
             std::fs::remove_file(&path).expect("lose local file");
         }
     }
-    // The lease may be released by a detached worker after shutdown returns.
+    // A panicked owner cannot publish a release. Expire its cloud claim.
+    clock.advance(Duration::from_mins(5));
     let deadline = Instant::now() + Duration::from_secs(20);
     let engine = loop {
         match crate::Engine::open(options()) {

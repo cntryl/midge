@@ -179,23 +179,56 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
 }
 
 impl SelectedCloudStartup<'_> {
+    fn acquire_cache(
+        &self,
+        store: &ControlStore,
+        genesis: Option<Genesis>,
+        budget: ReplayBudget<'_>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(
+        admission::Acquired,
+        cntryl_midge_durability::lease::LeaseGuard,
+        cntryl_midge_storage::LocalStorageBudget,
+    )> {
+        check_scope(self.scope, "cloud cache acquisition")?;
+        if self.opts.handoff.is_some() {
+            cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
+        }
+        check_scope(self.scope, "cloud cache lock")?;
+        let mut acquired = acquire(store, self.opts, self.fs.clone(), genesis, budget, deadline)?;
+        let guard = acquired.writer.cache_guard(&acquired.cache, &self.fs)?;
+        // Only the exclusive owner of this verified private cache may
+        // discard transaction and ordered-query runs left by its predecessor.
+        crate::runtime::transaction_spill::cleanup_orphaned_runs(self.fs.as_ref())?;
+        check_scope(self.scope, "cloud orphaned spill cleanup")?;
+        match acquired.writer.attach_storage_budget(
+            &mut acquired.cache,
+            &self.fs,
+            self.opts.working_storage_budget_bytes(),
+            deadline,
+        ) {
+            Ok(storage) => Ok((acquired, guard, storage)),
+            Err(error) => {
+                // No user writes were admitted. Allow a retry with enough
+                // space without waiting for the new control lease to expire.
+                let _ = acquired.writer.release(deadline);
+                Err(error)
+            }
+        }
+    }
+
     fn start_with_deadline(
         self,
         deadline: OperationDeadline,
         genesis: Option<Genesis>,
     ) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
-        let SelectedCloudStartup {
-            opts,
-            scope,
-            start,
-            fs,
-            store,
-        } = self;
+        let opts = self.opts;
+        let scope = self.scope;
         check_scope(scope, "cloud startup entry")?;
         let local_cache_path = cache_path(opts)?;
         let memory = EngineMemory::new(opts);
         let timeout = opts.storage_io_timeout();
-        let store = store.clone().with_catalog_budget(&memory.compaction);
+        let store = self.store.clone().with_catalog_budget(&memory.compaction);
         let limits = StartupWalReplay::limits(opts);
         let recovery = CloudRecoveryMemory::new(opts, limits);
         let decode = genesis
@@ -209,23 +242,15 @@ impl SelectedCloudStartup<'_> {
             limits,
             working_bytes: opts.working_storage_budget_bytes(),
         };
-        check_scope(scope, "cloud cache acquisition")?;
-        if opts.handoff.is_some() {
-            cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
-        }
-        check_scope(scope, "cloud cache lock")?;
+        let (acquired, cache_guard, local_storage) =
+            self.acquire_cache(&store, genesis, budget, &deadline)?;
+        let fs = self.fs;
         let admission::Acquired {
             writer,
-            mut cache,
+            cache,
             replay,
             checkpoints,
-        } = acquire(&store, opts, fs.clone(), genesis, budget, &deadline)?;
-        let cache_guard = writer.cache_guard(&cache, &fs)?;
-        // Only the exclusive owner of this verified private cache may
-        // discard transaction and ordered-query runs left by its predecessor.
-        crate::runtime::transaction_spill::cleanup_orphaned_runs(fs.as_ref())?;
-        check_scope(scope, "cloud orphaned spill cleanup")?;
-        let local_storage = cache.attach_storage_budget(opts.working_storage_budget_bytes())?;
+        } = acquired;
         let epoch = replay.root.epoch;
         if let Some(observer) = opts.startup_observer() {
             observer.observe(StartupEvent::LeaseAcquired { epoch });
@@ -266,6 +291,7 @@ impl SelectedCloudStartup<'_> {
             memory.compaction.clone(),
             scope,
         );
+        local_storage.configure_wal_control_headroom();
         runtime_config.local_storage = Some(local_storage);
         let recovered = RuntimeRecoveryMaterialization {
             recovered_sequence: state.applied_sequence,
@@ -287,6 +313,6 @@ impl SelectedCloudStartup<'_> {
                 cache_guard: Some(cache_guard),
             },
         }
-        .start(opts, scope, start)
+        .start(opts, scope, self.start)
     }
 }

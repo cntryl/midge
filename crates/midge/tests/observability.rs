@@ -1,6 +1,8 @@
 //! Engine metrics, read diagnostics, and tracing.
 
 mod common;
+#[path = "common/selected_history.rs"]
+mod fixture;
 
 #[path = "observability/runtime_metrics.rs"]
 mod runtime_metrics;
@@ -231,17 +233,44 @@ mod telemetry_integration {
                 .metrics()
                 .get_runtime_metrics()
                 .expect("runtime metrics");
-            assert_eq!(after.flush_build_count, before.flush_build_count + 1, "{mode}");
-            assert_eq!(after.flush_publish_count, before.flush_publish_count + 1, "{mode}");
-            assert_eq!(after.latency.flush.count, before.latency.flush.count + 1, "{mode}");
-            assert!(after.flush_build_ns_total > before.flush_build_ns_total, "{mode}");
-            assert!(after.flush_publish_ns_total > before.flush_publish_ns_total, "{mode}");
-            assert!(after.flush_build_ns_max > 0 && after.flush_publish_ns_max > 0, "{mode}");
+            assert_eq!(
+                after.flush_build_count,
+                before.flush_build_count + 1,
+                "{mode}"
+            );
+            assert_eq!(
+                after.flush_publish_count,
+                before.flush_publish_count + 1,
+                "{mode}"
+            );
+            assert_eq!(
+                after.latency.flush.count,
+                before.latency.flush.count + 1,
+                "{mode}"
+            );
+            assert!(
+                after.flush_build_ns_total > before.flush_build_ns_total,
+                "{mode}"
+            );
+            assert!(
+                after.flush_publish_ns_total > before.flush_publish_ns_total,
+                "{mode}"
+            );
+            assert!(
+                after.flush_build_ns_max > 0 && after.flush_publish_ns_max > 0,
+                "{mode}"
+            );
             engine.flush_cf(&cf).expect("already flushed");
             let idle = engine.metrics().get_runtime_metrics().unwrap();
             assert_eq!(idle.flush_build_count, after.flush_build_count, "{mode}");
-            assert_eq!(idle.flush_publish_count, after.flush_publish_count, "{mode}");
-            assert_eq!(idle.latency.flush.count, after.latency.flush.count, "{mode}");
+            assert_eq!(
+                idle.flush_publish_count, after.flush_publish_count,
+                "{mode}"
+            );
+            assert_eq!(
+                idle.latency.flush.count, after.latency.flush.count,
+                "{mode}"
+            );
 
             let tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -678,17 +707,8 @@ mod recovery_metrics_api {
     //! Validates engine-level visibility into startup recovery work.
 
     use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-    use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
-
-    fn initialize_format_marker(db_path: &std::path::Path) {
-        let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("initialize engine");
-        engine
-            .shutdown(Duration::from_secs(2))
-            .expect("shutdown initialized engine");
-    }
 
     #[test]
     fn should_report_wal_recovery_counters_when_engine_replays_wal() {
@@ -776,44 +796,45 @@ mod recovery_metrics_api {
     }
 
     #[test]
-    fn should_report_intent_log_replay_metrics_after_reopen_when_manifest_intents_persisted() {
+    fn should_report_one_intent_replay_when_reopening_a_prepared_flush() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        initialize_format_marker(db_path);
-
-        let intents = vec![
-            cntryl_midge::__internal::recovery::IntentLogEntry::WalSynced {
-                segment_id: 7,
-                seqno: 11,
-            },
-            cntryl_midge::__internal::recovery::IntentLogEntry::WalSynced {
-                segment_id: 8,
-                seqno: 12,
-            },
-        ];
-
-        let fs: Arc<dyn cntryl_midge::__internal::io::Fs> =
-            Arc::new(cntryl_midge::__internal::io::RealFs::open_existing(db_path).unwrap());
-        cntryl_midge::__internal::recovery::IntentPersistence::save_with_fs(&fs, &intents)
-            .expect("persist real checksummed intent suffix edits");
+        let (_, table) = super::fixture::selected_history(db_path, false);
+        // The fixture stops before the prepared writer releases its lease.
+        let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+        clock.advance(Duration::from_mins(5));
+        let options = OpenOptions::local(db_path)
+            .lease_clock_for_testing(std::sync::Arc::new(clock))
+            .build()
+            .unwrap();
 
         // Act
-        let engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
-            .expect("open engine");
-        let recovery = engine
-            .metrics()
-            .get_recovery_metrics()
-            .expect("get recovery metrics");
+        let mut engine = Engine::open(options.clone()).expect("reconcile selected intent");
+        let recovery = engine.metrics().get_recovery_metrics().unwrap();
+        let runtime = engine.metrics().get_runtime_metrics().unwrap();
+        let selected = engine.metrics().get_storage_layout().unwrap();
+        engine.shutdown(Duration::from_secs(10)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).expect("reopen settled selection");
+        let second = reopened.metrics().get_recovery_metrics().unwrap();
 
         // Assert
+        assert_eq!(recovery.intent_log_replay_runs, 1);
+        assert_eq!(recovery.intent_log_entries_replayed, 1);
+        assert_eq!(runtime.intent_log_replay_runs, 1);
+        assert_eq!(runtime.intent_log_entries_replayed, 1);
+        assert!(selected
+            .levels
+            .iter()
+            .flat_map(|level| &level.files)
+            .any(|file| file.name == table));
+        assert_eq!(second.intent_log_replay_runs, 0);
+        assert_eq!(second.intent_log_entries_replayed, 0);
+        let read = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
         assert_eq!(
-            recovery.intent_log_replay_runs, 1,
-            "expected exactly one intent replay run during startup"
-        );
-        assert!(
-            recovery.intent_log_entries_replayed >= 2,
-            "expected fixture intent entries to be replayed"
+            read.get(b"key").unwrap().as_deref(),
+            Some(b"old".as_slice())
         );
     }
 }

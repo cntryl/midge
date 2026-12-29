@@ -15,7 +15,8 @@ impl Catalog {
             .is_some_and(|edit| edit.through.is_some())
     }
 
-    pub(in crate::selection) fn pending_count(&self) -> usize {
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
         self.intents.pending.len()
     }
 
@@ -77,9 +78,93 @@ impl Catalog {
         self.live.tables.values().map(|p| (p.level, &p.table))
     }
 
+    // The planner checks geometry against this exact catalog. No new objects
+    // are created, so one ROOT change suffices and no recovery intent is needed.
+    pub(in crate::selection) fn promote(
+        &mut self,
+        inputs: &[Identity],
+        family: u32,
+        level: u32,
+    ) -> MidgeResult<()> {
+        if inputs.is_empty() || self.pending_count() != 0 {
+            return Err(invalid("empty promotion or pending table publication"));
+        }
+        for input in inputs {
+            let placement = self
+                .live
+                .tables
+                .get_mut(input)
+                .ok_or_else(|| invalid("missing promotion input"))?;
+            // A second occurrence of an input also fails the source check.
+            if placement.table.id().family != family
+                || placement.level.checked_add(1) != Some(level)
+            {
+                return Err(invalid("foreign or stale promotion input"));
+            }
+            placement.level = level;
+        }
+        Ok(())
+    }
+
+    /// Check a level-only publication against the captured immutable proofs.
+    ///
+    /// # Errors
+    /// Rejects a changed family frontier, missing source or replaced object.
+    pub fn verify_promotion(
+        &self,
+        previous: &Self,
+        inputs: &[Identity],
+        family: u32,
+        level: u32,
+    ) -> MidgeResult<()> {
+        if self.family_frontier(family)? != previous.family_frontier(family)?
+            || inputs.is_empty()
+            || self.pending_count() != 0
+            || self.live.tables.len() != previous.live.tables.len()
+            || inputs.iter().any(|id| {
+                previous
+                    .live
+                    .tables
+                    .get(id)
+                    .zip(self.live.tables.get(id))
+                    .is_none_or(|(old, new)| {
+                        old.table.id().family != family
+                            || old.level.checked_add(1) != Some(level)
+                            || new.level != level
+                            || old.table != new.table
+                    })
+            })
+        {
+            return Err(invalid("incomplete or changed promotion receipt"));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn retired(&self, table: Identity) -> bool {
         self.live.retired.contains_key(&table)
+    }
+
+    // Only an unsubmitted compute job can abandon its unique local output.
+    // Never infer ownership from an extent, path, or directory listing.
+    pub(in crate::selection) fn discard_candidate(
+        &self,
+        fs: &dyn Fs,
+        output: &VerifiedTable,
+    ) -> MidgeResult<()> {
+        let id = output.id();
+        if id.database != self.live.database
+            || self.live.tables.contains_key(&id.table)
+            || self.retired(id.table)
+            || self
+                .pending_outputs()
+                .any(|table| table.id().table == id.table)
+        {
+            return Err(invalid("foreign or referenced compaction candidate"));
+        }
+        output.check_contents(fs)?;
+        fs.remove_file(&FsPath::new(id.name()))
+            .map_err(FsError::into_midge)
     }
 
     #[must_use]

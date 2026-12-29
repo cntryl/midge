@@ -60,6 +60,7 @@ impl RuntimeState {
             span,
             writer_epoch: self.writer_epoch,
             memtable,
+            local_output: None,
             sst_name: None,
             sst_seq: None,
             sequence,
@@ -111,10 +112,13 @@ impl RuntimeState {
             .immutable_flushes
             .iter_mut()
             .find(|flush| flush.flush_id == flush_id)?;
-        if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
-            return None;
+        if flush.phase == ImmutableFlushPhase::RetryPending {
+            if !flush.retry.is_ready() {
+                return None;
+            }
+            self.flush_metrics.retries_total = self.flush_metrics.retries_total.saturating_add(1);
         }
-        flush.phase = if flush.built.is_some() {
+        flush.phase = if flush.built.is_some() || flush.local_output.is_some() {
             ImmutableFlushPhase::Publishing
         } else {
             ImmutableFlushPhase::Building

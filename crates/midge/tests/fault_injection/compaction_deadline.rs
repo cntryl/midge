@@ -7,14 +7,13 @@
 use cntryl_midge::{
     Bytes, Engine, MidgeError, MidgeResult, OpenOptions, Query, TransactionMode, WriteOptions,
 };
-use cntryl_midge_durability::RecoveryPolicy;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const OUTPUT_PROVED: &str = "slice7::after_compaction_output_durable_before_manifest_publish";
+const OUTPUT_PROVED: &str = "midge::compaction::before_control_submission";
 const FAILED_OUTPUT_DELETE: &str = "midge::cloud::before_compaction_orphan_delete";
 const CALLER_BUDGET: Duration = Duration::from_secs(5);
 const OBSERVATION_WAIT: Duration = Duration::from_secs(10);
@@ -189,7 +188,7 @@ fn verify_expired_owned_compaction(boundary: &'static str) {
     let scenario = fail::FailScenario::setup();
     if boundary == FAILED_OUTPUT_DELETE {
         fail::cfg(
-            "midge::compaction::after_remote_partition_evicted",
+            "midge::compaction::after_remote_partition_verified",
             "return",
         )
         .expect("fail the actual compute task after its first remote upload");
@@ -249,7 +248,7 @@ fn verify_expired_owned_compaction(boundary: &'static str) {
         "{shutdown_elapsed:?}"
     );
     assert!(
-        matches!(contender_error, Some(MidgeError::LeaseHeld(_))),
+        matches!(&contender_error, Some(MidgeError::Busy(reason)) if reason == "control lease is still live"),
         "{contender_error:?}"
     );
     final_shutdown.expect("released publisher must join before writer fencing releases");
@@ -311,10 +310,15 @@ const OVERLAP_CRASH_PHASE_ENV: &str = "MIDGE_OVERLAP_PUBLICATION_CRASH_PHASE";
 const OVERLAP_CRASH_CHILD: &str =
     "compaction_deadline::should_hold_overlapping_publications_for_crash_parent";
 const FLUSH_INTENT_HOOK: &str = "midge::flush::after_publication_intent_before_manifest";
-const FLUSH_INSTALLED_HOOK: &str = "midge::flush_worker::before_wal_prune";
+const FLUSH_INSTALLED_HOOK: &str = "midge::flush_worker::after_control_metadata_publication";
 
-fn crash_overlap_options(path: &Path) -> OpenOptions {
+fn crash_overlap_options(path: &Path, restart: bool) -> OpenOptions {
+    let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+    if restart {
+        clock.advance(Duration::from_mins(5));
+    }
     OpenOptions::cloud_simulated(path, "compaction-deadline", "overlap-crash")
+        .lease_clock_for_testing(Arc::new(clock))
         .background_compaction(false)
         .lease_ttl(Duration::from_secs(18))
         .lease_clock_skew_tolerance(Duration::ZERO)
@@ -332,16 +336,21 @@ fn should_hold_overlapping_publications_for_crash_parent() {
     };
     let root = std::path::PathBuf::from(root);
     let after_install = std::env::var(OVERLAP_CRASH_PHASE_ENV).unwrap() == "installed";
-    let engine = Arc::new(Engine::open(crash_overlap_options(&root)).unwrap());
+    let engine = Arc::new(Engine::open(crash_overlap_options(&root, false)).unwrap());
     acknowledge_flushed_batches(&engine).unwrap();
     let scenario = fail::FailScenario::setup();
     let (entered, received) = mpsc::sync_channel(1);
-    fail::cfg_callback(OUTPUT_PROVED, move || {
-        let _ = entered.try_send(());
-        loop {
-            std::thread::park();
-        }
-    })
+    // Capture the verified private output before it can enter the one
+    // selected catalog writer. A flush can publish while compute is held.
+    fail::cfg_callback(
+        "midge::compaction::after_private_output_verified",
+        move || {
+            let _ = entered.try_send(());
+            loop {
+                std::thread::park();
+            }
+        },
+    )
     .unwrap();
     // Act
     let compact_engine = Arc::clone(&engine);
@@ -361,43 +370,28 @@ fn should_hold_overlapping_publications_for_crash_parent() {
         )
         .unwrap();
     write.commit(WriteOptions::cloud_strict()).unwrap();
-    let marker = root.join("overlapping-intents");
-    let intent_root = root.clone();
+    let marker = root.with_extension("overlap");
+    let outputs: Vec<String> = std::fs::read_dir(root.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+        })
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !outputs.is_empty(),
+        "missing verified private compaction output"
+    );
     let hook = if after_install {
         FLUSH_INSTALLED_HOOK
     } else {
         FLUSH_INTENT_HOOK
     };
     fail::cfg_callback(hook, move || {
-        use cntryl_midge::__internal::io::{Fs, RealFs};
-        use cntryl_midge::__internal::recovery::{IntentLogEntry, IntentPersistence};
-        let fs: Arc<dyn Fs> = Arc::new(RealFs::new(&intent_root).unwrap());
-        let intents = IntentPersistence::load_with_fs_and_policy(&fs, RecoveryPolicy::Strict)
-            .expect("read both durable publication intents");
-        let outputs: Vec<_> = intents
-            .iter()
-            .filter_map(|intent| match intent {
-                IntentLogEntry::CompactionPublish { removed, added, .. }
-                    if !removed.is_empty() && !added.is_empty() =>
-                {
-                    Some(added)
-                }
-                _ => None,
-            })
-            .flatten()
-            .map(|file| file.name.clone())
-            .collect();
-        assert!(
-            !outputs.is_empty(),
-            "missing physical compaction intent: {intents:?}"
-        );
-        let has_flush_intent = intents
-            .iter()
-            .any(|intent| matches!(intent, IntentLogEntry::FlushPublish { .. }));
-        assert_eq!(
-            has_flush_intent, !after_install,
-            "unexpected flush intent state: {intents:?}"
-        );
+        // This hook fires only after durable prepare or committed receipt.
+        // The compaction outputs were captured before the flush began.
         let temporary_marker = marker.with_extension("tmp");
         std::fs::write(&temporary_marker, serde_json::to_vec(&outputs).unwrap()).unwrap();
         std::fs::rename(temporary_marker, &marker).unwrap();
@@ -437,7 +431,8 @@ fn should_recover_acknowledged_flush_when_killed_after_install_with_compaction_h
 
 fn assert_overlap_crash_recovery(phase: &str) {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+    let database = directory.path().join("db");
+    let root = database.as_path();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", OVERLAP_CRASH_CHILD, "--nocapture"])
         .env(OVERLAP_CRASH_ENV, root)
@@ -445,7 +440,7 @@ fn assert_overlap_crash_recovery(phase: &str) {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !root.join("overlapping-intents").exists() {
+    while !root.with_extension("overlap").exists() {
         assert!(
             child.try_wait().unwrap().is_none(),
             "child exited before both publication boundaries"
@@ -461,11 +456,11 @@ fn assert_overlap_crash_recovery(phase: &str) {
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
     let unpublished_outputs: Vec<String> =
-        serde_json::from_slice(&std::fs::read(root.join("overlapping-intents")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(root.with_extension("overlap")).unwrap()).unwrap();
     crate::common::crash::clear_crashed_process_acquisition_lock(root);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut recovered = loop {
-        match Engine::open(crash_overlap_options(root)) {
+        match Engine::open(crash_overlap_options(root, true)) {
             Ok(engine) => break engine,
             Err(MidgeError::LeaseHeld(_)) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(100));

@@ -4,6 +4,7 @@
 //! bounded worker thread that performs only immutable build/publication I/O and
 //! returns deltas for the runtime to validate and install.
 
+use crate::runtime::state::FlushBuildMetrics;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_table::sst::SstFactory;
@@ -21,7 +22,9 @@ mod build;
 mod cloud;
 mod local;
 pub(crate) use cloud::{CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask};
-pub(crate) use local::{LocalFlushCompletion, LocalFlushTask};
+pub(crate) use local::{
+    LocalBuildCompletion, LocalBuildTask, LocalFlushCompletion, LocalFlushTask,
+};
 #[cfg(all(test, feature = "failpoints"))]
 mod phase_tests;
 
@@ -243,6 +246,7 @@ pub(crate) struct FlushMirrorCompletion {
 }
 
 pub(crate) enum FlushWorkerResult {
+    LocalBuilt(Box<LocalBuildCompletion>),
     Local(Box<LocalFlushCompletion>),
     Cloud(Box<CloudFlushCompletion>),
     Build(FlushBuildCompletion),
@@ -253,6 +257,7 @@ pub(crate) enum FlushWorkerResult {
 impl FlushWorkerResult {
     pub(crate) fn identity(&self) -> FlushIdentity {
         match self {
+            Self::LocalBuilt(result) => result.identity,
             Self::Local(result) => result.identity,
             Self::Cloud(result) => result.identity,
             Self::Build(result) => result.identity,
@@ -271,6 +276,7 @@ struct FlushBuildTask {
 }
 
 enum FlushWorkerTask {
+    LocalBuild(Box<LocalBuildTask>),
     Local(Box<local::Submission>),
     Cloud(Box<CloudFlushTask>, OperationDeadline),
     Build(FlushBuildTask),
@@ -281,6 +287,7 @@ enum FlushWorkerTask {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlushPhase {
+    LocalBuild,
     Local,
     Cloud,
     Build,
@@ -300,22 +307,46 @@ struct FlushOwner {
     finished: Arc<AtomicBool>,
 }
 
-// Both selected paths may have committed before an interruption. Release
-// the frozen memtable before exposing the completion or its terminal flag.
+// Release the frozen memtable before exposing completion. Only a panic
+// before staging is guaranteed to precede any control publication.
 fn run_selected<T>(
     finished: &AtomicBool,
     output: &crossbeam::channel::Sender<FlushWorkerResult>,
-    execute: impl FnOnce() -> MidgeResult<T>,
-    complete: impl FnOnce(MidgeResult<T>) -> FlushWorkerResult,
+    builds: Option<&FlushBuildMetrics>,
+    execute: impl FnOnce(&mut dyn FnMut()) -> MidgeResult<T>,
+    complete: impl FnOnce(MidgeResult<T>, Option<u64>) -> FlushWorkerResult,
 ) {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)).unwrap_or_else(|panic| {
-            tracing::error!(?panic, "selected flush worker panicked");
-            Err(MidgeError::OutcomeUnknown(
-                "interrupted selected flush publication".into(),
-            ))
-        });
-    let completion = complete(result);
+    let started = Instant::now();
+    let record_build = |ended: Instant| {
+        if let Some(builds) = builds {
+            builds.record(u64::try_from((ended - started).as_nanos()).unwrap_or(u64::MAX));
+        }
+    };
+    let mut staged = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&mut || {
+            let at = Instant::now();
+            staged = Some(at);
+            record_build(at);
+        })
+    }))
+    .unwrap_or_else(|panic| {
+        tracing::error!(?panic, "selected flush worker panicked");
+        if staged.is_none() {
+            return Err(MidgeError::Internal(
+                "interrupted selected flush build".into(),
+            ));
+        }
+        Err(MidgeError::OutcomeUnknown(
+            "interrupted selected flush publication".into(),
+        ))
+    });
+    let ended = Instant::now();
+    if staged.is_none() {
+        record_build(ended);
+    }
+    let publish_ns = staged.map(|at| u64::try_from((ended - at).as_nanos()).unwrap_or(u64::MAX));
+    let completion = complete(result, publish_ns);
     finished.store(true, Ordering::Release);
     let _ = output.send(completion);
 }
@@ -476,6 +507,7 @@ impl FlushActor {
             ));
         }
         let phase = match &task {
+            FlushWorkerTask::LocalBuild(_) => FlushPhase::LocalBuild,
             FlushWorkerTask::Local(_) => FlushPhase::Local,
             FlushWorkerTask::Cloud(..) => FlushPhase::Cloud,
             FlushWorkerTask::Build(_) => FlushPhase::Build,
@@ -513,6 +545,7 @@ impl FlushActor {
     /// or another immutable generation. The worker owns the terminal flag.
     pub(crate) fn completion_is_ready(&self, completion: &FlushWorkerResult) -> bool {
         let (identity, phase) = match completion {
+            FlushWorkerResult::LocalBuilt(result) => (result.identity, FlushPhase::LocalBuild),
             FlushWorkerResult::Local(result) => (result.identity, FlushPhase::Local),
             FlushWorkerResult::Cloud(result) => (result.identity, FlushPhase::Cloud),
             FlushWorkerResult::Build(result) => (result.identity, FlushPhase::Build),
@@ -555,6 +588,20 @@ impl FlushActor {
         Ok(OperationDeadline::from_budget(timeout))
     }
 
+    pub(crate) fn submit_local_build(&mut self, task: LocalBuildTask) -> MidgeResult<()> {
+        if self.memory_mode
+            || !task.installed.belongs_to(&self.fs)
+            || task.identity.writer_epoch != task.installed.root().epoch
+        {
+            return Err(MidgeError::Fenced("foreign local build authority".into()));
+        }
+        self.submit_task(
+            task.identity,
+            FlushWorkerTask::LocalBuild(Box::new(task)),
+            false,
+        )
+    }
+
     pub(crate) fn submit_local(&mut self, task: LocalFlushTask) -> MidgeResult<()> {
         let deadline = self.selected_deadline(task.timeout)?;
         self.submit_task(
@@ -564,7 +611,7 @@ impl FlushActor {
                 Arc::clone(&self.fs),
                 deadline,
             ))),
-            false,
+            true,
         )
     }
 
@@ -755,7 +802,8 @@ impl FlushActor {
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) {
         match task {
-            FlushWorkerTask::Local(task) => task.run(finished, completion_tx, budget),
+            FlushWorkerTask::LocalBuild(task) => task.run(finished, completion_tx, budget),
+            FlushWorkerTask::Local(task) => task.run(finished, completion_tx),
             FlushWorkerTask::Cloud(task, deadline) => {
                 task.run(finished, completion_tx, budget, &deadline);
             }

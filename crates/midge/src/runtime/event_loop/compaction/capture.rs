@@ -4,6 +4,7 @@ use super::{
     OperationDeadline,
 };
 use crate::runtime::CapturedMetadataCut;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,44 @@ pub(super) enum CaptureAdmission {
         deadline: OperationDeadline,
     },
     Deferred,
+}
+
+impl super::PendingCompactionPublication {
+    fn reserve_selected_capture(&mut self, memory: &ResourceBudget) -> MidgeResult<()> {
+        use cntryl_midge_durability::selection::table::VerifiedTable;
+        if self.selected_capture.is_some() {
+            return Ok(());
+        }
+        let names = |files: &[String]| {
+            files
+                .iter()
+                .fold(std::mem::size_of_val(files), |size, file| {
+                    size.saturating_add(file.len())
+                })
+        };
+        // Cloud dispatch transfers a second copy of the input list with
+        // the operation. Both backends retain the token until completion.
+        let bytes = names(&self.token.input_ssts)
+            .saturating_mul(2)
+            .saturating_add(names(&self.token.output_ssts))
+            .saturating_add(
+                self.outputs
+                    .len()
+                    .saturating_mul(size_of::<VerifiedTable>()),
+            );
+        self.selected_capture = Some(Arc::new(
+            memory.reserve_with_capacity_check(bytes, "selected compaction publication")?,
+        ));
+        Ok(())
+    }
+
+    /// Admission precedes the first dispatch. A capacity error after that
+    /// boundary cannot prove that no catalog command was submitted.
+    pub(super) fn capture_exceeds_capacity(&self, error: &MidgeError) -> bool {
+        self.expected_phase == CompactionPublishPhase::SelectedCommitted
+            && self.token.attempt == 0
+            && ResourceBudget::is_capacity_refusal(error)
+    }
 }
 
 impl CompactionCoordinator {
@@ -50,7 +89,13 @@ impl CompactionCoordinator {
             ));
         }
         pending.expected_phase = phase;
-        let capture = if !event_loop.pipeline.inline_flush_worker
+        let capture = if phase == CompactionPublishPhase::SelectedCommitted {
+            let memory = event_loop
+                .publication
+                .metadata_publication_lock
+                .capture_memory();
+            pending.reserve_selected_capture(memory).map(|()| None)
+        } else if !event_loop.pipeline.inline_flush_worker
             && event_loop
                 .actors
                 .cloud_coordinator

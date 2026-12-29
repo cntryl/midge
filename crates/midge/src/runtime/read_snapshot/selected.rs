@@ -29,6 +29,29 @@ pub(crate) struct PreparedCloudView {
 }
 
 impl PreparedCloudView {
+    pub(crate) fn promote(
+        installed: Arc<CloudSelection>,
+        selected: Arc<CloudSelection>,
+        family: u32,
+        previous: &SstReadView,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<Self> {
+        let view = SelectedTables::promote(
+            previous,
+            installed.catalog(),
+            selected.catalog(),
+            family,
+            budget,
+        )?
+        .ok_or_else(|| MidgeError::Fenced("promotion changed cloud object generations".into()))?;
+        Ok(Self {
+            installed,
+            selected,
+            family,
+            view,
+        })
+    }
+
     pub(crate) fn open(
         installed: Arc<CloudSelection>,
         selected: Arc<CloudSelection>,
@@ -82,7 +105,7 @@ pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
     pub(super) memory: ReadMemory,
     through: u64,
-    _index: ResourceReservation,
+    index: ResourceReservation,
 }
 
 impl std::fmt::Debug for SelectedTables {
@@ -94,6 +117,56 @@ impl std::fmt::Debug for SelectedTables {
 }
 
 impl SelectedTables {
+    /// A level change rebuilds only the ordering index. Keep the exact pinned
+    /// readers shared with old snapshots, including remote version handles.
+    pub(crate) fn promote(
+        previous: &SstReadView,
+        old: &Catalog,
+        new: &Catalog,
+        family: u32,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<Option<Arc<SstReadView>>> {
+        let belongs = |(_, table): &(u32, &VerifiedTable)| table.id().family == family;
+        if old.family_frontier(family)? != new.family_frontier(family)?
+            || !old
+                .tables()
+                .filter(belongs)
+                .map(|(_, table)| table)
+                .eq(new.tables().filter(belongs).map(|(_, table)| table))
+        {
+            return Ok(None);
+        }
+        let pinned = previous
+            .selected
+            .as_ref()
+            .ok_or_else(|| MidgeError::Fenced("promotion lost pinned readers".into()))?;
+        let index = budget.reserve(pinned.index.bytes(), "promoted SST index")?;
+        // A family's V6 names sort by table ID, the catalog's iteration key.
+        let mut files: Vec<_> = previous.files().cloned().collect();
+        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut placements = new.tables().filter(belongs);
+        for file in &mut files {
+            let (level, _) = placements
+                .next()
+                .filter(|(_, table)| table.id().name() == file.name)
+                .ok_or_else(|| {
+                    MidgeError::Fenced("promotion changed pinned SST identity".into())
+                })?;
+            file.level = level;
+        }
+        if placements.next().is_some() {
+            return Err(MidgeError::Fenced("promotion missing pinned SST".into()));
+        }
+        let mut view = SstReadView::new(family, files);
+        view.selected = Some(Box::new(Self {
+            readers: pinned.readers.clone(),
+            memory: pinned.memory.clone(),
+            through: pinned.through,
+            index,
+        }));
+        Ok(Some(Arc::new(view)))
+    }
+
     /// A family created by a catalog-only edit has no tables to fetch.
     pub(crate) fn empty_family(
         catalog: &Catalog,
@@ -119,7 +192,7 @@ impl SelectedTables {
         file: &FileMeta,
         diagnostics: &Arc<crate::diagnostics::RuntimeDiagnostics>,
     ) -> MidgeResult<Arc<Reader<'static>>> {
-        let reader = self.readers.get(&file.name, &self.memory)?;
+        let reader = self.readers.get(&file.name, &self.memory, diagnostics)?;
         reader.observe_reads(diagnostics);
         Ok(reader)
     }
@@ -247,7 +320,7 @@ impl SelectedTables {
             readers,
             memory,
             through,
-            _index: index,
+            index,
         }));
         Ok(Arc::new(view))
     }
@@ -413,7 +486,9 @@ impl ScanReader {
                 reader.raw_state_scan(start, end, reverse, sequence, cache_fill),
             )),
             Self::Selected(reader) => Ok(Box::new(
-                reader.raw_state_scan(start, end, reverse, sequence)?,
+                reader
+                    .raw_state_scan(start, end, reverse, sequence)?
+                    .with_cache_fill(cache_fill),
             )),
         }
     }

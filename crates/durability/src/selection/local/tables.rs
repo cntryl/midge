@@ -27,6 +27,7 @@ enum Inputs<'a> {
 pub struct TableFactory<'a> {
     fs: Arc<dyn Fs>,
     inputs: Inputs<'a>,
+    on_candidate: Option<Box<dyn Fn(TableId) + Send + Sync + 'static>>,
     database: Identity,
     family: u32,
     page_bytes: usize,
@@ -34,6 +35,9 @@ pub struct TableFactory<'a> {
 }
 
 impl<'a> TableFactory<'a> {
+    /// Data block target shared by normal writes and recovery checkpoints.
+    pub const DEFAULT_PAGE_BYTES: usize = 64 * 1024;
+
     /// Pin one selected family for flush or compaction.
     ///
     /// # Errors
@@ -99,6 +103,7 @@ impl<'a> TableFactory<'a> {
         }
         Ok(Self {
             fs: staging,
+            on_candidate: None,
             inputs: Inputs::Cloud(selected, deadline),
             database: selected.root().database,
             family,
@@ -120,6 +125,7 @@ impl<'a> TableFactory<'a> {
         }
         Ok(Self {
             fs,
+            on_candidate: None,
             inputs: Inputs::Local(catalog),
             database,
             family,
@@ -128,21 +134,22 @@ impl<'a> TableFactory<'a> {
         })
     }
 
+    /// Register a private compaction candidate before its first write,
+    /// including a writer that never reaches output verification.
+    #[must_use]
+    pub fn observe_candidates(mut self, observe: impl Fn(TableId) + Send + Sync + 'static) -> Self {
+        self.on_candidate = Some(Box::new(observe));
+        self
+    }
+
     fn identity(&self, path: &Path) -> MidgeResult<TableId> {
         let name = path
             .to_str()
             .ok_or_else(|| invalid("invalid V6 filename"))?;
-        let suffix = name
-            .strip_suffix(".sst")
-            .and_then(|stem| stem.rsplit_once('-'))
-            .ok_or_else(|| invalid("invalid V6 filename"))?
-            .1;
-        let mut table = [0; 16];
-        hex::decode_to_slice(suffix, &mut table).map_err(|_| invalid("invalid V6 table ID"))?;
         let id = TableId {
             database: self.database,
             family: self.family,
-            table,
+            table: TableId::lookup_key(name)?,
         };
         if id.name() != name {
             return Err(invalid("foreign V6 filename"));
@@ -161,11 +168,26 @@ impl<'a> TableFactory<'a> {
         through: u64,
         budget: &ResourceBudget,
     ) -> MidgeResult<FrozenFlush<'s>> {
+        self.flush_observed(source, through, budget, |_| {})
+    }
+
+    /// Notify the staging owner before the first write, including builds
+    /// that never produce a verified table.
+    pub(in crate::selection) fn flush_observed<'s>(
+        &self,
+        source: &'s SkipListMemtable,
+        through: u64,
+        budget: &ResourceBudget,
+        on_reserved: impl FnOnce(TableId),
+    ) -> MidgeResult<FrozenFlush<'s>> {
         cntryl_midge_core::failpoints::fail_point!("midge::recovery::before_name_reservation");
         let mut writer = self.create_for_compaction(budget.clone())?;
         let name = writer
             .output_name()
             .ok_or_else(|| invalid("missing V6 output ID"))?;
+        let path = Path::new(&name);
+        let id = self.identity(path)?;
+        on_reserved(id);
         cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_name_reservation");
         source.visit_frozen_versions(budget, |key, value, seq, expiration, op| {
             writer.add_sorted_with_meta(key, value, seq, entry_type_of(op), expiration)
@@ -173,10 +195,8 @@ impl<'a> TableFactory<'a> {
         source.visit_frozen_ranges(|range| {
             writer.add_range_tombstone(&range.start, &range.end, range.seq)
         })?;
-        let path = Path::new(&name);
         writer.finish_to_path(path)?;
-        self.identity(path)?
-            .verify_flush(self.fs.as_ref(), source, through, budget)
+        id.verify_flush(self.fs.as_ref(), source, through, budget)
     }
 
     /// Validate the entire finished file before it can enter the intent set.
@@ -217,11 +237,19 @@ impl SstFactory for TableFactory<'_> {
     }
 
     fn create_for_compaction(&self, budget: ResourceBudget) -> MidgeResult<Box<dyn DynSstWriter>> {
+        cntryl_midge_core::failpoints::fail_point!("midge::sst::inject_no_space_on_create", |_| {
+            Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                "create V6 output".into(),
+            ))
+        });
         let id = TableId {
             database: self.database,
             family: self.family,
             table: *uuid::Uuid::new_v4().as_bytes(),
         };
+        if let Some(observe) = &self.on_candidate {
+            observe(id);
+        }
         output::create(
             self.fs.clone(),
             id,

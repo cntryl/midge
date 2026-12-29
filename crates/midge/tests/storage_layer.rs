@@ -24,7 +24,6 @@ mod sst_reads_integration {
         }
     }
 
-
     fn assert_published_sst(engine: &cntryl_midge::Engine) -> MidgeResult<()> {
         let layout = engine.metrics().get_storage_layout()?;
         assert!(layout.levels.iter().any(|level| level.file_count > 0));
@@ -776,7 +775,6 @@ mod streaming_scan_hardening {
         engine.flush_cf(&cf)
     }
 
-
     fn keys(rows: &[(Bytes, Bytes)]) -> Vec<Vec<u8>> {
         rows.iter().map(|(key, _)| key.to_vec()).collect()
     }
@@ -784,12 +782,12 @@ mod streaming_scan_hardening {
 
 mod compression_compatibility {
     use crate::selected_sst::{seeded_bytes, single, tables};
-    use cntryl_midge_core::codec::CompressionAlgo;
-    use cntryl_midge_table::sst::v6::{Footer, FOOTER_SIZE};
     use cntryl_midge::{
         Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WorkloadProfile,
         WriteOptions,
     };
+    use cntryl_midge_core::codec::CompressionAlgo;
+    use cntryl_midge_table::sst::v6::{Footer, FOOTER_SIZE};
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -876,7 +874,6 @@ mod compression_compatibility {
             .expect("clean adaptive database shutdown");
     }
 
-
     #[test]
     fn should_roundtrip_edge_case_values_when_written_through_full_sst_pipeline() {
         // Arrange
@@ -922,7 +919,6 @@ mod compression_compatibility {
             Some(incompressible.as_slice())
         );
     }
-
 
     #[test]
     fn should_preserve_data_given_deliberate_compression_policy_change_when_reopening_populated_database(
@@ -976,9 +972,12 @@ mod compression_compatibility {
     ) {
         // Arrange
         let temp = tempfile::tempdir().expect("create policy-change database");
-        let batches = (0..4)
-            .map(|batch| adaptive_records(&format!("policy-{batch}"), 48))
-            .collect::<Vec<_>>();
+        // Interleave the four runs so their ranges overlap. Disjoint V6
+        // tables promote without rewriting a single compression frame.
+        let mut batches = [const { Vec::new() }; 4];
+        for (index, record) in adaptive_records("policy", 192).into_iter().enumerate() {
+            batches[index % 4].push(record);
+        }
         let mut latency =
             Engine::open(local_options(temp.path(), Goal::Latency)).expect("open latency engine");
         let cf = latency
@@ -991,7 +990,9 @@ mod compression_compatibility {
             .shutdown(Duration::from_secs(10))
             .expect("shutdown latency engine");
         let latency_ssts = tables(temp.path()).unwrap();
-        assert!(latency_ssts.iter().any(|table| table.uses(CompressionAlgo::Lz4)));
+        assert!(latency_ssts
+            .iter()
+            .any(|table| table.uses(CompressionAlgo::Lz4)));
 
         let mut economy =
             Engine::open(local_options(temp.path(), Goal::Economy)).expect("open economy engine");
@@ -1001,9 +1002,9 @@ mod compression_compatibility {
         write_records_and_flush(&economy, &cf, &batches[3]);
         let mixed = tables(temp.path()).unwrap();
         assert!(mixed.iter().any(|table| table.uses(CompressionAlgo::Zstd9)));
-        assert!(latency_ssts.iter().all(|prior| mixed.iter().any(|table| {
-            table.path == prior.path && table.bytes == prior.bytes
-        })));
+        assert!(latency_ssts.iter().all(|prior| mixed
+            .iter()
+            .any(|table| { table.path == prior.path && table.bytes == prior.bytes })));
 
         // Act
         economy.compact_all().expect("compact mixed-policy SSTs");
@@ -1063,12 +1064,21 @@ mod compression_compatibility {
             &table.bytes[footer..],
             table.footer.length,
             table.footer.table,
-        ).expect_err("the individual footer checksum must also fail");
+        )
+        .expect_err("the individual footer checksum must also fail");
 
         // Assert
         assert!(matches!(error, cntryl_midge::MidgeError::Corruption(_)));
-        assert!(error.to_string().contains("local table differs from selected content"), "{error}");
-        assert!(footer_error.to_string().contains("CRC32C mismatch"), "{footer_error}");
+        assert!(
+            error
+                .to_string()
+                .contains("local table differs from selected content"),
+            "{error}"
+        );
+        assert!(
+            footer_error.to_string().contains("CRC32C mismatch"),
+            "{footer_error}"
+        );
     }
 
     #[test]
@@ -1144,8 +1154,15 @@ mod compression_compatibility {
         let column_family = engine
             .create_column_family("adaptive")
             .expect("create compacted column family");
-        write_records_and_flush(&engine, &column_family, &first_batch);
-        write_records_and_flush(&engine, &column_family, &second_batch);
+        for start in 0..2 {
+            let run: Vec<_> = expected_records
+                .iter()
+                .skip(start)
+                .step_by(2)
+                .cloned()
+                .collect();
+            write_records_and_flush(&engine, &column_family, &run);
+        }
 
         // Act
         engine
@@ -1264,8 +1281,13 @@ mod compatibility_fixtures {
 
             // Assert
             assert!(
-                matches!((&result, prefix), (Err(MidgeError::Corruption(_)), "control") | (Err(MidgeError::CompatibilityError(_)), "sst" | "wal")),
-                "{prefix} {:?}", result.as_ref().err()
+                matches!(
+                    (&result, prefix),
+                    (Err(MidgeError::Corruption(_)), "control")
+                        | (Err(MidgeError::CompatibilityError(_)), "sst" | "wal")
+                ),
+                "{prefix} {:?}",
+                result.as_ref().err()
             );
             assert!(!cache.exists(), "{prefix}");
             assert_eq!(store.image().objects, image.objects);
@@ -1293,7 +1315,11 @@ mod compatibility_fixtures {
         let result = Engine::open(options);
 
         // Assert
-        assert!(matches!(result, Err(MidgeError::Corruption(_))), "{:?}", result.as_ref().err());
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(_))),
+            "{:?}",
+            result.as_ref().err()
+        );
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
         assert_eq!(fs::read_dir(store).unwrap().count(), 1);
         assert_eq!(fs::read(claim).unwrap(), b"partial");
@@ -1332,8 +1358,13 @@ mod compatibility_fixtures {
 
             // Assert: even a temporary lease that is cleaned up is a mutation.
             assert!(
-                matches!((&result, path), (Err(MidgeError::Corruption(_)), "NAMESPACE") | (Err(MidgeError::CompatibilityError(_)), _)),
-                "{path} {:?}", result.as_ref().err()
+                matches!(
+                    (&result, path),
+                    (Err(MidgeError::Corruption(_)), "NAMESPACE")
+                        | (Err(MidgeError::CompatibilityError(_)), _)
+                ),
+                "{path} {:?}",
+                result.as_ref().err()
             );
             assert_eq!(device.names_ever(), names, "{path}");
             assert_eq!(device.files(), files, "{path}");
@@ -1568,7 +1599,9 @@ mod compatibility_fixtures {
             .unwrap();
         write.commit(cntryl_midge::WriteOptions::sync()).unwrap();
 
-        engine.flush_cf(&family).expect("publish table before capture");
+        engine
+            .flush_cf(&family)
+            .expect("publish table before capture");
 
         // Act
         let inventory = engine.backup_to(&artifact, timeout).expect("backup source");
@@ -1588,15 +1621,18 @@ mod compatibility_fixtures {
 
         // Assert
         assert_eq!(inventory.database_format_version, 11);
+        assert!(inventory.objects.iter().any(|object| object.path == "CUT"));
         assert!(inventory
             .objects
             .iter()
-            .any(|object| object.path == "CUT"));
-        assert!(inventory.objects.iter().all(|object| object.path != "ROOT" && object.path != "wal/LEDGER"));
+            .all(|object| object.path != "ROOT" && object.path != "wal/LEDGER"));
         assert!(inventory
             .objects
             .iter()
-            .any(|object| Path::new(&object.path).extension().is_some_and(|ext| ext == "sst") && !object.path.contains('/')));
+            .any(|object| Path::new(&object.path)
+                .extension()
+                .is_some_and(|ext| ext == "sst")
+                && !object.path.contains('/')));
         let family = restored
             .get_column_family("archives")
             .expect("restored family");

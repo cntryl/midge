@@ -90,6 +90,33 @@ fn refuse_without_publication(directory: &Path, objects: &SimulatedObjectStore) 
 }
 
 #[test]
+fn should_share_simulated_metadata_authority_across_distinct_cache_roots() -> MidgeResult<()> {
+    // Arrange
+    let first_cache = tempfile::tempdir()?;
+    let second_cache = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let mut first = Engine::open(options(first_cache.path(), &objects)?)?;
+    let family = first.create_column_family("orders")?;
+    let original = selected(&objects)?;
+    first.shutdown(TIMEOUT)?;
+
+    // Act
+    let mut second = Engine::open(options(second_cache.path(), &objects)?)?;
+    let current = selected(&objects)?;
+
+    // Assert
+    assert_eq!(
+        second.get_column_family("orders").unwrap().id(),
+        family.id()
+    );
+    assert_eq!(current.database, original.database);
+    assert_eq!(current.manifest, original.manifest);
+    assert_eq!(current.intents, original.intents);
+    assert!(current.epoch > original.epoch);
+    second.shutdown(TIMEOUT)
+}
+
+#[test]
 fn should_reject_missing_or_corrupt_objects_when_the_selected_catalog_requires_them(
 ) -> MidgeResult<()> {
     // Arrange

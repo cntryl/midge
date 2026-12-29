@@ -22,7 +22,8 @@ mod overlapped_memory;
 
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudStorageTopology, ColumnFamilyHandle,
-    Engine, MemoryBudget, MidgeError, OciCredentialSource, OpenOptions, TransactionMode, WriteOptions,
+    Engine, MemoryBudget, MidgeError, OciCredentialSource, OpenOptions, TransactionMode,
+    WriteOptions,
 };
 use std::path::PathBuf;
 use std::time::Duration;

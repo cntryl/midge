@@ -19,18 +19,9 @@ struct Fixture {
 }
 
 #[test]
-fn should_defer_cloud_sst_deletion_when_v10_metadata_reload_is_required() {
+fn should_defer_cloud_sst_deletion_when_metadata_reload_is_required() {
     // Arrange
     let mut fixture = Fixture::new();
-    let format_10 = cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION + 1;
-    fixture.state.manifest_store = Arc::new(
-        cntryl_midge_durability::metadata::store::ManifestStore::new_with_format(
-            Arc::clone(&fixture.state.fs),
-            cntryl_midge_durability::metadata::accounting::Owner::new(),
-            cntryl_midge_durability::metadata::accounting::Medium::Persistent,
-            format_10,
-        ),
-    );
     fixture.state.fence_metadata_until_reloaded();
     let mut actor = GcActor::new();
 
@@ -43,6 +34,7 @@ fn should_defer_cloud_sst_deletion_when_v10_metadata_reload_is_required() {
 
     // Assert: the remote object and local source remain available.
     actor.shutdown_workers();
+    assert_eq!(actor.pending_obsolete.front(), Some(&fixture.file.name));
     assert_eq!(fixture.remote().as_deref(), Some(b"original".as_slice()));
     assert!(fixture
         .state

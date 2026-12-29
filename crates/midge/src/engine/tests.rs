@@ -1,6 +1,6 @@
 use super::*;
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::lease::PrimaryLease;
+use cntryl_midge_durability::selection::table::TableId;
 
 mod block_size_goal;
 #[cfg(feature = "failpoints")]
@@ -30,121 +30,119 @@ mod decoder_corpus;
 #[cfg(feature = "internal-testing")]
 mod flush_retry;
 
+fn selected_table_id(name: &str, family: u32) -> TableId {
+    let (database, suffix) = name.split_once('-').expect("database prefix");
+    let (_, table) = suffix.split_once('-').expect("family prefix");
+    let mut id = TableId {
+        database: [0; 16],
+        table: [0; 16],
+        family,
+    };
+    hex::decode_to_slice(database, &mut id.database).unwrap();
+    hex::decode_to_slice(table.strip_suffix(".sst").unwrap(), &mut id.table).unwrap();
+    assert_eq!(
+        id.name(),
+        name,
+        "selected identity belongs to the given family"
+    );
+    id
+}
+
+fn default_view(engine: &Engine) -> Arc<crate::runtime::sst_read_view::SstReadView> {
+    let (_, snapshot) = engine
+        .runtime_handle
+        .snapshot_cache
+        .load_family(0)
+        .expect("default family");
+    snapshot.sst_view.clone()
+}
+
 fn install_underfull_overlap_fixture(
     directory: &std::path::Path,
 ) -> MidgeResult<([String; 2], String)> {
-    use cntryl_midge_table::sst::SstFactory;
-    type FixtureRow<'a> = (&'a [u8], &'a [u8], u64);
+    use cntryl_midge_core::codec::CompressionPolicy;
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_durability::selection::local::{open_leased, LeaseOptions, TableFactory};
+    use cntryl_midge_table::memtable::SkipListMemtable;
 
-    let sst_dir = directory.join("sst");
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(
-            cntryl_midge_core::io::RealFs::new(&sst_dir)
-                .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-        ),
-        4096,
-    );
-    let names = [
-        cntryl_midge_core::cloud_layout::file_name(0, 1, 1),
-        cntryl_midge_core::cloud_layout::file_name(0, 1, 2),
-    ];
-    let disjoint = cntryl_midge_core::cloud_layout::file_name(0, 1, 3);
-    let entries: Vec<(&String, Vec<FixtureRow<'_>>)> = vec![
-        (
-            &names[0],
-            vec![(b"a", b"one", 1), (b"b", b"deleted", 1), (b"z", b"old", 1)],
-        ),
-        (&names[1], vec![(b"m", b"two", 2)]),
-        (&disjoint, vec![(b"zz", b"three", 3)]),
-    ];
-    let mut manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(directory)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    let mut flush_edits = Vec::new();
-    for (name, rows) in entries {
-        let mut writer = factory.create()?;
-        for &(key, value, sequence) in &rows {
-            writer.add_with_meta(key, Some(value), sequence, EntryType::Put, None)?;
-        }
-        if name == &names[0] {
-            writer.add_range_tombstone(b"b", b"c", 2)?;
-        }
-        writer.finish_to_path(&sst_dir.join(name))?;
-        let bytes = std::fs::read(sst_dir.join(name))?;
-        flush_edits.push(cntryl_midge_durability::metadata::ManifestEdit::AddSst(
-            cntryl_midge_durability::metadata::FileMeta {
-                name: name.clone(),
-                level: 1,
-                size_bytes: u64::try_from(bytes.len()).expect("fixture SST size fits u64"),
-                content_crc32c: Some(crc32c::crc32c(&bytes)),
-                cf_id: 0,
-                smallest_key: Some(rows.first().expect("fixture row").0.to_vec()),
-                largest_key: Some(rows.last().expect("fixture row").0.to_vec()),
-                smallest_seq: rows.iter().map(|row| row.2).min(),
-                largest_seq: rows
-                    .iter()
-                    .map(|row| row.2)
-                    .chain((name == &names[0]).then_some(2))
-                    .max(),
-                key_bounds_complete: true,
-                earliest_expiration_millis: None,
-                ..Default::default()
-            },
-        ));
-    }
-    flush_edits.push(
-        cntryl_midge_durability::metadata::ManifestEdit::AdvanceFlushFrontier {
-            cf_id: 0,
-            freeze_sequence: 3,
+    let fs = cntryl_midge_core::io::real::test_root(directory);
+    let options = OpenOptions::local(directory).build()?;
+    let memory = ResourceBudget::new(16 * 1024 * 1024);
+    let mut writer = open_leased(
+        fs.clone(),
+        &memory,
+        LeaseOptions {
+            ttl: options.lease_ttl(),
+            clock_skew_tolerance: options.lease_clock_skew_tolerance(),
+            clock: options.lease_clock(),
+            storage_io_timeout: options.storage_io_timeout(),
         },
-    );
-    manifest.apply_edit(&cntryl_midge_durability::metadata::ManifestEdit::Batch(
-        flush_edits,
-    ))?;
-    manifest.next_sst_seqs.insert(0, 4);
-    cntryl_midge_durability::metadata::ManifestPersistence::save(directory, &manifest)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    Ok((names, disjoint))
+        None,
+    )?;
+
+    // Preserve three exact partitions through real flush and compaction
+    // intents. Only the first two have intersecting level-one bounds.
+    let outer = SkipListMemtable::new();
+    outer.put_with_seq(b"a".to_vec(), b"one".to_vec(), 1, None)?;
+    outer.put_with_seq(b"b".to_vec(), b"deleted".to_vec(), 2, None)?;
+    outer.put_with_seq(b"z".to_vec(), b"old".to_vec(), 3, None)?;
+    outer.delete_range_with_seq(b"b", b"c", 4)?;
+    let inner = SkipListMemtable::new();
+    inner.put_with_seq(b"m".to_vec(), b"two".to_vec(), 5, None)?;
+    let disjoint = SkipListMemtable::new();
+    disjoint.put_with_seq(b"zz".to_vec(), b"three".to_vec(), 6, None)?;
+
+    let mut publish = |source: &SkipListMemtable, through, intent: u8| -> MidgeResult<String> {
+        let journal = &mut writer.journal;
+        let factory = TableFactory::new(journal, 0, 4096, CompressionPolicy::None)?;
+        let input = factory.flush(source, through, &memory)?;
+        let output = factory.flush(source, through, &memory)?.id();
+        let table = output.verify(fs.as_ref(), memory.clone().into())?;
+        let input_id = input.id().table;
+        journal.prepare_flush([intent; 16], input)?;
+        journal.commit_intent([intent; 16], [intent + 1; 16])?;
+        journal.prepare_compaction([intent + 2; 16], vec![input_id], 1, vec![table])?;
+        journal.commit_intent([intent + 2; 16], [intent + 3; 16])?;
+        Ok(output.name())
+    };
+    let names = [publish(&outer, 4, 10)?, publish(&inner, 5, 20)?];
+    Ok((names, publish(&disjoint, 6, 30)?))
 }
 
 #[test]
 fn should_automatically_repair_underfull_overlap_after_reopen() -> MidgeResult<()> {
     // Arrange
+    let _scope = cntryl_midge_core::failpoints::GateScope::enter();
     let directory = tempfile::tempdir()?;
-    let mut initial = Engine::open(OpenOptions::local(directory.path()).build()?)?;
-    initial.shutdown(Duration::from_secs(5))?;
     let (inputs, disjoint) = install_underfull_overlap_fixture(directory.path())?;
 
     // Act
     let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let published = loop {
-        let manifest =
-            cntryl_midge_durability::metadata::ManifestPersistence::load(directory.path())
-                .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-        if inputs
-            .iter()
-            .all(|name| manifest.files.iter().all(|file| file.name != *name))
-        {
-            break manifest;
+        let view = default_view(&engine);
+        if view.files().all(|file| !inputs.contains(&file.name)) {
+            break view;
         }
         if std::time::Instant::now() >= deadline {
-            return Err(MidgeError::Timeout(
-                "underfull overlap repair did not publish".into(),
-            ));
+            let metrics = engine.metrics().get_runtime_metrics()?;
+            return Err(MidgeError::Timeout(format!(
+                "overlap repair timed out (active {}, completed {}, failed {}, quarantined {})",
+                metrics.active_compactions,
+                metrics.compactions_run,
+                metrics.compaction_failures,
+                view.is_level_quarantined(1),
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
 
     // Assert
-    assert!(published.files.iter().any(|file| file.name == disjoint));
-    assert!(published.files.iter().any(|file| {
-        file.level == 1
-            && cntryl_midge_core::cloud_layout::parse_compaction_file_name(&file.name).is_some()
-    }));
-    assert!(
-        !crate::runtime::sst_read_view::SstReadView::new(0, published.files.clone())
-            .is_level_quarantined(1)
-    );
+    assert!(published.files().any(|file| file.name == disjoint));
+    assert!(published
+        .files()
+        .any(|file| file.level == 1 && file.name != disjoint));
+    assert!(!published.is_level_quarantined(1));
     let cf = engine.get_column_family("default").expect("default cf");
     let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     for (key, expected) in [
@@ -159,6 +157,10 @@ fn should_automatically_repair_underfull_overlap_after_reopen() -> MidgeResult<(
     drop(read);
     engine.shutdown(Duration::from_secs(5))?;
     let mut reopened = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let restored = default_view(&reopened);
+    assert!(!restored.is_level_quarantined(1));
+    assert!(restored.files().any(|file| file.name == disjoint));
+    assert!(restored.files().all(|file| !inputs.contains(&file.name)));
     let read = reopened.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"m")?.as_deref(), Some(b"two".as_slice()));
     assert!(read.get(b"b")?.is_none());
@@ -765,12 +767,10 @@ fn assert_partitioned_compaction_reads(
     let unique_names: std::collections::HashSet<_> =
         output_files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(unique_names.len(), output_files.len());
-    assert!(output_files.iter().all(|file| {
-        cntryl_midge_core::cloud_layout::parse_compaction_file_name(&file.name).is_some_and(
-            |(name_cf, name_level, _, _)| name_cf == cf.id() && name_level == file.level,
-        )
-    }));
-
+    for file in output_files {
+        let id = selected_table_id(&file.name, cf.id());
+        assert_ne!(id.table, [0; 16]);
+    }
     let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(
         read.get(b"key-0000")?.as_deref(),

@@ -396,15 +396,8 @@ impl<'a> BlockingCloud<'a> {
     /// # Errors
     /// Refuses unsupported generations, stale proofs and provider failures.
     pub fn delete_generation(&self, key: &str, metadata: ObjectMetadata) -> MidgeResult<()> {
-        use crate::{ObjectGeneration, StoragePrecondition};
-        let exact = match &metadata.generation {
-            Some(ObjectGeneration::Gcs(id)) => id.parse::<u64>().is_ok_and(|n| n > 0),
-            Some(ObjectGeneration::FileSystem(stamp)) => {
-                !stamp.is_empty() && metadata.etag.strip_prefix("fs:") == Some(stamp.as_str())
-            }
-            _ => false,
-        };
-        if !exact {
+        use crate::StoragePrecondition;
+        if !metadata.supports_generation_delete() {
             return Err(MidgeError::InvalidArgument(
                 "no exact generation delete".into(),
             ));

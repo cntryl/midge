@@ -4,6 +4,7 @@ use super::{
     invalid, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, Reader,
     ResourceReservation,
 };
+use crate::sst::cache::CacheFill;
 use crate::sst::fs::reader_io::{
     next_snapshot_state, BlockEntryCursor, RawRows, ScanEntry, ScanIntervalScratch,
 };
@@ -20,6 +21,7 @@ struct PointPath {
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     reverse: bool,
+    continues: bool,
     path: Vec<Branch>,
     fence: Vec<u8>,
     fence_charge: ResourceReservation,
@@ -43,6 +45,7 @@ impl PointPath {
             start,
             end,
             reverse,
+            continues: false,
             path: Vec::with_capacity(capacity),
             fence: Vec::new(),
             fence_charge,
@@ -95,9 +98,11 @@ impl PointPath {
                 branch.next += 1;
                 branch.next - 1
             };
-            let child = dir.point(index, &mut self.fence)?.child;
+            let point = dir.point(index, &mut self.fence)?;
+            let child = point.child;
             let depth = dir.depth;
             if depth == 0 {
+                self.continues = point.continues;
                 return Ok(Some(child));
             }
             let page = reader.read_child(child, Kind::PointIndex)?;
@@ -108,6 +113,25 @@ impl PointPath {
             self.push(Arc::new(directory))?;
         }
         Ok(None)
+    }
+
+    fn needs_lookahead(&mut self, key: &[u8]) -> MidgeResult<bool> {
+        if !self.reverse {
+            // Forward scans must validate duplicates of the same sequence.
+            // Lower sequences in later pages cannot displace a winner.
+            return Ok(self.continues);
+        }
+        // Reverse scans have to find all newer versions. The preceding
+        // leaf's inclusive upper key can rule out a match. Across directory
+        // boundaries, retain lookahead until we inspect the previous leaf.
+        let Some(branch) = self.path.last() else {
+            return Ok(false);
+        };
+        let Some(index) = branch.next.checked_sub(1) else {
+            return Ok(self.path.len() > 1);
+        };
+        branch.directory.point(index, &mut self.fence)?;
+        Ok(self.fence.as_slice() >= key)
     }
 }
 
@@ -167,6 +191,12 @@ impl RawCursor<'_> {
                         self.rows = RawRows::default();
                         return Ok(None);
                     }
+                    // The yielded version owns its bytes. Keep its reservation
+                    // until the next advance, but release a spent page before
+                    // the merge heap takes ownership of a large last row.
+                    if self.rows.exhausted() {
+                        self.block = None;
+                    }
                     return Ok(Some(row));
                 }
             }
@@ -225,7 +255,10 @@ pub struct SnapshotCursor<'a> {
     now: Option<u64>,
     entries: Option<BlockEntryCursor>,
     pending: Option<ScanEntry>,
+    skip_older: Option<Bytes>,
     failed: Option<MidgeError>,
+    fill: Option<CacheFill>,
+    seek: bool,
 }
 
 impl Reader<'_> {
@@ -251,7 +284,10 @@ impl Reader<'_> {
             now: Some(now),
             entries: None,
             pending: None,
+            skip_older: None,
             failed: None,
+            fill: None,
+            seek: true,
         })
     }
 }
@@ -276,13 +312,23 @@ impl<'a> Reader<'a> {
             now: None,
             entries: None,
             pending: None,
+            skip_older: None,
             failed: None,
+            fill: None,
+            seek: true,
         })
     }
 }
 
 impl SnapshotCursor<'_> {
-    fn next_entry(&mut self) -> MidgeResult<Option<ScanEntry>> {
+    /// Enable block-cache lookups and choose which scan misses should be retained.
+    #[must_use]
+    pub fn with_cache_fill(mut self, fill: CacheFill) -> Self {
+        self.fill = Some(fill);
+        self
+    }
+
+    fn next_entry(&mut self, resolving: Option<&[u8]>) -> MidgeResult<Option<ScanEntry>> {
         loop {
             if let Some(entries) = self.entries.as_mut() {
                 if let Some(entry) = entries.next()? {
@@ -301,10 +347,16 @@ impl SnapshotCursor<'_> {
                         self.entries = None;
                         return Ok(None);
                     }
-                    if below || above {
+                    if below || above || self.skip_older.as_ref() == Some(&entry.key) {
                         continue;
                     }
+                    self.skip_older = None;
                     return Ok(Some(entry));
+                }
+                if let Some(key) = resolving {
+                    if !self.points.needs_lookahead(key)? {
+                        return Ok(None);
+                    }
                 }
             }
             let scratch = self
@@ -314,7 +366,15 @@ impl SnapshotCursor<'_> {
             let Some(child) = self.points.next_leaf(&self.reader)? else {
                 return Ok(None);
             };
-            let page = self.reader.read_child(child, Kind::Points)?;
+            let page = match self.fill {
+                Some(fill) => self.reader.cached_child(
+                    child,
+                    Kind::Points,
+                    self.seek || fill == CacheFill::Normal,
+                )?,
+                None => self.reader.read_child(child, Kind::Points)?,
+            };
+            self.seek = false;
             self.entries = Some(BlockEntryCursor::new(
                 page.data.clone(),
                 self.points.reverse,
@@ -333,16 +393,21 @@ impl Iterator for SnapshotCursor<'_> {
             return Some(Err(error.replay()));
         }
         let mut pending = self.pending.take();
-        let result =
-            next_snapshot_state(&mut pending, self.snapshot, self.now, || self.next_entry());
+        let result = next_snapshot_state(&mut pending, self.snapshot, self.now, |key| {
+            self.next_entry(key)
+        });
         match result {
             Ok(row) => {
+                if pending.is_none() && !self.points.reverse {
+                    self.skip_older = row.as_ref().map(|(key, _)| key.clone());
+                }
                 self.pending = pending;
                 row.map(Ok)
             }
             Err(error) => {
                 self.points.path.clear();
                 self.entries = None;
+                self.skip_older = None;
                 self.failed = Some(error.replay());
                 Some(Err(error))
             }

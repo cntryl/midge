@@ -81,36 +81,12 @@ fn manifest_sst_names(engine: &Engine) -> MidgeResult<BTreeSet<String>> {
 }
 
 fn sst_names_on_disk(path: &Path) -> BTreeSet<String> {
-    fs::read_dir(path.join("sst"))
+    fs::read_dir(path)
         .expect("read SST directory")
         .map(|entry| entry.expect("read SST entry"))
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
         .map(|entry| entry.file_name().into_string().expect("UTF-8 SST name"))
         .collect()
-}
-
-fn expire_crashed_process_lease(path: &Path) {
-    let lease = path.join(".midge_leader");
-    if !lease.exists() {
-        return;
-    }
-    let contents = fs::read_to_string(&lease).expect("read crashed process lease");
-    let body = contents
-        .lines()
-        .filter(|line| !line.starts_with("checksum: "))
-        .map(|line| {
-            if line.starts_with("acquired_at: ") {
-                "acquired_at: 1970-01-01T00:00:00Z"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    let checksum = crc32c::crc32c(body.as_bytes());
-    fs::write(lease, format!("{body}checksum: {checksum}\n"))
-        .expect("expire crashed process lease");
 }
 
 #[test]
@@ -142,10 +118,17 @@ fn should_recover_after_concurrent_compaction_publication_crash() -> MidgeResult
         .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, path);
     crate::common::crash::run_child_expect_abort(&mut child, SCENARIO, PUBLICATION_HOOK, path);
-    expire_crashed_process_lease(path);
+    let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+    clock.advance(Duration::from_mins(5));
 
     // Assert: recovery retains each family and publishes no unreferenced output.
-    let mut reopened = open_engine(path)?;
+    let mut reopened = Engine::open(
+        OpenOptions::local(path)
+            .lease_clock_for_testing(std::sync::Arc::new(clock))
+            .background_compaction(false)
+            .compaction_concurrency(2)
+            .build()?,
+    )?;
     let recovered_first = reopened.get_column_family("first").unwrap();
     let recovered_second = reopened.get_column_family("second").unwrap();
     assert_family_rows(&reopened, &recovered_first, "first")?;

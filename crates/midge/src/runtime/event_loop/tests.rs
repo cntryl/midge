@@ -288,7 +288,13 @@ fn should_drain_flush_completion_after_non_mutating_request(
         response.recv_timeout(std::time::Duration::from_secs(1)),
         Ok(RuntimeResponse::Ok { request_id: 92 })
     ));
-    assert_eq!(event_loop.state.flush_metrics.build_count, 1);
+    assert_eq!(
+        event_loop
+            .state
+            .runtime_metrics_snapshot()
+            .flush_build_count,
+        1
+    );
     Ok(())
 }
 

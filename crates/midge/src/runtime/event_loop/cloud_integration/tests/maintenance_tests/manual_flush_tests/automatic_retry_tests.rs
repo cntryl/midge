@@ -241,7 +241,7 @@ fn should_publish_automatic_retry_without_releasing_cloud_compaction_ownership()
     assert_eq!(el.state.sst_names.cursor, cursor);
     assert_eq!(el.state.flush_metrics.enqueued_total, 1);
     assert_eq!(el.state.flush_metrics.failures_total, 1);
-    assert_eq!(el.state.flush_metrics.build_count, 2);
+    assert_eq!(el.state.runtime_metrics_snapshot().flush_build_count, 2);
     assert_eq!(el.state.flush_metrics.publish_count, 1);
     assert_acknowledged_and_recovered_rows(&el, cf_id, sequence);
     Ok(())

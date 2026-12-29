@@ -33,18 +33,23 @@ impl Fixture {
 
     fn with_workers(flush_concurrency: usize) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
-        let mut state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
+        let mut state =
+            crate::runtime::RuntimeState::try_from(crate::runtime::state::LocalStartup {
+                db_path: directory.path(),
+                fs: cntryl_midge_core::io::real::test_root(directory.path()),
+                owner: [1; 16],
+                memory: &cntryl_midge_core::common::resource_budget::ResourceBudget::new(128 << 20),
+                timeout: Duration::from_mins(2),
+            })?;
         let other = state.create_cf("other".into())?;
-        let checkpoint = state
-            .manifest_store
-            .save_snapshot_for(Origin::Recovery, &state.manifest)?;
-        state.manifest.adopt_checkpoint(checkpoint);
+        let writer_epoch = state.writer_epoch;
         let el = EventLoop::new(
             state,
             false,
             Arc::new(crate::runtime::ResponseRouter::new()),
             crate::runtime::RuntimeConfig {
                 background_compaction: false,
+                writer_epoch,
                 flush_concurrency,
                 // The batch window also counts as due work when nothing was
                 // written. Keep it out of tests that look for due work.
@@ -104,6 +109,21 @@ impl Fixture {
         self.el.state.manifest.flush_frontiers().get(cf_id).unwrap()
     }
 
+    fn outputs(&self) -> MidgeResult<std::collections::BTreeMap<String, Vec<u8>>> {
+        let mut outputs = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(self.directory.path())? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().unwrap();
+            if std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+            {
+                outputs.insert(name, std::fs::read(entry.path())?);
+            }
+        }
+        Ok(outputs)
+    }
+
     fn verify_recovery(self) -> MidgeResult<()> {
         let Self {
             el,
@@ -111,8 +131,11 @@ impl Fixture {
             other,
         } = self;
         drop(el);
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        clock.advance(Duration::from_mins(5));
         let mut engine = crate::Engine::open(
             crate::OpenOptions::local(directory.path())
+                .lease_clock_for_testing(Arc::new(clock))
                 .background_compaction(false)
                 .build()?,
         )?;
@@ -194,16 +217,57 @@ fn should_wait_for_flush_capacity_when_retained_retry_is_due() -> MidgeResult<()
 }
 
 #[test]
+fn should_reject_the_retained_output_when_its_bytes_change_before_retry() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    let mut fixture = Fixture::new()?;
+    let clock = Arc::new(HeldRetryClock(Mutex::new(Instant::now())));
+    let oldest = fixture.fail_oldest(clock.clone())?;
+    let mut outputs = fixture.outputs()?;
+    assert_eq!(outputs.len(), 1);
+    let (name, _) = outputs.pop_first().unwrap();
+    let catalog = fixture.el.state.wal.local_catalog()?.clone();
+    let before = catalog.selected(Duration::from_secs(5))?;
+
+    // Act
+    std::fs::write(fixture.directory.path().join(&name), b"damaged")?;
+    clock.advance(Duration::from_secs(1));
+    fixture.progress();
+
+    // Assert
+    let after = catalog.selected(Duration::from_secs(5))?;
+    assert_eq!(before.root(), after.root());
+    assert_eq!(after.catalog().family_frontier(0)?, 0);
+    assert_eq!(fixture.outputs()?.len(), 1);
+    assert_eq!(
+        fixture
+            .el
+            .state
+            .immutable_flush_by_id(oldest)
+            .unwrap()
+            .1
+            .failures,
+        2
+    );
+    assert!(fixture.el.state.ensure_metadata_current().is_err());
+    scenario.teardown();
+    Ok(())
+}
+
+#[test]
 fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_publishes(
 ) -> MidgeResult<()> {
-    // Arrange: the real AddSst failure retains the original completed output.
+    // Arrange: fail prepare after the journal has verified the physical V6 output.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
     let mut fixture = Fixture::new()?;
     let clock = Arc::new(HeldRetryClock(Mutex::new(Instant::now())));
     let oldest = fixture.fail_oldest(clock.clone())?;
     let retained = fixture.el.state.immutable_flush_by_id(oldest).unwrap().1;
-    let original_name = retained.sst_name.clone().unwrap();
+    let mut outputs = fixture.outputs()?;
+    assert_eq!(outputs.len(), 1);
+    let (original_name, original_bytes) = outputs.pop_first().unwrap();
     let retry_delay = retained.retry.remaining().unwrap();
     let original_started = retained.started_at;
     let younger = fixture.freeze(0, 2, b"younger")?;
@@ -240,14 +304,10 @@ fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_pub
             through_sequence: 3
         }
     );
-    assert!(fixture
-        .el
-        .state
-        .immutable_flush_by_id(younger)
-        .unwrap()
-        .1
-        .sst_name
-        .is_none());
+    assert!(fixture.el.state.immutable_flush_by_id(younger).is_some());
+    let outputs = fixture.outputs()?;
+    assert_eq!(outputs.len(), 2, "only the other family can build");
+    assert_eq!(outputs.get(&original_name), Some(&original_bytes));
     assert!(!fixture.el.state.has_due_immutable_flush());
     assert_eq!(
         fixture.el.state.flush_retry_deadline_timeout(|_, _| true),
@@ -263,7 +323,6 @@ fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_pub
     );
     assert!(response.try_recv().is_err());
     let retained = fixture.el.state.immutable_flush_by_id(oldest).unwrap().1;
-    assert_eq!(retained.sst_name.as_ref(), Some(&original_name));
     assert_eq!(retained.sequence, 1);
     assert_eq!(retained.started_at, original_started);
 
@@ -279,23 +338,28 @@ fn should_keep_younger_family_flush_behind_retained_retry_while_other_family_pub
         response.recv_timeout(Duration::from_secs(5)),
         Ok(RuntimeResponse::Ok { request_id: 91_987 })
     ));
-    let mut names = fixture
-        .el
-        .state
-        .manifest
-        .files
-        .iter()
-        .filter(|file| file.cf_id == 0)
-        .map(|file| file.name.clone())
-        .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            original_name,
-            cntryl_midge_core::cloud_layout::file_name(0, 0, 2)
-        ]
+    let selected = fixture.el.state.local_selection()?;
+    let names = selected
+        .catalog()
+        .tables()
+        .filter(|(level, table)| *level == 0 && table.id().family == 0)
+        .map(|(_, table)| table.id().name())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names.len(), 2);
+    assert!(
+        names.contains(&original_name),
+        "retry replaced the verified output"
     );
+    let outputs = fixture.outputs()?;
+    assert_eq!(
+        outputs.len(),
+        3,
+        "each frozen generation builds exactly once"
+    );
+    assert_eq!(outputs.get(&original_name), Some(&original_bytes));
+    let metrics = fixture.el.state.runtime_metrics_snapshot();
+    assert_eq!(metrics.flush_build_count, 3, "retry must skip the build");
+    assert_eq!(metrics.flush_publish_count, 4);
     scenario.teardown();
     fixture.verify_recovery()
 }

@@ -17,7 +17,7 @@ fn should_resume_admission_when_the_l0_publisher_is_released() -> MidgeResult<()
     let trigger = options.l0_compaction_trigger();
     let mut engine = Engine::open(options)?;
     let family = engine.create_column_family("pressure")?;
-    let hook = "slice7::after_compaction_output_durable_before_manifest_publish";
+    let hook = "midge::compaction::after_private_output_verified";
     let (entered, held) = crossbeam::channel::bounded(1);
     let (release, wait) = crossbeam::channel::bounded(1);
     fail::cfg_callback(hook, move || {

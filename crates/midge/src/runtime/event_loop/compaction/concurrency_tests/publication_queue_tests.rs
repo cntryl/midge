@@ -61,9 +61,13 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     let second = fixture.file(3, 2, b"z", b"second", 2)?;
     fixture.persist()?;
     let held = HeldPublication::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let lock = &mut fixture.event_loop.publication.metadata_publication_lock;
+    *lock = lock.with_phase_memory(memory.clone());
+    let workspace = memory.reserve(memory.limit(), "held publication workspace")?;
     let first_plan = fixture.plan(&first, 1, 2);
     fixture.event_loop.launch_compaction(first_plan)?;
-    wait_for_publication(&mut fixture, &held);
+    capture_queue_tests::wait_for_capture_retry(&mut fixture);
     let token = fixture
         .event_loop
         .publication
@@ -112,6 +116,13 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     assert!(fixture.event_loop.state.manifest_has_file(&first));
     assert!(fixture.event_loop.state.manifest_has_file(&second));
     fixture.assert_rows(&[(b"a", b"first"), (b"z", b"second")])?;
+    drop(workspace);
+    wait_for_publication(&mut fixture, &held);
+    assert!(fixture
+        .event_loop
+        .actors
+        .compaction_actor
+        .has_ready_compute());
     held.release
         .send(())
         .expect("release actual first publisher");

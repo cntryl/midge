@@ -38,6 +38,12 @@ pub(in crate::selection::remote) fn verify_and_delete(
     }
     if key.starts_with("sst/") {
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_retired_table_delete");
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::cloud::inject_fail_sst_delete",
+            |_| Err(cntryl_midge_core::common::MidgeError::Io(
+                std::io::Error::other("retired table deletion unavailable")
+            ))
+        );
     } else if key.starts_with("MANIFEST-") {
         cntryl_midge_core::failpoints::fail_point!(
             "midge::cloud::before_metadata_retention_delete"

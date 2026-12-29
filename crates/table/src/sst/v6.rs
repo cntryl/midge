@@ -66,27 +66,46 @@ pub fn encode_frame(
     page: &[u8],
     policy: &CompressionPolicy,
 ) -> MidgeResult<Vec<u8>> {
+    let mut output = Vec::new();
+    write_frame(&mut output, kind, ordinal, page, policy)?;
+    Ok(output)
+}
+
+// A raw payload can go straight from the block buffer to the file. Compute
+// the same CRC over the header and payload without joining them in memory.
+fn write_frame(
+    sink: &mut impl std::io::Write,
+    kind: Kind,
+    ordinal: u32,
+    page: &[u8],
+    policy: &CompressionPolicy,
+) -> MidgeResult<usize> {
     if !(1..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&page.len()) {
         return Err(MidgeError::ResourceLimit(
             "V6 page outside decoded extent limit".into(),
         ));
     }
-    let (compressed, codec) = compress_block(page, policy)?;
-    let (payload, codec) = if compressed.len() >= page.len() {
-        (page, CompressionAlgo::None)
-    } else {
-        (compressed.as_ref(), codec)
+    let compressed = match policy {
+        CompressionPolicy::None | CompressionPolicy::Fixed(CompressionAlgo::None) => None,
+        _ => Some(compress_block(page, policy)?),
     };
-    let mut output = Vec::with_capacity(payload.len() + FRAME_OVERHEAD);
+    let (payload, codec) = match &compressed {
+        Some((bytes, codec)) if bytes.len() < page.len() => (bytes.as_ref(), *codec),
+        _ => (page, CompressionAlgo::None),
+    };
+    let mut header = [0_u8; FRAME_OVERHEAD - 4];
+    let mut output = &mut header[..];
     output.put_u32_le(size(payload.len())?);
     output.put_u32_le(size(page.len())?);
     output.put_u8(kind as u8);
     output.put_u8(codec.to_u8());
     output.put_u16_le(0);
     output.put_u32_le(ordinal);
-    output.extend_from_slice(payload);
-    output.put_u32_le(crc32c::crc32c(&output));
-    Ok(output)
+    let checksum = crc32c::crc32c_append(crc32c::crc32c(&header), payload);
+    sink.write_all(&header)?;
+    sink.write_all(payload)?;
+    sink.write_all(&checksum.to_le_bytes())?;
+    Ok(payload.len() + FRAME_OVERHEAD)
 }
 
 /// The payload cannot outlive its accounting charge.

@@ -10,7 +10,7 @@ use cntryl_midge_core::{
 };
 use cntryl_midge_durability::selection::{
     local::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, TableFactory},
-    table::TableId,
+    table::{TableId, VerifiedTable},
     Identity,
 };
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -20,18 +20,65 @@ use std::time::Duration;
 #[cfg(test)]
 mod tests;
 
-pub(crate) struct LocalFlushTask {
+pub(crate) struct LocalBuildTask {
     pub identity: FlushIdentity,
+    pub builds: super::FlushBuildMetrics,
     pub memtable: Arc<SkipListMemtable>,
-    pub catalog: CatalogHandle,
     pub installed: Arc<LocalSelection>,
     pub page_bytes: usize,
     pub compression: CompressionPolicy,
+}
+
+pub(crate) struct LocalBuildCompletion {
+    pub identity: FlushIdentity,
+    pub result: MidgeResult<Arc<VerifiedTable>>,
+}
+
+impl LocalBuildTask {
+    pub(super) fn run(
+        self,
+        finished: &AtomicBool,
+        output: &Sender<FlushWorkerResult>,
+        budget: &ResourceBudget,
+    ) {
+        let identity = self.identity;
+        let builds = self.builds.clone();
+        run_selected(
+            finished,
+            output,
+            Some(&builds),
+            move |_| self.build(budget),
+            |result, _| {
+                FlushWorkerResult::LocalBuilt(Box::new(LocalBuildCompletion { identity, result }))
+            },
+        );
+    }
+
+    fn build(self, budget: &ResourceBudget) -> MidgeResult<Arc<VerifiedTable>> {
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_build");
+        let factory = TableFactory::from_selection(
+            &self.installed,
+            self.identity.cf_id,
+            self.page_bytes,
+            self.compression,
+        )?;
+        let output = factory.flush(&self.memtable, self.identity.sequence, budget)?;
+        output.into_verified().map(Arc::new)
+    }
+}
+
+pub(crate) struct LocalFlushTask {
+    pub identity: FlushIdentity,
+    pub table: Arc<VerifiedTable>,
+    pub memtable: Arc<SkipListMemtable>,
+    pub catalog: CatalogHandle,
+    pub installed: Arc<LocalSelection>,
     pub timeout: Duration,
 }
 
 pub(crate) struct LocalFlushCompletion {
     pub identity: FlushIdentity,
+    pub publish_ns: Option<u64>,
     pub result: MidgeResult<(Arc<LocalSelection>, TableId)>,
 }
 
@@ -46,18 +93,23 @@ impl Submission {
         Self { task, fs, deadline }
     }
 
-    pub(super) fn run(
-        self,
-        finished: &AtomicBool,
-        output: &Sender<FlushWorkerResult>,
-        budget: &ResourceBudget,
-    ) {
+    pub(super) fn run(self, finished: &AtomicBool, output: &Sender<FlushWorkerResult>) {
         let identity = self.task.identity;
         run_selected(
             finished,
             output,
-            move || self.execute(budget),
-            |result| FlushWorkerResult::Local(Box::new(LocalFlushCompletion { identity, result })),
+            None,
+            move |on_staged| {
+                on_staged();
+                self.execute()
+            },
+            |result, publish_ns| {
+                FlushWorkerResult::Local(Box::new(LocalFlushCompletion {
+                    identity,
+                    publish_ns,
+                    result,
+                }))
+            },
         );
     }
 
@@ -79,7 +131,7 @@ impl Submission {
         Ok(current)
     }
 
-    fn execute(&self, budget: &ResourceBudget) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
+    fn execute(&self) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
         let task = &self.task;
         let current = self.selected()?;
         let expected = task.installed.root();
@@ -93,14 +145,12 @@ impl Submission {
         {
             return Err(MidgeError::WriteConflict("stale local flush cut".into()));
         }
-        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_build");
-        let factory = TableFactory::from_selection(
-            &current,
-            family,
-            task.page_bytes,
-            task.compression.clone(),
-        )?;
-        let table = factory.flush(&task.memtable, through, budget)?.id();
+        // The journal verifies the complete file against this same frozen
+        // source on every prepare attempt.
+        let table = task.table.id();
+        if table.family != family || table.database != root.database {
+            return Err(MidgeError::Fenced("foreign retained local flush".into()));
+        }
         let intent = *uuid::Uuid::new_v4().as_bytes();
         let edit = CatalogEdit::PrepareFlush {
             table,
@@ -154,7 +204,7 @@ impl Submission {
             || !selected
                 .catalog()
                 .tables()
-                .any(|(level, file)| level == 0 && file.id() == table)
+                .any(|(level, file)| level == 0 && file == self.task.table.as_ref())
         {
             return Err(MidgeError::Fenced("local flush selection changed".into()));
         }

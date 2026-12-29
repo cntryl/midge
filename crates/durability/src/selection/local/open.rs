@@ -284,6 +284,7 @@ fn reconcile(
     drop(recovered);
     while let Some(intent) = journal.catalog.next_pending() {
         journal.commit_intent(intent, identity())?;
+        journal.recovered_intents += 1;
     }
 
     // The old memtables can include rows covered by the new frontiers.

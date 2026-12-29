@@ -118,14 +118,9 @@ impl PointReadWalk {
         }
         let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.sst_view.selected {
             let reader = tables.reader(file_meta, &snapshot.diagnostics)?;
-            let before = reader.read_counts().1;
-            let (state, covered) = reader.raw_state_at(key, self.snapshot_seq)?;
-            (
-                state,
-                covered,
-                true,
-                reader.read_counts().1.saturating_sub(before),
-            )
+            let (state, covered, blocks) =
+                reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
+            (state, covered, true, blocks)
         } else {
             let reader = snapshot.sst_reader(file_meta)?;
             let (state, traffic) = reader.get_raw_state_at_with_stats(key, self.snapshot_seq)?;
@@ -268,14 +263,29 @@ impl ReadSnapshot {
 
         // Complete manifest bounds drive indexed selection. Legacy bounds stay
         // in the view's fallback bucket and are still opened conservatively.
-        let candidates = self.sst_view.point_candidates(key);
+        let mut candidates = self.sst_view.point_candidates(key);
+        if self.sst_view.selected.is_some() {
+            // The verified upper bound includes both points and ranges.
+            // Ties must participate in equal-sequence conflict detection.
+            candidates.sort_unstable_by_key(|file| {
+                std::cmp::Reverse(file.largest_seq.unwrap_or(u64::MAX))
+            });
+            for file in &candidates {
+                if extent == Extent::FirstHit
+                    && file
+                        .largest_seq
+                        .zip(walk.decided_sequence())
+                        .is_some_and(|(max, best)| best > max)
+                {
+                    break;
+                }
+                walk.visit_sst(self, file, key)?;
+            }
+            return Ok(walk);
+        }
         let mut start = 0;
         while start < candidates.len() && !stop(&walk) {
-            let end = if self.sst_view.selected.is_some() {
-                candidates.len()
-            } else {
-                point_group_end(&candidates, start)
-            };
+            let end = point_group_end(&candidates, start);
             for file_meta in &candidates[start..end] {
                 walk.visit_sst(self, file_meta, key)?;
             }

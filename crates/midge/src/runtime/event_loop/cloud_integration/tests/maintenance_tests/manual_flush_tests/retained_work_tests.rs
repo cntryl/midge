@@ -146,7 +146,7 @@ fn should_preserve_reserved_flush_identity_when_actual_build_retries() -> MidgeR
     assert_eq!(identity_on_retry, identity);
     assert_eq!(el.state.sst_names.cursor, cursor);
     assert_eq!(el.state.flush_metrics.enqueued_total, 1);
-    assert_eq!(el.state.flush_metrics.build_count, 2);
+    assert_eq!(el.state.runtime_metrics_snapshot().flush_build_count, 2);
     assert_eq!(el.state.flush_metrics.publish_count, 1);
     assert!(matches!(
         retried.recv_timeout(TEST_WAIT),
@@ -212,7 +212,7 @@ fn should_preserve_built_flush_identity_when_actual_upload_retries() -> MidgeRes
     assert_eq!(retry_identity, identity);
     assert_eq!(el.state.sst_names.cursor, cursor);
     assert_eq!(el.state.flush_metrics.enqueued_total, 1);
-    assert_eq!(el.state.flush_metrics.build_count, 1);
+    assert_eq!(el.state.runtime_metrics_snapshot().flush_build_count, 1);
     assert_eq!(el.state.flush_metrics.publish_count, 2);
     assert!(matches!(
         retried.recv_timeout(TEST_WAIT),

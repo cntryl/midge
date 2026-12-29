@@ -173,6 +173,23 @@ impl RuntimeState {
                 {
                     return Ok(view);
                 }
+                if let Some(previous) = state
+                    .manifest
+                    .selected_views
+                    .as_ref()
+                    .and_then(|views| views.families.get(&family))
+                {
+                    if let Some(view) = SelectedTables::promote(
+                        previous,
+                        state.local_selection()?.catalog(),
+                        selection.catalog(),
+                        family,
+                        budget,
+                    )? {
+                        selection.protect_view(&view.pinned_sst_names())?;
+                        return Ok(view);
+                    }
+                }
                 let view = SelectedTables::open(
                     state.fs.as_ref(),
                     selection.catalog(),

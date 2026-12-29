@@ -13,10 +13,11 @@ use std::time::Duration;
 const CHILD_ENV: &str = "MIDGE_DISCOVERY_CRASH_CASE";
 const CHILD_TEST: &str = "physical::should_abort_physical_history_when_child_requested";
 const RESTORE_TRIGGER: &str = "midge::backup::after_restore_object_copy";
+const REMOVE_COMMITTED: &str = "midge::compaction::remove_only_committed";
 const COMPACTION_TRIGGERS: [&str; 3] = [
     "midge::compaction::remove_only_prepared",
     "midge::compaction::remove_only_staged",
-    "midge::compaction::remove_only_committed",
+    REMOVE_COMMITTED,
 ];
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -198,9 +199,13 @@ fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
     .unwrap();
     // Every named crash phase requires a real remove-only intent. Both
     // restarts must finish it without consulting an old format or an SST list.
-    for _ in 0..2 {
+    for restart in 0..2 {
         let mut engine = Engine::open(options.clone()).unwrap();
         counters.successful_reopens += 1;
+        let recovery = engine.metrics().get_recovery_metrics().unwrap();
+        let expected = u64::from(restart == 0 && case.failpoint != REMOVE_COMMITTED);
+        assert_eq!(recovery.intent_log_replay_runs, expected);
+        assert_eq!(recovery.intent_log_entries_replayed, expected);
         let cf = engine.get_column_family("default").unwrap();
         let layout = engine.metrics().get_storage_layout().unwrap();
         assert!(layout

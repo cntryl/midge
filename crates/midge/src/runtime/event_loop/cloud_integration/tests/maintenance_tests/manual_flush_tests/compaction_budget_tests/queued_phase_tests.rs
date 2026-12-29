@@ -501,9 +501,11 @@ fn should_stop_publication_when_a_family_change_requires_reopening() -> MidgeRes
         CompactionPublishPhase::IntentCleared,
     ];
 
-    // Act and Assert
     for phase in phases {
-        cntryl_midge_core::failpoints::with_read_gate(|| fenced_change_case(phase))?;
+        // Act
+        let result = cntryl_midge_core::failpoints::with_read_gate(|| fenced_change_case(phase));
+        // Assert the fenced operation preserved the selected cut.
+        result?;
     }
     Ok(())
 }

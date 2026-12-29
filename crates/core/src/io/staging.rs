@@ -291,6 +291,9 @@ where
                 |parent| FsPath::new(parent.to_string_lossy()),
             );
         observe_sync(observer, StagingSyncEvent::DirectoryAttempt);
+        crate::failpoints::fail_point!("midge::io::staging::before_directory_sync", |_| Err(
+            map_error("staged rename lost its directory sync".to_string(), None)
+        ));
         fs.sync_dir(&parent_path, Durability::Durable)
             .map_err(|error| {
                 map_error(

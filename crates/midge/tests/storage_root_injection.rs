@@ -278,7 +278,10 @@ fn assert_data_uploads(keys: impl Iterator<Item = String>) {
         };
         let kind = parent.rsplit('/').next();
         wal |= kind == Some("wal") && name.contains('-');
-        sst |= kind == Some("sst") && std::path::Path::new(&name).extension().is_some_and(|ext| ext == "sst");
+        sst |= kind == Some("sst")
+            && std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "sst");
     }
     assert!(
         wal && sst,
@@ -492,7 +495,10 @@ fn should_back_up_served_root_when_root_is_injected() {
     assert!(manifest
         .objects
         .iter()
-        .any(|object| std::path::Path::new(&object.path).extension().is_some_and(|ext| ext == "sst") && !object.path.contains('/')));
+        .any(|object| std::path::Path::new(&object.path)
+            .extension()
+            .is_some_and(|ext| ext == "sst")
+            && !object.path.contains('/')));
     engine
         .shutdown(std::time::Duration::from_secs(5))
         .expect("shutdown");

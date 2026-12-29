@@ -1,13 +1,13 @@
 //! WAL, manifest, and intent-log recovery construction.
 
-#[cfg(test)]
-use super::PublicationPhase;
 use super::{
     Arc, CloudState, ColumnFamilyState, CompactionState, Fs, HashMap, IntentLogEntry, Manifest,
-    MidgeError, MidgeResult, RecoveryLoadState, RecoveryStatus, RuntimeDiagnostics, RuntimeMode,
-    RuntimePersistence, RuntimeState, SkipListMemtable, SnapshotPinRegistry, SnapshotState,
-    TransactionCoordination, WalRecoveryState, WalState, WritePressureState,
+    MidgeError, MidgeResult, RecoveryStatus, RuntimeDiagnostics, RuntimeMode, RuntimePersistence,
+    RuntimeState, SnapshotPinRegistry, SnapshotState, TransactionCoordination, WalRecoveryState,
+    WalState, WritePressureState,
 };
+#[cfg(test)]
+use super::{PublicationPhase, RecoveryLoadState, SkipListMemtable};
 use cntryl_midge_core::common::DeadlineScope;
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_durability::metadata::store::ManifestStore;
@@ -46,6 +46,7 @@ impl RuntimeState {
     }
 }
 
+#[cfg(test)]
 fn preserve_timeout(error: MidgeError, context: &str) -> MidgeError {
     match error {
         error @ MidgeError::Timeout(_) => error,
@@ -160,13 +161,43 @@ impl RuntimeState {
         ))
     }
 
-    /// Recover runtime state from the database `root`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if recovery cannot create the database directories,
-    /// validate the format marker, load the manifest or intent log, or replay
-    /// WAL state.
+    /// An in-memory database starts empty. It never discovers an on-disk
+    /// format or enters the persistent engine's recovery path.
+    pub(crate) fn in_memory(
+        db_path: &std::path::Path,
+        root: Arc<dyn Fs>,
+        writer_epoch: u64,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        check_scope(scope, "in-memory startup")?;
+        let fs = match scope {
+            Some(scope) => cntryl_midge_core::io::scope_fs(root, scope.clone()),
+            None => root,
+        };
+        let manifest = Manifest::default();
+        let wal = Self::empty_wal_recovery(
+            &manifest,
+            HashMap::from([(0, ColumnFamilyState::in_memory())]),
+            crate::runtime::wal_history::WalHistory::in_memory(writer_epoch),
+        );
+        Self::assemble_recovery(
+            db_path,
+            RuntimePersistence::Memory,
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+            RecoveredStartup {
+                opened_in_salvage_mode: false,
+                manifest,
+                intent_log: Vec::new(),
+                wal,
+            },
+            fs,
+            11,
+            scope,
+        )
+    }
+
+    /// Actor fixtures that write directly to a standalone journal.
+    #[cfg(test)]
     pub(crate) fn recover(
         db_path: &std::path::Path,
         memory_mode: bool,
@@ -322,6 +353,7 @@ impl RuntimeState {
         Ok(())
     }
 
+    #[cfg(test)]
     fn load_startup_recovery(
         db_path: &std::path::Path,
         persistence: RuntimePersistence,
@@ -383,6 +415,24 @@ impl RuntimeState {
         });
     }
 
+    pub(super) fn record_intent_replay(&mut self, entries: usize) {
+        if entries == 0 {
+            return;
+        }
+        self.diagnostics.record(|m| {
+            m.record_intent_log_replay(entries as u64);
+        });
+        let stats = &mut self.recovery_stats;
+        stats.intent_log_replay_runs = stats.intent_log_replay_runs.saturating_add(1);
+        stats.intent_log_entries_replayed = stats
+            .intent_log_entries_replayed
+            .saturating_add(entries as u64);
+        tracing::info!(
+            intent_count = entries,
+            "replaying pending edits during recovery"
+        );
+    }
+
     fn recovered_memtable_bytes(wal_recovery: &WalRecoveryState) -> usize {
         wal_recovery
             .column_families
@@ -411,7 +461,10 @@ impl RuntimeState {
             opened_in_salvage_mode: false,
         }
     }
+}
 
+#[cfg(test)]
+impl RuntimeState {
     fn load_recovery_state(
         db_path: &std::path::Path,
         memory_mode: bool,
@@ -790,7 +843,9 @@ impl RuntimeState {
             }
         }
     }
+}
 
+impl RuntimeState {
     pub(crate) fn check_startup_scope(&self, context: &str) -> MidgeResult<()> {
         check_scope(self.startup_scope.as_ref(), context)
     }
@@ -1235,24 +1290,6 @@ impl RuntimeState {
         }
     }
 
-    fn record_intent_replay(&mut self) {
-        self.diagnostics.record(|m| {
-            m.record_intent_log_replay(self.intent_log.len() as u64);
-        });
-
-        self.recovery_stats.intent_log_replay_runs =
-            self.recovery_stats.intent_log_replay_runs.saturating_add(1);
-        self.recovery_stats.intent_log_entries_replayed = self
-            .recovery_stats
-            .intent_log_entries_replayed
-            .saturating_add(self.intent_log.len() as u64);
-
-        tracing::info!(
-            intent_count = self.intent_log.len(),
-            "replaying intent log during recovery"
-        );
-    }
-
     fn replay_sst_move_intent(
         &self,
         phase: PublicationPhase,
@@ -1290,7 +1327,7 @@ impl RuntimeState {
             return Ok(());
         }
 
-        self.record_intent_replay();
+        self.record_intent_replay(self.intent_log.len());
 
         let intents = self.intent_log.clone();
         let compaction_replay_safe = self.compaction_retry_groups_are_unambiguous(&intents)?;
@@ -1408,14 +1445,10 @@ impl RuntimeState {
                 cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
                     &self.fs,
                     &[],
-                    self.manifest_store.uses_format_10(),
+                    false,
                 )
             });
             if let Err(error) = cleared {
-                if self.manifest_store.uses_format_10() {
-                    self.fence_metadata_until_reloaded();
-                    return Err(error);
-                }
                 if matches!(error, MidgeError::Timeout(_))
                     || crate::runtime::actors::wal::WalActor::is_authority_failure(&error)
                 {

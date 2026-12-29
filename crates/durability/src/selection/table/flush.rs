@@ -263,7 +263,11 @@ impl FrozenFlush<'_> {
         catalog.stage(id, vec![], 0, Some(through), vec![self.into_verified()?])
     }
 
-    pub(in crate::selection) fn into_verified(self) -> MidgeResult<VerifiedTable> {
+    /// Transfer the verified table without transferring its borrowed source.
+    ///
+    /// # Errors
+    /// Rejects a changed source or insufficient memory for revalidation.
+    pub fn into_verified(self) -> MidgeResult<VerifiedTable> {
         // A shared memtable reference permits interior mutation. Recheck after
         // WAL membership so a late insert cannot stand in for a missing row.
         if frozen_points(self.source.get(), &self.budget)? != self.points {

@@ -37,8 +37,8 @@ pub(crate) struct WalHistoryFence {
     timeout: Duration,
 }
 
+#[cfg(test)]
 impl WalHistoryFence {
-    #[cfg(test)]
     pub(crate) fn new(
         store: Arc<dyn LeaderStore>,
         holder_id: String,
@@ -184,8 +184,8 @@ impl std::fmt::Debug for WalHistory {
     }
 }
 
+#[cfg(test)]
 impl WalHistory {
-    #[cfg(test)]
     pub(crate) fn ledger_sync_counts(
         &self,
     ) -> cntryl_midge_durability::wal::syncs::PublicationSyncSnapshot {
@@ -335,7 +335,9 @@ impl WalHistory {
         history.sweep_orphans()?;
         Ok(history)
     }
+}
 
+impl WalHistory {
     /// The history of a memory-mode WAL under `epoch`: a ledger with no
     /// files, whose first open segment is 1.
     pub(crate) fn in_memory(epoch: u64) -> Self {
@@ -752,7 +754,10 @@ impl WalHistory {
         self.commit(&LedgerEdit::AdvanceLogStart { to })?;
         Ok(RetiredWal { pending: members })
     }
+}
 
+#[cfg(test)]
+impl WalHistory {
     /// Salvage: continue history in a new segment, at least `open_at_least`,
     /// without the members `set_aside` names.
     ///
@@ -839,6 +844,7 @@ impl WalHistory {
 /// Keep what salvage drops in a new directory of `wal`: a durable copy of
 /// `cut`, then each of `dropped` moved there. A dropped member whose file is
 /// already gone has nothing to keep.
+#[cfg(test)]
 fn keep_aside(wal: &dyn Fs, cut: Option<SegmentId>, dropped: &[SegmentId]) -> MidgeResult<FsPath> {
     let aside = unused_aside_directory(wal)?;
     wal.create_dir_all(&aside).map_err(FsError::into_midge)?;
@@ -905,6 +911,7 @@ fn unused_retained_name(wal: &dyn Fs, name: &FsPath) -> MidgeResult<FsPath> {
 
 /// Cut segment `cut.segment` back to the `cut.valid_bytes` replay applied
 /// and seal that prefix with a footer, synced.
+#[cfg(test)]
 fn cut_and_seal(wal: &dyn Fs, cut: SalvageCut) -> MidgeResult<SealedFacts> {
     let path = FsPath::new(cntryl_midge_durability::wal::segment_file_name(cut.segment));
     let scan = {
@@ -988,6 +995,7 @@ pub(crate) struct SealedSegment {
 
 /// What salvage drops from history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum SetAside {
     /// Every member from this id on; ids below the log start are already
     /// retired, so it starts there at the earliest.
@@ -1001,11 +1009,13 @@ pub(crate) enum SetAside {
 /// could not use, and the verified prefix of it that replay applied, which
 /// holds at least one record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct SalvageCut {
     pub(crate) segment: SegmentId,
     pub(crate) valid_bytes: u64,
 }
 
+#[cfg(test)]
 fn unrecorded_history(name: &str) -> MidgeError {
     MidgeError::RecoveryFailed(format!(
         "WAL segment {name} exists without a WAL ledger; refusing to start a new history over it"
@@ -1013,6 +1023,7 @@ fn unrecorded_history(name: &str) -> MidgeError {
 }
 
 /// A `salvaged-<millis>[-n]/` directory name that does not exist yet.
+#[cfg(test)]
 fn unused_aside_directory(wal: &dyn Fs) -> MidgeResult<FsPath> {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1034,6 +1045,7 @@ fn unused_aside_directory(wal: &dyn Fs) -> MidgeResult<FsPath> {
 /// Create the segment `header` names, holding only its header, durably:
 /// the header synced, then its directory entry. A file holding no record
 /// that an earlier crash left is rewritten.
+#[cfg(test)]
 fn create_segment(wal: &dyn Fs, header: &SegmentHeader) -> MidgeResult<()> {
     create_segment_with_budget(wal, header, None)
 }
@@ -1143,6 +1155,7 @@ fn segment_files(wal: &dyn ReadFs) -> MidgeResult<Vec<(SegmentId, String)>> {
     Ok(files)
 }
 
+#[cfg(test)]
 fn join(dir: &FsPath, leaf: &str) -> FsPath {
     let base = dir.0.trim_end_matches('/');
     if base.is_empty() {

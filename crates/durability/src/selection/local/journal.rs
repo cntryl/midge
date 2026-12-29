@@ -124,6 +124,7 @@ fn create(
 /// publication is uncertain this handle cannot issue further effects.
 pub struct Journal {
     pub(super) edit_memory: ResourceBudget,
+    pub(super) recovered_intents: usize,
     pub(super) catalog: Catalog,
     pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
@@ -192,10 +193,22 @@ fn install(
                         summary,
                         selector.private_history.as_mut(),
                     )?);
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::wal::before_replacement_writer",
+                        |_| Err(MidgeError::RecoveryFailed(
+                            "replacement WAL unavailable".into()
+                        ))
+                    );
                     let file = new_file(fs, &segment_path(next))?;
                     let mut log =
                         SegmentWriter::start(FileWriter::new(file), current, next, Some(previous))?;
                     candidate.active = Some(sync_wal(&mut log, counters)?);
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::wal::after_replacement_writer",
+                        |_| Err(MidgeError::RecoveryFailed(
+                            "replacement WAL not published".into()
+                        ))
+                    );
                     fs.sync_dir(&FsPath::new("."), Durability::Durable)
                         .map_err(FsError::into_midge)?;
                     Ok(log)
@@ -211,6 +224,12 @@ fn install(
 }
 
 impl Journal {
+    /// Pending edits reconciled by this writer during takeover.
+    #[must_use]
+    pub fn recovered_intents(&self) -> usize {
+        self.recovered_intents
+    }
+
     /// Establish the empty manifest, intent set and first active WAL under
     /// the namespace claim. Select the complete initial state last.
     ///
@@ -236,6 +255,7 @@ impl Journal {
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
+            recovered_intents: 0,
             catalog,
             selector,
             log,
@@ -294,6 +314,7 @@ impl Journal {
         let log = install(&mut selector, &counters, selected, next, end, summary)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
+            recovered_intents: 0,
             catalog,
             selector,
             log,
@@ -373,8 +394,7 @@ impl Journal {
                     result = append
                         .take()
                         .ok_or_else(|| invalid("repeated WAL append"))
-                        .and_then(|write| write(&mut self.log))
-                        .and_then(|()| self.log.flush());
+                        .and_then(|write| self.log.append_and_flush(write));
                 },
             )
             .map_err(|e| e.into_writer_effect_error("journal append"))?;
@@ -444,6 +464,10 @@ impl Journal {
             self.catalog
                 .edit(&self.selector.selected, &self.edit_memory, edit)?;
         let encoded = catalog.prepare(&self.catalog, &mut candidate)?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::selection::before_catalog_staging",
+            |_| Err(MidgeError::NoSpace("catalog staging unavailable".into()))
+        );
         let selector = &mut self.selector;
         let current = &selector.selected;
         candidate.validate_after(current)?;

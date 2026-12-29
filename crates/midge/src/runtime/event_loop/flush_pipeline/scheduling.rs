@@ -226,10 +226,15 @@ impl EventLoop {
                     .saturating_add(budget.usage.flush_headroom_reserved_bytes)
             })
         });
-        let Some((cf_id, flush_id)) = self
-            .state
-            .next_due_immutable_flush(|cf, id| self.flush_can_start_or_resume(cf, id))
-        else {
+        // Local shutdown finishes builds already admitted before the drain.
+        // It does not admit new jobs or retry failed publications.
+        let draining_local = allow_during_shutdown
+            && self.state.manifest.is_selected()
+            && self.state.wal.cloud_owner().is_none();
+        let Some((cf_id, flush_id)) = self.state.next_due_immutable_flush(|cf, id| {
+            (!draining_local || self.actors.flush_actor.owns_pipeline(cf, id))
+                && self.flush_can_start_or_resume(cf, id)
+        }) else {
             return;
         };
         // Leave the immutable queued while the shared WAL catches up. The
@@ -251,10 +256,6 @@ impl EventLoop {
                 self.state.defer_flush_for(flush.flush_id, wait);
                 return;
             }
-        }
-        if flush.failures > 0 {
-            let metrics = &mut self.state.flush_metrics;
-            metrics.retries_total = metrics.retries_total.saturating_add(1);
         }
         if self.state.manifest.is_selected() {
             if let Err(error) = self.submit_selected_flush(identity, &flush) {
@@ -490,7 +491,10 @@ impl EventLoop {
         let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush {
             flush_id: identity.flush_id,
         };
-        let local_turn = !matches!(&result, FlushWorkerResult::Build(_));
+        let local_turn = !matches!(
+            &result,
+            FlushWorkerResult::Build(_) | FlushWorkerResult::LocalBuilt(_)
+        );
         let turn = local_turn.then(|| self.publication.publication_gate.resume(&owner));
         if turn == Some(PublicationTurn::Deferred) {
             // One terminal result per admitted physical phase; its pipeline
@@ -535,6 +539,7 @@ impl EventLoop {
                 ));
         let mut installed = None;
         let should_continue = match result {
+            FlushWorkerResult::LocalBuilt(completion) => self.handle_local_build(*completion),
             FlushWorkerResult::Local(completion) => {
                 installed = self.handle_local_flush(*completion);
                 installed.is_some()
@@ -570,18 +575,7 @@ impl EventLoop {
         &mut self,
         mut completion: FlushBuildCompletion,
     ) -> bool {
-        self.state.flush_metrics.build_count =
-            self.state.flush_metrics.build_count.saturating_add(1);
-        self.state.flush_metrics.build_ns_total = self
-            .state
-            .flush_metrics
-            .build_ns_total
-            .saturating_add(completion.build_ns);
-        self.state.flush_metrics.build_ns_max = self
-            .state
-            .flush_metrics
-            .build_ns_max
-            .max(completion.build_ns);
+        self.state.flush_metrics.builds.record(completion.build_ns);
 
         let same_immutable = self
             .state

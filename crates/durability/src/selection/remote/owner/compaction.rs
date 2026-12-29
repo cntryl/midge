@@ -7,12 +7,16 @@ use super::{
 use crate::selection::{invalid, table::VerifiedTable};
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 
+mod partitions;
+pub use partitions::CompactionPartitions;
+
 pub struct CloudCompaction {
     pub installed: Arc<CloudSelection>,
     pub fs: Arc<dyn Fs>,
     pub family: u32,
     pub inputs: Vec<String>,
     pub level: u32,
+    pub promote: bool,
     pub outputs: Vec<VerifiedTable>,
 }
 
@@ -26,12 +30,27 @@ pub(super) struct Staged {
     family: u32,
     inputs: Vec<Identity>,
     level: u32,
+    promote: bool,
     outputs: Vec<VerifiedTable>,
     deadline: OperationDeadline,
     _charge: ResourceReservation,
 }
 
 impl CacheOwner {
+    /// Remove a rejected job's private staging file without a provider delete.
+    ///
+    /// # Errors
+    /// Refuses mismatched cache ownership, selected identities and changed bytes.
+    pub fn discard_staging(
+        &self,
+        fs: &Arc<dyn Fs>,
+        installed: &CloudSelection,
+        candidate: &VerifiedTable,
+    ) -> MidgeResult<()> {
+        self.compaction_handle()
+            .discard_staging(fs, installed, candidate)
+    }
+
     /// Submit immutable replacements without retaining the control worker.
     #[must_use]
     pub fn compaction_handle(&self) -> CloudCompactionHandle {
@@ -42,6 +61,19 @@ impl CacheOwner {
 }
 
 impl CloudCompactionHandle {
+    /// Clean only the private bytes that matched the original candidate.
+    ///
+    /// # Errors
+    /// Refuses a different owner, a referenced table or changed contents.
+    pub fn discard_staging(
+        &self,
+        fs: &Arc<dyn Fs>,
+        installed: &CloudSelection,
+        candidate: &VerifiedTable,
+    ) -> MidgeResult<()> {
+        self.control.discard_staging(fs, installed, candidate)
+    }
+
     /// Upload a verified replacement set on the publication worker.
     /// Staging owns cleanup of rejected scratch files until submission.
     ///
@@ -51,11 +83,19 @@ impl CloudCompactionHandle {
     pub fn publish(
         &self,
         task: CloudCompaction,
+        partitions: CompactionPartitions,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Arc<CloudSelection>> {
-        self.control.check(&task.installed, &task.fs, deadline)?;
-        let staged = task.stage(memory, deadline)?;
+        let mut pending = partitions;
+        let installed = task.installed.clone();
+        let staged = self
+            .control
+            .check(&installed, &task.fs, deadline)
+            .and_then(|()| task.stage(&mut pending, memory, deadline))
+            .inspect_err(|_| {
+                std::mem::take(&mut pending).discard_unsubmitted(&installed, deadline);
+            })?;
         cntryl_midge_core::failpoints::fail_point!(&format!(
             "midge::compaction::output::{}",
             staged.family
@@ -71,6 +111,9 @@ impl CloudCompaction {
         let through = catalog.family_frontier(self.family)?;
         if self.inputs.is_empty() {
             return Err(invalid("cloud compaction lacks inputs"));
+        }
+        if self.promote && !self.outputs.is_empty() {
+            return Err(invalid("promotion cannot create replacements"));
         }
         self.inputs.sort_unstable();
         self.outputs
@@ -115,6 +158,7 @@ impl CloudCompaction {
 
     fn stage(
         mut self,
+        partitions: &mut CompactionPartitions,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Staged> {
@@ -132,7 +176,9 @@ impl CloudCompaction {
         let mut charge = memory.reserve(bytes.saturating_mul(2), "cloud compaction proof")?;
         let inputs = self.replacements()?;
         let mut uploaded = 0;
-        if let Err(error) = self.stage_outputs(memory, deadline, &mut charge, &mut uploaded) {
+        if let Err(error) =
+            self.stage_outputs(partitions, memory, deadline, &mut charge, &mut uploaded)
+        {
             // These fresh, conditional creates were never submitted to the
             // control owner. Once a command can be in flight, recovery alone
             // can decide whether its outputs are live.
@@ -143,8 +189,9 @@ impl CloudCompaction {
             // identities. A failed job cannot reuse its local scratch.
             for output in &self.outputs {
                 let _ = self
-                    .fs
-                    .remove_file(&cntryl_midge_core::io::FsPath::new(output.id().name()));
+                    .installed
+                    .catalog()
+                    .discard_candidate(self.fs.as_ref(), output);
             }
             return Err(error);
         }
@@ -153,6 +200,7 @@ impl CloudCompaction {
             family: self.family,
             inputs,
             level: self.level,
+            promote: self.promote,
             outputs: self.outputs,
             deadline: *deadline,
             _charge: charge,
@@ -161,6 +209,7 @@ impl CloudCompaction {
 
     fn stage_outputs(
         &mut self,
+        partitions: &mut CompactionPartitions,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
         charge: &mut ResourceReservation,
@@ -172,22 +221,7 @@ impl CloudCompaction {
                     "cloud compaction staging expired".into(),
                 ));
             }
-            let checked = output
-                .id()
-                .verify(self.fs.as_ref(), memory.clone().into())?;
-            if checked != *output {
-                return Err(invalid("cloud compaction candidate changed"));
-            }
-            let bound = checked.upload_and_bind(
-                self.fs.clone(),
-                self.installed.stores.sst.clone(),
-                deadline,
-                memory,
-            )?;
-            if !bound.same_content(output) {
-                return Err(invalid("cloud compaction upload mismatch"));
-            }
-            *output = bound;
+            *output = partitions.bind(&self.installed, &self.fs, output, memory, deadline)?;
             *uploaded += 1;
             charge.resize(
                 charge
@@ -202,6 +236,7 @@ impl CloudCompaction {
                 )))
             );
         }
+        partitions.finish()?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::compaction::before_control_submission",
             |_| Err(MidgeError::NoSpace("compaction admission failed".into()))
@@ -245,6 +280,27 @@ impl Writer {
         timeout: OperationDeadline,
     ) -> MidgeResult<Arc<CloudSelection>> {
         let deadline = timeout.earlier(staged.deadline);
+        if staged.promote {
+            self.check_table_edit(&staged.installed, &deadline)?;
+            let id = *uuid::Uuid::new_v4().as_bytes();
+            if let Err(error) = self.edit_catalog(id, &deadline, |catalog| {
+                catalog.promote(&staged.inputs, staged.family, staged.level)
+            }) {
+                return Err(if self.fenced {
+                    self.unresolved_table_edit(&error)
+                } else {
+                    error
+                });
+            }
+            return self.table_receipt(id, |selected| {
+                selected.catalog().verify_promotion(
+                    staged.installed.catalog(),
+                    &staged.inputs,
+                    staged.family,
+                    staged.level,
+                )
+            });
+        }
         self.publish_table_edit(
             &staged.installed,
             &deadline,
