@@ -250,6 +250,12 @@ impl EventLoop {
             }
         }
 
+        if cloud_async && shutdown_error.is_some() && cloud_shutdown_deadline.is_expired() {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::shutdown::after_cloud_upload_drain_timeout"
+            );
+        }
+
         self.join_shutdown_storage_workers(
             cloud_async,
             &cloud_shutdown_deadline,

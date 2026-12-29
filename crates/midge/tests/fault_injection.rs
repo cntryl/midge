@@ -557,56 +557,6 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_report_success_when_drop_metadata_mirror_fails_after_authority_switch() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine(db_path);
-        let cf = engine
-            .create_column_family("committed-drop")
-            .expect("create column family");
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::ddl::after_drop_local_commit_before_metadata_mirror",
-            "return",
-        )
-        .expect("configure post-commit drop mirror failure");
-
-        // Act
-        let drop_result = engine.drop_column_family(cf.id());
-
-        // Assert: the local journal already made the drop authoritative. Returning
-        // an error here would leave Engine's handle registry split from runtime.
-        assert!(drop_result.is_ok());
-        assert!(engine.get_column_family("committed-drop").is_none());
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-        fail::remove("midge::ddl::after_drop_local_commit_before_metadata_mirror");
-        scenario.teardown();
-        shutdown_engine(engine);
-
-        let reopened = open_local_engine(db_path);
-        assert!(reopened.get_column_family("committed-drop").is_none());
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reopened runtime metrics")
-                .health,
-            EngineHealth::Healthy
-        );
-    }
-
-    #[test]
     fn should_reject_transaction_when_no_space_hits_before_batch_append_and_remain_usable() {
         // Arrange
         let _guard = failpoint_test_lock()
@@ -2132,8 +2082,57 @@ mod failure_injection {
         );
     }
 
+    /// Plant unrelated files under the table names, where only a writer that
+    /// resolves a retired input against the wrong directory would find them.
+    fn plant_foreign_tables(db_path: &Path) -> std::collections::BTreeSet<String> {
+        let foreign = db_path.join("sst");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let inputs = table_names_in(db_path);
+        for name in &inputs {
+            std::fs::write(foreign.join(name), b"unrelated").unwrap();
+        }
+        inputs
+    }
+
+    fn assert_foreign_tables_untouched(db_path: &Path, names: &std::collections::BTreeSet<String>) {
+        for name in names {
+            let foreign = db_path.join("sst").join(name);
+            assert_eq!(std::fs::read(foreign).unwrap(), b"unrelated");
+        }
+    }
+
     #[test]
-    fn should_fence_followup_compaction_when_phase_save_fails_after_authority_switch() {
+    fn should_reclaim_only_root_relative_inputs_when_compaction_replaces_them() {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path();
+        let engine = open_local_engine_with_target(db_path, 128);
+        let cf = default_cf(&engine);
+        seed_compaction_batches(&engine, &cf, "reclaim", 6, 25, WriteOptions::best_effort());
+        let inputs = plant_foreign_tables(db_path);
+
+        // Act
+        engine.compact_all().expect("compact");
+
+        // Assert
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while table_names_in(db_path) != manifest_sst_file_names(&engine) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retired inputs were not reclaimed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(table_names_in(db_path), inputs);
+        assert_foreign_tables_untouched(db_path, &inputs);
+        shutdown_engine(engine);
+    }
+
+    #[test]
+    fn should_fence_followup_compaction_when_the_receipt_is_lost_after_authority_switch() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -2145,93 +2144,53 @@ mod failure_injection {
         seed_compaction_batches(
             &engine,
             &cf,
-            "phase-save",
+            "lost-receipt",
             6,
             25,
             WriteOptions::best_effort(),
         );
-        let initial_sst_count = count_sst_files(db_path);
-        assert!(initial_sst_count >= 6);
-        let foreign = db_path.join("sst");
-        std::fs::create_dir_all(&foreign).unwrap();
-        let inputs = table_names_in(db_path);
-        for name in &inputs {
-            std::fs::write(foreign.join(name), b"unrelated").unwrap();
-        }
+        let inputs = plant_foreign_tables(db_path);
         let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::compaction::inject_failure_after_manifest_batch",
-            "return",
-        )
-        .expect("configure post-manifest compaction failure");
+        // Prepare succeeds. The next ROOT publishes the outputs, and the
+        // writer never learns that it did.
+        fail::cfg("midge::selection::after_root_replace", "1*off->return").unwrap();
 
         // Act
         engine
             .compact_all()
-            .expect_err("compact_all must report the phase-save failure");
-
-        // Assert: the selected ROOT already owns the replacement. The
-        // writer can retire only its original root-relative inputs.
-        for name in &inputs {
-            assert_eq!(std::fs::read(foreign.join(name)).unwrap(), b"unrelated");
-        }
-        let live_layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("live storage layout");
-        let live_manifest_sst_count = live_layout
-            .levels
-            .iter()
-            .map(|level| level.file_count)
-            .sum::<usize>();
-        assert_eq!(live_layout.health, EngineHealth::Degraded);
-        assert!(
-            live_layout
-                .levels
-                .iter()
-                .any(|level| level.level > 0 && level.file_count > 1),
-            "durable manifest batch must make every partition authoritative"
-        );
-        assert!(
-            live_layout
-                .levels
-                .iter()
-                .find(|level| level.level == 0)
-                .map_or(0, |level| level.file_count)
-                < initial_sst_count,
-            "authority switch must remove the selected input batch"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while count_sst_files(db_path) != live_manifest_sst_count {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "retired inputs were not reclaimed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(table_names_in(db_path), manifest_sst_file_names(&engine));
-        fail::remove("midge::compaction::inject_failure_after_manifest_batch");
+            .expect_err("compact_all must report the lost receipt");
+        let switched = read_selected_catalog(db_path);
+        fail::remove("midge::selection::after_root_replace");
         scenario.teardown();
         let followup = engine.compact_all();
-        assert!(matches!(followup, Err(MidgeError::Fenced(_))));
-        shutdown_engine(engine);
 
+        // Assert: an unconfirmed writer deletes nothing and changes nothing.
+        assert_eq!(switched.pending_count(), 0);
+        let selected: std::collections::BTreeSet<_> = switched
+            .tables()
+            .map(|(_, table)| table.id().name())
+            .collect();
+        assert_ne!(selected, inputs);
+        assert!(table_names_in(db_path).is_superset(&inputs));
+        assert_foreign_tables_untouched(db_path, &inputs);
+        assert!(
+            matches!(followup, Err(MidgeError::Fenced(_))),
+            "{followup:?}"
+        );
+        shutdown_fenced_compaction(engine);
         let reopened = open_local_engine_with_target(db_path, 128);
         let reopened_cf = default_cf(&reopened);
-        assert_compaction_batches_visible(&reopened, &reopened_cf, "phase-save", 6, 25);
-        let recovered_layout = reopened
-            .metrics()
-            .get_storage_layout()
-            .expect("recovered storage layout");
-        assert_eq!(recovered_layout.health, EngineHealth::Healthy);
-        assert!(
-            recovered_layout
-                .levels
-                .iter()
-                .any(|level| level.level > 0 && level.file_count > 1),
-            "reopen must preserve the complete selected partition set"
+        assert_compaction_batches_visible(&reopened, &reopened_cf, "lost-receipt", 6, 25);
+        assert_eq!(manifest_sst_file_names(&reopened), selected);
+        assert_eq!(
+            reopened
+                .metrics()
+                .get_storage_layout()
+                .expect("recovered storage layout")
+                .health,
+            EngineHealth::Healthy
         );
-        assert_eq!(count_sst_files(db_path), live_manifest_sst_count);
+        shutdown_engine(reopened);
     }
 
     #[test]
@@ -3512,7 +3471,7 @@ mod failure_injection {
             .create_column_family("timed-drop")
             .expect("create family");
         let scenario = fail::FailScenario::setup();
-        let point = "midge::ddl::after_drop_local_commit_before_metadata_mirror";
+        let point = "midge::ddl::after_drop_selected_before_reply";
         let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
         let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(1);
         fail::cfg_callback(point, move || {
@@ -3595,7 +3554,7 @@ mod failure_injection {
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
         let scenario = fail::FailScenario::setup();
-        let point = "midge::ddl::after_create_local_commit_before_metadata_mirror";
+        let point = "midge::ddl::after_create_selected_before_reply";
         let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
         let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(1);
         fail::cfg_callback(point, move || {
@@ -3652,7 +3611,7 @@ mod failure_injection {
         );
         assert!(
             visible_during_hold,
-            "committed create must be visible before auxiliary mirror work settles"
+            "committed create must be visible before its caller gets the reply"
         );
         assert!(
             live_family.is_some(),
@@ -3721,7 +3680,7 @@ mod failure_injection {
             "dropping an unrelated family must not clear another family's debt"
         );
         let scenario = fail::FailScenario::setup();
-        let point = "midge::ddl::after_drop_local_commit_before_metadata_mirror";
+        let point = "midge::ddl::after_drop_selected_before_reply";
         let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
         let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(1);
         fail::cfg_callback(point, move || {

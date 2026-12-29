@@ -64,6 +64,7 @@ impl ManifestCoordinator {
             // checkpoint fails or the caller times out.
             event_loop.publish_snapshot();
             event_loop.publish_family_catalog();
+            Self::reach_create_reply_boundary();
             Ok(cf_id)
         });
         if result.is_err() {
@@ -110,6 +111,7 @@ impl ManifestCoordinator {
             Self::respond_result(event_loop, request_id, Err(error));
         } else {
             Self::finish_committed_drop(event_loop, cf_id);
+            Self::reach_drop_reply_boundary();
             Self::respond_result(event_loop, request_id, Ok(()));
         }
         HandleOutcome::Continue
@@ -125,6 +127,20 @@ impl ManifestCoordinator {
         event_loop.publish_snapshot();
         event_loop.publish_family_catalog();
         event_loop.wake_write_stall_waiters();
+    }
+
+    /// The selected root names the new family and readers can see it, but the
+    /// caller has no reply yet.
+    pub(super) fn reach_create_reply_boundary() {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::ddl::after_create_selected_before_reply"
+        );
+    }
+
+    /// The selected root no longer names the family, but the caller has no
+    /// reply yet.
+    pub(super) fn reach_drop_reply_boundary() {
+        cntryl_midge_core::failpoints::fail_point!("midge::ddl::after_drop_selected_before_reply");
     }
 
     /// A post-commit visibility failure needs a fresh selected view on reopen.

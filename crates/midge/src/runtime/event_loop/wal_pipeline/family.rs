@@ -206,6 +206,11 @@ impl EventLoop {
         };
         self.publish_snapshot();
         self.publish_family_catalog();
+        if matches!(pending.edit, ManifestEdit::CreateColumnFamily { .. }) {
+            ManifestCoordinator::reach_create_reply_boundary();
+        } else {
+            ManifestCoordinator::reach_drop_reply_boundary();
+        }
         Ok(response)
     }
 }
