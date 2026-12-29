@@ -62,7 +62,16 @@ fn stage_table(fixture: &Fixture, id: TableId, rows: impl Iterator<Item = Point>
 }
 
 fn control(cloud: Arc<CloudStorage>) -> (ControlStore, Genesis) {
-    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    control_with_clock(
+        cloud,
+        cntryl_midge_core::simulation::clock::SimulatedClock::new(),
+    )
+}
+
+fn control_with_clock(
+    cloud: Arc<CloudStorage>,
+    clock: cntryl_midge_core::simulation::clock::SimulatedClock,
+) -> (ControlStore, Genesis) {
     let store = ControlStore::new(
         cloud,
         ID.database,

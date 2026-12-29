@@ -1,4 +1,5 @@
 use super::*;
+use cntryl_midge_core::simulation::clock::SimulatedClock;
 
 pub(super) fn flush(handle: &RuntimeHandle, cf_id: u32) -> MidgeResult<()> {
     let message = RuntimeMsg::FlushMemtable {
@@ -28,7 +29,17 @@ pub(super) fn table_startup<'a>(
     device: &CrashDevice,
     memory: &'a EngineMemory,
 ) -> MidgeResult<(ControlStore, CloudStartup<'a>)> {
-    let (store, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
+    startup_with_clock(fixture, device, memory, SimulatedClock::new())
+}
+
+fn startup_with_clock<'a>(
+    fixture: &'a Fixture,
+    device: &CrashDevice,
+    memory: &'a EngineMemory,
+    clock: SimulatedClock,
+) -> MidgeResult<(ControlStore, CloudStartup<'a>)> {
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let (store, genesis) = super::super::control_with_clock(cloud, clock);
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let path = fixture.directory.path();
     let deadline = OperationDeadline::from_budget(TIMEOUT);
@@ -69,6 +80,40 @@ pub(super) fn restart_tables<'a>(
         timeout: TIMEOUT,
         deadline,
     })
+}
+
+#[test]
+fn should_withhold_a_selected_table_hit_when_the_cloud_lease_expires_during_read() -> MidgeResult<()>
+{
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let clock = SimulatedClock::new();
+    let (_store, startup) = startup_with_clock(&fixture, &device, &memory, clock.clone())?;
+    let (_runtime, handle) = start(startup)?;
+    let written = strict(&handle, b"pinned")?;
+    flush(&handle, 0)?;
+    let (cut, snapshot) = handle.snapshot_cache.load_family(0).unwrap();
+    assert_eq!(cut, written);
+    assert_eq!(
+        handle.read_with_authority(|| snapshot.get(b"pinned", cut))?,
+        Some(b"live".to_vec())
+    );
+
+    // Act
+    let result = handle.read_with_authority(|| {
+        let row = snapshot.get(b"pinned", cut)?;
+        assert_eq!(row, Some(b"live".to_vec()));
+        clock.advance(std::time::Duration::from_secs(65));
+        Ok(row)
+    });
+    let admitted = handle.acquire_transaction_guard();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
+    assert!(matches!(admitted, Err(MidgeError::Fenced(_))));
+    Ok(())
 }
 
 #[test]
