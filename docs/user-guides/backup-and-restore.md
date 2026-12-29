@@ -9,10 +9,9 @@ Midge can capture a versioned backup directory from a local or
 `CloudSimulated` engine. The capture briefly pauses mutations while it syncs
 the current WAL and pins the durable file set. It copies and checksums the
 files after releasing that barrier, so the full backup duration does not hold
-the write pause. The WAL part of the pinned set is `wal/LEDGER` and the
-segments it names. Orphaned segment files and the copies salvage set aside
-under `wal/` are not captured, and a ledger that cannot be read fails the
-backup.
+the write pause. A backup contains exactly the files that the selected root
+names. Unreferenced files in the database directory are not captured, and a
+missing or damaged selected file fails the backup.
 
 Before capture, flush every family with pending `best_effort()` writes.
 Those writes skip the WAL, so a later logged commit can advance the sequence
@@ -65,17 +64,16 @@ this API. `CloudSimulated` backups include its local cache and simulated object
 store directories, so they can be restored only to another `CloudSimulated`
 target. A checksum, missing object, unsupported artifact version, or failed
 strict verification rejects the restore before the target becomes visible.
-For simulated cloud storage, the mirror can supply a missing or malformed
-primary WAL catalog. An unsupported primary version returns
-`MidgeError::CompatibilityError` even when the mirror is readable. Preserve
-the artifact and use a reader that supports its catalog version.
+Artifacts of an earlier database format return `MidgeError::CompatibilityError`.
+Preserve such an artifact and restore it with the release that wrote it.
 
 ## AWS Backup for S3
 
 AWS Backup captures S3 objects in a backup vault. Qualify the restore with the
 engine version, database format, and application build you deploy. A recovery
-point must include the selected metadata, writer lease and authority marker,
-both WAL catalog copies, and the WAL and SST objects the database needs.
+point must include every object under the database prefix: `NAMESPACE`,
+`midge_primary_lease.json`, `roots/`, the `MANIFEST-`, `INTENTS-` and
+`HISTORY-` objects, `wal/` and `sst/`.
 Keep the database in one bucket where practical. With separate control, WAL,
 or SST buckets, establish and verify a common recovery point across them
 before relying on the backup.
@@ -112,8 +110,8 @@ dated snapshots. See [AWS backup rule settings][aws-backup-rules],
 AWS Backup can capture earlier versions and delete markers that remain in the
 source. Budget for backup storage and requests separately from live S3
 storage. AWS applies a minimum billable backup size to small objects and delete
-markers, so the live byte count alone can miss the cost of frequent lease and
-WAL catalog rewrites. See [AWS Backup pricing][aws-backup-pricing].
+markers, so the live byte count alone can miss the cost of frequent lease
+rewrites and small metadata objects. See [AWS Backup pricing][aws-backup-pricing].
 
 ### Restore and verify
 

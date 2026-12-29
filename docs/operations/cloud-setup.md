@@ -91,35 +91,22 @@ Preflight is deliberately read-only. It does not prove PUT, conditional-write,
 fencing, CAS, or DELETE permission or semantics; Sqrzl qualification remains
 authoritative for those behaviors.
 
-The shared location contains `wal/`, `sst/`, `metadata/`,
-`wal/publication-catalog.v1.json`, `metadata/ddl.registry.json`, and
-`midge_primary_lease.json`. Keep all keys that the current recovery point
-references. Take the original writer out of service before routing traffic
-to a restored namespace, which has its own lease.
+The shared location contains `NAMESPACE`, `midge_primary_lease.json`, `roots/`,
+`wal/`, `sst/`, and the `MANIFEST-`, `INTENTS-` and `HISTORY-` objects. The
+[format document](../development/format-compatibility.md#cloud-objects)
+describes each one. Keep all of them: the control object names one exact state,
+and Midge refuses to open if any part of it is missing or changed. Take the
+original writer out of service before routing traffic to a restored namespace,
+which has its own lease.
 
-Provider-backed databases fence writers with the lease. The committed
-metadata pointer selects the immutable metadata required for recovery.
-The [format compatibility policy](../development/format-compatibility.md)
-describes the current lease, pointer, and format gates.
-The remote DDL registry uses a strict version 2 document. On takeover, the new
-holder conditionally rewrites it with its lease epoch before recovery or serving
-requests; a delayed conditional write from the prior holder cannot land after
-that fence. A write that wins earlier is read and reconciled by the successor.
-The `metadata/authority-initialized.v1` marker becomes permanent and active
-after the first lease and pointer claim complete. An active marker prevents a
-missing lease or pointer from being mistaken for a new database. Retain the
-marker, current lease and pointer, and objects selected by the pointer.
+`midge_primary_lease.json` holds both the writer lease and the selected state,
+and is replaced only conditionally. A writer that lost its lease therefore
+cannot publish.
 
-An existing cloud database with a legacy lease and mutable `metadata/` files
-requires an **offline migration to a new, empty database prefix** before this
-version can write it. Stop every old writer, use the previous binary to export
-the logical contents through its public API, then import them with this version
-into the new prefix and a fresh local cache. Preserve application data needed
-to reconstruct TTL expirations. Verify the imported data before switching
-clients, and retain the original prefix as the rollback copy. Current writers
-reject a legacy lease. Do not copy the legacy lease, DDL registry, or mutable
-metadata objects into the new prefix. There is no safe automatic in-place
-upgrade while an old writer might resume a metadata PUT.
+Midge does not open a cloud database of an earlier format. Follow the
+[migration guide](migration-guide.md) to export it with the old binary and
+import it into a **new, empty database prefix** with a new local cache. Retain
+the original prefix as the rollback copy, and do not copy objects from it.
 
 For advanced routing, start with `CloudStorageTopology::new(shared)`, override
 individual locations with `with_wal`, `with_sst`, or `with_control`, and pass
@@ -141,14 +128,13 @@ identity from the response:
 | GCS (JSON and XML) | CRC32C GCS computes over the stored object | generation |
 | S3-compatible, OCI | opt-in, see below | `ETag` |
 
-With a receipt, the engine skips reading the upload back. Once the WAL
-catalog is warm, publishing one segment normally makes three requests: the
-immutable WAL PUT and conditional PUTs of the primary catalog and its mirror.
-Catalog identities are reused only after confirmed writes; conflicts, missing
-receipts, and uncertain outcomes require fresh reads. A response without a
-checksum falls back to verified readback, and a checksum that names other
-bytes fails the upload. Startup, lease renewal, SST publication, and WAL
-retirement add their own requests.
+A checksum that names other bytes fails the upload. A response without a
+checksum falls back to a verified readback.
+
+Each published WAL segment uploads the segment, a history page and a new root,
+and then replaces the control object. Midge also reads new objects back to
+record their exact versions. Deletion of replaced objects is batched and adds
+its own requests, as do startup, lease renewal, flushes and compaction.
 
 Generic S3-compatible endpoints and OCI keep verified readback by default,
 because an endpoint may echo `x-amz-checksum-crc32c` without validating it.
@@ -156,12 +142,8 @@ After confirming an endpoint rejects a PUT whose body does not match that
 header, enable receipts with `S3CompatibleConfig::with_checksum_receipts(true)`
 or `OciObjectStorageConfig::with_checksum_receipts(true)`.
 
-Sealing, upload admission, and acknowledgement check the writer's monotonic
-lease window. The heartbeat renews that window, and conditional catalog
-publication rejects an epoch superseded by another writer. WAL write-group
-admission still checks remote ownership before applying writes, so a stale
-writer is rejected before a local WAL effect. This check is separate from
-the three publication requests above.
+A writer stops when its lease window ends by its own clock. The conditional
+replacement of the control object rejects a writer that another one superseded.
 
 The default WAL seal delay remains 500 ms, with size and write-count limits
 also triggering seals. `OpenOptions::cloud_write_policy` can change that delay;
@@ -215,9 +197,8 @@ metadata, and fencing state even when those objects have old creation dates.
 
 | Keys under the database prefix | Noncurrent retention |
 | --- | --- |
-| Immutable WAL segments, SSTs, and metadata objects | Start with seven days if a week of object history is useful. Use age alone. A minimum number of newer versions can leave the only data version of a retired key in storage indefinitely. |
+| `wal/`, `sst/`, `roots/`, `MANIFEST-`, `INTENTS-`, `HISTORY-` | Start with seven days if a week of object history is useful. Use age alone. A minimum number of newer versions can leave the only data version of a retired key in storage indefinitely. |
 | `midge_primary_lease.json` | Use a shorter window, such as one day, when the backup vault supplies the longer recovery window. At a 10-second renewal interval, one writer produces about 8,640 lease versions per day. |
-| WAL catalog copies and other mutable control objects | Choose a bounded window after measuring overwrite frequency and object size. The two catalog keys are rewritten as full objects, and AWS Backup can capture multiple versions of each. |
 
 Enable **expired object delete marker** cleanup so S3 removes a marker after
 the underlying versions are gone. Use a separate action for abandoned multipart
@@ -228,25 +209,12 @@ from the live database size. See the [S3 lifecycle rules][aws-lifecycle].
 
 ### WAL authority and retirement
 
-The WAL store contains epoch-scoped immutable segment objects and two identical
-copies of the mutable publication authority document:
-`wal/publication-catalog.v1.json` and
-`wal/publication-catalog.v1.mirror.json`. The `v1` in these names is not the
-document's format version. Current binaries use catalog format version 3,
-described in the
-[format compatibility policy](../development/format-compatibility.md). Lease
-acquisition conditionally advances both catalog copies before recovery.
-Uploads are recoverable only after both copies converge on a conditional
-catalog publication; an unlisted object is an orphan and is ignored. WAL
-pruning removes the catalog entry only after an exact committed metadata
-snapshot has been proved, its manifest has been validated, and every
-referenced SST dependency has passed stable object proof.
-Midge then conditionally retires the matching catalog entry before best-effort
-deleting the now-ignored object; retirement removes only the catalog's oldest
-entries, in order. Missing, mismatched, changed, or timed-out proof
-retains catalog authority and the WAL object. Restore the catalog copies from
-the same recovery point as metadata and data objects. An older primary
-catalog made current on its own can replace a newer mirror during repair.
+An uploaded segment is part of the database only after the control object
+selects a root whose history names it. Any other object is ignored. A segment
+retires when a published flush covers every transaction in it. Midge then
+publishes a root without the segment, and deletes it later. It deletes only
+the exact object version that it retired, after a check of the digest and of its
+own lease. Whenever a check fails or gets no answer, the object stays.
 
 ## Qualification
 

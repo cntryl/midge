@@ -301,9 +301,9 @@ The WAL actor includes fail-point annotations at:
 
 Atomicity is preserved by the WAL's single-frame `TxnBatch` encoding combined with recovery's all-or-nothing application. The sequence number range for a transaction is allocated atomically by the single-threaded event loop; no partial allocation is possible.
 
-Each WAL segment's header names the writer epoch that created it and links the segment before it. Recovery replays only the chain of segments the WAL ledger (or the cloud publication catalog) names, and refuses a segment whose epoch goes backwards or whose link does not match its predecessor, so a stale leader's segment cannot enter the replayed history.
+Each WAL segment's header names the writer epoch that created it and links the segment before it. Recovery replays only the segments that the selected root names, and refuses a segment whose epoch, link or digest does not match, so a stale leader's segment cannot enter the replayed history.
 
-After recovery, `RuntimeState.sequence` is set to the maximum sequence number found in the WAL, and the event loop then continues past the sequence reservation the WAL ledger recorded, so a sequence handed out before a crash is never handed out again. There is no separate MVCC metadata file; the sequence number embedded in every WAL record and SST entry is the only version state.
+Every root also records the highest sequence that its writer may use. After recovery, new sequences start above that limit, so a sequence handed out before a crash is never handed out again. There is no separate MVCC metadata file; the sequence number embedded in every WAL record and SST entry is the only version state.
 
 ---
 

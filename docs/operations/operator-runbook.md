@@ -15,11 +15,9 @@ local and cloud-backed operation in controlled deployments.
   the commit must survive a local process or machine crash after acknowledgement.
 - Keep the database path private to one active engine writer. Midge is not a
   multi-process lock coordinator.
-- Do not keep other files in the database directory. An open deletes nothing in
-  a directory that held no database. In a directory that holds one, startup
-  removes only what an interrupted run left under a name that Midge writes, for
-  example `manifest.snapshot.json.tmp` or `txn/*.run`, and unreferenced files in
-  its own `sst/` directory. Other files stay where they are.
+- Do not keep other files in the database directory. An open refuses a directory
+  that has files but no FORMAT 11 namespace, and deletes nothing in it. In a
+  database, Midge removes only files that it wrote itself and has replaced.
 
 ## Normal operation
 
@@ -31,13 +29,12 @@ do not treat dropping the engine as an acknowledgement of shutdown.
 
 ## Recovery
 
-On open, Midge validates metadata and replays recoverable WAL state according to
-the configured `RecoveryPolicy`. Preserve the complete database directory and
-its WAL when recovery reports an error. Copy it for diagnosis, record the exact
-error, and use `StorageVerifier::verify_path` on a copy when verification is appropriate.
-A local database whose WAL is gone does not open under `RecoveryPolicy::Strict`.
-Put the original `wal/` directory back or restore a backup before you consider
-salvage; see [The WAL is lost](../user-guides/troubleshooting.md#the-wal-is-lost).
+On open, Midge checks every file that the root names and replays the WAL. It
+opens the exact selected state or fails. Preserve the complete database
+directory when recovery reports an error. Copy it for diagnosis, record the
+exact error, and use `StorageVerifier::verify_path` on the copy. If a file is
+missing, put the original back or restore a backup; see
+[The WAL is lost](../user-guides/troubleshooting.md#the-wal-is-lost).
 
 Do not delete a database directory, WAL, manifest, or lock as a generic recovery
 step.
@@ -75,10 +72,10 @@ separate copy before changing production traffic.
    Check the format marker, read the original values, write a new key and
    verify it after a clean shutdown and restart. For cloud storage, use the
    configured verifier and test recovery with a fresh cache.
-4. Rehearse rollback on a second destination. For a FORMAT 9 to FORMAT 10
-   upgrade, restore the pre-upgrade backup. Check that the original values
-   survived and the new key is absent. Record the recovery time and the
-   writes the application must replay before moving traffic.
+4. Rehearse rollback on a second destination. FORMAT 11 has no binary rollback,
+   so start the old binary on the preserved original database. Check that the
+   original values are there and the new key is absent. Record the recovery time
+   and the writes that the application must replay before moving traffic.
 
 For exit 3, check storage access and retry verification. For exit 4, preserve
 the copy and inspect the reported format or integrity failure. A compatible
