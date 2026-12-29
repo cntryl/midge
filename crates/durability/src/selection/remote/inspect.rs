@@ -2,8 +2,8 @@
 //! private suffix. It owns no writer, seal or publication capability.
 use super::{
     cache, history, invalid, Arc, BlockingCloud, Catalog, CloudCheckpoint, Control, ControlStore,
-    Link, MidgeError, MidgeResult, Namespace, ObjectMetadata, OperationDeadline, ResourceBudget,
-    Root, Writer, MAX_ROOT_BYTES,
+    Link, MidgeError, MidgeResult, Namespace, OperationDeadline, ResourceBudget, Root, Writer,
+    MAX_ROOT_BYTES,
 };
 use crate::selection::{history::verify_cache_suffix, local};
 use cntryl_midge_core::common::{resource_budget::ResourceReservation, DeadlineScope};
@@ -11,9 +11,9 @@ use cntryl_midge_core::io::{scope_read_fs, Fs, ReadFs};
 
 pub struct CloudInspection {
     _pin: Arc<super::CloudSelection>,
+    _private: Arc<()>,
     store: ControlStore,
     control: Control,
-    version: ObjectMetadata,
     tip: Option<Link>,
     fs: Arc<dyn Fs>,
     namespace: Namespace,
@@ -85,9 +85,9 @@ impl Writer {
         self.cache_worker(&deadline)?;
         Ok(CloudInspection {
             _pin: checkpoint.installed.clone(),
+            _private: self.inspections.clone(),
             store: self.store.clone(),
             control: self.current.clone(),
-            version: self.version.clone(),
             tip: self.tip,
             fs,
             namespace,
@@ -107,9 +107,9 @@ impl CloudInspection {
         fs: &dyn ReadFs,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
-        let (control, version) = self.store.load(io)?;
-        if control != self.control
-            || version != self.version
+        // The owner keeps renewing its lease during a long inspection.
+        let (control, _) = self.store.load(io)?;
+        if !control.same_selection(&self.control)
             || Namespace::read_local(fs)? != Some(self.namespace)
             || local::read(fs, self.store.database)? != self.private
         {

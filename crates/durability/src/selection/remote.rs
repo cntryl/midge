@@ -137,6 +137,16 @@ struct Control {
 }
 
 impl Control {
+    /// A renewal by the same owner keeps the grant and the selected cut.
+    fn same_selection(&self, other: &Self) -> bool {
+        self.database == other.database
+            && self.namespace == other.namespace
+            && self.epoch == other.epoch
+            && self.owner == other.owner
+            && self.handoff == other.handoff
+            && self.selected == other.selected
+    }
+
     fn successor(&self) -> MidgeResult<Self> {
         let revision = self
             .revision
@@ -212,6 +222,8 @@ pub struct Writer {
     read_observer: Option<Arc<dyn cntryl_midge_core::io::traits::ReadObserver>>,
     loss_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     cache_generation: u64,
+    // Shared with live inspections, which need the private ROOT to stay put.
+    inspections: Arc<()>,
     valid_until: Instant,
     fenced: bool,
 }
@@ -544,6 +556,7 @@ impl ControlStore {
             read_observer: None,
             loss_hook: None,
             cache_generation: 0,
+            inspections: Arc::new(()),
             sequence_floor: if takeover {
                 snapshot.root.sequence_limit
             } else {

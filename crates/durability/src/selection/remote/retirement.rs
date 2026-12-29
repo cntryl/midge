@@ -237,8 +237,12 @@ impl Writer {
     fn reclaim(&mut self, deadline: &OperationDeadline, slice: Duration) {
         // A private restart validates the entire ancestor catalog, including
         // its table inventory and WAL. Advance the private pin durably before
-        // freeing any of it, using the normal journal deadline.
-        if self.current.recovering_cache.is_some() || self.retirement.ready_index().is_none() {
+        // freeing any of it, using the normal journal deadline. A live
+        // inspection still compares that private pin, so wait for it to end.
+        if self.current.recovering_cache.is_some()
+            || Arc::strong_count(&self.inspections) > 1
+            || self.retirement.ready_index().is_none()
+        {
             return;
         }
         if self.cache_generation < self.selected.generation && self.refresh_cache(deadline).is_err()

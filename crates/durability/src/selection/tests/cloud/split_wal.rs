@@ -243,3 +243,52 @@ fn should_recheck_the_split_wal_namespace_when_inspecting_a_live_cache() -> Midg
     assert_eq!(memory.used(), 0);
     Ok(())
 }
+
+#[test]
+fn should_finish_an_inspection_when_the_owner_renews_its_lease() -> MidgeResult<()> {
+    // Arrange: a one second lease renews after about half a second.
+    let objects = SimulatedObjectStore::eager();
+    let cloud = prefix(&objects, "db");
+    let store = ControlStore::with_stores(
+        RemoteStores::new(cloud.clone(), cloud.clone(), cloud),
+        DATABASE,
+        Arc::new(cntryl_midge_core::SystemClock),
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+    )?;
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let checkpoint = CloudCheckpoint {
+        installed: writer.read_selection()?,
+        prefix: worker.selected_prefix().unwrap(),
+        cloud_through: 3,
+        applied: 3,
+        deadline,
+    };
+    let owner = writer.into_cache_owner(memory.clone(), TIMEOUT)?;
+    let captured = owner
+        .capture_inspection(checkpoint, memory.clone())?
+        .recv_timeout(TIMEOUT)
+        .unwrap()?;
+    let before = objects.image();
+
+    // Act
+    while objects.image().objects == before.objects {
+        assert!(!deadline.is_expired(), "the owner never renewed its lease");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = captured.inspect(&fs, deadline);
+
+    // Assert
+    assert_eq!(report?.wal_records, 1);
+    drop((captured, worker, owner));
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
