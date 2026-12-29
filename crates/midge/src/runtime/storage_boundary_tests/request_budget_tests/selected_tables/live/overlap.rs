@@ -6,11 +6,16 @@ use crossbeam::channel::{bounded, Receiver, Sender, TryRecvError};
 enum Pause {
     Upload,
     Publication,
-    Grant(Receiver<()>),
+    Control(Receiver<PauseAt>),
+}
+
+enum PauseAt {
+    Request,
+    Reply,
 }
 
 // Only the writer uses this connection. The fixture's original endpoint can
-// replay the same objects while a PUT is paused before touching the store.
+// replay the same objects while a PUT or its reply is paused.
 fn paused_writer(
     fixture: &Fixture,
     pause: Pause,
@@ -28,13 +33,22 @@ fn paused_writer(
             if publication {
                 uploaded = false;
             }
-            if match &pause {
-                Pause::Upload => segment,
-                Pause::Publication => publication,
-                Pause::Grant(armed) => request.path == root && armed.try_recv().is_ok(),
-            } {
+            let point = match &pause {
+                Pause::Upload => segment.then_some(PauseAt::Request),
+                Pause::Publication => publication.then_some(PauseAt::Request),
+                Pause::Control(armed) if request.path == root => armed.try_recv().ok(),
+                Pause::Control(_) => None,
+            };
+            if let Some(point) = point {
+                let path = request.path.clone();
                 let (release, permission) = bounded(1);
-                entered.send((request.path.clone(), release)).ok()?;
+                if matches!(point, PauseAt::Reply) {
+                    let response = respond(&mut state.lock().unwrap(), request);
+                    entered.send((path, release)).ok()?;
+                    permission.recv_timeout(TIMEOUT).ok()?;
+                    return Some(response);
+                }
+                entered.send((path, release)).ok()?;
                 permission.recv_timeout(TIMEOUT).ok()?;
             }
         }
@@ -85,7 +99,15 @@ fn request_strict(
 }
 
 fn queue_put(handle: &RuntimeHandle, key: &'static [u8]) -> MidgeResult<Receiver<RuntimeResponse>> {
-    let txn = write(0, key, DurabilityPolicy::Strict);
+    queue_family_put(handle, 0, key)
+}
+
+fn queue_family_put(
+    handle: &RuntimeHandle,
+    cf_id: u32,
+    key: &'static [u8],
+) -> MidgeResult<Receiver<RuntimeResponse>> {
+    let txn = write(cf_id, key, DurabilityPolicy::Strict);
     let (reply, receipt) = bounded(1);
     handle.send(RuntimeMsg::ApplyTransaction {
         request_id: next_request_id()?,
@@ -121,13 +143,13 @@ fn should_keep_writes_in_order_when_a_cloud_grant_is_pending() -> MidgeResult<()
     let fixture = Fixture::new(Dialect::GcsXml);
     let (shared, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
     let (arm, armed) = bounded(1);
-    let (server, held) = paused_writer(&fixture, Pause::Grant(armed));
+    let (server, held) = paused_writer(&fixture, Pause::Control(armed));
     let (_runtime, handle) = start_writer(&fixture, &server)?;
     // Five transactions consume fifteen of the sixteen initial IDs.
     for _ in 0..5 {
         put(&handle, b"initial", DurabilityPolicy::Strict)?;
     }
-    arm.send(()).unwrap();
+    arm.send(PauseAt::Request).unwrap();
 
     // Act
     let first = queue_put(&handle, b"first")?;
@@ -160,6 +182,78 @@ fn should_keep_writes_in_order_when_a_cloud_grant_is_pending() -> MidgeResult<()
         ]
     );
     Ok(())
+}
+
+#[test]
+fn should_refuse_a_queued_old_id_when_the_family_drop_reply_follows_remote_selection(
+) -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let (shared, _) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
+    let (arm, armed) = bounded(1);
+    let (server, held) = paused_writer(&fixture, Pause::Control(armed));
+    let (_runtime, handle) = start_writer(&fixture, &server)?;
+    let cf_id = families::create(&handle)?;
+    let old = put_family(&handle, cf_id, b"old", DurabilityPolicy::Strict)?;
+    let retained = strict(&handle, b"retained")?;
+    assert_eq!(
+        shared_rows(&shared)?,
+        [(b"old".to_vec(), old), (b"retained".to_vec(), retained)]
+    );
+    arm.send(PauseAt::Request).unwrap();
+    let (sequence, ack) = request_strict(&handle, b"before")?;
+    let (_, release_wal) = held.recv_timeout(TIMEOUT).unwrap();
+    let request_id = next_request_id()?;
+    let retire = RuntimeMsg::ManifestDropColumnFamily {
+        request_id,
+        cf_id,
+        discard_unflushed: true,
+    };
+    let receipt = handle.router.register(request_id, retire.kind_name());
+
+    // Act
+    handle.send(retire)?;
+    wait_for_runtime_turn(&handle)?;
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
+    arm.send(PauseAt::Reply).unwrap();
+    release_wal.send(()).unwrap();
+    let (_, release_family) = held.recv_timeout(TIMEOUT).unwrap();
+    let remote = shared_rows(&shared)?;
+    let following = queue_family_put(&handle, cf_id, b"stale")?;
+    wait_for_runtime_turn(&handle)?;
+    let published = handle.durability_frontiers.load().wal_cloud_durable_seq;
+    let confirmed = ack.recv_timeout(TIMEOUT).unwrap();
+    let pending = (receipt.try_recv(), following.try_recv());
+    let prior = handle.snapshot_cache.family_catalog();
+    release_family.send(()).unwrap();
+    let result = receipt.recv_timeout(TIMEOUT).unwrap();
+
+    // Assert
+    assert_eq!(published, sequence);
+    assert_eq!(
+        remote,
+        [
+            (b"retained".to_vec(), retained),
+            (b"before".to_vec(), sequence)
+        ]
+    );
+    assert!(matches!(confirmed, RuntimeResponse::Ok { .. }));
+    assert!(matches!(
+        pending,
+        (Err(TryRecvError::Empty), Err(TryRecvError::Empty))
+    ));
+    assert_eq!(prior[&cf_id], "orders");
+    assert!(matches!(result, RuntimeResponse::Ok { .. }));
+    assert!(!handle.snapshot_cache.family_catalog().contains_key(&cf_id));
+    assert!(matches!(
+        following.recv_timeout(TIMEOUT).unwrap(),
+        RuntimeResponse::Error {
+            error: MidgeError::InvalidArgument(_),
+            ..
+        }
+    ));
+    assert!(families::create(&handle)? > cf_id);
+    handle.shutdown(TIMEOUT)
 }
 
 #[test]

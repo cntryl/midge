@@ -14,6 +14,7 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod family;
 mod reservation;
 
 pub(super) const MAX_INFLIGHT_GROUP_BYTES: usize = 16 * 1024 * 1024;
@@ -57,6 +58,7 @@ struct DeferredMutation {
 pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
     grant: Option<reservation::PendingGrant>,
+    family: Option<Box<family::PendingFamily>>,
     deferred: VecDeque<DeferredMutation>,
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
@@ -79,6 +81,7 @@ impl WalCommitPipeline {
         Self {
             pending: None,
             grant: None,
+            family: None,
             deferred: VecDeque::new(),
             memory,
             queued_memory,
@@ -88,10 +91,19 @@ impl WalCommitPipeline {
     }
 
     pub(super) fn has_pending_group(&self) -> bool {
-        self.pending.is_some() || self.grant.is_some()
+        self.pending.is_some() || self.grant.is_some() || self.family.is_some()
+    }
+
+    pub(super) fn awaiting_family_drain(&self) -> bool {
+        self.family
+            .as_ref()
+            .is_some_and(|family| family.receipt.is_none())
     }
 
     pub(super) fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> Option<usize> {
+        if let Some(family) = &self.family {
+            return family.receipt.as_ref().map(|receipt| select.recv(receipt));
+        }
         if let Some(grant) = &self.grant {
             return Some(select.recv(&grant.receipt));
         }
@@ -100,6 +112,12 @@ impl WalCommitPipeline {
     }
 
     pub(super) fn receipt_wait_timeout(&self) -> Option<Duration> {
+        if let Some(family) = &self.family {
+            return family
+                .receipt
+                .is_none()
+                .then(|| family.deadline.remaining());
+        }
         let group = self.pending.as_ref()?;
         // After fencing, the group still owns its writer until terminal completion.
         (!group.failed).then(|| {
@@ -621,6 +639,7 @@ impl EventLoop {
 
     pub(super) fn progress_wal_pipeline(&mut self) {
         self.progress_cache_grant();
+        self.progress_cloud_family();
         self.progress_memtable_apply_group();
         if self.pipeline.memtable_apply.is_pending() {
             return;

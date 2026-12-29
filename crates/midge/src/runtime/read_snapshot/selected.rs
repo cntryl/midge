@@ -34,6 +34,26 @@ impl std::fmt::Debug for SelectedTables {
 }
 
 impl SelectedTables {
+    /// A family created by a catalog-only edit has no tables to fetch.
+    pub(crate) fn empty_family(
+        catalog: &Catalog,
+        family: u32,
+        memory: &crate::runtime::memory::EngineMemory,
+    ) -> MidgeResult<Arc<SstReadView>> {
+        Self::open_pinned(
+            catalog,
+            family,
+            0,
+            &memory.foreground,
+            Some(memory),
+            |_, _| {
+                Err(MidgeError::Fenced(
+                    "new family unexpectedly contains a table".into(),
+                ))
+            },
+        )
+    }
+
     pub(super) fn reader(&self, file: &FileMeta) -> MidgeResult<Arc<Reader<'static>>> {
         self.readers.get(&file.name, &self.memory)
     }

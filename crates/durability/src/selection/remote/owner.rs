@@ -3,8 +3,8 @@
 //! durability. Upload work has no authority to select or renew a root.
 
 use super::{
-    CacheBarrier, CacheUpload, MidgeError, MidgeResult, OperationDeadline, ResourceBudget,
-    StagedCacheWal, Writer,
+    CacheBarrier, CacheUpload, CloudSelection, MidgeError, MidgeResult, OperationDeadline,
+    ResourceBudget, StagedCacheWal, Writer,
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
@@ -13,6 +13,9 @@ use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendErr
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod family;
+pub use family::{FamilyChange, FamilyEdit};
 
 /// The private position can be installed while the upload is still pending.
 /// Never install the old position again when the cloud reply arrives.
@@ -23,6 +26,7 @@ pub struct PrivateSeal {
 
 enum Command {
     Seal(Sender<MidgeResult<PrivateSeal>>),
+    Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     Reserve {
         sequence: u64,
         segment: u64,
@@ -201,6 +205,11 @@ impl Coordinator {
             let deadline = OperationDeadline::from_budget(self.timeout);
             match request {
                 Command::Seal(reply) => self.seal(&reply, &deadline),
+                Command::Family(edit, reply) => {
+                    let deadline = deadline.earlier(edit.deadline);
+                    let result = self.writer.edit_family(&edit, &deadline);
+                    let _ = reply.send(result);
+                }
                 Command::Reserve {
                     sequence,
                     segment,

@@ -554,7 +554,7 @@ fn local_edit_matches(state: &RuntimeState, edit: &ManifestEdit) -> bool {
     FamilyLifecycleEdit::of(edit).is_some_and(|edit| edit.is_reflected_in(&state.manifest))
 }
 
-fn apply_family_visibility(state: &mut RuntimeState, edit: &ManifestEdit) {
+pub(super) fn apply_family_visibility(state: &mut RuntimeState, edit: &ManifestEdit) {
     match edit {
         ManifestEdit::CreateColumnFamily { id, name, .. } => {
             let memory_mode = state.is_memory_mode();

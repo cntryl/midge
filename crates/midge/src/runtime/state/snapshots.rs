@@ -65,10 +65,12 @@ impl SelectedViews {
         Ok(())
     }
 
-    fn reusable(&self, next: &LocalSelection, family: u32) -> Option<Arc<SstReadView>> {
+    fn reusable(&self, new: &Catalog, family: u32) -> Option<Arc<SstReadView>> {
         let view = self.families.get(&family)?;
-        let old = self.selection.local().ok()?.catalog();
-        let new = next.catalog();
+        let old = match &self.selection {
+            Selection::Local(local) => local.catalog(),
+            Selection::Cloud(cloud) => cloud.catalog(),
+        };
         let belongs = |(_, table): &(u32, &VerifiedTable)| table.id().family == family;
         (old.family_frontier(family).ok()? == new.family_frontier(family).ok()?
             && old
@@ -164,7 +166,7 @@ impl RuntimeState {
                     .manifest
                     .selected_views
                     .as_ref()
-                    .and_then(|views| views.reusable(&selection, family))
+                    .and_then(|views| views.reusable(selection.catalog(), family))
                 {
                     return Ok(view);
                 }
@@ -197,6 +199,66 @@ impl RuntimeState {
             None,
             move |state, family| {
                 SelectedTables::open_cloud(&state.fs, &selection, family, 0, memory, deadline)
+            },
+        )
+    }
+
+    pub(crate) fn cloud_selection(&self) -> MidgeResult<&Arc<CloudSelection>> {
+        match self
+            .manifest
+            .selected_views
+            .as_ref()
+            .map(|views| &views.selection)
+        {
+            Some(Selection::Cloud(selection)) => Ok(selection),
+            _ => Err(MidgeError::Fenced("no installed cloud selection".into())),
+        }
+    }
+
+    /// Catalog-only changes cannot replace a surviving family's SST handles.
+    /// Reuse their verified views without any provider work on the runtime.
+    pub(crate) fn install_cloud_family_change(
+        &mut self,
+        selection: Arc<CloudSelection>,
+        edit: &ManifestEdit,
+        publication: cntryl_midge_durability::selection::Identity,
+    ) -> MidgeResult<()> {
+        let current = self.cloud_selection()?.root();
+        let next = selection.root();
+        self.wal.check_cloud_selection(&self.fs, &selection)?;
+        if current.owner != next.owner
+            || current.database != next.database
+            || current.epoch != next.epoch
+            || next.epoch != self.writer_epoch
+            || next.generation <= current.generation
+            || next.publication != publication
+            || next.manifest.id != publication
+            || next.intents.id != publication
+            || selection.wal_through() != self.wal.frontiers.cloud_durable()
+        {
+            return Err(MidgeError::Fenced("cloud family selection mismatch".into()));
+        }
+        let budget = self.local_view_budget()?;
+        self.install_views(
+            Selection::Cloud(selection.clone()),
+            &budget,
+            Some(edit),
+            move |state, family| {
+                if matches!(edit, ManifestEdit::CreateColumnFamily { id, .. } if *id == family) {
+                    let memory = state
+                        .memory
+                        .as_ref()
+                        .ok_or_else(|| MidgeError::Fenced("missing cloud memory".into()))?;
+                    return SelectedTables::empty_family(selection.catalog(), family, memory);
+                }
+                state
+                    .manifest
+                    .selected_views
+                    .as_ref()
+                    .and_then(|views| views.reusable(selection.catalog(), family))
+                    .ok_or_else(|| {
+                        MidgeError::Fenced("family edit changed an existing table view".into())
+                    })
             },
         )
     }

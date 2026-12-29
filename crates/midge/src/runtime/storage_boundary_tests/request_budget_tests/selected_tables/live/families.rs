@@ -1,6 +1,6 @@
 use super::*;
 
-fn create(handle: &RuntimeHandle) -> MidgeResult<u32> {
+pub(super) fn create(handle: &RuntimeHandle) -> MidgeResult<u32> {
     let msg = RuntimeMsg::ManifestCreateColumnFamily {
         request_id: next_request_id()?,
         name: "orders".into(),

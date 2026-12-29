@@ -139,6 +139,9 @@ impl ManifestCoordinator {
         if Self::reject_uncertain_local_ddl(event_loop, request_id) {
             return HandleOutcome::Continue;
         }
+        if event_loop.state.wal.cloud_owner().is_some() {
+            return event_loop.create_cloud_family(request_id, name);
+        }
         let authority = match Self::ddl_authority(event_loop) {
             Ok(authority) => authority,
             Err(error) => {
@@ -260,6 +263,10 @@ impl ManifestCoordinator {
         let deadline = event_loop.registered_request_deadline(request_id);
         if Self::reject_uncertain_local_ddl(event_loop, request_id) {
             return HandleOutcome::Continue;
+        }
+        if event_loop.state.wal.cloud_owner().is_some() {
+            let edit = crate::runtime::ddl::drop_edit(&event_loop.state, cf_id, discard_unflushed);
+            return event_loop.start_cloud_family(request_id, edit);
         }
         let authority = match Self::ddl_authority(event_loop) {
             Ok(authority) => authority,
@@ -406,7 +413,7 @@ impl ManifestCoordinator {
         event_loop.mirror_committed_ddl_within("drop column family", deadline)
     }
 
-    fn cancel_column_family_pending_work(
+    pub(super) fn cancel_column_family_pending_work(
         event_loop: &mut EventLoop,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) {

@@ -43,7 +43,9 @@ impl EventLoop {
             .and_then(|pending| pending.stage.as_ref())
         {
             select.recv(receipt);
-        } else if self.can_accept_selected_publication() {
+        } else if self.can_accept_selected_publication()
+            || self.pipeline.wal_commits.awaiting_family_drain()
+        {
             if let Some(publication) = &self.pipeline.selected_publication {
                 select.recv(&publication.receipt);
             }

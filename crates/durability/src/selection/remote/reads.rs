@@ -49,6 +49,17 @@ impl Writer {
 }
 
 impl CloudSelection {
+    /// A WAL publication or grant may advance the root between catalog edits.
+    pub(super) fn matches_catalog(&self, writer: &Writer) -> bool {
+        Arc::ptr_eq(&self.cloud, &writer.store.cloud)
+            && self.writer_epoch == writer.current.epoch
+            && self.root.database == writer.selected.database
+            && self.root.owner == writer.selected.owner
+            && self.root.epoch == writer.selected.epoch
+            && self.root.manifest == writer.selected.manifest
+            && self.root.intents == writer.selected.intents
+    }
+
     #[must_use]
     pub fn root(&self) -> &Root {
         &self.root
