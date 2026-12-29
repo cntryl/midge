@@ -22,6 +22,7 @@ mod compute;
 mod live;
 mod reconcile;
 mod snapshot;
+mod split;
 
 const ID: TableId = TableId {
     database: [9; 16],
@@ -80,15 +81,18 @@ fn control_with_clock(
         Duration::from_secs(1),
     )
     .unwrap();
-    let genesis = Genesis {
+    (store, genesis())
+}
+
+fn genesis() -> Genesis {
+    Genesis {
         database: ID.database,
         owner: [1; 16],
         epoch: 1,
         publication: [2; 16],
         sequence_limit: 16,
         segment_limit: 8,
-    };
-    (store, genesis)
+    }
 }
 
 #[test]

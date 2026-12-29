@@ -40,6 +40,16 @@ fn startup_with_clock<'a>(
 ) -> MidgeResult<(ControlStore, CloudStartup<'a>)> {
     let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
     let (store, genesis) = super::super::control_with_clock(cloud, clock);
+    startup_with_store(fixture, device, memory, store, genesis)
+}
+
+fn startup_with_store<'a>(
+    fixture: &'a Fixture,
+    device: &CrashDevice,
+    memory: &'a EngineMemory,
+    store: ControlStore,
+    genesis: super::super::Genesis,
+) -> MidgeResult<(ControlStore, CloudStartup<'a>)> {
     let fs: Arc<dyn Fs> = Arc::new(device.fs());
     let path = fixture.directory.path();
     let deadline = OperationDeadline::from_budget(TIMEOUT);
@@ -80,6 +90,66 @@ pub(super) fn restart_tables<'a>(
         timeout: TIMEOUT,
         deadline,
     })
+}
+
+#[test]
+fn should_reopen_compacted_and_unlogged_rows_when_cloud_roles_are_split() -> MidgeResult<()> {
+    // Arrange
+    let meta = Fixture::new(Dialect::GcsXml);
+    let wal = Fixture::new(Dialect::GcsXml);
+    let tables = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(meta.directory.path()).build()?);
+    let store = super::super::split::store(&meta, &wal, &tables)?;
+    let (store, startup) =
+        startup_with_store(&meta, &device, &memory, store, super::super::genesis())?;
+    let (runtime, handle) = start(startup)?;
+    for key in [b"row1", b"row2"] {
+        strict(&handle, key)?;
+        flush(&handle, 0)?;
+    }
+
+    // Act
+    let result = handle.send_and_wait_timeout(
+        RuntimeMsg::CompactAll {
+            request_id: next_request_id()?,
+        },
+        TIMEOUT,
+    )?;
+    assert!(
+        matches!(result, Some(RuntimeResponse::Ok { .. })),
+        "{result:?}"
+    );
+    let through = put(&handle, b"row3", DurabilityPolicy::BestEffort)?;
+    handle.shutdown(TIMEOUT)?;
+    drop((runtime, handle));
+    let startup = restart_tables(&meta, &device, &store, &memory)?;
+    let installed: Vec<_> = startup
+        .writer
+        .catalog()
+        .tables()
+        .map(|(level, table)| (level, table.id().remote_key()))
+        .collect();
+    let (_runtime, handle) = start(startup)?;
+    let (cut, view) = handle.snapshot_cache.load_family(0).unwrap();
+
+    // Assert
+    assert_eq!(cut, through);
+    for key in [b"row1", b"row2", b"row3"] {
+        assert_eq!(view.get(key, cut)?, Some(b"live".to_vec()));
+    }
+    assert!(installed.iter().any(|(level, _)| *level > 0));
+    assert!(installed.iter().any(|(level, _)| *level == 0));
+    for (_, key) in installed {
+        let path = meta.dialect.path(&key);
+        assert!(
+            tables.state.lock().unwrap().objects.contains_key(&path),
+            "{key}"
+        );
+        assert!(!meta.state.lock().unwrap().objects.contains_key(&path));
+        assert!(!wal.state.lock().unwrap().objects.contains_key(&path));
+    }
+    handle.shutdown(TIMEOUT)
 }
 
 #[test]

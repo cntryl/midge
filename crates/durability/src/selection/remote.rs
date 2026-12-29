@@ -21,6 +21,7 @@ mod inspect;
 mod owner;
 mod publication;
 mod reads;
+mod stores;
 mod uploads;
 use super::cache_authority::CacheCut;
 pub use super::cache_authority::PRIVATE_CACHE_LOCK;
@@ -34,6 +35,7 @@ pub use owner::{
     CloudFlushHandle, CloudReadLease, FamilyChange, FamilyEdit, PrivateSeal,
 };
 pub use reads::CloudSelection;
+pub use stores::RemoteStores;
 #[cfg(test)]
 pub(super) use uploads::CachePublication;
 pub use uploads::{CacheBarrier, StagedWal, UploadPlan};

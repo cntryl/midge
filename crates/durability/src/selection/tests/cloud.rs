@@ -8,6 +8,10 @@ use cntryl_midge_storage::object_store::{
 };
 use std::time::Duration;
 
+mod split_backup;
+mod split_wal;
+mod topology;
+
 pub(super) fn cloud_root() -> Genesis {
     Genesis {
         database: DATABASE,
@@ -95,6 +99,61 @@ fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> 
         assert_eq!(target.image().objects, image.objects);
     }
     Ok(())
+}
+
+#[test]
+fn should_refuse_renewal_after_the_creation_claim_is_replaced() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::eager();
+    let source = control(&objects, &SimulatedClock::new());
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = source.initialize([7; 16], cloud_root(), &deadline)?;
+    replace_shared_claim(&objects, &deadline)?;
+    let before = objects.image();
+
+    // Act
+    let result = writer.renew(&deadline);
+
+    // Assert
+    assert!(result.is_err(), "renewed under a different creation claim");
+    assert_eq!(objects.image().objects, before.objects);
+    Ok(())
+}
+
+#[test]
+fn should_refuse_takeover_with_a_foreign_creation_attempt_for_the_same_database() -> MidgeResult<()>
+{
+    // Arrange
+    let objects = SimulatedObjectStore::eager();
+    let source = control(&objects, &SimulatedClock::new());
+    let deadline = OperationDeadline::unbounded();
+    source
+        .initialize([7; 16], cloud_root(), &deadline)?
+        .release(&deadline)?;
+    replace_shared_claim(&objects, &deadline)?;
+    let before = objects.image();
+
+    // Act
+    let result = source.acquire([8; 16], &deadline);
+
+    // Assert
+    assert!(result.is_err(), "acquired under a foreign creation claim");
+    assert_eq!(objects.image().objects, before.objects);
+    Ok(())
+}
+
+fn replace_shared_claim(
+    objects: &SimulatedObjectStore,
+    deadline: &OperationDeadline,
+) -> MidgeResult<()> {
+    use cntryl_midge_storage::cloud::BlockingCloud;
+    let prefix = |name: &str| CloudStorage::new(Arc::new(objects.process()), name.into());
+    Namespace::new(DATABASE, [99; 16], Roles::ALL)?.claim_cloud(&prefix("other"), "", deadline)?;
+    BlockingCloud::new(&prefix("db"), deadline).put_with_headers(
+        "NAMESPACE",
+        objects.object("other/NAMESPACE").unwrap(),
+        vec![],
+    )
 }
 
 #[test]
