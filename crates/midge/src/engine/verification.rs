@@ -490,7 +490,7 @@ fn verification_health(
     }
 }
 
-enum CapturedSelection {
+pub(crate) enum CapturedSelection {
     Local(Box<LocalSelection>, ResourceBudget),
     Cloud(Box<CloudBackupCut>),
 }
@@ -528,23 +528,8 @@ impl VerificationBarrierGuard {
         self.sequence
     }
 
-    pub(super) fn take_local_backup(&mut self) -> MidgeResult<Option<Box<LocalSelection>>> {
-        match self.selected.take() {
-            Some(CapturedSelection::Local(selection, _)) => Ok(Some(selection)),
-            Some(CapturedSelection::Cloud(cut)) => Err(MidgeError::NotSupported(format!(
-                "cloud backup through sequence {} requires a separate cloud namespace",
-                cut.through()
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_cloud_backup(&mut self) -> Option<Box<CloudBackupCut>> {
-        match self.selected.take() {
-            Some(CapturedSelection::Cloud(cut)) => Some(cut),
-            _ => None,
-        }
+    pub(crate) fn take_backup(&mut self) -> Option<CapturedSelection> {
+        self.selected.take()
     }
 
     fn acquire(

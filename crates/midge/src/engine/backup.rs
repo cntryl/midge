@@ -1,6 +1,6 @@
 //! Versioned, provider-neutral backup artifacts.
 
-use super::{Engine, OpenOptions, Storage, VerificationBarrierGuard};
+use super::{CapturedSelection, Engine, OpenOptions, Storage, VerificationBarrierGuard};
 use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_storage::filesystem::is_publication_staging_file;
@@ -128,7 +128,16 @@ impl Engine {
                 "backup capture barrier reports an unhealthy engine".to_string(),
             ));
         }
-        if let Some(selection) = barrier.take_local_backup()? {
+        if let Some(cut) = barrier.take_backup() {
+            let selection = match cut {
+                CapturedSelection::Local(selection, _) => selection,
+                CapturedSelection::Cloud(cloud) => {
+                    return Err(MidgeError::NotSupported(format!(
+                        "cloud backup through sequence {} requires a separate cloud namespace",
+                        cloud.through()
+                    )));
+                }
+            };
             if self.cloud_mode
                 || !selection.belongs_to(&self.root)
                 || !self.is_primary_lease_healthy()

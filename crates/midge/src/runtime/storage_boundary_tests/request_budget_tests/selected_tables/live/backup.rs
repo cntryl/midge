@@ -8,7 +8,9 @@ fn empty_store(fixture: &Fixture) -> ControlStore {
 
 fn capture(handle: &RuntimeHandle) -> MidgeResult<CloudBackupCut> {
     let mut barrier = VerificationBarrierGuard::acquire_for_backup(handle, TIMEOUT)?;
-    let cut = barrier.take_cloud_backup().expect("cloud backup cut");
+    let Some(crate::engine::CapturedSelection::Cloud(cut)) = barrier.take_backup() else {
+        panic!("expected a cloud backup cut");
+    };
     assert_eq!(barrier.sequence(), cut.through());
     barrier.release()?;
     Ok(*cut)

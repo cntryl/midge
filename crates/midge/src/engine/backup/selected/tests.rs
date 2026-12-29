@@ -9,6 +9,13 @@ use cntryl_midge_core::io::Fs;
 use cntryl_midge_durability::selection::wal::Transaction;
 use cntryl_midge_durability::wal::{encoding::TxnBatchRecord, DurabilityPolicy, WalOpKind};
 
+fn local_cut(barrier: &mut VerificationBarrierGuard) -> Box<LocalSelection> {
+    let Some(crate::engine::CapturedSelection::Local(selection, _)) = barrier.take_backup() else {
+        panic!("expected a local backup cut");
+    };
+    selection
+}
+
 fn reopened(path: &Path, fs: &Arc<dyn Fs>) -> MidgeResult<(Runtime, RuntimeHandle)> {
     let timeout = DEFAULT_STORAGE_IO_TIMEOUT;
     let memory = ResourceBudget::new(8 * 1024 * 1024);
@@ -166,7 +173,7 @@ fn should_report_damaged_selected_wal_online_without_repair() -> MidgeResult<()>
     write(&handle, b"committed", DurabilityPolicy::Strict)?;
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
     let active = selection.root().active.unwrap();
     let path = source.path().join(local::segment_path(active.segment).0);
@@ -192,7 +199,7 @@ fn should_refuse_inspection_when_the_deadline_has_expired() -> MidgeResult<()> {
     let (_runtime, handle) = reopened(source.path(), &fs)?;
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
     let memory = ResourceBudget::new(8 * 1024 * 1024);
 
@@ -215,7 +222,7 @@ fn should_refuse_inspection_when_a_write_has_superseded_the_cut() -> MidgeResult
     let (_runtime, handle) = reopened(source.path(), &fs)?;
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
     let memory = ResourceBudget::new(8 * 1024 * 1024);
 
@@ -242,7 +249,7 @@ fn should_capture_the_applied_frontier_when_reopening_skips_unused_sequences() -
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
     let through = barrier.sequence();
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
     let destination = tempfile::tempdir()?;
     let artifact = destination.path().join("backup");
@@ -270,7 +277,7 @@ fn should_restore_only_the_synced_prefix_when_writes_continue_after_barrier_rele
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
     let through = barrier.sequence();
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
     let later = write(&handle, b"after", DurabilityPolicy::Strict)?;
     let manifest = capture(&selection, through, &artifact)?;
@@ -352,7 +359,7 @@ fn should_leave_the_destination_absent_when_the_cut_cannot_prove_the_frontier() 
     let mut barrier =
         VerificationBarrierGuard::acquire_for_backup(&handle, DEFAULT_STORAGE_IO_TIMEOUT)?;
     let through = barrier.sequence();
-    let selection = barrier.take_local_backup()?.unwrap();
+    let selection = local_cut(&mut barrier);
     barrier.release()?;
 
     // Act
