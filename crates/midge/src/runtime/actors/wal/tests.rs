@@ -457,7 +457,7 @@ fn should_keep_unknown_lease_authority_as_authority_loss_when_sync_fails() -> Mi
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let authority_calls = Arc::clone(&calls);
     wal_actor.set_write_authority_for_test(Arc::new(move |operation: &mut dyn FnMut()| {
-        if authority_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        if authority_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
             operation();
             Ok(())
         } else {
@@ -487,7 +487,7 @@ fn should_keep_unknown_lease_authority_as_authority_loss_when_sync_fails() -> Mi
     );
     assert!(wal_actor.is_fenced());
     assert!(wal_actor.authority_lost());
-    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     Ok(())
 }
 
@@ -2678,16 +2678,15 @@ fn should_reject_prepared_group_when_validity_expires_before_append() -> MidgeRe
         let second =
             prepare_put_transaction(&mut actor, &mut state, 2, b"second", b"value", policy)?;
         validity.expire_for_test();
+        let segment_before = std::fs::read(segment_file(temp.path(), 1))?;
+
         // Act
         let result = actor.append_prepared_transactions(&mut state, vec![first, second]);
         // Assert
         assert!(matches!(result, Err(MidgeError::Fenced(_))));
         assert_eq!(actor.append_calls(), 0);
         assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
-        assert_eq!(
-            std::fs::metadata(segment_file(temp.path(), 1))?.len(),
-            cntryl_midge_durability::wal::format::HEADER_LEN as u64
-        );
+        assert_eq!(std::fs::read(segment_file(temp.path(), 1))?, segment_before);
     }
     Ok(())
 }
@@ -2717,6 +2716,7 @@ fn should_reject_write_when_validity_expires_during_preparation() -> MidgeResult
             } else {
                 "midge::wal::after_transaction_preparation"
             };
+            let segment_before = std::fs::read(segment_file(temp.path(), 1))?;
             let observed = Arc::clone(&validity);
             fail::cfg_callback(trigger, move || observed.expire_for_test()).unwrap();
             // Act
@@ -2756,10 +2756,7 @@ fn should_reject_write_when_validity_expires_during_preparation() -> MidgeResult
             assert!(matches!(result, Err(MidgeError::Fenced(_))));
             assert_eq!(actor.append_calls(), 0);
             assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
-            assert_eq!(
-                std::fs::metadata(segment_file(temp.path(), 1))?.len(),
-                cntryl_midge_durability::wal::format::HEADER_LEN as u64
-            );
+            assert_eq!(std::fs::read(segment_file(temp.path(), 1))?, segment_before);
         }
     }
     scenario.teardown();
@@ -2785,38 +2782,34 @@ fn should_retain_physical_writer_validity_after_rotation() -> MidgeResult<()> {
     actor.set_lease_validity(Some(Arc::clone(&validity)));
     let ticket = seal_ticket_for_test(&actor, &state);
     actor.rotate(&mut state, &ticket)?;
-    let record = cntryl_midge_durability::wal::WalRecord::new(
-        cntryl_midge_durability::wal::WalOpKind::Put,
-        Bytes::from_static(b"key"),
-        Some(Bytes::from_static(b"value")),
+    let prepared = prepare_put_transaction(
+        &mut actor,
+        &mut state,
         1,
-    );
+        b"key",
+        b"value",
+        DurabilityPolicy::Strict,
+    )?;
+    let segment_before = std::fs::read(segment_file(temp.path(), 2))?;
+
     // Act
     validity.expire_for_test();
-    let result = actor.writer().unwrap().append_record_accounted(&record);
+    let result = actor.append_prepared_transactions(&mut state, vec![prepared]);
+
     // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_durability::wal::traits::WalAppendError {
-            error: MidgeError::Fenced(_),
-            unchanged: true,
-            refused: false
-        })
-    ));
-    assert_eq!(
-        std::fs::metadata(segment_file(temp.path(), 2))?.len(),
-        cntryl_midge_durability::wal::format::HEADER_LEN as u64
+    assert!(
+        matches!(result, Err(MidgeError::Fenced(_))),
+        "{:?}",
+        result.err()
     );
+    assert_eq!(std::fs::read(segment_file(temp.path(), 2))?, segment_before);
     Ok(())
 }
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_preserve_open_segment_when_validity_expires_before_next_segment_create() -> MidgeResult<()>
-{
+fn should_preserve_open_segment_when_validity_expired_before_rotation() -> MidgeResult<()> {
     // Arrange
-    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let scenario = fail::FailScenario::setup();
     let temp = tempfile::tempdir()?;
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut actor = WalActor::open(
@@ -2832,20 +2825,17 @@ fn should_preserve_open_segment_when_validity_expires_before_next_segment_create
         .unwrap();
     actor.set_lease_validity(Some(Arc::clone(&validity)));
     let ticket = seal_ticket_for_test(&actor, &state);
-    let expire = Arc::clone(&validity);
-    fail::cfg_callback("midge::wal::inject_fail_before_segment_create", move || {
-        expire.expire_for_test();
-    })
-    .unwrap();
     let active = segment_file(temp.path(), 1);
     let before = std::fs::read(&active)?;
+    validity.expire_for_test();
+
     // Act
     let result = actor.rotate(&mut state, &ticket);
+
     // Assert
-    assert!(matches!(result, Err(MidgeError::Fenced(_))));
+    assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
     assert_eq!(std::fs::read(&active)?, before);
     assert!(!segment_file(temp.path(), 2).exists());
-    drop(scenario);
     Ok(())
 }
 

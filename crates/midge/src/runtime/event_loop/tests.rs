@@ -641,6 +641,7 @@ fn should_apply_runtime_config_l0_trigger_when_initializing_event_loop(
     let router = Arc::new(ResponseRouter::new());
     let config = crate::runtime::RuntimeConfig {
         l0_compaction_trigger: 7,
+        writer_epoch: state.writer_epoch,
         ..crate::runtime::RuntimeConfig::default()
     };
 

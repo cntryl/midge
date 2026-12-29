@@ -192,11 +192,10 @@ fn should_fence_duplicate_valid_sync_receipt_without_advancing_frontier_twice() 
         9782,
         b"duplicate-receipt",
         b"value",
-        DurabilityPolicy::Strict,
+        DurabilityPolicy::Batched,
     )?;
     let expected_sequence = unit.sequence_plan.commit_seq;
-    actor.preflight_prepared_group(&mut state, std::slice::from_ref(&unit))?;
-    actor.append_prepared_transaction_batches(&mut state, std::slice::from_ref(&unit), None)?;
+    actor.append_prepared_transactions(&mut state, vec![unit])?;
     assert!(state.wal.pending_writes > 0);
     let ticket = WalSyncTicket::for_test(9);
     let receipt = actor.begin_sync_transition(&mut state, &ticket)?;
