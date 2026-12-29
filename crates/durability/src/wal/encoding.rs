@@ -748,6 +748,7 @@ impl TxnBatchSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn legacy_value_payload(record: &WalRecord) -> MidgeResult<Vec<u8>> {
         let mut encoded = Vec::new();
@@ -1232,5 +1233,41 @@ mod tests {
                 .value,
             Some(compressible_value)
         );
+    }
+
+    proptest! {
+        #[test]
+        fn should_roundtrip_arbitrary_put_records(
+            cf_id in any::<u32>(),
+            seq in any::<u64>(),
+            key in proptest::collection::vec(any::<u8>(), 1..33),
+            value in proptest::collection::vec(any::<u8>(), 0..65),
+            expiration in proptest::option::of(any::<u64>()),
+            txn_id in proptest::option::of(any::<u64>()),
+        ) {
+            // Arrange
+            let mut record = WalRecord::new_cf(
+                cf_id,
+                WalOpKind::Put,
+                Bytes::from(key.clone()),
+                Some(Bytes::from(value.clone())),
+                seq,
+            );
+            record.expiration = expiration;
+            record.txn_id = txn_id;
+
+            // Act
+            let encoded = encode(&record).unwrap();
+            let decoded = decode(&encoded[..]).unwrap();
+
+            // Assert
+            prop_assert_eq!(decoded.cf_id, cf_id);
+            prop_assert_eq!(decoded.op, WalOpKind::Put);
+            prop_assert_eq!(decoded.seq, seq);
+            prop_assert_eq!(decoded.key, Bytes::from(key));
+            prop_assert_eq!(decoded.value, Some(Bytes::from(value)));
+            prop_assert_eq!(decoded.expiration, expiration);
+            prop_assert_eq!(decoded.txn_id, txn_id);
+        }
     }
 }
