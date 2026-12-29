@@ -120,11 +120,15 @@ fn with_effect<T>(
     // outside that lock to avoid taking it recursively.
     let active = effect.activate()?;
     active.run(|| ()).map_err(|e| e.error)?;
-    let result = operation()?;
-    active
-        .run(|| ())
-        .map_err(|e| MidgeError::OutcomeUnknown(e.error.to_string()))?;
-    Ok(result)
+    let result = operation();
+    if result.is_ok() || matches!(result, Err(MidgeError::NoSpace(_))) {
+        // A rollback can prove a failed append unchanged only while this
+        // writer remains authoritative through the receipt.
+        active
+            .run(|| ())
+            .map_err(|e| MidgeError::OutcomeUnknown(e.error.to_string()))?;
+    }
+    result
 }
 
 struct Progress {
