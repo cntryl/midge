@@ -91,8 +91,14 @@ pub(super) enum PendingFencingCleanup {
     },
 }
 
+enum LeaseOwner {
+    Facade,
+    CloudRuntime,
+}
+
 /// Owns the writer-fencing resources retained for the engine lifetime.
 pub(super) struct LeaseState {
+    owner: LeaseOwner,
     pub(super) lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     pub(super) guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
     pub(super) heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
@@ -109,12 +115,36 @@ impl LeaseState {
         storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> Self {
         Self {
+            owner: LeaseOwner::Facade,
             lease: Some(lease),
             guard: Some(guard),
             heartbeat: Some(Arc::new(Mutex::new(heartbeat))),
             storage,
             ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
             pending_cleanup: None,
+        }
+    }
+
+    pub(super) fn cloud_runtime(guard: Option<cntryl_midge_durability::lease::LeaseGuard>) -> Self {
+        Self {
+            owner: LeaseOwner::CloudRuntime,
+            lease: None,
+            guard,
+            heartbeat: None,
+            storage: None,
+            ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
+            pending_cleanup: None,
+        }
+    }
+
+    pub(super) fn is_healthy(&self, runtime: &RuntimeHandle) -> bool {
+        match self.owner {
+            LeaseOwner::CloudRuntime => runtime.ensure_read_authority().is_ok(),
+            LeaseOwner::Facade => self.heartbeat.as_ref().is_some_and(|heartbeat| {
+                heartbeat
+                    .lock()
+                    .is_ok_and(|heartbeat| heartbeat.is_healthy())
+            }),
         }
     }
 
@@ -465,6 +495,31 @@ mod tests {
         assert!(resources.lease.is_some());
         assert!(resources.guard.is_some());
         assert!(resources.storage.is_none());
+    }
+
+    #[test]
+    fn should_retain_the_cloud_cache_guard_when_the_cleanup_reaper_cannot_start() {
+        // Arrange
+        let (release, released) = crossbeam::channel::bounded(1);
+        let guard = cntryl_midge_durability::lease::LeaseGuard::new(move || {
+            release.send(()).unwrap();
+        });
+        let mut state = LeaseState::cloud_runtime(Some(guard));
+
+        // Act
+        let result = state.schedule_cleanup_with_spawner(Ok(()), |_, _| {
+            Err(std::io::Error::other("injected spawn failure"))
+        });
+
+        // Assert
+        assert!(result.is_err());
+        assert!(released.is_empty());
+        assert!(state.lease.is_none());
+        assert!(state.heartbeat.is_none());
+        assert!(state.ordered_scratch.is_some());
+        state.release_owned_synchronously().unwrap();
+        assert_eq!(released.try_recv(), Ok(()));
+        assert!(!state.has_resources());
     }
 
     #[test]

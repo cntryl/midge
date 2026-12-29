@@ -1096,8 +1096,30 @@ impl RuntimeStorageMaterialization {
         memory: &super::streaming_recovery::CloudRecoveryMemory,
         scope: Option<&DeadlineScope>,
     ) -> crate::runtime::RuntimeConfig {
+        crate::runtime::RuntimeConfig {
+            lease_healthy: Some(startup_lease.runtime_lease_health()),
+            lease_validity: startup_lease.lease_validity.clone(),
+            leader_store: startup_lease.leader_store.clone(),
+            leader_holder_id: Some(startup_lease.lease.holder_id()),
+            ..Self::cloud_writer_config(
+                opts,
+                startup_lease.writer_epoch,
+                cloud_runtime_policy,
+                memory.maintenance_pool(),
+                scope,
+            )
+        }
+    }
+
+    pub(super) fn cloud_writer_config(
+        opts: &OpenOptions,
+        writer_epoch: u64,
+        cloud_runtime_policy: crate::runtime::CloudRuntimePolicy,
+        maintenance: cntryl_midge_core::common::resource_budget::ResourceBudget,
+        scope: Option<&DeadlineScope>,
+    ) -> crate::runtime::RuntimeConfig {
         let metadata_publication_lock = crate::runtime::MetadataPublicationLock::default();
-        metadata_publication_lock.configure_capture_memory(memory.maintenance_pool());
+        metadata_publication_lock.configure_capture_memory(maintenance);
         crate::runtime::RuntimeConfig {
             write_backpressure: opts.write_backpressure().clone(),
             compaction_levels: opts.compaction_levels().clone(),
@@ -1122,12 +1144,8 @@ impl RuntimeStorageMaterialization {
             flush_memory_limit: opts.flush_memory_limit(),
             l0_compaction_trigger: opts.l0_compaction_trigger(),
             background_compaction: opts.background_compaction_enabled(),
-            writer_epoch: startup_lease.writer_epoch,
+            writer_epoch,
             metadata_publication_lock,
-            lease_healthy: Some(startup_lease.runtime_lease_health()),
-            lease_validity: startup_lease.lease_validity.clone(),
-            leader_store: startup_lease.leader_store.clone(),
-            leader_holder_id: Some(startup_lease.lease.holder_id()),
             ..Default::default()
         }
     }

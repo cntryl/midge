@@ -332,13 +332,7 @@ impl Engine {
         if self.writer_state() == WriterState::Retired {
             return false;
         }
-        if let Some(ref heartbeat_mutex) = self.lease_state.heartbeat {
-            if let Ok(heartbeat) = heartbeat_mutex.lock() {
-                return heartbeat.is_healthy();
-            }
-        }
-        // If we can't lock or lease is not present, assume unhealthy
-        false
+        self.lease_state.is_healthy(&self.runtime_handle)
     }
 
     /// Force a flush of a specific column family

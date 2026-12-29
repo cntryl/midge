@@ -10,9 +10,14 @@ use crate::runtime::{
     memory::EngineMemory, state::LocalStartup, Runtime, RuntimeState, StartupAdmission,
 };
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
+use cntryl_midge_durability::lease::LeaseGuard;
 use cntryl_midge_durability::selection::local;
 use std::sync::Arc;
 use std::time::Instant;
+
+mod authority;
+mod selected_cloud;
+use authority::StartupAuthority;
 
 #[cfg(test)]
 mod selected_tests;
@@ -23,31 +28,27 @@ struct RecoveredEngine {
     recovered: RuntimeRecoveryMaterialization,
     memory: EngineMemory,
     storage_path: StartupStoragePath,
-    startup_lease: StartupLease,
-    cache: Option<crate::engine::handoff::PrivateCache>,
+    // Drop the recovered runtime and its workers before the cache guard.
+    authority: StartupAuthority,
 }
 
 impl RecoveredEngine {
     fn start(
-        self,
+        mut self,
         opts: &OpenOptions,
         scope: Option<&DeadlineScope>,
         start: Instant,
     ) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
-        let Self {
-            recovered,
-            memory,
-            storage_path,
-            startup_lease,
-            cache,
-        } = self;
-        startup_lease.ensure_healthy("before runtime creation")?;
+        check_scope(scope, "runtime creation")?;
+        self.authority
+            .before_start(&self.recovered, &self.storage_path)?;
         let started = super::timing::measure("runtime_start", || {
-            StartedRuntime::start(opts, recovered, memory, scope)
+            StartedRuntime::start(opts, self.recovered, self.memory, scope)
         })?;
         check_scope(scope, "runtime preparation")?;
         let admission = started.admission.clone();
-        let engine = FacadeAssembly::assemble(opts, storage_path, startup_lease, started, cache)?;
+        let engine =
+            FacadeAssembly::assemble(opts, self.storage_path, &mut self.authority, started)?;
         if admission.is_none() {
             tracing::info!(
                 db_path = %engine.db_path.display(),
@@ -142,8 +143,10 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             recovered,
             memory,
             storage_path,
-            startup_lease,
-            cache: None,
+            authority: StartupAuthority::Facade {
+                lease: Box::new(startup_lease),
+                cache: None,
+            },
         }
         .start(opts, scope, start)
     }
@@ -228,9 +231,8 @@ impl FacadeAssembly {
     fn assemble(
         opts: &OpenOptions,
         storage_path: StartupStoragePath,
-        mut startup_lease: StartupLease,
+        authority: &mut StartupAuthority,
         started: StartedRuntime,
-        cache: Option<crate::engine::handoff::PrivateCache>,
     ) -> MidgeResult<Engine> {
         let ingest_coordinators = dashmap::DashMap::new();
         let default_coordinator = Arc::new(ingest::IngestCoordinator::new(0));
@@ -245,7 +247,7 @@ impl FacadeAssembly {
                 )));
             }
         }
-        startup_lease.ensure_healthy("before engine assembly")?;
+        authority.ensure_healthy(&started.runtime_handle, "before engine assembly")?;
 
         for cf_meta in &started.recovered_cf_metas {
             if cf_meta.id != 0 && cf_meta.deleted_at.is_none() {
@@ -254,29 +256,6 @@ impl FacadeAssembly {
             }
         }
 
-        startup_lease.ensure_healthy("before transferring engine ownership")?;
-        if startup_lease.lease_guard.is_none() {
-            return Err(MidgeError::Internal(
-                "startup lease guard was already transferred".into(),
-            ));
-        }
-        let lease_heartbeat = startup_lease.take_heartbeat()?;
-        let lease = Arc::clone(&startup_lease.lease);
-        let lease_guard = startup_lease.lease_guard.take().ok_or_else(|| {
-            MidgeError::Internal("startup lease guard was already transferred".to_string())
-        })?;
-        let lease_guard = if let Some(cache) = cache {
-            // The normal shutdown/reaper retains the cache through its last
-            // storage effect, including when the Engine was simply dropped.
-            cntryl_midge_durability::lease::LeaseGuard::new(move || {
-                drop(lease_guard);
-                drop(cache);
-            })
-        } else {
-            lease_guard
-        };
-
-        let hybrid_storage = started.runtime_handle.storage_budget.clone();
         // The facade and WAL writer enforce the same limit selected at recovery.
         let transaction_memory_pool = Arc::new(
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
@@ -293,6 +272,7 @@ impl FacadeAssembly {
             .root
             .host_addressing()
             .map(|addressing| addressing.root.to_path_buf());
+        let lease_state = authority.transfer(&started.runtime_handle)?;
         Ok(Engine {
             handoff: None,
             #[cfg(feature = "internal-testing")]
@@ -314,7 +294,7 @@ impl FacadeAssembly {
                 root_host_directory
             },
             next_snapshot_id: std::sync::atomic::AtomicU64::new(1),
-            lease_state: LeaseState::new(lease, lease_guard, lease_heartbeat, hybrid_storage),
+            lease_state,
             ingest_coordinators,
             transaction_memory_pool,
             ttl_clock: opts.ttl_clock(),
@@ -440,8 +420,10 @@ impl EngineStartup {
             recovered,
             memory,
             storage_path,
-            startup_lease,
-            cache,
+            authority: StartupAuthority::Facade {
+                lease: Box::new(startup_lease),
+                cache,
+            },
         }
         .start(opts, scope, start)
     }

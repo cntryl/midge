@@ -26,6 +26,33 @@ fn retire(handle: &RuntimeHandle, cf_id: u32, discard_unflushed: bool) -> MidgeR
 }
 
 #[test]
+fn should_age_replayed_families_by_sealed_segments_when_takeover_skips_reserved_ids(
+) -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let (store, runtime, handle) = flush::start_tables(&fixture, &device, &memory)?;
+    let orders = create(&handle)?;
+    strict(&handle, b"first")?;
+    put_family(&handle, orders, b"second", DurabilityPolicy::Strict)?;
+    handle.shutdown(TIMEOUT)?;
+    drop((runtime, handle));
+
+    // Act
+    let startup = flush::restart_tables(&fixture, &device, &store, &memory)?;
+    let recovered = RuntimeState::try_from(startup)?;
+
+    // Assert
+    assert_eq!(recovered.active_memtable_wal_segment_gap(0), 2);
+    assert_eq!(recovered.active_memtable_wal_segment_gap(orders), 1);
+    assert!(recovered
+        .next_flush_candidate(crate::runtime::state::EventualFlush::SegmentGap)
+        .is_none());
+    Ok(())
+}
+
+#[test]
 fn should_preserve_only_live_incarnations_when_restarting_after_private_family_changes(
 ) -> MidgeResult<()> {
     // Arrange
