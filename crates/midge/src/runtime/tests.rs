@@ -774,16 +774,7 @@ fn should_recover_spilled_strict_commit_after_post_sync_apply_failure(
     fixture.runtime.shutdown();
     let recovered = RuntimeState::try_new(fixture.db_path.clone(), false)?;
     assert_eq!(recovered.applied_sequence, 3);
-    let family = recovered.get_cf(0).expect("recovered column family");
-    let snapshot = crate::runtime::read_snapshot::ReadSnapshot::new(
-        Arc::clone(&family.memtable),
-        family.immutable_memtables.clone(),
-        recovered.manifest.files.clone(),
-        Arc::clone(&recovered.fs),
-        std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
-        false,
-        u64::MAX,
-    );
+    let snapshot = crate::runtime::read_snapshot::table_fixture::snapshot_of(&recovered, 0);
     assert_eq!(
         snapshot.get(b"spill-recovered", recovered.applied_sequence)?,
         Some(b"durable-before-apply".to_vec())
@@ -1973,15 +1964,10 @@ fn should_extract_request_id_from_response() {
 }
 
 fn runtime_response_fixtures() -> Vec<RuntimeResponse> {
-    let snapshot = Arc::new(crate::runtime::read_snapshot::ReadSnapshot::new(
+    let snapshot = crate::runtime::read_snapshot::table_fixture::memory_snapshot(
         Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new()),
-        vec![],
-        vec![],
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        std::path::PathBuf::new(),
-        true,
-        0,
-    ));
+        Vec::new(),
+    );
     vec![
         RuntimeResponse::Ok { request_id: 1 },
         RuntimeResponse::Error {

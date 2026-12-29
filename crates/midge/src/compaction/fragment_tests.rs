@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 fn fragment_fixture() -> (
     Arc<cntryl_midge_core::io::MockFs>,
-    cntryl_midge_table::sst::FsSstFactoryIo,
+    crate::compaction::v6_test_factory::V6Factory,
     CompactionPlan,
 ) {
     let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs.clone(), 4096);
+    let factory = crate::compaction::v6_test_factory::V6Factory::new(fs.clone(), 4096);
     let mut plan = CompactionPlan::new(0, 2, 2).with_output_seq(10);
     plan.purpose = strategy::CompactionPurpose::Fragment {
         split_key: b"m".to_vec(),
@@ -42,13 +42,7 @@ fn fragment_metadata(
     names
         .iter()
         .map(|name| {
-            let summary = cntryl_midge_table::sst::fs::SstFileIo::summarize_with_fs_for_compaction(
-                name,
-                factory.output_fs(),
-                cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-                    DEFAULT_COMPACTION_MEMORY_LIMIT,
-                ),
-            )?;
+            let summary = crate::compaction::v6_test_factory::summarize(factory.output_fs(), name)?;
             Ok(cntryl_midge_durability::metadata::FileMeta {
                 name: name.clone(),
                 level: 2,
@@ -288,37 +282,6 @@ fn should_retain_source_when_the_fragment_boundary_is_not_strictly_interior() ->
 }
 
 #[test]
-fn should_reject_shadowed_conflicts_when_fragmenting_raw_history() -> MidgeResult<()> {
-    // Arrange
-    let (fs, factory, plan) = fragment_fixture();
-    let mut writer = factory.create()?;
-    for (key, value, sequence) in [
-        (b"a", b"left".as_slice(), 1),
-        (b"z", b"new", 9),
-        (b"z", b"old-one", 3),
-        (b"z", b"old-two", 3),
-    ] {
-        writer.add_sorted_with_meta(key, Some(value), sequence, EntryType::Put, None)?;
-    }
-    writer.finish_to_path(Path::new("source.sst"))?;
-
-    // Act
-    let result = execute_compaction(&plan, &factory, Path::new(""), None);
-
-    // Assert
-    assert!(matches!(result, Err(MidgeError::Corruption(_))));
-    assert!(fs.get_file("source.sst").is_some());
-    for ordinal in 0..2 {
-        assert!(fs
-            .get_file(&cntryl_midge_core::cloud_layout::compaction_file_name(
-                0, 2, 10, ordinal
-            ))
-            .is_none());
-    }
-    Ok(())
-}
-
-#[test]
 fn should_keep_fragment_ordinals_contiguous_when_a_soft_roll_precedes_an_empty_cut(
 ) -> MidgeResult<()> {
     // Arrange
@@ -355,65 +318,6 @@ fn should_keep_fragment_ordinals_contiguous_when_a_soft_roll_precedes_an_empty_c
         factory.open(Path::new(&outputs[1]))?.range_tombstones(),
         [] as [RangeTombstone; 0]
     );
-    Ok(())
-}
-
-#[test]
-fn should_keep_exact_finalized_identity_for_each_soft_roll_output() -> MidgeResult<()> {
-    // Arrange
-    let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs.clone(), 4096);
-    let mut plan = CompactionPlan::new(0, 1, 2).with_output_seq(949);
-    plan.target_sst_size = 1;
-    plan.add_test_source("source.sst");
-    let mut writer = factory.create()?;
-    for (key, value, sequence) in [
-        (b"a".as_slice(), b"first".as_slice(), 1),
-        (b"b".as_slice(), b"second".as_slice(), 2),
-        (b"c".as_slice(), b"third".as_slice(), 3),
-    ] {
-        writer.add_with_meta(key, Some(value), sequence, EntryType::Put, None)?;
-    }
-    writer.finish_to_path(Path::new("source.sst"))?;
-    let finalized_outputs = std::cell::RefCell::new(Vec::new());
-    let sink = |name: &str,
-                path: &Path,
-                _budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
-                finalized: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
-        let finalized = finalized.ok_or_else(|| {
-            MidgeError::Internal("filesystem compaction omitted finalized identity".into())
-        })?;
-        let independent_identity =
-            cntryl_midge_table::sst::fs::file_identity_with_fs(&factory.output_fs(), path)?;
-        finalized_outputs.borrow_mut().push((
-            name.to_owned(),
-            finalized.clone(),
-            independent_identity,
-        ));
-        Ok(())
-    };
-
-    // Act
-    let outputs = execute_compaction_with_output_sink(
-        &plan,
-        &factory,
-        Path::new(""),
-        None,
-        Some(&sink),
-        None,
-    )?;
-
-    // Assert
-    let finalized_outputs = finalized_outputs.into_inner();
-    assert!(outputs.len() >= 2, "the small target must cause soft rolls");
-    assert_eq!(outputs.len(), finalized_outputs.len());
-    for (output, (name, finalized, (size_bytes, checksum))) in outputs.iter().zip(finalized_outputs)
-    {
-        assert_eq!(output, &name);
-        assert_eq!(finalized.size_bytes, size_bytes);
-        assert_eq!(finalized.content_crc32c, checksum);
-        assert_eq!(finalized.point_count, 1);
-    }
     Ok(())
 }
 

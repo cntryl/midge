@@ -10,8 +10,6 @@ use crate::compaction::{Compactor, LeveledCompactionConfig};
 use crate::runtime::{next_request_id, RuntimeMsg};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-#[cfg(test)]
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_table::sst::SstFactory;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1074,28 +1072,6 @@ impl CompactionJobActor {
                 Ok(output)
             })
             .collect()
-    }
-
-    /// Seed an output the worker would have staged, so a publication test can
-    /// exercise the prepared-output path without running a real compaction.
-    #[cfg(test)]
-    pub(crate) fn insert_prepared_output_for_test(
-        &self,
-        name: &str,
-        output: PreparedCompactionOutput,
-    ) {
-        self.prepared_outputs
-            .lock()
-            .insert(name.to_string(), output);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn worker_error_for_test(&self) -> Option<MidgeError> {
-        self.worker_error
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(MidgeError::replay)
     }
 
     #[cfg(test)]

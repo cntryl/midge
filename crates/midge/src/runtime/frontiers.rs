@@ -154,11 +154,6 @@ impl WalFrontiers {
     pub(crate) fn set_local_durable_for_test(&mut self, sequence: u64) {
         self.local_durable = sequence;
     }
-
-    #[cfg(test)]
-    pub(crate) fn set_cloud_durable_for_test(&mut self, sequence: u64) {
-        self.cloud_durable = sequence;
-    }
 }
 
 #[cfg(test)]

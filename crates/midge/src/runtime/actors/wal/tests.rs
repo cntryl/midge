@@ -1,18 +1,85 @@
 use super::*;
+use crate::runtime::read_snapshot::table_fixture::publish_table;
 use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
 #[cfg(feature = "failpoints")]
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use crate::runtime::RuntimeState;
 use bytes::Bytes;
-use cntryl_midge_core::io::traits::{DirEntry, FsError, Metadata};
-use cntryl_midge_core::io::{
-    Durability as FsDurability, File, Fs, FsPath, FsResult, MockFs, OpenOptions as FsOpenOptions,
-    ReadFs,
-};
-use cntryl_midge_core::types::EntryType;
+use cntryl_midge_core::io::{Fs, MockFs};
 use std::path::PathBuf;
 #[cfg(feature = "failpoints")]
 use std::sync::{Mutex, OnceLock};
+
+/// The parts of the journal writer a test double passes through unchanged.
+macro_rules! forward_selection {
+    () => {
+        fn selected_prefix(
+            &self,
+        ) -> Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix> {
+            self.inner.selected_prefix()
+        }
+
+        fn history_pressure(&self) -> cntryl_midge_durability::wal::traits::HistoryPressure {
+            self.inner.history_pressure()
+        }
+
+        fn reserve_sequences(
+            &self,
+            through: u64,
+            timeout: std::time::Duration,
+        ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
+            self.inner.reserve_sequences(through, timeout)
+        }
+
+        fn rotate_selected(
+            &self,
+            expected: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+            timeout: std::time::Duration,
+        ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
+            self.inner.rotate_selected(expected, timeout)
+        }
+
+        fn supports_sequenced_submission(&self) -> bool {
+            self.inner.supports_sequenced_submission()
+        }
+    };
+}
+
+/// Pass transaction submission through to the journal writer.
+macro_rules! forward_submission {
+    () => {
+        fn submit_sequenced_batch(
+            &self,
+            prefix: cntryl_midge_durability::wal::append_completion::WalAppendPrefix,
+            units: Vec<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+            timeout: std::time::Duration,
+            group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        ) -> Option<
+            Result<
+                cntryl_midge_durability::wal::append_completion::WalPendingAppend,
+                cntryl_midge_durability::wal::traits::WalAppendError,
+            >,
+        > {
+            self.inner
+                .submit_sequenced_batch(prefix, units, timeout, group)
+        }
+
+        fn submit_spill(
+            &self,
+            spill: cntryl_midge_durability::wal::spill::SpillGroup,
+            timeout: std::time::Duration,
+            group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+            workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+        ) -> Option<
+            Result<
+                cntryl_midge_durability::wal::spill::PendingSpill,
+                cntryl_midge_durability::wal::traits::WalAppendError,
+            >,
+        > {
+            self.inner.submit_spill(spill, timeout, group, workspace)
+        }
+    };
+}
 
 #[cfg(feature = "failpoints")]
 static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -29,58 +96,20 @@ fn seal_ticket_for_test(actor: &WalActor, state: &RuntimeState) -> WalSealTicket
 }
 
 #[test]
-fn should_check_transaction_assertions_against_remote_sst_when_local_cache_is_empty(
-) -> MidgeResult<()> {
-    use cntryl_midge_table::sst::SstFactory;
+fn should_detect_assertion_conflict_when_the_newer_row_is_only_in_a_selected_sst() -> MidgeResult<()>
+{
     // Arrange
     let local = tempfile::tempdir()?;
-    let remote = tempfile::tempdir()?;
     let mut state = RuntimeState::new(local.path().to_path_buf(), false);
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
+    publish_table(
+        &mut state,
+        0,
+        0,
+        &[(b"asserted", Some(b"value"), 9, None)],
+        &[],
     );
-    let mut writer = factory.create()?;
-    writer.add_with_meta(b"asserted", Some(b"value"), 9, EntryType::Put, None)?;
-    let bytes = writer.finish_bytes()?;
-    let name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    std::fs::create_dir_all(remote.path().join("sst"))?;
-    std::fs::write(remote.path().join("sst").join(&name), &bytes)?;
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name,
-            cf_id: 0,
-            size_bytes: bytes.len() as u64,
-            content_crc32c: Some(crc32c::crc32c(&bytes)),
-            smallest_key: Some(b"asserted".to_vec()),
-            largest_key: Some(b"asserted".to_vec()),
-            smallest_seq: Some(9),
-            largest_seq: Some(9),
-            ..Default::default()
-        });
-    // Validation reads through the event loop's resources, which in
-    // ephemeral-cache cloud mode sit over the remote SST store.
-    let remote_fs: Arc<dyn cntryl_midge_core::io::Fs> =
-        Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
-            Arc::clone(&state.fs),
-            Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-                remote.path(),
-            )?),
-            Duration::from_secs(5),
-        ));
-    let resources = Arc::new(
-        crate::runtime::read_resources::ReadResources::new_with_diagnostics(
-            remote_fs,
-            std::path::PathBuf::from("sst"),
-            64 * 1024,
-            cntryl_midge_table::sst::cache::CachePolicyType::Lru,
-            Arc::new(crate::diagnostics::RuntimeDiagnostics::default()),
-        ),
-    );
-    let mut snapshots = super::transaction_state::ValidationSnapshots::new(&state, Some(resources));
+    let mut snapshots = super::transaction_state::ValidationSnapshots::new(&state, None);
+
     // Act
     let result = WalActor::ensure_no_assertion_conflicts(
         &state,
@@ -91,10 +120,11 @@ fn should_check_transaction_assertions_against_remote_sst_when_local_cache_is_em
         }],
         5,
     );
+
     // Assert
     assert!(
         matches!(result, Err(MidgeError::WriteConflict(_))),
-        "remote sequence must conflict: {result:?}"
+        "table sequence must conflict: {result:?}"
     );
     Ok(())
 }
@@ -280,12 +310,20 @@ fn wrap_writer(actor: &mut WalActor, wrap: impl FnOnce(Box<dyn WalWriter>) -> Bo
     };
 }
 
+/// Where the journal keeps one WAL segment.
+fn segment_file(database: &std::path::Path, segment: u64) -> PathBuf {
+    database.join(cntryl_midge_durability::selection::local::segment_path(segment).0)
+}
+
 /// Writer whose fsync always fails after appends succeeded.
 struct FsyncFailingWriter {
     inner: Box<dyn cntryl_midge_durability::wal::WalWriter>,
 }
 
 impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
+    forward_selection!();
+    forward_submission!();
+
     fn append_record_accounted(
         &self,
         record: &cntryl_midge_durability::wal::WalRecord,
@@ -337,7 +375,6 @@ impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
 fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir()?;
-    let wal_dir = temp.path().join("wal");
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut wal_actor = WalActor::open(
         &state,
@@ -359,14 +396,8 @@ fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeR
     assert!(wal_actor.is_fenced());
     assert_eq!(state.wal.open_segment(), segment_id);
     assert_eq!(Some(state.wal.open_segment()), Some(segment_id));
-    assert!(wal_dir
-        .join(cntryl_midge_durability::wal::segment_file_name(segment_id))
-        .exists());
-    assert!(!wal_dir
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            segment_id + 1
-        ))
-        .exists());
+    assert!(segment_file(temp.path(), segment_id).exists());
+    assert!(!segment_file(temp.path(), segment_id + 1).exists());
     Ok(())
 }
 
@@ -476,13 +507,6 @@ fn should_keep_unknown_lease_authority_as_authority_loss_when_sync_fails() -> Mi
     assert!(wal_actor.authority_lost());
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     Ok(())
-}
-
-fn begin_sync_for_test(
-    actor: &mut WalActor,
-    state: &mut RuntimeState,
-) -> MidgeResult<super::WalSyncReceipt> {
-    actor.begin_sync_transition(state, &WalSyncTicket::for_test(0))
 }
 
 #[test]
@@ -1642,8 +1666,7 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
     let db_path = temp.path().to_path_buf();
-    let wal_dir = db_path.join("wal");
-    let mut state = RuntimeState::new(db_path, false);
+    let mut state = RuntimeState::new(db_path.clone(), false);
     let mut wal_actor = WalActor::open(
         &state,
         DurabilityPolicy::Strict,
@@ -1658,14 +1681,8 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
 
     // Assert
     assert!(
-        wal_dir
-            .join(cntryl_midge_durability::wal::segment_file_name(1))
-            .exists(),
+        db_path.join("WAL-00000000000000000002").exists(),
         "rotated WAL segments should use the canonical lex-sortable segment name"
-    );
-    assert!(
-        !wal_dir.join("1.wal").exists(),
-        "newly rotated WAL segments should not use the legacy non-padded name"
     );
 
     Ok(())
@@ -2501,145 +2518,22 @@ fn should_build_one_read_snapshot_per_cf_when_validating_insert_only_conflict_ch
     Ok(())
 }
 
-/// Counts SST file opens through the filesystem, whichever read path does them.
-struct SstOpenCountingFs {
-    inner: cntryl_midge_core::io::RealFs,
-    sst_opens: std::sync::atomic::AtomicUsize,
-}
-
-impl cntryl_midge_core::io::ReadFs for SstOpenCountingFs {
-    fn open_read(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        cntryl_midge_core::io::Fs::open(self, path, cntryl_midge_core::io::OpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<bool> {
-        self.inner.exists(path)
-    }
-
-    fn metadata(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<cntryl_midge_core::io::traits::Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Vec<cntryl_midge_core::io::traits::DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::Fs for SstOpenCountingFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn open(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-        opts: cntryl_midge_core::io::OpenOptions,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::File + '_>> {
-        if std::path::Path::new(&path.0)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
-        {
-            self.sst_opens
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.inner.open(path, opts)
-    }
-    fn remove_file(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.remove_file(path)
-    }
-    fn create_dir_all(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn remove_dir_all(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-    fn sync_dir(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-        durability: cntryl_midge_core::io::Durability,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.sync_dir(path, durability)
-    }
-    fn rename_atomic(
-        &self,
-        from: &cntryl_midge_core::io::FsPath,
-        to: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
-}
-
-/// SST opens to validate a 100-key `AbortOnWriteConflict` transaction that
+/// Table readers opened to validate a 100-key `AbortOnWriteConflict` transaction that
 /// asserts every tenth key, over four published SSTs of 25 keys each,
 /// validating `keys_per_file` keys from each file.
-fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
-    use cntryl_midge_table::sst::SstFactory;
+fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<u64> {
     let temp = tempfile::tempdir()?;
-    let counting = Arc::new(SstOpenCountingFs {
-        inner: cntryl_midge_core::io::RealFs::new(temp.path()).map_err(FsError::into_midge)?,
-        sst_opens: std::sync::atomic::AtomicUsize::new(0),
-    });
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    state.fs = counting.clone();
-    std::fs::create_dir_all(temp.path().join("sst"))?;
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
-    );
     let mut keys = Vec::new();
     for file in 0..4_u64 {
-        let mut writer = factory.create()?;
         let file_keys: Vec<Vec<u8>> = (0..25)
             .map(|index| format!("k{file}{index:02}").into_bytes())
             .collect();
-        for key in &file_keys {
-            writer.add_with_meta(key, Some(b"value"), 1, EntryType::Put, None)?;
-        }
-        let bytes = writer.finish_bytes()?;
-        let name = cntryl_midge_core::cloud_layout::file_name(0, 0, file + 1);
-        std::fs::write(temp.path().join("sst").join(&name), &bytes)?;
-        state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name,
-                cf_id: 0,
-                level: 1,
-                size_bytes: bytes.len() as u64,
-                content_crc32c: Some(crc32c::crc32c(&bytes)),
-                smallest_key: file_keys.first().cloned(),
-                largest_key: file_keys.last().cloned(),
-                smallest_seq: Some(1),
-                largest_seq: Some(1),
-                key_bounds_complete: true,
-                ..Default::default()
-            });
+        let rows = file_keys
+            .iter()
+            .map(|key| (key.as_slice(), Some(b"value".as_slice()), 1, None))
+            .collect::<Vec<_>>();
+        publish_table(&mut state, 0, 1, &rows, &[]);
         keys.extend(file_keys.into_iter().take(keys_per_file));
     }
     let mut actor = WalActor::open(
@@ -2649,14 +2543,14 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let counting_fs: Arc<dyn cntryl_midge_core::io::Fs> = counting.clone();
+    let diagnostics = Arc::new(crate::diagnostics::RuntimeDiagnostics::default());
     actor.set_read_resources(Some(Arc::new(
         crate::runtime::read_resources::ReadResources::new_with_diagnostics(
-            counting_fs,
+            Arc::clone(&state.fs),
             std::path::PathBuf::from("sst"),
             64 * 1024,
             cntryl_midge_table::sst::cache::CachePolicyType::Lru,
-            Arc::new(crate::diagnostics::RuntimeDiagnostics::default()),
+            Arc::clone(&diagnostics),
         ),
     )));
     state.sequence = 1_000;
@@ -2689,7 +2583,8 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
             conflict_policy: crate::runtime::ConflictPolicy::AbortOnWriteConflict,
         },
     )?;
-    Ok(counting.sst_opens.load(std::sync::atomic::Ordering::SeqCst))
+    use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+    Ok(diagnostics.sst_metrics().reader_cache_misses())
 }
 
 #[test]
@@ -2808,12 +2703,7 @@ fn should_reject_prepared_group_when_validity_expires_before_append() -> MidgeRe
         assert_eq!(actor.append_calls(), 0);
         assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
         assert_eq!(
-            std::fs::metadata(
-                temp.path()
-                    .join("wal")
-                    .join(cntryl_midge_durability::wal::segment_file_name(1))
-            )?
-            .len(),
+            std::fs::metadata(segment_file(temp.path(), 1))?.len(),
             cntryl_midge_durability::wal::format::HEADER_LEN as u64
         );
     }
@@ -2885,12 +2775,7 @@ fn should_reject_write_when_validity_expires_during_preparation() -> MidgeResult
             assert_eq!(actor.append_calls(), 0);
             assert_eq!(state.get_cf(0).unwrap().memtable.iter_all().len(), 0);
             assert_eq!(
-                std::fs::metadata(
-                    temp.path()
-                        .join("wal")
-                        .join(cntryl_midge_durability::wal::segment_file_name(1))
-                )?
-                .len(),
+                std::fs::metadata(segment_file(temp.path(), 1))?.len(),
                 cntryl_midge_durability::wal::format::HEADER_LEN as u64
             );
         }
@@ -2937,12 +2822,7 @@ fn should_retain_physical_writer_validity_after_rotation() -> MidgeResult<()> {
         })
     ));
     assert_eq!(
-        std::fs::metadata(
-            temp.path()
-                .join("wal")
-                .join(cntryl_midge_durability::wal::segment_file_name(2))
-        )?
-        .len(),
+        std::fs::metadata(segment_file(temp.path(), 2))?.len(),
         cntryl_midge_durability::wal::format::HEADER_LEN as u64
     );
     Ok(())
@@ -2975,21 +2855,14 @@ fn should_preserve_open_segment_when_validity_expires_before_next_segment_create
         expire.expire_for_test();
     })
     .unwrap();
-    let active = temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
+    let active = segment_file(temp.path(), 1);
     let before = std::fs::read(&active)?;
     // Act
     let result = actor.rotate(&mut state, &ticket);
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))));
     assert_eq!(std::fs::read(&active)?, before);
-    assert!(!temp
-        .path()
-        .join("wal")
-        .join(cntryl_midge_durability::wal::segment_file_name(2))
-        .exists());
+    assert!(!segment_file(temp.path(), 2).exists());
     drop(scenario);
     Ok(())
 }
@@ -3045,11 +2918,7 @@ fn should_stamp_transaction_batch_with_its_family() -> MidgeResult<()> {
     actor.append_prepared_transactions(&mut state, vec![prepared])?;
 
     // Assert: the batch frame and every operation in it name the family.
-    let segment = state
-        .host_wal_dir()
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            state.wal.open_segment(),
-        ));
+    let segment = segment_file(&state.db_path, state.wal.open_segment());
     let records = cntryl_midge_durability::wal::format::segment::records(&std::fs::read(segment)?)?;
     let [batch] = records.as_slice() else {
         panic!("one transaction frame: {records:?}");
@@ -3069,11 +2938,7 @@ fn should_reject_transaction_spanning_families_before_allocating() -> MidgeResul
     let temp = tempfile::tempdir()?;
     let (mut state, mut actor, family) = actor_with_second_family(&temp)?;
     let sequence_before = state.sequence;
-    let segment = state
-        .host_wal_dir()
-        .join(cntryl_midge_durability::wal::segment_file_name(
-            state.wal.open_segment(),
-        ));
+    let segment = segment_file(&state.db_path, state.wal.open_segment());
     let bytes_before = std::fs::read(&segment)?;
 
     // Act

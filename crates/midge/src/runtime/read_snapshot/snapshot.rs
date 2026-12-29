@@ -11,57 +11,6 @@ use cntryl_midge_table::sst::cache::CacheFill;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
 impl ReadSnapshot {
-    /// Create a read snapshot that opens SST readers directly, bypassing the
-    /// runtime reader and block caches. Production reads go through
-    /// [`Self::new_with_resources`] (#492).
-    #[cfg(test)]
-    pub fn new(
-        memtable: Arc<SkipListMemtable>,
-        immutable_memtables: Vec<Arc<SkipListMemtable>>,
-        sst_files: Vec<FileMeta>,
-        sst_fs: Arc<dyn Fs>,
-        sst_path_prefix: std::path::PathBuf,
-        memory_mode: bool,
-        read_time_millis: u64,
-    ) -> Self {
-        Self::new_with_resources(
-            memtable,
-            immutable_memtables,
-            sst_files,
-            sst_fs,
-            sst_path_prefix,
-            memory_mode,
-            read_time_millis,
-            None,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_resources(
-        memtable: Arc<SkipListMemtable>,
-        immutable_memtables: Vec<Arc<SkipListMemtable>>,
-        sst_files: Vec<FileMeta>,
-        sst_fs: Arc<dyn Fs>,
-        sst_path_prefix: std::path::PathBuf,
-        memory_mode: bool,
-        read_time_millis: u64,
-        read_resources: Option<Arc<ReadResources>>,
-    ) -> Self {
-        let cf_id = sst_files.first().map_or(0, |f| f.cf_id);
-        Self::new_with_view_resources(
-            cf_id,
-            memtable,
-            immutable_memtables,
-            Arc::new(SstReadView::new(cf_id, sst_files)),
-            sst_fs,
-            sst_path_prefix,
-            memory_mode,
-            read_time_millis,
-            read_resources,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_view_resources(
         cf_id: cntryl_midge_core::types::ColumnFamilyId,

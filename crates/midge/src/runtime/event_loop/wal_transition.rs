@@ -108,11 +108,10 @@ impl super::EventLoop {
 mod tests {
     use super::super::tests::create_test_state;
     use super::super::EventLoop;
-    #[cfg(feature = "failpoints")]
-    use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
+
     use crate::runtime::{ResponseRouter, RuntimeConfig};
     use cntryl_midge_core::common::MidgeError;
-    use cntryl_midge_core::io::{Fs, MockFs};
+
     use std::sync::Arc;
 
     fn create_local_event_loop() -> EventLoop {
@@ -122,7 +121,7 @@ mod tests {
             wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::Batched,
             ..RuntimeConfig::default()
         };
-        let mut event_loop = EventLoop::new(
+        let event_loop = EventLoop::new(
             state,
             false,
             router,

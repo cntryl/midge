@@ -17,8 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cntryl_midge_core::io::traits::Fs;
-#[cfg(test)]
-use cntryl_midge_core::io::traits::{FsError, FsPath};
 
 mod accounting;
 mod flush;
@@ -321,15 +319,6 @@ pub enum RuntimePersistence {
 }
 
 impl RuntimePersistence {
-    #[cfg(test)]
-    const fn from_memory_mode(memory_mode: bool) -> Self {
-        if memory_mode {
-            Self::Memory
-        } else {
-            Self::Durable
-        }
-    }
-
     const fn is_memory(self) -> bool {
         matches!(self, Self::Memory)
     }

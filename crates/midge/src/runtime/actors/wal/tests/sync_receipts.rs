@@ -1,15 +1,15 @@
 use super::*;
+use cntryl_midge_durability::wal::append_completion::WalAppendPrefix;
+use cntryl_midge_durability::wal::sequenced::SequencedWalUnit;
 
 struct AppendAfterSyncWriter {
     inner: Box<dyn WalWriter>,
-    next: WalRecord,
-    appended: std::sync::atomic::AtomicBool,
+    next: std::sync::Mutex<Option<(WalAppendPrefix, SequencedWalUnit)>>,
 }
 
 impl WalWriter for AppendAfterSyncWriter {
-    fn selected_prefix(&self) -> Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix> {
-        self.inner.selected_prefix()
-    }
+    forward_selection!();
+    forward_submission!();
     fn set_write_authority(
         &self,
         authority: Option<cntryl_midge_durability::wal::traits::WriteAuthority>,
@@ -30,13 +30,22 @@ impl WalWriter for AppendAfterSyncWriter {
     }
     fn sync_with_timeout(&self, timeout: Duration) -> MidgeResult<()> {
         self.inner.sync_with_timeout(timeout)?;
-        if !self
-            .appended
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            self.inner
-                .append_record_accounted(&self.next)
+        let next = self.next.lock().expect("later unit").take();
+        if let Some((prefix, unit)) = next {
+            let pending = self
+                .inner
+                .submit_sequenced_batch(prefix, vec![unit], timeout, None)
+                .expect("sequenced writer")
                 .map_err(|failure| failure.error)?;
+            let started = std::time::Instant::now();
+            let appended = loop {
+                if let Some(result) = pending.try_complete() {
+                    break result;
+                }
+                assert!(started.elapsed() < timeout, "later append did not finish");
+                std::thread::yield_now();
+            };
+            appended.map_err(|failure| failure.error)?;
         }
         Ok(())
     }
@@ -92,18 +101,19 @@ fn should_record_only_captured_sync_prefix_when_later_frame_arrives_before_recei
         b"later",
         DurabilityPolicy::Batched,
     )?;
-    let later_record = later
-        .wal_batch
-        .unit
-        .take()
-        .expect("sequenced later unit")
-        .encode_record()?;
+    let unit = later.wal_batch.unit.take().expect("sequenced later unit");
+    let prefix = WalAppendPrefix {
+        barrier_id: 99,
+        writer_epoch: 1,
+        segment_id: state.wal.open_segment(),
+        first_sequence: unit.begin_sequence,
+        last_sequence: unit.commit_sequence,
+    };
     let expected_floor = actor.writer().expect("writer").current_pos();
     wrap_writer(&mut actor, |inner| {
         Box::new(AppendAfterSyncWriter {
             inner,
-            next: later_record,
-            appended: std::sync::atomic::AtomicBool::new(false),
+            next: std::sync::Mutex::new(Some((prefix, unit))),
         })
     });
     let ticket = WalSyncTicket::for_test(7);
@@ -126,12 +136,7 @@ fn should_record_only_captured_sync_prefix_when_later_frame_arrives_before_recei
     drop(state);
     std::fs::OpenOptions::new()
         .write(true)
-        .open(
-            directory
-                .path()
-                .join("wal")
-                .join(cntryl_midge_durability::wal::segment_file_name(segment)),
-        )?
+        .open(segment_file(directory.path(), segment))?
         .set_len(expected_floor)?;
     let recovered = RuntimeState::try_new(directory.path(), false)?;
     let table = &recovered.get_cf(0).expect("default family").memtable;

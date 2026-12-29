@@ -116,17 +116,57 @@ struct UncertainAppendWriter {
     timeout: bool,
 }
 
-impl WalWriter for UncertainAppendWriter {
-    fn append_record_accounted(
-        &self,
-        _record: &WalRecord,
-    ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
+impl UncertainAppendWriter {
+    fn failure(&self) -> cntryl_midge_durability::wal::traits::WalAppendError {
         let error = if self.timeout {
             MidgeError::Timeout("append remains in flight".into())
         } else {
             MidgeError::NoSpace("partial append could not roll back".into())
         };
-        Err(cntryl_midge_durability::wal::traits::WalAppendError::unknown(error))
+        cntryl_midge_durability::wal::traits::WalAppendError::unknown(error)
+    }
+}
+
+impl WalWriter for UncertainAppendWriter {
+    fn supports_sequenced_submission(&self) -> bool {
+        true
+    }
+
+    fn submit_sequenced_batch(
+        &self,
+        _prefix: cntryl_midge_durability::wal::append_completion::WalAppendPrefix,
+        _units: Vec<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+        _timeout: std::time::Duration,
+        _group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+    ) -> Option<
+        Result<
+            cntryl_midge_durability::wal::append_completion::WalPendingAppend,
+            cntryl_midge_durability::wal::traits::WalAppendError,
+        >,
+    > {
+        Some(Err(self.failure()))
+    }
+
+    fn submit_spill(
+        &self,
+        _spill: cntryl_midge_durability::wal::spill::SpillGroup,
+        _timeout: std::time::Duration,
+        _group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        _workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+    ) -> Option<
+        Result<
+            cntryl_midge_durability::wal::spill::PendingSpill,
+            cntryl_midge_durability::wal::traits::WalAppendError,
+        >,
+    > {
+        Some(Err(self.failure()))
+    }
+
+    fn append_record_accounted(
+        &self,
+        _record: &WalRecord,
+    ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
+        Err(self.failure())
     }
 
     fn append_batch_accounted(
@@ -187,6 +227,46 @@ impl RefusingWriter {
 }
 
 impl WalWriter for RefusingWriter {
+    forward_selection!();
+
+    fn submit_sequenced_batch(
+        &self,
+        prefix: cntryl_midge_durability::wal::append_completion::WalAppendPrefix,
+        units: Vec<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+        timeout: std::time::Duration,
+        group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+    ) -> Option<
+        Result<
+            cntryl_midge_durability::wal::append_completion::WalPendingAppend,
+            cntryl_midge_durability::wal::traits::WalAppendError,
+        >,
+    > {
+        match self.admit() {
+            Ok(()) => self
+                .inner
+                .submit_sequenced_batch(prefix, units, timeout, group),
+            Err(refusal) => Some(Err(refusal)),
+        }
+    }
+
+    fn submit_spill(
+        &self,
+        spill: cntryl_midge_durability::wal::spill::SpillGroup,
+        timeout: std::time::Duration,
+        group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
+    ) -> Option<
+        Result<
+            cntryl_midge_durability::wal::spill::PendingSpill,
+            cntryl_midge_durability::wal::traits::WalAppendError,
+        >,
+    > {
+        match self.admit() {
+            Ok(()) => self.inner.submit_spill(spill, timeout, group, workspace),
+            Err(refusal) => Some(Err(refusal)),
+        }
+    }
+
     fn append_record_accounted(
         &self,
         record: &WalRecord,

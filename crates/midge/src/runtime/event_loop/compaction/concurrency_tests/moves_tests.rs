@@ -1,8 +1,5 @@
 //! Metadata-only promotion through real publication and restart.
 use super::*;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_table::sst::traits::{DynSstWriter, SstReaderExt};
-use std::path::Path;
 
 fn move_fixture() -> MidgeResult<(ConcurrentFixture, String)> {
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;

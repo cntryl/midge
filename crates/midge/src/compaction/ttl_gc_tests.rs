@@ -1,7 +1,8 @@
 use super::*;
+use crate::compaction::v6_test_factory::V6Factory;
 use cntryl_midge_core::io::{Fs, MockFs};
 use cntryl_midge_core::types::EntryType;
-use cntryl_midge_table::sst::{FsSstFactoryIo, SstFactory};
+use cntryl_midge_table::sst::SstFactory;
 use std::sync::Arc;
 
 #[test]
@@ -10,11 +11,12 @@ fn should_preserve_raw_expiration_when_compaction_precedes_clock_correction(
     for horizon in [None, Some(1), Some(2), Some(50)] {
         // Arrange
         let fs: Arc<dyn Fs> = Arc::new(MockFs::new());
-        let factory = FsSstFactoryIo::new(fs, 4096);
+        let factory = V6Factory::new(fs, 4096);
         let mut writer = factory.create()?;
-        writer.add_with_meta(b"key", Some(b"older"), 1, EntryType::Put, None)?;
-        writer.add_with_meta(b"key", Some(b"latest"), 2, EntryType::Put, Some(100))?;
         writer.add_with_meta(b"future", Some(b"keep"), 3, EntryType::Put, Some(200))?;
+
+        writer.add_with_meta(b"key", Some(b"latest"), 2, EntryType::Put, Some(100))?;
+        writer.add_with_meta(b"key", Some(b"older"), 1, EntryType::Put, None)?;
         writer.finish_to_path(Path::new("source.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(912);
         plan.add_test_source("source.sst");

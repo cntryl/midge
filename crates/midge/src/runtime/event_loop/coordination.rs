@@ -302,7 +302,6 @@ impl WriteStallWaiters {
 mod tests {
     use super::{ManifestPublicationGate, VerificationBarrier, WriteStallWaiters};
     use crate::runtime::RuntimeMsg;
-    use std::collections::BTreeMap;
 
     fn shutdown_message(request_id: u64) -> RuntimeMsg {
         RuntimeMsg::ShutdownWithResponse { request_id }
