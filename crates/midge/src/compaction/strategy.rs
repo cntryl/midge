@@ -448,7 +448,7 @@ impl Compactor {
                 .collect();
             return Ok(Some(CompactionPlan {
                 purpose: CompactionPurpose::Repair,
-                input_files: source_files.clone(),
+                input_files: combined_input_files(&source_files, &[]),
                 source_files,
                 target_files: Vec::new(),
                 source_level: u32::try_from(level).expect("level index fits in u32"),
@@ -1442,6 +1442,32 @@ mod tests {
 
         // Assert: no compaction triggered
         assert!(plan.is_none());
+    }
+
+    /// Selected table names are random, so key order says nothing about them.
+    #[test]
+    fn should_plan_an_exact_replacement_when_repair_names_are_not_in_key_order() {
+        // Arrange
+        let compactor = Compactor::new();
+        let mut files = vec![
+            make_file("z.sst", 0, 1, 10, Some(b"a".to_vec()), Some(b"y".to_vec())),
+            make_file("a.sst", 0, 1, 10, Some(b"b".to_vec()), Some(b"c".to_vec())),
+        ];
+        for file in &mut files {
+            file.key_bounds_complete = true;
+        }
+
+        // Act
+        let plan = compactor
+            .pick_repair_compaction(&files, 0)
+            .expect("repair plan")
+            .expect("overlap debt");
+
+        // Assert: the executor refuses any other input list.
+        assert_eq!(
+            plan.input_files,
+            combined_input_files(&plan.source_files, &plan.target_files)
+        );
     }
 
     #[test]
