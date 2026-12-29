@@ -2,6 +2,7 @@ use super::*;
 use crate::{MemoryBudget, SharedMemoryBudget};
 use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultId, FaultOp};
 use cntryl_midge_storage::object_store::{Failure, Fate, Operation, RequestId};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MIB: usize = 1024 * 1024;
 
@@ -117,6 +118,67 @@ fn should_expire_an_unadmitted_cloud_grant_when_selected_view_installation_fails
     // Assert: the failed view did not leave a live lease or alter the row.
     let read = reopened.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"selected")?.as_deref(), Some(b"value".as_slice()));
+    drop(read);
+    reopened.shutdown(TIMEOUT)
+}
+
+struct FixedLeaseClock(AtomicU64);
+
+impl crate::Clock for FixedLeaseClock {
+    fn now_millis(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn should_skip_selected_wal_reads_for_a_fresh_cache_while_the_grant_is_live() -> MidgeResult<()> {
+    // Arrange: commit a row that only the selected WAL contains.
+    let directory = tempfile::tempdir()?;
+    let mut cloud = CloudRestart::new();
+    let (start, ttl_secs, skew_secs) = (1_000, 120, 3);
+    let lease_boundary = start + (ttl_secs + skew_secs) * 1_000;
+    let clock = Arc::new(FixedLeaseClock(start.into()));
+    let options = |cloud: &CloudRestart| {
+        cloud
+            .options(directory.path())
+            .lease_clock_for_testing(clock.clone())
+            .lease_ttl(std::time::Duration::from_secs(ttl_secs))
+            .lease_clock_skew_tolerance(std::time::Duration::from_secs(skew_secs))
+            .build()
+    };
+    let incumbent = Engine::open(options(&cloud)?)?;
+    let mut write = incumbent.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"wal-only".to_vec(), b"acknowledged".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    cloud.private = CrashDevice::new();
+    clock.0.store(lease_boundary, Ordering::Relaxed);
+    let before = cloud.objects.image();
+    let first_request = cloud.objects.trace().len();
+    let wal_reads_since = |first_request| {
+        cloud.objects.trace()[first_request..]
+            .iter()
+            .filter(|(request, _)| {
+                request.operation == Operation::RangeRead && request.key.starts_with("wal/")
+            })
+            .count()
+    };
+
+    // Act: try at the inclusive lease boundary, then just after it.
+    let denied = Engine::open(options(&cloud)?);
+    assert!(matches!(denied, Err(MidgeError::LeaseHeld(_))));
+    assert_eq!(wal_reads_since(first_request), 0);
+    assert_eq!(cloud.objects.image().objects, before.objects);
+    let takeover_request = cloud.objects.trace().len();
+    clock.0.store(lease_boundary + 1, Ordering::Relaxed);
+    let mut reopened = Engine::open(options(&cloud)?)?;
+
+    // Assert: the eligible open verifies WAL and recovers the same row.
+    assert!(wal_reads_since(takeover_request) > 0);
+    let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(
+        read.get(b"wal-only")?.as_deref(),
+        Some(b"acknowledged".as_slice())
+    );
     drop(read);
     reopened.shutdown(TIMEOUT)
 }

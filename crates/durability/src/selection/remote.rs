@@ -536,6 +536,18 @@ impl ControlStore {
         window: Option<&WalReadWindow>,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         let (control, version, root, catalog) = self.read_catalog(purpose, deadline)?;
+        let snapshot = self.verify_replay(root, catalog, deadline, limits, window)?;
+        Ok((control, version, snapshot))
+    }
+
+    fn verify_replay(
+        &self,
+        root: Root,
+        catalog: Catalog,
+        deadline: &OperationDeadline,
+        limits: StreamingReplayLimits,
+        window: Option<&WalReadWindow>,
+    ) -> MidgeResult<Snapshot> {
         let io = self.io(deadline);
         // A pending flush can cover rows that would otherwise need replay.
         // Check those rows only after reconciling the selected intents.
@@ -555,7 +567,7 @@ impl ControlStore {
                 Ok(())
             },
         )?;
-        Ok((control, version, Snapshot { root, catalog, tip }))
+        Ok(Snapshot { root, catalog, tip })
     }
 
     // Probe selection metadata before touching a new private cache. WAL

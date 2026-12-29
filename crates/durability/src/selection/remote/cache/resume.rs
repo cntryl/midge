@@ -3,7 +3,7 @@
 //! Only that path can bridge an interrupted replacement of its old ROOT.
 use super::super::checkpoints::CacheRead;
 use super::super::{
-    BlockingCloud, CacheReplay, Control, Handoff, Purpose, ReplayBudget, Snapshot,
+    BlockingCloud, CacheReplay, Control, Handoff, ObjectMetadata, Purpose, ReplayBudget, Snapshot,
     StoragePrecondition,
 };
 use super::{
@@ -358,7 +358,7 @@ impl ControlStore {
         owner: Identity,
         source: CacheSource<'_>,
         old: &Control,
-        version: &cntryl_midge_storage::cloud::ObjectMetadata,
+        version: &ObjectMetadata,
         snapshot: &Snapshot,
     ) -> MidgeResult<()> {
         match source {
@@ -368,10 +368,38 @@ impl ControlStore {
             CacheSource::Fresh(None) => {}
             CacheSource::Existing(_, cache) => old.check_cache(cache, snapshot)?,
         }
+        self.check_lease_available(old)
+    }
+
+    fn check_lease_available(&self, old: &Control) -> MidgeResult<()> {
         if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
             return Err(MidgeError::LeaseHeld("control lease is still live".into()));
         }
         Ok(())
+    }
+
+    fn plan_cache_wal(
+        &self,
+        source: CacheSource<'_>,
+        read: CacheRead<'_>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
+        let CacheRead { limits, window, .. } = read;
+        if !matches!(source, CacheSource::Fresh(None)) {
+            return measure("wal_plan", || {
+                self.read_for_replay(Purpose::Shared, deadline, limits, window)
+            });
+        }
+        // An ordinary fresh cache has no private history or offer to prove.
+        // Check the verified catalog and live grant before reading any WAL.
+        self.while_selected(deadline, || {
+            let (control, version, root, catalog) = self.read_catalog(Purpose::Shared, deadline)?;
+            self.check_lease_available(&control)?;
+            let snapshot = measure("wal_plan", || {
+                self.verify_replay(root, catalog, deadline, limits, window)
+            })?;
+            Ok((control, version, snapshot))
+        })
     }
 
     fn open_cache<T>(
@@ -386,14 +414,8 @@ impl ControlStore {
         if owner == [0; 16] {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
-        let CacheRead {
-            memory,
-            limits,
-            window,
-        } = read;
-        let (old, version, mut snapshot) = measure("wal_plan", || {
-            self.read_for_replay(Purpose::Shared, deadline, limits, window)
-        })?;
+        let memory = read.memory;
+        let (old, version, mut snapshot) = self.plan_cache_wal(source, read, deadline)?;
         self.check_source(owner, source, &old, &version, &snapshot)?;
         let io = self.io(deadline);
         let (takeover, offer) = match source {
