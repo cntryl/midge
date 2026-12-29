@@ -1607,7 +1607,7 @@ impl CompactionCoordinator {
             Some(_) => {}
         }
         event_loop.actors.compaction_publish_actor.finish_task();
-        if completion.phase == CompactionPublishPhase::LocalCommitted {
+        if completion.phase == CompactionPublishPhase::SelectedCommitted {
             Self::finish_selected(event_loop, &pending, completion);
             return;
         }
@@ -1641,7 +1641,7 @@ impl CompactionCoordinator {
         }
 
         let result = match completion.phase {
-            CompactionPublishPhase::LocalCommitted => {
+            CompactionPublishPhase::SelectedCommitted => {
                 unreachable!("handled selected receipt above")
             }
             CompactionPublishPhase::OutputDurable => {

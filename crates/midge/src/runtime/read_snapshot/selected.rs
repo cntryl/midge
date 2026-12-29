@@ -6,6 +6,7 @@ use super::{
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{
+    remote::CloudSelection,
     table::{PinnedTable, VerifiedTable},
     Catalog, RecoveredWal,
 };
@@ -17,6 +18,65 @@ use cntryl_midge_table::sst::{
 use std::collections::HashMap;
 
 mod cache;
+
+/// A publication worker opens the changed family before returning to
+/// the event loop. Both cuts are retained until the view is installed.
+pub(crate) struct PreparedCloudView {
+    installed: Arc<CloudSelection>,
+    selected: Arc<CloudSelection>,
+    family: u32,
+    view: Arc<SstReadView>,
+}
+
+impl PreparedCloudView {
+    pub(crate) fn open(
+        installed: Arc<CloudSelection>,
+        selected: Arc<CloudSelection>,
+        family: u32,
+        fs: &Arc<dyn Fs>,
+        memory: &crate::runtime::memory::EngineMemory,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> MidgeResult<Self> {
+        let old = installed.catalog();
+        let next = selected.catalog();
+        if !old.families().eq(next.families()) {
+            return Err(MidgeError::Fenced(
+                "publication changed live families".into(),
+            ));
+        }
+        for (other, _) in old.families() {
+            if other != family && old.family_frontier(other)? != next.family_frontier(other)? {
+                return Err(MidgeError::Fenced(
+                    "publication changed another frontier".into(),
+                ));
+            }
+        }
+        let view = SelectedTables::open_cloud(fs, &selected, family, 0, memory, deadline)?;
+        Ok(Self {
+            installed,
+            selected,
+            family,
+            view,
+        })
+    }
+
+    pub(crate) fn selected(&self) -> &Arc<CloudSelection> {
+        &self.selected
+    }
+
+    pub(crate) fn family(&self) -> u32 {
+        self.family
+    }
+
+    pub(crate) fn into_view(self, current: &Arc<CloudSelection>) -> MidgeResult<Arc<SstReadView>> {
+        if !Arc::ptr_eq(&self.installed, current) {
+            return Err(MidgeError::WriteConflict(
+                "stale cloud publication receipt".into(),
+            ));
+        }
+        Ok(self.view)
+    }
+}
 
 pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,

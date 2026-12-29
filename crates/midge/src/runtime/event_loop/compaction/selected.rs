@@ -6,12 +6,11 @@ use super::{
     MidgeError, MidgeResult, OperationDeadline, PendingCompactionPublication,
 };
 use crate::runtime::{
-    actors::compaction::publication::LocalPublication,
+    actors::compaction::publication::{CloudPublication, LocalPublication, SelectedReceipt},
     event_loop::coordination::ManifestPublicationOwner,
 };
 use cntryl_midge_core::common::Severity;
-use cntryl_midge_durability::selection::local::LocalSelection;
-use std::sync::Arc;
+use cntryl_midge_durability::selection::remote::CloudCompaction;
 
 impl CompactionCoordinator {
     pub(super) fn submit_selected(
@@ -19,7 +18,7 @@ impl CompactionCoordinator {
         mut pending: PendingCompactionPublication,
         owner: &ManifestPublicationOwner,
     ) -> MidgeResult<()> {
-        pending.expected_phase = CompactionPublishPhase::LocalCommitted;
+        pending.expected_phase = CompactionPublishPhase::SelectedCommitted;
         pending.token.attempt = 1;
         let publication = &mut event_loop.publication;
         if let Err(error) = publication.compaction_publication.install(
@@ -38,7 +37,13 @@ impl CompactionCoordinator {
             .get()
             .ok_or_else(|| MidgeError::Fenced("lost selected compaction owner".into()))?;
         let token = &pending.token;
-        let installed = event_loop.state.local_selection()?;
+        let state = &event_loop.state;
+        let owner = state.wal.cloud_owner();
+        let database = if owner.is_some() {
+            state.cloud_selection()?.root().database
+        } else {
+            state.local_selection()?.root().database
+        };
         let outputs = pending
             .outputs
             .iter()
@@ -49,7 +54,7 @@ impl CompactionCoordinator {
                     .ok_or_else(|| MidgeError::Fenced("missing V6 compaction proof".into()))?;
                 let id = table.id();
                 if output.proof.is_some()
-                    || id.database != installed.root().database
+                    || id.database != database
                     || id.family != token.cf_id
                     || id.name() != output.metadata.name
                     || table.length() != output.metadata.size_bytes
@@ -65,16 +70,35 @@ impl CompactionCoordinator {
                 .manual_deadline
                 .map_or(timeout, |limit| timeout.min(limit.remaining())),
         );
-        event_loop
-            .actors
-            .compaction_publish_actor
-            .submit_local(LocalPublication {
+        let worker = &mut event_loop.actors.compaction_publish_actor;
+        if let Some(owner) = owner {
+            let memory = state
+                .memory
+                .clone()
+                .ok_or_else(|| MidgeError::Fenced("missing cloud compaction budget".into()))?;
+            worker.submit_cloud(CloudPublication {
                 token: token.clone(),
-                installed: installed.clone(),
-                catalog: event_loop.state.wal.local_catalog()?.clone(),
+                handle: owner.compaction_handle(),
+                task: CloudCompaction {
+                    installed: state.cloud_selection()?.clone(),
+                    fs: state.fs.clone(),
+                    family: token.cf_id,
+                    inputs: token.input_ssts.clone(),
+                    level: token.target_level,
+                    outputs,
+                },
+                memory,
+                deadline,
+            })
+        } else {
+            worker.submit_local(LocalPublication {
+                token: token.clone(),
+                installed: state.local_selection()?.clone(),
+                catalog: state.wal.local_catalog()?.clone(),
                 outputs,
                 deadline,
             })
+        }
     }
 
     pub(super) fn finish_selected(
@@ -83,9 +107,9 @@ impl CompactionCoordinator {
         completion: CompactionPublishCompletion,
     ) {
         let result = completion.result.and_then(|()| {
-            Self::install_selected(event_loop, pending, completion.local).map_err(|error| {
+            Self::install_selected(event_loop, pending, completion.selected).map_err(|error| {
                 MidgeError::OutcomeUnknown(format!(
-                    "local compaction committed but its read view could not be installed: {error}"
+                    "compaction committed but its read view could not be installed: {error}"
                 ))
             })
         });
@@ -111,25 +135,42 @@ impl CompactionCoordinator {
     fn install_selected(
         event_loop: &mut EventLoop,
         pending: &PendingCompactionPublication,
-        receipt: Option<Arc<LocalSelection>>,
+        receipt: Option<SelectedReceipt>,
     ) -> MidgeResult<()> {
         event_loop.check_lease_health()?;
         event_loop.state.ensure_metadata_current()?;
         let selected =
             receipt.ok_or_else(|| MidgeError::Fenced("missing compaction receipt".into()))?;
         let token = &pending.token;
-        let catalog = selected.catalog();
+        let (epoch, catalog) = match &selected {
+            SelectedReceipt::Local(cut) => (cut.root().epoch, cut.catalog()),
+            SelectedReceipt::Cloud(view) if view.family() == token.cf_id => {
+                (view.selected().root().epoch, view.selected().catalog())
+            }
+            SelectedReceipt::Cloud(_) => {
+                return Err(MidgeError::Fenced("foreign compaction view".into()))
+            }
+        };
         if token.writer_epoch != event_loop.authority.fencing.writer_epoch
-            || selected.root().epoch != token.writer_epoch
+            || epoch != token.writer_epoch
             || pending.outputs.iter().any(|output| {
                 !catalog.tables().any(|(level, table)| {
-                    level == token.target_level && Some(table) == output.local.as_ref()
+                    level == token.target_level
+                        && output.local.as_ref().is_some_and(|proof| match &selected {
+                            SelectedReceipt::Local(_) => proof == table,
+                            SelectedReceipt::Cloud(_) => proof.same_content(table),
+                        })
                 })
             })
         {
             return Err(MidgeError::Fenced("unexpected compaction receipt".into()));
         }
-        let budget = event_loop.state.local_view_budget()?;
-        event_loop.state.install_local_views(selected, &budget)
+        match selected {
+            SelectedReceipt::Local(cut) => {
+                let budget = event_loop.state.local_view_budget()?;
+                event_loop.state.install_local_views(cut, &budget)
+            }
+            SelectedReceipt::Cloud(view) => event_loop.state.install_cloud_view(view),
+        }
     }
 }

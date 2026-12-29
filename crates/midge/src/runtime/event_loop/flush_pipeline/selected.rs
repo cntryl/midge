@@ -144,7 +144,7 @@ impl EventLoop {
                 let budget = self.state.local_view_budget()?;
                 self.state.install_local_views(cut, &budget)?;
             }
-            FlushSelection::Cloud(receipt) => self.state.install_cloud_flush(receipt)?,
+            FlushSelection::Cloud(receipt) => self.state.install_cloud_view(receipt.view)?,
         }
         self.settle_installed_flush(identity, &output.name(), bytes, None, false);
         Ok(output)

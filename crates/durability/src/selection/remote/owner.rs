@@ -14,8 +14,11 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod compaction;
 mod family;
 mod flush;
+mod tables;
+pub use compaction::{CloudCompaction, CloudCompactionHandle};
 pub use family::{FamilyChange, FamilyEdit};
 pub use flush::{CloudFlush, CloudFlushHandle};
 
@@ -30,6 +33,10 @@ enum Command {
     Seal(Sender<MidgeResult<PrivateSeal>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     Flush(Box<flush::Staged>, Sender<MidgeResult<flush::Receipt>>),
+    Compact(
+        Box<compaction::Staged>,
+        Sender<MidgeResult<Arc<CloudSelection>>>,
+    ),
     Reserve {
         sequence: u64,
         segment: u64,
@@ -240,6 +247,11 @@ impl Coordinator {
                 }
                 Command::Flush(staged, reply) => {
                     let result = self.writer.publish_flush(*staged, deadline);
+                    let _ = reply.send(result);
+                }
+                Command::Compact(staged, reply) => {
+                    let result = self.writer.publish_compaction(&staged, deadline);
+                    drop(staged);
                     let _ = reply.send(result);
                 }
                 Command::Reserve {

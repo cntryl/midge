@@ -5,9 +5,12 @@ use super::{
     invalid, Catalog, Fs, FsError, FsPath, Identity, Journal, LocalSelection, MidgeError,
     MidgeResult,
 };
-use crate::selection::table::{FrozenFlush, TableId, VerifiedTable};
+use crate::selection::{
+    remote::CloudSelection,
+    table::{FrozenFlush, TableId, VerifiedTable},
+};
 use cntryl_midge_core::codec::CompressionPolicy;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, OperationDeadline};
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
 use cntryl_midge_table::sst::v6::Reader;
@@ -16,9 +19,14 @@ use std::sync::Arc;
 
 mod output;
 
+enum Inputs<'a> {
+    Local(&'a Catalog),
+    Cloud(&'a CloudSelection, OperationDeadline),
+}
+
 pub struct TableFactory<'a> {
     fs: Arc<dyn Fs>,
-    catalog: &'a Catalog,
+    inputs: Inputs<'a>,
     database: Identity,
     family: u32,
     page_bytes: usize,
@@ -68,6 +76,37 @@ impl<'a> TableFactory<'a> {
         )
     }
 
+    /// Compute against a verified shared cut. Only the output candidates
+    /// and non-authoritative repair scratch use the staging filesystem.
+    ///
+    /// # Errors
+    /// Rejects a foreign writer, unsettled catalog or retired family.
+    pub fn from_cloud_selection(
+        selected: &'a CloudSelection,
+        staging: Arc<dyn Fs>,
+        family: u32,
+        page_bytes: usize,
+        compression: CompressionPolicy,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<Self> {
+        if selected.writer_epoch() != selected.root().epoch || selected.has_pending_intents() {
+            return Err(MidgeError::Fenced(
+                "unsettled cloud compaction selection".into(),
+            ));
+        }
+        if !selected.catalog().is_live(family) {
+            return Err(invalid("inactive compaction family"));
+        }
+        Ok(Self {
+            fs: staging,
+            inputs: Inputs::Cloud(selected, deadline),
+            database: selected.root().database,
+            family,
+            page_bytes,
+            compression,
+        })
+    }
+
     pub(in crate::selection) fn bind(
         fs: Arc<dyn Fs>,
         catalog: &'a Catalog,
@@ -81,7 +120,7 @@ impl<'a> TableFactory<'a> {
         }
         Ok(Self {
             fs,
-            catalog,
+            inputs: Inputs::Local(catalog),
             database,
             family,
             page_bytes,
@@ -149,15 +188,18 @@ impl<'a> TableFactory<'a> {
 
     fn open_selected(&self, path: &Path, budget: ResourceBudget) -> MidgeResult<Reader<'static>> {
         let id = self.identity(path)?;
-        let selected = self
-            .catalog
-            .tables()
-            .find_map(|(_, table)| (table.id() == id).then_some(table))
-            .ok_or_else(|| invalid("unselected compaction input"))?;
         let memory = budget.into();
-        selected
-            .pin_local(self.fs.as_ref(), &memory)?
-            .reader(memory)
+        let pin = match self.inputs {
+            Inputs::Local(catalog) => catalog
+                .tables()
+                .find_map(|(_, table)| (table.id() == id).then_some(table))
+                .ok_or_else(|| invalid("unselected compaction input"))?
+                .pin_local(self.fs.as_ref(), &memory)?,
+            Inputs::Cloud(selected, deadline) => {
+                selected.pin_compaction(id, self.fs.clone(), deadline, &memory)?
+            }
+        };
+        pin.reader(memory)
     }
 }
 

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::selection::table::{PinnedTable, TableId};
 use cntryl_midge_core::{common::resource_budget::ResourceReservation, io::Fs};
+use cntryl_midge_table::sst::read_memory::ReadMemory;
 
 pub struct CloudSelection {
     pub(super) cloud: Arc<CloudStorage>,
@@ -103,5 +104,24 @@ impl CloudSelection {
             .live_table(id)?
             .remote_view(local, self.cloud.clone(), deadline)?
             .into_pin()
+    }
+
+    /// Unlike a snapshot, a manual compaction shares one deadline across the
+    /// initial generation check and all subsequent conditional range reads.
+    pub(in crate::selection) fn pin_compaction(
+        &self,
+        id: TableId,
+        staging: Arc<dyn Fs>,
+        deadline: OperationDeadline,
+        memory: &ReadMemory,
+    ) -> MidgeResult<PinnedTable> {
+        let table = self.catalog.live_table(id)?;
+        let bytes = table
+            .remote_pin_bytes()
+            .saturating_add(size_of::<ResourceReservation>() + 2 * size_of::<usize>());
+        let charge = memory.reserve(bytes, "cloud compaction input")?;
+        table
+            .remote_view(staging, self.cloud.clone(), &deadline)?
+            .into_compaction_pin(deadline, charge)
     }
 }

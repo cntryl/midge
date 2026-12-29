@@ -5,7 +5,8 @@ use super::{
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
-    actors::flush::CloudFlushReceipt, read_snapshot::SelectedTables, sst_read_view::SstReadView,
+    read_snapshot::{PreparedCloudView, SelectedTables},
+    sst_read_view::SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::OperationDeadline;
@@ -243,12 +244,12 @@ impl RuntimeState {
         Ok(())
     }
 
-    /// The worker verified the single L0 addition and every unchanged family
+    /// The worker verified the replacement and every unchanged family
     /// against the exact installed cut. Later WAL acks need no view refresh.
-    pub(crate) fn install_cloud_flush(&mut self, receipt: CloudFlushReceipt) -> MidgeResult<()> {
+    pub(crate) fn install_cloud_view(&mut self, receipt: PreparedCloudView) -> MidgeResult<()> {
         self.check_cloud_edit(receipt.selected())?;
         let selection = Arc::clone(receipt.selected());
-        let flushed = receipt.table_id().family;
+        let changed = receipt.family();
         let view = receipt.into_view(self.cloud_selection()?)?;
         let budget = self.local_view_budget()?;
         self.install_views(
@@ -256,7 +257,7 @@ impl RuntimeState {
             &budget,
             None,
             move |state, family| {
-                if family == flushed {
+                if family == changed {
                     return Ok(Arc::clone(&view));
                 }
                 state

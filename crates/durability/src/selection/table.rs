@@ -3,7 +3,7 @@
 //! used for queries, so a path replacement cannot race the check.
 
 use super::{invalid, wire, Fingerprint, Identity};
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::{
     open_persistent_handle, Fs, FsError, FsPath, FsResult, OpenOptions, ReadFile, ReadFs,
@@ -39,12 +39,15 @@ pub struct VerifiedTable {
     remote: Option<remote::Version>,
 }
 
-/// An immutable local file pinned by a verified selection. Reader eviction
-/// may release the tail and pages without losing the exact file we hashed.
+/// An immutable file pinned by a verified selection. Reader eviction may
+/// release pages without losing the verified handle or remote generation.
 #[derive(Clone)]
 pub struct PinnedTable {
     file: Arc<dyn ReadFile>,
     id: TableId,
+    // Snapshot indexes charge their own pins. A compaction instead keeps
+    // the charge on its handle until both streaming cursors are gone.
+    _compaction: Option<Arc<ResourceReservation>>,
 }
 
 impl ReadFile for PinnedTable {
@@ -239,6 +242,7 @@ impl VerifiedTable {
         Ok(PinnedTable {
             file: Arc::from(file),
             id: self.id,
+            _compaction: None,
         })
     }
 

@@ -69,7 +69,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
     CompactionCoordinator::handle_publication_completion(
         &mut event_loop,
         CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token: stale,
             phase: CompactionPublishPhase::OutputDurable,
             result: Err(MidgeError::Internal("earlier job failed".into())),
@@ -78,7 +78,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
     CompactionCoordinator::handle_publication_completion(
         &mut event_loop,
         CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token: token.clone(),
             phase: CompactionPublishPhase::ManifestPublished,
             result: Ok(()),
@@ -961,7 +961,7 @@ fn should_retain_compaction_intent_when_validity_expires_before_gc() -> MidgeRes
             .publication_gate
             .try_acquire(owner.clone()));
         let completion = CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token: pending.token.clone(),
             phase: CompactionPublishPhase::ManifestPublished,
             result: Ok(()),

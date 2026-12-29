@@ -3,9 +3,7 @@
 use super::{
     run_selected, Arc, AtomicBool, FlushIdentity, FlushWorkerResult, MidgeError, MidgeResult,
 };
-use crate::runtime::{
-    memory::EngineMemory, read_snapshot::SelectedTables, sst_read_view::SstReadView,
-};
+use crate::runtime::{memory::EngineMemory, read_snapshot::PreparedCloudView};
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, OperationDeadline};
 use cntryl_midge_durability::selection::{
     remote::{CloudFlush, CloudFlushHandle, CloudSelection},
@@ -30,28 +28,17 @@ pub(crate) struct CloudFlushCompletion {
 /// Keep both verified cuts and the pinned family together until installation.
 /// The view cannot be paired with another publication or another provider.
 pub(crate) struct CloudFlushReceipt {
-    installed: Arc<CloudSelection>,
-    selected: Arc<CloudSelection>,
     table: TableId,
-    view: Arc<SstReadView>,
+    pub(crate) view: PreparedCloudView,
 }
 
 impl CloudFlushReceipt {
     pub(crate) fn selected(&self) -> &Arc<CloudSelection> {
-        &self.selected
+        self.view.selected()
     }
 
     pub(crate) fn table_id(&self) -> TableId {
         self.table
-    }
-
-    pub(crate) fn into_view(self, current: &Arc<CloudSelection>) -> MidgeResult<Arc<SstReadView>> {
-        if !Arc::ptr_eq(&self.installed, current) {
-            return Err(MidgeError::WriteConflict(
-                "stale cloud flush receipt".into(),
-            ));
-        }
-        Ok(self.view)
     }
 }
 
@@ -88,19 +75,21 @@ impl CloudFlushTask {
         // frozen and force reconciliation, never a second publication.
         let view = check_flush_delta(&installed, &selected, table, self.identity)
             .and_then(|()| {
-                SelectedTables::open_cloud(&fs, &selected, table.family, 0, &self.memory, deadline)
+                PreparedCloudView::open(
+                    installed,
+                    selected,
+                    table.family,
+                    &fs,
+                    &self.memory,
+                    deadline,
+                )
             })
             .map_err(|error| {
                 MidgeError::OutcomeUnknown(format!(
                     "published cloud flush cannot be installed ({error})"
                 ))
             })?;
-        Ok(CloudFlushReceipt {
-            installed,
-            selected,
-            table,
-            view,
-        })
+        Ok(CloudFlushReceipt { table, view })
     }
 }
 
@@ -120,7 +109,6 @@ fn check_flush_delta(
         || selected.has_pending_intents()
         || old.family_frontier(table.family)? >= identity.sequence
         || new.family_frontier(table.family)? != identity.sequence
-        || !old.families().eq(new.families())
         || !new
             .tables()
             .any(|(level, file)| level == 0 && file.id() == table)
@@ -129,13 +117,6 @@ fn check_flush_delta(
             .eq(new.tables().filter(|(_, file)| file.id() != table))
     {
         return Err(MidgeError::Fenced("unexpected cloud flush catalog".into()));
-    }
-    for (family, _) in old.families() {
-        if family != table.family && old.family_frontier(family)? != new.family_frontier(family)? {
-            return Err(MidgeError::Fenced(
-                "cloud flush changed another family".into(),
-            ));
-        }
     }
     Ok(())
 }

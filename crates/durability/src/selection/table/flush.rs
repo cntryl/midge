@@ -168,11 +168,9 @@ impl FrozenFlush<'_> {
         if !std::ptr::eq(self.source.get(), source.as_ref()) {
             return Err(invalid("wrong frozen cloud flush source"));
         }
-        self.table
-            .upload(local.as_ref(), &cloud, deadline, &self.budget)?;
         let table = self
             .table
-            .bind_remote(local, cloud, deadline, &self.budget.clone().into())?;
+            .upload_and_bind(local, cloud, deadline, &self.budget)?;
         Ok(FrozenFlush {
             table,
             through: self.through,

@@ -81,7 +81,9 @@ fn should_refuse_a_stale_replacement_when_another_compaction_retires_the_inputs(
     let stale = candidate(&catalog, &budget)?;
     let first = candidate(&catalog, &budget)?;
     let winner = first.outputs[0].clone();
-    let selected = first.run().local.unwrap();
+    let Some(SelectedReceipt::Local(selected)) = first.run().selected else {
+        panic!("missing local compaction receipt");
+    };
     assert_eq!(selected.root().epoch, stale.installed.root().epoch);
 
     // Act
@@ -89,7 +91,7 @@ fn should_refuse_a_stale_replacement_when_another_compaction_retires_the_inputs(
 
     // Assert
     assert!(matches!(result.result, Err(MidgeError::WriteConflict(_))));
-    assert!(result.local.is_none());
+    assert!(result.selected.is_none());
     let after = catalog.selected(TIMEOUT)?;
     assert_eq!(after.root(), selected.root());
     assert!(after.catalog().tables().eq([(1, &winner)]));
@@ -114,7 +116,7 @@ fn should_refuse_publication_when_the_verified_table_is_missing_or_belongs_to_an
     // Assert
     for completion in completions {
         assert!(matches!(completion.result, Err(MidgeError::Fenced(_))));
-        assert!(completion.local.is_none());
+        assert!(completion.selected.is_none());
     }
     assert_eq!(catalog.selected(TIMEOUT)?.root(), &before);
     Ok(())
@@ -138,7 +140,9 @@ fn should_keep_wal_progress_when_the_catalog_is_unchanged_during_compaction() ->
     // Assert
     completion.result?;
     assert_eq!(writer.selected_prefix(), Some(rotated));
-    let selected = completion.local.unwrap();
+    let Some(SelectedReceipt::Local(selected)) = completion.selected else {
+        panic!("missing local compaction receipt");
+    };
     assert_eq!(selected.catalog().family_frontier(0)?, 3);
     assert!(selected.catalog().tables().eq([(1, &proof)]));
     Ok(())
@@ -184,7 +188,7 @@ fn should_finish_the_prepared_replacement_on_reopen_when_the_commit_rename_fails
         completion.result,
         Err(MidgeError::OutcomeUnknown(_))
     ));
-    assert!(completion.local.is_none());
+    assert!(completion.selected.is_none());
     assert!(selected.catalog().tables().eq([(1, &proof)]));
     assert!(selected.catalog().retired(input));
     assert_eq!(recovered.memtables.len(), 0);

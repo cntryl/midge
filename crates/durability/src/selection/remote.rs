@@ -25,7 +25,10 @@ use super::cache_authority::CacheCut;
 use super::history::cloud as history;
 use super::wal::Link;
 pub use handoff::Handoff;
-pub use owner::{CacheOwner, CloudFlush, CloudFlushHandle, FamilyChange, FamilyEdit, PrivateSeal};
+pub use owner::{
+    CacheOwner, CloudCompaction, CloudCompactionHandle, CloudFlush, CloudFlushHandle, FamilyChange,
+    FamilyEdit, PrivateSeal,
+};
 pub use reads::CloudSelection;
 #[cfg(test)]
 pub(super) use uploads::CachePublication;

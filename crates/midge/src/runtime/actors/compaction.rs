@@ -37,7 +37,6 @@ mod publication_budget_tests;
 #[path = "compaction/publication_error_tests.rs"]
 mod publication_error_tests;
 
-#[path = "compaction/publication.rs"]
 pub(crate) mod publication;
 
 mod concurrent;
@@ -95,6 +94,7 @@ pub(crate) struct CompactionOutputAdmission<'a> {
 
 #[derive(Clone, Copy)]
 struct CompactionOutputWork<'a> {
+    /// Local V6 output staging, with inputs from the selected local or cloud catalog.
     local: Option<&'a local::Compute>,
     prepared: &'a PreparedCompactionOutputs,
     manual_deadline: Option<OperationDeadline>,
@@ -1439,7 +1439,7 @@ impl CompactionJobActor {
         check_manual_deadline(work.manual_deadline, "before compute")?;
         let selected = work
             .local
-            .map(|input| input.factory(plan.cf_id))
+            .map(|input| input.factory(plan.cf_id, work.manual_deadline))
             .transpose()?;
         let factory = selected
             .as_ref()

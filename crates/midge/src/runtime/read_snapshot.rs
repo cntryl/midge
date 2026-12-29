@@ -81,7 +81,7 @@ mod selected_tests;
 mod snapshot;
 
 pub(crate) use scan::SnapshotScan;
-pub(crate) use selected::SelectedTables;
+pub(crate) use selected::{PreparedCloudView, SelectedTables};
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

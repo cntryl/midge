@@ -131,7 +131,7 @@ fn should_ignore_an_old_output_receipt_when_the_same_phase_has_been_resubmitted(
         let phase = CompactionPublishPhase::OutputDurable;
         let original = receive_live_success(&mut fixture, phase, started);
         let duplicate = CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token: original.token.clone(),
             phase,
             result: Ok(()),
@@ -206,7 +206,7 @@ fn delayed_success_case_inner(phase: CompactionPublishPhase) -> MidgeResult<Queu
     let completion = receive_live_success(&mut fixture, phase, started);
     let duplicate =
         (phase == CompactionPublishPhase::IntentCleared).then(|| CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token: completion.token.clone(),
             phase: completion.phase,
             result: Ok(()),
@@ -329,7 +329,7 @@ fn final_clear_timeout_case(
     };
     // Explicit transport replay preserves the actual observed error variant.
     let replay = CompactionPublishCompletion {
-        local: None,
+        selected: None,
         token: completion.token.clone(),
         phase: completion.phase,
         result: completion

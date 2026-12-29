@@ -1,7 +1,9 @@
 //! Remote binding requires a provider generation that can be pinned on every
 //! range. An opaque `ETag` alone supplies no immutable content proof.
 use super::{fingerprint, invalid, MidgeResult, ReadMemory, Reader, TableId, VerifiedTable};
-use cntryl_midge_core::common::{OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT};
+use cntryl_midge_core::common::{
+    resource_budget::ResourceReservation, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT,
+};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
@@ -53,6 +55,22 @@ impl RemoteView {
     // The owned handle keeps the provider's immutable generation and uses a
     // conditional range for every miss, including after reader eviction.
     pub(in crate::selection) fn into_pin(self) -> MidgeResult<super::PinnedTable> {
+        self.into_pin_with(None)
+    }
+
+    pub(in crate::selection) fn into_compaction_pin(
+        mut self,
+        deadline: OperationDeadline,
+        charge: ResourceReservation,
+    ) -> MidgeResult<super::PinnedTable> {
+        self.fs = self.fs.with_deadline(deadline);
+        self.into_pin_with(Some(Arc::new(charge)))
+    }
+
+    fn into_pin_with(
+        self,
+        charge: Option<Arc<ResourceReservation>>,
+    ) -> MidgeResult<super::PinnedTable> {
         let file: Box<dyn super::ReadFile> = super::open_persistent_handle(
             &self.fs,
             &super::FsPath::new(self.id.name()),
@@ -62,6 +80,7 @@ impl RemoteView {
         Ok(super::PinnedTable {
             file: Arc::from(file),
             id: self.id,
+            _compaction: charge,
         })
     }
 
@@ -84,7 +103,28 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
-    pub(super) fn upload(
+    /// Compare the checked V6 identity and bytes across local and remote
+    /// bindings. This does not establish a provider generation.
+    #[must_use]
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.length == other.length
+            && self.digest == other.digest
+            && self.max_sequence == other.max_sequence
+    }
+
+    pub(in crate::selection) fn upload_and_bind(
+        self,
+        local: Arc<dyn Fs>,
+        cloud: Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &super::ResourceBudget,
+    ) -> MidgeResult<Self> {
+        self.upload(local.as_ref(), &cloud, deadline, memory)?;
+        self.bind_remote(local, cloud, deadline, &memory.clone().into())
+    }
+
+    fn upload(
         &self,
         local: &dyn Fs,
         cloud: &CloudStorage,
@@ -96,6 +136,9 @@ impl VerifiedTable {
         // receipt readback all count. A late callback retains its charge.
         let charge = memory.reserve(length.saturating_mul(3), "cloud V6 upload")?;
         let file = self.id.file(local)?;
+        if file.len().map_err(super::FsError::into_midge)? != self.length {
+            return Err(invalid("V6 length changed before upload"));
+        }
         let bytes = file
             .read_at(0, self.length)
             .map_err(super::FsError::into_midge)?;

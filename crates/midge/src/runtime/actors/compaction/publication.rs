@@ -5,8 +5,12 @@
 //! after each durable publication boundary.
 
 pub(crate) use super::local::LocalPublication;
+mod cloud;
 use super::PreparedCompactionOutput;
+use crate::runtime::read_snapshot::PreparedCloudView;
+pub(crate) use cloud::CloudPublication;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_durability::selection::local::LocalSelection;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -34,7 +38,7 @@ pub(crate) struct CompactionPublicationToken {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPublishPhase {
     /// FORMAT 11 atomically selects replacement tables and settles its intent.
-    LocalCommitted,
+    SelectedCommitted,
     /// The `OutputDurable` intent is local; prove outputs and mirror that intent.
     OutputDurable,
     /// The manifest batch is local; mirror its new control state.
@@ -74,12 +78,36 @@ pub(crate) struct CompactionPublishCompletion {
     pub token: CompactionPublicationToken,
     pub phase: CompactionPublishPhase,
     pub result: MidgeResult<()>,
-    pub local: Option<Arc<cntryl_midge_durability::selection::local::LocalSelection>>,
+    pub selected: Option<SelectedReceipt>,
+}
+
+pub(crate) enum SelectedReceipt {
+    Local(Arc<LocalSelection>),
+    Cloud(PreparedCloudView),
+}
+
+impl CompactionPublishCompletion {
+    pub(super) fn selected(
+        token: CompactionPublicationToken,
+        result: MidgeResult<SelectedReceipt>,
+    ) -> Self {
+        let (selected, result) = match result {
+            Ok(receipt) => (Some(receipt), Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        Self {
+            token,
+            phase: CompactionPublishPhase::SelectedCommitted,
+            result,
+            selected,
+        }
+    }
 }
 
 enum Publication {
     Legacy(Box<CompactionPublishTask>),
     Local(Box<LocalPublication>),
+    Cloud(Box<CloudPublication>),
 }
 
 enum CompactionPublishWorkerTask {
@@ -145,6 +173,10 @@ impl CompactionPublishActor {
 
     pub(crate) fn submit_local(&mut self, task: LocalPublication) -> MidgeResult<()> {
         self.enqueue(Publication::Local(Box::new(task)))
+    }
+
+    pub(crate) fn submit_cloud(&mut self, task: CloudPublication) -> MidgeResult<()> {
+        self.enqueue(Publication::Cloud(Box::new(task)))
     }
 
     fn enqueue(&mut self, task: Publication) -> MidgeResult<()> {
@@ -221,6 +253,10 @@ impl CompactionPublishActor {
                 let _ = completion_tx.send(task.run());
                 return;
             }
+            Publication::Cloud(task) => {
+                let _ = completion_tx.send(task.run());
+                return;
+            }
             Publication::Legacy(task) => task,
         };
         let token = task.token.clone();
@@ -233,7 +269,7 @@ impl CompactionPublishActor {
                 ))
             });
         let _ = completion_tx.send(CompactionPublishCompletion {
-            local: None,
+            selected: None,
             token,
             phase,
             result,
@@ -246,9 +282,9 @@ fn run_task(task: &CompactionPublishTask) -> MidgeResult<()> {
         .manual_deadline
         .unwrap_or_else(|| OperationDeadline::from_budget(task.runtime_response_timeout));
     match task.phase {
-        CompactionPublishPhase::LocalCommitted => {
+        CompactionPublishPhase::SelectedCommitted => {
             return Err(MidgeError::Fenced(
-                "missing local publication authority".into(),
+                "missing selected publication authority".into(),
             ));
         }
         CompactionPublishPhase::OutputDurable => {

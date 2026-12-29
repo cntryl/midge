@@ -18,6 +18,7 @@ use cntryl_midge_table::{
 use std::sync::Arc;
 use std::time::Duration;
 
+mod compute;
 mod live;
 mod reconcile;
 mod snapshot;

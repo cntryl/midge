@@ -1,17 +1,16 @@
 //! The compute worker reads only the pinned selection. The publication
 //! worker submits the verified candidates to the live journal owner.
 use super::{
-    publication::{
-        CompactionPublicationToken, CompactionPublishCompletion, CompactionPublishPhase,
-    },
+    publication::{CompactionPublicationToken, CompactionPublishCompletion, SelectedReceipt},
     Arc, CompressionPolicy, MidgeError, MidgeResult, OperationDeadline, PreparedCompactionOutput,
     RuntimeState, SstFactory,
 };
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::Fs};
 use cntryl_midge_durability::{
     metadata::intent::FileMeta,
     selection::{
         local::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, TableFactory},
+        remote::CloudSelection,
         table::VerifiedTable,
         Identity,
     },
@@ -20,8 +19,16 @@ use cntryl_midge_durability::{
 #[cfg(test)]
 mod tests;
 
+enum Inputs {
+    Local(Arc<LocalSelection>),
+    Cloud {
+        installed: Arc<CloudSelection>,
+        staging: Arc<dyn Fs>,
+    },
+}
+
 pub(super) struct Compute {
-    installed: Arc<LocalSelection>,
+    inputs: Inputs,
     compression: CompressionPolicy,
 }
 
@@ -34,21 +41,53 @@ impl Compute {
         if !state.manifest.is_selected() {
             return Ok(None);
         }
-        let installed = state.local_selection()?;
-        if hybrid
-            || !installed.belongs_to(&state.fs)
-            || installed.root().epoch != state.writer_epoch
-        {
-            return Err(MidgeError::Fenced("foreign local compaction inputs".into()));
+        if hybrid {
+            return Err(MidgeError::Fenced(
+                "mixed compaction storage authorities".into(),
+            ));
         }
+        let inputs = if let Some(owner) = state.wal.cloud_owner() {
+            let installed = state.cloud_selection()?;
+            owner.check(&state.fs, state.writer_epoch)?;
+            if installed.writer_epoch() != state.writer_epoch {
+                return Err(MidgeError::Fenced("foreign cloud compaction inputs".into()));
+            }
+            Inputs::Cloud {
+                installed: Arc::clone(installed),
+                staging: Arc::clone(&state.fs),
+            }
+        } else {
+            let installed = state.local_selection()?;
+            if !installed.belongs_to(&state.fs) || installed.root().epoch != state.writer_epoch {
+                return Err(MidgeError::Fenced("foreign local compaction inputs".into()));
+            }
+            Inputs::Local(Arc::clone(installed))
+        };
         Ok(Some(Self {
-            installed: installed.clone(),
+            inputs,
             compression: compression.clone(),
         }))
     }
 
-    pub(super) fn factory(&self, family: u32) -> MidgeResult<TableFactory<'_>> {
-        TableFactory::from_selection(&self.installed, family, 32 * 1024, self.compression.clone())
+    pub(super) fn factory(
+        &self,
+        family: u32,
+        deadline: Option<OperationDeadline>,
+    ) -> MidgeResult<TableFactory<'_>> {
+        let compression = self.compression.clone();
+        match &self.inputs {
+            Inputs::Local(installed) => {
+                TableFactory::from_selection(installed, family, 32 * 1024, compression)
+            }
+            Inputs::Cloud { installed, staging } => TableFactory::from_cloud_selection(
+                installed,
+                Arc::clone(staging),
+                family,
+                32 * 1024,
+                compression,
+                deadline.unwrap_or_else(OperationDeadline::unbounded),
+            ),
+        }
     }
 }
 
@@ -97,16 +136,10 @@ impl LocalPublication {
                     "local compaction panicked".into(),
                 ))
             });
-        let (local, result) = match result {
-            Ok(selected) => (Some(Arc::new(selected)), Ok(())),
-            Err(error) => (None, Err(error)),
-        };
-        CompactionPublishCompletion {
-            token: self.token,
-            phase: CompactionPublishPhase::LocalCommitted,
-            result,
-            local,
-        }
+        CompactionPublishCompletion::selected(
+            self.token,
+            result.map(|cut| SelectedReceipt::Local(Arc::new(cut))),
+        )
     }
 
     fn execute(&self) -> MidgeResult<LocalSelection> {
