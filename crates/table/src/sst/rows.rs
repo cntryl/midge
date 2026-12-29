@@ -162,6 +162,13 @@ struct BlockEntryDecoder {
 impl BlockEntryDecoder {
     fn at_restart(block: &Bytes, restart: usize) -> MidgeResult<Self> {
         let layout = crate::sst::data_block::DataBlockLayout::read(block)?;
+        Self::at_layout_restart(&layout, restart)
+    }
+
+    fn at_layout_restart(
+        layout: &crate::sst::data_block::DataBlockLayout<'_>,
+        restart: usize,
+    ) -> MidgeResult<Self> {
         let (offset, _) = layout.restart(restart)?;
         Ok(Self {
             offset,
@@ -470,11 +477,12 @@ pub(crate) fn merge_point_run(
 ) -> MidgeResult<(u64, bool)> {
     let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
     let (restart, probes) = layout.seek_interval(key)?;
-    let mut decoder = BlockEntryDecoder::at_restart(block_data, restart)?;
+    let mut decoder = BlockEntryDecoder::at_layout_restart(&layout, restart)?;
     let mut interval = restart;
+    let mut interval_end = layout.interval_end(interval)?;
     let mut entries_decoded = probes as u64;
     loop {
-        if decoder.offset == layout.interval_end(interval)? {
+        if decoder.offset == interval_end {
             let next_interval = interval + 1;
             if next_interval == layout.restart_count {
                 return Ok((entries_decoded, false));
@@ -484,6 +492,7 @@ pub(crate) fn merge_point_run(
                 return Ok((entries_decoded, true));
             }
             interval = next_interval;
+            interval_end = layout.interval_end(interval)?;
         }
         let Some(entry) = decoder.next(block_data, budget, "point decoder key")? else {
             return Ok((entries_decoded, false));

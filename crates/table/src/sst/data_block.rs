@@ -74,13 +74,13 @@ impl<'a> DataBlockLayout<'a> {
         }
     }
 
-    fn restart_key(&self, index: usize) -> MidgeResult<&'a [u8]> {
-        let (offset, _) = self.restart(index)?;
+    fn restart_key(&self, index: usize) -> MidgeResult<(&'a [u8], bool)> {
+        let (offset, continued) = self.restart(index)?;
         let (entry, end) = crate::sst::encoding::decode(&self.block[..self.data_end], offset)?;
         if entry.shared_len != 0 || end > self.interval_end(index)? {
             return Err(corrupt("restart is not a complete independent entry"));
         }
-        Ok(entry.key_delta)
+        Ok((entry.key_delta, continued))
     }
 
     /// Validate a restart continuation bit against the last key decoded from
@@ -90,8 +90,7 @@ impl<'a> DataBlockLayout<'a> {
         index: usize,
         previous_key: &[u8],
     ) -> MidgeResult<&'a [u8]> {
-        let key = self.restart_key(index)?;
-        let (_, continued) = self.restart(index)?;
+        let (key, continued) = self.restart_key(index)?;
         if continued != (previous_key == key) {
             return Err(corrupt("restart continuation does not match adjacent keys"));
         }
@@ -105,24 +104,21 @@ impl<'a> DataBlockLayout<'a> {
     pub(crate) fn seek_interval(&self, key: &[u8]) -> MidgeResult<(usize, usize)> {
         let mut low = 0;
         let mut high = self.restart_count;
+        let mut upper = None;
         let mut probes = 0;
         while low < high {
             let middle = low + (high - low) / 2;
             probes += 1;
-            if self.restart_key(middle)? < key {
+            let (candidate, continued) = self.restart_key(middle)?;
+            if candidate < key {
                 low = middle + 1;
             } else {
+                upper = Some((candidate, continued));
                 high = middle;
             }
         }
-        if low < self.restart_count {
-            probes += 1;
-            if self.restart_key(low)? == key {
-                let (_, continued) = self.restart(low)?;
-                if !continued {
-                    return Ok((low, probes));
-                }
-            }
+        if upper.is_some_and(|(candidate, continued)| candidate == key && !continued) {
+            return Ok((low, probes));
         }
         Ok((low.saturating_sub(1), probes))
     }
