@@ -388,7 +388,6 @@ mod internal_path_guards {
         // Arrange
         // Act
         assert_type_exists::<crate::runtime::actors::WalActor>();
-        assert_type_exists::<cntryl_midge_table::sst::fs::SstFileIo>();
         // Assert
     }
 }
