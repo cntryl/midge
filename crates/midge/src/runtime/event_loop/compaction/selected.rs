@@ -83,7 +83,7 @@ impl CompactionCoordinator {
             .collect::<MidgeResult<Vec<_>>>()?;
         let timeout = event_loop.pipeline.storage_io_timeout;
         let deadline = OperationDeadline::from_budget(timeout.min(admission.remaining()));
-        let worker = &mut event_loop.actors.compaction_publish_actor;
+        let worker = &mut event_loop.actors.compaction_publisher;
         if let Some(owner) = owner {
             let memory = state
                 .memory

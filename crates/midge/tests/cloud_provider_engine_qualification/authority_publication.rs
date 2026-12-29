@@ -277,9 +277,11 @@ fn interrupted_manifest(fixture: &CompactionFixture) -> String {
                 Some(200),
                 "Sqrzl must confirm immutable manifest storage before response interruption"
             );
-            assert!(!signed_s3_request("GET", &gated_put.path, &[])
-                .expect("unselected manifest with a lost response must remain available")
-                .is_empty());
+            assert_ne!(
+                signed_s3_request("GET", &gated_put.path, &[])
+                    .expect("unselected manifest with a lost response must remain available"),
+                [] as [u8; 0]
+            );
         }
         _ => unreachable!("only manifest interruption schedules are used"),
     }

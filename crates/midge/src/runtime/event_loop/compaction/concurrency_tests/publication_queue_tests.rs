@@ -118,14 +118,14 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
         .manifest
         .files
         .iter()
-        .any(|file| file.name == *&first));
+        .any(|file| file.name == first));
     assert!(fixture
         .event_loop
         .state
         .manifest
         .files
         .iter()
-        .any(|file| file.name == *&second));
+        .any(|file| file.name == second));
     fixture.assert_rows(&[(b"a", b"first"), (b"z", b"second")])?;
     drop(workspace);
     wait_for_publication(&mut fixture, &held);

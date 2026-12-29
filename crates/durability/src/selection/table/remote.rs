@@ -165,13 +165,13 @@ impl VerifiedTable {
 
     pub(in crate::selection) fn upload_and_bind(
         self,
-        local: Arc<dyn Fs>,
-        cloud: Arc<CloudStorage>,
+        local: &dyn Fs,
+        cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
     ) -> MidgeResult<Self> {
-        self.upload(local.as_ref(), &cloud, deadline, memory)?;
-        let mut table = self.bind_remote(local, cloud, deadline, &memory.clone().into())?;
+        self.upload(local, cloud, deadline, memory)?;
+        let mut table = self.bind_remote(cloud, deadline, &memory.clone().into())?;
         if let Some(version) = &mut table.remote {
             version.readers = Some(Arc::new(()));
         }
@@ -534,13 +534,12 @@ impl VerifiedTable {
     /// Fails on missing version evidence, broken ranges or digest mismatch.
     pub fn bind_remote(
         mut self,
-        _local: Arc<dyn Fs>,
-        cloud: Arc<CloudStorage>,
+        cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &ReadMemory,
     ) -> MidgeResult<Self> {
-        let mut version = self.verify_remote_bytes(&cloud, deadline, memory)?;
-        version.issuer = Arc::downgrade(&cloud);
+        let mut version = self.verify_remote_bytes(cloud, deadline, memory)?;
+        version.issuer = Arc::downgrade(cloud);
         self.remote = Some(version);
         Ok(self)
     }

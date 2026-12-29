@@ -253,7 +253,7 @@ fn should_fence_expired_sync_until_late_receipt_releases_writer() -> MidgeResult
         state,
         false,
         Arc::clone(&router),
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
             storage_io_timeout: Duration::from_secs(2),
             writer_epoch,
             ..crate::runtime::RuntimeConfig::default()

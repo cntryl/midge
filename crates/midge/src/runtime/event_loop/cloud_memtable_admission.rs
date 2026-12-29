@@ -268,7 +268,7 @@ mod tests {
             state,
             false,
             Arc::new(crate::runtime::ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         Ok((directory, event_loop))

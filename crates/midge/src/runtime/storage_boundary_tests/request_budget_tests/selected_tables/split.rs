@@ -35,7 +35,7 @@ fn should_refuse_a_table_present_only_in_the_control_store() -> MidgeResult<()> 
     let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
     let mut writer = source.initialize([3; 16], genesis(), &deadline)?;
     let rows = frozen_rows();
-    let table = remote_flush(&meta, cloud(&meta), &deadline, &rows, 3);
+    let table = remote_flush(&meta, &cloud(&meta), &deadline, &rows, 3);
     let before = source.read(&deadline)?;
 
     // Act
@@ -57,7 +57,7 @@ fn should_reject_a_flush_proof_from_another_store_with_the_same_generation() -> 
     let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
     let mut writer = source.initialize([3; 16], genesis(), &deadline)?;
     let rows = frozen_rows();
-    let table = remote_flush(&meta, cloud(&meta), &deadline, &rows, 3);
+    let table = remote_flush(&meta, &cloud(&meta), &deadline, &rows, 3);
     let id = table.id();
     let different = Point {
         key: b"k".to_vec(),
@@ -104,7 +104,7 @@ fn should_rebind_a_selected_table_to_the_split_restore_destination() -> MidgeRes
     let memory = ResourceBudget::new(4 * 1024 * 1024);
     let mut writer = source.initialize([3; 16], genesis(), &deadline)?;
     let rows = frozen_rows();
-    let table = remote_flush(&source_data, cloud(&source_data), &deadline, &rows, 3);
+    let table = remote_flush(&source_data, &cloud(&source_data), &deadline, &rows, 3);
     let id = table.id();
     let key = id.remote_key();
     writer.prepare_flush([6; 16], table, &deadline)?;

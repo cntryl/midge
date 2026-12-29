@@ -109,33 +109,33 @@ fn check_cloud(objects: &SimulatedObjectStore, delay: Duration, commits: u32) ->
 }
 
 #[test]
-fn should_remove_superseded_cloud_metadata_when_strict_commits_repeat() -> MidgeResult<()> {
-    // Arrange, Act, Assert
-    check_cloud(
-        &SimulatedObjectStore::versioned(Schedule::Eager),
-        Duration::ZERO,
-        200,
-    )
+fn should_remove_superseded_cloud_metadata_when_strict_commits_repeat() {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    // Act
+    let outcome = check_cloud(&objects, Duration::ZERO, 200);
+    // Assert
+    outcome.expect("strict commit reclamation");
 }
 
 #[test]
-fn should_remove_superseded_cloud_metadata_when_deletes_can_only_name_an_etag() -> MidgeResult<()> {
-    // Arrange, Act, Assert
-    check_cloud(
-        &SimulatedObjectStore::versioned_by_etag(Schedule::Eager),
-        Duration::ZERO,
-        120,
-    )
+fn should_remove_superseded_cloud_metadata_when_deletes_can_only_name_an_etag() {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned_by_etag(Schedule::Eager);
+    // Act
+    let outcome = check_cloud(&objects, Duration::ZERO, 120);
+    // Assert
+    outcome.expect("ETag-conditional reclamation");
 }
 
 #[test]
-fn should_remove_superseded_cloud_objects_when_each_request_takes_time() -> MidgeResult<()> {
-    // Arrange, Act, Assert
-    check_cloud(
-        &SimulatedObjectStore::versioned(Schedule::Eager),
-        Duration::from_millis(20),
-        60,
-    )
+fn should_remove_superseded_cloud_objects_when_each_request_takes_time() {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    // Act
+    let outcome = check_cloud(&objects, Duration::from_millis(20), 60);
+    // Assert
+    outcome.expect("reclamation under provider latency");
 }
 
 #[test]

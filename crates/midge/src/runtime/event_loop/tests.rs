@@ -312,7 +312,7 @@ pub(in crate::runtime::event_loop) fn create_test_event_loop(
         state,
         false,
         router,
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
             writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
@@ -333,7 +333,7 @@ pub(in crate::runtime::event_loop) fn create_test_local_event_loop(
         state,
         false,
         router,
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
             writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
@@ -358,7 +358,7 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop(
         state,
         false,
         Arc::new(ResponseRouter::new()),
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
 }
@@ -380,7 +380,7 @@ fn should_use_injected_retry_policy_when_a_cloud_seal_is_retried(
         create_test_state(),
         false,
         Arc::new(ResponseRouter::new()),
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
 
@@ -654,7 +654,7 @@ fn should_apply_runtime_config_l0_trigger_when_initializing_event_loop(
         state,
         false,
         router,
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
 
@@ -703,14 +703,14 @@ fn should_create_event_loop_given_supported_storage_modes() {
         memory_state,
         false,
         Arc::new(ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     );
     let fs_result = EventLoop::new(
         fs_state,
         false,
         Arc::new(ResponseRouter::new()),
-        fs_config,
+        &fs_config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     );
 
@@ -775,8 +775,7 @@ fn should_schedule_compaction_after_l0_flush_when_threshold_reached(
             .state
             .compaction
             .compacting_ssts
-            .iter()
-            .any(|name| *name == flushed),
+            .contains(&flushed),
         "newly flushed SST should be part of the scheduled L0 compaction"
     );
 
@@ -1703,7 +1702,7 @@ fn should_respect_trace_enabled_flag() {
         state1,
         false,
         router1,
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");
@@ -1711,7 +1710,7 @@ fn should_respect_trace_enabled_flag() {
         state2,
         true,
         router2,
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");
@@ -1765,7 +1764,7 @@ fn should_maintain_router_reference() {
         state,
         false,
         Arc::clone(&router),
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");

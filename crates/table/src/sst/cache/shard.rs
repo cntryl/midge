@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn should_include_the_epoch_and_reservation_when_charging_a_resident_entry() {
+    fn should_charge_all_bookkeeping_when_accounting_for_a_resident_entry() {
         // Arrange
         let value_bytes = std::mem::size_of::<CacheValue>();
 

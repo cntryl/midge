@@ -39,7 +39,7 @@ fn selected_input(
     let memory = ResourceBudget::new(1024 * 1024);
     let output = INPUT
         .verify_flush(local.as_ref(), &source, 129, &memory)?
-        .bind_remote(local.clone(), cloud, deadline, &memory)?;
+        .bind_remote(&cloud, deadline, &memory)?;
     writer.prepare_flush([6; 16], output, deadline)?;
     writer.commit_intent([6; 16], [7; 16], deadline)?;
     let selected = writer.read_selection()?;

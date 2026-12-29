@@ -69,7 +69,7 @@ fn recovered_loop(device: &CrashDevice, memory: &ResourceBudget) -> MidgeResult<
         state,
         false,
         Arc::new(ResponseRouter::new()),
-        config,
+        &config,
         FlushWorkerMode::Inline,
     )
 }

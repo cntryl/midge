@@ -25,7 +25,7 @@ fn should_detect_range_conflict_from_newer_range_tombstone_in_sst() -> MidgeResu
 }
 
 #[test]
-fn should_reject_conflicting_equal_sequence_ssts_across_reads() -> MidgeResult<()> {
+fn should_reject_conflicting_equal_sequence_ssts_across_reads() {
     // Arrange
     let mut database = Database::new();
     database.publish(0, &[put(b"key", b"value", 5)], &[]);
@@ -41,7 +41,6 @@ fn should_reject_conflicting_equal_sequence_ssts_across_reads() -> MidgeResult<(
     assert!(matches!(point, Err(MidgeError::Corruption(_))));
     assert!(matches!(range, Err(MidgeError::Corruption(_))));
     assert!(matches!(first, Some(Err(MidgeError::Corruption(_)))));
-    Ok(())
 }
 
 #[test]
@@ -59,13 +58,13 @@ fn should_accept_identical_deletes_when_replayed_into_two_ssts() -> MidgeResult<
 
     // Assert
     assert_eq!(point, None);
-    assert!(range.is_empty());
+    assert_eq!(range, [] as [(Vec<u8>, Vec<u8>); 0]);
     assert!(first.is_none());
     Ok(())
 }
 
 #[test]
-fn should_reject_equal_sequence_ssts_when_only_their_expiration_differs() -> MidgeResult<()> {
+fn should_reject_equal_sequence_ssts_when_only_their_expiration_differs() {
     // Arrange: TTL interpretation must not hide differing persisted metadata.
     let mut database = Database::new();
     database.publish(0, &[(b"key", Some(b"value"), 5, Some(1))], &[]);
@@ -79,7 +78,6 @@ fn should_reject_equal_sequence_ssts_when_only_their_expiration_differs() -> Mid
     // Assert
     assert!(matches!(point, Err(MidgeError::Corruption(_))));
     assert!(matches!(first, Some(Err(MidgeError::Corruption(_)))));
-    Ok(())
 }
 
 #[test]

@@ -392,12 +392,7 @@ fn seed_inventory(root: &Path, inventory_entries: usize) -> MidgeResult<Vec<Veri
         )?;
         std::fs::write(directory.join(id.name()), bytes)?;
         let local = id.verify(source.as_ref(), memory.clone())?;
-        files.push(local.bind_remote(
-            source.clone(),
-            cloud.clone(),
-            &OperationDeadline::unbounded(),
-            &memory,
-        )?);
+        files.push(local.bind_remote(&cloud, &OperationDeadline::unbounded(), &memory)?);
     }
     Ok(files)
 }

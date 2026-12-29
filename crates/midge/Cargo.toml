@@ -121,11 +121,6 @@ name = "fault_injection"
 test = false
 required-features = ["failpoints"]
 
-# Exploratory measurement example; not a public engine configuration surface.
-[[example]]
-name = "benchmark_investigation"
-required-features = ["internal-testing"]
-
 [[example]]
 name = "checkpoint_campaign_readback"
 required-features = ["internal-testing"]

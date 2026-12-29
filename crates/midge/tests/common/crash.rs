@@ -157,6 +157,12 @@ fn record_trigger(scenario: &str, trigger: &str) {
 
 /// Record a logical crash boundary and abort immediately.
 pub fn abort_at_trigger(scenario: &str, trigger: &str) -> ! {
+    // Concurrent retirement workers can reach the same failpoint. Only one
+    // may write the evidence, and its lock stays held through the abort.
+    static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _recording = RECORDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     record_trigger(scenario, trigger);
     std::process::abort();
 }

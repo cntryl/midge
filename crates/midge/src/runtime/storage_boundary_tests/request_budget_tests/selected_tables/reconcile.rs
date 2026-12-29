@@ -86,7 +86,7 @@ fn interrupted_flush(
     );
     let proof = OUTPUT
         .verify_flush(local.as_ref(), &source, 4, &memory)?
-        .bind_remote(local, cloud, deadline, &memory)?;
+        .bind_remote(&cloud, deadline, &memory)?;
     writer.prepare_flush([8; 16], proof, deadline)?;
     assert_eq!(writer.create_family("kept", [9; 16], deadline)?, 1);
     append(&mut cache, 5, b"later")?;
@@ -227,7 +227,7 @@ fn should_require_the_prepared_unlogged_output_before_accepting_a_handoff() -> M
     let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
     let mut writer = store.initialize([3; 16], genesis, &deadline)?;
     let source = frozen_rows();
-    let output = super::remote_flush(&fixture, cloud, &deadline, &source, 3);
+    let output = super::remote_flush(&fixture, &cloud, &deadline, &source, 3);
     let key = output.id().remote_key();
     writer.prepare_flush([4; 16], output, &deadline)?;
     let prepared = store.read(&deadline)?;

@@ -81,14 +81,10 @@ workloads: it does not shorten the explicitly configured measured interval or
 upgrade statistical confidence. Original exact data/reopen/flush/shutdown
 checks remain mandatory. Every attempt, including failures, retains archives.
 
-## Exploratory checkpoint policies
+## Historical checkpoint policy probe
 
-```sh
-cargo run --release --example benchmark_investigation \
-  --features internal-testing -- checkpoint /tmp/checkpoint-probe.json
-```
-
-The probe uses real `ManifestStore` journal framing, fsync, snapshot staging
+The pre-FORMAT 11 `benchmark_investigation` example used real
+`ManifestStore` journal framing, fsync, snapshot staging
 and truncation on a private filesystem. Three repeats cover fixed synthetic
 SST cardinalities 16/64/256 and snapshot edit intervals 1/16/64, with 512 real
 monotonic WAL-sequence metadata edits per row. Every edit is independently
@@ -109,8 +105,8 @@ forced-publication/crash/frontier controls or final hour acceptance in #752.
 
 The previous SST coverage locality probe was removed with the per-family frontier
 cutover in #819. Recovery now selects complete transactions from persisted family
-frontiers and does not probe SST values. The `benchmark_investigation` example
-retains its independent `checkpoint` campaign.
+frontiers and does not probe SST values. FORMAT 11 removed the exploratory
+example along with the old manifest checkpoint policy.
 
 Run the current engine recovery controls with Cargo.
 

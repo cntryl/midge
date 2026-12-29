@@ -931,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn should_sum_retained_versions_and_ranges_when_bounding_the_flush_output() {
+    fn should_bound_the_flush_output_when_points_have_retained_versions_with_ranges() {
         // Arrange
         let memtable = SkipListMemtable::new();
         memtable

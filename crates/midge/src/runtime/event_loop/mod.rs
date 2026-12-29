@@ -102,7 +102,7 @@ use coordination::{
 struct EventLoopActors {
     flush_actor: FlushActor,
     compaction_actor: CompactionActor,
-    compaction_publish_actor: CompactionPublishActor,
+    compaction_publisher: CompactionPublishActor,
     wal_actor: WalActor,
 }
 
@@ -215,7 +215,7 @@ impl EventLoop {
         state: RuntimeState,
         trace_enabled: bool,
         router: Arc<ResponseRouter>,
-        config: super::RuntimeConfig,
+        config: &super::RuntimeConfig,
         flush_worker_mode: FlushWorkerMode,
     ) -> cntryl_midge_core::common::MidgeResult<Self> {
         let observed_frontiers =
@@ -244,17 +244,17 @@ impl EventLoop {
         mut state: RuntimeState,
         trace_enabled: bool,
         router: Arc<ResponseRouter>,
-        config: super::RuntimeConfig,
+        config: &super::RuntimeConfig,
         flush_worker_mode: FlushWorkerMode,
         observed_frontiers: Arc<crate::runtime::frontiers::ObservedDurabilityFrontiers>,
         observed_pending_cloud_uploads: Arc<crate::runtime::frontiers::ObservedPendingCloudUploads>,
     ) -> cntryl_midge_core::common::MidgeResult<Self> {
-        Self::begin_recovered_epoch(&mut state, &config)?;
+        Self::begin_recovered_epoch(&mut state, config)?;
         let (inline_flush_worker, worker_msg_tx) = (
             flush_worker_mode.is_inline(),
             flush_worker_mode.worker_msg_tx(),
         );
-        Self::apply_runtime_state_config(&mut state, &config)?;
+        Self::apply_runtime_state_config(&mut state, config)?;
 
         // Memory mode reads no SSTs, so its snapshots count on their own.
         let read_diagnostics = (!state.is_memory_mode()).then(|| Arc::clone(&state.diagnostics));
@@ -266,7 +266,7 @@ impl EventLoop {
 
         let (actors, durability) = Self::create_actors(
             &state,
-            &config,
+            config,
             read_diagnostics.as_ref(),
             &flush_completion_tx,
             compaction_publish_actor,
@@ -316,7 +316,7 @@ impl EventLoop {
                 worker_msg_tx,
                 write_stall_waiters: WriteStallWaiters::default(),
             },
-            authority: AuthorityReadResources::new(read_diagnostics, &config),
+            authority: AuthorityReadResources::new(read_diagnostics, config),
             shutdown: ShutdownState {
                 shutting_down: false,
                 shutdown_cloud_drain_timeout: config.shutdown_cloud_drain_timeout,
@@ -371,7 +371,7 @@ impl EventLoop {
             EventLoopActors {
                 flush_actor,
                 compaction_actor,
-                compaction_publish_actor,
+                compaction_publisher: compaction_publish_actor,
                 wal_actor,
             },
             durability,

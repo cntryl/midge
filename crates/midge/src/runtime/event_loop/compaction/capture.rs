@@ -131,7 +131,7 @@ impl CompactionCoordinator {
 
     pub(in crate::runtime::event_loop) fn retry_pending_publication(event_loop: &mut EventLoop) {
         if Self::publication_retry_timeout(event_loop) != Some(Duration::ZERO)
-            || event_loop.actors.compaction_publish_actor.is_inflight()
+            || event_loop.actors.compaction_publisher.is_inflight()
         {
             return;
         }

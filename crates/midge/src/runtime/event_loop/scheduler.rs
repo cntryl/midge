@@ -462,7 +462,7 @@ impl EventLoop {
         if self.actors.flush_actor.is_inflight() {
             select.recv(&self.pipeline.flush_worker_result_rx);
         }
-        if self.actors.compaction_publish_actor.is_inflight() {
+        if self.actors.compaction_publisher.is_inflight() {
             select.recv(&self.publication.compaction_publish_result_rx);
         }
         if !self.publication.publication_gate.is_active()

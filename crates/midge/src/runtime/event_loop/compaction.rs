@@ -1156,7 +1156,7 @@ impl CompactionCoordinator {
             None => return,
             Some(_) => {}
         }
-        event_loop.actors.compaction_publish_actor.finish_task();
+        event_loop.actors.compaction_publisher.finish_task();
         Self::finish_selected(event_loop, &pending, completion);
     }
 
@@ -1619,10 +1619,10 @@ impl CompactionCoordinator {
     }
 
     fn drain_inline_publish_worker(event_loop: &mut EventLoop) {
-        if !event_loop.actors.compaction_publish_actor.is_inline() {
+        if !event_loop.actors.compaction_publisher.is_inline() {
             return;
         }
-        while event_loop.actors.compaction_publish_actor.is_inflight() {
+        while event_loop.actors.compaction_publisher.is_inflight() {
             let Ok(completion) = event_loop
                 .publication
                 .compaction_publish_result_rx

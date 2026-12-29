@@ -258,7 +258,7 @@ fn create_counted_event_loop(
         state,
         false,
         Arc::new(crate::runtime::ResponseRouter::new()),
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },

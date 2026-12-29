@@ -169,8 +169,8 @@ impl FrozenFlush<'_> {
     pub(in crate::selection) fn upload(
         self,
         source: Arc<SkipListMemtable>,
-        local: Arc<dyn Fs>,
-        cloud: Arc<CloudStorage>,
+        local: &dyn Fs,
+        cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<FrozenFlush<'static>> {
         if !std::ptr::eq(self.source.get(), source.as_ref()) {
@@ -196,14 +196,13 @@ impl FrozenFlush<'_> {
     /// Rejects a changed object or an unproven provider identity.
     pub fn bind_remote(
         mut self,
-        local: Arc<dyn Fs>,
-        cloud: Arc<CloudStorage>,
+        cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
         budget: &ResourceBudget,
     ) -> MidgeResult<Self> {
         self.table = self
             .table
-            .bind_remote(local, cloud, deadline, &budget.clone().into())?;
+            .bind_remote(cloud, deadline, &budget.clone().into())?;
         Ok(self)
     }
 

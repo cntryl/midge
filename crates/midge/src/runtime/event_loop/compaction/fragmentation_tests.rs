@@ -26,7 +26,8 @@ impl FragmentFixture {
         let mut inner = ConcurrentFixture::new(8 * 1024 * 1024, false)?;
         let mut targets = Vec::new();
         for key in TARGET_KEYS {
-            targets.push(inner.file(2, 0, key, &[key[0]; TARGET_BYTES], 1)?);
+            let value = vec![key[0]; TARGET_BYTES];
+            targets.push(inner.file(2, 0, key, &value, 1)?);
         }
         let rows = SkipListMemtable::new();
         for (sequence, key) in (100..).zip(SOURCE_KEYS) {
@@ -63,7 +64,10 @@ impl FragmentFixture {
     fn fragment_plan(&mut self) -> MidgeResult<CompactionPlan> {
         let plan = self.plan()?.expect("fixture compaction debt");
         assert!(matches!(plan.purpose, CompactionPurpose::Fragment { .. }));
-        assert_eq!(plan.input_files, [self.source.clone()]);
+        assert_eq!(
+            plan.input_files.as_slice(),
+            std::slice::from_ref(&self.source)
+        );
         assert_eq!((plan.source_level, plan.target_level), (1, 1));
         Ok(plan)
     }

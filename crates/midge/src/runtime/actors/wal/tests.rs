@@ -2504,6 +2504,8 @@ fn should_build_one_read_snapshot_per_cf_when_validating_insert_only_conflict_ch
 /// asserts every tenth key, over four published SSTs of 25 keys each,
 /// validating `keys_per_file` keys from each file.
 fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<u64> {
+    use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+
     let temp = tempfile::tempdir()?;
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
     let mut keys = Vec::new();
@@ -2557,7 +2559,6 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<u64> {
             conflict_policy: crate::runtime::ConflictPolicy::AbortOnWriteConflict,
         },
     )?;
-    use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
     Ok(diagnostics.sst_metrics().reader_cache_misses())
 }
 
@@ -2885,7 +2886,7 @@ fn should_stamp_transaction_batch_with_its_family() -> MidgeResult<()> {
     // Assert: recovery replays both rows into that family and no other.
     drop(actor);
     drop(state);
-    let recovered = RuntimeState::try_new(temp.path().to_path_buf(), false)?;
+    let recovered = RuntimeState::try_new(temp.path(), false)?;
     let rows = |id| {
         recovered
             .get_cf(id)

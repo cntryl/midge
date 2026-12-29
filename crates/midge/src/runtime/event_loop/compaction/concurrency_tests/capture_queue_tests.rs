@@ -60,18 +60,14 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
         assert_eq!(pending.capture_retry.unwrap().deadline, deadline);
         assert_eq!(pending.manual_deadline, Some(deadline));
         assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
-        assert!(!fixture
-            .event_loop
-            .actors
-            .compaction_publish_actor
-            .is_inflight());
+        assert!(!fixture.event_loop.actors.compaction_publisher.is_inflight());
         assert!(fixture
             .event_loop
             .state
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         assert!(!fixture.event_loop.publication.publication_gate.is_active());
         fixture.assert_rows(&[(b"a", b"accepted")])?;
         drop(held);
@@ -82,7 +78,7 @@ fn should_preserve_accepted_compaction_when_capture_memory_is_temporarily_owned(
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         assert_eq!(memory.used(), 0);
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -183,7 +179,7 @@ fn assert_permanent_capture_refusal(memory: &ResourceBudget, promote: bool) -> M
     let event_loop = &fixture.event_loop;
     assert!(!event_loop.publication.compaction_publication.is_active());
     assert!(!event_loop.publication.publication_gate.is_active());
-    assert!(!event_loop.actors.compaction_publish_actor.is_inflight());
+    assert!(!event_loop.actors.compaction_publisher.is_inflight());
     assert_eq!(event_loop.actors.compaction_actor.active_count(), 0);
     assert!(!event_loop.state.compaction.compacting_ssts.contains(&input));
     assert!(!event_loop.authority.compaction_fence.is_degraded());
@@ -230,7 +226,7 @@ fn should_not_rewrite_compaction_intent_when_capture_attempts_expire_under_conte
                 .manifest
                 .files
                 .iter()
-                .any(|file| file.name == *&input));
+                .any(|file| file.name == input));
         }
         drop(held);
         fixture.drain();
@@ -242,7 +238,7 @@ fn should_not_rewrite_compaction_intent_when_capture_attempts_expire_under_conte
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         drop(catalog);
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -298,7 +294,7 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         assert!(fixture.event_loop.state.db_path.join(&input).exists());
         assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 1);
         assert!(!fixture.event_loop.publication.publication_gate.is_active());
@@ -311,7 +307,7 @@ fn should_finish_compaction_when_capture_admission_outlives_its_caller() -> Midg
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         assert!(!fixture.event_loop.authority.compaction_fence.is_degraded());
         fixture.restart(&[(b"a", b"accepted")])
     })
@@ -336,7 +332,7 @@ fn expire_publication_attempt(fixture: &mut ConcurrentFixture) {
         .publication
         .compaction_publication
         .get()
-        .is_some_and(|pending| pending.waits_for_retry()));
+        .is_some_and(super::super::PendingCompactionPublication::waits_for_retry));
 }
 
 /// Start a disjoint job and hold its native worker. This also selects it.
@@ -390,14 +386,14 @@ fn should_keep_both_compute_owners_when_one_capture_retry_expires() -> MidgeResu
         .manifest
         .files
         .iter()
-        .any(|file| file.name == *&first));
+        .any(|file| file.name == first));
     assert!(!fixture
         .event_loop
         .state
         .manifest
         .files
         .iter()
-        .any(|file| file.name == *&second));
+        .any(|file| file.name == second));
     drop(held_compute);
     scenario.teardown();
     drop(guard);
@@ -490,7 +486,7 @@ fn should_not_try_a_failed_phase_again_when_this_process_cannot_settle_it() -> M
             .manifest
             .files
             .iter()
-            .any(|file| file.name == *&input));
+            .any(|file| file.name == input));
         fixture.restart(&[(b"a", b"accepted")])
     })
 }

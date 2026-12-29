@@ -938,13 +938,7 @@ mod cloud_many_families {
         drop(engine);
         let reopened = Engine::open(options).unwrap();
         assert_cloud_seed_values(&reopened, &families, &seed);
-        let tx = reopened
-            .begin_tx(new_family.id(), TransactionMode::ReadOnly)
-            .unwrap();
-        assert_eq!(
-            tx.get(candidate_key).unwrap().as_deref(),
-            Some(candidate.as_slice())
-        );
+        assert_cloud_value(&reopened, &new_family, candidate_key, &candidate);
     }
 
     #[cfg(feature = "failpoints")]
@@ -968,11 +962,16 @@ mod cloud_many_families {
     #[cfg(feature = "failpoints")]
     fn assert_cloud_seed_values(reopened: &Engine, families: &[ColumnFamilyHandle], seed: &[u8]) {
         for family in families {
-            let tx = reopened
-                .begin_tx(family.id(), TransactionMode::ReadOnly)
-                .unwrap();
-            assert_eq!(tx.get(b"key").unwrap().as_deref(), Some(seed));
+            assert_cloud_value(reopened, family, b"key", seed);
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn assert_cloud_value(engine: &Engine, family: &ColumnFamilyHandle, key: &[u8], value: &[u8]) {
+        let tx = engine
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(tx.get(key).unwrap().as_deref(), Some(value));
     }
 
     #[cfg(feature = "failpoints")]

@@ -296,7 +296,7 @@ impl CompactionJobActor {
         let files = &state.manifest.files;
         // Count files per level for logging
         let mut level_counts = [0usize; 7];
-        for file in files.iter() {
+        for file in files {
             let level = file.level as usize;
             if level < level_counts.len() {
                 level_counts[level] += 1;
@@ -316,8 +316,8 @@ impl CompactionJobActor {
         // Any promotion into or out of a defective level depends on its key
         // order. Heal complete-bound overlap first, even when underfull.
         for cf_id in &cf_ids {
-            if let Some(plan) = self.compactor.pick_repair_compaction(&files, *cf_id)? {
-                if self.jobs.available(&plan, &files) {
+            if let Some(plan) = self.compactor.pick_repair_compaction(files, *cf_id)? {
+                if self.jobs.available(&plan, files) {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
@@ -333,8 +333,8 @@ impl CompactionJobActor {
         // affected families so one hot tenant cannot monopolize recovery.
         for cf_id in &cf_ids {
             if state.has_critical_l0_debt(*cf_id) {
-                if let Some(plan) = self.compactor.pick_l0_compaction(&files, *cf_id, true)? {
-                    if self.jobs.available(&plan, &files) {
+                if let Some(plan) = self.compactor.pick_l0_compaction(files, *cf_id, true)? {
+                    if self.jobs.available(&plan, files) {
                         return Ok(Some(self.record_scheduled_plan(plan)));
                     }
                 }
@@ -349,11 +349,11 @@ impl CompactionJobActor {
         )> = None;
         for cf_id in &cf_ids {
             let candidate = self.compactor.pick_available_inner_compaction(
-                &files,
+                files,
                 *cf_id,
                 cursors,
                 |file, target| self.jobs.source_available(file, target),
-                |plan| self.jobs.available(plan, &files),
+                |plan| self.jobs.available(plan, files),
             )?;
             if candidate.as_ref().is_some_and(|(_, score)| {
                 best_plan
@@ -372,11 +372,8 @@ impl CompactionJobActor {
         // debt above.
         let force_l0 = mode != CompactionMode::Background;
         for cf_id in &cf_ids {
-            if let Some(plan) = self
-                .compactor
-                .pick_l0_compaction(&files, *cf_id, force_l0)?
-            {
-                if self.jobs.available(&plan, &files) {
+            if let Some(plan) = self.compactor.pick_l0_compaction(files, *cf_id, force_l0)? {
+                if self.jobs.available(&plan, files) {
                     return Ok(Some(self.record_scheduled_plan(plan)));
                 }
             }
@@ -387,7 +384,7 @@ impl CompactionJobActor {
                 return Ok(None);
             }
             for cf_id in cf_ids {
-                if self.compactor.compaction_debt_is_clear(&files, cf_id)? {
+                if self.compactor.compaction_debt_is_clear(files, cf_id)? {
                     continue;
                 }
                 return Err(MidgeError::Internal(format!(
@@ -1427,13 +1424,13 @@ mod tests {
             .expect("first compaction planning")
             .expect("first eligible compaction plan");
         actor.compaction_running = true;
-        let _ = actor.handle_complete(&mut state, &first_plan.input_files, &[]);
+        actor.handle_complete(&mut state, &first_plan.input_files, &[]);
         let second_plan = actor
             .check_compaction(&state)
             .expect("second compaction planning")
             .expect("second eligible compaction plan");
         actor.compaction_running = true;
-        let _ = actor.handle_complete(&mut state, &second_plan.input_files, &[]);
+        actor.handle_complete(&mut state, &second_plan.input_files, &[]);
         let wrapped_plan = actor
             .check_compaction(&state)
             .expect("wrapped compaction planning")
@@ -1487,7 +1484,7 @@ mod tests {
             .expect("first planning")
             .expect("first critical plan");
         actor.compaction_running = true;
-        let _ = actor.handle_complete(&mut state, &first.input_files, &[]);
+        actor.handle_complete(&mut state, &first.input_files, &[]);
         let second = actor
             .check_compaction(&state)
             .expect("second planning")

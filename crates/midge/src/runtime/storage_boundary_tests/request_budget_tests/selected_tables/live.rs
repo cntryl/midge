@@ -265,12 +265,18 @@ fn should_reject_a_foreign_filesystem_when_binding_a_private_cache() -> MidgeRes
     Ok(())
 }
 
+struct StrictCommitObservation {
+    outcome: MidgeResult<u64>,
+    rows: Vec<(Vec<u8>, u64)>,
+    requests: Vec<(String, String)>,
+}
+
 /// Run one strict cloud commit against a versioned store with this fault, and
 /// return its outcome with the rows that recovery reads from the store.
 fn strict_commit_with_upload_fault(
     dialect: Dialect,
     corrupt: bool,
-) -> MidgeResult<(MidgeResult<u64>, Vec<(Vec<u8>, u64)>, Vec<(String, String)>)> {
+) -> MidgeResult<StrictCommitObservation> {
     let fixture = Fixture::new(dialect);
     fixture.state.lock().unwrap().versioned = true;
     let (store, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
@@ -301,7 +307,11 @@ fn strict_commit_with_upload_fault(
     let requests = fixture.state.lock().unwrap().requests.clone();
     let rows = shared_rows(&store)?;
     drop((runtime, handle));
-    Ok((outcome, rows, requests))
+    Ok(StrictCommitObservation {
+        outcome,
+        rows,
+        requests,
+    })
 }
 
 #[test]
@@ -311,7 +321,11 @@ fn should_refuse_cloud_ack_when_upload_checksum_and_bytes_disagree_on_every_prov
     let dialects = [Dialect::S3, Dialect::Azure, Dialect::GcsXml];
     for dialect in dialects {
         // Act
-        let (outcome, rows, requests) = strict_commit_with_upload_fault(dialect, true)?;
+        let StrictCommitObservation {
+            outcome,
+            rows,
+            requests,
+        } = strict_commit_with_upload_fault(dialect, true)?;
 
         // Assert
         assert!(
@@ -333,7 +347,11 @@ fn should_verify_remote_bytes_when_provider_omits_checksum_receipts_on_every_pro
     let dialects = [Dialect::S3, Dialect::Azure, Dialect::GcsXml];
     for dialect in dialects {
         // Act
-        let (outcome, rows, requests) = strict_commit_with_upload_fault(dialect, false)?;
+        let StrictCommitObservation {
+            outcome,
+            rows,
+            requests,
+        } = strict_commit_with_upload_fault(dialect, false)?;
 
         // Assert
         assert_eq!(rows, [(b"row".to_vec(), outcome?)], "{dialect:?}");

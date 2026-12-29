@@ -676,7 +676,7 @@ mod tests {
             state,
             false,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )
     }
@@ -754,7 +754,7 @@ mod tests {
             state,
             false,
             Arc::new(ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         event_loop.actors.wal_actor.append_single_op(
@@ -824,7 +824,7 @@ mod tests {
             state,
             false,
             Arc::clone(&router),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         event_loop.actors.wal_actor.append_transaction(
@@ -1160,7 +1160,7 @@ mod tests {
             state,
             false,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )
         .expect("create event loop");

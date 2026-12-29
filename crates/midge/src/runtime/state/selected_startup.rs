@@ -60,7 +60,7 @@ impl RuntimeState {
         let recovered = selected_recovery(selected.catalog(), replay, 0)?;
         wal.frontiers =
             crate::runtime::frontiers::WalFrontiers::recovered_at(recovered.recovered_sequence);
-        let mut state = Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, pools)?;
+        let mut state = Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, pools);
         state.diagnostics.attach(&counters);
         let budget = state.local_view_budget()?;
         state.install_local_views(selected, &budget)?;
@@ -140,7 +140,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         wal.frontiers = crate::runtime::frontiers::WalFrontiers::recovered_at(visible);
         wal.frontiers.reset_cloud_for_recovery(cloud_through);
         let mut state =
-            Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, Some(memory))?;
+            Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, Some(memory));
         state.diagnostics = diagnostics;
         // Generic recovery initializes every non-empty family at segment one.
         // Rebase its flush counter on the verified chain after that reset.
@@ -168,13 +168,13 @@ impl RuntimeState {
         epoch: u64,
         recovered: WalRecoveryState,
         pools: Option<&EngineMemory>,
-    ) -> MidgeResult<Self> {
+    ) -> Self {
         let mut state =
             Self::assemble_recovery(db_path, RuntimePersistence::Durable, recovered, fs);
         state.wal = wal;
         state.writer_epoch = epoch;
         state.memory = pools.cloned();
-        Ok(state)
+        state
     }
 
     /// Metadata shared by the whole runtime uses foreground space. Only

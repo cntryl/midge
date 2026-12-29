@@ -116,8 +116,7 @@ fn upload(
     if checked != *output {
         return Err(invalid("cloud compaction candidate changed"));
     }
-    let bound =
-        checked.upload_and_bind(fs.clone(), installed.stores.sst.clone(), deadline, memory)?;
+    let bound = checked.upload_and_bind(fs.as_ref(), &installed.stores.sst, deadline, memory)?;
     if !bound.same_content(output) {
         return Err(invalid("cloud compaction upload mismatch"));
     }

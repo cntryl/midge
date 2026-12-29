@@ -206,8 +206,8 @@ impl CloudFlush {
         let candidate = flush.verified().clone();
         let proof = flush.upload(
             source.clone(),
-            self.fs.clone(),
-            self.installed.stores.sst.clone(),
+            self.fs.as_ref(),
+            &self.installed.stores.sst,
             deadline,
         );
         // Upload may have raced replacement or a lost cache lease. Remove only

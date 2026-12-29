@@ -17,7 +17,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
         state,
         false,
         Arc::new(crate::runtime::ResponseRouter::new()),
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
     let input = "retained-input.sst".to_string();
@@ -56,8 +56,8 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
             added: Vec::new(),
         },
     )?;
-    let mut stale = token.clone();
-    stale.request_id = 40;
+    let mut earlier_job = token.clone();
+    earlier_job.request_id = 40;
     let mut next_attempt = token.clone();
     next_attempt.attempt += 1;
 
@@ -66,7 +66,7 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
         &mut event_loop,
         CompactionPublishCompletion {
             selected: None,
-            token: stale,
+            token: earlier_job,
             result: Err(MidgeError::Internal("earlier job failed".into())),
         },
     );

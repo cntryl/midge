@@ -109,7 +109,7 @@ fn should_rebind_selected_v6_tables_when_restoring_to_a_new_cloud_namespace() {
     let memory = ResourceBudget::new(4 * 1024 * 1024);
     let mut writer = source.initialize([3; 16], genesis, &deadline).unwrap();
     let source_rows = frozen_rows();
-    let table = remote_flush(&fixture, cloud(&fixture), &deadline, &source_rows, 3);
+    let table = remote_flush(&fixture, &cloud(&fixture), &deadline, &source_rows, 3);
     let key = table.id().remote_key();
     let path = fixture.dialect.path(&key);
     writer.prepare_flush([6; 16], table, &deadline).unwrap();
@@ -173,7 +173,7 @@ fn should_keep_the_private_suffix_when_a_cloud_flush_omits_a_locally_durable_row
     cache.sync_group([5; 16]).unwrap();
     let before = store.read(&deadline).unwrap();
     let source = frozen_rows();
-    let flush = remote_flush(&fixture, cloud, &deadline, &source, 8);
+    let flush = remote_flush(&fixture, &cloud, &deadline, &source, 8);
 
     // Act
     let result = writer.prepare_flush([6; 16], flush, &deadline);
@@ -238,7 +238,7 @@ fn should_wait_for_the_private_wal_upload_before_preparing_a_matching_cloud_flus
     cache.rotate([5; 16]).unwrap();
     let worker = cache.into_writer(memory.clone()).unwrap();
     let source = frozen_rows();
-    let flush = remote_flush(&fixture, cloud.clone(), &deadline, &source, 3);
+    let flush = remote_flush(&fixture, &cloud, &deadline, &source, 3);
     let before = store.read(&deadline).unwrap();
 
     // Act
@@ -254,7 +254,7 @@ fn should_wait_for_the_private_wal_upload_before_preparing_a_matching_cloud_flus
     );
     assert_eq!(after, before);
     assert_eq!(drain.unwrap().tip.unwrap().last_sequence, 3);
-    let retry = remote_flush(&fixture, cloud, &deadline, &source, 3);
+    let retry = remote_flush(&fixture, &cloud, &deadline, &source, 3);
     writer.prepare_flush([7; 16], retry, &deadline).unwrap();
     writer.commit_intent([7; 16], [8; 16], &deadline).unwrap();
     let selected = store
@@ -279,7 +279,7 @@ fn should_admit_new_private_rows_only_above_the_prepared_cloud_flush_cut() {
     let device = CrashDevice::new();
     let mut cache = writer.start_cache(Arc::new(device.fs()), [4; 16]).unwrap();
     let source = frozen_rows();
-    let flush = remote_flush(&fixture, cloud, &deadline, &source, 3);
+    let flush = remote_flush(&fixture, &cloud, &deadline, &source, 3);
     writer.prepare_flush([5; 16], flush, &deadline).unwrap();
     let row = |seq| TxnBatchRecord {
         cf_id: 0,
@@ -354,7 +354,7 @@ fn should_reject_a_late_segment_when_a_family_flush_crosses_its_first_transactio
         .stage(&bytes, prefix, None, &deadline)
         .unwrap();
     let source_rows = frozen_rows();
-    let table = remote_flush(&fixture, cloud, &deadline, &source_rows, 4);
+    let table = remote_flush(&fixture, &cloud, &deadline, &source_rows, 4);
     writer.prepare_flush([6; 16], table, &deadline).unwrap();
 
     // Act
@@ -407,8 +407,8 @@ fn should_read_the_compacted_cloud_table_when_the_wal_has_retired() {
         .unwrap();
     writer.publish_wal([4; 16], &staged, &deadline).unwrap();
     let source_rows = frozen_rows();
-    let output = remote_flush(&fixture, cloud.clone(), &deadline, &source_rows, 3);
-    let split = remote_flush(&fixture, cloud.clone(), &deadline, &source_rows, 2);
+    let output = remote_flush(&fixture, &cloud, &deadline, &source_rows, 3);
+    let split = remote_flush(&fixture, &cloud, &deadline, &source_rows, 2);
 
     // Act
     assert!(writer.prepare_flush([6; 16], split, &deadline).is_err());
@@ -420,7 +420,7 @@ fn should_read_the_compacted_cloud_table_when_the_wal_has_retired() {
     let next = id
         .verify(local.as_ref(), memory.clone().into())
         .unwrap()
-        .bind_remote(local, cloud.clone(), &deadline, &memory.into())
+        .bind_remote(&cloud, &deadline, &memory.into())
         .unwrap();
     writer
         .prepare_compaction([11; 16], vec![[5; 16]], 1, vec![next], &deadline)
@@ -464,7 +464,7 @@ fn frozen_rows() -> SkipListMemtable {
 
 fn remote_flush<'a>(
     fixture: &Fixture,
-    cloud: Arc<CloudStorage>,
+    cloud: &Arc<CloudStorage>,
     deadline: &OperationDeadline,
     source: &'a SkipListMemtable,
     through: u64,
@@ -473,7 +473,7 @@ fn remote_flush<'a>(
     let memory = ResourceBudget::new(1024 * 1024);
     id.verify_flush(local.as_ref(), source, through, &memory)
         .unwrap()
-        .bind_remote(local, cloud, deadline, &memory)
+        .bind_remote(cloud, deadline, &memory)
         .unwrap()
 }
 
@@ -549,7 +549,7 @@ fn check_reopen(
     let memory = ResourceBudget::new(1024 * 1024);
     let local = ID.verify(fs.as_ref(), memory.clone().into()).unwrap();
     let selected = local
-        .bind_remote(fs.clone(), cloud.clone(), &deadline, &memory.clone().into())
+        .bind_remote(&cloud, &deadline, &memory.clone().into())
         .unwrap();
     let selected = ID.decode(&selected.encode().unwrap()).unwrap();
     fixture.state.lock().unwrap().requests.clear();
@@ -595,7 +595,7 @@ fn should_reject_opaque_etags_without_immutable_generation_evidence() {
         let local = ID.verify(fs.as_ref(), memory.clone().into()).unwrap();
 
         // Act
-        let result = local.bind_remote(fs, cloud, &deadline, &memory.into());
+        let result = local.bind_remote(&cloud, &deadline, &memory.into());
 
         // Assert
         assert!(result.is_err());
@@ -626,12 +626,7 @@ fn should_size_upload_readback_ranges_to_available_memory_when_binding_v6_tables
         // Act
         let selected = proof
             .clone()
-            .bind_remote(
-                local.clone(),
-                cloud.clone(),
-                &deadline,
-                &budget.clone().into(),
-            )
+            .bind_remote(&cloud, &deadline, &budget.clone().into())
             .unwrap();
 
         // Assert
@@ -658,7 +653,7 @@ fn should_coalesce_remote_ranges_when_scanning_adjacent_v6_pages_in_both_directi
     let selected = ID
         .verify(local.as_ref(), budget.clone().into())
         .unwrap()
-        .bind_remote(local.clone(), cloud.clone(), &deadline, &memory)
+        .bind_remote(&cloud, &deadline, &memory)
         .unwrap();
     let view = selected.remote_view(local, cloud, &deadline).unwrap();
     let reader = view.reader(memory).unwrap().without_cache();

@@ -336,8 +336,8 @@ probes are called out afterward so they are not counted as production leaves.
 | `wal/planner.rs`, `wal/recovery.rs`, `wal/recovery/streaming.rs`, `wal/recovery/streaming/frame_reader.rs` | Local/cloud catalog reconciliation, replay and salvage planning, streaming reads, corruption classification, writer-epoch fencing, and bounded frame handling. | Planner, recovery, streaming, and frame-reader suites cover gaps, stale epochs, malformed data, truncated tails, salvage decisions, streamed boundaries, and consistent classification across walkers; Midge startup/recovery suites qualify selected filesystem and cloud consumers. |
 | `wal/append_completion.rs`, `wal/footer_completion.rs`, `wal/writer_authority.rs`, `wal/writer_effect.rs` | Pending append/footer receipt settlement, exact footer identity, request authority admission/activation, one-shot physical effects, and whether an error occurred before or after effect start. | Append/footer completion, writer-effect, and writer-authority direct backfill slices are documented below. Existing writer-group and Midge strict-write/cloud-footer suites qualify selected consumers. |
 
-`metadata/checkpoint_policy_probe.rs` is only compiled with `internal-testing`
-and is explicitly experimental; no engine publication path calls it.
+`metadata/checkpoint_policy_probe.rs` was an experimental fixture removed
+at the FORMAT 11 cutover.
 `metadata/recovery_progress_fixture.rs`, `wal/recovery/fixture.rs`, nested
 `tests.rs`/`*_tests.rs`, and `crates/durability/tests/wal_encoding_allocations.rs`
 are test fixtures or test-only evidence, not production module leaves.

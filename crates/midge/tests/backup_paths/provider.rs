@@ -128,6 +128,6 @@ fn should_refuse_provider_backup_recovery_when_the_source_has_a_live_writer() ->
 
     // Assert
     assert!(matches!(result, Err(MidgeError::LeaseHeld(_))));
-    assert!(target.keys().is_empty());
+    assert_eq!(target.keys(), [] as [String; 0]);
     engine.shutdown(TIMEOUT)
 }

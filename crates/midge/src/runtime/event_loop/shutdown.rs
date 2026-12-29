@@ -125,7 +125,7 @@ impl EventLoop {
                 .load(std::sync::atomic::Ordering::Acquire)
                 != 0
             || !self.state.compaction.compacting_ssts.is_empty()
-            || self.actors.compaction_publish_actor.is_inflight()
+            || self.actors.compaction_publisher.is_inflight()
             || self.has_deferred_wal_messages()
             || !self.publication.flush_barrier_waiters.is_empty()
     }
@@ -369,7 +369,7 @@ impl EventLoop {
                 .map(|cf| cf.immutable_flushes.len())
                 .sum::<usize>(),
             flush_worker_inflight = self.actors.flush_actor.is_inflight(),
-            compaction_publisher_inflight = self.actors.compaction_publish_actor.is_inflight(),
+            compaction_publisher_inflight = self.actors.compaction_publisher.is_inflight(),
             wal_pending_writes = self.state.wal.pending_writes,
             "Runtime shutdown started"
         );
@@ -417,7 +417,7 @@ impl EventLoop {
         crate::runtime::event_loop::compaction::CompactionCoordinator::abandon_waiting_publication(
             self,
         );
-        while self.actors.compaction_publish_actor.is_inflight()
+        while self.actors.compaction_publisher.is_inflight()
             || crate::runtime::event_loop::compaction::CompactionCoordinator::has_pending_capture(
                 self,
             )
@@ -425,7 +425,7 @@ impl EventLoop {
             crate::runtime::event_loop::compaction::CompactionCoordinator::drain_publish_results(
                 self,
             );
-            if !self.actors.compaction_publish_actor.is_inflight()
+            if !self.actors.compaction_publisher.is_inflight()
                 && !crate::runtime::event_loop::compaction::CompactionCoordinator::has_pending_capture(self)
             {
                 break;
@@ -455,7 +455,7 @@ impl EventLoop {
                     .to_string(),
             ));
         }
-        self.actors.compaction_publish_actor.shutdown_and_join()
+        self.actors.compaction_publisher.shutdown_and_join()
     }
 
     fn checkpoint_active_cloud_memtables_within(
@@ -706,7 +706,7 @@ mod tests {
             state,
             false,
             Arc::new(ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         let (sequence, _, deferred) = event_loop.actors.wal_actor.append_transaction(

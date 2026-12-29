@@ -319,15 +319,17 @@ impl WorkerStartup {
                 let _ = released.set(result.is_ok());
             }
         };
-        match EventLoop::new_with_observed_frontiers(
+        let event_loop = EventLoop::new_with_observed_frontiers(
             state,
             trace_enabled,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Background(worker_msg_tx),
             durability_frontiers,
             pending_cloud_uploads,
-        ) {
+        );
+        drop(config);
+        match event_loop {
             Ok(mut event_loop) => {
                 event_loop.set_snapshot_cache(snapshot_cache);
                 match admission.prepared() {

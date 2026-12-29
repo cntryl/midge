@@ -67,7 +67,7 @@ impl EventLoopFixture {
             state,
             false,
             Arc::clone(&router),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
 
@@ -342,7 +342,7 @@ fn should_fence_runtime_when_storage_acknowledgement_times_out() -> MidgeResult<
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
             writer_epoch,
             ..RuntimeConfig::default()
@@ -756,7 +756,7 @@ fn should_recover_later_overlapping_strict_write_after_shared_group_crash() -> M
             state,
             false,
             Arc::clone(&router),
-            RuntimeConfig {
+            &RuntimeConfig {
                 writer_epoch,
                 wal_durability_policy: DurabilityPolicy::Strict,
                 ..RuntimeConfig::default()
@@ -2813,7 +2813,7 @@ fn should_not_fence_runtime_when_no_space_comes_from_outside_the_wal_writer() ->
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
             writer_epoch,
             ..RuntimeConfig::default()
@@ -2854,7 +2854,7 @@ fn should_fence_runtime_when_the_wal_actor_reports_a_fenced_writer() -> MidgeRes
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
             writer_epoch,
             ..RuntimeConfig::default()

@@ -38,7 +38,7 @@ fn should_pin_one_cloud_generation_when_the_snapshot_outlives_its_writer() -> Mi
     let local = stage_table(&fixture, id, rows);
     let output = id
         .verify_flush(local.as_ref(), &source, 257, &memory.flush)?
-        .bind_remote(local.clone(), cloud, &deadline, &memory.flush)?;
+        .bind_remote(&cloud, &deadline, &memory.flush)?;
     writer.prepare_flush([6; 16], output, &deadline)?;
     writer.commit_intent([6; 16], [7; 16], &deadline)?;
     let selected = writer.read_selection()?;
@@ -115,7 +115,7 @@ fn should_merge_the_cloud_wal_only_when_replay_and_table_selection_match() -> Mi
     let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
     let mut writer = store.initialize([3; 16], genesis, &deadline)?;
     let source = frozen_rows();
-    let table = remote_flush(&fixture, cloud, &deadline, &source, 3);
+    let table = remote_flush(&fixture, &cloud, &deadline, &source, 3);
     writer.prepare_flush([6; 16], table, &deadline)?;
     writer.commit_intent([6; 16], [7; 16], &deadline)?;
     let before = writer.read_selection()?;

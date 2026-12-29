@@ -44,7 +44,7 @@ impl ConcurrentFixture {
             state,
             false,
             Arc::new(ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Background(completed),
         )?;
         let mut config = crate::compaction::LeveledCompactionConfig::default();

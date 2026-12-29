@@ -201,7 +201,6 @@ impl ControlStore {
     fn stage_pending(
         &self,
         snapshot: &mut Snapshot,
-        fs: &Arc<dyn Fs>,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Option<ResourceReservation>> {
@@ -210,12 +209,9 @@ impl ControlStore {
         }
         let read_memory = memory.clone().into();
         for output in snapshot.catalog.pending_outputs() {
-            output.clone().bind_remote(
-                fs.clone(),
-                self.stores.sst.clone(),
-                deadline,
-                &read_memory,
-            )?;
+            output
+                .clone()
+                .bind_remote(&self.stores.sst, deadline, &read_memory)?;
         }
         let (mut next, (), charge) =
             snapshot
@@ -425,7 +421,7 @@ impl ControlStore {
         // Check private writes against the prepared cuts above. Materialize
         // only rows still uncovered by the proposed final family frontiers.
         let recovered_intents = snapshot.catalog.pending_count();
-        let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
+        let staging = self.stage_pending(&mut snapshot, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
         let recovered = measure("wal_replay", || replay(&snapshot, &io.wal))?;
 
