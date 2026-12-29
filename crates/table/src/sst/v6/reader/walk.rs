@@ -5,7 +5,7 @@ use super::{
     decode_range_tombstones, invalid, range_tombstone_memory_bound, sequence, BlockHandle,
     BloomView, Bytes, Directory, KeyState, Kind, MidgeResult, Page, Reader, FOOTER_SIZE,
 };
-use crate::sst::fs::reader_io::visit_point_page;
+use crate::sst::rows::visit_point_page;
 use crate::sst::v6::{writer::Stats, Decoded};
 use cntryl_midge_core::types::{resolve_same_sequence, RangeTombstone, VersionContent};
 use std::collections::BTreeMap;

@@ -361,7 +361,6 @@ dependencies = [
  "serde",
  "tempfile",
  "tracing",
- "uuid",
  "xxhash-rust",
 ]
 

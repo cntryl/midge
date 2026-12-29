@@ -5,41 +5,39 @@ use cntryl_stress::{ObservationDirection, ObservationUnit, StressContext};
 pub use layout::*;
 
 impl Fixture {
-    pub fn record_size(&self, ctx: &mut StressContext, partitioned: bool) {
-        let size = self.size(partitioned);
-        let reader = self.open(partitioned);
+    pub fn record_size(&self, ctx: &mut StressContext) {
+        let size = self.size();
+        let reader = self.open();
         observation(ctx, "sst_bytes", size, ObservationUnit::Bytes);
         observation(
             ctx,
             "metadata_on_open",
-            reader.metadata_bytes(),
+            reader.read_counts().0,
             ObservationUnit::Bytes,
         );
-        reader.get(&self.probes[0], u64::MAX);
-        if let Reader::Partitioned(reader) = &reader {
-            observation(
-                ctx,
-                "v6_first_decoded_data_bytes",
-                reader.read_counts().2,
-                ObservationUnit::Bytes,
-            );
-        }
+        point(&reader, &self.probes[0], u64::MAX);
+        observation(
+            ctx,
+            "v6_first_decoded_data_bytes",
+            reader.read_counts().2,
+            ObservationUnit::Bytes,
+        );
         observation(
             ctx,
             "metadata_after_first",
-            reader.metadata_bytes(),
+            reader.read_counts().0,
             ObservationUnit::Bytes,
         );
         for key in &self.probes[1..32] {
-            reader.get(key, u64::MAX);
+            point(&reader, key, u64::MAX);
         }
         observation(
             ctx,
             "metadata_after_mixed",
-            reader.metadata_bytes(),
+            reader.read_counts().0,
             ObservationUnit::Bytes,
         );
-        let (_, pages) = reader.get(&self.history, 1);
+        let (_, pages) = point(&reader, &self.history, 1);
         observation(
             ctx,
             "oldest_snapshot_data_pages",

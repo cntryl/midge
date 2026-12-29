@@ -1,23 +1,14 @@
-//! Filesystem-backed SST implementation using `io::Fs` abstraction
-//!
-//! This module provides SST file reader and factory using the base `io::Fs` trait,
-//! allowing for swappable real and mock filesystem implementations in tests.
+//! Where SSTs live below the database root, and how a target maps onto the
+//! injected filesystem.
 
 use cntryl_midge_core::io::FsError;
-pub mod factory_io;
-pub mod reader_io;
-mod scratch;
 
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::sst::traits::DynSstWriter;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsPath};
-
-pub use factory_io::FsSstFactoryIo;
-pub use reader_io::{SstFileIo, SstFileSummary};
 
 /// The SST directory below the database root. Every runtime SST location is
 /// a root-relative path under it, so one injected root addresses them all.
@@ -33,12 +24,6 @@ pub const FLUSH_STAGING_DIR: &str = "sst/.flush-staging";
 pub const REPAIR_DIR_NAME: &str = ".compaction-repair";
 pub const REPAIR_SCRATCH_DIR: &str = "sst/.compaction-repair";
 
-/// Root-relative location of the SST named `name`.
-#[must_use]
-pub fn sst_location(name: &str) -> std::path::PathBuf {
-    Path::new(SST_DIR).join(name)
-}
-
 /// Root filesystem key of the SST named `name`.
 #[must_use]
 pub fn sst_key(name: &str) -> FsPath {
@@ -50,33 +35,6 @@ pub fn sst_key(name: &str) -> FsPath {
 #[must_use]
 pub fn engine_sst_error(error: FsError) -> MidgeError {
     error.into_midge_for_existing_file("engine SST")
-}
-
-/// Compute an SST identity through the same filesystem that published it.
-pub fn identity_with_fs(
-    fs: &Arc<dyn Fs>,
-    path: &Path,
-) -> MidgeResult<crate::sst::identity::SstIdentity> {
-    let path = fs_relative_sst_path(fs, path)?;
-    let size = fs.metadata(&path).map_err(engine_sst_error)?.len;
-    let file = fs
-        .open(
-            &path,
-            cntryl_midge_core::io::OpenOptions {
-                mode: cntryl_midge_core::io::OpenMode::ReadOnly,
-                create: false,
-                create_new: false,
-                truncate: false,
-            },
-        )
-        .map_err(engine_sst_error)?;
-    crate::sst::identity::SstIdentity::of_file(file.as_ref(), size, None)
-}
-
-/// Compute immutable SST length and CRC through the filesystem that published it.
-pub fn file_identity_with_fs(fs: &Arc<dyn Fs>, path: &Path) -> MidgeResult<(u64, u32)> {
-    let identity = identity_with_fs(fs, path)?;
-    Ok((identity.size_bytes, identity.crc32c))
 }
 
 /// Finalize an SST writer and atomically persist the resulting bytes to a path.
@@ -159,75 +117,5 @@ pub fn fs_relative_sst_path(fs: &Arc<dyn Fs>, path: &Path) -> MidgeResult<FsPath
     Ok(FsPath::new(parts.join("/")))
 }
 
-/// Atomically persist finalized SST bytes through `fs`. This is public within
-/// the crate so an SST writer can stream a finalized scratch file without
-/// reconstructing a whole byte vector first.
-pub(crate) fn persist_sst_bytes_to_path(
-    fs: &Arc<dyn Fs>,
-    bytes: &[u8],
-    path: &Path,
-) -> MidgeResult<()> {
-    let mut source = std::io::Cursor::new(bytes);
-    persist_sst_stream_to_path(fs, &mut source, path)
-}
-
-/// Atomically persist a finalized SST byte stream through `fs`.
-pub(crate) fn persist_sst_stream_to_path(
-    fs: &Arc<dyn Fs>,
-    source: &mut dyn Read,
-    path: &Path,
-) -> MidgeResult<()> {
-    persist_sst_stream_with_identity(fs, source, path).map(|_| ())
-}
-
-/// Compute the digest over the same chunks consumed by atomic staging. No
-/// identity escapes until file sync, rename and directory sync succeed.
-pub(crate) fn persist_sst_stream_with_identity(
-    fs: &Arc<dyn Fs>,
-    source: &mut dyn Read,
-    path: &Path,
-) -> MidgeResult<(u64, u32)> {
-    let finish_start = std::time::Instant::now();
-    cntryl_midge_core::failpoints::fail_point!(
-        "midge::sst::inject_no_space_on_finish_to_path",
-        |_| Err(MidgeError::NoSpace(
-            "failpoint: no space while finalizing SST".to_string()
-        ))
-    );
-
-    let target_path = fs_relative_sst_path(fs, path)?;
-    let temp_path = FsPath::new(format!("{}.tmp", target_path.0));
-    let mut checksummed = ChecksummedSstReader { source, crc: 0 };
-    let write_bytes = cntryl_midge_core::io::staging::stage_stream(
-        fs,
-        &temp_path,
-        &target_path,
-        &mut checksummed,
-        |message| MidgeError::from(std::io::Error::other(message)),
-    )?;
-
-    tracing::info!(
-        path = ?path,
-        bytes = write_bytes,
-        finish_total_ms = finish_start.elapsed().as_secs_f64() * 1000.0,
-        "sst finished to path"
-    );
-
-    Ok((write_bytes, checksummed.crc))
-}
-
-struct ChecksummedSstReader<'a> {
-    source: &'a mut dyn Read,
-    crc: u32,
-}
-
-impl Read for ChecksummedSstReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.source.read(buffer)?;
-        self.crc = crc32c::crc32c_append(self.crc, &buffer[..count]);
-        Ok(count)
-    }
-}
-
 #[cfg(test)]
-mod regression_tests;
+mod tests;

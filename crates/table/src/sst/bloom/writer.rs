@@ -103,11 +103,6 @@ impl BloomWriter {
         Self::with_bit_size(estimated_keys, Self::data_block_bit_size(estimated_keys))
     }
 
-    /// Bit-vector bytes for a data-block Bloom filter before it is built.
-    pub(crate) fn data_block_size_bytes(estimated_keys: usize) -> usize {
-        Self::data_block_bit_size(estimated_keys).div_ceil(8)
-    }
-
     fn data_block_bit_size(estimated_keys: usize) -> usize {
         let rounded_bits = Self::rounded_bit_size(estimated_keys, DATA_BLOCK_FALSE_POSITIVE_RATE);
         // At 0.1%, a clamped u32 key count needs fewer than 2^36 bits. The
@@ -276,22 +271,6 @@ fn usize_to_u32(value: usize) -> u32 {
 mod tests {
     use super::*;
     use crate::sst::bloom::BloomReader;
-
-    #[test]
-    fn should_match_constructed_bloom_sizes_for_data_blocks() {
-        // Arrange
-        let key_counts = [0, 1, 4, 5, 16, 64];
-
-        // Act
-        let estimated = key_counts.map(BloomWriter::data_block_size_bytes);
-
-        // Assert
-        assert_eq!(estimated, [8, 8, 8, 9, 29, 116]);
-        assert_eq!(
-            estimated,
-            key_counts.map(|keys| BloomWriter::for_data_block(keys).size_bytes())
-        );
-    }
 
     #[test]
     fn should_keep_the_existing_bit_count_when_sizing_fixed_rate_filters() {

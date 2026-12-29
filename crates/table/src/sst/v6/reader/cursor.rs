@@ -5,7 +5,7 @@ use super::{
     ResourceReservation,
 };
 use crate::sst::cache::CacheFill;
-use crate::sst::fs::reader_io::{
+use crate::sst::rows::{
     next_snapshot_state, BlockEntryCursor, RawRows, ScanEntry, ScanIntervalScratch,
 };
 use crate::sst::traits::RawSstVersion;

@@ -5,17 +5,12 @@
 //! configurable false positive rate, typically 1%).
 //!
 //! This implementation uses double hashing to reduce false positives and supports both
-//! serialization for storage in SST footers and in-memory queries.
+//! serialization beside each data page and in-memory queries.
 //!
-//! ## Persisted Block Bloom Architecture
-//!
-//! Midge persists one bloom per data block and checks it after candidate-block
-//! selection. Persisted key-range metadata provides the coarse SST-level gate.
+//! A V6 point index keeps one filter per data page next to that page's fence.
 
-pub mod block_bloom;
 pub mod reader;
 pub mod writer;
 
-pub use block_bloom::BlockBloomFilter;
 pub use reader::BloomReader;
 pub use writer::BloomWriter;

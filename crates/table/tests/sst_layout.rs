@@ -6,8 +6,7 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
 use cntryl_midge_core::types::{EntryType, KeyState, RangeTombstone};
 use cntryl_midge_table::sst::v6;
-use layout::{key, Fixture, Reader, KEYS, TABLE};
-use std::sync::Arc;
+use layout::{key, Fixture, KEYS, TABLE};
 
 fn write_table(
     points: impl IntoIterator<Item = v6::Point>,
@@ -105,10 +104,6 @@ fn should_reuse_external_roots_until_cache_admission_is_disabled() {
 fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs() {
     // Arrange
     let fixture = Fixture::new(8 * 1024);
-    let Reader::V5(control) = fixture.open(false) else {
-        unreachable!()
-    };
-    let control = Arc::new(control);
     let pool = ResourceBudget::new(384 * 1024);
     let reader = fixture.with_budget(pool.clone()).without_cache();
     let before = pool.used();
@@ -126,7 +121,7 @@ fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs()
     for (start, end, snapshot, now) in cases {
         for reverse in [false, true] {
             // Act
-            let expected = control.state_scan(start.clone(), end.clone(), reverse, snapshot, now);
+            let expected = fixture.rows(start.as_deref(), end.as_deref(), reverse, snapshot, now);
             let actual = reader
                 .state_scan(start.clone(), end.clone(), reverse, snapshot, now)
                 .unwrap();
@@ -134,7 +129,7 @@ fn should_match_snapshot_rows_when_scanning_across_partitions_and_version_runs()
             // Assert
             let mut actual = actual;
             for row in expected {
-                assert_eq!(actual.next().unwrap().unwrap(), row.unwrap());
+                assert_eq!(actual.next().unwrap().unwrap(), row);
             }
             assert!(actual.next().is_none());
             drop(actual);
@@ -185,7 +180,6 @@ fn should_release_the_seek_path_when_a_snapshot_scan_is_cancelled() {
 fn should_bound_metadata_reads_for_dispersed_probes_without_cache_admission() {
     // Arrange
     let fixture = Fixture::new(32 * 1024);
-    let control = fixture.open(false);
     let budget = ResourceBudget::new(384 * 1024);
     let reader = fixture.with_budget(budget.clone()).without_cache();
     let tail = budget.used();
@@ -195,7 +189,7 @@ fn should_bound_metadata_reads_for_dispersed_probes_without_cache_admission() {
     let before = reader.read_counts().0;
     for key in probes {
         let state = reader.get(key, u64::MAX, 0).unwrap();
-        assert_eq!(state, control.get(key, u64::MAX).0);
+        assert_eq!(state, fixture.state(key, u64::MAX));
     }
     let traffic = reader.read_counts().0 - before;
 
@@ -219,9 +213,7 @@ fn check_eviction(page: usize) {
     // Arrange
     let fixture = Fixture::new(page);
     let budget = ResourceBudget::new(384 * 1024 + page * 4);
-    let control = fixture.open(false);
-    assert!(fixture.size(true) > budget.limit() as u64);
-    assert!(control.metadata_bytes() > 0);
+    assert!(fixture.size() > budget.limit() as u64);
 
     // Act
     for _ in 0..2 {
@@ -229,7 +221,7 @@ fn check_eviction(page: usize) {
         let first = reader.get(&fixture.probes[0], u64::MAX, 0).unwrap();
         for probe in &fixture.probes {
             let state = reader.get(probe, u64::MAX, 0).unwrap();
-            assert_eq!(state, control.get(probe, u64::MAX).0);
+            assert_eq!(state, fixture.state(probe, u64::MAX));
         }
         let (_, before, decoded) = reader.read_counts();
         let again = reader.get(&fixture.probes[0], u64::MAX, 0).unwrap();
