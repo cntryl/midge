@@ -128,7 +128,7 @@ impl Engine {
                 "backup capture barrier reports an unhealthy engine".to_string(),
             ));
         }
-        if let Some(selection) = barrier.take_local_backup() {
+        if let Some(selection) = barrier.take_local_backup()? {
             if self.cloud_mode
                 || !selection.belongs_to(&self.root)
                 || !self.is_primary_lease_healthy()

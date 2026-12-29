@@ -13,7 +13,7 @@ pub(super) fn flush(handle: &RuntimeHandle, cf_id: u32) -> MidgeResult<()> {
     }
 }
 
-fn start_tables(
+pub(super) fn start_tables(
     fixture: &Fixture,
     device: &CrashDevice,
     memory: &EngineMemory,
@@ -38,7 +38,7 @@ fn start_tables(
     Ok((store, runtime, handle))
 }
 
-fn restart_tables<'a>(
+pub(super) fn restart_tables<'a>(
     fixture: &'a Fixture,
     device: &CrashDevice,
     store: &ControlStore,

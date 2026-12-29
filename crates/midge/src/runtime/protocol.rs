@@ -852,6 +852,12 @@ pub enum RuntimeResponse {
         sequence: u64,
         capture: Box<LocalCapture>,
     },
+    CloudBackupBarrier {
+        request_id: u64,
+        capture: crossbeam::channel::Receiver<
+            MidgeResult<cntryl_midge_durability::selection::remote::CloudBackupCut>,
+        >,
+    },
 
     /// Current authoritative runtime sequence.
     #[cfg(test)]
@@ -908,6 +914,7 @@ impl RuntimeResponse {
             | RuntimeResponse::HandoffFlushRequired { request_id }
             | RuntimeResponse::StorageVerificationBarrier { request_id, .. }
             | RuntimeResponse::LocalStorageBarrier { request_id, .. }
+            | RuntimeResponse::CloudBackupBarrier { request_id, .. }
             | RuntimeResponse::BeginTransactionResult { request_id, .. }
             | RuntimeResponse::WriteStallStatus { request_id, .. } => *request_id,
             #[cfg(test)]
@@ -935,6 +942,7 @@ impl RuntimeResponse {
             RuntimeResponse::HandoffFlushRequired { .. } => "HandoffFlushRequired",
             RuntimeResponse::StorageVerificationBarrier { .. } => "StorageVerificationBarrier",
             RuntimeResponse::LocalStorageBarrier { .. } => "LocalStorageBarrier",
+            RuntimeResponse::CloudBackupBarrier { .. } => "CloudBackupBarrier",
             RuntimeResponse::BeginTransactionResult { .. } => "BeginTransactionResult",
             RuntimeResponse::WriteStallStatus { .. } => "WriteStallStatus",
             #[cfg(test)]

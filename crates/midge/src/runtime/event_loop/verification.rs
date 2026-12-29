@@ -184,14 +184,20 @@ impl EventLoop {
 
         // Verification reads the exact proof already recorded at sync.
         // Backup must also make the buffered tail durable.
-        if sync_wal {
+        let cloud_backup = sync_wal && self.state.wal.cloud_owner().is_some();
+        if sync_wal && !cloud_backup {
             if let Err(error) = self.sync_current_wal() {
                 self.respond(request_id, RuntimeResponse::Error { request_id, error });
                 return HandleOutcome::Continue;
             }
         }
 
-        let response = match self.barrier_response(request_id, sync_wal) {
+        let result = if cloud_backup {
+            self.cloud_backup_response(request_id)
+        } else {
+            self.barrier_response(request_id, sync_wal)
+        };
+        let response = match result {
             Ok(response) => response,
             Err(error) => {
                 self.respond(request_id, RuntimeResponse::Error { request_id, error });
@@ -207,6 +213,57 @@ impl EventLoop {
             debug_assert!(activated);
         }
         HandleOutcome::Continue
+    }
+
+    fn cloud_backup_response(&mut self, request_id: u64) -> MidgeResult<RuntimeResponse> {
+        self.check_lease_health()?;
+        let deadline = self.registered_request_deadline(request_id);
+        // Let the existing seal and receipt machinery complete its work. A
+        // Busy response leaves admission open and the caller retries within
+        // the original budget, without waiting on the provider here.
+        if self.pipeline.pending_cloud_seal.is_some()
+            || self.pipeline.selected_publication.is_some()
+        {
+            return Err(MidgeError::Busy("cloud WAL publication in progress".into()));
+        }
+        self.pipeline.wal_transition.ensure_ready()?;
+        if self.state.wal.pending_writes > 0 {
+            if !self.start_cloud_seal_within(&deadline)? {
+                return Err(MidgeError::Fenced(
+                    "cannot drain cloud WAL for backup".into(),
+                ));
+            }
+            return Err(MidgeError::Busy(
+                "cloud backup awaits WAL publication".into(),
+            ));
+        }
+        let state = &self.state;
+        if !matches!(
+            state.health(),
+            cntryl_midge_core::types::EngineHealth::Healthy
+        ) {
+            return Err(MidgeError::Fenced("unhealthy cloud backup source".into()));
+        }
+        let owner = state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))?;
+        let capture =
+            owner.capture_backup(cntryl_midge_durability::selection::remote::BackupCapture {
+                installed: state.cloud_selection()?.clone(),
+                prefix: state
+                    .wal
+                    .selected
+                    .ok_or_else(|| MidgeError::Fenced("missing private WAL prefix".into()))?,
+                cloud_through: state.wal.frontiers.cloud_durable(),
+                applied: state.applied_sequence,
+                memory: state.local_view_budget()?,
+                deadline,
+            })?;
+        Ok(RuntimeResponse::CloudBackupBarrier {
+            request_id,
+            capture,
+        })
     }
 
     fn barrier_response(&self, request_id: u64, backup: bool) -> MidgeResult<RuntimeResponse> {

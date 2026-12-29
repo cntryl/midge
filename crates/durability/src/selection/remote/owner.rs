@@ -3,8 +3,8 @@
 //! durability. Upload work has no authority to select or renew a root.
 
 use super::{
-    CacheBarrier, CacheUpload, CloudSelection, CloudStorage, Identity, MidgeError, MidgeResult,
-    OperationDeadline, ResourceBudget, StagedCacheWal, Writer,
+    BackupCapture, CacheBarrier, CacheUpload, CloudBackupCut, CloudSelection, CloudStorage,
+    Identity, MidgeError, MidgeResult, OperationDeadline, ResourceBudget, StagedCacheWal, Writer,
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
@@ -31,6 +31,7 @@ pub struct PrivateSeal {
 
 enum Command {
     Seal(Sender<MidgeResult<PrivateSeal>>),
+    Backup(Box<BackupCapture>, Sender<MidgeResult<CloudBackupCut>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     Flush(Box<flush::Staged>, Sender<MidgeResult<flush::Receipt>>),
     Compact(
@@ -80,6 +81,17 @@ impl CacheOwner {
     /// Refuses a closed owner or a full control queue before admission.
     pub fn seal(&self) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
         self.submit(Command::Seal)
+    }
+
+    /// Order a read-only backup capture after outstanding control edits.
+    ///
+    /// # Errors
+    /// Rejects a closed owner or a saturated queue.
+    pub fn capture_backup(
+        &self,
+        request: BackupCapture,
+    ) -> MidgeResult<Receiver<MidgeResult<CloudBackupCut>>> {
+        self.submit(|reply| Command::Backup(Box::new(request), reply))
     }
 
     /// # Errors
@@ -240,6 +252,10 @@ impl Coordinator {
             let deadline = OperationDeadline::from_budget(self.timeout);
             match request {
                 Command::Seal(reply) => self.seal(&reply, &deadline),
+                Command::Backup(request, reply) => {
+                    let deadline = deadline.earlier(request.deadline);
+                    let _ = reply.send(self.writer.capture_backup(&request, &deadline));
+                }
                 Command::Family(edit, reply) => {
                     let deadline = deadline.earlier(edit.deadline);
                     let result = self.writer.edit_family(&edit, &deadline);

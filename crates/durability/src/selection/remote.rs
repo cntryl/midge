@@ -24,6 +24,7 @@ mod uploads;
 use super::cache_authority::CacheCut;
 use super::history::cloud as history;
 use super::wal::Link;
+pub use backup::{BackupCapture, CloudBackupCut};
 pub use handoff::Handoff;
 pub use owner::{
     CacheOwner, CloudCompaction, CloudCompactionHandle, CloudFlush, CloudFlushHandle, FamilyChange,

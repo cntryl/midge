@@ -3,6 +3,7 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, OpenMode, OpenOptions};
 use cntryl_midge_core::types::{EngineHealth, StorageVerificationReport};
 use cntryl_midge_durability::selection::local::{self, LocalSelection};
+use cntryl_midge_durability::selection::remote::CloudBackupCut;
 use cntryl_midge_durability::RecoveryPolicy;
 use std::path::Path;
 use std::sync::Arc;
@@ -489,12 +490,17 @@ fn verification_health(
     }
 }
 
+enum CapturedSelection {
+    Local(Box<LocalSelection>, ResourceBudget),
+    Cloud(Box<CloudBackupCut>),
+}
+
 pub(crate) struct VerificationBarrierGuard {
     runtime_handle: crate::runtime::RuntimeHandle,
     token: u64,
     health: EngineHealth,
     sequence: u64,
-    local_cut: Option<(Box<LocalSelection>, ResourceBudget)>,
+    selected: Option<CapturedSelection>,
     released: bool,
 }
 
@@ -505,7 +511,7 @@ impl VerificationBarrierGuard {
             token,
             health: EngineHealth::Healthy,
             sequence: 0,
-            local_cut: None,
+            selected: None,
             released: false,
         }
     }
@@ -522,8 +528,23 @@ impl VerificationBarrierGuard {
         self.sequence
     }
 
-    pub(super) fn take_local_backup(&mut self) -> Option<Box<LocalSelection>> {
-        self.local_cut.take().map(|(selection, _)| selection)
+    pub(super) fn take_local_backup(&mut self) -> MidgeResult<Option<Box<LocalSelection>>> {
+        match self.selected.take() {
+            Some(CapturedSelection::Local(selection, _)) => Ok(Some(selection)),
+            Some(CapturedSelection::Cloud(cut)) => Err(MidgeError::NotSupported(format!(
+                "cloud backup through sequence {} requires a separate cloud namespace",
+                cut.through()
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_cloud_backup(&mut self) -> Option<Box<CloudBackupCut>> {
+        match self.selected.take() {
+            Some(CapturedSelection::Cloud(cut)) => Some(cut),
+            _ => None,
+        }
     }
 
     fn acquire(
@@ -569,6 +590,27 @@ impl VerificationBarrierGuard {
                     }
                 };
             match response {
+                Some(crate::runtime::RuntimeResponse::CloudBackupBarrier {
+                    request_id: token,
+                    capture,
+                }) => {
+                    debug_assert_eq!(token, request_id);
+                    // Only the owner can bind the applied frontier to its
+                    // confirmed control revision. Drop releases on failure.
+                    let cut = capture
+                        .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                        .map_err(|error| match error {
+                            crossbeam::channel::RecvTimeoutError::Timeout => {
+                                MidgeError::Timeout("cloud backup capture expired".into())
+                            }
+                            crossbeam::channel::RecvTimeoutError::Disconnected => {
+                                MidgeError::Fenced("cloud backup owner stopped".into())
+                            }
+                        })??;
+                    pending_barrier.sequence = cut.through();
+                    pending_barrier.selected = Some(CapturedSelection::Cloud(Box::new(cut)));
+                    return Ok(pending_barrier);
+                }
                 Some(crate::runtime::RuntimeResponse::LocalStorageBarrier {
                     request_id: token,
                     health,
@@ -582,7 +624,8 @@ impl VerificationBarrierGuard {
                     let selected = capture.selected(timeout.saturating_sub(started.elapsed()))?;
                     pending_barrier.health = health;
                     pending_barrier.sequence = sequence;
-                    pending_barrier.local_cut = Some((Box::new(selected), capture.memory));
+                    pending_barrier.selected =
+                        Some(CapturedSelection::Local(Box::new(selected), capture.memory));
                     return Ok(pending_barrier);
                 }
                 Some(crate::runtime::RuntimeResponse::StorageVerificationBarrier {
@@ -704,11 +747,16 @@ pub(super) fn verify_storage_online(
             cntryl_midge_core::failpoints::fail_point!(
                 "midge::verification::after_barrier_acquired"
             );
-            let mut result = match &barrier.local_cut {
-                Some((selection, _)) if cloud_mode || !selection.belongs_to(&root) => {
+            let mut result = match &barrier.selected {
+                Some(CapturedSelection::Cloud(_)) => Err(MidgeError::Fenced(
+                    "cloud backup cut cannot verify local storage".into(),
+                )),
+                Some(CapturedSelection::Local(selection, _))
+                    if cloud_mode || !selection.belongs_to(&root) =>
+                {
                     Err(MidgeError::Fenced("foreign local verification cut".into()))
                 }
-                Some((selection, memory)) => selection
+                Some(CapturedSelection::Local(selection, memory)) => selection
                     .inspect(memory, deadline)
                     .map(|cut| selected_report(&cut, Some(runtime_health))),
                 None => verify_storage_root(
