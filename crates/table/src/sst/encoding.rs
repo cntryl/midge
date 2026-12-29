@@ -161,12 +161,11 @@ pub fn decode(data: &[u8], offset: usize) -> MidgeResult<(EntryView<'_>, usize)>
         .map_err(|_| MidgeError::Corruption("SST shared prefix exceeds u16".into()))?;
     let key_len = take_varint(data, &mut cursor)? as usize;
     let value_len = take_varint(data, &mut cursor)? as usize;
-    let sequence = u64::from_le_bytes(
-        take(data, &mut cursor, 8)?
-            .try_into()
-            .expect("exact sequence"),
-    );
-    let flags = take(data, &mut cursor, 1)?[0];
+    let (sequence, flags) = take(data, &mut cursor, 9)?
+        .split_first_chunk::<8>()
+        .expect("fixed SST entry header");
+    let sequence = u64::from_le_bytes(*sequence);
+    let flags = flags[0];
     if flags & !(EXPIRATION_PRESENT | ENTRY_TYPE_MASK) != 0 {
         return Err(MidgeError::Corruption("invalid SST entry flags".into()));
     }
