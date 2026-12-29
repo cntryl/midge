@@ -230,7 +230,7 @@ impl RuntimeState {
             &memory.foreground,
             None,
             move |state, family| {
-                SelectedTables::open_cloud(&state.fs, &selection, family, 0, memory, deadline)
+                SelectedTables::open_cloud(&state.fs, &selection, family, 0, memory, deadline, None)
             },
         )
     }

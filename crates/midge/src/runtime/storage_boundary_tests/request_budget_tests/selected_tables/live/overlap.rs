@@ -5,6 +5,7 @@ use crossbeam::channel::{bounded, Receiver, Sender, TryRecvError};
 
 mod flush;
 mod ranges;
+mod reuse;
 
 enum Pause {
     Upload,

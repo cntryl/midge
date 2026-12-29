@@ -3,7 +3,9 @@
 use super::{
     run_selected, Arc, AtomicBool, FlushIdentity, FlushWorkerResult, MidgeError, MidgeResult,
 };
-use crate::runtime::{memory::EngineMemory, read_snapshot::PreparedCloudView};
+use crate::runtime::{
+    memory::EngineMemory, read_snapshot::PreparedCloudView, sst_read_view::SstReadView,
+};
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, OperationDeadline};
 use cntryl_midge_durability::selection::{
     remote::{CloudFlush, CloudFlushHandle, CloudSelection},
@@ -17,6 +19,7 @@ pub(crate) struct CloudFlushTask {
     pub builds: super::FlushBuildMetrics,
     pub handle: CloudFlushHandle,
     pub flush: CloudFlush,
+    pub previous: Arc<SstReadView>,
     pub timeout: Duration,
     pub memory: EngineMemory,
 }
@@ -99,6 +102,7 @@ impl CloudFlushTask {
                 installed,
                 selected,
                 table.family,
+                &self.previous,
                 &fs,
                 &self.memory,
                 deadline,

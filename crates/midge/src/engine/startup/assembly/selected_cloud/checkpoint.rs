@@ -59,6 +59,7 @@ pub(super) fn publish(
             handle: handle.clone().for_recovery(scope.cloned(), earlier),
             timeout: deadline.remaining(),
             memory: memory.clone(),
+            previous: state.manifest.read_view_for(family),
             flush: CloudFlush {
                 installed: state.cloud_selection()?.clone(),
                 fs: state.fs.clone(),

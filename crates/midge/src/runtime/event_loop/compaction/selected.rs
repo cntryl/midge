@@ -92,9 +92,7 @@ impl CompactionCoordinator {
             worker.submit_cloud(CloudPublication {
                 token: token.clone(),
                 handle: owner.compaction_handle(),
-                promotion_source: token
-                    .is_promotion()
-                    .then(|| state.manifest.read_view_for(token.cf_id)),
+                previous: state.manifest.read_view_for(token.cf_id),
                 scratch: pending
                     .outputs
                     .first()

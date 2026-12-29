@@ -109,6 +109,15 @@ impl Catalog {
         self.live.tables.values().map(|p| (p.level, &p.table))
     }
 
+    /// Whether a live table has this exact verified content and binding.
+    #[must_use]
+    pub fn contains_live_table(&self, table: &VerifiedTable) -> bool {
+        self.live
+            .tables
+            .get(&table.id().table)
+            .is_some_and(|placement| &placement.table == table)
+    }
+
     // The planner checks geometry against this exact catalog. No new objects
     // are created, so one ROOT change suffices and no recovery intent is needed.
     pub(in crate::selection) fn promote(

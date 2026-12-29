@@ -119,6 +119,7 @@ impl EventLoop {
                 builds: self.state.flush_metrics.builds.clone(),
                 handle: owner.flush_handle(),
                 memory,
+                previous: self.state.manifest.read_view_for(identity.cf_id),
                 timeout: self.pipeline.storage_io_timeout,
                 flush: CloudFlush {
                     installed: self.state.cloud_selection()?.clone(),

@@ -4,7 +4,7 @@ use super::{
     CompactionPublicationToken, CompactionPublishCompletion, MidgeError, OperationDeadline,
     PreparedCloudView, SelectedReceipt,
 };
-use crate::runtime::memory::EngineMemory;
+use crate::runtime::{memory::EngineMemory, sst_read_view::SstReadView};
 use cntryl_midge_core::io::FsPath;
 use cntryl_midge_durability::selection::remote::{CloudCompaction, CloudCompactionHandle};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ pub(crate) struct CloudPublication {
     pub handle: CloudCompactionHandle,
     pub scratch: Option<Arc<super::super::local::CloudStaging>>,
     pub task: CloudCompaction,
-    pub promotion_source: Option<Arc<crate::runtime::sst_read_view::SstReadView>>,
+    pub previous: Arc<SstReadView>,
     pub memory: EngineMemory,
     pub deadline: OperationDeadline,
 }
@@ -26,7 +26,7 @@ impl CloudPublication {
             handle,
             scratch,
             mut task,
-            promotion_source,
+            previous,
             memory,
             deadline,
         } = self;
@@ -36,9 +36,9 @@ impl CloudPublication {
             task.outputs
                 .sort_unstable_by_key(|output| output.id().table);
             let valid_outputs = if task.promote {
-                task.outputs.is_empty() && token.is_promotion() && promotion_source.is_some()
+                task.outputs.is_empty() && token.is_promotion()
             } else {
-                promotion_source.is_none()
+                !token.is_promotion()
                     && task
                         .outputs
                         .iter()
@@ -80,7 +80,7 @@ impl CloudPublication {
                         }
                     }
                 })?;
-            let view = if let Some(previous) = promotion_source {
+            let view = if token.is_promotion() {
                 PreparedCloudView::promote(
                     installed.clone(),
                     selected,
@@ -93,6 +93,7 @@ impl CloudPublication {
                     installed.clone(),
                     selected,
                     token.cf_id,
+                    &previous,
                     &fs,
                     &memory,
                     &deadline,

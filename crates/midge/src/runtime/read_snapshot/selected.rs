@@ -14,7 +14,7 @@ use cntryl_midge_table::sst::{
     read_memory::{IdleReadMemory, ReadMemory, ReadShare},
     v12::Reader,
 };
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 mod cache;
 
@@ -35,6 +35,7 @@ impl PreparedCloudView {
         previous: &SstReadView,
         budget: &ResourceBudget,
     ) -> MidgeResult<Self> {
+        check_read_authority(&installed, &selected)?;
         let view = SelectedTables::promote(
             previous,
             installed.catalog(),
@@ -55,6 +56,7 @@ impl PreparedCloudView {
         installed: Arc<CloudSelection>,
         selected: Arc<CloudSelection>,
         family: u32,
+        previous: &SstReadView,
         fs: &Arc<dyn Fs>,
         memory: &crate::runtime::memory::EngineMemory,
         deadline: &cntryl_midge_core::common::OperationDeadline,
@@ -75,7 +77,15 @@ impl PreparedCloudView {
         }
         // The publication is already selected, and only this view can show it.
         let view = until_answered(deadline, || {
-            SelectedTables::open_cloud(fs, &selected, family, 0, memory, deadline)
+            SelectedTables::open_cloud(
+                fs,
+                &selected,
+                family,
+                0,
+                memory,
+                deadline,
+                Some((previous, &installed)),
+            )
         })?;
         Ok(Self {
             installed,
@@ -103,9 +113,21 @@ impl PreparedCloudView {
     }
 }
 
+fn check_read_authority(installed: &CloudSelection, selected: &CloudSelection) -> MidgeResult<()> {
+    if installed.same_read_authority(selected) {
+        Ok(())
+    } else {
+        Err(MidgeError::Fenced(
+            "cloud table read authority changed".into(),
+        ))
+    }
+}
+
 pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
     pub(super) memory: ReadMemory,
+    /// A single family's V12 table names sort in catalog identity order.
+    files: Box<[Arc<FileMeta>]>,
     through: u64,
     index: ResourceReservation,
 }
@@ -120,33 +142,28 @@ impl std::fmt::Debug for SelectedTables {
 
 /// Tables that an installed view has already verified and pinned.
 struct Pinned<'a> {
-    tables: HashMap<String, &'a VerifiedTable>,
-    files: HashMap<&'a str, &'a FileMeta>,
-    readers: &'a cache::Readers,
+    catalog: &'a Catalog,
+    selected: &'a SelectedTables,
 }
 
 impl<'a> Pinned<'a> {
-    fn new(view: &'a SstReadView, catalog: &'a Catalog, family: u32) -> Option<Self> {
+    fn new(view: &'a SstReadView, catalog: &'a Catalog) -> Option<Self> {
         Some(Self {
-            tables: catalog
-                .tables()
-                .filter(|(_, table)| table.id().family == family)
-                .map(|(_, table)| (table.id().name(), table))
-                .collect(),
-            files: view
-                .files()
-                .map(|file| (file.name.as_str(), file))
-                .collect(),
-            readers: &view.selected.as_ref()?.readers,
+            catalog,
+            selected: view.selected.as_ref()?,
         })
     }
 
     /// Match the whole verified identity, not just the name.
-    fn get(&self, name: &str, table: &VerifiedTable) -> Option<(FileMeta, PinnedTable)> {
-        if **self.tables.get(name)? != *table {
+    fn get(&self, name: &str, table: &VerifiedTable) -> Option<(&FileMeta, PinnedTable)> {
+        if !self.catalog.contains_live_table(table) {
             return None;
         }
-        Some(((*self.files.get(name)?).clone(), self.readers.pin(name)?))
+        let files = &self.selected.files;
+        let slot = files
+            .binary_search_by(|file| file.name.as_str().cmp(name))
+            .ok()?;
+        Some((files[slot].as_ref(), self.selected.readers.pin(name)?))
     }
 }
 
@@ -175,30 +192,33 @@ impl SelectedTables {
             .as_ref()
             .ok_or_else(|| MidgeError::Fenced("promotion lost pinned readers".into()))?;
         let index = budget.reserve(pinned.index.bytes(), "promoted SST index")?;
-        // A family's V12 names sort by table ID, the catalog's iteration key.
-        let mut files: Vec<_> = previous.files().cloned().collect();
-        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut files = Vec::with_capacity(pinned.files.len());
         let mut placements = new.tables().filter(belongs);
-        for file in &mut files {
+        for file in &pinned.files {
             let (level, _) = placements
                 .next()
                 .filter(|(_, table)| table.id().name() == file.name)
                 .ok_or_else(|| {
                     MidgeError::Fenced("promotion changed pinned SST identity".into())
                 })?;
-            file.level = level;
+            files.push(Arc::new(FileMeta {
+                level,
+                ..file.as_ref().clone()
+            }));
         }
         if placements.next().is_some() {
             return Err(MidgeError::Fenced("promotion missing pinned SST".into()));
         }
-        let mut view = SstReadView::new(family, files);
-        view.selected = Some(Box::new(Self {
-            readers: pinned.readers.clone(),
-            memory: pinned.memory.clone(),
-            through: pinned.through,
-            index,
-        }));
-        Ok(Some(Arc::new(view)))
+        Ok(Some(
+            Self {
+                readers: pinned.readers.clone(),
+                memory: pinned.memory.clone(),
+                files: files.into_boxed_slice(),
+                through: pinned.through,
+                index,
+            }
+            .into_view(),
+        ))
     }
 
     /// A family created by a catalog-only edit has no tables to fetch.
@@ -243,7 +263,7 @@ impl SelectedTables {
         pools: Option<&crate::runtime::memory::EngineMemory>,
         previous: Option<(&SstReadView, &Catalog)>,
     ) -> MidgeResult<Arc<SstReadView>> {
-        let pinned = previous.and_then(|(view, old)| Pinned::new(view, old, family));
+        let pinned = previous.and_then(|(view, old)| Pinned::new(view, old));
         Self::open_pinned(
             catalog,
             family,
@@ -262,6 +282,7 @@ impl SelectedTables {
         replayed_through: u64,
         memory: &crate::runtime::memory::EngineMemory,
         deadline: &cntryl_midge_core::common::OperationDeadline,
+        previous: Option<(&SstReadView, &CloudSelection)>,
     ) -> MidgeResult<Arc<SstReadView>> {
         let check = || {
             if deadline.is_expired() {
@@ -272,13 +293,19 @@ impl SelectedTables {
             Ok(())
         };
         check()?;
+        let pinned = if let Some((view, old)) = previous {
+            check_read_authority(old, selected)?;
+            Pinned::new(view, old.catalog())
+        } else {
+            None
+        };
         let view = Self::open_pinned(
             selected.catalog(),
             family,
             replayed_through,
             &memory.foreground,
             Some(memory),
-            None,
+            pinned.as_ref(),
             |table, _| selected.pin(table.id(), fs.clone(), deadline),
         )?;
         check()?;
@@ -307,6 +334,7 @@ impl SelectedTables {
         // tail and all decoded pages charge themselves when a reader opens.
         let fixed = std::mem::size_of::<Reader<'static>>()
             + std::mem::size_of::<FileMeta>()
+            + std::mem::size_of::<Arc<FileMeta>>()
             + cache::Readers::slot_bytes()
             + 16 * std::mem::size_of::<usize>();
         let bytes = count
@@ -329,11 +357,15 @@ impl SelectedTables {
             let name = table.id().name();
             let pinned = previous.and_then(|pinned| pinned.get(&name, table));
             let (file, pin, reader) = if let Some((file, pin)) = pinned {
-                (FileMeta { level, ..file }, pin, None)
+                (Cow::Borrowed(file), pin, None)
             } else {
                 let pin = pin(table, &memory)?;
                 let reader = pin.reader(memory.clone())?;
-                (file_meta(&name, family, level, &reader)?, pin, Some(reader))
+                (
+                    Cow::Owned(file_meta(&name, family, level, &reader)?),
+                    pin,
+                    Some(reader),
+                )
             };
             // The reader slot, immutable FileMeta and GC pin set each own a name.
             let key = |key: &Option<Vec<u8>>| key.as_ref().map_or(0, Vec::len);
@@ -344,20 +376,29 @@ impl SelectedTables {
             // Index entries live with the view, independent of evictable reader pages.
             index.resize(index.bytes().saturating_add(bytes), "selected SST bounds")?;
             through = through.max(file.sst_seq);
-            files.push(file);
+            files.push(Arc::new(FileMeta {
+                level,
+                ..file.into_owned()
+            }));
             match reader {
                 Some(reader) => readers.insert(name, pin, reader),
                 None => readers.retain(name, pin),
             }
         }
-        let mut view = SstReadView::new(family, files);
-        view.selected = Some(Box::new(Self {
+        Ok(Self {
             readers,
             memory,
+            files: files.into_boxed_slice(),
             through,
             index,
-        }));
-        Ok(Arc::new(view))
+        }
+        .into_view())
+    }
+
+    fn into_view(self) -> Arc<SstReadView> {
+        let mut view = SstReadView::from_shared(self.files.iter().cloned());
+        view.selected = Some(Box::new(self));
+        Arc::new(view)
     }
 }
 
@@ -397,8 +438,15 @@ impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
                 "cloud replay and table selections differ".into(),
             ));
         }
-        let view =
-            SelectedTables::open_cloud(&fs, selected, family, recovered.through, memory, deadline)?;
+        let view = SelectedTables::open_cloud(
+            &fs,
+            selected,
+            family,
+            recovered.through,
+            memory,
+            deadline,
+            None,
+        )?;
         Ok(Self::from_recovered_view(
             recovered,
             family,

@@ -1,10 +1,11 @@
 //! Slots belong to one immutable catalog. Eviction keeps the verified file
 //! handle, so a later lookup cannot pick up a replacement at the same path.
-use super::{Arc, HashMap, MidgeError, MidgeResult, ReadMemory, Reader};
+use super::{Arc, MidgeError, MidgeResult, ReadMemory, Reader};
 use cntryl_midge_durability::selection::table::PinnedTable;
 use cntryl_midge_table::sst::read_memory::{IdleReadMemory, ReadShare};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 
 struct Slot {
     pin: PinnedTable,

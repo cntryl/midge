@@ -99,6 +99,17 @@ impl CloudSelection {
         &self.root
     }
 
+    /// Whether these cuts share the same provider handles and writer authority.
+    #[must_use]
+    pub fn same_read_authority(&self, other: &Self) -> bool {
+        self.stores.same_handles(&other.stores)
+            && self.namespace == other.namespace
+            && self.writer_epoch == other.writer_epoch
+            && self.root.database == other.root.database
+            && self.root.owner == other.root.owner
+            && self.root.epoch == other.root.epoch
+    }
+
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog

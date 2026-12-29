@@ -80,7 +80,7 @@ impl SstReadView {
         )
     }
 
-    fn from_shared(files: impl IntoIterator<Item = Arc<FileMeta>>) -> Self {
+    pub(super) fn from_shared(files: impl IntoIterator<Item = Arc<FileMeta>>) -> Self {
         let mut l0 = Vec::new();
         let mut level_files = BTreeMap::<u32, Vec<Arc<FileMeta>>>::new();
         let mut pinned_sst_names = HashSet::new();
