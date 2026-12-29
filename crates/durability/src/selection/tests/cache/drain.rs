@@ -3,6 +3,9 @@ use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_storage::object_store::Operation;
 use std::time::Duration;
 
+mod owner;
+mod split;
+
 fn wal_puts(cloud: &SimulatedObjectStore) -> usize {
     cloud
         .trace()

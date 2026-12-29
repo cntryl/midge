@@ -4,7 +4,6 @@ use super::{
     history, BlockingCloud, CloudStorage, ControlStore, Identity, Link, MidgeError, MidgeResult,
     OperationDeadline, Root, Writer,
 };
-use crate::selection::cache_authority::CacheCut;
 use crate::selection::{
     invalid, local,
     namespace::Namespace,
@@ -13,9 +12,14 @@ use crate::selection::{
 };
 use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::traits::SelectedWalPrefix;
-use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::io::{FsError, ReadFs};
 use std::sync::Arc;
+
+mod cache;
+#[cfg(test)]
+pub(in crate::selection) use cache::CachePublication;
+pub(in crate::selection) use cache::{CacheUpload, StagedCacheWal};
 
 #[derive(Clone)]
 pub struct UploadPlan {
@@ -76,6 +80,7 @@ impl UploadPlan {
         }
         let (prefix, previous) = crate::selection::history::sealed_segment(fs, &cache, segment)?;
         self.stage_prefix(fs, prefix, previous, memory, deadline, Stage::New)
+            .map(|(staged, _)| staged)
     }
 
     fn stage_prefix(
@@ -86,15 +91,16 @@ impl UploadPlan {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
         mode: Stage,
-    ) -> MidgeResult<StagedWal> {
+    ) -> MidgeResult<(StagedWal, ResourceReservation)> {
         let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
-        let _resident = memory.reserve(bytes.saturating_mul(3), "cached WAL upload")?;
+        let resident = memory.reserve(bytes.saturating_mul(3), "cached WAL upload")?;
         let path = local::segment_path(prefix.segment);
         let file = fs
             .open_read(&path)
             .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
         let body = file.read_at(0, prefix.end).map_err(FsError::into_midge)?;
-        self.stage_body(&body, prefix, previous, deadline, mode)
+        let staged = self.stage_body(&body, prefix, previous, deadline, mode)?;
+        Ok((staged, resident))
     }
 
     /// Upload a complete segment and verify it in bounded ranges. The caller
@@ -150,77 +156,7 @@ impl UploadPlan {
     }
 }
 
-impl Writer<'_> {
-    /// Seal the queued private prefix, then publish exactly that prefix in
-    /// predecessor order. Call from the cloud coordinator outside the WAL
-    /// worker. Only a returned barrier attests to remote selection.
-    ///
-    /// # Errors
-    /// Withholds the barrier on pressure, stale authority, an unavailable
-    /// worker, incomplete history or any uncertain local or provider result.
-    pub fn drain_cache(
-        &mut self,
-        memory: &ResourceBudget,
-        deadline: &OperationDeadline,
-    ) -> MidgeResult<CacheBarrier> {
-        let cut = self.seal_cache(deadline)?;
-        self.publish_cache(&cut, memory, deadline)
-    }
-
-    pub(in crate::selection) fn seal_cache(
-        &self,
-        deadline: &OperationDeadline,
-    ) -> MidgeResult<CacheCut> {
-        self.check()?;
-        let worker = self
-            .cache
-            .as_ref()
-            .and_then(|cache| cache.worker.get())
-            .ok_or_else(|| MidgeError::Busy("no private WAL worker".into()))?;
-        worker.seal(deadline)
-    }
-
-    pub(in crate::selection) fn publish_cache(
-        &mut self,
-        cut: &CacheCut,
-        memory: &ResourceBudget,
-        deadline: &OperationDeadline,
-    ) -> MidgeResult<CacheBarrier> {
-        self.check()?;
-        let cache = self
-            .cache
-            .clone()
-            .filter(|cache| cut.source.ptr_eq(&Arc::downgrade(cache)))
-            .ok_or_else(|| MidgeError::Fenced("foreign private WAL barrier".into()))?;
-        cache.check()?;
-        if self.tip != cut.tip {
-            let plan = self.upload_plan()?;
-            let fs = cache.fs.as_ref();
-            let covered = self.tip.map_or(0, |tip| tip.segment);
-            crate::selection::history::visit_prefixes(fs, &cut.root, |prefix, previous| {
-                if prefix.segment <= covered || Some(prefix) == cut.root.active {
-                    return Ok(());
-                }
-                if previous != self.tip {
-                    return Err(invalid("private barrier diverges from remote WAL"));
-                }
-                let staged =
-                    plan.stage_prefix(fs, prefix, previous, memory, deadline, Stage::Recover)?;
-                self.publish_wal(*uuid::Uuid::new_v4().as_bytes(), &staged, deadline)
-            })?;
-        }
-        if self.tip != cut.tip {
-            return Err(invalid("private barrier does not match selected WAL"));
-        }
-        self.check()?;
-        cache.check()?;
-        Ok(CacheBarrier {
-            selected: self.selected.clone(),
-            tip: self.tip,
-            next: cut.next,
-        })
-    }
-
+impl Writer {
     #[must_use]
     pub fn wal_tip(&self) -> Option<Link> {
         self.tip
@@ -303,7 +239,7 @@ impl ControlStore {
         };
         let io = BlockingCloud::new(&self.cloud, deadline);
         crate::selection::history::unpublished_prefixes(fs, cache, snapshot.tip, |prefix| {
-            let staged =
+            let (staged, _resident) =
                 plan.stage_prefix(fs, prefix, snapshot.tip, memory, deadline, Stage::Recover)?;
             let link = staged.proof.summary.link;
             // Each intermediate history head has a distinct immutable name.

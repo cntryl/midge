@@ -2,7 +2,7 @@
 use super::{history, BlockingCloud, Catalog, Identity, MidgeResult, OperationDeadline, Writer};
 use crate::selection::table::{FrozenFlush, VerifiedTable};
 
-impl Writer<'_> {
+impl Writer {
     /// Bind a flush of the caller's complete frozen family through this cut.
     ///
     /// # Errors

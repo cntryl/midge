@@ -189,7 +189,21 @@ impl crate::selection::local::LocalSelection {
     pub fn runtime_manifest(&self) -> MidgeResult<crate::metadata::Manifest> {
         let catalog = self.catalog();
         catalog.validate_root(self.root())?;
-        let families = catalog
+        Ok(catalog.project_families())
+    }
+}
+
+impl crate::selection::remote::CloudSelection {
+    /// Project the catalog captured with this exact writer selection.
+    #[must_use]
+    pub fn runtime_manifest(&self) -> crate::metadata::Manifest {
+        self.catalog().project_families()
+    }
+}
+
+impl Catalog {
+    fn project_families(&self) -> crate::metadata::Manifest {
+        let families = self
             .families()
             .filter(|&(id, _)| id != 0)
             .map(|(id, name)| crate::metadata::ColumnFamilyMeta {
@@ -202,14 +216,9 @@ impl crate::selection::local::LocalSelection {
                 reclaimed: false,
             })
             .collect();
-        Ok(crate::metadata::Manifest::selected_families(
-            catalog.live.frontiers.clone(),
-            families,
-        ))
+        crate::metadata::Manifest::selected_families(self.live.frontiers.clone(), families)
     }
-}
 
-impl Catalog {
     // Private WAL admission needs family incarnations and frontiers only.
     // The shared selection remains the sole authority for table membership.
     pub(super) fn cache_families(

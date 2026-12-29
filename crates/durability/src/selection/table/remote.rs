@@ -50,6 +50,21 @@ pub struct RemoteView {
 }
 
 impl RemoteView {
+    // The owned handle keeps the provider's immutable generation and uses a
+    // conditional range for every miss, including after reader eviction.
+    pub(in crate::selection) fn into_pin(self) -> MidgeResult<super::PinnedTable> {
+        let file: Box<dyn super::ReadFile> = super::open_persistent_handle(
+            &self.fs,
+            &super::FsPath::new(self.id.name()),
+            super::OpenOptions::READ_ONLY,
+        )
+        .map_err(super::FsError::into_midge)?;
+        Ok(super::PinnedTable {
+            file: Arc::from(file),
+            id: self.id,
+        })
+    }
+
     #[must_use]
     pub fn with_block_cache(mut self, cache: Arc<RemoteBlockCache>) -> Self {
         self.fs = self.fs.with_block_cache(cache);
@@ -69,6 +84,19 @@ impl RemoteView {
 }
 
 impl VerifiedTable {
+    /// Extra retained storage for the remote handle and its private copy of
+    /// the key and provider identity. Local handles have no such copy.
+    #[must_use]
+    pub fn remote_pin_bytes(&self) -> usize {
+        self.remote.as_ref().map_or(0, |version| {
+            size_of::<RemoteSstFs>()
+                + size_of::<ObjectMetadata>()
+                + self.id.remote_key().len()
+                + version.etag.len()
+                + version.generation.id().len()
+        })
+    }
+
     pub(in crate::selection) fn copy_to(
         &mut self,
         copy: &crate::selection::objects::CopyObjects<'_>,

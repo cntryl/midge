@@ -17,13 +17,20 @@ use std::time::{Duration, Instant};
 mod backup;
 mod cache;
 mod handoff;
+mod owner;
 mod publication;
+mod reads;
 mod uploads;
+use super::cache_authority::CacheCut;
 use super::history::cloud as history;
 use super::wal::Link;
 pub use handoff::Handoff;
-pub use uploads::CacheBarrier;
-pub use uploads::{StagedWal, UploadPlan};
+pub use owner::{CacheOwner, PrivateSeal};
+pub use reads::CloudSelection;
+#[cfg(test)]
+pub(super) use uploads::CachePublication;
+pub use uploads::{CacheBarrier, StagedWal, UploadPlan};
+pub(super) use uploads::{CacheUpload, StagedCacheWal};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
 const MAGIC: [u8; 8] = *b"MDGECL11";
@@ -123,6 +130,7 @@ impl Control {
     }
 }
 
+#[derive(Clone)]
 pub struct ControlStore {
     cloud: Arc<CloudStorage>,
     edit_memory: ResourceBudget,
@@ -138,8 +146,10 @@ struct Snapshot {
     tip: Option<Link>,
 }
 
-pub struct Writer<'a> {
-    store: &'a ControlStore,
+pub struct Writer {
+    // Cloning the store shares the clock, provider and budget. The control
+    // revision and the right to advance it remain unique to this writer.
+    store: ControlStore,
     current: Control,
     version: ObjectMetadata,
     selected: Root,
@@ -293,7 +303,7 @@ impl ControlStore {
         attempt: Identity,
         genesis: Genesis,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<Writer<'_>> {
+    ) -> MidgeResult<Writer> {
         if genesis.database != self.database
             || genesis.epoch == 0
             || genesis.owner == [0; 16]
@@ -335,11 +345,7 @@ impl ControlStore {
 
     /// # Errors
     /// Refuses live ownership, history damage, revision races and epoch overflow.
-    pub fn acquire(
-        &self,
-        owner: Identity,
-        deadline: &OperationDeadline,
-    ) -> MidgeResult<Writer<'_>> {
+    pub fn acquire(&self, owner: Identity, deadline: &OperationDeadline) -> MidgeResult<Writer> {
         let (old, version, snapshot) = self.recover(deadline)?;
         if owner == [0; 16] {
             return Err(invalid("empty writer identity"));
@@ -357,7 +363,7 @@ impl ControlStore {
         version: ObjectMetadata,
         snapshot: Snapshot,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<Writer<'_>> {
+    ) -> MidgeResult<Writer> {
         let control = Control {
             owner,
             handoff: None,
@@ -382,12 +388,12 @@ impl ControlStore {
         snapshot: Snapshot,
         condition: &StoragePrecondition,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<Writer<'_>> {
+    ) -> MidgeResult<Writer> {
         let valid_until = self.valid_until(current.expires)?;
         let version = self.compare(&current, condition, deadline)?;
         let takeover = current.epoch != snapshot.root.epoch;
         let writer = Writer {
-            store: self,
+            store: self.clone(),
             current,
             version,
             tip: snapshot.tip,
@@ -420,7 +426,7 @@ impl ControlStore {
     }
 }
 
-impl Writer<'_> {
+impl Writer {
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog

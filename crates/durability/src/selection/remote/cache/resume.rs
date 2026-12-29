@@ -24,13 +24,13 @@ struct Takeover<'a> {
 }
 
 impl Takeover<'_> {
-    fn claim<'s>(
+    fn claim(
         &self,
-        store: &'s ControlStore,
+        store: &ControlStore,
         old: &Control,
         version: ObjectMetadata,
         snapshot: Snapshot,
-    ) -> MidgeResult<Writer<'s>> {
+    ) -> MidgeResult<Writer> {
         let io = BlockingCloud::new(&store.cloud, self.deadline);
         let owner = snapshot.root.owner;
         let epoch = snapshot.root.epoch;
@@ -101,7 +101,7 @@ impl ControlStore {
         owner: Identity,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<(Writer<'_>, CacheJournal, RecoveredWal)> {
+    ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
         if owner == [0; 16] {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }

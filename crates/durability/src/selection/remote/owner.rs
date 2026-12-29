@@ -1,0 +1,287 @@
+//! The coordinator is the sole holder of the control writer. A seal returns
+//! the new private position first. Only its second receipt proves cloud
+//! durability. Upload work has no authority to select or renew a root.
+
+use super::{
+    CacheBarrier, CacheUpload, MidgeError, MidgeResult, OperationDeadline, ResourceBudget,
+    StagedCacheWal, Writer,
+};
+use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
+use crate::wal::traits::SelectedWalPrefix;
+use cntryl_midge_core::io::Fs;
+use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// The private position can be installed while the upload is still pending.
+/// Never install the old position again when the cloud reply arrives.
+pub struct PrivateSeal {
+    pub next: SelectedWalPrefix,
+    pub publication: Receiver<MidgeResult<CacheBarrier>>,
+}
+
+enum Command {
+    Seal(Sender<MidgeResult<PrivateSeal>>),
+    Reserve {
+        sequence: u64,
+        segment: u64,
+        reply: Sender<MidgeResult<SelectedWalPrefix>>,
+    },
+    Release(Sender<MidgeResult<()>>),
+}
+
+/// One bounded mailbox per selected cloud writer. Shutdown must drain, close
+/// the private WAL worker, then request release. Drop alone never releases.
+pub struct CacheOwner {
+    authority: Weak<CacheAuthority>,
+    epoch: u64,
+    requests: Option<Sender<Command>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for CacheOwner {
+    fn drop(&mut self) {
+        self.requests.take();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl CacheOwner {
+    /// # Errors
+    /// Rejects stale ownership or a private writer for another filesystem.
+    pub fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {
+        let cache = self
+            .authority
+            .upgrade()
+            .filter(|cache| epoch == self.epoch && Arc::ptr_eq(&cache.fs, fs))
+            .ok_or_else(|| MidgeError::Fenced("foreign private cache".into()))?;
+        cache.check()?;
+        cache
+            .worker
+            .get()
+            .ok_or_else(|| MidgeError::Fenced("private WAL worker unavailable".into()))?
+            .ensure_running()
+    }
+
+    /// # Errors
+    /// Refuses a closed owner or a full control queue before admission.
+    pub fn seal(&self) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
+        self.submit(Command::Seal)
+    }
+
+    /// # Errors
+    /// Refuses to queue a reservation on a saturated or closed owner.
+    pub fn reserve(
+        &self,
+        sequence: u64,
+        segment: u64,
+    ) -> MidgeResult<Receiver<MidgeResult<SelectedWalPrefix>>> {
+        self.submit(|reply| Command::Reserve {
+            sequence,
+            segment,
+            reply,
+        })
+    }
+
+    /// # Errors
+    /// Requires closure at the exact shared tip. A missing reply is uncertain.
+    pub fn release(self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        if deadline.is_expired() {
+            return Err(MidgeError::Timeout("cloud release expired".into()));
+        }
+        let reply = self.submit(Command::Release)?;
+        reply
+            .recv_timeout(deadline.remaining())
+            .map_err(|_| MidgeError::OutcomeUnknown("cloud release receipt unavailable".into()))?
+    }
+
+    fn submit<T>(
+        &self,
+        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+    ) -> MidgeResult<Receiver<MidgeResult<T>>> {
+        let (response, receipt) = bounded(1);
+        let stopped = || MidgeError::Fenced("cloud control worker stopped".into());
+        self.requests
+            .as_ref()
+            .ok_or_else(stopped)?
+            .try_send(command(response))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => MidgeError::Busy("cloud control queue full".into()),
+                TrySendError::Disconnected(_) => stopped(),
+            })?;
+        Ok(receipt)
+    }
+}
+
+impl Writer {
+    /// Check the private claim against this exact reservation before handing
+    /// its append worker to the runtime.
+    ///
+    /// # Errors
+    /// Rejects a foreign filesystem, stale grant or unrelated cache worker.
+    pub fn check_cache_binding(&self, journal: &CacheJournal, fs: &Arc<dyn Fs>) -> MidgeResult<()> {
+        self.check()?;
+        let root = journal.selected()?;
+        if root.remote_ancestor != Some(self.selected.identity()?)
+            || !self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| journal.bound_to(cache) && Arc::ptr_eq(fs, &cache.fs))
+        {
+            return Err(MidgeError::Fenced(
+                "mismatched private cache binding".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Transfer the unique writer after binding its ordered private WAL worker.
+    ///
+    /// # Errors
+    /// Refuses a missing worker, an expired claim or failure to start the owner.
+    pub fn into_cache_owner(
+        self,
+        memory: ResourceBudget,
+        timeout: Duration,
+    ) -> MidgeResult<CacheOwner> {
+        self.cache_worker(&OperationDeadline::from_budget(timeout))?;
+        let epoch = self.current.epoch;
+        let authority = Arc::downgrade(
+            self.cache
+                .as_ref()
+                .ok_or_else(|| MidgeError::Fenced("no private WAL cache".into()))?,
+        );
+        let (requests, receiver) = bounded(1);
+        let (uploads, work) = bounded::<Body>(1);
+        let body = thread::Builder::new()
+            .name("midge-cache-upload".into())
+            .spawn(move || {
+                for job in work {
+                    let result = job.upload.stage(&memory, &job.deadline);
+                    let _ = job.reply.send(result);
+                }
+            })?;
+        let control = thread::Builder::new()
+            .name("midge-cloud-control".into())
+            .spawn(move || {
+                Coordinator {
+                    writer: self,
+                    uploads,
+                    timeout,
+                }
+                .run(&receiver);
+            })?;
+        Ok(CacheOwner {
+            epoch,
+            authority,
+            requests: Some(requests),
+            threads: vec![control, body],
+        })
+    }
+}
+
+struct Body {
+    upload: CacheUpload,
+    deadline: OperationDeadline,
+    reply: Sender<MidgeResult<StagedCacheWal>>,
+}
+
+struct Coordinator {
+    writer: Writer,
+    uploads: Sender<Body>,
+    timeout: Duration,
+}
+
+impl Coordinator {
+    fn run(mut self, requests: &Receiver<Command>) {
+        while let Ok(request) = self.writer.receive(requests, self.timeout) {
+            let deadline = OperationDeadline::from_budget(self.timeout);
+            match request {
+                Command::Seal(reply) => self.seal(&reply, &deadline),
+                Command::Reserve {
+                    sequence,
+                    segment,
+                    reply,
+                } => {
+                    let _ = reply.send(self.writer.reserve_cache(sequence, segment, &deadline));
+                }
+                Command::Release(reply) => {
+                    let _ = reply.send(self.writer.release(&deadline));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn seal(&mut self, reply: &Sender<MidgeResult<PrivateSeal>>, deadline: &OperationDeadline) {
+        let cut = match self.writer.seal_with_grant(deadline) {
+            Ok(cut) => cut,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let (completed, publication) = bounded(1);
+        let _ = reply.send(Ok(PrivateSeal {
+            next: cut.next(),
+            publication,
+        }));
+        // Even a departed waiter cannot cancel the already admitted cut.
+        let result = self
+            .writer
+            .drive_publication(&cut, deadline, |writer, upload| {
+                let (reply, receipt) = bounded(1);
+                self.uploads
+                    .send(Body {
+                        upload,
+                        deadline: *deadline,
+                        reply,
+                    })
+                    .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;
+                // A late provider effect stays owned until its terminal result.
+                // The original operation deadline still bounds the following CAS.
+                writer.receive(&receipt, self.timeout)?
+            });
+        let _ = completed.send(result);
+    }
+}
+
+impl Writer {
+    // Only an actual rotation at the end of the grant needs another
+    // reservation. An idle barrier must not allocate a segment.
+    fn seal_with_grant(&mut self, deadline: &OperationDeadline) -> MidgeResult<super::CacheCut> {
+        let limit = self.selected.segment_limit;
+        if self.cache_worker(deadline)?.needs_segment_after(limit) {
+            let next = limit.checked_add(1024).ok_or_else(|| {
+                MidgeError::ResourceLimit("cloud WAL segment space exhausted".into())
+            })?;
+            self.reserve_cache(self.selected.sequence_limit, next, deadline)?;
+        }
+        self.seal_cache(deadline)
+    }
+
+    // Apply the same heartbeat policy while idle and while a body is in flight.
+    // Check before each dequeue so a permanently ready queue cannot starve it.
+    fn receive<T>(&mut self, source: &Receiver<T>, timeout: Duration) -> MidgeResult<T> {
+        let margin = Duration::from_millis(self.store.ttl) / 2;
+        loop {
+            self.check()?;
+            let left = self.valid_until.saturating_duration_since(Instant::now());
+            if left <= margin {
+                let renewal = OperationDeadline::from_budget(timeout.min(left));
+                self.renew(&renewal)?;
+                continue;
+            }
+            match source.recv_timeout(left.saturating_sub(margin)) {
+                Ok(value) => return Ok(value),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(MidgeError::Fenced("cloud worker disconnected".into()));
+                }
+            }
+        }
+    }
+}

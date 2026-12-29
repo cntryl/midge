@@ -26,6 +26,11 @@ pub(super) struct ExtendRequest {
 }
 
 impl CacheHandle {
+    pub(in crate::selection) fn needs_segment_after(&self, limit: u64) -> bool {
+        let progress = self.progress.lock();
+        progress.selected.segment_id == limit && progress.tail.last_seq.is_some()
+    }
+
     pub(in crate::selection) fn ensure_running(&self) -> MidgeResult<()> {
         if self.progress.lock().stopped {
             return Err(MidgeError::Fenced("journal worker stopped".into()));

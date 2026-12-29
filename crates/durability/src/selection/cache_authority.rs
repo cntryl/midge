@@ -25,12 +25,28 @@ pub(super) struct CacheAuthority {
     progress: Mutex<Progress>,
 }
 
-/// The immutable private selection returned by one ordered worker barrier.
+/// Immutable private selection from one ordered worker barrier. This receipt
+/// permits local appends on the successor. Remote coverage is still pending.
 pub(super) struct CacheCut {
-    pub source: Weak<CacheAuthority>,
-    pub root: Root,
-    pub tip: Option<Link>,
-    pub next: SelectedWalPrefix,
+    pub(super) source: Weak<CacheAuthority>,
+    pub(super) root: Root,
+    pub(super) tip: Option<Link>,
+    pub(super) next: SelectedWalPrefix,
+}
+
+impl CacheCut {
+    /// The selected local position when the worker completed this barrier.
+    #[must_use]
+    pub fn next(&self) -> SelectedWalPrefix {
+        self.next
+    }
+
+    /// The final sealed link to select remotely, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn tip(&self) -> Option<Link> {
+        self.tip
+    }
 }
 
 /// Sent only by the bound cloud writer after its conditional update succeeds.

@@ -15,7 +15,7 @@ pub struct Handoff<'a> {
     valid_until: Instant,
 }
 
-impl Writer<'_> {
+impl Writer {
     /// Consume the incumbent after admission has stopped and all logged writes
     /// and unlogged family flushes have reached the supplied shared selection.
     /// The coordinator owns the drain. This step checks its exact final root.
@@ -73,7 +73,7 @@ impl ControlStore {
     }
 }
 
-impl<'a> Handoff<'a> {
+impl Handoff<'_> {
     fn check(&self) -> MidgeResult<()> {
         if self
             .store
@@ -95,7 +95,7 @@ impl<'a> Handoff<'a> {
 
     /// # Errors
     /// A conflict, lost authority or unresolved response cannot grant a writer.
-    pub fn accept(self, deadline: &OperationDeadline) -> MidgeResult<Writer<'a>> {
+    pub fn accept(self, deadline: &OperationDeadline) -> MidgeResult<Writer> {
         self.check()?;
         self.store.claim(
             self.owner,

@@ -49,7 +49,7 @@ impl super::Control {
     }
 }
 
-impl Writer<'_> {
+impl Writer {
     // Prepare and charge the private admission view before publishing any
     // remote object. Only a confirmed control replacement can install it.
     pub(super) fn edit_families<T>(
@@ -59,12 +59,12 @@ impl Writer<'_> {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let cache = self.cache.clone();
-        let memory = &self.store.edit_memory;
+        let memory = self.store.edit_memory.clone();
         let (value, families) = self.edit_catalog(publication, deadline, |catalog| {
             let value = edit(catalog)?;
             let families = cache
                 .as_ref()
-                .map(|_| catalog.cache_families(publication, memory))
+                .map(|_| catalog.cache_families(publication, &memory))
                 .transpose()?;
             Ok((value, families))
         })?;
@@ -204,7 +204,10 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn cache_worker(&self, deadline: &OperationDeadline) -> MidgeResult<&local::CacheHandle> {
+    pub(super) fn cache_worker(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<&local::CacheHandle> {
         self.check()?;
         if deadline.is_expired() {
             return Err(MidgeError::Timeout("cache reservation expired".into()));

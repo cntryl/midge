@@ -193,6 +193,10 @@ impl CacheJournal {
         })
     }
 
+    pub(in crate::selection) fn bound_to(&self, cache: &Arc<CacheAuthority>) -> bool {
+        self.authority.ptr_eq(&Arc::downgrade(cache))
+    }
+
     fn check(&self) -> MidgeResult<()> {
         self.authority
             .upgrade()

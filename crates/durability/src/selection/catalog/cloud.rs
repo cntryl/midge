@@ -19,6 +19,18 @@ impl Encoded {
 }
 
 impl Catalog {
+    pub(in crate::selection) fn live_table(
+        &self,
+        id: crate::selection::table::TableId,
+    ) -> MidgeResult<&super::VerifiedTable> {
+        self.live
+            .tables
+            .get(&id.table)
+            .map(|placement| &placement.table)
+            .filter(|table| table.id() == id)
+            .ok_or_else(|| invalid("table outside the selected cloud catalog"))
+    }
+
     pub(in crate::selection) fn copy_to(
         &mut self,
         copy: &crate::selection::objects::CopyObjects<'_>,
