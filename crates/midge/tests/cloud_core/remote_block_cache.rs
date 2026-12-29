@@ -238,13 +238,12 @@ fn should_fall_through_to_provider_given_corrupted_cache_files_when_read() {
 #[test]
 fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_set_exceeds_it() {
     // Arrange: a 32 MiB local budget gives the cache an 8 MiB share under 12 MiB
-    // of published data (twelve 1 MiB SSTs).
+    // of published data. Spread the SSTs across families to stay below the L0
+    // pressure threshold and keep compaction from racing cache measurement.
     const LOCAL_BUDGET: u64 = 32 * 1024 * 1024;
     const CACHE_SHARE: u64 = LOCAL_BUDGET / 4;
-    const SSTS: usize = 12;
-    // Background compaction may have one insert in flight, whose 64 KiB block
-    // is on disk before the entries it evicts are removed.
-    const IN_FLIGHT_SLACK: u64 = 2 * 64 * 1024;
+    const FAMILIES: [&str; 3] = ["data-a", "data-b", "data-c"];
+    const KEYS_PER_FAMILY: usize = SST_COUNT * KEYS_PER_SST;
     let dir = tempfile::tempdir().expect("database directory");
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let options = |cache: &Path| {
@@ -258,39 +257,40 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .object_store_for_testing(Arc::new(store.process()))
         .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
         .local_storage_budget(LOCAL_BUDGET)
-        // Twelve L0 files plus their frozen generations would hit the L0
-        // ceiling without compaction; the cache bound does not depend on it.
-        .background_compaction(true)
+        .background_compaction(false)
         .build()
         .expect("provider options")
     };
     let mut engine = Engine::open(options(dir.path())).expect("seed engine");
-    let cf = engine.create_column_family("data").expect("create CF");
-    for sst in 0..SSTS {
-        for chunk in 0..KEYS_PER_SST / 32 {
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("write transaction");
-            for index in 0..32 {
-                let global = sst * KEYS_PER_SST + chunk * 32 + index;
-                tx.put(key(global), value(global), None).expect("put");
+    for (family, name) in FAMILIES.into_iter().enumerate() {
+        let cf = engine.create_column_family(name).expect("create CF");
+        for sst in 0..SST_COUNT {
+            let first = family * KEYS_PER_FAMILY + sst * KEYS_PER_SST;
+            for offset in (0..KEYS_PER_SST).step_by(KEYS_PER_COMMIT) {
+                let mut tx = engine
+                    .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                    .expect("write transaction");
+                for index in first + offset..first + offset + KEYS_PER_COMMIT {
+                    tx.put(key(index), value(index), None).expect("put");
+                }
+                tx.commit(WriteOptions::cloud_strict())
+                    .expect("cloud commit");
             }
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            engine.flush_cf(&cf).expect("flush");
         }
-        engine.flush_cf(&cf).expect("flush");
     }
     engine.shutdown(Duration::from_secs(30)).expect("shutdown");
     drop(engine);
     let mut engine = Engine::open(options(dir.path())).expect("cold engine");
-    let cf = engine.get_column_family("data").expect("recovered CF");
 
     // Act: read every key once, then publish one more SST.
-    {
+    for (family, name) in FAMILIES.into_iter().enumerate() {
+        let cf = engine.get_column_family(name).expect("recovered CF");
         let tx = engine
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .expect("read transaction");
-        for index in 0..SSTS * KEYS_PER_SST {
+        let first = family * KEYS_PER_FAMILY;
+        for index in first..first + KEYS_PER_FAMILY {
             let actual = tx.get(&key(index)).expect("get").expect("key present");
             assert_eq!(actual.as_ref(), value(index).as_slice(), "key {index}");
         }
@@ -299,6 +299,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .iter()
         .map(|path| std::fs::metadata(path).expect("entry metadata").len())
         .sum();
+    let cf = engine.get_column_family(FAMILIES[0]).expect("recovered CF");
     let mut tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .expect("write transaction");
@@ -313,7 +314,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         "cache holds only {cached_bytes} bytes"
     );
     assert!(
-        cached_bytes <= CACHE_SHARE + IN_FLIGHT_SLACK,
+        cached_bytes <= CACHE_SHARE,
         "cache holds {cached_bytes} bytes against a {CACHE_SHARE}-byte share"
     );
     engine.shutdown(Duration::from_secs(30)).expect("shutdown");

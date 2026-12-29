@@ -73,11 +73,9 @@ impl EventLoop {
         {
             return Ok(false);
         }
-        // A freeze stamps `state.sequence`, which already covers every staged
-        // member's commit. Those members are not in the memtable yet, so the
-        // frozen generation's flush frontier would outrun its records. End
-        // the group instead; the member is re-admitted once they are applied.
-        // Growth is no proxy: an empty-range delete stages a commit with none.
+        // End the group before freezing so its prepared members can apply.
+        // The frozen generation must contain the writes covered by its frontier.
+        // The prepared-member check does not depend on the growth estimate.
         if !self.admit_cloud_memtable_growth(&growth, window, !group_has_prepared_member)? {
             return Ok(false);
         }
@@ -540,14 +538,14 @@ mod tests {
     }
 
     #[test]
-    fn should_not_freeze_while_member_with_no_growth_is_staged_when_follower_needs_freeze(
+    fn should_defer_a_follower_freeze_when_staged_growth_is_empty_but_a_commit_is_prepared(
     ) -> MidgeResult<()> {
-        use super::super::wal::ApplyTransactionRequest;
-        use crate::runtime::{ConflictPolicy, RuntimeMsg, RuntimeResponse};
+        use crate::runtime::actors::wal::TransactionAppendParams;
+        use crate::runtime::ConflictPolicy;
         use cntryl_midge_durability::wal::DurabilityPolicy;
 
-        // Arrange: an empty-range delete stages a commit sequence but adds no
-        // growth; the follower alone fits the window but not beside the seed.
+        // Arrange: prepare a real commit without recording its growth in the
+        // collector. The follower alone fits the window, but not beside the seed.
         let (_directory, mut event_loop) = fixture()?;
         event_loop.state.get_cf(0).unwrap().memtable.put_with_seq(
             b"seed".to_vec(),
@@ -556,58 +554,61 @@ mod tests {
             None,
         )?;
         event_loop.state.sequence = 1;
-        let (messages, message_rx) = crossbeam::channel::unbounded();
-        let first_rx = event_loop.routing.router.register(7501, "ApplyTransaction");
-        let second_rx = event_loop.routing.router.register(7502, "ApplyTransaction");
-        messages
-            .send(RuntimeMsg::ApplyTransaction {
-                charge: None,
-                request_id: 7502,
-                ops: vec![TransactionOp::Put {
-                    cf_id: 0,
-                    key: bytes::Bytes::from_static(b"second"),
-                    value: bytes::Bytes::from(vec![3; 18 * 1024]),
-                    ttl_seconds: None,
-                    insert_only: false,
-                }],
-                assertions: Vec::new(),
-                durability_policy: Some(DurabilityPolicy::Strict),
-                start_sequence: None,
-                conflict_policy: ConflictPolicy::LastWriteWins,
-                response_tx: None,
-                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
-            })
-            .unwrap();
+        let put = |key: &'static [u8], len| TransactionOp::Put {
+            cf_id: 0,
+            key: bytes::Bytes::from_static(key),
+            value: bytes::Bytes::from(vec![3; len]),
+            ttl_seconds: None,
+            insert_only: false,
+        };
+        let params = |request_id, op| TransactionAppendParams {
+            request_id,
+            ops: vec![op],
+            assertions: Vec::new(),
+            durability_policy: Some(DurabilityPolicy::Strict),
+            start_sequence: None,
+            conflict_policy: ConflictPolicy::LastWriteWins,
+        };
+        let prepared = event_loop
+            .actors
+            .wal_actor
+            .prepare_transaction_append(&mut event_loop.state, params(7501, put(b"first", 1)))?;
+        let follower = put(b"second", 18 * 1024);
+        let mut staged_growth = HashMap::new();
 
         // Act
-        event_loop.apply_transaction_with_coalescing(
-            &message_rx,
-            ApplyTransactionRequest {
-                charge: None,
-                validation: None,
-                request_id: 7501,
-                ops: vec![TransactionOp::DeleteRange {
-                    cf_id: 0,
-                    start_key: bytes::Bytes::from_static(b"b"),
-                    end_key: bytes::Bytes::from_static(b"a"),
-                }],
-                assertions: Vec::new(),
-                durability_policy: Some(DurabilityPolicy::Strict),
-                start_sequence: None,
-                conflict_policy: ConflictPolicy::LastWriteWins,
-                caller: cntryl_midge_core::telemetry::CallerSpan::default(),
-            },
-            2,
-        );
+        let follower_ops = std::slice::from_ref(&follower);
+        let admitted_while_prepared =
+            event_loop.prepare_coalesced_cloud_memtables(follower_ops, true, &mut staged_growth)?;
+        let generations_before_apply = event_loop.state.get_cf(0).unwrap().immutable_flushes.len();
+        let first = event_loop
+            .actors
+            .wal_actor
+            .append_prepared_transactions(&mut event_loop.state, vec![prepared])?;
+        let admitted_after_apply = event_loop.prepare_coalesced_cloud_memtables(
+            follower_ops,
+            false,
+            &mut staged_growth,
+        )?;
+        let (follower_sequence, _, _) = event_loop
+            .actors
+            .wal_actor
+            .append_transaction(&mut event_loop.state, params(7502, follower))?;
 
-        // Assert: the follower was not coalesced behind the staged member, so
-        // no freeze could stamp a frontier past it; each append stands alone.
-        for response in [first_rx, second_rx] {
-            assert!(matches!(
-                response.try_recv(),
-                Ok(RuntimeResponse::TransactionApplied { .. })
-            ));
-        }
+        // Assert
+        assert!(!admitted_while_prepared);
+        assert_eq!(generations_before_apply, 0);
+        assert!(admitted_after_apply);
+        assert_eq!(first.len(), 1);
+        let cf = event_loop.state.get_cf(0).unwrap();
+        let flush = cf
+            .immutable_flushes
+            .first()
+            .expect("follower required a freeze");
+        assert_eq!(flush.sequence, first[0].last_sequence);
+        assert!(flush.memtable.get(b"first")?.is_some());
+        assert!(follower_sequence > flush.sequence);
+        assert!(cf.memtable.get(b"second")?.is_some());
         assert_eq!(event_loop.actors.wal_actor.append_calls(), 2);
         Ok(())
     }

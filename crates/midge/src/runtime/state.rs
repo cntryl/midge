@@ -437,19 +437,6 @@ impl ManifestRuntimeState {
         self.manifest.add_file(file);
     }
 
-    #[cfg(test)]
-    pub(crate) fn retain_files(
-        &mut self,
-        mut keep: impl FnMut(&cntryl_midge_durability::metadata::FileMeta) -> bool,
-    ) {
-        assert!(
-            self.selected_views.is_none(),
-            "retire selected files through the catalog"
-        );
-        self.read_views.get_mut().invalidate();
-        self.manifest.files.retain(|file| keep(file));
-    }
-
     pub(crate) fn prepare_edit<'a>(
         &'a mut self,
         edit: &cntryl_midge_durability::metadata::ManifestEdit,
@@ -635,13 +622,6 @@ impl RuntimeState {
 }
 
 impl RuntimeState {
-    /// The host directory behind the root's `sst/`, for tests that place or
-    /// inspect SST files directly.
-    #[cfg(test)]
-    pub(crate) fn host_sst_dir(&self) -> PathBuf {
-        self.db_path.join(cntryl_midge_table::sst::fs::SST_DIR)
-    }
-
     pub fn health(&self) -> cntryl_midge_core::types::EngineHealth {
         let residue = self.storage_residue_assessment();
         crate::runtime::storage_residue::classify_engine_health(

@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::event_loop::tests::create_test_local_event_loop;
+use crate::runtime::event_loop::tests::{create_test_local_event_loop, publish_test_table};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::Arc;
 
@@ -97,8 +97,16 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
 
 #[test]
 fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
+    use cntryl_midge_durability::selection::local::{CatalogEdit, CatalogOutcome};
+    use std::time::Duration;
+
     // Arrange
     let mut event_loop = create_test_local_event_loop()?;
+    let selected = [
+        publish_test_table(&mut event_loop, 0, 1, &[(b"a", b"v"), (b"m", b"v")]),
+        publish_test_table(&mut event_loop, 0, 1, &[(b"b", b"v"), (b"z", b"v")]),
+    ];
+    publish_test_table(&mut event_loop, 0, 1, &[(b"z", b"v"), (b"zz", b"v")]);
     let file = |name: &str, start: &[u8], end: &[u8]| cntryl_midge_durability::metadata::FileMeta {
         name: name.to_string(),
         cf_id: 0,
@@ -109,19 +117,6 @@ fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
         earliest_expiration_millis: None,
         ..Default::default()
     };
-    event_loop
-        .state
-        .manifest
-        .add_file(file("left.sst", b"a", b"m"));
-    event_loop
-        .state
-        .manifest
-        .add_file(file("right.sst", b"b", b"z"));
-    event_loop
-        .state
-        .manifest
-        .add_file(file("neighbor.sst", b"z", b"zz"));
-    let selected = vec!["left.sst".to_string(), "right.sst".to_string()];
     event_loop
         .actors
         .compaction_actor
@@ -152,17 +147,38 @@ fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
         1
     )
     .is_err());
-    event_loop
-        .state
-        .manifest
-        .retain_files(|file| file.name != "right.sst");
-    event_loop
-        .state
-        .manifest
-        .add_file(file("right.sst", b"b", b"y"));
-    assert!(
-        CompactionCoordinator::validate_captured_target_span(&event_loop, &selected, 0, 1).is_err()
+    // Keep the same table name and change its level through the selected catalog.
+    let timeout = Duration::from_secs(30);
+    let journal = event_loop.state.wal.local_catalog()?;
+    let cut = journal.selected(timeout)?;
+    let right = cut
+        .catalog()
+        .tables()
+        .find(|(_, table)| table.id().name() == selected[1])
+        .expect("selected right table")
+        .1
+        .id();
+    assert_eq!(
+        journal.publish(
+            cut.root(),
+            *uuid::Uuid::new_v4().as_bytes(),
+            CatalogEdit::Promote {
+                inputs: vec![right.table],
+                family: 0,
+                level: 2,
+            },
+            timeout,
+        )?,
+        CatalogOutcome::Published,
     );
+    let budget = event_loop.state.local_view_budget()?;
+    event_loop
+        .state
+        .install_local_views(Arc::new(journal.selected(timeout)?), &budget)?;
+    assert!(matches!(
+        CompactionCoordinator::validate_captured_target_span(&event_loop, &selected, 0, 1),
+        Err(MidgeError::Fenced(message)) if message.contains("input metadata changed")
+    ));
     event_loop
         .actors
         .compaction_actor

@@ -249,17 +249,11 @@ fn should_drain_flush_completion_after_non_mutating_request(
 }
 
 #[test]
-fn should_retry_transient_flush_failure_during_shutdown_checkpoint(
+fn should_retry_transient_flush_failure_during_cloud_shutdown_checkpoint(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
-    let mut event_loop = create_test_local_event_loop()?;
-    event_loop.state.sequence = 1;
-    event_loop
-        .state
-        .get_cf(0)
-        .expect("default column family")
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
+    let mut event_loop = create_test_cloud_event_loop()?;
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"value")?;
     let flush_id = event_loop
         .freeze_active_memtable(0)?
         .expect("freeze non-empty memtable");
@@ -733,18 +727,19 @@ fn should_schedule_compaction_after_l0_flush_when_threshold_reached(
     let earlier: Vec<_> = (event_loop.state.manifest.files.iter())
         .map(|file| file.name.clone())
         .collect();
-    event_loop.state.sequence += 1;
-    let sequence = event_loop.state.sequence;
-    event_loop
-        .state
-        .get_cf(0)
-        .expect("default family")
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"flushed".to_vec(), sequence, None)?;
-    event_loop.freeze_active_memtable(0)?;
-    let deadline =
-        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(30));
-    event_loop.drain_shutdown_flush_pipeline_within(&deadline)?;
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"flushed")?;
+
+    // Act
+    let request_id = 8_100;
+    let response = event_loop
+        .routing
+        .router
+        .register(request_id, "FlushMemtable");
+    super::flush::FlushCoordinator::flush_memtable(&mut event_loop, request_id, 0);
+    let reply = response
+        .recv_timeout(Duration::from_secs(30))
+        .expect("flush reply");
+    assert!(matches!(reply, RuntimeResponse::Ok { .. }), "{reply:?}");
     let flushed = event_loop
         .state
         .manifest
@@ -755,7 +750,6 @@ fn should_schedule_compaction_after_l0_flush_when_threshold_reached(
         .name
         .clone();
 
-    // Act
     // Assert
     assert_eq!(
         event_loop
@@ -1079,18 +1073,19 @@ fn should_not_schedule_auto_compaction_when_compaction_disabled(
     let earlier: Vec<_> = (event_loop.state.manifest.files.iter())
         .map(|file| file.name.clone())
         .collect();
-    event_loop.state.sequence += 1;
-    let sequence = event_loop.state.sequence;
-    event_loop
-        .state
-        .get_cf(0)
-        .expect("default family")
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"flushed".to_vec(), sequence, None)?;
-    event_loop.freeze_active_memtable(0)?;
-    let deadline =
-        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(30));
-    event_loop.drain_shutdown_flush_pipeline_within(&deadline)?;
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"flushed")?;
+
+    // Act
+    let request_id = 8_100;
+    let response = event_loop
+        .routing
+        .router
+        .register(request_id, "FlushMemtable");
+    super::flush::FlushCoordinator::flush_memtable(&mut event_loop, request_id, 0);
+    let reply = response
+        .recv_timeout(Duration::from_secs(30))
+        .expect("flush reply");
+    assert!(matches!(reply, RuntimeResponse::Ok { .. }), "{reply:?}");
     let flushed = event_loop
         .state
         .manifest
@@ -1101,7 +1096,6 @@ fn should_not_schedule_auto_compaction_when_compaction_disabled(
         .name
         .clone();
 
-    // Act
     // Assert
     assert_eq!(
         event_loop
@@ -1473,7 +1467,10 @@ fn should_not_hold_a_barrier_when_its_caller_stopped_waiting_first() {
         begin(&mut event_loop, 106);
         assert!(matches!(
             next.try_recv(),
-            Ok(RuntimeResponse::StorageVerificationBarrier { token: 106, .. })
+            Ok(RuntimeResponse::LocalStorageBarrier {
+                request_id: 106,
+                ..
+            })
         ));
         assert_eq!(event_loop.publication.verification_barrier.token, Some(106));
     }
@@ -1574,30 +1571,14 @@ fn should_drain_all_current_flush_candidates_in_single_auto_flush_pass() {
     event_loop.state.limits.memtable_size_limit = 1024 * 1024;
 
     let second_cf_id = create_event_loop_test_column_family(&mut event_loop, "second");
-    event_loop.state.sequence = 2;
-
-    {
-        let cf = event_loop.state.get_cf(0).expect("default cf");
-        cf.memtable
-            .put_with_seq(b"default-key".to_vec(), vec![0xA5; 2048], 1, None)
-            .expect("seed default cf");
-    }
-    {
-        let cf = event_loop.state.get_cf(second_cf_id).expect("second cf");
-        cf.memtable
-            .put_with_seq(b"second-key".to_vec(), vec![0x5A; 2048], 2, None)
-            .expect("seed second cf");
-    }
-    event_loop.state.total_memtable_bytes = event_loop
-        .state
-        .column_families
-        .values()
-        .map(|cf| cf.memtable.size_bytes())
-        .sum();
-
-    let flushed = event_loop.drain_auto_flush_memtables();
+    apply_test_logged_put(&mut event_loop, 0, b"default-key", &[0xA5; 2048])
+        .expect("seed default cf");
+    apply_test_logged_put(&mut event_loop, second_cf_id, b"second-key", &[0x5A; 2048])
+        .expect("seed second cf");
 
     // Act
+    let flushed = event_loop.drain_auto_flush_memtables();
+
     // Assert
     assert_eq!(
         flushed, 2,
@@ -1839,6 +1820,33 @@ fn execute_test_ddl(
         cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(30));
     crate::runtime::ddl::execute_within(&mut event_loop.state, edit, &deadline)
         .expect("execute family change");
+}
+
+/// Seed a memtable with a logged write without advancing the event loop.
+pub(super) fn apply_test_logged_put(
+    event_loop: &mut EventLoop,
+    cf_id: u32,
+    key: &[u8],
+    value: &[u8],
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    event_loop.actors.wal_actor.append_transaction(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::TransactionAppendParams {
+            request_id: 0,
+            ops: vec![crate::runtime::TransactionOp::Put {
+                cf_id,
+                key: bytes::Bytes::copy_from_slice(key),
+                value: bytes::Bytes::copy_from_slice(value),
+                ttl_seconds: None,
+                insert_only: false,
+            }],
+            assertions: Vec::new(),
+            durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::Strict),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    )?;
+    Ok(())
 }
 
 /// Publish one immutable table with these rows through the local catalog.
@@ -2119,12 +2127,18 @@ fn should_compact_another_family_next_when_a_local_repair_fails() {
     let healthy = create_event_loop_test_column_family(&mut event_loop, "healthy");
     for (cf_id, level) in [(damaged, 1), (healthy, 0)] {
         for sequence in 1_u8..=3 {
-            let name = publish_test_table(&mut event_loop, cf_id, level, &[(b"key", &[sequence])]);
-            if cf_id == damaged {
-                std::fs::write(event_loop.state.host_sst_dir().join(name), b"damaged")
-                    .expect("damage the table");
-            }
+            publish_test_table(&mut event_loop, cf_id, level, &[(b"key", &[sequence])]);
         }
+    }
+    for file in event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .filter(|file| file.cf_id == damaged)
+    {
+        std::fs::write(event_loop.state.db_path.join(&file.name), b"damaged")
+            .expect("damage the selected table");
     }
     let turn = |event_loop: &mut EventLoop| {
         event_loop.run_background_compaction_maintenance_if_due();
@@ -2172,16 +2186,14 @@ fn should_compact_another_family_next_when_a_local_repair_fails() {
 }
 
 fn launch_compaction_with_followup_debt(event_loop: &mut EventLoop, cf_id: u32) {
-    let current_input = publish_test_table(event_loop, cf_id, 0, &[(b"a", b"input")]);
+    let current_inputs = [
+        publish_test_table(event_loop, cf_id, 0, &[(b"a", b"old")]),
+        publish_test_table(event_loop, cf_id, 0, &[(b"a", b"new")]),
+    ];
     for key in [b"c", b"d", b"e", b"f"] {
         publish_test_table(event_loop, cf_id, 0, &[(key, b"input")]);
     }
-    let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
-    plan.source_files.push(current_input.clone());
-    plan.input_files.push(current_input);
-    event_loop
-        .launch_compaction(plan)
-        .expect("launch compaction");
+    launch_l0_merge(event_loop, cf_id, &current_inputs, &[]);
 }
 
 fn verify_deferred_drop_order(early_notification: bool) {
@@ -2288,15 +2300,17 @@ fn verify_deferred_drop_order(early_notification: bool) {
 }
 
 /// Launch one L0 merge whose completion message is only a wakeup.
-fn launch_l0_merge(event_loop: &mut EventLoop, cf_id: u32, inputs: &[String]) {
+fn launch_l0_merge(event_loop: &mut EventLoop, cf_id: u32, sources: &[String], targets: &[String]) {
     let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
-    plan.source_files.push(inputs[0].clone());
-    plan.input_files = inputs.to_vec();
+    plan.target_files = targets.to_vec();
+    for source in sources {
+        plan.add_test_source(source);
+    }
     event_loop.launch_compaction(plan).expect("launch merge");
 }
 
 fn table_files(event_loop: &EventLoop) -> std::collections::BTreeSet<std::ffi::OsString> {
-    std::fs::read_dir(event_loop.state.host_sst_dir())
+    std::fs::read_dir(&event_loop.state.db_path)
         .expect("database directory")
         .map(|entry| entry.expect("directory entry").file_name())
         .filter(|name| std::path::Path::new(name).extension() == Some("sst".as_ref()))
@@ -2307,12 +2321,31 @@ fn table_files(event_loop: &EventLoop) -> std::collections::BTreeSet<std::ffi::O
 fn should_reject_late_compaction_output_when_its_column_family_is_dropped() {
     // Arrange
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
+    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
     event_loop.pipeline.worker_msg_tx = Some(worker_tx);
     let cf_id = create_event_loop_test_column_family(&mut event_loop, "already-dropped");
-    let input = publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", b"value")]);
-    launch_l0_merge(&mut event_loop, cf_id, &[input]);
+    let inputs = [
+        publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", b"old")]),
+        publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", b"new")]),
+    ];
     let before = table_files(&event_loop);
+    launch_l0_merge(&mut event_loop, cf_id, &inputs, &[]);
+    let completion = receive_owned_compaction_completion(
+        &event_loop,
+        &worker_rx,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert!(matches!(
+        completion,
+        RuntimeMsg::CompactionComplete {
+            succeeded: true,
+            ..
+        }
+    ));
+    assert!(table_files(&event_loop)
+        .difference(&before)
+        .next()
+        .is_some());
     let response = register_event_loop_compaction_waiter(&mut event_loop, 8_161);
     let edit = crate::runtime::ddl::drop_edit(&event_loop.state, cf_id, true).expect("drop edit");
     execute_test_ddl(&mut event_loop, &edit);
@@ -2339,7 +2372,12 @@ fn should_reject_compaction_when_target_span_changes_before_publication() {
     event_loop.pipeline.worker_msg_tx = Some(worker_tx);
     let target = publish_test_table(&mut event_loop, 0, 1, &[(b"a", b"old"), (b"m", b"old")]);
     let source = publish_test_table(&mut event_loop, 0, 0, &[(b"a", b"new"), (b"z", b"new")]);
-    launch_l0_merge(&mut event_loop, 0, &[source.clone(), target.clone()]);
+    launch_l0_merge(
+        &mut event_loop,
+        0,
+        std::slice::from_ref(&source),
+        std::slice::from_ref(&target),
+    );
     let concurrent = publish_test_table(&mut event_loop, 0, 1, &[(b"n", b"x"), (b"y", b"x")]);
     let waiters = [8_163, 8_164]
         .map(|request| register_event_loop_compaction_waiter(&mut event_loop, request));
