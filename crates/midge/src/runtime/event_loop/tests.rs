@@ -2047,19 +2047,15 @@ fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
 }
 
 #[test]
-fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() {
+fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush(
+) -> cntryl_midge_core::common::MidgeResult<()> {
     use super::compaction::CompactionCoordinator;
 
     // Arrange: the drop needs a flush that is still being built, and
     // compact_all left its turn to the drop.
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
     let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
-    event_loop.state.sequence = 1;
-    let family = event_loop.state.get_cf(victim).expect("family");
-    family
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)
-        .expect("row");
+    apply_test_logged_put(&mut event_loop, victim, b"key", b"value")?;
     let flush_id = event_loop
         .freeze_active_memtable(victim)
         .expect("freeze")
@@ -2082,6 +2078,9 @@ fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() 
         .pipeline
         .background_compaction_schedule
         .defer_for(Duration::from_hours(1));
+    expire_wal_batch_window(&mut event_loop);
+    assert!(event_loop.batched_sync_due());
+    assert!(!event_loop.actors.wal_actor.has_pending_data());
 
     // Act
     let ready_behind_the_flush =
@@ -2097,6 +2096,56 @@ fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() 
     assert!(!busy_behind_the_flush, "the loop turns without any work");
     assert!(ready_after_the_drop);
     assert!(compact.is_empty(), "compact_all is still owed its work");
+    Ok(())
+}
+
+fn expire_wal_batch_window(event_loop: &mut EventLoop) {
+    use cntryl_midge_durability::wal::DurabilityPolicy;
+
+    let mut batch = event_loop.actors.wal_actor.batch_config();
+    batch.max_delay_ms = 0;
+    event_loop
+        .actors
+        .wal_actor
+        .set_durability(DurabilityPolicy::Batched, batch);
+}
+
+#[test]
+fn should_sync_batched_wal_when_buffered_data_has_an_expired_window(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let mut event_loop = create_test_local_event_loop()?;
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_hours(1));
+    expire_wal_batch_window(&mut event_loop);
+    let requests = crossbeam::channel::never();
+    assert!(event_loop.run_actionable_pass(&requests, 64).is_none());
+    let (sequence, deferred) = event_loop.actors.wal_actor.append_single_op(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::AppendParams {
+            request_id: 1,
+            cf_id: 0,
+            key: bytes::Bytes::from_static(b"key"),
+            value: Some(bytes::Bytes::from_static(b"value")),
+            ttl_seconds: None,
+            insert_only: false,
+        },
+    )?;
+    assert!(deferred);
+    assert!(event_loop.actors.wal_actor.has_pending_data());
+    assert!(event_loop.state.wal.frontiers.local_durable() < sequence);
+
+    // Act
+    let outcome = event_loop.run_actionable_pass(&requests, 64);
+
+    // Assert
+    assert_eq!(outcome, Some(HandleOutcome::Continue));
+    assert_eq!(event_loop.state.wal.frontiers.local_durable(), sequence);
+    assert!(!event_loop.actors.wal_actor.has_pending_data());
+    assert!(event_loop.run_actionable_pass(&requests, 64).is_none());
+    Ok(())
 }
 
 /// Retry time that does not pass.

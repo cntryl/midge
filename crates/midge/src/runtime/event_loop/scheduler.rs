@@ -37,7 +37,7 @@ impl EventLoop {
         if self.publication.verification_barrier.token.is_some() {
             // Verification freezes layout maintenance, but group-commit fsync
             // does not change the layout being verified.
-            return self.has_actionable_verification_work();
+            return self.has_actionable_batched_sync();
         }
 
         if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO)
@@ -71,7 +71,7 @@ impl EventLoop {
             return true;
         }
 
-        if self.batched_sync_due() || self.has_flushed_cloud_wait() {
+        if self.has_actionable_batched_sync() || self.has_flushed_cloud_wait() {
             return true;
         }
         if self.pipeline.durability.cloud_seal_retry_due()
@@ -96,7 +96,9 @@ impl EventLoop {
         false
     }
 
-    fn has_actionable_verification_work(&self) -> bool {
+    fn has_actionable_batched_sync(&self) -> bool {
+        // An expired timer alone leaves the loop idle. Buffered WAL or a
+        // durability waiter requires a sync once the batch window expires.
         self.batched_sync_due()
             && (self.actors.wal_actor.has_pending_data()
                 || self.pipeline.durability.has_pending_waiters())
