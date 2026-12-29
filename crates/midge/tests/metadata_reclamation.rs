@@ -1,6 +1,6 @@
 //! Superseded selection metadata must not accumulate with every commit.
 
-use cntryl_midge::{Engine, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge::{Engine, MemoryBudget, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
 use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
 use std::time::{Duration, Instant};
 
@@ -182,5 +182,60 @@ fn should_read_a_complete_selection_when_the_live_writer_deletes_replaced_object
     // Assert
     assert!(generations.len() > 10, "{}", generations.len());
     assert!(generations.windows(2).all(|pair| pair[0] <= pair[1]));
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> MidgeResult<()> {
+    use std::sync::Arc;
+
+    // Arrange: incompressible rows fill whole compaction partitions.
+    const ROWS: u32 = 320;
+    let value = |key: u32| {
+        let mut state = u64::from(key) + 1;
+        (0..64 * 1024 / 8)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            })
+            .collect::<Vec<u8>>()
+    };
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let open = |cache: &std::path::Path| {
+        Engine::open(
+            OpenOptions::cloud_simulated(cache, "bucket", "db")
+                .object_store_for_testing(Arc::new(objects.process()))
+                .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
+                .background_compaction(false)
+                .build()?,
+        )
+    };
+    let directory = tempfile::tempdir()?;
+    let mut engine = open(directory.path())?;
+    let family = engine.get_column_family("default").expect("default family");
+    for batch in 0..10 {
+        let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        for key in (batch..ROWS).step_by(10) {
+            tx.put(key.to_be_bytes().to_vec(), value(key), None)?;
+        }
+        tx.commit(WriteOptions::cloud_strict())?;
+        engine.flush_cf(&family)?;
+    }
+
+    // Act
+    engine.compact_all()?;
+    engine.shutdown(TIMEOUT)?;
+
+    // Assert: a fresh cache reads every row back from the bucket.
+    let fresh = tempfile::tempdir()?;
+    let mut engine = open(fresh.path())?;
+    let family = engine.get_column_family("default").expect("default family");
+    let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    for key in 0..ROWS {
+        assert_eq!(tx.get(&key.to_be_bytes())?, Some(value(key).into()));
+    }
+    drop(tx);
     engine.shutdown(TIMEOUT)
 }
