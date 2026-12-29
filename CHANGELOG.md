@@ -46,6 +46,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   rollback (#1528).
 - An expired cloud handoff can return `Timeout` while the incumbent finishes
   the WAL seal it still owns (#1529).
+- A cloud open that fails before runtime admission expires only its own
+  grant and retains the private recovery evidence (#1531).
 
 ### Rollback
 

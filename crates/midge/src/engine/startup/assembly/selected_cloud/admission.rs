@@ -103,7 +103,7 @@ pub(super) fn acquire(
             Err(error) => {
                 // No runtime exists yet, so a retry need not wait for this grant.
                 let limit = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
-                let _ = writer.release(&limit);
+                let _ = writer.abandon_before_admission(&limit);
                 return Err(error);
             }
         };

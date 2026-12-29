@@ -709,25 +709,27 @@ impl ControlStore {
     /// otherwise looks like a crashed owner and keeps its recovery evidence.
     fn abandon(&self, proposed: &Control) {
         let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
-        let io = self.io(&deadline).control;
-        let result = self.load(&io).and_then(|(actual, version)| {
-            if actual != *proposed {
-                return Ok(());
-            }
-            let expired = Control {
-                expires: 1,
-                recovering_cache: proposed.recovering_cache,
-                ..proposed.successor()?
-            };
-            io.put_with_precondition(
-                CONTROL,
-                wire::encode(MAGIC, &expired)?,
-                &StoragePrecondition::IfMatch(version),
-            )
-        });
-        if let Err(error) = result {
+        if let Err(error) = self.expire_attempt(proposed, &deadline) {
             tracing::warn!(%error, "uncertain cloud lease stays until it expires");
         }
+    }
+
+    fn expire_attempt(&self, proposed: &Control, deadline: &OperationDeadline) -> MidgeResult<()> {
+        let io = self.io(deadline).control;
+        let (actual, version) = self.load(&io)?;
+        if actual != *proposed {
+            return Ok(());
+        }
+        let expired = Control {
+            expires: 1,
+            recovering_cache: proposed.recovering_cache,
+            ..proposed.successor()?
+        };
+        io.put_with_precondition(
+            CONTROL,
+            wire::encode(MAGIC, &expired)?,
+            &StoragePrecondition::IfMatch(version),
+        )
     }
 
     fn install(
@@ -1035,6 +1037,18 @@ impl Writer {
             },
             deadline,
         )
+    }
+
+    /// Expire an unadmitted writer and retain the private recovery evidence.
+    ///
+    /// # Errors
+    /// Propagates read and conditional replacement failures. Only this exact
+    /// grant can be changed.
+    pub fn abandon_before_admission(self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        if let Some(cache) = &self.cache {
+            cache.fence();
+        }
+        self.store.expire_attempt(&self.current, deadline)
     }
 
     /// # Errors

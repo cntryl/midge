@@ -6,7 +6,10 @@ use cntryl_midge_core::{
         DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT,
     },
     io::{Fs, FsError, FsPath, RealFs},
-    simulation::{clock::SimulatedClock, crash_fs::CrashDevice},
+    simulation::{
+        clock::SimulatedClock,
+        crash_fs::{CrashDevice, Fault, FaultEffect, FaultError, FaultOp},
+    },
 };
 use cntryl_midge_durability::selection::{
     remote::{ControlStore, PRIVATE_CACHE_LOCK},
@@ -93,6 +96,32 @@ fn commit(engine: &Engine, family: u32) -> MidgeResult<u64> {
     let mut write = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     write.put(b"order".to_vec(), b"ready".to_vec(), None)?;
     write.commit_with_sequence(WriteOptions::cloud_strict())
+}
+
+#[test]
+fn should_release_the_cloud_lease_when_startup_cannot_clean_spill_runs() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let (opts, store, _) = released_store(directory.path(), &SimulatedClock::new())?;
+    let device = CrashDevice::new();
+    let fault = device.inject(Fault {
+        op: FaultOp::ListDir,
+        path: "txn".into(),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let failed = start(&opts, &store, Arc::new(device.fs()), None);
+
+    // Assert
+    assert!(matches!(failed, Err(MidgeError::Io(_))));
+    assert!(device.fired(fault));
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let replacement = store.acquire([7; 16], &deadline)?;
+    replacement.release(&deadline)?;
+    Ok(())
 }
 
 #[test]

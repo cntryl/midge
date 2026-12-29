@@ -103,7 +103,7 @@ fn admit_grant(
         return Ok((acquired, cache_guard));
     };
     let deadline = OperationDeadline::from_budget(opts.storage_io_timeout());
-    let cleanup = acquired.writer.release(&deadline);
+    let cleanup = acquired.writer.abandon_before_admission(&deadline);
     drop((acquired.cache, cache_guard));
     report_cleanup(opts, cleanup.is_ok());
     Err(error)
@@ -229,23 +229,29 @@ impl SelectedCloudStartup<'_> {
         let mut acquired = super::super::timing::measure("lease_acquisition", || {
             acquire(store, self.opts, self.fs.clone(), genesis, budget, deadline)
         })?;
-        let guard = acquired.writer.cache_guard(&acquired.cache, &self.fs)?;
-        // Only the exclusive owner of this verified private cache may
-        // discard transaction and ordered-query runs left by its predecessor.
-        crate::runtime::transaction_spill::cleanup_orphaned_runs(self.fs.as_ref())?;
-        check_scope(self.scope, "cloud orphaned spill cleanup")?;
-        match acquired.writer.attach_storage_budget(
-            &mut acquired.cache,
-            &self.fs,
-            self.opts.working_storage_budget_bytes(),
-            deadline,
-        ) {
-            Ok(storage) => Ok((acquired, guard, storage)),
+        let prepared = (|| {
+            let guard = acquired.writer.cache_guard(&acquired.cache, &self.fs)?;
+            // Only the exclusive owner of this verified private cache may
+            // discard transaction and ordered-query runs left by its predecessor.
+            crate::runtime::transaction_spill::cleanup_orphaned_runs(self.fs.as_ref())?;
+            check_scope(self.scope, "cloud orphaned spill cleanup")?;
+            let storage = acquired.writer.attach_storage_budget(
+                &mut acquired.cache,
+                &self.fs,
+                self.opts.working_storage_budget_bytes(),
+                deadline,
+            )?;
+            Ok((guard, storage))
+        })();
+        match prepared {
+            Ok((guard, storage)) => Ok((acquired, guard, storage)),
             Err(error) => {
-                // No user writes were admitted. Allow a retry with enough
-                // space without waiting for the new control lease to expire.
+                // The public open budget may already have expired. Keep the
+                // cache claim until the new writer's remote release settles.
                 let limit = OperationDeadline::from_budget(self.opts.storage_io_timeout());
-                let _ = acquired.writer.release(&limit);
+                let cleanup = acquired.writer.abandon_before_admission(&limit);
+                drop(acquired.cache);
+                report_cleanup(self.opts, cleanup.is_ok());
                 Err(error)
             }
         }
