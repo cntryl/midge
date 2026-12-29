@@ -164,7 +164,8 @@ pub struct ColumnFamilyState {
     /// `immutable_memtables` remains the read-path view; this queue owns the
     /// stable flush identity and retry lifecycle for those same `Arc`s.
     pub(crate) immutable_flushes: Vec<ImmutableFlush>,
-    /// WAL segment ID when the active memtable first became non-empty.
+    /// Segment baseline for flush aging. Recovery discounts unused grants,
+    /// so this is not a physical segment reference.
     pub active_memtable_started_in_segment: u64,
     /// `WalState::appended_bytes` when the active memtable first became
     /// non-empty; set with `active_memtable_started_in_segment`.

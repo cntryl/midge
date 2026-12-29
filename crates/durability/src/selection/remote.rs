@@ -152,6 +152,32 @@ struct Snapshot {
     tip: Option<Link>,
 }
 
+impl Snapshot {
+    fn materialize(
+        &self,
+        io: &BlockingCloud<'_>,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<super::RecoveredWal> {
+        let mut ages = std::collections::HashMap::new();
+        let mut recovered = super::recovery::materialize(memory, |visit| {
+            let tip = history::verify_with(io, &self.root, &self.catalog, |txn, row, age| {
+                if let Some(age) = age {
+                    // The oldest uncovered row sets the family's flush age.
+                    ages.entry(txn.family).or_insert(age);
+                    visit(txn, row)?;
+                }
+                Ok(())
+            })?;
+            if tip != self.tip {
+                return Err(invalid("recovered WAL tip changed"));
+            }
+            Ok(self.root.clone())
+        })?;
+        recovered.sealed_segments = ages;
+        Ok(recovered)
+    }
+}
+
 pub struct Writer {
     // Cloning the store shares the clock, provider and budget. The control
     // revision and the right to advance it remain unique to this writer.
@@ -278,6 +304,15 @@ impl ControlStore {
     /// Refuses missing, mismatched or unverified control and root versions.
     pub fn read(&self, deadline: &OperationDeadline) -> MidgeResult<Root> {
         self.recover(deadline).map(|(_, _, snapshot)| snapshot.root)
+    }
+
+    pub(super) fn recover_shared_memtables(
+        &self,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<super::RecoveredWal> {
+        let (_, _, snapshot) = self.recover(deadline)?;
+        snapshot.materialize(&BlockingCloud::new(&self.cloud, deadline), memory)
     }
 
     fn compare(

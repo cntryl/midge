@@ -3,12 +3,12 @@
 //! Only that path can bridge an interrupted replacement of its old ROOT.
 use super::super::{Control, Handoff, Snapshot, StoragePrecondition};
 use super::{
-    history, invalid, local, validate_claim, BlockingCloud, CacheJournal, Catalog, ControlStore,
-    Fs, FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace, OperationDeadline, Root,
-    Selected, Writer,
+    invalid, local, validate_claim, BlockingCloud, CacheJournal, Catalog, ControlStore, Fs,
+    FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace, OperationDeadline, Root, Selected,
+    Writer,
 };
 use crate::lease::{LeaderRecord, LeaderStore, LeaseClock, LeaseError};
-use crate::selection::{namespace::Roles, recovery::materialize, RecoveredWal};
+use crate::selection::{namespace::Roles, RecoveredWal};
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
@@ -278,13 +278,7 @@ impl ControlStore {
         // only rows still uncovered by the proposed final family frontiers.
         let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
-        let recovered = materialize(memory, |visit| {
-            let tip = history::walk(&io, &snapshot.root, &snapshot.catalog, visit)?;
-            if tip != snapshot.tip {
-                return Err(invalid("recovered WAL tip changed"));
-            }
-            Ok(snapshot.root.clone())
-        })?;
+        let recovered = snapshot.materialize(&io, memory)?;
 
         let proposal = Control {
             selected: Selected::stage(&io, &snapshot.root)?,

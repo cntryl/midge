@@ -213,19 +213,21 @@ pub(in crate::selection) fn walk(
     catalog: &Catalog,
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
-    verify_with(io, root, catalog, |txn, row, replay| {
-        if replay {
+    verify_with(io, root, catalog, |txn, row, age| {
+        if age.is_some() {
             visit(txn, row)?;
         }
         Ok(())
     })
 }
 
+/// Each uncovered row carries the number of sealed members from its own
+/// segment through the selected tip. Covered rows are still verified.
 pub(in crate::selection) fn verify_with(
     io: &BlockingCloud<'_>,
     root: &Root,
     catalog: &Catalog,
-    visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
+    visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
     verify_pages(io, root, catalog, &pages, visit)
@@ -236,9 +238,10 @@ fn verify_pages(
     root: &Root,
     catalog: &Catalog,
     pages: &[Page],
-    mut visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
+    let mut remaining: u64 = pages.iter().map(|page| page.entries.len() as u64).sum();
     for entry in pages.iter().flat_map(|page| &page.entries) {
         let link = entry.summary.link;
         let prefix = Prefix {
@@ -251,12 +254,13 @@ fn verify_pages(
             return Err(invalid("changed sealed WAL version"));
         }
         let actual = scan(io, root, prefix, previous, head, |txn, row| {
-            visit(txn, row, catalog.needs_replay(txn)?)
+            visit(txn, row, catalog.needs_replay(txn)?.then_some(remaining))
         })?;
         if actual != entry.summary {
             return Err(invalid("selected cloud WAL family maxima or link"));
         }
         previous = Some(link);
+        remaining -= 1;
     }
     Ok(previous)
 }

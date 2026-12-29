@@ -28,27 +28,62 @@ fn retire(handle: &RuntimeHandle, cf_id: u32, discard_unflushed: bool) -> MidgeR
 #[test]
 fn should_age_replayed_families_by_sealed_segments_when_takeover_skips_reserved_ids(
 ) -> MidgeResult<()> {
-    // Arrange
-    let fixture = Fixture::new(Dialect::GcsXml);
-    let device = CrashDevice::new();
-    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
-    let (store, runtime, handle) = flush::start_tables(&fixture, &device, &memory)?;
-    let orders = create(&handle)?;
-    strict(&handle, b"first")?;
-    put_family(&handle, orders, b"second", DurabilityPolicy::Strict)?;
-    handle.shutdown(TIMEOUT)?;
-    drop((runtime, handle));
+    for same_cache in [false, true] {
+        // Arrange
+        let fixture = Fixture::new(Dialect::GcsXml);
+        let device = CrashDevice::new();
+        let memory =
+            EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+        let (store, runtime, handle) = flush::start_tables(&fixture, &device, &memory)?;
+        let orders = create(&handle)?;
+        strict(&handle, b"first")?;
+        let last = put_family(&handle, orders, b"second", DurabilityPolicy::Strict)?;
+        handle.shutdown(TIMEOUT)?;
+        drop((runtime, handle));
 
-    // Act
-    let startup = flush::restart_tables(&fixture, &device, &store, &memory)?;
-    let recovered = RuntimeState::try_from(startup)?;
+        // Act
+        let startup = if same_cache {
+            flush::restart_tables(&fixture, &device, &store, &memory)?
+        } else {
+            let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+            let deadline = OperationDeadline::from_budget(TIMEOUT);
+            let (writer, cache, replay) = store.start_fresh_cache(
+                fs.clone(),
+                [5; 16],
+                memory.recovery_memtables(),
+                &deadline,
+            )?;
+            CloudStartup {
+                db_path: fixture.directory.path(),
+                fs,
+                writer,
+                cache,
+                replay,
+                memory: &memory,
+                timeout: TIMEOUT,
+                deadline,
+            }
+        };
+        let tip = startup.writer.wal_tip().expect("two published commits");
+        let mut recovered = RuntimeState::try_from(startup)?;
 
-    // Assert
-    assert_eq!(recovered.active_memtable_wal_segment_gap(0), 2);
-    assert_eq!(recovered.active_memtable_wal_segment_gap(orders), 1);
-    assert!(recovered
-        .next_flush_candidate(crate::runtime::state::EventualFlush::SegmentGap)
-        .is_none());
+        // Assert
+        // A reused cache also seals its empty private tail. It adds one real
+        // member to the catalog without advancing the last committed sequence.
+        let tail = u64::from(same_cache);
+        assert_eq!(tip.last_sequence, last);
+        assert_eq!(tip.segment, 2 + tail);
+        assert_eq!(recovered.active_memtable_wal_segment_gap(0), 2 + tail);
+        assert_eq!(recovered.active_memtable_wal_segment_gap(orders), 1 + tail);
+        assert!(recovered
+            .next_flush_candidate(crate::runtime::state::EventualFlush::SegmentGap)
+            .is_none());
+        recovered.limits.eventual_flush_segment_gap = 2 + tail;
+        let candidate = recovered
+            .next_flush_candidate(crate::runtime::state::EventualFlush::SegmentGap)
+            .expect("actual segment pressure must still trigger a flush");
+        assert_eq!(candidate.cf_id, 0);
+    }
     Ok(())
 }
 

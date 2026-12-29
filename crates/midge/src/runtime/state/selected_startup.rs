@@ -76,7 +76,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
             fs,
             writer,
             cache,
-            replay,
+            mut replay,
             memory,
             timeout,
             deadline,
@@ -108,6 +108,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         // Validate the cut before transferring the sole append worker and
         // cloud writer to the runtime.
         let cloud_through = selected.wal_through();
+        let ages = std::mem::take(&mut replay.sealed_segments);
         let recovered = selected_recovery(root, selected.catalog(), replay, cloud_through)?;
         let private = cache.into_writer(memory.wal.clone())?;
         let owner = writer.into_cache_owner(memory.wal.clone(), timeout)?;
@@ -133,6 +134,18 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         wal.frontiers.reset_cloud_for_recovery(cloud_through);
         let mut state =
             Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, Some(memory))?;
+        // Generic recovery initializes every non-empty family at segment one.
+        // Rebase its flush counter on the verified chain after that reset.
+        // The unused portion of a previous reservation is not WAL backlog.
+        for (id, age) in ages {
+            let family = state.column_families.get_mut(&id).ok_or_else(|| {
+                MidgeError::Corruption("unknown family in recovered WAL history".into())
+            })?;
+            family.active_memtable_started_in_segment =
+                prefix.segment_id.checked_sub(age).ok_or_else(|| {
+                    MidgeError::Corruption("invalid recovered WAL segment count".into())
+                })?;
+        }
         state.install_cloud_views(selected, memory, &deadline)?;
         Ok(state)
     }

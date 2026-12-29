@@ -14,6 +14,9 @@ pub struct RecoveredWal {
     pub root: Root,
     pub stats: RecoveryStats,
     pub memtables: HashMap<u32, Arc<SkipListMemtable>>,
+    /// Age of each active family in the verified shared chain at takeover.
+    /// Local replay has no shared segment pressure.
+    pub sealed_segments: HashMap<u32, u64>,
     /// Highest commit represented by replayed rows. The root's reservation
     /// separately bounds the next writer's starting sequence.
     pub through: u64,
@@ -39,6 +42,7 @@ pub(super) fn materialize(
         root,
         stats,
         memtables,
+        sealed_segments: HashMap::new(),
         through,
     })
 }
@@ -68,9 +72,9 @@ impl ControlStore {
         deadline: &OperationDeadline,
         memory: &ResourceBudget,
     ) -> MidgeResult<RecoveredWal> {
-        materialize(memory, |visit| match cache {
-            Some(fs) => self.replay_with_cache(fs, deadline, visit),
-            None => self.replay(deadline, visit),
-        })
+        match cache {
+            Some(fs) => materialize(memory, |visit| self.replay_with_cache(fs, deadline, visit)),
+            None => self.recover_shared_memtables(memory, deadline),
+        }
     }
 }

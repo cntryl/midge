@@ -153,7 +153,9 @@ impl CloudInspection {
             report.record(txn, &row);
             Ok(())
         };
-        let tip = history::verify_with(&io, &root, &catalog, &mut count)?;
+        let tip = history::verify_with(&io, &root, &catalog, |txn, row, age| {
+            count(txn, row, age.is_some())
+        })?;
         if tip != self.tip {
             return Err(invalid("cloud inspection WAL tip mismatch"));
         }

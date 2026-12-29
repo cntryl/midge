@@ -258,6 +258,7 @@ fn initialize(
         root: journal.selector.selected.clone(),
         stats: crate::wal::recovery::RecoveryStats::default(),
         memtables: HashMap::new(),
+        sealed_segments: HashMap::new(),
         through: 0,
     };
     Ok((journal, recovered))
