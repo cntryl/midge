@@ -3,6 +3,8 @@ use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOption
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "backup_paths/provider.rs"]
+mod provider;
 #[path = "backup_paths/selected.rs"]
 mod selected;
 

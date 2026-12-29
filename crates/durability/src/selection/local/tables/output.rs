@@ -30,10 +30,12 @@ impl Write for Sink {
                 .map_err(io::Error::other)?;
             self.file = Some(FileWriter::new(file));
         }
+        let file = self.file.as_mut().expect("opened output");
+        let bytes = &bytes[..bytes.len().min(file.write_capacity())];
         if let Some(limiter) = &self.limiter {
             limiter.acquire(bytes.len()).map_err(io::Error::other)?;
         }
-        self.file.as_mut().expect("opened output").write(bytes)
+        file.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {

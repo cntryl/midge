@@ -36,6 +36,7 @@
 //! Bounded listings use the last returned object key as a continuation.
 
 use crate::cloud::{CloudBackend, CloudCallback, CloudError, CloudEvent, ObjectMetadata};
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -910,6 +911,27 @@ impl SimulatedObjectStore {
 }
 
 impl crate::cloud::CloudReadCapability for SimulatedObjectStore {
+    fn submit_get_range_with_reservation(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+        expected: ObjectMetadata,
+        timeout: Duration,
+        _reservation: Option<Arc<ResourceReservation>>,
+        callback: CloudCallback,
+    ) {
+        // The simulated read computes and sends its answer before returning.
+        // Holding the reservation here also covers faults and slow responses.
+        self.submit_get_range_with_identity(
+            key,
+            range.start,
+            range.end,
+            expected,
+            timeout,
+            callback,
+        );
+    }
+
     fn submit_get_range_with_identity(
         &self,
         key: &str,

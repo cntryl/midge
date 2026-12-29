@@ -86,6 +86,8 @@ mod transaction_spill {
 
 mod cloud_eventual_flush {
     use crate::common::{opts_for_mode, MidgeOptions};
+    #[cfg(feature = "failpoints")]
+    use cntryl_midge::OpenOptions;
     use cntryl_midge::{
         CloudWritePolicy, Engine, RuntimeMetricsSnapshot, TransactionMode, WriteOptions,
     };
@@ -162,6 +164,59 @@ mod cloud_eventual_flush {
             );
             thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_report_pending_upload_when_locally_durable_wal_is_held() {
+        // Arrange
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "pending-metrics")
+            .cloud_write_policy(buffered_cloud_policy())
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options).unwrap();
+        let metrics = engine.metrics();
+        let initial = metrics.get_runtime_metrics().unwrap();
+        let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(0);
+        let hook = "midge::cloud::before_wal_upload";
+        let timeout = Duration::from_secs(10);
+        fail::cfg_callback(hook, move || {
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(timeout);
+        })
+        .unwrap();
+
+        // Act
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        tx.put(b"pending".to_vec(), b"value".to_vec(), None)
+            .unwrap();
+        let sequence = tx
+            .commit_with_sequence(WriteOptions::cloud_async())
+            .unwrap();
+        entered_rx.recv_timeout(timeout).expect("WAL upload held");
+        let pending = metrics.get_runtime_metrics().unwrap();
+        let published_pending = metrics.get_pending_cloud_uploads();
+        drop(release_tx);
+        fail::remove(hook);
+        let settled = wait_for_metrics(&engine, timeout, |snapshot| {
+            snapshot.wal_cloud_durable_seq >= sequence
+        });
+        let published_settled = metrics.get_pending_cloud_uploads();
+        engine.shutdown(timeout).unwrap();
+
+        // Assert
+        assert_eq!(initial.pending_cloud_uploads, 0);
+        assert_eq!(pending.pending_cloud_uploads, 1);
+        assert_eq!(published_pending, pending.pending_cloud_uploads);
+        assert!(pending.wal_local_durable_seq >= sequence);
+        assert!(pending.wal_cloud_durable_seq < sequence);
+        assert_eq!(settled.pending_cloud_uploads, 0);
+        assert_eq!(published_settled, 0);
     }
 
     #[test]
@@ -839,6 +894,8 @@ mod cloud_many_families {
             tx.commit(WriteOptions::cloud_async())
         };
         let wal_before = private_wal_files(path);
+        let metrics = engine.metrics();
+        let before_stall = metrics.get_runtime_metrics().unwrap();
 
         // Act: attempt the write while maintenance cannot release the proven capacity.
         let rejected = commit(&engine);
@@ -863,6 +920,7 @@ mod cloud_many_families {
         assert!(!engine
             .wait_for_write_stall_clear(new_family.id(), Duration::from_millis(20))
             .unwrap());
+        let stalled = metrics.get_runtime_metrics().unwrap();
 
         fail::remove("midge::cloud::before_local_wal_retirement");
         assert!(engine
@@ -870,6 +928,11 @@ mod cloud_many_families {
             .unwrap());
         commit(&engine).expect("retry after WAL retirement");
         engine.flush_cf(&new_family).unwrap();
+        assert_stall_metrics(
+            &before_stall,
+            &stalled,
+            &metrics.get_runtime_metrics().unwrap(),
+        );
         assert!(stable_working_bytes(path) <= limit);
         engine.shutdown(Duration::from_secs(10)).unwrap();
         drop(engine);
@@ -882,6 +945,24 @@ mod cloud_many_families {
             tx.get(candidate_key).unwrap().as_deref(),
             Some(candidate.as_slice())
         );
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn assert_stall_metrics(
+        before: &cntryl_midge::RuntimeMetricsSnapshot,
+        stalled: &cntryl_midge::RuntimeMetricsSnapshot,
+        cleared: &cntryl_midge::RuntimeMetricsSnapshot,
+    ) {
+        assert_eq!(before.write_stall_active_ns, 0);
+        assert!(stalled.write_stall_active_ns > 0);
+        assert_eq!(cleared.write_stall_active_ns, 0);
+        assert_eq!(
+            cleared.write_stalls_cloud_total,
+            before.write_stalls_cloud_total + 1
+        );
+        assert!(cleared.write_stall_ns_total >= stalled.write_stall_ns_total);
+        assert!(cleared.write_stall_ns_total > before.write_stall_ns_total);
+        assert!(cleared.write_stall_ns_max >= stalled.write_stall_active_ns);
     }
 
     #[cfg(feature = "failpoints")]

@@ -62,7 +62,7 @@ fn reclaim_predecessor_objects(successor: &Engine, proxy: &Proxy, original_objec
         if original_objects.iter().all(|path| {
             observations.iter().any(|event| {
                 event.method == "DELETE"
-                    && event.path == *path
+                    && proxy::object_path(&event.path) == path.as_str()
                     && matches!(event.status, Some(200 | 204))
             })
         }) {
@@ -73,6 +73,9 @@ fn reclaim_predecessor_objects(successor: &Engine, proxy: &Proxy, original_objec
             "all original remote SSTs must actually be deleted"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    for path in original_objects {
+        assert_current_object_absent(path);
     }
 }
 

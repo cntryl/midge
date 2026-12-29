@@ -294,8 +294,8 @@ pub use config::WriteBackpressureConfig;
 
 // Configuration
 pub use engine::{
-    BlockCachePolicy, CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions,
-    OpenOptionsBuilder, SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
+    CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
+    SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
 };
 
 // Key/value types

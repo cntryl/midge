@@ -4,7 +4,7 @@ use super::{
     ReadMemory, ResourceReservation, FOOTER_SIZE, TAIL_BYTES,
 };
 use crate::sst::bloom::reader::BloomView;
-use crate::sst::cache::{BlockCache, CacheKey, CachePolicyType};
+use crate::sst::cache::{value::ENTRY_OVERHEAD_BYTES, BlockCache, CacheKey, CachePolicyType};
 use crate::sst::read_path_metrics::SstReadObserver;
 use crate::sst::rows::merge_point_run;
 use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
@@ -19,10 +19,12 @@ mod cursor;
 mod directories;
 mod inspect;
 mod merge;
+mod read_ahead;
 mod walk;
 pub use cursor::{RawCursor, SnapshotCursor};
 use directories::DirectoryCache;
 pub use inspect::{Boundary, IndexEntry, Properties};
+use read_ahead::ReadAhead;
 
 /// One immutable handle backs the tail and all later reads. A remote caller
 /// must open this handle against the exact version selected by the manifest.
@@ -183,9 +185,22 @@ impl<'a> Reader<'a> {
         kind: Kind,
         ordinal: Option<u32>,
     ) -> MidgeResult<Arc<Page>> {
-        let result = self.read_frame(handle, kind, ordinal);
-        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
-            return self.read_frame(handle, kind, ordinal);
+        self.frame_with_read_ahead(handle, kind, ordinal, None)
+    }
+
+    fn frame_with_read_ahead(
+        &self,
+        handle: BlockHandle,
+        kind: Kind,
+        ordinal: Option<u32>,
+        mut read_ahead: Option<&mut ReadAhead>,
+    ) -> MidgeResult<Arc<Page>> {
+        let result = self.read_frame(handle, kind, ordinal, read_ahead.as_deref_mut());
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) {
+            let dropped_window = read_ahead.is_some_and(ReadAhead::clear);
+            if self.evict_cache() || dropped_window {
+                return self.read_frame(handle, kind, ordinal, None);
+            }
         }
         result
     }
@@ -195,6 +210,7 @@ impl<'a> Reader<'a> {
         handle: BlockHandle,
         kind: Kind,
         ordinal: Option<u32>,
+        read_ahead: Option<&mut ReadAhead>,
     ) -> MidgeResult<Arc<Page>> {
         let end = checked_end(handle, self.footer.length - FOOTER_SIZE as u64)?;
         if handle.offset >= self.tail_start {
@@ -205,10 +221,23 @@ impl<'a> Reader<'a> {
         }
         let extent = usize::try_from(handle.size).map_err(|_| invalid("page size"))?;
         let _stored = self.memory.reserve(extent, "V6 stored frame")?;
-        let bytes = self
-            .file
-            .read_at(handle.offset, handle.size)
-            .map_err(FsError::into_midge)?;
+        let prefetched = if let Some(read_ahead) = read_ahead {
+            read_ahead.read(
+                self.file.as_ref(),
+                handle.offset..end,
+                self.tail_start,
+                &self.memory,
+            )?
+        } else {
+            None
+        };
+        let bytes = if let Some(bytes) = prefetched {
+            bytes
+        } else {
+            self.file
+                .read_at(handle.offset, handle.size)
+                .map_err(FsError::into_midge)?
+        };
         if bytes.len() != extent {
             return Err(invalid("short page read"));
         }
@@ -305,10 +334,16 @@ impl<'a> Reader<'a> {
     }
 
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
-        self.cached_child(child, kind, true)
+        self.cached_child(child, kind, true, None)
     }
 
-    fn cached_child(&self, child: Child, kind: Kind, insert: bool) -> MidgeResult<Arc<Page>> {
+    fn cached_child(
+        &self,
+        child: Child,
+        kind: Kind,
+        insert: bool,
+        read_ahead: Option<&mut ReadAhead>,
+    ) -> MidgeResult<Arc<Page>> {
         if let Some(observer) = self.observer.get() {
             observer.sst_metrics().record_candidate_blocks_checked(1);
         }
@@ -331,10 +366,15 @@ impl<'a> Reader<'a> {
                 cacheable: true,
             }));
         }
-        let page = self.read_child(child, kind)?;
+        let page = self.read_child_with_read_ahead(child, kind, read_ahead)?;
         if insert && page.cacheable {
             if let Some(cache) = &self.cache {
-                cache.pages.put(key, &page.data);
+                if let Ok(charge) = self
+                    .memory
+                    .reserve_spare(ENTRY_OVERHEAD_BYTES, "V6 cached page metadata")
+                {
+                    cache.pages.put_with_metadata(key, &page.data, charge);
+                }
             }
         }
         Ok(page)
@@ -368,7 +408,17 @@ impl<'a> Reader<'a> {
     }
 
     fn read_child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
-        let page = self.frame(child.handle, kind, Some(child.ordinal))?;
+        self.read_child_with_read_ahead(child, kind, None)
+    }
+
+    fn read_child_with_read_ahead(
+        &self,
+        child: Child,
+        kind: Kind,
+        read_ahead: Option<&mut ReadAhead>,
+    ) -> MidgeResult<Arc<Page>> {
+        let page =
+            self.frame_with_read_ahead(child.handle, kind, Some(child.ordinal), read_ahead)?;
         if matches!(kind, Kind::Points | Kind::Ranges) {
             if let Some(observer) = self.observer.get() {
                 observer.sst_metrics().record_data_block_read();

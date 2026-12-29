@@ -123,8 +123,8 @@ fn should_recover_acknowledged_sqrzl_wal_with_independent_memory_allowances() {
     if phase.as_deref() == Some("seed") {
         return;
     }
-    let predecessor_epoch =
-        sqrzl_selected_root(&CloudProviderConfig::sqrzl_s3(BUCKET), &prefix).epoch;
+    let provider = CloudProviderConfig::sqrzl_s3(BUCKET);
+    let predecessor = sqrzl_selected_root(&provider, &prefix);
     assert_eq!(cached_table_count(&path.join("writer"), &prefix), 0);
 
     let shared = SharedMemoryBudget::new(256 * MIB);
@@ -140,15 +140,19 @@ fn should_recover_acknowledged_sqrzl_wal_with_independent_memory_allowances() {
 
     // Assert
     assert!(matches!(refused, Err(MidgeError::ResourceLimit(_))));
-    let rejected_epoch = rejected_epoch.0.load(Ordering::Acquire);
-    assert!(rejected_epoch > predecessor_epoch);
+    assert_eq!(rejected_epoch.0.load(Ordering::Acquire), 0);
+    assert_eq!(
+        sqrzl_selected_root(&provider, &prefix),
+        predecessor,
+        "insufficient replay memory must leave the predecessor's selection intact"
+    );
     assert_eq!(shared.used_bytes(), 0);
     let recovered_epoch = verify_independent_reopen(
         &path.join("recovered"),
         &prefix,
         270,
         &shared,
-        rejected_epoch,
+        predecessor.epoch,
     );
     verify_independent_reopen(
         &path.join("second-fresh"),

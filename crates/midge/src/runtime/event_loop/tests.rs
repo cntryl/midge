@@ -693,6 +693,10 @@ fn should_create_event_loop_given_supported_storage_modes() {
     let memory_state = RuntimeState::new("/tmp/test_memory".into(), true);
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let fs_state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let fs_config = crate::runtime::RuntimeConfig {
+        writer_epoch: fs_state.writer_epoch,
+        ..crate::runtime::RuntimeConfig::default()
+    };
 
     // Act
     let memory_result = EventLoop::new(
@@ -706,7 +710,7 @@ fn should_create_event_loop_given_supported_storage_modes() {
         fs_state,
         false,
         Arc::new(ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
+        fs_config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     );
 

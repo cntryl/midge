@@ -10,9 +10,11 @@
 //! - Explicit durability control (fsync vs unsafe)
 //! - Swappable real and mock implementations
 
+use crate::common::resource_budget::ResourceReservation;
 use bytes::Bytes;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Filesystem errors
@@ -144,6 +146,24 @@ pub trait ReadFile: Send + Sync {
     /// Returns an error when the read cannot be satisfied by the backing
     /// filesystem or storage backend.
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes>;
+
+    /// Read with a reservation that callback-based backends retain until
+    /// terminal completion, including when the caller times out.
+    /// # Errors
+    /// Returns the same errors as [`Self::read_at`].
+    fn read_at_charged(
+        &self,
+        offset: u64,
+        len: u64,
+        _reservation: Arc<ResourceReservation>,
+    ) -> FsResult<Bytes> {
+        self.read_at(offset, len)
+    }
+
+    /// Whether back-to-back ranges benefit from caller-side read-ahead.
+    fn prefers_read_ahead(&self) -> bool {
+        false
+    }
 
     /// Get file length.
     ///

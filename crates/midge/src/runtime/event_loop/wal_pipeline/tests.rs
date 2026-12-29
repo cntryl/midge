@@ -247,6 +247,7 @@ fn should_fence_expired_sync_until_late_receipt_releases_writer() -> MidgeResult
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let directory = tempfile::tempdir().unwrap();
     let state = crate::runtime::state::RuntimeState::new(directory.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(crate::runtime::ResponseRouter::new());
     let mut event_loop = EventLoop::new(
         state,
@@ -254,6 +255,7 @@ fn should_fence_expired_sync_until_late_receipt_releases_writer() -> MidgeResult
         Arc::clone(&router),
         crate::runtime::RuntimeConfig {
             storage_io_timeout: Duration::from_secs(2),
+            writer_epoch,
             ..crate::runtime::RuntimeConfig::default()
         },
         super::super::FlushWorkerMode::Inline,

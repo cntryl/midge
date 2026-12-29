@@ -61,7 +61,7 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     let second = fixture.file(3, 2, b"z", b"second", 2)?;
     fixture.persist()?;
     let held = HeldPublication::new();
-    let memory = ResourceBudget::new(1024 * 1024);
+    let memory = ResourceBudget::new(1024 * 1024).with_contention_errors();
     fixture.event_loop.publication.capture_memory = memory.clone();
     let workspace = memory.reserve(memory.limit(), "held publication workspace")?;
     let first_plan = fixture.plan(&first, 1, 2);

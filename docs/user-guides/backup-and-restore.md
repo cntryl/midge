@@ -130,12 +130,18 @@ cutoff to enter the available recovery window.
 2. Check the restore job details for skipped or failed objects. Provision the
    destination permissions, encryption configuration, and lifecycle separately.
    Keep the database's original object prefix and use an empty local cache.
-3. Start the deployment in isolation and open the restored database using
-   normal recovery. Verify known application records at the selected point.
+3. Keep the restored bucket isolated. Configure source options for that bucket
+   and destination options for a separate, empty prefix on versioned storage.
+   Call `Engine::restore_provider_backup(&source, &destination, timeout)`.
+   Midge verifies the selected object bytes and publishes a selection bound to
+   the new object versions. If the source contains a writer lease, wait until
+   it expires. After a failed attempt, choose a fresh destination prefix.
+4. Open the destination using its configured empty cache and verify known
+   application records at the selected point.
    For the drill, verify that the first key is present and the second absent.
    The requested cutoff describes S3 state, so writes that only reached the
    local cache may be missing.
-4. Record the recovered data boundary and the time to application readiness.
+5. Record the recovered data boundary and the time to application readiness.
    Before a live cutover, take the original writer out of service and verify
    the restored deployment's data and readiness. The restored namespace has
    an independent writer lease. Reconcile external consumer positions and

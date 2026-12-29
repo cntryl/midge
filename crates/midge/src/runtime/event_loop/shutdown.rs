@@ -674,103 +674,115 @@ fn shutdown_error() -> MidgeError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::create_test_state;
     use super::*;
-    use crate::runtime::{ResponseRouter, RuntimeConfig};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::runtime::{
+        actors::wal::TransactionAppendParams, state::LocalStartup, ConflictPolicy, ResponseRouter,
+        RuntimeConfig, RuntimeState, TransactionOp,
+    };
+    use cntryl_midge_core::{
+        common::{resource_budget::ResourceBudget, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT},
+        simulation::crash_fs::CrashDevice,
+    };
+    use cntryl_midge_durability::selection::local::{self, WalEvidence};
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct CountingSyncWriter(Arc<AtomicUsize>);
-
-    impl cntryl_midge_durability::wal::WalWriter for CountingSyncWriter {
-        fn append_record_accounted(
-            &self,
-            _record: &cntryl_midge_durability::wal::WalRecord,
-        ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-            Ok(0)
-        }
-
-        fn append_batch_accounted(
-            &self,
-            _records: &[cntryl_midge_durability::wal::WalRecord],
-        ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-            Ok(0)
-        }
-
-        fn sync_with_timeout(
-            &self,
-            _timeout: Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn current_pos(&self) -> u64 {
-            0
-        }
-
-        fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
-            cntryl_midge_durability::wal::traits::unsealable::tail()
-        }
-    }
-
-    fn local_event_loop_with_counting_writer() -> (EventLoop, Arc<AtomicUsize>) {
-        let router = Arc::new(ResponseRouter::new());
+    fn local_event_loop_with_buffered_commit(
+        directory: &std::path::Path,
+        device: &CrashDevice,
+    ) -> MidgeResult<(EventLoop, u64)> {
+        let state = RuntimeState::try_from(LocalStartup {
+            db_path: directory,
+            fs: Arc::new(device.fs()),
+            owner: [1; 16],
+            memory: &ResourceBudget::new(64 * 1024 * 1024),
+            timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+        })?;
         let config = RuntimeConfig {
-            wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+            writer_epoch: state.writer_epoch,
             ..RuntimeConfig::default()
         };
         let mut event_loop = EventLoop::new(
-            create_test_state(),
+            state,
             false,
-            router,
+            Arc::new(ResponseRouter::new()),
             config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
-        )
-        .expect("create event loop");
-        let syncs = Arc::new(AtomicUsize::new(0));
-        event_loop
-            .actors
-            .wal_actor
-            .replace_writer_for_test(Box::new(CountingSyncWriter(Arc::clone(&syncs))));
-        (event_loop, syncs)
+        )?;
+        let (sequence, _, deferred) = event_loop.actors.wal_actor.append_transaction(
+            &mut event_loop.state,
+            TransactionAppendParams {
+                request_id: 42,
+                ops: vec![TransactionOp::Put {
+                    cf_id: 0,
+                    key: bytes::Bytes::from_static(b"buffered"),
+                    value: bytes::Bytes::from_static(b"pending shutdown"),
+                    ttl_seconds: None,
+                    insert_only: false,
+                }],
+                assertions: Vec::new(),
+                durability_policy: None,
+                start_sequence: None,
+                conflict_policy: ConflictPolicy::LastWriteWins,
+            },
+        )?;
+        assert!(deferred);
+        assert!(event_loop.state.wal.frontiers.last_synced() < sequence);
+        Ok((event_loop, sequence))
     }
 
     #[test]
-    fn should_fsync_wal_on_clean_shutdown_when_buffered_commits_are_pending() {
+    fn should_recover_buffered_commits_when_power_is_lost_after_clean_shutdown() -> MidgeResult<()>
+    {
         // Arrange
-        let (mut event_loop, syncs) = local_event_loop_with_counting_writer();
-        event_loop.state.wal.pending_writes = 1;
+        let directory = tempfile::tempdir()?;
+        let device = CrashDevice::new();
+        let (mut event_loop, sequence) =
+            local_event_loop_with_buffered_commit(directory.path(), &device)?;
         let response = event_loop.routing.router.register(1, "Shutdown");
 
         // Act
         let outcome = event_loop.handle_shutdown(Some(1));
+        drop(event_loop);
+        device.power_loss_with(|_| 0);
 
         // Assert
         assert!(matches!(outcome, HandleOutcome::Break));
-        assert!(
-            syncs.load(Ordering::SeqCst) >= 1,
-            "shutdown must fsync the WAL tail"
-        );
         assert!(matches!(
             response.recv_timeout(Duration::from_secs(1)),
             Ok(RuntimeResponse::Ok { request_id: 1 })
         ));
+        let mut transactions = Vec::new();
+        local::salvage_wal(&device.fs(), |item| {
+            let WalEvidence::Record(record) = item else {
+                panic!("shutdown selected an unreadable journal");
+            };
+            assert_eq!(record.record.key.as_ref(), b"buffered");
+            assert_eq!(
+                record.record.value.as_deref(),
+                Some(b"pending shutdown".as_slice())
+            );
+            transactions.push(record.transaction.commit);
+            Ok(())
+        })?;
+        assert_eq!(transactions, [sequence]);
+        Ok(())
     }
 
     #[test]
-    fn should_complete_wal_durability_waiters_when_local_shutdown_syncs() {
+    fn should_complete_wal_durability_waiters_when_local_shutdown_syncs() -> MidgeResult<()> {
         // Arrange
-        let (mut event_loop, _syncs) = local_event_loop_with_counting_writer();
-        event_loop.state.wal.pending_writes = 1;
+        let directory = tempfile::tempdir()?;
+        let device = CrashDevice::new();
+        let (mut event_loop, sequence) =
+            local_event_loop_with_buffered_commit(directory.path(), &device)?;
         let waiter = event_loop.routing.router.register(7, "WalAppend");
         event_loop
             .pipeline
             .durability
             .queue_waiter(DurabilityWaiter::Test(TestDurabilityWaiter::WalAppend {
                 request_id: 7,
-                sequence: 1,
+                sequence,
             }));
 
         // Act
@@ -779,11 +791,11 @@ mod tests {
         // Assert
         assert!(matches!(
             waiter.recv_timeout(Duration::from_secs(1)),
-            Ok(RuntimeResponse::WalAppended {
-                request_id: 7,
-                sequence: 1,
-            })
+            Ok(RuntimeResponse::WalAppended { request_id: 7, sequence: confirmed })
+                if confirmed == sequence
         ));
+        assert_eq!(event_loop.state.wal.frontiers.last_synced(), sequence);
+        Ok(())
     }
 
     #[test]

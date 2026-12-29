@@ -4,6 +4,7 @@
 use super::remote_block_cache::RemoteBlockCache;
 use super::{StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome};
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::io::traits::{DirEntry, Metadata};
 use cntryl_midge_core::io::{
     Durability, File, Fs, FsError, FsPath, FsResult, HostAddressing, OpenMode, OpenOptions, ReadFs,
@@ -234,8 +235,13 @@ fn immutable_sst_error() -> FsError {
 
 struct RemoteSstHandle(Arc<RemoteSstFile>);
 
-impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
-    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
+impl RemoteSstHandle {
+    fn range(
+        &self,
+        offset: u64,
+        len: u64,
+        reservation: Option<Arc<ResourceReservation>>,
+    ) -> FsResult<Bytes> {
         let file = &self.0;
         let end = offset
             .checked_add(len)
@@ -273,18 +279,19 @@ impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
         if let Some(observer) = observation.observer {
             observer.remote_range_started();
         }
-        file.cloud.submit_range_read_request(
-            super::StorageRequest::new(
-                &file.key,
-                file.deadline.unwrap_or_else(|| {
-                    cntryl_midge_core::common::OperationDeadline::from_budget(timeout)
-                }),
-                timeout,
-            )
-            .with_precondition(super::StoragePrecondition::IfMatch(file.metadata.clone())),
-            fetch_offset..end,
-            tx,
-        );
+        let mut request = super::StorageRequest::new(
+            &file.key,
+            file.deadline.unwrap_or_else(|| {
+                cntryl_midge_core::common::OperationDeadline::from_budget(timeout)
+            }),
+            timeout,
+        )
+        .with_precondition(super::StoragePrecondition::IfMatch(file.metadata.clone()));
+        if let Some(reservation) = reservation {
+            request = request.with_reservation(reservation);
+        }
+        file.cloud
+            .submit_range_read_request(request, fetch_offset..end, tx);
         let bytes = rx
             .recv_timeout(timeout)
             .map_err(|error| match error {
@@ -312,6 +319,25 @@ impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
         let stop = usize::try_from(end - fetch_offset)
             .map_err(|_| FsError::Corruption("remote SST range offset overflow".into()))?;
         Ok(fetched.slice(start..stop))
+    }
+}
+
+impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
+    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
+        self.range(offset, len, None)
+    }
+
+    fn read_at_charged(
+        &self,
+        offset: u64,
+        len: u64,
+        reservation: Arc<ResourceReservation>,
+    ) -> FsResult<Bytes> {
+        self.range(offset, len, Some(reservation))
+    }
+
+    fn prefers_read_ahead(&self) -> bool {
+        true
     }
 
     fn len(&self) -> FsResult<u64> {

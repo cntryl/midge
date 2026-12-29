@@ -86,6 +86,25 @@ impl Selected {
         StoragePrecondition::IfMatch(identity.clone())
             .headers()
             .map_err(|_| invalid("missing root version"))?;
+        self.read_pinned(io, database, identity)
+    }
+
+    fn read_restored(&self, io: &BlockingCloud<'_>, database: Identity) -> MidgeResult<Root> {
+        let identity = io
+            .range_identity(&Self::key(self.digest))?
+            .filter(|head| {
+                head.size == self.length && (1..=MAX_ROOT_BYTES as u64).contains(&head.size)
+            })
+            .ok_or_else(|| invalid("missing or changed restored root"))?;
+        self.read_pinned(io, database, identity)
+    }
+
+    fn read_pinned(
+        &self,
+        io: &BlockingCloud<'_>,
+        database: Identity,
+        identity: ObjectMetadata,
+    ) -> MidgeResult<Root> {
         let bytes = io
             .get_identity_range(&Self::key(self.digest), identity)
             .map_err(|error| match error {

@@ -2,11 +2,11 @@
 
 use super::selected_cloud_recovery::selected;
 use super::*;
+use cntryl_midge_core::simulation::{clock::SimulatedClock, crash_fs::CrashDevice};
 use cntryl_midge_storage::{
     cloud::{self, forward_cloud_backend},
     simulation::{Schedule, SimulatedObjectStore},
 };
-use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -153,31 +153,42 @@ struct RetryFixture {
     empty: cntryl_midge_durability::selection::Root,
     options: OpenOptions,
     gate: Arc<PublicationGate>,
+    clock: SimulatedClock,
+    cache: Option<CrashDevice>,
     _directory: tempfile::TempDir,
 }
 
 impl RetryFixture {
     fn new() -> MidgeResult<Self> {
-        Self::with_timeouts(WORKER_WAIT, WORKER_WAIT * 2)
+        Self::with_timeouts(WORKER_WAIT, WORKER_WAIT * 2, None)
     }
 
-    fn with_held_timeouts() -> MidgeResult<Self> {
-        Self::with_timeouts(HELD_STORAGE_TIMEOUT, HELD_RUNTIME_TIMEOUT)
+    fn with_held_timeouts(loss: LeaseLoss) -> MidgeResult<Self> {
+        Self::with_timeouts(HELD_STORAGE_TIMEOUT, HELD_RUNTIME_TIMEOUT, loss.device())
     }
 
-    fn with_timeouts(storage_io: Duration, runtime_response: Duration) -> MidgeResult<Self> {
+    fn with_timeouts(
+        storage_io: Duration,
+        runtime_response: Duration,
+        cache: Option<CrashDevice>,
+    ) -> MidgeResult<Self> {
         let directory = tempfile::tempdir()?;
         let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let gate = Arc::new(PublicationGate::default());
-        let options = OpenOptions::cloud_simulated(directory.path(), "flush-retry", "db")
+        let clock = SimulatedClock::new();
+        let mut builder = OpenOptions::cloud_simulated(directory.path(), "flush-retry", "db")
+            .lease_clock_for_testing(Arc::new(clock.clone()))
             .object_store_for_testing(Arc::new(HeldTable {
                 inner: objects.process(),
                 gate: Arc::clone(&gate),
             }))
             .background_compaction(false)
             .storage_io_timeout(storage_io)
-            .runtime_response_timeout(runtime_response)
-            .build()?;
+            .runtime_response_timeout(runtime_response);
+        if let Some(cache) = &cache {
+            builder = builder.filesystem_for_testing(Arc::new(cache.fs()));
+        }
+        let options = builder.build()?;
         let engine = Engine::open(options.clone())?;
         let empty = selected(&objects)?;
         Ok(Self {
@@ -186,6 +197,8 @@ impl RetryFixture {
             empty,
             options,
             gate,
+            clock,
+            cache,
             _directory: directory,
         })
     }
@@ -193,6 +206,19 @@ impl RetryFixture {
     /// Whether the selected manifest is still the one that names no table.
     fn selects_no_table(&self) -> MidgeResult<bool> {
         Ok(selected(&self.objects)?.manifest == self.empty.manifest)
+    }
+
+    fn lose_lease(&self, loss: LeaseLoss) -> bool {
+        let was_healthy = self.engine.is_primary_lease_healthy();
+        match loss {
+            LeaseLoss::CacheLock => self
+                .cache
+                .as_ref()
+                .expect("crashable cache")
+                .process_crash(),
+            LeaseLoss::Expiry => self.clock.advance(Duration::from_hours(1)),
+        }
+        was_healthy
     }
 }
 
@@ -253,30 +279,24 @@ fn abandon_accepted_flush(engine: &Engine, gate: &PublicationGate, cf: &ColumnFa
     assert!(matches!(result, Err(MidgeError::Timeout(_))), "{result:?}");
 }
 
-fn lose_lease(engine: &Engine, expire_validity: bool) -> bool {
-    let mut heartbeat = engine
-        .lease_state
-        .heartbeat
-        .as_ref()
-        .unwrap()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    heartbeat.stop();
-    let was_healthy = heartbeat.is_healthy();
-    if expire_validity {
-        heartbeat.validity_for_test().unwrap().expire_for_test();
-    } else {
-        heartbeat.healthy_flag().store(false, Ordering::Release);
-    }
-    was_healthy
+#[derive(Clone, Copy)]
+enum LeaseLoss {
+    CacheLock,
+    Expiry,
 }
 
-fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
-    let mut fixture = RetryFixture::with_held_timeouts()?;
+impl LeaseLoss {
+    fn device(self) -> Option<CrashDevice> {
+        matches!(self, Self::CacheLock).then(CrashDevice::new)
+    }
+}
+
+fn assert_terminal_flush_retry(loss: LeaseLoss) -> MidgeResult<()> {
+    let mut fixture = RetryFixture::with_held_timeouts(loss)?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     acknowledge_rows(&fixture.engine, &cf)?;
     abandon_accepted_flush(&fixture.engine, &fixture.gate, &cf);
-    let was_healthy = lose_lease(&fixture.engine, expire_validity);
+    let was_healthy = fixture.lose_lease(loss);
     let (prompt, terminal, completed, held_empty) = std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let engine = &fixture.engine;
@@ -296,7 +316,7 @@ fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
 
     assert!(
         was_healthy,
-        "stopped watchdog must leave health cached true"
+        "the selected grant must be healthy before the loss"
     );
     assert!(
         matches!(terminal, Ok(Err(MidgeError::Fenced(_)))),
@@ -317,8 +337,8 @@ fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
     Ok(())
 }
 
-fn assert_accepted_flush_fences_after_lease_loss(expire_validity: bool) -> MidgeResult<()> {
-    let mut fixture = RetryFixture::with_held_timeouts()?;
+fn assert_accepted_flush_fences_after_lease_loss(loss: LeaseLoss) -> MidgeResult<()> {
+    let mut fixture = RetryFixture::with_held_timeouts(loss)?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     acknowledge_rows(&fixture.engine, &cf)?;
     let (accepted, was_healthy, prompt, terminal, completed, held_empty) =
@@ -331,7 +351,7 @@ fn assert_accepted_flush_fences_after_lease_loss(expire_validity: bool) -> Midge
             });
             // This real write starts only after the healthy barrier is registered.
             let accepted = fixture.gate.wait_for_start();
-            let was_healthy = accepted && lose_lease(&fixture.engine, expire_validity);
+            let was_healthy = accepted && fixture.lose_lease(loss);
             let prompt = receiver.recv_timeout(HANG_BOUND);
             let completed = fixture
                 .gate
@@ -380,15 +400,15 @@ fn assert_accepted_flush_fences_after_lease_loss(expire_validity: bool) -> Midge
     Ok(())
 }
 
-fn assert_empty_flush_fences_after_lease_loss(expire_validity: bool) -> MidgeResult<()> {
-    let mut fixture = RetryFixture::new()?;
+fn assert_empty_flush_fences_after_lease_loss(loss: LeaseLoss) -> MidgeResult<()> {
+    let mut fixture = RetryFixture::with_timeouts(WORKER_WAIT, WORKER_WAIT * 2, loss.device())?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     fixture.engine.flush_cf(&cf)?;
     assert!(fixture.engine.is_primary_lease_healthy());
     assert!(fixture.gate.publications().is_empty());
     assert!(fixture.selects_no_table()?);
 
-    let was_healthy = lose_lease(&fixture.engine, expire_validity);
+    let was_healthy = fixture.lose_lease(loss);
     let result = fixture.engine.flush_cf(&cf);
 
     assert!(
@@ -409,51 +429,51 @@ fn assert_empty_flush_fences_after_lease_loss(expire_validity: bool) -> MidgeRes
 }
 
 #[test]
-fn should_fence_flush_retry_when_accepted_publication_outlives_healthy_lease() -> MidgeResult<()> {
+fn should_fence_flush_retry_when_the_private_cache_loses_its_lock() -> MidgeResult<()> {
     // Arrange: an accepted CloudAsync flush remains genuinely held.
-    // Act: its heartbeat becomes terminally unhealthy before normal retry.
+    // Act: its private-cache lock is lost before normal retry.
     // Assert: no waiter timeout, premature publication, or manifest authority.
-    assert_terminal_flush_retry(false)
+    assert_terminal_flush_retry(LeaseLoss::CacheLock)
 }
 
 #[test]
-fn should_fence_flush_retry_when_validity_expires_without_watchdog() -> MidgeResult<()> {
-    // Arrange: accepted publication is held and watchdog is deliberately stopped.
-    // Act: monotonic validity expires while the heartbeat health remains cached.
+fn should_fence_flush_retry_when_the_selected_grant_expires() -> MidgeResult<()> {
+    // Arrange: accepted publication is held in the provider.
+    // Act: the grant expires while the publication remains blocked.
     // Assert: normal public retry discovers terminal expiry before waiting.
-    assert_terminal_flush_retry(true)
+    assert_terminal_flush_retry(LeaseLoss::Expiry)
 }
 
 #[test]
-fn should_fence_accepted_flush_when_heartbeat_fails_during_publication() -> MidgeResult<()> {
+fn should_fence_accepted_flush_when_the_private_cache_loses_its_lock() -> MidgeResult<()> {
     // Arrange: an ordinary public barrier enters real publication while healthy.
-    // Act: its heartbeat becomes unhealthy while that accepted worker stays held.
+    // Act: its private-cache lock is lost while the accepted worker stays held.
     // Assert: the existing caller receives Fenced before release, preserving ownership.
-    assert_accepted_flush_fences_after_lease_loss(false)
+    assert_accepted_flush_fences_after_lease_loss(LeaseLoss::CacheLock)
 }
 
 #[test]
-fn should_fence_accepted_flush_when_validity_expires_without_watchdog() -> MidgeResult<()> {
+fn should_fence_accepted_flush_when_the_selected_grant_expires() -> MidgeResult<()> {
     // Arrange: a healthy ordinary public barrier owns a held real publication.
-    // Act: stop its watchdog, then expire the actual monotonic validity.
+    // Act: expire the grant without unblocking the provider.
     // Assert: the existing caller discovers expiry without a retry or worker completion.
-    assert_accepted_flush_fences_after_lease_loss(true)
+    assert_accepted_flush_fences_after_lease_loss(LeaseLoss::Expiry)
 }
 
 #[test]
-fn should_fence_empty_flush_when_heartbeat_is_unhealthy() -> MidgeResult<()> {
+fn should_fence_empty_flush_when_the_private_cache_loses_its_lock() -> MidgeResult<()> {
     // Arrange: a genuinely healthy empty public flush succeeds without an SST.
-    // Act: stop the heartbeat and mark its shared health terminally false.
+    // Act: lose the lock guarding the writer's private cache.
     // Assert: another empty public flush returns Fenced without publication.
-    assert_empty_flush_fences_after_lease_loss(false)
+    assert_empty_flush_fences_after_lease_loss(LeaseLoss::CacheLock)
 }
 
 #[test]
-fn should_fence_empty_flush_when_validity_expires_without_watchdog() -> MidgeResult<()> {
+fn should_fence_empty_flush_when_the_selected_grant_expires() -> MidgeResult<()> {
     // Arrange: a healthy empty public flush succeeds without immutable work.
-    // Act: stop the watchdog and expire its actual monotonic validity.
+    // Act: expire the grant before publishing any table.
     // Assert: empty-frontier success cannot bypass fencing or create an SST.
-    assert_empty_flush_fences_after_lease_loss(true)
+    assert_empty_flush_fences_after_lease_loss(LeaseLoss::Expiry)
 }
 
 fn write_row(engine: &Engine, cf: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {

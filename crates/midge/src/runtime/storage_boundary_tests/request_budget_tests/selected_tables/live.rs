@@ -307,11 +307,19 @@ fn strict_commit_with_upload_fault(
 #[test]
 fn should_refuse_cloud_ack_when_upload_checksum_and_bytes_disagree_on_every_provider(
 ) -> MidgeResult<()> {
-    for dialect in [Dialect::S3, Dialect::Azure, Dialect::GcsXml] {
-        // Arrange, Act
-        let (outcome, rows, _) = strict_commit_with_upload_fault(dialect, true)?;
+    // Arrange
+    let dialects = [Dialect::S3, Dialect::Azure, Dialect::GcsXml];
+    for dialect in dialects {
+        // Act
+        let (outcome, rows, requests) = strict_commit_with_upload_fault(dialect, true)?;
 
         // Assert
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path)| method == "PUT" && path.contains("/wal/")),
+            "{dialect:?}: upload fault was not exercised"
+        );
         assert!(outcome.is_err(), "{dialect:?}: {outcome:?}");
         assert!(rows.is_empty(), "{dialect:?}: {rows:?}");
     }
@@ -321,8 +329,10 @@ fn should_refuse_cloud_ack_when_upload_checksum_and_bytes_disagree_on_every_prov
 #[test]
 fn should_verify_remote_bytes_when_provider_omits_checksum_receipts_on_every_provider(
 ) -> MidgeResult<()> {
-    for dialect in [Dialect::S3, Dialect::Azure, Dialect::GcsXml] {
-        // Arrange, Act
+    // Arrange
+    let dialects = [Dialect::S3, Dialect::Azure, Dialect::GcsXml];
+    for dialect in dialects {
+        // Act
         let (outcome, rows, requests) = strict_commit_with_upload_fault(dialect, false)?;
 
         // Assert

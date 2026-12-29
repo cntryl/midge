@@ -158,6 +158,12 @@ impl FileWriter {
         }
     }
 
+    /// Maximum number of bytes the next write will accept.
+    #[must_use]
+    pub fn write_capacity(&self) -> usize {
+        CHUNK_BYTES - self.buffer.len()
+    }
+
     fn write_buffer(&mut self) -> io::Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
@@ -178,7 +184,7 @@ impl FileWriter {
 impl Write for FileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // Accept at most one chunk's room per call; `write_all` loops.
-        let accepted = bytes.len().min(CHUNK_BYTES - self.buffer.len());
+        let accepted = bytes.len().min(self.write_capacity());
         self.buffer.extend_from_slice(&bytes[..accepted]);
         if self.buffer.len() == CHUNK_BYTES {
             self.write_buffer()?;

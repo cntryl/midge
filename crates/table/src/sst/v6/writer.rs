@@ -241,9 +241,20 @@ impl<W: Write> Output<W> {
 struct Level {
     rows: Vec<(Fence, Child)>,
     bytes: usize,
+    retained: Option<ResourceReservation>,
+    payload_bytes: usize,
 }
 
 impl Level {
+    fn for_stream(charge: Option<&ResourceReservation>) -> MidgeResult<Self> {
+        Ok(Self {
+            retained: charge
+                .map(|charge| charge.reserve_related(0, "V6 streamed point directory"))
+                .transpose()?,
+            ..Self::default()
+        })
+    }
+
     // A single oversized fence still occupies one complete leaf.
     fn groups(&self, target: usize) -> impl Iterator<Item = &[(Fence, Child)]> {
         let mut rows = self.rows.as_slice();
@@ -279,13 +290,45 @@ impl Level {
     }
 
     fn push(&mut self, fence: Fence, child: Child) -> MidgeResult<()> {
-        self.bytes = self.bytes.saturating_add(fence.weight());
-        if self.bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
+        let bytes = self.bytes.saturating_add(fence.weight());
+        if bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
             return Err(MidgeError::ResourceLimit(
                 "V6 index scratch exceeds bound".into(),
             ));
         }
+        self.reserve_row(&fence)?;
         self.rows.push((fence, child));
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    fn reserve_row(&mut self, fence: &Fence) -> MidgeResult<()> {
+        let Some(charge) = &mut self.retained else {
+            return Ok(());
+        };
+        let payload = match fence {
+            Fence::Point { upper, bloom, .. } => upper.capacity().saturating_add(bloom.capacity()),
+            Fence::Range { start, end, .. } => start.capacity().saturating_add(end.capacity()),
+        };
+        let payload_bytes = self.payload_bytes.saturating_add(payload);
+        let capacity = self.rows.capacity();
+        let row_bytes = size_of::<(Fence, Child)>();
+        if self.rows.len() == capacity {
+            let next = capacity.saturating_mul(2).max(4);
+            // Reserve before growing, including the two allocations that can
+            // coexist while the allocator copies the directory entries.
+            charge.resize(
+                payload_bytes
+                    .saturating_add(capacity.saturating_add(next).saturating_mul(row_bytes)),
+                "V6 point directory growth",
+            )?;
+            self.rows.reserve_exact(next - capacity);
+        }
+        charge.resize(
+            payload_bytes.saturating_add(self.rows.capacity().saturating_mul(row_bytes)),
+            "V6 retained point directory",
+        )?;
+        self.payload_bytes = payload_bytes;
         Ok(())
     }
 }
@@ -387,7 +430,6 @@ impl<W: Write> Stream<W> {
             let target = self
                 .peak_page_bytes
                 .saturating_add(self.max_key_bytes.saturating_mul(8))
-                .saturating_add(self.level.bytes.saturating_mul(4))
                 .saturating_add(extra);
             if target > charge.bytes() {
                 charge.resize(target, "V6 output workspace")?;
@@ -541,7 +583,17 @@ impl<W: Write> Stream<W> {
             sum.saturating_add(row.start.len())
                 .saturating_add(row.end.len())
         });
-        self.admit(Self::range_workspace_bytes(ranges.len(), key_bytes))?;
+        // Reuse the data-page allowance for directory encoding. The point
+        // directory retains its own reservation until it has been consumed.
+        drop(std::mem::take(&mut self.blocks));
+        if let Some(charge) = &mut self.output.charge {
+            let bytes = self
+                .max_key_bytes
+                .saturating_mul(8)
+                .saturating_add(self.level.bytes.saturating_mul(4))
+                .saturating_add(Self::range_workspace_bytes(ranges.len(), key_bytes));
+            charge.resize(bytes, "V6 directory encoding workspace")?;
+        }
         let mut output = self.output;
         let mut stats = self.stats;
         let point_level = self.level;
@@ -594,6 +646,7 @@ impl Builder {
                 "invalid V6 page target or table identity".into(),
             ));
         }
+        let level = Level::for_stream(charge.as_ref())?;
         Ok(Stream {
             output: Output {
                 sink,
@@ -604,7 +657,7 @@ impl Builder {
             },
             stats: Stats::default(),
             blocks: PageBuilder::new(),
-            level: Level::default(),
+            level,
             pending: None,
             failed: false,
             page_bytes: 0,

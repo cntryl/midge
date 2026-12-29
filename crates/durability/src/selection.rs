@@ -104,10 +104,14 @@ impl Reference {
     /// # Errors
     /// Refuses a different provider version, extent or content.
     pub fn verify(&self, bytes: &[u8], version: Option<&str>) -> MidgeResult<()> {
-        if self.version.as_deref() != version
-            || self.length != bytes.len() as u64
-            || self.digest != digest(bytes)
-        {
+        if self.version.as_deref() != version {
+            return Err(invalid("object differs from selected reference"));
+        }
+        self.verify_contents(bytes)
+    }
+
+    fn verify_contents(&self, bytes: &[u8]) -> MidgeResult<()> {
+        if self.length != bytes.len() as u64 || self.digest != digest(bytes) {
             return Err(invalid("object differs from selected reference"));
         }
         Ok(())

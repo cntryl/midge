@@ -7,6 +7,39 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use serde::{de::DeserializeOwned, Serialize};
 
+#[derive(Clone, Copy)]
+pub(super) enum CopySource {
+    Selected,
+    ProviderRestore,
+}
+
+impl CopySource {
+    pub fn requires_original_versions(self) -> bool {
+        matches!(self, Self::Selected)
+    }
+
+    pub fn load<T: DeserializeOwned + Serialize>(
+        self,
+        io: &BlockingCloud<'_>,
+        reference: &Reference,
+        magic: [u8; 8],
+    ) -> MidgeResult<T> {
+        if self.requires_original_versions() {
+            return load(io, reference, magic);
+        }
+        let key = key(reference)?;
+        let identity = io
+            .range_identity(&key)?
+            .filter(|head| head.size == reference.length)
+            .ok_or_else(|| invalid("missing or changed restored metadata"))?;
+        let bytes = io
+            .get_identity_range(&key, identity)?
+            .ok_or_else(|| invalid("restored metadata disappeared"))?;
+        reference.verify_contents(&bytes)?;
+        wire::decode_bounded(magic, &bytes, CONTROL_LIMIT)
+    }
+}
+
 /// An immutable upload can land late, but without a control submission its
 /// contents are unreachable. Preserve the object and let the caller retry
 /// with new IDs. Never apply this to the control CAS or a private ROOT write.
@@ -25,6 +58,7 @@ pub(super) struct CopyObjects<'a> {
     pub source: BlockingCloud<'a>,
     pub target: BlockingCloud<'a>,
     pub memory: &'a ResourceBudget,
+    pub binding: CopySource,
 }
 
 impl CopyObjects<'_> {

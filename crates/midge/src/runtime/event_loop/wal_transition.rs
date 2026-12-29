@@ -106,36 +106,13 @@ impl super::EventLoop {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::create_test_state;
-    use super::super::EventLoop;
-
-    use crate::runtime::{ResponseRouter, RuntimeConfig};
+    use super::super::tests::create_test_local_event_loop;
     use cntryl_midge_core::common::MidgeError;
-
-    use std::sync::Arc;
-
-    fn create_local_event_loop() -> EventLoop {
-        let state = create_test_state();
-        let router = Arc::new(ResponseRouter::new());
-        let config = RuntimeConfig {
-            wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::Batched,
-            ..RuntimeConfig::default()
-        };
-        let event_loop = EventLoop::new(
-            state,
-            false,
-            router,
-            config.clone(),
-            crate::runtime::event_loop::FlushWorkerMode::Inline,
-        )
-        .expect("create event loop");
-        event_loop
-    }
 
     #[test]
     fn should_fence_both_transition_views_from_a_single_helper() {
         // Arrange
-        let mut event_loop = create_local_event_loop();
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
         let error = MidgeError::Internal("injected".to_string());
 
         // Act
@@ -158,11 +135,13 @@ mod tests {
     #[test]
     fn should_roll_back_prepared_seal_when_actor_stayed_operational() {
         // Arrange
-        let mut event_loop = create_local_event_loop();
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+        let segment = event_loop.state.wal.open_segment();
+        let next = event_loop.state.wal.next_segment_id();
         let ticket = event_loop
             .pipeline
             .wal_transition
-            .begin_seal(1, 2, 0)
+            .begin_seal(segment, next, 0)
             .expect("prepare seal");
         let error = MidgeError::Internal("reversible".to_string());
 
@@ -172,7 +151,10 @@ mod tests {
         // Assert
         assert!(!event_loop.actors.wal_actor.is_fenced());
         assert!(!event_loop.pipeline.wal_transition.is_fenced());
-        assert!(!event_loop.pipeline.wal_transition.segment_is_tracked(1));
+        assert!(!event_loop
+            .pipeline
+            .wal_transition
+            .segment_is_tracked(segment));
         event_loop
             .pipeline
             .wal_transition
@@ -183,8 +165,9 @@ mod tests {
     #[test]
     fn should_commit_local_rotation_as_one_protocol_transition() {
         // Arrange
-        let mut event_loop = create_local_event_loop();
+        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
         let segment_id = event_loop.state.wal.open_segment();
+        let next_segment_id = event_loop.state.wal.next_segment_id();
 
         // Act
         let receipt = event_loop
@@ -193,7 +176,7 @@ mod tests {
 
         // Assert
         assert_eq!(receipt.sealed_segment(), segment_id);
-        assert_eq!(event_loop.state.wal.open_segment(), segment_id + 1);
+        assert_eq!(event_loop.state.wal.open_segment(), next_segment_id);
         assert!(!event_loop
             .pipeline
             .wal_transition

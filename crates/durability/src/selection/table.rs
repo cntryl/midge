@@ -73,6 +73,19 @@ impl ReadFile for PinnedTable {
         self.file.read_at(offset, len)
     }
 
+    fn read_at_charged(
+        &self,
+        offset: u64,
+        len: u64,
+        reservation: Arc<ResourceReservation>,
+    ) -> FsResult<bytes::Bytes> {
+        self.file.read_at_charged(offset, len, reservation)
+    }
+
+    fn prefers_read_ahead(&self) -> bool {
+        self.file.prefers_read_ahead()
+    }
+
     fn len(&self) -> FsResult<u64> {
         self.file.len()
     }

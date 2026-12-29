@@ -1,6 +1,7 @@
 //! Cached block value.
 
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 
 /// Fixed per-entry bookkeeping charged on top of the block payload.
 ///
@@ -11,10 +12,8 @@ use bytes::Bytes;
 /// Charging a flat constant keeps the configured cache budget close to the
 /// memory the cache actually holds instead of accounting for payloads alone.
 ///
-/// The value is a deliberate under-estimate of the real per-entry cost: it is
-/// better to hold slightly more than the budget suggests than to evict blocks
-/// the budget could have kept.
-pub const ENTRY_OVERHEAD_BYTES: usize = 72;
+/// V6 also keeps a reservation for this bookkeeping while the entry is cached.
+pub const ENTRY_OVERHEAD_BYTES: usize = 72 + size_of::<Option<ResourceReservation>>();
 
 /// A cached block value.
 ///

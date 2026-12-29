@@ -1,7 +1,9 @@
 //! Versioned, provider-neutral backup artifacts.
 
+use super::handoff::recovery::CloudStores;
 use super::{CapturedSelection, Engine, OpenOptions, Storage, VerificationBarrierGuard};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_durability::selection::remote::{ControlStore, RemoteStores};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -201,6 +203,51 @@ impl Engine {
         drop(options);
         result
     }
+
+    /// Recover a provider-restored cloud database into a separate, empty cloud
+    /// namespace. Object versions in an external backup may be reassigned by
+    /// the provider. This verifies the selected bytes before publishing new
+    /// version bindings. Both options must describe provider-backed storage.
+    ///
+    /// The source topology is read-only and neither local cache is opened.
+    /// Use an isolated source restored by the provider and a fresh destination
+    /// for each attempt. After success, open the destination normally.
+    ///
+    /// # Errors
+    /// Refuses a live source writer, an occupied destination, an incomplete or
+    /// damaged selection, and insufficient time or memory to verify the cut.
+    pub fn restore_provider_backup(
+        source: &OpenOptions,
+        target: &OpenOptions,
+        timeout: Duration,
+    ) -> MidgeResult<()> {
+        let deadline = OperationDeadline::from_budget(timeout);
+        let source_stores = provider_backup_stores(source)?;
+        let target_stores = provider_backup_stores(target)?;
+        ControlStore::restore_provider_copy(
+            source_stores,
+            target_stores,
+            source.lease_clock().into_clock(),
+            (source.lease_ttl(), source.lease_clock_skew_tolerance()),
+            &target.engine_memory_pool(),
+            &deadline,
+        )
+        .map(drop)
+    }
+}
+
+fn provider_backup_stores(options: &OpenOptions) -> MidgeResult<RemoteStores> {
+    let Storage::Cloud { topology, .. } = options.storage() else {
+        return Err(MidgeError::NotSupported(
+            "provider backup recovery requires cloud storage".into(),
+        ));
+    };
+    let stores = CloudStores::provider(options, topology)?;
+    Ok(RemoteStores::new(
+        stores.control.clone(),
+        stores.wal.clone(),
+        stores.sst.clone(),
+    ))
 }
 
 fn sync_tree_directories(path: &Path) -> MidgeResult<()> {

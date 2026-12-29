@@ -27,13 +27,19 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 - **Breaking:** `Engine::upgrade_format_9`, the writable salvage recovery policy
   and `OpenOptionsBuilder::amortized_sync_floor`.
+- **Breaking:** `OpenOptionsBuilder::block_cache_policy` and
+  `OpenOptions::block_cache_policy_value` were removed. V6 readers manage their
+  page caches within the read-memory budget.
 
 ### Fixed
 
-- Replaced roots, manifests, intents and WAL history pages are deleted, so
-  storage use follows the data and not the number of commits (#1514).
+- Replaced roots, manifests, intents and WAL history pages are removed from
+  the live cloud inventory (#1514). Provider lifecycle rules reclaim
+  noncurrent versions.
 - Cloud reclamation runs on its own thread and makes progress with ordinary
   provider latency (#1515).
+- `Engine::restore_provider_backup` verifies a provider-restored copy and
+  publishes new object-version bindings in a separate cloud namespace (#1503).
 
 ### Rollback
 

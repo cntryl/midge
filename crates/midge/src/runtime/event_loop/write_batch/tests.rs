@@ -335,6 +335,7 @@ fn should_fence_runtime_when_storage_acknowledgement_times_out() -> MidgeResult<
     // Arrange
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
@@ -343,6 +344,7 @@ fn should_fence_runtime_when_storage_acknowledgement_times_out() -> MidgeResult<
         Arc::clone(&router),
         RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,
@@ -2804,6 +2806,7 @@ fn should_not_fence_runtime_when_no_space_comes_from_outside_the_wal_writer() ->
     // durability, even when its message mentions the wal writer.
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
@@ -2812,6 +2815,7 @@ fn should_not_fence_runtime_when_no_space_comes_from_outside_the_wal_writer() ->
         Arc::clone(&router),
         RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,
@@ -2843,6 +2847,7 @@ fn should_fence_runtime_when_the_wal_actor_reports_a_fenced_writer() -> MidgeRes
     // error's wording.
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
@@ -2851,6 +2856,7 @@ fn should_fence_runtime_when_the_wal_actor_reports_a_fenced_writer() -> MidgeRes
         Arc::clone(&router),
         RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,

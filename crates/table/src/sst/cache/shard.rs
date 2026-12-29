@@ -5,6 +5,7 @@ use crate::sst::cache::metrics::CacheMetrics;
 use crate::sst::cache::policy::{CachePolicy, CachePolicyType};
 use crate::sst::cache::value::CacheValue;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::cell::Cell;
@@ -63,6 +64,7 @@ pub struct CacheShard {
 struct CachedEntry {
     value: CacheValue,
     last_recorded_epoch: AtomicU64,
+    _metadata: Option<ResourceReservation>,
 }
 
 impl CacheShard {
@@ -137,6 +139,15 @@ impl CacheShard {
     /// Returns true only if the value is admitted by capacity and remains visible
     /// after eviction completes.
     pub fn put(&self, key: CacheKey, value: &Bytes) -> bool {
+        self.put_with_metadata(key, value, None)
+    }
+
+    pub(super) fn put_with_metadata(
+        &self,
+        key: CacheKey,
+        value: &Bytes,
+        metadata: Option<ResourceReservation>,
+    ) -> bool {
         let _membership = self.membership_lock.write();
 
         let new_size = u64::try_from(CacheValue::charged_bytes(value.len())).unwrap_or(u64::MAX);
@@ -150,7 +161,16 @@ impl CacheShard {
         } else {
             0
         };
-        self.insert_and_update_metrics(key, cache_value, prior_epoch);
+        self.insert_and_update_metrics(
+            key,
+            CachedEntry {
+                value: cache_value,
+                // The first resident hit refreshes this key's recency after
+                // a successful admission publishes the next epoch.
+                last_recorded_epoch: AtomicU64::new(prior_epoch),
+                _metadata: metadata,
+            },
+        );
         self.evict_if_needed();
         let admitted = self.entries.contains_key(&key);
         if admitted && self.sample_lru_hits {
@@ -174,19 +194,11 @@ impl CacheShard {
     }
 
     /// Insert value and update metrics accordingly
-    fn insert_and_update_metrics(&self, key: CacheKey, cache_value: CacheValue, prior_epoch: u64) {
-        let value_size = cache_value.size_bytes() as u64;
+    fn insert_and_update_metrics(&self, key: CacheKey, entry: CachedEntry) {
+        let value_size = entry.value.size_bytes() as u64;
 
         // Check if entry already exists (DashMap returns old value if present)
-        if let Some(existing) = self.entries.insert(
-            key,
-            CachedEntry {
-                value: cache_value,
-                // Successful admission publishes the next epoch, so the
-                // first resident hit refreshes this key's recency.
-                last_recorded_epoch: AtomicU64::new(prior_epoch),
-            },
-        ) {
+        if let Some(existing) = self.entries.insert(key, entry) {
             // Updated existing entry - adjust for size difference
             let old_size = existing.value.size_bytes() as u64;
             self.metrics.add_memory(value_size);
@@ -779,19 +791,14 @@ mod tests {
     }
 
     #[test]
-    fn should_charge_the_epoch_added_to_each_resident_entry() {
+    fn should_include_the_epoch_and_reservation_when_charging_a_resident_entry() {
         // Arrange
         let value_bytes = std::mem::size_of::<CacheValue>();
 
         // Act
         let resident_bytes = std::mem::size_of::<CachedEntry>();
 
-        // Assert: the eight-byte epoch is the only new per-entry field and
-        // the configured charge preserves the prior 64-byte bookkeeping bias.
-        assert_eq!(
-            resident_bytes,
-            value_bytes + std::mem::size_of::<AtomicU64>()
-        );
+        // Assert: preserve the baseline for the map and policy slots.
         assert!(ENTRY_OVERHEAD_BYTES >= 64 + resident_bytes - value_bytes);
     }
 

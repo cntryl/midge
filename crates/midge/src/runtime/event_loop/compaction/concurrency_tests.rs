@@ -615,7 +615,7 @@ fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_ga
     fixture.persist()?;
     let event_loop = &mut fixture.event_loop;
     event_loop.routing.runtime_response_timeout = HANG_LIMIT;
-    let memory = ResourceBudget::new(1024 * 1024);
+    let memory = ResourceBudget::new(1024 * 1024).with_contention_errors();
     event_loop.publication.capture_memory = memory.clone();
     let held = memory.reserve(memory.limit(), "held publication workspace")?;
     let request_id = 91_714;

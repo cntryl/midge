@@ -12,7 +12,7 @@ fn finalized_sst_source(directory: &std::path::Path) -> MidgeResult<(Vec<u8>, u6
     let fs = std::sync::Arc::new(
         cntryl_midge_core::io::RealFs::new(directory).map_err(FsError::into_midge)?,
     );
-    let factory = crate::compaction::v6_test_factory::V6Factory::new(fs, 4096);
+    let factory = crate::compaction::v6_test_factory::V6Factory::new(fs.clone(), 4096);
     let mut writer = factory.create_for_compaction(ResourceBudget::new(64 * 1024 * 1024))?;
     let mut value = vec![0_u8; 4096];
     let mut random = 0x9e37_79b9_u32;
@@ -32,15 +32,13 @@ fn finalized_sst_source(directory: &std::path::Path) -> MidgeResult<(Vec<u8>, u6
             None,
         )?;
     }
-    let finalized = writer
-        .finish_to_path_with_summary(std::path::Path::new("source"))?
-        .expect("filesystem writer returns finalized SST identity");
+    writer.finish_to_path(std::path::Path::new("source"))?;
+    let finalized = crate::compaction::v6_test_factory::summarize(fs, "source")?;
+    let bytes = std::fs::read(directory.join("source"))?;
     assert!(finalized.size_bytes >= (cntryl_midge_storage::FILE_UPLOAD_PART_BYTES * 2) as u64);
-    Ok((
-        std::fs::read(directory.join("source"))?,
-        finalized.size_bytes,
-        finalized.content_crc32c,
-    ))
+    assert_eq!(finalized.size_bytes, bytes.len() as u64);
+    let checksum = crc32c::crc32c(&bytes);
+    Ok((bytes, finalized.size_bytes, checksum))
 }
 
 #[test]

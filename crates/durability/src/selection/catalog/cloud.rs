@@ -1,7 +1,7 @@
 //! Shared manifest and intent snapshots use the same payloads as local
 //! recovery. Each reference also commits to the provider's read identity.
 use super::{invalid, Catalog, Encoded, Kind, MidgeResult, Root, INTENTS, MANIFEST};
-use crate::selection::objects::{load, store_with_identity, CopyObjects};
+use crate::selection::objects::{store_with_identity, CopyObjects, CopySource};
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 
 impl Encoded {
@@ -89,14 +89,22 @@ impl Catalog {
         io: &BlockingCloud<'_>,
         root: &Root,
     ) -> MidgeResult<Self> {
+        Self::read_cloud_source(io, root, CopySource::Selected)
+    }
+
+    pub(in crate::selection) fn read_cloud_source(
+        io: &BlockingCloud<'_>,
+        root: &Root,
+        binding: CopySource,
+    ) -> MidgeResult<Self> {
         root.validate()?;
         if root.active.is_some() {
             return Err(invalid("private metadata in shared selection"));
         }
         let catalog = Self {
             verified_local: None,
-            live: load(io, &root.manifest, MANIFEST)?,
-            intents: load(io, &root.intents, INTENTS)?,
+            live: binding.load(io, &root.manifest, MANIFEST)?,
+            intents: binding.load(io, &root.intents, INTENTS)?,
         };
         catalog.validate(root)?;
         Ok(catalog)

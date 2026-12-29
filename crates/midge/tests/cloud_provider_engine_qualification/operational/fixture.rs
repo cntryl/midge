@@ -2,8 +2,8 @@
 //! of Midge reads; no complete backlog or expected-value ledger is kept in RAM.
 
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, OpenOptions, TransactionMode,
-    WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, CloudWritePolicy, Engine, MemoryBudget, OpenOptions,
+    TransactionMode, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -80,6 +80,10 @@ pub(super) struct Campaign {
 }
 
 impl Campaign {
+    pub fn backlog_cache(&self) -> PathBuf {
+        self.cache.with_extension("backlog")
+    }
+
     pub fn prepare(directory: &Path, profile: Profile) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let artifacts = std::env::var_os("MIDGE_QUALIFICATION_ARTIFACT_DIR").map_or_else(
@@ -122,18 +126,20 @@ impl Campaign {
     /// shutdown so that no checkpoint covers the backlog.
     pub fn publish_backlog_and_exit(&self) -> ! {
         let bytes = usize::try_from(self.profile.wal_bytes).expect("backlog size");
+        let provider = CloudProviderConfig::sqrzl_s3(&self.bucket);
         let options = OpenOptions::cloud(
-            self.cache.with_extension("backlog"),
-            CloudStorageLocation::new(
-                CloudProviderConfig::sqrzl_s3(&self.bucket),
-                self.prefix.clone(),
-            ),
+            self.backlog_cache(),
+            CloudStorageLocation::new(provider.clone(), self.prefix.clone()),
         )
         .ttl_clock(super::clock::source())
         .memory_budget(MemoryBudget::Bytes(bytes * 8 + 256 * 1024 * 1024))
         .local_storage_budget(self.profile.wal_bytes * 8 + 256 * 1024 * 1024)
         .with_memtable_size_limit(bytes * 4)
         .with_memtable_flush_threshold(bytes * 4)
+        .cloud_write_policy(CloudWritePolicy {
+            eventual_flush_segment_gap: u64::MAX,
+            ..CloudWritePolicy::default()
+        })
         .lease_clock_skew_tolerance(Duration::ZERO)
         .background_compaction(false)
         .build()
@@ -152,6 +158,7 @@ impl Campaign {
         tx.commit(WriteOptions::cloud_strict())
             .expect("seed cloud acknowledgment");
         engine.flush_cf(&cf).expect("publish seed SST");
+        let seed = super::super::sqrzl_selected_root(&provider, &self.prefix);
         // Recovery checkpoints whole transactions, so each must fit well inside
         // the recovering process's local disk budget.
         let limit = (self.profile.segment_bytes as u64).min(self.profile.local_bytes / 16);
@@ -169,6 +176,12 @@ impl Campaign {
                 .expect("backlog cloud acknowledgment");
             index += batch;
         }
+        let published = super::super::sqrzl_selected_root(&provider, &self.prefix);
+        assert_eq!(
+            published.manifest, seed.manifest,
+            "the provider must hold the backlog only in its selected WAL"
+        );
+        assert!(published.wal.is_some() && published.wal != seed.wal);
         eprintln!(
             "MIDGE_OPERATIONAL_FIXTURE {} WAL value bytes, {} records",
             self.actual_wal_bytes, self.records

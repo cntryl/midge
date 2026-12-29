@@ -74,7 +74,7 @@ fn should_preserve_authority_when_compaction_manifest_readback_is_interrupted() 
     // Arrange
     require_sqrzl("compaction-manifest-readback");
     // Act
-    eprintln!("controlled compaction manifest schedule: definite absence");
+    eprintln!("controlled compaction manifest schedule: PUT disconnected before forwarding");
     run_compaction_manifest_schedule(Boundary::DisconnectBeforePut);
     eprintln!("controlled compaction manifest schedule: committed lost response");
     run_compaction_manifest_schedule(Boundary::LostResponse);
@@ -88,16 +88,15 @@ fn run_compaction_manifest_schedule(boundary: Boundary) {
     let mut fixture = CompactionFixture::prepare(boundary);
     fixture.arm_intent_clear_hook();
     let (result, pointer_before_clear) = fixture.interrupt_intent_clear();
-    assert_manifest_transport(&fixture);
-    fixture.assert_result(result, &pointer_before_clear);
-    fixture.recover_fresh_cache();
+    let interrupted_manifest = interrupted_manifest(&fixture);
+    fixture.assert_result(result, &pointer_before_clear, &interrupted_manifest);
+    fixture.recover_fresh_cache(&interrupted_manifest);
 }
 
 struct CompactionFixture {
     bucket: String,
     prefix: &'static str,
-    cache: PathBuf,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     initial_pointer: Root,
     boundary: Boundary,
     proxy: Proxy,
@@ -135,8 +134,7 @@ impl CompactionFixture {
         Self {
             bucket,
             prefix,
-            cache,
-            _directory: directory,
+            directory,
             initial_pointer: pointer_before,
             boundary,
             proxy,
@@ -153,8 +151,8 @@ impl CompactionFixture {
     }
 
     fn interrupt_intent_clear(&mut self) -> (Result<(), MidgeError>, Root) {
-        // Act: let the actual immutable manifest PUT reach Sqrzl, then drop its
-        // response. One case allows exact-byte readback; the other disconnects it.
+        // Act: interrupt publication after the intent is selected, at the
+        // immutable PUT that would stage the settlement.
         std::thread::scope(|scope| {
             let compaction = scope.spawn(|| self.recovered.compact_all());
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -174,14 +172,14 @@ impl CompactionFixture {
             let manifest_put = self.proxy.control.reached();
             // Later compactions must not be interrupted too.
             fail::remove(INTENT_CLEAR_HOOK);
+            let pointer_before_clear = selected_root(&self.bucket, self.prefix);
+            self.proxy.control.release();
             assert_eq!(manifest_put.method, "PUT");
             assert!(proxy::is_manifest_path(&manifest_put.path));
-            let pointer_before_clear = selected_root(&self.bucket, self.prefix);
             assert_ne!(
                 pointer_before_clear.intents, self.initial_pointer.intents,
                 "the held manifest follows the selected compaction intent"
             );
-            self.proxy.control.release();
             self.proxy.control.wait_finished();
             (
                 compaction.join().expect("compaction request"),
@@ -190,28 +188,27 @@ impl CompactionFixture {
         })
     }
 
-    fn assert_result(&mut self, result: Result<(), MidgeError>, pointer_before_clear: &Root) {
+    fn assert_result(
+        &self,
+        result: Result<(), MidgeError>,
+        pointer_before_clear: &Root,
+        interrupted_manifest: &str,
+    ) {
         let pointer_after_clear = selected_root(&self.bucket, self.prefix);
-        assert_eq!(
-            pointer_after_clear != *pointer_before_clear,
-            matches!(
-                self.boundary,
-                Boundary::LostResponse | Boundary::DisconnectBeforePut
-            ),
-            "only proven intent-clear metadata may advance the selected pointer"
-        );
+        assert_manifest_unselected(&pointer_after_clear, interrupted_manifest);
         match self.boundary {
-            Boundary::DisconnectBeforePut => {
-                result.expect("proven absence must retry the exact immutable IfAbsent write");
-            }
-            Boundary::LostResponse => {
-                result.expect("manifest must reconcile by exact-byte readback");
+            Boundary::DisconnectBeforePut | Boundary::LostResponse => {
+                result.expect("a fresh, verified manifest must settle the selected intent");
+                assert_ne!(pointer_after_clear.intents, pointer_before_clear.intents);
+                assert_rows(&self.recovered);
             }
             Boundary::LostResponseAndReadback => {
-                let error = result.expect_err("unproven manifest outcome must not report success");
                 assert!(
-                    !matches!(error, MidgeError::Timeout(_)),
-                    "readback interruption should be reported as unresolved: {error:?}"
+                    matches!(
+                        result,
+                        Err(MidgeError::OutcomeUnknown(_) | MidgeError::Fenced(_))
+                    ),
+                    "unproven manifest outcome must fence the writer: {result:?}"
                 );
                 self.recovered
                     .compact_all()
@@ -219,80 +216,88 @@ impl CompactionFixture {
                 assert_eq!(
                     selected_root(&self.bucket, self.prefix),
                     *pointer_before_clear,
-                    "a retry without readback must not select its metadata"
+                    "the selected preparation must survive an unverified settlement"
                 );
-                self.proxy.allow_pointer_readbacks();
             }
             _ => unreachable!("only manifest interruption schedules are used"),
         }
-        assert_rows(&self.recovered);
-        self.recovered
-            .compact_all()
-            .expect("compaction goes on once the intent-clear publication is proven");
-        assert_ne!(
-            selected_root(&self.bucket, self.prefix),
-            *pointer_before_clear,
-            "the settled intent-clear metadata is selected"
-        );
     }
 
-    fn recover_fresh_cache(&mut self) {
-        self.recovered.shutdown(Duration::from_secs(30)).unwrap();
-        std::fs::remove_dir_all(&self.cache).unwrap();
+    fn recover_fresh_cache(&mut self, interrupted_manifest: &str) {
+        self.proxy.allow_pointer_readbacks();
+        let shutdown = self.recovered.shutdown(Duration::from_secs(30));
+        if !matches!(self.boundary, Boundary::LostResponseAndReadback) {
+            shutdown.expect("settled writer must close cleanly");
+        }
+        let cache = self.directory.path().join("fresh");
+        assert!(!cache.exists());
         let before = selected_root(&self.bucket, self.prefix);
         let mut reopened =
-            open_after_compaction(&self.cache, &self.bucket, self.prefix, &self.proxy.endpoint);
+            open_after_compaction(&cache, &self.bucket, self.prefix, &self.proxy.endpoint);
         assert_rows(&reopened);
+        let after_replay = selected_root(&self.bucket, self.prefix);
+        assert_manifest_unselected(&after_replay, interrupted_manifest);
+        if matches!(self.boundary, Boundary::LostResponseAndReadback) {
+            assert_ne!(
+                after_replay.intents, before.intents,
+                "the successor must resolve the retained prepared intent before serving"
+            );
+        }
+        reopened
+            .compact_all()
+            .expect("recovered owner can publish compaction");
         let after = selected_root(&self.bucket, self.prefix);
         assert!(
             after.generation >= before.generation && after.epoch > before.epoch,
             "fresh recovery cannot regress the selected generation"
         );
+        assert_manifest_unselected(&after, interrupted_manifest);
         reopened.shutdown(Duration::from_secs(30)).unwrap();
     }
 }
 
-fn assert_manifest_transport(fixture: &CompactionFixture) {
+fn interrupted_manifest(fixture: &CompactionFixture) -> String {
     let observations = fixture.proxy.control.observations();
+    let gated_put = observations
+        .iter()
+        .find(|event| {
+            event.method == "PUT" && proxy::is_manifest_path(&event.path) && event.error.is_some()
+        })
+        .expect("controlled immutable manifest PUT disconnect");
+    assert!(!gated_put.delivered);
     match fixture.boundary {
         Boundary::DisconnectBeforePut => {
-            let gated_put = observations
-                .iter()
-                .filter(|event| event.method == "PUT" && proxy::is_manifest_path(&event.path))
-                .find(|event| event.error.is_some())
-                .expect("controlled PUT disconnect");
             assert!(!gated_put.forwarded, "first PUT must have no remote effect");
-            assert!(
-                observations.iter().any(|event| {
-                    event.method == "PUT"
-                        && event.path == gated_put.path
-                        && event.status == Some(200)
-                }),
-                "same immutable key retry commits"
-            );
-            assert!(
-                observations.iter().any(|event| {
-                    event.method == "GET"
-                        && event.path == gated_put.path
-                        && event.status == Some(404)
-                }),
-                "retry requires provider-shaped definite absence"
-            );
+            assert_eq!(gated_put.status, None);
+            assert_current_object_absent(&gated_put.path);
         }
-        Boundary::LostResponse | Boundary::LostResponseAndReadback => assert_eq!(
-            observations
-                .iter()
-                .find(|event| {
-                    event.method == "PUT"
-                        && proxy::is_manifest_path(&event.path)
-                        && event.error.is_some()
-                })
-                .and_then(|event| event.status),
-            Some(200),
-            "Sqrzl must confirm immutable manifest storage before response interruption"
-        ),
+        Boundary::LostResponse | Boundary::LostResponseAndReadback => {
+            assert_eq!(
+                gated_put.status,
+                Some(200),
+                "Sqrzl must confirm immutable manifest storage before response interruption"
+            );
+            assert!(!signed_s3_request("GET", &gated_put.path, &[])
+                .expect("unselected manifest with a lost response must remain available")
+                .is_empty());
+        }
         _ => unreachable!("only manifest interruption schedules are used"),
     }
+    if matches!(fixture.boundary, Boundary::LostResponseAndReadback) {
+        assert!(observations.iter().any(|event| {
+            event.method == "GET" && proxy::is_manifest_path(&event.path) && event.error.is_some()
+        }));
+    }
+    gated_put.path.clone()
+}
+
+fn assert_manifest_unselected(root: &Root, interrupted_path: &str) {
+    let id = uuid::Uuid::from_bytes(root.manifest.id).simple();
+    let prefix = cntryl_midge_core::CloudObjectLayout::MANIFEST_PREFIX;
+    assert!(
+        !proxy::object_path(interrupted_path).ends_with(&format!("/{prefix}{id}")),
+        "an immutable write with no terminal reply must remain unselected"
+    );
 }
 
 /// The one selection that FORMAT 11 publishes, read from the emulator.
@@ -604,7 +609,10 @@ fn assert_stale_frontier_retained(
     evidence.details["predecessor_shutdown"] = json!(format!("{predecessor_shutdown:?}"));
     evidence.details["settled_frontier"] = json!(settled.wal_cloud_durable_seq);
     assert!(
-        matches!(&predecessor_shutdown, Err(MidgeError::Timeout(_))),
+        matches!(
+            &predecessor_shutdown,
+            Err(MidgeError::Timeout(_) | MidgeError::Fenced(_) | MidgeError::OutcomeUnknown(_))
+        ),
         "fenced dirty runtime must retain its unpublished obligation: {predecessor_shutdown:?}"
     );
     assert_eq!(
@@ -813,19 +821,35 @@ fn wait_for_reclamation(proxy: &Proxy) {
     loop {
         let observations = proxy.control.observations();
         let successful_delete = |selected: fn(&str) -> bool| {
-            observations.iter().any(|event| {
-                event.method == "DELETE"
-                    && selected(&event.path)
-                    && matches!(event.status, Some(200 | 204))
-            })
+            observations
+                .iter()
+                .find(|event| {
+                    event.method == "DELETE"
+                        && selected(&event.path)
+                        && matches!(event.status, Some(200 | 204))
+                })
+                .map(|event| proxy::object_path(&event.path))
         };
-        if successful_delete(proxy::is_wal_path) && successful_delete(proxy::is_table_path) {
+        if let (Some(wal), Some(table)) = (
+            successful_delete(proxy::is_wal_path),
+            successful_delete(proxy::is_table_path),
+        ) {
+            assert_current_object_absent(wal);
+            assert_current_object_absent(table);
             return;
         }
         assert!(Instant::now() < deadline,
             "replacement publication must reclaim an actual remote WAL and obsolete SST before predecessor release");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn assert_current_object_absent(path: &str) {
+    let error = signed_s3_request("GET", path, &[]).expect_err("retired object is still visible");
+    assert!(
+        error.contains("failed with status 404 "),
+        "retired object visibility check failed for {path}: {error}"
+    );
 }
 
 fn run_recovery_child(config: &Path, artifacts: &Path, attempt: usize) {

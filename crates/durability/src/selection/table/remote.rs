@@ -14,6 +14,7 @@ use sha2::Digest;
 use std::sync::{Arc, Weak};
 
 const DIGEST_WINDOW: usize = 64 * 1024;
+const PREFERRED_READBACK_WINDOW: usize = 1024 * 1024;
 const REQUEST_WORKSPACE: usize = 1024 * 1024;
 
 /// Memory for a multipart upload, whatever the size of the table.
@@ -326,15 +327,25 @@ impl VerifiedTable {
         &mut self,
         copy: &crate::selection::objects::CopyObjects<'_>,
     ) -> MidgeResult<()> {
-        let (head, _) = self.identity(&copy.source)?;
         let key = self.id.remote_key();
+        let head = if copy.binding.requires_original_versions() {
+            self.identity(&copy.source)?.0
+        } else {
+            let head = copy
+                .source
+                .range_identity(&key)?
+                .filter(|head| head.size == self.length)
+                .ok_or_else(|| invalid("missing or changed restored table"))?;
+            Version::from_head(&head)?;
+            head
+        };
         copy.body(&key, head, self.digest)?;
         self.remote = None;
         let (head, version) = self.identity(&copy.target)?;
         let _window = copy
             .memory
             .reserve(DIGEST_WINDOW, "V6 copied table verification")?;
-        self.check_digest(&copy.target, &head)?;
+        self.check_digest(&copy.target, &head, DIGEST_WINDOW)?;
         self.remote = Some(version);
         Ok(())
     }
@@ -355,21 +366,44 @@ impl VerifiedTable {
         if version.issuer.ptr_eq(&issuer) {
             return Ok(());
         }
-        let charge = memory.reserve(DIGEST_WINDOW, "V6 destination verification")?;
-        let io = BlockingCloud::new(cloud, deadline).with_reservation(Arc::new(charge));
-        let (head, mut verified) = self.identity(&io)?;
-        self.check_digest(&io, &head)?;
+        let mut verified = self.verify_remote_bytes(cloud, deadline, &memory.clone().into())?;
         verified.issuer = issuer;
         self.remote = Some(verified);
         Ok(())
     }
 
-    fn check_digest(&self, io: &BlockingCloud<'_>, head: &ObjectMetadata) -> MidgeResult<()> {
+    fn verify_remote_bytes(
+        &self,
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+        memory: &ReadMemory,
+    ) -> MidgeResult<Version> {
+        let io = BlockingCloud::new(cloud, deadline);
+        let (head, version) = self.identity(&io)?;
+        let preferred = usize::try_from(self.length.min(PREFERRED_READBACK_WINDOW as u64))
+            .map_err(|_| invalid("V6 readback extent"))?;
+        let charge = memory
+            .reserve_spare(preferred, "V6 remote digest readback")
+            .or_else(|_| {
+                memory.reserve(preferred.min(DIGEST_WINDOW), "V6 remote digest readback")
+            })?;
+        let window = charge.bytes();
+        let io = io.with_reservation(Arc::new(charge));
+        self.check_digest(&io, &head, window)?;
+        Ok(version)
+    }
+
+    fn check_digest(
+        &self,
+        io: &BlockingCloud<'_>,
+        head: &ObjectMetadata,
+        window: usize,
+    ) -> MidgeResult<()> {
         let key = self.id.remote_key();
         let mut hash = sha2::Sha256::new();
         let mut start = 0;
         while start < self.length {
-            let end = start.saturating_add(DIGEST_WINDOW as u64).min(self.length);
+            let end = start.saturating_add(window as u64).min(self.length);
             let bytes = io
                 .get_identity_slice(&key, start..end, head.clone())?
                 .ok_or_else(|| invalid("missing remote table"))?;
@@ -500,19 +534,13 @@ impl VerifiedTable {
     /// Fails on missing version evidence, broken ranges or digest mismatch.
     pub fn bind_remote(
         mut self,
-        local: Arc<dyn Fs>,
+        _local: Arc<dyn Fs>,
         cloud: Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &ReadMemory,
     ) -> MidgeResult<Self> {
-        let issuer = Arc::downgrade(&cloud);
-        let (fs, mut version) = self.pin(local, cloud, deadline)?;
-        let fs = fs.with_deadline(*deadline);
-        let file = self.id.file(&fs)?;
-        if fingerprint(file.as_ref(), self.length, memory)? != self.digest {
-            return Err(invalid("uploaded V6 bytes differ from verified content"));
-        }
-        version.issuer = issuer;
+        let mut version = self.verify_remote_bytes(&cloud, deadline, memory)?;
+        version.issuer = Arc::downgrade(&cloud);
         self.remote = Some(version);
         Ok(self)
     }

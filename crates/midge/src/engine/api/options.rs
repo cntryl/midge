@@ -41,8 +41,6 @@ use cntryl_midge_storage::config::{
     S3CredentialSource,
 };
 use cntryl_midge_table::memtable::{MemtableConfig, MemtableConfigInput};
-pub use cntryl_midge_table::sst::cache::BlockCachePolicy;
-use cntryl_midge_table::sst::cache::{CachePolicyConfig, CachePolicyType};
 
 /// Performance optimization goal.
 ///
@@ -218,7 +216,7 @@ pub struct OpenOptions {
     workload: WorkloadProfile,
     derived_memory_budget: usize,
     memtable: MemtableConfig,
-    cache: CachePolicyConfig,
+    block_cache_size: usize,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
     retry_policy: crate::runtime::RuntimeRetryPolicy,
@@ -256,7 +254,6 @@ pub struct OpenOptionsBuilder {
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
     memtable: MemtableConfigInput,
-    cache: CachePolicyConfig,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
     retry_policy: crate::runtime::RuntimeRetryPolicy,
@@ -481,7 +478,7 @@ impl OpenOptions {
     /// a block of its own.
     #[must_use]
     pub fn block_size(&self) -> usize {
-        self.cache.block_size
+        crate::config::SST_BLOCK_SIZE
     }
 
     /// Return the derived memtable size limit.
@@ -514,19 +511,13 @@ impl OpenOptions {
     /// Return the block-cache allocation.
     #[must_use]
     pub fn block_cache_size(&self) -> usize {
-        self.cache.capacity_bytes
+        self.block_cache_size
     }
 
     /// Return the shared transaction-memory-pool allocation.
     #[must_use]
     pub fn transaction_memory_pool_size(&self) -> usize {
         self.memtable.transaction_pool_size
-    }
-
-    /// Return the configured block-cache eviction policy.
-    #[must_use]
-    pub fn block_cache_policy_value(&self) -> BlockCachePolicy {
-        self.cache.policy
     }
 
     /// Return the configured cloud write policy.
@@ -589,10 +580,6 @@ impl OpenOptions {
 
     pub(crate) fn runtime_memtable_flush_threshold(&self) -> usize {
         self.memtable.flush_threshold
-    }
-
-    pub(crate) fn block_cache_policy_type(&self) -> CachePolicyType {
-        self.cache.policy.into()
     }
 
     pub(crate) fn cloud_runtime_policy(&self) -> crate::runtime::CloudRuntimePolicy {
@@ -790,7 +777,6 @@ impl OpenOptionsBuilder {
             shared_memory_budget: None,
             workload: WorkloadProfile::default(),
             memtable: MemtableConfigInput::default(),
-            cache: CachePolicyConfig::new(0, 0, BlockCachePolicy::default()),
             compaction: crate::compaction::OpenCompactionConfig::new(
                 0,
                 0,
@@ -878,13 +864,6 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn workload(mut self, profile: WorkloadProfile) -> Self {
         self.workload = profile;
-        self
-    }
-
-    /// Set the block-cache eviction policy.
-    #[must_use]
-    pub fn block_cache_policy(mut self, policy: BlockCachePolicy) -> Self {
-        self.cache.policy = policy;
         self
     }
 
@@ -1254,11 +1233,7 @@ impl OpenOptionsBuilder {
                 flush_threshold: pools.memtable_flush_threshold,
                 transaction_pool_size: pools.transaction_memory_pool_size,
             },
-            cache: CachePolicyConfig::new(
-                crate::config::SST_BLOCK_SIZE,
-                pools.block_cache_size,
-                self.cache.policy,
-            ),
+            block_cache_size: pools.block_cache_size,
             compaction: crate::compaction::OpenCompactionConfig::new(
                 target_sst_size,
                 pools.compaction_memory_pool_size,

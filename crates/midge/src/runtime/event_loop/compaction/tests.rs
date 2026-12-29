@@ -8,17 +8,22 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
     // Arrange: the publication belongs to one exact operation. An unrelated
     // result must not settle it or authorize cleanup of its retained files.
     let directory = tempfile::tempdir()?;
+    let state = crate::runtime::RuntimeState::try_new(directory.path(), false)?;
+    let config = crate::runtime::RuntimeConfig {
+        writer_epoch: state.writer_epoch,
+        ..Default::default()
+    };
     let mut event_loop = EventLoop::new(
-        crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false),
+        state,
         false,
         Arc::new(crate::runtime::ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
+        config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
     let input = "retained-input.sst".to_string();
     let output = "retained-output.sst".to_string();
-    std::fs::write(event_loop.state.host_sst_dir().join(&input), b"input")?;
-    std::fs::write(event_loop.state.host_sst_dir().join(&output), b"output")?;
+    std::fs::write(directory.path().join(&input), b"input")?;
+    std::fs::write(directory.path().join(&output), b"output")?;
     let token = CompactionPublicationToken {
         request_id: 41,
         attempt: 1,
@@ -85,29 +90,15 @@ fn should_preserve_current_publication_when_another_job_reports_failure() -> Mid
         token
     );
     assert!(event_loop.publication.publication_gate.is_owned_by(&owner));
-    assert_eq!(
-        std::fs::read(event_loop.state.host_sst_dir().join(input))?,
-        b"input"
-    );
-    assert_eq!(
-        std::fs::read(event_loop.state.host_sst_dir().join(output))?,
-        b"output"
-    );
+    assert_eq!(std::fs::read(directory.path().join(input))?, b"input");
+    assert_eq!(std::fs::read(directory.path().join(output))?, b"output");
     Ok(())
 }
 
 #[test]
 fn should_reject_stale_repair_publication_state() -> MidgeResult<()> {
     // Arrange
-    let directory = tempfile::tempdir()?;
-    let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
-    let mut event_loop = EventLoop::new(
-        state,
-        false,
-        Arc::new(crate::runtime::ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )?;
+    let mut event_loop = create_test_local_event_loop()?;
     let file = |name: &str, start: &[u8], end: &[u8]| cntryl_midge_durability::metadata::FileMeta {
         name: name.to_string(),
         cf_id: 0,

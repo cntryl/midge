@@ -1,8 +1,8 @@
 //! Raw merges and snapshot scans pin one validated path through the point
 //! index. A single scratch buffer reconstructs the compressed leaf fences.
 use super::{
-    invalid, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, Reader,
-    ResourceReservation,
+    invalid, Bytes, Child, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, ReadAhead,
+    Reader, ResourceReservation,
 };
 use crate::sst::cache::CacheFill;
 use crate::sst::rows::{
@@ -84,7 +84,11 @@ impl PointPath {
         Ok(())
     }
 
-    fn next_leaf(&mut self, reader: &Reader<'_>) -> MidgeResult<Option<Child>> {
+    fn next_leaf(
+        &mut self,
+        reader: &Reader<'_>,
+        mut read_ahead: Option<&mut ReadAhead>,
+    ) -> MidgeResult<Option<Child>> {
         while let Some(branch) = self.path.last_mut() {
             let dir = &branch.directory;
             if (self.reverse && branch.next == 0) || (!self.reverse && branch.next == dir.count) {
@@ -104,6 +108,9 @@ impl PointPath {
             if depth == 0 {
                 self.continues = point.continues;
                 return Ok(Some(child));
+            }
+            if let Some(read_ahead) = read_ahead.as_deref_mut() {
+                read_ahead.clear();
             }
             let page = reader.read_child(child, Kind::PointIndex)?;
             let directory = Directory::parse(&page, child.handle.offset, true)?;
@@ -202,7 +209,7 @@ impl RawCursor<'_> {
             }
             self.rows = RawRows::default();
             self.block = None;
-            let Some(child) = self.points.next_leaf(&self.reader)? else {
+            let Some(child) = self.points.next_leaf(&self.reader, None)? else {
                 return Ok(None);
             };
             self.block = Some(self.reader.read_child(child, Kind::Points)?);
@@ -259,6 +266,7 @@ pub struct SnapshotCursor<'a> {
     failed: Option<MidgeError>,
     fill: Option<CacheFill>,
     seek: bool,
+    read_ahead: ReadAhead,
 }
 
 impl Reader<'_> {
@@ -288,6 +296,7 @@ impl Reader<'_> {
             failed: None,
             fill: None,
             seek: true,
+            read_ahead: ReadAhead::default(),
         })
     }
 }
@@ -316,6 +325,7 @@ impl<'a> Reader<'a> {
             failed: None,
             fill: None,
             seek: true,
+            read_ahead: ReadAhead::default(),
         })
     }
 }
@@ -331,7 +341,13 @@ impl SnapshotCursor<'_> {
     fn next_entry(&mut self, resolving: Option<&[u8]>) -> MidgeResult<Option<ScanEntry>> {
         loop {
             if let Some(entries) = self.entries.as_mut() {
-                if let Some(entry) = entries.next()? {
+                let entry = match entries.next() {
+                    Err(MidgeError::ResourceLimit(_)) if self.read_ahead.clear() => {
+                        entries.next()?
+                    }
+                    result => result?,
+                };
+                if let Some(entry) = entry {
                     let below = self
                         .points
                         .start
@@ -363,16 +379,23 @@ impl SnapshotCursor<'_> {
                 .entries
                 .take()
                 .map_or_else(ScanIntervalScratch::default, BlockEntryCursor::into_scratch);
-            let Some(child) = self.points.next_leaf(&self.reader)? else {
+            let Some(child) = self
+                .points
+                .next_leaf(&self.reader, Some(&mut self.read_ahead))?
+            else {
                 return Ok(None);
             };
+            let read_ahead = (self.fill != Some(CacheFill::Normal)).then_some(&mut self.read_ahead);
             let page = match self.fill {
                 Some(fill) => self.reader.cached_child(
                     child,
                     Kind::Points,
                     self.seek || fill == CacheFill::Normal,
+                    read_ahead,
                 )?,
-                None => self.reader.read_child(child, Kind::Points)?,
+                None => self
+                    .reader
+                    .read_child_with_read_ahead(child, Kind::Points, read_ahead)?,
             };
             self.seek = false;
             self.entries = Some(BlockEntryCursor::new(
@@ -402,12 +425,16 @@ impl Iterator for SnapshotCursor<'_> {
                     self.skip_older = row.as_ref().map(|(key, _)| key.clone());
                 }
                 self.pending = pending;
+                if row.is_none() {
+                    self.read_ahead.clear();
+                }
                 row.map(Ok)
             }
             Err(error) => {
                 self.points.path.clear();
                 self.entries = None;
                 self.skip_older = None;
+                self.read_ahead.clear();
                 self.failed = Some(error.replay());
                 Some(Err(error))
             }

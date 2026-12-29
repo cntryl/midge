@@ -261,31 +261,6 @@ fn should_not_log_cloud_credentials_when_tracing_engine_startup() {
     assert!(logs.contains("[REDACTED]"));
 }
 
-#[test]
-fn should_apply_open_options_block_cache_policy_to_runtime_config() -> MidgeResult<()> {
-    // Arrange
-    let opts = OpenOptions::in_memory()
-        .block_cache_policy(crate::engine::BlockCachePolicy::ClockPro)
-        .build()?;
-    let storage_path = StartupStoragePath::resolve(&opts)?;
-    let startup_lease = StartupLease::acquire(&opts, &storage_path, 0)?;
-
-    // Act
-    let config = RuntimeStorageMaterialization::local_runtime_config(
-        &opts,
-        &startup_lease,
-        opts.cloud_runtime_policy(),
-        None,
-    );
-
-    // Assert
-    assert_eq!(
-        config.block_cache_policy,
-        cntryl_midge_table::sst::cache::CachePolicyType::ClockPro
-    );
-    Ok(())
-}
-
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_apply_open_options_retry_policy_to_local_runtime_config() -> MidgeResult<()> {

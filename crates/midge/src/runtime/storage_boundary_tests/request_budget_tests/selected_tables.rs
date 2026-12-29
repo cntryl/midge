@@ -602,3 +602,97 @@ fn should_reject_opaque_etags_without_immutable_generation_evidence() {
         assert_eq!(fixture.state.lock().unwrap().requests.len(), 1);
     }
 }
+
+#[test]
+fn should_size_upload_readback_ranges_to_available_memory_when_binding_v6_tables() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let local = candidate(&fixture);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(10));
+    let proof = ID
+        .verify(local.as_ref(), ResourceBudget::new(1024 * 1024).into())
+        .unwrap();
+    let key = ID.remote_key();
+    let size = fixture.object(&key).0.len();
+    let path = fixture.dialect.path(&key);
+    let fallback = 64 * 1024;
+    assert!(size > fallback);
+
+    for (limit, expected) in [(size, 1), (fallback, size.div_ceil(fallback))] {
+        let budget = ResourceBudget::new(limit);
+        fixture.state.lock().unwrap().requests.clear();
+
+        // Act
+        let selected = proof
+            .clone()
+            .bind_remote(
+                local.clone(),
+                cloud.clone(),
+                &deadline,
+                &budget.clone().into(),
+            )
+            .unwrap();
+
+        // Assert
+        let requests = &fixture.state.lock().unwrap().requests;
+        let ranges = requests
+            .iter()
+            .filter(|(method, object)| method == "GET" && *object == path)
+            .count();
+        assert_eq!(ranges, expected);
+        assert!(selected.same_content(&proof));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn should_coalesce_remote_ranges_when_scanning_adjacent_v6_pages_in_both_directions() {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let local = candidate(&fixture);
+    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(10));
+    let budget = ResourceBudget::new(2 * 1024 * 1024);
+    let memory = budget.clone().into();
+    let selected = ID
+        .verify(local.as_ref(), budget.clone().into())
+        .unwrap()
+        .bind_remote(local.clone(), cloud.clone(), &deadline, &memory)
+        .unwrap();
+    let view = selected.remote_view(local, cloud, &deadline).unwrap();
+    let reader = view.reader(memory).unwrap().without_cache();
+    let path = fixture.dialect.path(&ID.remote_key());
+    let opened = budget.used();
+
+    for reverse in [false, true] {
+        fixture.state.lock().unwrap().requests.clear();
+
+        // Act
+        let keys = reader
+            .state_scan(None, None, reverse, 1, 0)
+            .unwrap()
+            .map(|row| {
+                let (key, state) = row.unwrap();
+                assert!(
+                    matches!(state, KeyState::Value(value, 1, ..) if value.as_ref() == [1; 1024])
+                );
+                u32::from_be_bytes(key.as_ref().try_into().unwrap())
+            })
+            .collect::<Vec<_>>();
+
+        // Assert
+        let mut expected = (0..256_u32).collect::<Vec<_>>();
+        if reverse {
+            expected.reverse();
+        }
+        assert_eq!(keys, expected);
+        let requests = &fixture.state.lock().unwrap().requests;
+        let ranges = requests
+            .iter()
+            .filter(|(method, object)| method == "GET" && *object == path)
+            .count();
+        assert!((1..=4).contains(&ranges), "{ranges} data range reads");
+        assert_eq!(budget.used(), opened);
+    }
+}

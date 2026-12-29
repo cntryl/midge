@@ -46,8 +46,9 @@ fn should_recover_cloud_backlog_after_complete_local_disk_loss() {
 
         // Act: remove every local file, interrupt a durable checkpoint, then
         // remove every local file again before a fresh-process recovery.
-        std::fs::remove_dir_all(campaign.cache.with_extension("backlog"))
-            .expect("lose entire initial disk");
+        let backlog_cache = campaign.backlog_cache();
+        assert!(backlog_cache.join("ROOT").is_file(), "missing writer cache");
+        std::fs::remove_dir_all(backlog_cache).expect("lose entire initial disk");
         run_child(&campaign, &config, "interrupted", 73);
         assert!(campaign.artifacts.join("checkpoint-reached").exists());
         std::fs::remove_dir_all(&campaign.cache).expect("lose interrupted recovery disk");

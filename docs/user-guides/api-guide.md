@@ -46,7 +46,7 @@ engine.shutdown(Duration::from_secs(30))?;
 options before opening. Public builder controls include `goal`,
 `memory_budget`, `workload`, `with_memtable_size_limit`,
 `with_memtable_flush_threshold`, `transaction_memory_pool_size`,
-`block_cache_policy`, `cloud_write_policy`, `background_compaction`,
+`cloud_write_policy`, `background_compaction`,
 `recovery_policy`, `storage_io_timeout`, `runtime_response_timeout`,
 `on_lease_loss`, `lease_clock_skew_tolerance`, and `ttl_clock`.
 

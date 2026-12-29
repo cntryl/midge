@@ -5,7 +5,7 @@ fn capture_fixture() -> MidgeResult<(ConcurrentFixture, ResourceBudget, String)>
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
     let input = fixture.file(1, 1, b"a", b"accepted", 1)?;
     fixture.persist()?;
-    let memory = ResourceBudget::new(1024 * 1024);
+    let memory = ResourceBudget::new(1024 * 1024).with_contention_errors();
     fixture.event_loop.publication.capture_memory = memory.clone();
     Ok((fixture, memory, input))
 }

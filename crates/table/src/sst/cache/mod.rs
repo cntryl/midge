@@ -48,6 +48,7 @@ pub use shard::CacheShard;
 pub use value::CacheValue;
 
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use std::sync::Arc;
 
 /// Sharded block cache
@@ -124,6 +125,16 @@ impl BlockCache {
     /// Returns true if inserted and immediately visible in the cache.
     pub fn put(&self, key: CacheKey, value: &Bytes) -> bool {
         self.get_shard(&key).put(key, value)
+    }
+
+    pub(crate) fn put_with_metadata(
+        &self,
+        key: CacheKey,
+        value: &Bytes,
+        metadata: ResourceReservation,
+    ) -> bool {
+        self.get_shard(&key)
+            .put_with_metadata(key, value, Some(metadata))
     }
 
     /// Remove a block from the cache

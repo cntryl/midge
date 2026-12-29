@@ -210,6 +210,9 @@ impl Retirement {
     }
 
     pub(super) fn prunable(&mut self, catalog: &Catalog) -> Vec<Identity> {
+        // A catalog edit can follow a finished sweep before the coordinator
+        // next goes idle. Use the confirmed deletions in this publication.
+        self.collect_sweep();
         self.deleted.retain(|id| catalog.retired(*id));
         catalog.prunable(&self.deleted, |id| {
             self.pending

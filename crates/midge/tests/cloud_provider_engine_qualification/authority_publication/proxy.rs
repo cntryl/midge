@@ -327,9 +327,13 @@ pub(super) fn is_manifest_path(path: &str) -> bool {
 }
 
 pub(super) fn is_table_path(path: &str) -> bool {
-    std::path::Path::new(path)
+    std::path::Path::new(object_path(path))
         .extension()
         .is_some_and(|extension| extension == "sst")
+}
+
+pub(super) fn object_path(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(object, _)| object)
 }
 
 impl Drop for Proxy {

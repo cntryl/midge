@@ -261,6 +261,7 @@ mod tests {
         let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
         let config = crate::runtime::RuntimeConfig {
             local_storage: Some(cntryl_midge_storage::LocalStorageBudget::new(256 * 1024, 0)),
+            writer_epoch: state.writer_epoch,
             ..crate::runtime::RuntimeConfig::default()
         };
         let event_loop = EventLoop::new(

@@ -425,15 +425,12 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
-    /// Delete only where the provider condition names the exact immutable
-    /// generation. A reusable content `ETag` cannot distinguish a recreation.
-    ///
-    /// # Errors
-    /// Refuses unsupported generations, stale proofs and provider failures.
     /// Delete the object only while it still has this identity. GCS compares
     /// the generation. S3 and Azure compare the `ETag`, which can recur for
     /// identical bytes. Use it only for a key that nothing can select again,
     /// such as one with a random or never reused ID.
+    /// In a versioned S3 bucket this retires the current object by creating a
+    /// delete marker. Lifecycle rules govern retention of its older versions.
     ///
     /// # Errors
     /// Reports a changed object and provider failures.

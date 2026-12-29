@@ -393,25 +393,12 @@ mod cloud_remote_sst {
         }
     }
 
-    /// Size of the most recent shared manifest once retired tables are gone.
-    fn settled_manifest_bytes(store: &Path) -> u64 {
+    fn wait_for_retired_tables(store: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while super::cloud_sst_fixture::sst_object_names(&store.join("sst")).len() > 1 {
+        while super::cloud_sst_fixture::sst_object_names(&store.join("sst")).len() != 1 {
             assert!(Instant::now() < deadline, "retired tables were not deleted");
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::fs::read_dir(store)
-            .unwrap()
-            .filter_map(|entry| {
-                let entry = entry.unwrap();
-                let selected = entry.file_name().to_string_lossy().starts_with("MANIFEST-");
-                // Superseded manifests are deleted in the background too.
-                let metadata = entry.metadata().ok().filter(|_| selected)?;
-                Some((metadata.modified().unwrap(), metadata.len()))
-            })
-            .max()
-            .expect("selected manifest")
-            .1
     }
 
     #[test]
@@ -422,35 +409,45 @@ mod cloud_remote_sst {
             .background_compaction(false)
             .build()
             .expect("options");
-        let mut engine = Engine::open(options).expect("open");
+        let mut engine = Engine::open(options.clone()).expect("open");
         let cf = engine.create_column_family("data").expect("create CF");
         let store = dir.path().join("cloud_store");
-        let round = || {
+        let round = |value: u32| {
             for _ in 0..2 {
                 let mut tx = engine
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin");
-                tx.put(b"key".to_vec(), b"value".to_vec(), None)
+                tx.put(b"key".to_vec(), value.to_be_bytes().to_vec(), None)
                     .expect("put");
                 tx.commit(WriteOptions::cloud_async()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
             }
             engine.compact_all().expect("compact");
-            settled_manifest_bytes(&store)
+            wait_for_retired_tables(&store);
+            super::selected_cloud_root(dir.path()).manifest.length
         };
 
         // Act
-        let first = round();
-        for _ in 0..11 {
-            round();
+        let first = round(0);
+        for value in 1..=11 {
+            round(value);
         }
-        // A slow deletion stays listed until a later edit, so one round may
-        // carry a backlog. A manifest that keeps growing fails every round.
-        let last = (0..4).map(|_| round()).min().expect("settled rounds");
+        // The next catalog edit can remove retirement records after the
+        // sweep confirms deletion. The filesystem listing can settle first.
+        let last = (12..=15).map(round).min().expect("settled rounds");
+        engine.shutdown(Duration::from_secs(10)).expect("shutdown");
+        let reopened = Engine::open(options).expect("reopen");
+        let family = reopened.get_column_family("data").expect("reopened family");
+        let tx = reopened
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .expect("read after reopen");
 
         // Assert: only the tables of the latest edits can still be listed.
         assert!(last <= 2 * first, "{first} bytes grew to {last}");
-        engine.shutdown(Duration::from_secs(10)).expect("shutdown");
+        assert_eq!(
+            tx.get(b"key").expect("get latest row").as_deref(),
+            Some(15_u32.to_be_bytes().as_slice())
+        );
     }
 
     fn sst_bytes(path: &Path) -> u64 {

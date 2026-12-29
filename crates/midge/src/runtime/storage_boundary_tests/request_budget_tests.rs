@@ -158,6 +158,54 @@ struct State {
 }
 
 impl State {
+    fn list(&self, request: &Request) -> Option<Response> {
+        if request.method != "GET" {
+            return None;
+        }
+        let url = reqwest::Url::parse(&format!("http://fixture.invalid{}", request.path)).ok()?;
+        let container = match self.dialect {
+            Dialect::S3 | Dialect::GcsXml => "/bucket",
+            Dialect::Azure => "/account/container",
+        };
+        if url.path().trim_end_matches('/') != container {
+            return None;
+        }
+        let prefix = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "prefix").then_some(value))
+            .unwrap_or_default();
+        let container_path = format!("{container}/");
+        let mut keys: Vec<_> = self
+            .objects
+            .keys()
+            .filter_map(|path| path.strip_prefix(container_path.as_str()))
+            .filter(|key| key.starts_with(prefix.as_ref()))
+            .collect();
+        keys.sort_unstable();
+        let (open, item_open, item_close, close) = match self.dialect {
+            Dialect::S3 | Dialect::GcsXml => (
+                "<ListBucketResult>",
+                "<Contents><Key>",
+                "</Key></Contents>",
+                "<IsTruncated>false</IsTruncated></ListBucketResult>",
+            ),
+            Dialect::Azure => (
+                "<EnumerationResults><Blobs>",
+                "<Blob><Name>",
+                "</Name></Blob>",
+                "</Blobs><NextMarker></NextMarker></EnumerationResults>",
+            ),
+        };
+        let mut body = String::from(open);
+        for key in keys {
+            body.push_str(item_open);
+            body.push_str(key);
+            body.push_str(item_close);
+        }
+        body.push_str(close);
+        Some(Response::new(200, body.into_bytes()))
+    }
+
     fn name_version(&self, mut response: Response, version: usize) -> Response {
         let generated = self
             .versioned
@@ -179,26 +227,8 @@ fn respond(state: &mut State, request: Request) -> Response {
         .requests
         .push((request.method.clone(), request.path.clone()));
     let dialect = state.dialect;
-    if matches!(dialect, Dialect::GcsXml)
-        && request.method == "GET"
-        && request
-            .path
-            .split('?')
-            .next()
-            .is_some_and(|p| p.trim_end_matches('/') == "/bucket")
-    {
-        let mut body = String::from("<ListBucketResult>");
-        for key in state
-            .objects
-            .keys()
-            .filter_map(|path| path.strip_prefix("/bucket/"))
-        {
-            body.push_str("<Contents><Key>");
-            body.push_str(key);
-            body.push_str("</Key></Contents>");
-        }
-        body.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
-        return Response::new(200, body.into_bytes());
+    if let Some(response) = state.list(&request) {
+        return response;
     }
     let existing = state.objects.get(&request.path);
     if dialect.precondition_fails(&request, existing.map(|(_, version)| *version)) {

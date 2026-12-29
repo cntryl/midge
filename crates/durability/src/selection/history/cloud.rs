@@ -52,11 +52,20 @@ impl Read for RemoteSegment<'_, '_> {
 }
 
 fn read_page(io: &BlockingCloud<'_>, root: &Root, reference: &Reference) -> MidgeResult<Page> {
+    read_source_page(io, root, reference, objects::CopySource::Selected)
+}
+
+fn read_source_page(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    reference: &Reference,
+    binding: objects::CopySource,
+) -> MidgeResult<Page> {
     reference.validate(Kind::WalHistory, true)?;
     if reference.length > MAX_ROOT_BYTES as u64 {
         return Err(invalid("remote WAL history extent"));
     }
-    let page: Page = objects::load(io, reference, MAGIC)?;
+    let page: Page = binding.load(io, reference, MAGIC)?;
     page.validate(root, reference)?;
     Ok(page)
 }
@@ -211,8 +220,15 @@ pub(in crate::selection) fn check_extent(
 pub(in crate::selection) fn copy_to(
     copy: &objects::CopyObjects<'_>,
     root: &mut Root,
-) -> MidgeResult<()> {
-    let pages = load_pages(root, |reference| read_page(&copy.source, root, reference))?;
+) -> MidgeResult<Option<Link>> {
+    let pages = load_pages(root, |reference| {
+        read_source_page(&copy.source, root, reference, copy.binding)
+    })?;
+    let tip = pages
+        .last()
+        .and_then(|page| page.entries.last())
+        .map(|entry| entry.link)
+        .or_else(|| super::anchor(root));
     root.wal = None;
     for mut page in pages {
         for entry in &mut page.entries {
@@ -223,7 +239,9 @@ pub(in crate::selection) fn copy_to(
                 end: entry.end,
             };
             let from = identity(&copy.source, prefix)?;
-            if entry.version.as_ref() != Some(&objects::version(&from)?) {
+            if copy.binding.requires_original_versions()
+                && entry.version.as_ref() != Some(&objects::version(&from)?)
+            {
                 return Err(invalid("backup WAL version changed"));
             }
             copy.body(&key(prefix), from, prefix.digest)?;
@@ -238,7 +256,7 @@ pub(in crate::selection) fn copy_to(
             &bytes,
         )?);
     }
-    Ok(())
+    Ok(tip)
 }
 
 fn entry_identity(io: &BlockingCloud<'_>, entry: &Sealed) -> MidgeResult<ObjectMetadata> {

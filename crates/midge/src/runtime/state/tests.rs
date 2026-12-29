@@ -995,23 +995,40 @@ fn should_flush_the_blocking_family_first_when_the_wal_history_fills() {
 }
 
 #[test]
-fn should_sync_database_root_when_creating_wal_and_sst_directories() {
-    // Arrange: `wal/` and `sst/` must be durable before the first write,
-    // not only because some later step happens to sync the root (#519).
-    let temp = tempfile::tempdir().expect("temp dir");
-    let db_path = std::fs::canonicalize(temp.path()).expect("canonical db path");
-    drop(cntryl_midge_core::io::durable_dir::take_synced_dirs());
+fn should_recover_the_initial_journal_when_power_is_lost_before_the_first_write(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    use cntryl_midge_core::{
+        common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT},
+        simulation::crash_fs::CrashDevice,
+    };
+    use cntryl_midge_durability::selection::local;
 
-    // Act
-    let _state = RuntimeState::new(db_path.clone(), false);
+    // Arrange: FORMAT 11 stores its initial journal and catalog at the root.
+    let directory = tempfile::tempdir()?;
+    let device = CrashDevice::new();
+    let state = RuntimeState::try_from(LocalStartup {
+        db_path: directory.path(),
+        fs: Arc::new(device.fs()),
+        owner: [1; 16],
+        memory: &ResourceBudget::new(64 * 1024 * 1024),
+        timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+    })?;
+    let selected = state.local_selection()?.root().clone();
 
-    // Assert: one root sync for each of `wal/` and `sst/`.
-    let synced = cntryl_midge_core::io::durable_dir::take_synced_dirs();
-    assert!(db_path.join("wal").is_dir());
-    assert!(
-        synced.iter().filter(|dir| **dir == db_path).count() >= 2,
-        "{synced:?}"
-    );
+    // Act: crash without flushing rows or shutting down the runtime.
+    device.power_loss_with(|_| 0);
+    drop(state);
+    let mut rows = 0;
+    let recovered = local::salvage_wal(&device.fs(), |_| {
+        rows += 1;
+        Ok(())
+    })?;
+
+    // Assert: the exact initial selection and its empty journal survived.
+    assert_eq!(recovered, selected);
+    assert!(recovered.active.is_some());
+    assert_eq!(rows, 0);
+    Ok(())
 }
 
 /// Append one put through the WAL actor, as a commit does.
@@ -1023,7 +1040,7 @@ fn commit_put(
         state,
         cntryl_midge_durability::wal::DurabilityPolicy::Strict,
         cntryl_midge_durability::wal::policy::BatchConfig::default(),
-        0,
+        state.writer_epoch,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
     let prepared = actor.prepare_transaction_append(

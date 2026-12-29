@@ -261,6 +261,11 @@ impl EventLoop {
                     .then_some(cntryl_midge_core::telemetry::names::StallReason::Cloud)
             })
             .unwrap_or(cntryl_midge_core::telemetry::names::StallReason::Memory);
+        if reason == cntryl_midge_core::telemetry::names::StallReason::Cloud {
+            self.state
+                .diagnostics
+                .record(cntryl_midge_core::telemetry::Metrics::record_write_stall_cloud);
+        }
         #[cfg(feature = "otel")]
         if self.state.is_memory_mode()
             && reason == cntryl_midge_core::telemetry::names::StallReason::Memory
