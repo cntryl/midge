@@ -139,7 +139,7 @@ fn should_seek_the_same_fences_when_the_decoded_index_can_be_retained() {
         assert_eq!(fallback.record.sequence, 17);
         directory.prepare_point_search(&memory, pool.limit());
 
-        // Act and assert against the expected sorted fences.
+        // Act
         for key in [b"k\x00", b"k\x01", b"k\x02", b"k\x03", b"k\x05"] {
             for snapshot in [0, 1, 17, 41, u64::MAX] {
                 let expected = fences.iter().position(|(fence, sequence)| {
@@ -148,6 +148,7 @@ fn should_seek_the_same_fences_when_the_decoded_index_can_be_retained() {
                 let found = directory
                     .seek_point_for_lookup(key, snapshot, &mut checked)
                     .unwrap();
+                // Assert
                 assert_eq!(found.as_ref().map(|probe| probe.index), expected);
                 if let Some(found) = found {
                     let index = found.index;

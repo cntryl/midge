@@ -41,7 +41,7 @@ fn insert_root(cache: &mut DirectoryCache, target: Child, memory: &ReadMemory) {
 }
 
 #[test]
-fn should_require_exact_child_identity_and_depth_when_the_route_is_cached() {
+fn should_reject_foreign_children_when_the_route_is_cached() {
     // Arrange
     let pool = ResourceBudget::new(1024 * 1024);
     let memory = pool.clone().into();
@@ -53,21 +53,19 @@ fn should_require_exact_child_identity_and_depth_when_the_route_is_cached() {
     cache.insert(wrong_extent, &mut other, &memory, true);
     let mut wrong_depth = directory(1, 2, child(1, 0), &memory);
 
-    // Act and assert: the wrong extent misses and a cached wrong depth fails.
-    assert!(matches!(
-        cache.point_route(b"route", 7),
-        CachedPointRoute::Unavailable
-    ));
+    // Act
+    let mismatched_extent = cache.point_route(b"route", 7);
     cache.insert(
         Reader::child_key(target, Kind::PointIndex),
         &mut wrong_depth,
         &memory,
         true,
     );
-    assert!(matches!(
-        cache.point_route(b"route", 7),
-        CachedPointRoute::DepthMismatch
-    ));
+    let mismatched_depth = cache.point_route(b"route", 7);
+
+    // Assert
+    assert!(matches!(mismatched_extent, CachedPointRoute::Unavailable));
+    assert!(matches!(mismatched_depth, CachedPointRoute::DepthMismatch));
 }
 
 #[test]
@@ -109,8 +107,9 @@ fn should_keep_only_the_selected_leaf_charged_when_another_reader_evicts_the_cac
     assert_eq!(blocks, 2);
     assert_eq!(cache.read().retained_bytes(), 0);
     assert_eq!(pool.used(), directory.retained_len());
-    let record = directory.cached_point(index).unwrap().record;
-    assert_eq!(record.child.ordinal, 1);
+    let (child, reject) = directory.probe_cached_leaf(index, b"route").unwrap();
+    assert_eq!(child.ordinal, 1);
+    assert_eq!(reject, None);
     drop(directory);
     assert_eq!(pool.used(), 0);
 }

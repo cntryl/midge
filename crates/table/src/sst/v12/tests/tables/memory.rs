@@ -209,7 +209,7 @@ fn should_keep_warm_short_point_reads_resident_when_only_the_data_key_fits() {
 }
 
 #[test]
-fn should_preserve_disjoint_point_reads_and_logical_work_when_routing_is_reclaimed() {
+fn should_preserve_point_lookup_results_when_routing_is_reclaimed() {
     // Arrange
     let object = table(
         (0..4096_u32).map(|index| point(&(index * 2).to_be_bytes(), 7, 2)),
