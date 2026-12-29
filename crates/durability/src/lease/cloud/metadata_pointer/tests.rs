@@ -26,14 +26,11 @@ fn store(cloud: Arc<CloudStorage>, epoch: u64) -> ProviderLeaderStore {
 
 fn document(epoch: u64) -> LeaseDocument {
     LeaseDocument {
-        version: LeaseDocumentVersion::V4,
-        epoch: Some(epoch),
+        epoch,
         holder_id: format!("holder-{epoch}"),
-        owner_token: Some(format!("owner-{epoch}")),
+        owner_token: format!("owner-{epoch}"),
         acquired_at: rfc3339(UtcDateTime::now()),
         expires_at: rfc3339(UtcDateTime::now() + SignedDuration::minutes(1)),
-        committed_metadata: None,
-        migration_gate: None,
     }
 }
 
@@ -68,9 +65,6 @@ fn should_preserve_predecessor_history_when_successor_claims_metadata_pointer() 
     first
         .claim_metadata_pointer(&cloud, &document(7), Duration::from_secs(5))
         .unwrap();
-    // This fixture exercises pointer claims directly, bypassing bootstrapped
-    // lease acquisition and its validated legacy compatibility state.
-    first.cache_migration_gate("holder-7", 7, None);
     provider_activate_authority_sentinel(&cloud, Duration::from_secs(5)).unwrap();
     let committed = generation(1);
     first

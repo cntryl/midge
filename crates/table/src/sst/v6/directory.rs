@@ -143,6 +143,14 @@ pub(super) struct PointRecord<'a> {
     pub continues: bool,
 }
 
+/// Interior fences borrow the directory. A compressed leaf borrows the
+/// reconstructed key in scratch until the next probe.
+pub(super) struct PointProbe<'a> {
+    pub index: usize,
+    pub upper: &'a [u8],
+    pub record: PointRecord<'a>,
+}
+
 pub(super) struct RangeRecord<'a> {
     pub start: &'a [u8],
     pub end: &'a [u8],
@@ -303,26 +311,45 @@ impl Directory {
         self.next_point(index, upper)
     }
 
-    /// `upper` must hold the preceding fence unless this row is independent.
-    pub fn next_point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
+    fn next_point(&self, index: usize, upper: &mut Vec<u8>) -> MidgeResult<PointRecord<'_>> {
         self.point_record(self.extend_fence(index, upper)?)
+    }
+
+    /// On a compressed leaf, scratch must still hold the preceding fence.
+    pub fn next_probe<'a>(
+        &'a self,
+        index: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> MidgeResult<PointProbe<'a>> {
+        let (upper, record) = if self.depth == 0 {
+            let record = self.next_point(index, scratch)?;
+            (scratch.as_slice(), record)
+        } else {
+            let (_, upper, fields) = self.point_fence(index)?;
+            (upper, self.point_record(fields)?)
+        };
+        Ok(PointProbe {
+            index,
+            upper,
+            record,
+        })
     }
 
     pub fn seek(&self, target: &[u8], snapshot: u64, scratch: &mut Vec<u8>) -> MidgeResult<usize> {
         Ok(self
             .seek_point(target, snapshot, scratch)?
-            .map_or(self.count, |(i, _)| i))
+            .map_or(self.count, |probe| probe.index))
     }
 
     /// Find the first (key ascending, sequence descending) fence at or
     /// beyond the target. Search independent fences in place, then decode
-    /// at most one intervening interval. Leave the winning key in scratch.
-    pub fn seek_point(
-        &self,
+    /// at most one intervening interval. Only leaves need scratch.
+    pub fn seek_point<'a>(
+        &'a self,
         target: &[u8],
         snapshot: u64,
-        scratch: &mut Vec<u8>,
-    ) -> MidgeResult<Option<(usize, PointRecord<'_>)>> {
+        scratch: &'a mut Vec<u8>,
+    ) -> MidgeResult<Option<PointProbe<'a>>> {
         let before = |key: &[u8], sequence: u64| {
             key.cmp(target)
                 .then_with(|| snapshot.cmp(&sequence))
@@ -349,16 +376,30 @@ impl Directory {
             scratch.clear();
             scratch.extend_from_slice(key);
             for index in start + 1..(start + stride).min(self.count) {
-                let row = self.next_point(index, scratch)?;
-                if !before(scratch, row.sequence) {
-                    return Ok(Some((index, row)));
+                let record = self.next_point(index, scratch)?;
+                if !before(scratch, record.sequence) {
+                    return Ok(Some(PointProbe {
+                        index,
+                        upper: scratch,
+                        record,
+                    }));
                 }
             }
         }
-        Ok(candidate.map(|(index, key, row)| {
+        let Some((index, key, record)) = candidate else {
+            return Ok(None);
+        };
+        let upper = if self.depth == 0 {
             scratch.clear();
             scratch.extend_from_slice(key);
-            (index, row)
+            scratch.as_slice()
+        } else {
+            key
+        };
+        Ok(Some(PointProbe {
+            index,
+            upper,
+            record,
         }))
     }
 }

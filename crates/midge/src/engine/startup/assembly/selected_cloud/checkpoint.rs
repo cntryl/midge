@@ -30,7 +30,6 @@ pub(super) fn publish(
     opts: &OpenOptions,
     workspace: &ResourceBudget,
     memory: &EngineMemory,
-    deadline: &OperationDeadline,
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<()> {
     let (send, receive) = crossbeam::channel::bounded(1);
@@ -50,8 +49,13 @@ pub(super) fn publish(
         .ok_or_else(|| MidgeError::Fenced("missing cloud recovery writer".into()))?
         .flush_handle();
     let initial = state.cloud_selection()?.clone();
-    let result = plan.publish(&initial, deadline, |family, sequence, memtable, earlier| {
+    // Only an explicit open timeout spans the whole replay. BlockingCloud
+    // bounds each read callback independently. A checkpoint gets one storage
+    // acknowledgement budget, shared by its submission and receipt.
+    let replay = scope.map_or_else(OperationDeadline::unbounded, DeadlineScope::deadline);
+    let result = plan.publish(&initial, &replay, |family, sequence, memtable, earlier| {
         check_scope(scope, "cloud recovery checkpoint")?;
+        let deadline = replay.earlier(OperationDeadline::from_budget(opts.storage_io_timeout()));
         let identity = FlushIdentity {
             flush_id: state.next_flush_id,
             writer_epoch: state.writer_epoch,
@@ -79,7 +83,7 @@ pub(super) fn publish(
         };
         let started = Instant::now();
         actor.submit_cloud(task)?;
-        let receipt = receive_checkpoint(&mut actor, &receive, state, deadline, scope);
+        let receipt = receive_checkpoint(&mut actor, &receive, state, &deadline, scope);
         let accounting = state.metadata_accounting();
         let medium = state.metadata_medium();
         let elapsed = started.elapsed();

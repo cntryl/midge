@@ -92,15 +92,14 @@ impl HandoffStore for ProviderLeaderStore {
         crate::lease::handoff::validate_assignment(holder, successor)?;
         let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
         loop {
-            let (current, metadata) = self.read_migration_lease(holder, epoch, &deadline)?;
+            let metadata = self.handoff_precondition(holder, epoch, &deadline)?;
             let times = self.lease_deadlines()?;
             let replacement = LeaseDocument {
                 holder_id: successor.into(),
-                owner_token: Some(successor.into()), // The named candidate claims this reservation exactly once.
-                epoch: Some(epoch.checked_add(1).ok_or(LeaseError::EpochExhausted)?),
+                owner_token: successor.into(), // The named candidate claims this reservation exactly once.
+                epoch: epoch.checked_add(1).ok_or(LeaseError::EpochExhausted)?,
                 acquired_at: rfc3339(times.now),
                 expires_at: rfc3339(times.expires_at),
-                ..current
             };
             let headers = mutation_precondition_headers(&metadata)
                 .ok_or_else(|| LeaseError::Indeterminate("lease CAS token missing".into()))?;
@@ -128,11 +127,7 @@ impl HandoffStore for ProviderLeaderStore {
         let scope = cntryl_midge_core::common::DeadlineScope::new(deadline);
         let cloud = self.cloud.with_startup_scope(scope.clone());
         let (current, metadata) = provider_read_doc_with_metadata(&cloud, deadline.remaining())?
-            .filter(|(r, _)| {
-                r.holder_id == holder
-                    && r.epoch == Some(epoch)
-                    && r.owner_token.as_deref() == Some(holder)
-            })
+            .filter(|(r, _)| r.holder_id == holder && r.epoch == epoch && r.owner_token == holder)
             .ok_or_else(|| {
                 LeaseError::AcquisitionFailed("named cloud lease reservation changed".into())
             })?;
@@ -143,7 +138,7 @@ impl HandoffStore for ProviderLeaderStore {
         }
         let times = self.lease_deadlines()?;
         let claimed = LeaseDocument {
-            owner_token: Some(self.owner_token.clone()),
+            owner_token: self.owner_token.clone(),
             expires_at: rfc3339(times.expires_at),
             ..current
         };

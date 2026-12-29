@@ -194,9 +194,7 @@ impl RuntimeState {
                 ));
             }
             let saved = self.manifest_store.with_write_authority(|| {
-                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                    &self.fs, intents, false,
-                )
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_with_fs_typed(&self.fs, intents)
             });
             if let Err(error) = saved {
                 // The root carries the startup deadline: an expired budget is

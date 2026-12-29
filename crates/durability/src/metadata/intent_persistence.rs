@@ -16,12 +16,6 @@ pub struct IntentPersistence;
 mod edits;
 pub use edits::IntentDecodeWorkspace;
 
-pub struct IntentUpgradeState {
-    pub entries: Vec<IntentLogEntry>,
-    pub sequence: u64,
-    pub checksum: u32,
-}
-
 impl IntentPersistence {
     const INTENT_FILE: &'static str = crate::metadata::files::INTENT_LOG;
     const INTENT_FILE_TEMP: &'static str = "intent_log.json.tmp";
@@ -33,15 +27,6 @@ impl IntentPersistence {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> MidgeResult<IntentDecodeWorkspace> {
         edits::decoded_workspace_bound(bytes, deadline)
-    }
-
-    /// Bound the retained full-state snapshots selected by FORMAT 10.
-    pub fn decoded_format_10_workspace_bound<'a>(
-        base: &[u8],
-        segments: impl IntoIterator<Item = &'a [u8]>,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> MidgeResult<IntentDecodeWorkspace> {
-        edits::decoded_format_10_workspace_bound(base, segments, deadline)
     }
 
     #[cfg(test)]
@@ -68,87 +53,17 @@ impl IntentPersistence {
         // Byte corruption remains an error in both modes. Only a genuine
         // partial final append can retain the preceding durable state.
         let _ = recovery_policy;
-        let intents = if crate::metadata::format::is_format_10(fs.as_ref())? {
-            crate::metadata::journal::with_manifest_writer_lock(
-                fs,
-                || -> MidgeResult<Vec<IntentLogEntry>> {
-                    let authority = crate::metadata::local_authority::LocalMetadataAuthority::open(
-                        std::sync::Arc::clone(fs),
-                    )?;
-                    let (base, segments) =
-                        authority.read_stream(crate::metadata::local_authority::Stream::Intent)?;
-                    Self::decode_format_10_stream(
-                        &base,
-                        segments.iter().map(|(_, _, payload)| payload.as_slice()),
-                    )
-                },
-            )?
-        } else {
-            edits::load(fs)?
-        };
+        super::format::require_standalone(fs.as_ref())?;
+        let intents = edits::load(fs)?;
         Self::validate_persisted_sst_names(&intents).map_err(MidgeError::RecoveryFailed)?;
         Ok(intents)
     }
 
-    /// Load the intent log for a salvage open, and leave a log behind that
-    /// later saves can append to.
-    ///
-    /// Every save replays the log first, so a damaged FORMAT 9 log would fail
-    /// each later flush of the opened engine. Such a log is copied to
-    /// `intent_log.json.corrupt.<millis>` and replaced by an empty one. None
-    /// of its entries is used: after damage in the middle, the entries before
-    /// it can be obsolete. The FORMAT 10 stream is selected together with the
-    /// manifest by one head, and is not repaired on its own.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for unreadable storage, a damaged FORMAT 10 stream, or
-    /// a repair that could not be made durable. The damaged log then stays in
-    /// place.
     pub fn salvage_with_fs(
         fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
     ) -> MidgeResult<Vec<IntentLogEntry>> {
-        if crate::metadata::format::is_format_10(fs.as_ref())? {
-            return Self::load_with_fs_and_policy_typed(fs, crate::RecoveryPolicy::Salvage);
-        }
+        super::format::require_standalone(fs.as_ref())?;
         edits::salvage(fs)
-    }
-
-    pub fn validate_cloud_format_10_bodies(
-        bodies: &std::collections::BTreeMap<String, Vec<u8>>,
-    ) -> MidgeResult<()> {
-        use crate::metadata::local_authority::{LocalMetadataAuthority, Stream};
-        let stream = LocalMetadataAuthority::read_cloud_stream(bodies, Stream::Intent)?;
-        let intents = Self::decode_format_10_stream(
-            stream.base,
-            stream.segments.into_iter().map(|(_, _, payload)| payload),
-        )?;
-        Self::validate_persisted_sst_names(&intents).map_err(MidgeError::RecoveryFailed)
-    }
-
-    fn decode_format_10_stream<'a>(
-        base: &[u8],
-        segments: impl IntoIterator<Item = &'a [u8]>,
-    ) -> MidgeResult<Vec<IntentLogEntry>> {
-        let mut latest = serde_json::from_slice(base).map_err(|error| {
-            MidgeError::Corruption(format!("invalid FORMAT 10 intent base: {error}"))
-        })?;
-        for payload in segments {
-            latest = serde_json::from_slice(payload).map_err(|error| {
-                MidgeError::Corruption(format!("invalid FORMAT 10 intent segment: {error}"))
-            })?;
-        }
-        Ok(latest)
-    }
-
-    /// Validate every byte of the captured FORMAT 9 intent history before upgrade.
-    pub fn decode_for_upgrade(
-        bytes: bytes::Bytes,
-        scope: &cntryl_midge_core::common::DeadlineScope,
-    ) -> MidgeResult<IntentUpgradeState> {
-        let state = edits::decode_for_upgrade(bytes, scope)?;
-        Self::validate_persisted_sst_names(&state.entries).map_err(MidgeError::RecoveryFailed)?;
-        Ok(state)
     }
 
     fn validate_persisted_sst_names(intents: &[IntentLogEntry]) -> Result<(), String> {
@@ -226,43 +141,8 @@ impl IntentPersistence {
         fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
         intents: &[IntentLogEntry],
     ) -> MidgeResult<()> {
-        let format_10 = crate::metadata::format::is_format_10(fs.as_ref())?;
-        Self::save_for_selected_format(fs, intents, format_10)
-    }
-
-    pub fn save_for_selected_format(
-        fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
-        intents: &[IntentLogEntry],
-        format_10: bool,
-    ) -> MidgeResult<()> {
+        super::format::require_standalone(fs.as_ref())?;
         Self::validate_persisted_sst_names(intents).map_err(MidgeError::RecoveryFailed)?;
-        if format_10 {
-            return crate::metadata::journal::with_manifest_writer_lock(fs, || {
-                cntryl_midge_core::failpoints::fail_point!("midge::intent::before_save");
-                cntryl_midge_core::failpoints::fail_point!(
-                    "midge::intent::inject_no_space_on_save",
-                    |_| Err(MidgeError::NoSpace(
-                        "failpoint: no space while saving intent log".into()
-                    ))
-                );
-                let mut authority = crate::metadata::local_authority::LocalMetadataAuthority::open(
-                    std::sync::Arc::clone(fs),
-                )?;
-                let sequence = authority
-                    .high_water(crate::metadata::local_authority::Stream::Intent)
-                    .checked_add(1)
-                    .ok_or_else(|| MidgeError::ResourceLimit("intent sequence exhausted".into()))?;
-                let payload = serde_json::to_vec(intents).map_err(|error| {
-                    MidgeError::Internal(format!("encode FORMAT 10 intent state: {error}"))
-                })?;
-                let stream = crate::metadata::local_authority::Stream::Intent;
-                if authority.append_would_exceed_limits(stream, sequence, sequence, &payload)? {
-                    authority.compact_intent(&payload, sequence, crc32c::crc32c(&payload))
-                } else {
-                    authority.append(stream, sequence, sequence, &payload)
-                }
-            });
-        }
         edits::save(fs, intents)
     }
 

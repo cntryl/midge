@@ -1,88 +1,112 @@
+//! The database marker is read-only here. Selected storage owns bootstrap.
+//! Standalone actor fixtures use a marker no engine accepts.
+
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use cntryl_midge_core::io::{staging, Fs, FsError, FsPath};
+use cntryl_midge_core::io::{Fs, FsError, FsPath};
+#[cfg(any(test, feature = "internal-testing"))]
+use cntryl_midge_core::io::staging;
 use std::path::Path;
+#[cfg(any(test, feature = "internal-testing"))]
 use std::sync::Arc;
 
-/// Version 9 uses shared binary metadata and append-only intent edits.
-/// Version 8 persists per-family flush frontiers and shared cloud retirement
-/// generations. Version 7 chains the cloud WAL publication catalog (catalog v2) and drops
-/// the metadata fields and encodings older databases carried (#844). Version
-/// 6 links WAL segments with headers and sealed footers, writes records
-/// without a per-record writer epoch, and reserves sequences in the LEDGER v2
-/// (#843). Version 5 named WAL history by the segment ledger (`wal/LEDGER`,
-/// #842) instead of a directory listing.
-pub const CURRENT_FORMAT_VERSION: u32 = 9;
-/// Oldest on-disk format this build opens. Older databases are rejected, not
-/// upgraded: their cloud catalogs are unchained.
-const MIN_SUPPORTED_FORMAT_VERSION: u32 = CURRENT_FORMAT_VERSION;
-const MAX_SUPPORTED_FORMAT_VERSION: u32 = CURRENT_FORMAT_VERSION + 1;
+pub const CURRENT_FORMAT_VERSION: u32 = 11;
 const FORMAT_FILE: &str = "FORMAT";
+#[cfg(any(test, feature = "internal-testing"))]
 const FORMAT_FILE_TEMP: &str = "FORMAT.tmp";
+#[cfg(test)]
 const FORMAT_PREFIX: &str = "midge-format-version=";
+#[cfg(any(test, feature = "internal-testing"))]
+const STANDALONE_MARKER: &[u8] = b"midge-standalone-actor-fixture\n";
 
-#[must_use]
-pub fn current_format_marker_bytes() -> Vec<u8> {
-    format!("{FORMAT_PREFIX}{CURRENT_FORMAT_VERSION}\n").into_bytes()
-}
-
-/// Validate the database's FORMAT marker, creating it for a new database.
-/// `db_path` names the database in error messages; all I/O goes through `fs`.
+/// Validate the exact marker only. A full open must also verify ROOT and
+/// the immutable objects it selects.
 ///
 /// # Errors
-///
-/// Returns `CompatibilityError` for an unsupported or malformed marker, or
-/// for a database that holds state without one, and the filesystem error when
-/// the marker cannot be read or published.
-pub fn ensure_or_create_format_marker(fs: &Arc<dyn Fs>, db_path: &Path) -> MidgeResult<u32> {
-    if let Some(version) = probe_format_marker(fs.as_ref(), db_path)? {
-        validate_selected_metadata(fs.as_ref(), version)?;
-        return Ok(version);
+/// Rejects missing, malformed or superseded markers and propagates I/O errors.
+pub fn validate_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
+    let path = db_path.join(FORMAT_FILE);
+    let bytes = read_format_marker(fs).map_err(|error| match error {
+        FsError::NotFound(message) => MidgeError::CompatibilityError(format!(
+            "failed to read FORMAT marker at '{}': {message}", path.display()
+        )),
+        error => error.into_midge(),
+    })?;
+    if bytes.as_ref() != b"midge-format-version=11\n" {
+        return Err(MidgeError::CompatibilityError(format!(
+            "invalid FORMAT marker at '{}': expected FORMAT 11", path.display()
+        )));
     }
-    publish_current_marker(fs)?;
     Ok(CURRENT_FORMAT_VERSION)
 }
 
-/// Check compatibility without creating a marker or selecting mutable history.
-/// Startup repeats this check under writer authority before using the store.
-///
-/// # Errors
-///
-/// Rejects unreadable, malformed, unsupported and unmarked persisted state.
-pub fn probe_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<Option<u32>> {
-    // A partial bootstrap is still owned. This path only understands legacy
-    // metadata, even if a legacy FORMAT was copied over a newer database.
-    for name in crate::selection::RESERVED_NAMES {
+#[cfg(any(test, feature = "internal-testing"))]
+#[must_use]
+pub fn standalone_marker_bytes() -> Vec<u8> {
+    STANDALONE_MARKER.to_vec()
+}
+
+/// Standalone metadata is available to actor fixtures only.
+#[must_use]
+pub fn is_standalone_marker(bytes: &[u8]) -> bool {
+    #[cfg(any(test, feature = "internal-testing"))]
+    {
+        bytes == STANDALONE_MARKER
+    }
+    #[cfg(not(any(test, feature = "internal-testing")))]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
+/// Isolated codec tests use an unmarked filesystem. Even a fixture created
+/// before bootstrap must stop writing if the directory has since been claimed.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(super) fn require_standalone(fs: &dyn Fs) -> MidgeResult<()> {
+    for name in crate::selection::RESERVED_NAMES.into_iter().chain(["metadata/HEAD", "metadata/HEAD.tmp"]) {
         if fs.exists(&FsPath::new(name)).map_err(FsError::into_midge)? {
             return Err(MidgeError::CompatibilityError(format!(
-                "incompatible selection state {name} at '{}'",
-                db_path.display()
+                "standalone metadata cannot access database state {name}"
             )));
         }
     }
-    if fs
-        .exists(&FsPath::new(FORMAT_FILE))
-        .map_err(FsError::into_midge)?
+    if fs.exists(&FsPath::new(FORMAT_FILE)).map_err(FsError::into_midge)?
+        && !is_standalone_marker(&read_format_marker(fs).map_err(FsError::into_midge)?)
     {
-        return read_compatible_version(fs, db_path).map(Some);
+        return Err(MidgeError::CompatibilityError(
+            "standalone metadata cannot access a database FORMAT marker".into(),
+        ));
     }
-
-    if has_persisted_state_without_format_marker(fs)? {
-        return Err(MidgeError::CompatibilityError(format!(
-            "database at '{}' contains persisted state but no {FORMAT_FILE} marker; on-disk state without an explicit format marker is unsupported and must be rebuilt or re-imported",
-            db_path.display()
-        )));
-    }
-
-    Ok(None)
+    Ok(())
 }
 
-/// Durably publish the current format marker for a new database.
-fn publish_current_marker(fs: &Arc<dyn Fs>) -> MidgeResult<()> {
+#[cfg(not(any(test, feature = "internal-testing")))]
+pub(super) fn require_standalone(_: &dyn Fs) -> MidgeResult<()> {
+    Err(MidgeError::Fenced(
+        "FORMAT 11 requires access through the selected catalog".into(),
+    ))
+}
+
+/// Initialize only the isolated filesystem of a standalone actor fixture.
+///
+/// # Errors
+/// Refuses existing database contents or any database FORMAT marker.
+#[cfg(any(test, feature = "internal-testing"))]
+pub fn ensure_or_create_format_marker(fs: &Arc<dyn Fs>, db_path: &Path) -> MidgeResult<()> {
+    require_standalone(fs.as_ref())?;
+    if fs.exists(&FsPath::new(FORMAT_FILE)).map_err(FsError::into_midge)? {
+        return Ok(());
+    }
+    if has_persisted_state_without_format_marker(fs.as_ref())? {
+        return Err(MidgeError::CompatibilityError(format!(
+            "database at '{}' contains persisted state but no FORMAT marker", db_path.display()
+        )));
+    }
     staging::stage_bytes_with_hook(
         fs,
         &FsPath::new(FORMAT_FILE_TEMP),
         &FsPath::new(FORMAT_FILE),
-        &current_format_marker_bytes(),
+        STANDALONE_MARKER,
         || {
             cntryl_midge_core::failpoints::fail_point!("midge::format::before_publish", |_| Err(
                 FsError::Io("failpoint: FORMAT publication failed".to_string())
@@ -93,80 +117,6 @@ fn publish_current_marker(fs: &Arc<dyn Fs>) -> MidgeResult<()> {
     )
     .map_err(FsError::into_midge)?;
     Ok(())
-}
-
-/// Read and validate the FORMAT marker without writing anything. `db_path`
-/// names the database in error messages; all I/O goes through `fs`.
-///
-/// # Errors
-///
-/// Returns `CompatibilityError` for a missing, malformed or unsupported
-/// marker, and the filesystem error when it cannot be read.
-pub fn validate_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
-    let version = read_compatible_version(fs, db_path)?;
-    validate_selected_metadata(fs, version)?;
-    Ok(version)
-}
-
-fn validate_selected_metadata(fs: &dyn Fs, version: u32) -> MidgeResult<()> {
-    if version == MAX_SUPPORTED_FORMAT_VERSION {
-        super::local_authority::LocalMetadataAuthority::validate(fs)?;
-    }
-    Ok(())
-}
-
-fn read_compatible_version(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
-    let marker_path = db_path.join(FORMAT_FILE);
-    let bytes = read_format_marker(fs).map_err(|error| match error {
-        FsError::NotFound(message) => MidgeError::CompatibilityError(format!(
-            "failed to read {FORMAT_FILE} marker at '{}': {message}",
-            marker_path.display()
-        )),
-        error => error.into_midge(),
-    })?;
-    let invalid = || {
-        MidgeError::CompatibilityError(format!(
-            "invalid {FORMAT_FILE} marker at '{}': expected '{FORMAT_PREFIX}<version>'",
-            marker_path.display()
-        ))
-    };
-    let contents = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-
-    // The marker is matched verbatim (lsm-spec manifest.md §2): exactly the
-    // prefix, ASCII decimal digits, and one trailing newline.
-    let version = contents
-        .strip_prefix(FORMAT_PREFIX)
-        .and_then(|rest| rest.strip_suffix('\n'))
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-        .ok_or_else(invalid)?
-        .parse::<u32>()
-        .map_err(|error| {
-            MidgeError::CompatibilityError(format!(
-                "invalid {FORMAT_FILE} marker version at '{}': {error}",
-                marker_path.display()
-            ))
-        })?;
-
-    if !(MIN_SUPPORTED_FORMAT_VERSION..=MAX_SUPPORTED_FORMAT_VERSION).contains(&version) {
-        return Err(MidgeError::CompatibilityError(format!(
-            "unsupported on-disk format version {version} at '{}'; this build supports versions {MIN_SUPPORTED_FORMAT_VERSION}..={MAX_SUPPORTED_FORMAT_VERSION}",
-            db_path.display()
-        )));
-    }
-
-    if contents != format!("{FORMAT_PREFIX}{version}\n") {
-        return Err(invalid());
-    }
-
-    Ok(version)
-}
-
-pub fn is_format_10(fs: &dyn Fs) -> MidgeResult<bool> {
-    let path = FsPath::new(FORMAT_FILE);
-    if !fs.exists(&path).map_err(FsError::into_midge)? {
-        return Ok(false);
-    }
-    Ok(read_compatible_version(fs, Path::new("."))? == MAX_SUPPORTED_FORMAT_VERSION)
 }
 
 fn read_format_marker(fs: &dyn Fs) -> Result<bytes::Bytes, FsError> {
@@ -192,6 +142,7 @@ fn read_format_marker(fs: &dyn Fs) -> Result<bytes::Bytes, FsError> {
     file.read_at(0, length)
 }
 
+#[cfg(any(test, feature = "internal-testing"))]
 fn has_persisted_state_without_format_marker(fs: &dyn Fs) -> MidgeResult<bool> {
     const ROOT_STATE_FILES: [&str; 9] = [
         super::files::MANIFEST,
@@ -235,20 +186,71 @@ mod tests {
     }
 
     #[test]
-    fn should_create_format_marker_atomically_given_new_database_when_opening() {
+    fn should_refuse_superseded_markers_without_mutating_the_database() {
+        for version in [9, 10] {
+            // Arrange
+            let files = [
+                ("FORMAT".to_string(), format!("midge-format-version={version}\n").into_bytes()),
+                ("metadata/HEAD".to_string(), b"obsolete".to_vec()),
+            ].into();
+            let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::with_files(&files);
+            let fs: Arc<dyn Fs> = Arc::new(device.fs());
+
+            // Act
+            let validation = validate_format_marker(fs.as_ref(), Path::new("."));
+            let creation = ensure_or_create_format_marker(&fs, Path::new("."));
+
+            // Assert
+            assert!(matches!(validation, Err(MidgeError::CompatibilityError(_))));
+            assert!(matches!(creation, Err(MidgeError::CompatibilityError(_))));
+            assert_eq!(device.files(), files);
+        }
+    }
+
+    #[test]
+    fn should_refuse_standalone_metadata_when_the_directory_belongs_to_a_database() {
+        use crate::metadata::intent_persistence::IntentPersistence;
+        use crate::metadata::store::ManifestStore;
+        use crate::metadata::{Manifest, ManifestPersistence};
+
+        for version in [9, 10, 11] {
+            // Arrange
+            let dir = tempfile::tempdir().unwrap();
+            let fs = root(dir.path());
+            let store = ManifestStore::new(Arc::clone(&fs));
+            let marker = format!("midge-format-version={version}\n");
+            std::fs::write(dir.path().join("FORMAT"), &marker).unwrap();
+
+            // Act
+            let append = store.save_snapshot(&Manifest::default());
+            let direct = ManifestPersistence::save_with_fs(&fs, &Manifest::default());
+            let intent = IntentPersistence::save_with_fs_typed(&fs, &[]);
+
+            // Assert
+            assert!(append.is_err() && direct.is_err() && intent.is_err());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read_to_string(dir.path().join("FORMAT")).unwrap(), marker);
+        }
+    }
+
+    #[test]
+    fn should_create_a_distinct_marker_when_initializing_an_actor_fixture() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("temp dir");
 
         // Act
-        let version = ensure_or_create_format_marker(&root(temp_dir.path()), temp_dir.path())
+        ensure_or_create_format_marker(&root(temp_dir.path()), temp_dir.path())
             .expect("create marker");
 
         // Assert
-        assert_eq!(version, CURRENT_FORMAT_VERSION);
+        assert!(matches!(
+            validate_format_marker(root(temp_dir.path()).as_ref(), temp_dir.path()),
+            Err(MidgeError::CompatibilityError(_))
+        ));
         assert_eq!(
-            std::fs::read_to_string(temp_dir.path().join(FORMAT_FILE))
+            std::fs::read(temp_dir.path().join(FORMAT_FILE))
                 .expect("read published format marker"),
-            format!("{FORMAT_PREFIX}{CURRENT_FORMAT_VERSION}\n")
+            STANDALONE_MARKER
         );
         assert!(!temp_dir.path().join(FORMAT_FILE_TEMP).exists());
     }
@@ -277,11 +279,9 @@ mod tests {
         assert!(!marker_existed_after_failure);
         assert!(!temp_existed_after_failure);
         retry.expect("retry after pre-publish failure should create FORMAT");
-        assert_eq!(
-            validate_format_marker(root(temp_dir.path()).as_ref(), temp_dir.path())
-                .expect("validate retried FORMAT"),
-            CURRENT_FORMAT_VERSION
-        );
+        assert!(is_standalone_marker(
+            &std::fs::read(temp_dir.path().join(FORMAT_FILE)).unwrap()
+        ));
     }
 
     #[test]
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_open_given_format_version_older_than_nine() {
+    fn should_reject_older_versions_when_validating_a_marker() {
         for version in [5, 6, 7, 8] {
             // Arrange
             let temp_dir = tempfile::tempdir().expect("temp dir");
@@ -349,7 +349,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             temp_dir.path().join(FORMAT_FILE),
-            format!("{}{}\n", FORMAT_PREFIX, CURRENT_FORMAT_VERSION + 2),
+            format!("{}{}\n", FORMAT_PREFIX, CURRENT_FORMAT_VERSION + 1),
         )
         .expect("write marker");
 
@@ -362,27 +362,23 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_format_10_marker_without_a_valid_selected_head() {
+    fn should_accept_the_exact_format_11_marker_without_mutating_it() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(
-            temp_dir.path().join(FORMAT_FILE),
-            format!("{FORMAT_PREFIX}{}\n", CURRENT_FORMAT_VERSION + 1),
-        )
-        .expect("write v10 marker without head");
+        let marker = b"midge-format-version=11\n";
+        let path = temp_dir.path().join(FORMAT_FILE);
+        std::fs::write(&path, marker).unwrap();
 
         // Act
         let result = validate_format_marker(root(temp_dir.path()).as_ref(), temp_dir.path());
 
         // Assert
-        assert!(
-            result.is_err(),
-            "FORMAT 10 without a valid HEAD must fail closed"
-        );
+        assert_eq!(result.unwrap(), 11);
+        assert_eq!(std::fs::read(path).unwrap(), marker);
     }
 
     #[test]
-    fn should_not_create_format_9_marker_when_head_exists_without_format_marker() {
+    fn should_refuse_fixture_initialization_when_a_superseded_head_remains() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("temp dir");
         std::fs::create_dir_all(temp_dir.path().join("metadata")).expect("create metadata dir");
@@ -401,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn should_not_create_format_9_marker_when_unselected_generation_exists_without_head() {
+    fn should_refuse_fixture_initialization_when_an_unselected_generation_remains() {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let generation = temp_dir
@@ -434,7 +430,7 @@ mod tests {
             error,
             MidgeError::CompatibilityError(message)
                 if message.contains("invalid FORMAT marker")
-                    && message.contains("expected 'midge-format-version=<version>'")
+                    && message.contains("expected FORMAT 11")
         ));
     }
 
@@ -449,6 +445,7 @@ mod tests {
             format!("{FORMAT_PREFIX}{CURRENT_FORMAT_VERSION}"),
             format!("{FORMAT_PREFIX}+{CURRENT_FORMAT_VERSION}\n"),
             format!("{FORMAT_PREFIX} {CURRENT_FORMAT_VERSION}\n"),
+            format!("{FORMAT_PREFIX}0{CURRENT_FORMAT_VERSION}\n"),
         ];
 
         for marker in non_verbatim_markers {

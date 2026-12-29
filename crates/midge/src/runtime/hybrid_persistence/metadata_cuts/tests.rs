@@ -1171,7 +1171,7 @@ fn should_keep_unknown_capture_owned_until_exact_later_coverage_is_selected() {
     let (_, bodies) = fixture.selected_bodies();
     assert_eq!(
         bodies[files::FORMAT],
-        cntryl_midge_durability::metadata::format::current_format_marker_bytes()
+        cntryl_midge_durability::metadata::format::standalone_marker_bytes()
     );
 }
 

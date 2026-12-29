@@ -177,7 +177,7 @@ impl RuntimeState {
             RecoveryPolicy::Strict,
             recovered,
             fs,
-            11,
+            cntryl_midge_durability::metadata::store::Publication::Selected,
             None,
         )?;
         state.wal = wal;

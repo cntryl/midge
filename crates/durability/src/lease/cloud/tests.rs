@@ -947,14 +947,11 @@ fn should_not_treat_missing_cas_token_as_confirmed_contention() {
         .expect("seed initialized authority");
     let now = UtcDateTime::now();
     let expired = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(1),
+        epoch: 1,
         holder_id: "old-holder@host".to_string(),
-        owner_token: Some("old-token".to_string()),
+        owner_token: "old-token".to_string(),
         acquired_at: rfc3339(now - SignedDuration::seconds(120)),
         expires_at: rfc3339(now - SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     cloud.submit_put(
@@ -1272,11 +1269,8 @@ fn should_eventually_expire_late_renewal_after_timeout_readback_saw_old_object()
     assert!(matches!(renew_result, Err(LeaseError::IoError(_))));
     assert!(!stale.acquired.load(Ordering::Acquire));
     assert_eq!(stale.acquired_epoch.load(Ordering::Acquire), 0);
-    assert_eq!(after_takeover.epoch, Some(takeover_epoch));
-    assert_eq!(
-        after_takeover.owner_token.as_deref(),
-        Some(takeover_owner.as_str())
-    );
+    assert_eq!(after_takeover.epoch, takeover_epoch);
+    assert_eq!(after_takeover.owner_token, takeover_owner);
     assert!(!after_takeover
         .is_expired_with_tolerance(takeover.clock_skew_tolerance, UtcDateTime::now())
         .expect("parse takeover expiry"));
@@ -1326,14 +1320,11 @@ fn should_reject_simulated_lease_read_through_symlink() {
     let outside_path = temp_cache_path().join("outside-lease");
     let now = UtcDateTime::now();
     let document = LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
-        epoch: Some(1),
+        epoch: 1,
         holder_id: "outside-holder@host".to_string(),
-        owner_token: Some("outside-owner-token".to_string()),
+        owner_token: "outside-owner-token".to_string(),
         acquired_at: rfc3339(now),
         expires_at: rfc3339(now + SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
     std::fs::write(&outside_path, format_lease_document(&document)).unwrap();
     std::os::unix::fs::symlink(&outside_path, cache_path.join(LEASE_OBJECT_KEY)).unwrap();
@@ -1439,11 +1430,8 @@ fn should_persist_lease_identity_in_simulated_document() {
         .expect("lease exists");
 
     // Assert
-    assert_eq!(
-        document.owner_token.as_deref(),
-        Some(lease.owner_token.as_str())
-    );
-    assert_eq!(document.epoch, Some(lease.epoch()));
+    assert_eq!(document.owner_token, lease.owner_token);
+    assert_eq!(document.epoch, lease.epoch());
 }
 
 #[test]
@@ -1495,14 +1483,11 @@ fn should_not_delete_new_holder_lease_given_stale_process_release_when_releasing
 
     let now = UtcDateTime::now();
     let new_holder_doc = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(lease.epoch().saturating_add(1)),
+        epoch: lease.epoch().saturating_add(1),
         holder_id: "new-holder@host".to_string(),
-        owner_token: Some("new-holder-token".to_string()),
+        owner_token: "new-holder-token".to_string(),
         acquired_at: rfc3339(now),
         expires_at: rfc3339(now + SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     cloud.submit_put(
@@ -1615,14 +1600,11 @@ fn should_validate_provider_epoch_through_leader_store() {
         .expect("provider lease should expose its remote leader store");
     let now = UtcDateTime::now();
     let newer = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(acquired_epoch + 1),
+        epoch: acquired_epoch + 1,
         holder_id: "new-holder@host".to_string(),
-        owner_token: Some("new-holder-token".to_string()),
+        owner_token: "new-holder-token".to_string(),
         acquired_at: rfc3339(now),
         expires_at: rfc3339(now + SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -1701,14 +1683,11 @@ fn should_not_overwrite_newer_provider_epoch_on_stale_release() {
         .expect("acquire provider lease");
     let now = UtcDateTime::now();
     let newer = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(2),
+        epoch: 2,
         holder_id: lease.holder_id(),
-        owner_token: Some("new-owner-token".to_string()),
+        owner_token: "new-owner-token".to_string(),
         acquired_at: rfc3339(now),
         expires_at: rfc3339(now + SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
     put_remote_lease(&cloud, format_lease_document(&newer));
 
@@ -1717,7 +1696,7 @@ fn should_not_overwrite_newer_provider_epoch_on_stale_release() {
 
     // Assert
     let current = parse_lease_document(&read_remote_lease(&cloud)).expect("parse remote lease");
-    assert_eq!(current.epoch, Some(2));
+    assert_eq!(current.epoch, 2);
     assert!(!current.is_expired().expect("valid expiry"));
 }
 
@@ -1731,14 +1710,11 @@ fn should_increment_remote_epoch_given_expired_provider_lease_when_reacquiring()
     put_remote_lease(
         &cloud,
         format_lease_document(&LeaseDocument {
-            version: LeaseDocumentVersion::V4,
-            epoch: Some(41),
+            epoch: 41,
             holder_id: "old-holder@host".to_string(),
-            owner_token: Some("old-token".to_string()),
+            owner_token: "old-token".to_string(),
             acquired_at: rfc3339(past - SignedDuration::seconds(30)),
             expires_at: rfc3339(past),
-            committed_metadata: None,
-            migration_gate: None,
         }),
     );
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
@@ -1763,14 +1739,11 @@ fn should_refuse_provider_takeover_given_malformed_expiry() {
     provider_create_authority_sentinel(&cloud, Duration::from_secs(1))
         .expect("seed initialized authority");
     let document = format_lease_document(&LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(41),
+        epoch: 41,
         holder_id: "ambiguous-holder@host".to_string(),
-        owner_token: Some("ambiguous-token".to_string()),
+        owner_token: "ambiguous-token".to_string(),
         acquired_at: "2026-07-31T12:00:00Z".to_string(),
         expires_at: "not-a-timestamp".to_string(),
-        committed_metadata: None,
-        migration_gate: None,
     });
     put_remote_lease(&cloud, document.clone());
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
@@ -1885,14 +1858,11 @@ fn should_report_provider_ownership_change_when_owner_token_changes() {
         .expect("acquire provider lease");
     let now = UtcDateTime::now();
     let successor = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(lease.epoch()),
+        epoch: lease.epoch(),
         holder_id: lease.holder_id(),
-        owner_token: Some("successor-owner-token".to_string()),
+        owner_token: "successor-owner-token".to_string(),
         acquired_at: rfc3339(now),
         expires_at: rfc3339(now + SignedDuration::seconds(60)),
-        committed_metadata: None,
-        migration_gate: None,
     };
     put_remote_lease(&cloud, format_lease_document(&successor));
 
@@ -1978,14 +1948,11 @@ fn should_construct_lease_key_without_prefix() {
 fn should_parse_lease_document_roundtrip() {
     // Arrange
     let doc = LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
-        epoch: Some(7),
+        epoch: 7,
         holder_id: "123@host".to_string(),
-        owner_token: Some("owner-token".to_string()),
+        owner_token: "owner-token".to_string(),
         acquired_at: "2026-02-07T12:00:00Z".to_string(),
         expires_at: "2026-02-07T12:00:30Z".to_string(),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -1994,9 +1961,9 @@ fn should_parse_lease_document_roundtrip() {
 
     // Assert
     let parsed = parsed.unwrap();
-    assert_eq!(parsed.epoch, Some(7));
+    assert_eq!(parsed.epoch, 7);
     assert_eq!(parsed.holder_id, "123@host");
-    assert_eq!(parsed.owner_token.as_deref(), Some("owner-token"));
+    assert_eq!(parsed.owner_token, "owner-token");
     assert_eq!(parsed.acquired_at, "2026-02-07T12:00:00Z");
     assert_eq!(parsed.expires_at, "2026-02-07T12:00:30Z");
 }
@@ -2006,14 +1973,11 @@ fn should_detect_expired_lease() {
     // Arrange
     let past = UtcDateTime::now() - SignedDuration::seconds(60);
     let doc = LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
-        epoch: None,
+        epoch: 1,
         holder_id: "test".to_string(),
-        owner_token: None,
+        owner_token: "token".into(),
         acquired_at: rfc3339(past - SignedDuration::seconds(30)),
         expires_at: rfc3339(past),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -2028,14 +1992,11 @@ fn should_delay_takeover_until_clock_skew_tolerance_elapses() {
     // Arrange
     let now = UtcDateTime::now();
     let document = LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
-        epoch: Some(7),
+        epoch: 7,
         holder_id: "skewed-holder".to_string(),
-        owner_token: Some("token".to_string()),
+        owner_token: "token".to_string(),
         acquired_at: rfc3339(now - SignedDuration::seconds(30)),
         expires_at: rfc3339(now - SignedDuration::seconds(5)),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -2055,14 +2016,11 @@ fn should_delay_takeover_until_clock_skew_tolerance_elapses() {
 fn should_preserve_lease_until_the_first_nanosecond_after_skew_tolerance() {
     // Arrange
     let document = LeaseDocument {
-        version: LeaseDocumentVersion::V4,
-        epoch: Some(7),
+        epoch: 7,
         holder_id: "writer".into(),
-        owner_token: Some("token".into()),
+        owner_token: "token".into(),
         acquired_at: "2026-01-01T00:00:00Z".into(),
         expires_at: "2026-01-01T01:00:00.123456789+01:00".into(),
-        committed_metadata: None,
-        migration_gate: None,
     };
     let boundary = time::macros::utc_datetime!(2026-01-01 00:00:01.123456789);
     let tolerance = Duration::from_secs(1);
@@ -2082,14 +2040,11 @@ fn should_preserve_lease_when_skew_exceeds_remaining_wall_clock_range() {
     let expiry = UtcDateTime::now();
     let tolerance = (UtcDateTime::MAX - expiry).unsigned_abs() + Duration::from_secs(1);
     let document = LeaseDocument {
-        version: LeaseDocumentVersion::V4,
-        epoch: Some(7),
+        epoch: 7,
         holder_id: "skewed-holder".into(),
-        owner_token: Some("token".into()),
+        owner_token: "token".into(),
         acquired_at: rfc3339(expiry - SignedDuration::seconds(30)),
         expires_at: rfc3339(expiry),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -2106,14 +2061,11 @@ fn should_detect_active_lease() {
     // Arrange
     let future = UtcDateTime::now() + SignedDuration::seconds(60);
     let doc = LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
-        epoch: None,
+        epoch: 1,
         holder_id: "test".to_string(),
-        owner_token: None,
+        owner_token: "token".into(),
         acquired_at: rfc3339(UtcDateTime::now()),
         expires_at: rfc3339(future),
-        committed_metadata: None,
-        migration_gate: None,
     };
 
     // Act
@@ -2322,7 +2274,13 @@ fn should_activate_pending_marker_when_first_activation_failed() {
     let mut expired = provider_read_doc(&cloud)
         .unwrap()
         .expect("first lease exists");
-    assert!(expired.committed_metadata.is_none());
+    assert!(matches!(
+        first
+            .get_leader_store()
+            .unwrap()
+            .read_committed_metadata(Duration::from_secs(1)),
+        Ok(CloudMetadataHead::Uncommitted)
+    ));
     expired.expires_at = rfc3339(UtcDateTime::now() - SignedDuration::seconds(60));
     put_remote_lease(&cloud, format_lease_document(&expired));
     let second = Arc::new(CloudStorageLease::new_provider_backed(
@@ -2338,7 +2296,7 @@ fn should_activate_pending_marker_when_first_activation_failed() {
     if let Err(error) = second_result {
         panic!("successor could not activate pending marker: {error:?}");
     }
-    assert_eq!(second.epoch(), expired.epoch.unwrap() + 1);
+    assert_eq!(second.epoch(), expired.epoch + 1);
     assert_eq!(
         provider_read_authority_sentinel(&cloud, Duration::from_secs(1)).unwrap(),
         AuthoritySentinelState::Active
@@ -2365,23 +2323,27 @@ fn should_confirm_ambiguous_marker_activation_by_exact_readback() {
     lease.release().expect("release activated lease");
 }
 
+fn lease_with_embedded_pointer(acquired: UtcDateTime, expires: UtcDateTime) -> String {
+    format!(
+        "lease_version: 3\nfencing_epoch: 7\nholder: old-holder@host\nowner: old-token\nacquired: {}\nexpires: {}\nmetadata: {}\n",
+        rfc3339(acquired),
+        rfc3339(expires),
+        serde_json::to_string(&test_metadata_generation(5)).unwrap(),
+    )
+}
+
 #[test]
 fn should_reject_pending_marker_with_committed_lease_pointer() {
     // Arrange: this combination cannot be emitted by the two-phase protocol.
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
     provider_create_authority_sentinel(&cloud, Duration::from_secs(1))
         .expect("create pending marker");
-    let old = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(7),
-        holder_id: "previous@host".into(),
-        owner_token: Some("previous-token".into()),
-        acquired_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(120)),
-        expires_at: rfc3339(UtcDateTime::now() - SignedDuration::seconds(60)),
-        committed_metadata: Some(test_metadata_generation(5)),
-        migration_gate: None,
-    };
-    put_remote_lease(&cloud, format_lease_document(&old));
+    let now = UtcDateTime::now();
+    let old = lease_with_embedded_pointer(
+        now - SignedDuration::seconds(120),
+        now - SignedDuration::seconds(60),
+    );
+    put_remote_lease(&cloud, old.clone());
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
         test_config(),
         temp_cache_path(),
@@ -2393,7 +2355,7 @@ fn should_reject_pending_marker_with_committed_lease_pointer() {
 
     // Assert
     assert!(matches!(result, Err(LeaseError::Indeterminate(_))));
-    assert_eq!(provider_read_doc(&cloud).unwrap(), Some(old));
+    assert_eq!(read_remote_lease(&cloud), old);
     assert_eq!(
         provider_read_authority_sentinel(&cloud, Duration::from_secs(1)).unwrap(),
         AuthoritySentinelState::Pending
@@ -2435,19 +2397,11 @@ fn should_refuse_v3_lease_when_permanent_authority_sentinel_is_missing() {
     // undetectably if the lease object were later deleted.
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
     let now = UtcDateTime::now();
-    put_remote_lease(
-        &cloud,
-        format_lease_document(&LeaseDocument {
-            version: LeaseDocumentVersion::V3,
-            epoch: Some(5),
-            holder_id: "previous-holder@host".into(),
-            owner_token: Some("previous-token".into()),
-            acquired_at: rfc3339(now - SignedDuration::seconds(120)),
-            expires_at: rfc3339(now - SignedDuration::seconds(60)),
-            committed_metadata: Some(test_metadata_generation(3)),
-            migration_gate: None,
-        }),
+    let old = lease_with_embedded_pointer(
+        now - SignedDuration::seconds(120),
+        now - SignedDuration::seconds(60),
     );
+    put_remote_lease(&cloud, old.clone());
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
         test_config(),
         temp_cache_path(),
@@ -2462,7 +2416,41 @@ fn should_refuse_v3_lease_when_permanent_authority_sentinel_is_missing() {
     // Assert
     assert!(matches!(read_result, Err(LeaseError::Indeterminate(_))));
     assert!(matches!(acquire_result, Err(LeaseError::Indeterminate(_))));
-    assert_eq!(provider_read_doc(&cloud).unwrap().unwrap().epoch, Some(5));
+    assert_eq!(read_remote_lease(&cloud), old);
+}
+
+#[test]
+fn should_refuse_expired_upgrade_lease_without_rewriting_remote_authority() {
+    // Arrange
+    let cloud = Arc::new(CloudStorage::with_mock());
+    let new_lease = || {
+        Arc::new(CloudStorageLease::new_provider_backed(
+            test_config(),
+            temp_cache_path(),
+            Arc::clone(&cloud),
+        ))
+    };
+    let previous = new_lease();
+    let guard = Arc::clone(&previous).try_acquire().expect("acquire lease");
+    drop(guard);
+    let mut old = read_remote_lease(&cloud).replacen("lease_version: 4", "lease_version: 5", 1);
+    old.push_str("upgrade: {\"phase\":\"active\",\"target_format\":10}\n");
+    put_remote_lease(&cloud, old.clone());
+    let candidate = new_lease();
+    let store = candidate.get_leader_store().expect("provider leader store");
+
+    // Act
+    let read = store.read_committed_metadata(Duration::from_secs(1));
+    let acquired = Arc::clone(&candidate).try_acquire();
+
+    // Assert
+    assert!(
+        matches!(read, Err(LeaseError::Indeterminate(_))),
+        "{read:?}"
+    );
+    assert!(matches!(acquired, Err(LeaseError::Indeterminate(_))));
+    assert_eq!(candidate.epoch(), 0);
+    assert_eq!(read_remote_lease(&cloud), old);
 }
 
 fn test_metadata_generation(sequence: u64) -> CloudMetadataGeneration {
@@ -2492,452 +2480,6 @@ fn test_metadata_generation(sequence: u64) -> CloudMetadataGeneration {
             },
         ],
     }
-}
-
-fn cloud_format_10_candidate() -> CloudMetadataGeneration {
-    let namespace = uuid::Uuid::new_v4();
-    CloudMetadataGeneration {
-        id: crate::lease::SharedGenerationId::new(2).expect("candidate ordinal"),
-        manifest_horizon: 8,
-        objects: [
-            (
-                crate::metadata::files::FORMAT,
-                b"midge-format-version=10\n".len() as u64,
-            ),
-            (crate::metadata::local_authority::HEAD_PATH, 8),
-            ("metadata/generations/test/manifest/base", 8),
-            ("metadata/generations/test/intent/base", 8),
-        ]
-        .into_iter()
-        .map(|(name, len)| CloudMetadataObject {
-            file_name: name.into(),
-            object_key: format!("metadata/generations/{namespace}/{name}"),
-            len,
-            crc32c: 0,
-        })
-        .collect(),
-    }
-}
-
-fn pending_format_migration(
-    source: &CloudMetadataGeneration,
-    candidate: &CloudMetadataGeneration,
-) -> crate::lease::CloudFormatMigrationPending {
-    let migration_id = "81900000-0000-4000-8000-000000000001".to_string();
-    crate::lease::CloudFormatMigrationPending {
-        migration_id: migration_id.clone(),
-        target_format: 10,
-        source: crate::lease::CloudMetadataGenerationIdentity::from_generation(source),
-        candidate: crate::lease::CloudFormatMigrationCandidate {
-            generation: crate::lease::CloudMetadataGenerationIdentity::from_generation(candidate),
-            descriptor_key: crate::lease::CloudFormatMigrationPending::candidate_descriptor_key(
-                &migration_id,
-            ),
-        },
-        source_sha256: "a".repeat(64),
-    }
-}
-
-fn acquired_v4_store_with_v9_source() -> (
-    Arc<cntryl_midge_storage::cloud::CloudStorage>,
-    Arc<CloudStorageLease>,
-    crate::lease::LeaseGuard,
-    CloudMetadataGeneration,
-) {
-    let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
-    let lease = Arc::new(CloudStorageLease::new_provider_backed(
-        test_config(),
-        temp_cache_path(),
-        Arc::clone(&cloud),
-    ));
-    let guard = Arc::clone(&lease).try_acquire().expect("acquire v4 lease");
-    let source = test_metadata_generation(7);
-    lease
-        .get_leader_store()
-        .expect("provider leader store")
-        .publish_committed_metadata(
-            &lease.holder_id(),
-            lease.epoch(),
-            None,
-            source.clone(),
-            Duration::from_secs(2),
-        )
-        .expect("publish selected v9 source");
-    (cloud, lease, guard, source)
-}
-
-#[test]
-fn should_refuse_format_10_pointer_when_the_compatibility_gate_is_absent() {
-    // Arrange
-    let (_cloud, lease, _guard, source) = acquired_v4_store_with_v9_source();
-    let store = lease.get_leader_store().expect("provider leader store");
-    let timeout = Duration::from_secs(2);
-
-    // Act
-    let result = store.publish_committed_metadata(
-        &lease.holder_id(),
-        lease.epoch(),
-        Some(&source),
-        cloud_format_10_candidate(),
-        timeout,
-    );
-
-    // Assert
-    assert!(matches!(result, Err(LeaseError::RenewalFailed(_))));
-    assert_eq!(
-        store.read_committed_metadata(timeout).unwrap(),
-        CloudMetadataHead::Committed(source)
-    );
-}
-
-#[test]
-fn should_refuse_legacy_pointer_when_the_format_10_gate_is_active() {
-    // Arrange
-    let (_cloud, lease, _guard, source) = acquired_v4_store_with_v9_source();
-    let store = lease.get_leader_store().expect("provider leader store");
-    let candidate = cloud_format_10_candidate();
-    let pending = pending_format_migration(&source, &candidate);
-    let timeout = Duration::from_secs(2);
-    store
-        .install_format_10_pending(&lease.holder_id(), lease.epoch(), pending.clone(), timeout)
-        .expect("install pending FORMAT 10 gate");
-    publish_exact_candidate_and_activate(&lease, &store, &source, &candidate, &pending);
-    let mut legacy = test_metadata_generation(candidate.manifest_horizon);
-    legacy.id = candidate.id.checked_next().unwrap();
-
-    // Act
-    let result = store.publish_committed_metadata(
-        &lease.holder_id(),
-        lease.epoch(),
-        Some(&candidate),
-        legacy,
-        timeout,
-    );
-
-    // Assert
-    assert!(matches!(result, Err(LeaseError::RenewalFailed(_))));
-    assert_eq!(
-        store.read_committed_metadata(timeout).unwrap(),
-        CloudMetadataHead::Committed(candidate)
-    );
-}
-
-#[test]
-fn should_enforce_exact_candidate_cutover_after_v5_lease_takeover() {
-    // Arrange
-    let (cloud, lease, _guard, source) = acquired_v4_store_with_v9_source();
-    let candidate = cloud_format_10_candidate();
-    let pending = pending_format_migration(&source, &candidate);
-    let store = lease.get_leader_store().expect("provider leader store");
-    let holder = lease.holder_id();
-    let epoch = lease.epoch();
-
-    // Act: install pending state and renew the existing owner.
-    store
-        .install_format_10_pending(&holder, epoch, pending.clone(), Duration::from_secs(2))
-        .expect("install pending FORMAT 10 gate");
-    lease.renew().expect("renew pending v5 lease");
-    assert_pending_gate_is_durable(&lease, &store, &pending, epoch);
-
-    // Act: release and acquire under a new owner, retaining the gate.
-    lease.release().expect("release pending v5 lease");
-    let (successor, _successor_guard) = acquire_successor(&cloud);
-    let successor_store = successor
-        .get_leader_store()
-        .expect("successor provider store");
-    assert_pending_gate_is_durable(&successor, &successor_store, &pending, epoch);
-
-    // Act: switch only to the exact candidate and finalize the gate.
-    publish_exact_candidate_and_activate(
-        &successor,
-        &successor_store,
-        &source,
-        &candidate,
-        &pending,
-    );
-    assert_active_gate_is_durable(&successor, &successor_store);
-    successor.renew().expect("renew active v5 lease");
-    successor.release().expect("release active v5 lease");
-
-    // Assert: permanent active compatibility gate survives another takeover.
-    let (final_owner, _final_guard) = acquire_successor(&cloud);
-    let final_store = final_owner
-        .get_leader_store()
-        .expect("final provider store");
-    assert_active_gate_is_durable(&final_owner, &final_store);
-}
-
-fn assert_pending_gate_is_durable(
-    lease: &CloudStorageLease,
-    store: &Arc<dyn LeaderStore>,
-    pending: &crate::lease::CloudFormatMigrationPending,
-    previous_epoch: u64,
-) {
-    assert!(lease.epoch() >= previous_epoch);
-    assert_eq!(
-        store
-            .read_format_migration_gate(&lease.holder_id(), lease.epoch(), Duration::from_secs(2),)
-            .expect("read pending gate"),
-        Some(crate::lease::CloudFormatMigrationGate::Pending(
-            pending.clone()
-        ))
-    );
-    let wire = lease
-        .leader_store
-        .read_test_coordination_document()
-        .expect("read pending wire")
-        .expect("v5 lease exists");
-    assert!(wire.len() <= MAX_LEASE_DOCUMENT_BYTES);
-    assert!(parse_v3_lease_document(&wire).is_none());
-    assert!(expired_backup_lease_document(wire.as_bytes()).is_err());
-}
-
-fn acquire_successor(
-    cloud: &Arc<cntryl_midge_storage::cloud::CloudStorage>,
-) -> (Arc<CloudStorageLease>, crate::lease::LeaseGuard) {
-    let successor = Arc::new(CloudStorageLease::new_provider_backed(
-        test_config(),
-        temp_cache_path(),
-        Arc::clone(cloud),
-    ));
-    let guard = Arc::clone(&successor)
-        .try_acquire()
-        .expect("take over released v5 lease");
-    (successor, guard)
-}
-
-fn publish_exact_candidate_and_activate(
-    lease: &CloudStorageLease,
-    store: &Arc<dyn LeaderStore>,
-    source: &CloudMetadataGeneration,
-    candidate: &CloudMetadataGeneration,
-    pending: &crate::lease::CloudFormatMigrationPending,
-) {
-    let holder = lease.holder_id();
-    let epoch = lease.epoch();
-    let mut changed_candidate = candidate.clone();
-    changed_candidate.manifest_horizon += 1;
-    assert!(store
-        .publish_committed_metadata(
-            &holder,
-            epoch,
-            Some(source),
-            changed_candidate,
-            Duration::from_secs(2),
-        )
-        .is_err());
-    store
-        .publish_committed_metadata(
-            &holder,
-            epoch,
-            Some(source),
-            candidate.clone(),
-            Duration::from_secs(2),
-        )
-        .expect("publish exact staged FORMAT 10 candidate");
-    assert!(store
-        .activate_format_10_gate(
-            &holder,
-            epoch,
-            "81900000-0000-4000-8000-000000000002",
-            candidate,
-            Duration::from_secs(2),
-        )
-        .is_err());
-    store
-        .activate_format_10_gate(
-            &holder,
-            epoch,
-            &pending.migration_id,
-            candidate,
-            Duration::from_secs(2),
-        )
-        .expect("activate exact selected FORMAT 10 candidate");
-}
-
-fn assert_active_gate_is_durable(lease: &CloudStorageLease, store: &Arc<dyn LeaderStore>) {
-    assert_eq!(
-        store
-            .read_format_migration_gate(&lease.holder_id(), lease.epoch(), Duration::from_secs(2),)
-            .expect("read active gate"),
-        Some(crate::lease::CloudFormatMigrationGate::Active { target_format: 10 })
-    );
-    let wire = lease
-        .leader_store
-        .read_test_coordination_document()
-        .expect("read active lease wire")
-        .expect("active lease exists");
-    assert!(wire.len() <= MAX_LEASE_DOCUMENT_BYTES);
-    let backup = expired_backup_lease_document(wire.as_bytes())
-        .expect("active FORMAT 10 gate is safe to preserve in a backup");
-    let backup = parse_lease_document(std::str::from_utf8(&backup).expect("utf8 backup lease"))
-        .expect("backup lease remains parseable");
-    assert_eq!(
-        backup.migration_gate,
-        Some(crate::lease::CloudFormatMigrationGate::Active { target_format: 10 })
-    );
-    assert_eq!(backup.expires_at, BACKUP_EXPIRED_TIMESTAMP);
-}
-
-#[test]
-fn should_reject_malformed_v5_cloud_migration_gate() {
-    // Arrange
-    let source = test_metadata_generation(9);
-    let candidate = cloud_format_10_candidate();
-    let mut pending = pending_format_migration(&source, &candidate);
-    pending.target_format = 9;
-    let document = LeaseDocument {
-        version: LeaseDocumentVersion::V5,
-        epoch: Some(1),
-        holder_id: "node".into(),
-        owner_token: Some("owner".into()),
-        acquired_at: "2026-11-22T00:00:00Z".into(),
-        expires_at: "2026-11-22T00:00:30Z".into(),
-        committed_metadata: None,
-        migration_gate: Some(crate::lease::CloudFormatMigrationGate::Pending(pending)),
-    };
-    let wire = format_lease_document(&document);
-
-    // Act
-    let current = parse_lease_document(&wire);
-    let versioned = parse_v3_lease_document(&wire);
-
-    // Assert: malformed v5 control state is never interpreted as a
-    // legacy lease or as an ungated format-4 lease.
-    assert!(current.is_none());
-    assert!(versioned.is_none());
-}
-
-#[test]
-fn should_fail_closed_on_expired_owner_when_installing_pending_cloud_gate() {
-    // Arrange
-    let (_cloud, lease, _guard, source) = acquired_v4_store_with_v9_source();
-    let candidate = cloud_format_10_candidate();
-    let pending = pending_format_migration(&source, &candidate);
-    let holder = lease.holder_id();
-    let epoch = lease.epoch();
-    let mut document = lease
-        .read_lease_file()
-        .expect("read current lease")
-        .expect("lease exists");
-    document.expires_at = "2020-01-01T00:00:00Z".to_string();
-    lease
-        .write_lease_file(&document)
-        .expect("seed expired persisted lease");
-    let store = lease.get_leader_store().expect("provider store");
-
-    // Act
-    let result = store.install_format_10_pending(&holder, epoch, pending, Duration::from_secs(2));
-
-    // Assert: monotonic process validity cannot override an expired or
-    // ambiguous shared lease document.
-    assert!(matches!(result, Err(LeaseError::RenewalFailed(_))));
-    assert_eq!(
-        lease
-            .read_lease_file()
-            .expect("read unchanged lease")
-            .expect("lease remains")
-            .version,
-        LeaseDocumentVersion::V4
-    );
-}
-
-#[test]
-fn should_return_unknown_gate_write_when_readback_cannot_prove_transition() {
-    // Arrange: arm a provider failure only after the v4 lease and its selected
-    // source generation are established.
-    let backend = Arc::new(ScriptedConditionalPutBackend {
-        inner: cntryl_midge_storage::cloud::MockCloudBackend::new(),
-        scripted_error: cntryl_midge_storage::cloud::CloudError::ServerError(
-            "503 response lost".into(),
-        ),
-        apply_before_error: false,
-        scripted_puts_remaining: std::sync::atomic::AtomicUsize::new(0),
-        scripted_target: ScriptedPutTarget::Lease,
-    });
-    let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
-        backend.clone(),
-        "midge".into(),
-    ));
-    let lease = Arc::new(CloudStorageLease::new_provider_backed(
-        test_config(),
-        temp_cache_path(),
-        Arc::clone(&cloud),
-    ));
-    let _guard = Arc::clone(&lease).try_acquire().expect("acquire v4 lease");
-    let source = test_metadata_generation(7);
-    let store = lease.get_leader_store().expect("provider store");
-    store
-        .publish_committed_metadata(
-            &lease.holder_id(),
-            lease.epoch(),
-            None,
-            source.clone(),
-            Duration::from_secs(2),
-        )
-        .expect("publish source generation");
-    let pending = pending_format_migration(&source, &cloud_format_10_candidate());
-    backend.scripted_puts_remaining.store(1, Ordering::Release);
-
-    // Act
-    let result = store.install_format_10_pending(
-        &lease.holder_id(),
-        lease.epoch(),
-        pending,
-        Duration::from_secs(2),
-    );
-
-    // Assert: a response loss with no matching v5 readback is unknown, not a
-    // successful transition and not permission to clear or replace the v4 doc.
-    assert!(matches!(result, Err(LeaseError::Indeterminate(_))));
-    assert_eq!(
-        store
-            .read_format_migration_gate(&lease.holder_id(), lease.epoch(), Duration::from_secs(2),)
-            .expect("read unchanged gate"),
-        None
-    );
-}
-
-#[test]
-fn should_confirm_applied_pending_gate_given_lease_write_response_is_lost() {
-    // Arrange: every conditional lease PUT applies, then reports a lost
-    // response. Exact readback must settle acquisition and gate installation.
-    let lease = lease_with_applied_conditional_put_error(
-        cntryl_midge_storage::cloud::CloudError::ServerError("503 after apply".into()),
-    );
-    let _guard = Arc::clone(&lease)
-        .try_acquire()
-        .expect("confirm acquisition");
-    let source = test_metadata_generation(7);
-    let store = lease.get_leader_store().expect("provider store");
-    store
-        .publish_committed_metadata(
-            &lease.holder_id(),
-            lease.epoch(),
-            None,
-            source.clone(),
-            Duration::from_secs(2),
-        )
-        .expect("publish source generation");
-    let pending = pending_format_migration(&source, &cloud_format_10_candidate());
-
-    // Act
-    store
-        .install_format_10_pending(
-            &lease.holder_id(),
-            lease.epoch(),
-            pending.clone(),
-            Duration::from_secs(2),
-        )
-        .expect("confirm applied gate write by exact readback");
-
-    // Assert
-    assert_eq!(
-        store
-            .read_format_migration_gate(&lease.holder_id(), lease.epoch(), Duration::from_secs(2),)
-            .expect("read confirmed pending gate"),
-        Some(crate::lease::CloudFormatMigrationGate::Pending(pending))
-    );
 }
 
 #[test]
@@ -3471,7 +3013,7 @@ fn should_complete_provider_release_when_same_epoch_pointer_cas_wins() {
     assert_eq!(lease.epoch(), 0);
     assert!(lease.validity.remaining(epoch).is_err());
     let persisted = provider_read_doc(&cloud).unwrap().expect("lease document");
-    assert!(persisted.committed_metadata.is_none());
+    assert!(!read_remote_lease(&cloud).contains("metadata:"));
     assert_eq!(
         store
             .read_committed_metadata(Duration::from_secs(1))
@@ -3552,17 +3094,14 @@ fn should_release_provider_lease_after_terminal_renewal_failure() {
 }
 
 #[test]
-fn should_reject_noncanonical_v3_lease_documents() {
+fn should_reject_noncanonical_v4_lease_documents() {
     // Arrange
     let document = LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(8),
+        epoch: 8,
         holder_id: "holder@host".to_string(),
-        owner_token: Some("owner-token".to_string()),
+        owner_token: "owner-token".to_string(),
         acquired_at: "2026-09-28T12:00:00Z".to_string(),
         expires_at: "2026-09-28T12:00:30Z".to_string(),
-        committed_metadata: Some(test_metadata_generation(4)),
-        migration_gate: None,
     };
     let wire = format_lease_document(&document);
 
@@ -3577,11 +3116,13 @@ fn should_reject_noncanonical_v3_lease_documents() {
         "owner: owner-token\nunknown: value\n",
         1,
     );
-    let altered_version = wire.replacen("lease_version: 3", "lease_version: 2", 1);
+    let altered_version = wire.replacen("lease_version: 4", "lease_version: 2", 1);
 
     // Assert
     assert_eq!(parse_lease_document(&wire), Some(document));
-    assert!(parse_legacy_lease_document(&wire).is_none());
+    assert!(
+        parse_lease_document(&wire.replacen("lease_version: 4", "lease_version: 3", 1)).is_none()
+    );
     assert!(parse_lease_document(&duplicate).is_none());
     assert!(parse_lease_document(&unknown).is_none());
     assert!(parse_lease_document(&altered_version).is_none());
@@ -3592,23 +3133,12 @@ fn should_reject_lease_with_embedded_committed_metadata_pointer_when_old_layout_
     // Arrange: an old-layout (V3) lease embedding a metadata pointer, one live
     // and one long expired, plus a V4 wire form that still carries the pointer.
     let now = UtcDateTime::now();
-    let old_layout = |acquired: UtcDateTime, expires: UtcDateTime| LeaseDocument {
-        version: LeaseDocumentVersion::V3,
-        epoch: Some(8),
-        holder_id: "old-holder@host".to_string(),
-        owner_token: Some("owner-token".to_string()),
-        acquired_at: rfc3339(acquired),
-        expires_at: rfc3339(expires),
-        committed_metadata: Some(test_metadata_generation(4)),
-        migration_gate: None,
-    };
-    let live = old_layout(now, now + SignedDuration::seconds(60));
-    let expired = old_layout(
+    let live = lease_with_embedded_pointer(now, now + SignedDuration::seconds(60));
+    let expired = lease_with_embedded_pointer(
         now - SignedDuration::seconds(120),
         now - SignedDuration::seconds(60),
     );
-    let forged_v4 =
-        format_lease_document(&live).replacen("lease_version: 3", "lease_version: 4", 1);
+    let forged_v4 = live.replacen("lease_version: 3", "lease_version: 4", 1);
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::with_mock());
     let lease = Arc::new(CloudStorageLease::new_provider_backed(
         test_config(),
@@ -3616,22 +3146,16 @@ fn should_reject_lease_with_embedded_committed_metadata_pointer_when_old_layout_
         Arc::clone(&cloud),
     ));
 
-    // Act
-    put_remote_lease(&cloud, format_lease_document(&live));
-    let live_result = Arc::clone(&lease).try_acquire();
-    put_remote_lease(&cloud, format_lease_document(&expired));
-    let expired_result = Arc::clone(&lease).try_acquire();
+    for unsupported in [live, expired, forged_v4] {
+        // Act
+        put_remote_lease(&cloud, unsupported.clone());
+        let result = Arc::clone(&lease).try_acquire();
 
-    // Assert: explicit rejection, never adoption of the pointer or takeover.
-    for result in [live_result, expired_result] {
-        assert!(
-            matches!(&result, Err(LeaseError::Indeterminate(message))
-                if message.contains("legacy cloud lease layout is unsupported")),
-            "{:?}",
-            result.err()
-        );
+        // Assert
+        assert!(matches!(result, Err(LeaseError::Indeterminate(_))));
+        assert_eq!(read_remote_lease(&cloud), unsupported);
+        assert!(parse_lease_document(&unsupported).is_none());
     }
-    assert!(parse_lease_document(&forged_v4).is_none());
     assert_eq!(lease.epoch(), 0);
 }
 

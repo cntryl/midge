@@ -52,9 +52,8 @@ pub use heartbeat::LeaseHeartbeat;
 pub use scoped_leader_store::scoped_leader_store;
 pub use traits::LeaderRecord;
 pub use traits::{
-    CloudFormatMigrationCandidate, CloudFormatMigrationGate, CloudFormatMigrationPending,
-    CloudMetadataGeneration, CloudMetadataGenerationIdentity, CloudMetadataHead,
-    CloudMetadataObject, LeaderStore, LeaseGuard, PrimaryLease,
+    CloudMetadataGeneration, CloudMetadataHead, CloudMetadataObject, LeaderStore, LeaseGuard,
+    PrimaryLease,
 };
 pub use traits::{LeaseError, LeaseValidity};
 pub use writer_effect_groups::{

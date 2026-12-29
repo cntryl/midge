@@ -10,7 +10,7 @@ use super::{
 use super::{PublicationPhase, RecoveryLoadState, SkipListMemtable};
 use cntryl_midge_core::common::DeadlineScope;
 use cntryl_midge_core::io::FsError;
-use cntryl_midge_durability::metadata::store::ManifestStore;
+use cntryl_midge_durability::metadata::store::{ManifestStore, Publication};
 
 fn check_scope(scope: Option<&DeadlineScope>, context: &str) -> MidgeResult<()> {
     scope.map_or(Ok(()), |scope| scope.check(context))
@@ -191,7 +191,7 @@ impl RuntimeState {
                 wal,
             },
             fs,
-            11,
+            Publication::Selected,
             scope,
         )
     }
@@ -209,11 +209,9 @@ impl RuntimeState {
     ) -> MidgeResult<Self> {
         check_scope(scope, "recovery filesystem")?;
         Self::ensure_directories(root.as_ref(), memory_mode)?;
-        let format_version = if memory_mode {
-            cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION
-        } else {
-            cntryl_midge_durability::metadata::ensure_or_create_format_marker(&root, db_path)?
-        };
+        if !memory_mode {
+            cntryl_midge_durability::metadata::ensure_or_create_format_marker(&root, db_path)?;
+        }
         check_scope(scope, "recovery directories")?;
         let fs = match scope {
             Some(scope) => cntryl_midge_core::io::scope_fs(root, scope.clone()),
@@ -238,7 +236,7 @@ impl RuntimeState {
             recovery_policy,
             startup,
             fs,
-            format_version,
+            Publication::Standalone,
             scope,
         )?;
         state.manifest_store.set_write_authority(write_authority);
@@ -251,7 +249,7 @@ impl RuntimeState {
         recovery_policy: cntryl_midge_durability::RecoveryPolicy,
         startup: RecoveredStartup,
         fs: Arc<dyn Fs>,
-        format_version: u32,
+        publication: Publication,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
         #[cfg(not(test))]
@@ -294,11 +292,11 @@ impl RuntimeState {
             manifest: super::ManifestRuntimeState::new(manifest),
             fs: fs.clone(),
             startup_scope: scope.cloned(),
-            manifest_store: Arc::new(ManifestStore::new_with_format(
+            manifest_store: Arc::new(ManifestStore::new_with_publication(
                 fs,
                 accounting,
                 accounting_medium,
-                format_version,
+                publication,
             )),
             sst_names,
             recovery_sst_fs: None,
@@ -1442,11 +1440,7 @@ impl RuntimeState {
         self.check_startup_scope("intent log clear")?;
         if !self.is_memory_mode() {
             let cleared = self.manifest_store.with_write_authority(|| {
-                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_for_selected_format(
-                    &self.fs,
-                    &[],
-                    false,
-                )
+                cntryl_midge_durability::metadata::intent_persistence::IntentPersistence::save_with_fs_typed(&self.fs, &[])
             });
             if let Err(error) = cleared {
                 if matches!(error, MidgeError::Timeout(_))

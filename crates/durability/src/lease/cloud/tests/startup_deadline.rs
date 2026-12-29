@@ -206,20 +206,12 @@ fn replacement_document(attempted: &LeaseDocument, replacement: Replacement) -> 
     let mut successor = attempted.clone();
     match replacement {
         Replacement::Epoch => {
-            successor.epoch = Some(attempted.epoch.unwrap().checked_add(1).unwrap());
+            successor.epoch = attempted.epoch.checked_add(1).unwrap();
         }
         Replacement::OwnerToken => {
-            successor.owner_token = Some("actual-native-successor-owner".into());
+            successor.owner_token = "actual-native-successor-owner".into();
         }
     }
-    let mut generation = test_metadata_generation(99);
-    for (index, object) in generation.objects.iter_mut().enumerate() {
-        object.object_key = format!(
-            "metadata/generations/00000000-0000-4000-8000-{index:012}/{}",
-            object.file_name,
-        );
-    }
-    successor.committed_metadata = Some(generation);
     successor
 }
 
@@ -272,12 +264,10 @@ impl CleanupObservation {
             .zip(self.after.as_ref())
             .is_some_and(|(before, after)| {
                 after.is_expired().unwrap()
-                    && before.version == after.version
                     && before.epoch == after.epoch
                     && before.holder_id == after.holder_id
                     && before.owner_token == after.owner_token
                     && before.acquired_at == after.acquired_at
-                    && before.committed_metadata == after.committed_metadata
             })
     }
 }
@@ -573,7 +563,7 @@ fn should_clear_candidate_without_remote_expiration_when_native_cas_is_definitel
 fn should_preserve_exact_successor_when_uncertain_native_candidate_is_released() {
     // Arrange: commit one native CAS then replace the endpoint object before
     // withholding its response. Isolate epoch and token guards in two cases;
-    // keep the same holder and preserve a distinct committed metadata pointer.
+    // keep the same holder and compare the entire successor lease.
     let replacements = [Replacement::Epoch, Replacement::OwnerToken];
     // Act: every endpoint/runtime is cancelled, released and joined first.
     let observations = replacements.map(|replacement| {

@@ -278,7 +278,6 @@ impl SelectedCloudStartup<'_> {
                 opts,
                 &recovery.checkpoint_pool(),
                 &memory,
-                &deadline,
                 scope,
             )
             .inspect_err(|_| checkpoint::release_failed(&mut state, opts))?;

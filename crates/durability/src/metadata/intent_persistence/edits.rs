@@ -1,6 +1,6 @@
 //! Append-only intent suffix edits with a checksummed predecessor chain.
 
-use super::{IntentUpgradeState, MidgeError, MidgeResult};
+use super::{MidgeError, MidgeResult};
 use crate::metadata::codec;
 use crate::metadata::intent::IntentLogEntry;
 use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions};
@@ -17,14 +17,6 @@ pub(super) fn decoded_workspace_bound(
     deadline: &cntryl_midge_core::common::OperationDeadline,
 ) -> MidgeResult<IntentDecodeWorkspace> {
     workspace::decoded_workspace_bound(bytes, deadline)
-}
-
-pub(super) fn decoded_format_10_workspace_bound<'a>(
-    base: &[u8],
-    segments: impl IntoIterator<Item = &'a [u8]>,
-    deadline: &cntryl_midge_core::common::OperationDeadline,
-) -> MidgeResult<IntentDecodeWorkspace> {
-    workspace::decoded_format_10_workspace_bound(base, segments, deadline)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,24 +38,6 @@ struct IntentState {
 
 pub(super) fn load(fs: &Arc<dyn Fs>) -> MidgeResult<Vec<IntentLogEntry>> {
     read_state(fs).map(|state| state.intents)
-}
-
-pub(super) fn decode_for_upgrade(
-    bytes: bytes::Bytes,
-    scope: &cntryl_midge_core::common::DeadlineScope,
-) -> MidgeResult<IntentUpgradeState> {
-    let state = replay(bytes, Some(scope))?;
-    if state.valid_bytes != state.bytes.len() {
-        return Err(MidgeError::Corruption(format!(
-            "FORMAT 9 upgrade requires a complete intent log; unverified bytes after byte {}",
-            state.valid_bytes
-        )));
-    }
-    Ok(IntentUpgradeState {
-        entries: state.intents,
-        sequence: state.sequence,
-        checksum: state.checksum,
-    })
 }
 
 pub(super) fn salvage(fs: &Arc<dyn Fs>) -> MidgeResult<Vec<IntentLogEntry>> {
@@ -557,68 +531,6 @@ mod tests {
     }
 
     #[test]
-    fn should_decode_complete_intent_log_with_committed_identity_for_upgrade() -> MidgeResult<()> {
-        // Arrange
-        let log = log_with_edits(2)?;
-        let bytes = std::fs::read(&log.path)?;
-        let checksum = frame_checksum(&bytes[log.starts[1]..]);
-        let scope = cntryl_midge_core::common::DeadlineScope::new(
-            cntryl_midge_core::common::OperationDeadline::from_budget(
-                std::time::Duration::from_secs(5),
-            ),
-        );
-
-        // Act
-        let state = super::super::IntentPersistence::decode_for_upgrade(bytes.into(), &scope)?;
-
-        // Assert
-        assert_eq!(state.entries.len(), 2);
-        assert!(matches!(
-            state.entries[1],
-            IntentLogEntry::SeqnoAllocated { seqno: 2, cf_id: 0 }
-        ));
-        assert_eq!(state.sequence, 2);
-        assert_eq!(state.checksum, checksum);
-        Ok(())
-    }
-
-    #[test]
-    fn should_reject_upgrade_when_final_intent_length_overruns_and_crc_is_corrupt(
-    ) -> MidgeResult<()> {
-        // Arrange: damage two framing fields in an otherwise complete edit.
-        let log = log_with_edits(2)?;
-        let mut bytes = std::fs::read(&log.path)?;
-        let tail = log.starts[1];
-        let length = tail + 9;
-        let payload_len = u32::from_le_bytes(bytes[length..length + 4].try_into().unwrap());
-        bytes[length..length + 4].copy_from_slice(&(payload_len + 1).to_le_bytes());
-        *bytes.last_mut().expect("intent checksum byte") ^= 1;
-        std::fs::write(&log.path, &bytes)?;
-        let scope = cntryl_midge_core::common::DeadlineScope::new(
-            cntryl_midge_core::common::OperationDeadline::from_budget(
-                std::time::Duration::from_secs(5),
-            ),
-        );
-
-        // Act
-        let legacy_recovery = strict_load(&log.fs);
-        let upgrade = super::super::IntentPersistence::decode_for_upgrade(
-            bytes::Bytes::copy_from_slice(&bytes),
-            &scope,
-        );
-
-        // Assert: ordinary recovery accepts the prefix, but migration declines
-        // to certify it while leaving the legacy input intact.
-        assert_eq!(legacy_recovery?.len(), 1);
-        assert!(matches!(
-            upgrade,
-            Err(MidgeError::Corruption(message)) if message.contains("unverified bytes")
-        ));
-        assert_eq!(std::fs::read(&log.path)?, bytes);
-        Ok(())
-    }
-
-    #[test]
     fn should_load_prefix_when_torn_final_frame_is_zero_extended() -> MidgeResult<()> {
         // Arrange: a strict prefix of the final frame, extended with zeros to
         // the persisted file length.
@@ -879,28 +791,6 @@ mod tests {
             assert!(saved.is_err(), "hole={hole:?}");
             assert_eq!(std::fs::read(&log.path)?, damaged, "hole={hole:?}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn should_reject_upgrade_when_the_final_append_lost_a_page() -> MidgeResult<()> {
-        // Arrange
-        let (log, mut bytes) = log_with_wide_final_append()?;
-        bytes[4096..8192].fill(0);
-        std::fs::write(&log.path, &bytes)?;
-        let scope = cntryl_midge_core::common::DeadlineScope::new(
-            cntryl_midge_core::common::OperationDeadline::from_budget(
-                std::time::Duration::from_secs(5),
-            ),
-        );
-
-        // Act
-        let recovery = strict_load(&log.fs);
-        let upgrade = super::super::IntentPersistence::decode_for_upgrade(bytes.into(), &scope);
-
-        // Assert
-        assert_eq!(recovery?.len(), 2);
-        assert!(matches!(upgrade, Err(MidgeError::Corruption(_))));
         Ok(())
     }
 }

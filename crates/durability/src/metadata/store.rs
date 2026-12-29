@@ -59,7 +59,16 @@ pub(crate) const LOCAL_CHECKPOINT_EDITS: u64 = 16;
 pub(crate) const LOCAL_CHECKPOINT_BYTES: u64 = 16_384;
 pub const LOCAL_FLUSH_RECORD_BYTES: usize = 4_096;
 
-/// Owns the manifest journal and snapshot of one open database.
+/// Selected catalogs publish via ROOT. Only isolated actor fixtures can
+/// request writes to standalone snapshot and journal files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    Selected,
+    #[cfg(any(test, feature = "internal-testing"))]
+    Standalone,
+}
+
+/// Owns metadata accounting and the writer authority of one runtime.
 pub struct ManifestStore {
     fs: Arc<dyn Fs>,
     known: parking_lot::Mutex<Option<KnownPosition>>,
@@ -67,7 +76,7 @@ pub struct ManifestStore {
     // a successful checkpoint can release publication backpressure.
     checkpoint_retry_required: AtomicBool,
     write_authority: parking_lot::RwLock<Option<WriteAuthority>>,
-    format_version: u32,
+    publication: Publication,
     accounting: Owner,
     medium: Medium,
 }
@@ -81,10 +90,6 @@ impl std::fmt::Debug for ManifestStore {
 }
 
 impl ManifestStore {
-    pub fn uses_format_10(&self) -> bool {
-        self.format_version == crate::metadata::format::CURRENT_FORMAT_VERSION + 1
-    }
-
     /// Cheap, already checkpointed flushes can retain the original forced
     /// path. Append still checks file lengths under the writer lock and the
     /// following snapshot reconciles any intervening edits. Unknown, stale
@@ -154,20 +159,16 @@ impl ManifestStore {
         self.save_snapshot_for(Origin::Unclassified, manifest)
     }
 
+    #[cfg(any(test, feature = "internal-testing"))]
     pub fn new_with_accounting(fs: Arc<dyn Fs>, accounting: Owner, medium: Medium) -> Self {
-        Self::new_with_format(
-            fs,
-            accounting,
-            medium,
-            crate::metadata::format::CURRENT_FORMAT_VERSION,
-        )
+        Self::new_with_publication(fs, accounting, medium, Publication::Standalone)
     }
 
-    pub fn new_with_format(
+    pub fn new_with_publication(
         fs: Arc<dyn Fs>,
         accounting: Owner,
         medium: Medium,
-        format_version: u32,
+        publication: Publication,
     ) -> Self {
         Self {
             fs,
@@ -176,7 +177,7 @@ impl ManifestStore {
             known: parking_lot::Mutex::new(None),
             checkpoint_retry_required: AtomicBool::new(false),
             write_authority: parking_lot::RwLock::new(None),
-            format_version,
+            publication,
         }
     }
 
@@ -200,11 +201,15 @@ impl ManifestStore {
         &self,
         write: impl FnOnce() -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        if self.format_version == 11 {
+        if self.publication == Publication::Selected {
             return Err(MidgeError::Fenced(
                 "FORMAT 11 requires publication through the selected catalog".into(),
             ));
         }
+        let write = || {
+            super::format::require_standalone(self.fs.as_ref())?;
+            write()
+        };
         let Some(authority) = self.write_authority.read().clone() else {
             return write();
         };
@@ -251,9 +256,6 @@ impl ManifestStore {
             .begin(OperationKind::JournalAppend, origin, self.medium);
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
         let result = self.with_write_authority(|| {
-            if self.uses_format_10() {
-                return append_format_10(&fs, edit, write_started);
-            }
             edit.validate_for_append()?;
             self.write_next_with_fs(&fs, |fs, edit_id| {
                 journal::append_validated_edit_with_id_observed(
@@ -276,9 +278,6 @@ impl ManifestStore {
         let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
         let batch = ManifestEdit::Batch(edits.to_vec());
         let result = self.with_write_authority(|| {
-            if self.uses_format_10() {
-                return append_format_10(&fs, &batch, None);
-            }
             batch.validate_for_append()?;
             self.write_next_with_fs(&fs, |fs, edit_id| {
                 journal::append_validated_edit_batch_with_id_observed(
@@ -299,9 +298,6 @@ impl ManifestStore {
         origin: Origin,
         manifest: &Manifest,
     ) -> MidgeResult<WrittenCheckpoint> {
-        if self.format_version == crate::metadata::format::CURRENT_FORMAT_VERSION + 1 {
-            return self.checkpoint_format_10(origin, manifest);
-        }
         let operation = self
             .accounting
             .begin(OperationKind::Checkpoint, origin, self.medium);
@@ -342,9 +338,6 @@ impl ManifestStore {
         origin: Origin,
         manifest: &Manifest,
     ) -> MidgeResult<WrittenCheckpoint> {
-        if self.format_version == crate::metadata::format::CURRENT_FORMAT_VERSION + 1 {
-            return self.checkpoint_format_10(origin, manifest);
-        }
         manifest.validate_persisted()?;
         let bytes = super::codec::encode(super::codec::MANIFEST, manifest)?;
         cntryl_midge_core::failpoints::fail_point!(
@@ -359,43 +352,6 @@ impl ManifestStore {
                 self.install_captured_snapshot(&fs, manifest.edit_checkpoint_id, &bytes, &operation)
             })
         });
-        self.checkpoint_retry_required
-            .store(result.is_err(), Ordering::Release);
-        operation.finish(result.is_ok());
-        result
-    }
-
-    fn checkpoint_format_10(
-        &self,
-        origin: Origin,
-        caller_manifest: &Manifest,
-    ) -> MidgeResult<WrittenCheckpoint> {
-        caller_manifest.validate_persisted()?;
-        let operation = self
-            .accounting
-            .begin(OperationKind::Checkpoint, origin, self.medium);
-        let fs = account_fs(Arc::clone(&self.fs), operation.ledger());
-        let write = || {
-            let mut authority =
-                crate::metadata::local_authority::LocalMetadataAuthority::open(Arc::clone(&fs))?;
-            let current = ManifestPersistence::load_format_10(&fs, None)?;
-            let caller_was_current =
-                current.edit_checkpoint_id == caller_manifest.edit_checkpoint_id;
-            if caller_manifest.edit_checkpoint_id > current.edit_checkpoint_id {
-                return Err(MidgeError::Corruption(
-                    "FORMAT 10 checkpoint caller is ahead of selected manifest history".into(),
-                ));
-            }
-            let bytes = super::codec::encode(super::codec::MANIFEST, &current)?;
-            authority.checkpoint_manifest(&bytes, current.edit_checkpoint_id)?;
-            operation.snapshot_durable(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-            operation.checkpoint_complete();
-            Ok(WrittenCheckpoint {
-                edit_checkpoint_id: current.edit_checkpoint_id,
-                caller_was_current,
-            })
-        };
-        let result = self.with_write_authority(|| journal::with_manifest_writer_lock(&fs, write));
         self.checkpoint_retry_required
             .store(result.is_err(), Ordering::Release);
         operation.finish(result.is_ok());
@@ -545,40 +501,6 @@ impl ManifestStore {
             Err(error) => Err(error.into_midge()),
         }
     }
-}
-
-fn append_format_10(
-    fs: &Arc<dyn Fs>,
-    edit: &ManifestEdit,
-    write_started: Option<&std::cell::Cell<bool>>,
-) -> MidgeResult<u64> {
-    edit.validate_for_append()?;
-    journal::with_manifest_writer_lock(fs, || {
-        let mut authority =
-            crate::metadata::local_authority::LocalMetadataAuthority::open(Arc::clone(fs))?;
-        let edit_id = authority
-            .high_water(crate::metadata::local_authority::Stream::Manifest)
-            .checked_add(1)
-            .ok_or_else(|| MidgeError::ResourceLimit("manifest edit ID exhausted".into()))?;
-        let mut manifest = ManifestPersistence::load_format_10(fs, None)?;
-        manifest.apply_edit(edit)?;
-        manifest.edit_checkpoint_id = edit_id;
-        manifest.validate_persisted()?;
-        let payload = serde_json::to_vec(edit).map_err(|error| {
-            MidgeError::Internal(format!("encode FORMAT 10 manifest edit: {error}"))
-        })?;
-        if let Some(write_started) = write_started {
-            write_started.set(true);
-        }
-        let stream = crate::metadata::local_authority::Stream::Manifest;
-        if authority.append_would_exceed_limits(stream, edit_id, edit_id, &payload)? {
-            let base = super::codec::encode(super::codec::MANIFEST, &manifest)?;
-            authority.checkpoint_manifest(&base, edit_id)?;
-        } else {
-            authority.append(stream, edit_id, edit_id, &payload)?;
-        }
-        Ok(edit_id)
-    })
 }
 
 #[cfg(test)]

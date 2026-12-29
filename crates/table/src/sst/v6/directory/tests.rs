@@ -47,7 +47,7 @@ fn should_match_linear_seek_when_versions_span_multiple_restart_intervals() {
     }
     for depth in [0, 1] {
         let directory = point_directory(depth, &fences);
-        let mut scratch = Vec::with_capacity(directory.key_bound());
+        let mut scratch = Vec::new();
         let mut targets = vec![Vec::new(), vec![0xaa; 132], vec![0xff]];
         for suffix in 0_u8..96 {
             let mut target = vec![0xaa; 132];
@@ -71,18 +71,21 @@ fn should_match_linear_seek_when_versions_span_multiple_restart_intervals() {
                 if expected == fences.len() {
                     assert!(hit.is_none());
                 } else {
-                    let (index, row) = hit.unwrap();
-                    assert_eq!(index, expected);
-                    assert_eq!(scratch, fences[found].0);
-                    assert_eq!(row.sequence, fences[found].1);
-                    assert_eq!(row.child.ordinal as usize, found);
+                    let probe = hit.unwrap();
+                    assert_eq!(probe.index, expected);
+                    assert_eq!(probe.upper, fences[found].0);
+                    assert_eq!(probe.record.sequence, fences[found].1);
+                    assert_eq!(probe.record.child.ordinal as usize, found);
                     if let Some((next, sequence)) = fences.get(found + 1) {
-                        let row = directory.next_point(found + 1, &mut scratch).unwrap();
-                        assert_eq!(&scratch, next);
-                        assert_eq!(row.sequence, *sequence);
+                        let probe = directory.next_probe(found + 1, &mut scratch).unwrap();
+                        assert_eq!(probe.upper, next);
+                        assert_eq!(probe.record.sequence, *sequence);
                     }
                 }
             }
+        }
+        if depth > 0 {
+            assert_eq!(scratch.capacity(), 0);
         }
     }
 }

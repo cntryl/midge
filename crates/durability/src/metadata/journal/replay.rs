@@ -147,26 +147,6 @@ pub fn replay_identified_edits_from_bytes(
     Ok(identified_edits_after(replay, checkpoint))
 }
 
-/// Migration cannot infer a committed boundary from an ignored FORMAT 9 tail.
-pub fn replay_clean_edits_for_upgrade(
-    bytes: &[u8],
-    checkpoint: u64,
-    scope: &cntryl_midge_core::common::DeadlineScope,
-) -> MidgeResult<Vec<(u64, ManifestEdit)>> {
-    let replay = replay_immutable_journal(bytes, scope)?;
-    if let JournalReplayTail::PartialEof {
-        last_valid_offset,
-        reason,
-        ..
-    } = replay.tail
-    {
-        return Err(cntryl_midge_core::common::MidgeError::Corruption(format!(
-            "FORMAT 9 upgrade requires a complete manifest journal; unverified bytes after byte {last_valid_offset}: {reason}"
-        )));
-    }
-    Ok(identified_edits_after(replay, checkpoint))
-}
-
 fn replay_immutable_journal(
     bytes: &[u8],
     scope: &cntryl_midge_core::common::DeadlineScope,

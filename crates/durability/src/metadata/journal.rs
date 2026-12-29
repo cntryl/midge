@@ -315,7 +315,7 @@ pub(crate) use recovery::{
 use replay::replay_journal_with_state;
 #[cfg(test)]
 use replay::{open_journal_for_replay, read_journal_record, JournalRecordStatus};
-pub use replay::{replay_clean_edits_for_upgrade, replay_identified_edits_from_bytes};
+pub use replay::replay_identified_edits_from_bytes;
 
 /// Append `edit` through a `RealFs` rooted at `db_path`.
 #[cfg(any(test, feature = "internal-testing"))]

@@ -510,12 +510,17 @@ impl<'a> Reader<'a> {
         blocks: &mut u64,
     ) -> MidgeResult<bool> {
         *blocks += 1;
-        let _scratch = self.memory.reserve(dir.key_bound(), "V6 point fence")?;
-        let mut upper = Vec::with_capacity(dir.key_bound());
-        let Some((mut index, mut record)) = dir.seek_point(key, snapshot, &mut upper)? else {
+        let charge = if dir.depth == 0 {
+            Some(self.memory.reserve(dir.key_bound(), "V6 point fence")?)
+        } else {
+            None
+        };
+        let mut scratch = Vec::with_capacity(charge.as_ref().map_or(0, ResourceReservation::bytes));
+        let Some(mut probe) = dir.seek_point(key, snapshot, &mut scratch)? else {
             return Ok(false);
         };
         loop {
+            let record = probe.record;
             if dir.depth != 0 {
                 let child = self.directory_child(record.child, Kind::PointIndex)?;
                 if child.depth + 1 != dir.depth {
@@ -552,14 +557,14 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
             }
-            if upper != key || sequence(best) > record.sequence {
+            if probe.upper != key || sequence(best) > record.sequence {
                 return Ok(true);
             }
-            index += 1;
-            if index == dir.count {
+            let next = probe.index + 1;
+            if next == dir.count {
                 return Ok(false);
             }
-            record = dir.next_point(index, &mut upper)?;
+            probe = dir.next_probe(next, &mut scratch)?;
         }
     }
 

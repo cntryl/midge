@@ -146,32 +146,6 @@ impl ManifestPersistence {
         Ok(manifest)
     }
 
-    /// Validate and apply the exact captured FORMAT 9 snapshot and journal.
-    pub fn decode_for_upgrade(
-        snapshot: Option<&[u8]>,
-        journal: &[u8],
-        scope: &DeadlineScope,
-    ) -> MidgeResult<Manifest> {
-        scope.check("FORMAT 9 manifest validation")?;
-        let mut manifest = snapshot
-            .map(Self::decode_manifest)
-            .transpose()?
-            .unwrap_or_default();
-        let edits = super::journal::replay_clean_edits_for_upgrade(
-            journal,
-            manifest.edit_checkpoint_id,
-            scope,
-        )?;
-        for (edit_id, edit) in edits {
-            scope.check("FORMAT 9 manifest application")?;
-            manifest.apply_edit(&edit)?;
-            manifest.edit_checkpoint_id = manifest.edit_checkpoint_id.max(edit_id);
-        }
-        Self::validate_persisted_sst_names(&manifest).map_err(MidgeError::RecoveryFailed)?;
-        scope.check("FORMAT 9 manifest validation")?;
-        Ok(manifest)
-    }
-
     #[cfg(any(test, feature = "internal-testing"))]
     fn remove_file_if_exists(
         fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
@@ -222,9 +196,7 @@ impl ManifestPersistence {
         recovery_policy: crate::RecoveryPolicy,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Manifest> {
-        if crate::metadata::format::is_format_10(fs.as_ref())? {
-            return Self::load_format_10(fs, scope);
-        }
+        super::format::require_standalone(fs.as_ref())?;
         let snap_path = FsPath::new(Self::MANIFEST_SNAPSHOT);
         let manifest_path = FsPath::new(Self::MANIFEST_FILE);
         let mut manifest = if fs
@@ -292,56 +264,6 @@ impl ManifestPersistence {
 
         Self::validate_persisted_sst_names(&manifest).map_err(MidgeError::RecoveryFailed)?;
         check_scope(scope, "manifest validation")?;
-        Ok(manifest)
-    }
-
-    pub(crate) fn load_format_10(
-        fs: &std::sync::Arc<dyn cntryl_midge_core::io::traits::Fs>,
-        scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<Manifest> {
-        let authority = crate::metadata::local_authority::LocalMetadataAuthority::open(
-            std::sync::Arc::clone(fs),
-        )?;
-        let (base, segments) =
-            authority.read_stream(crate::metadata::local_authority::Stream::Manifest)?;
-        Self::decode_format_10_stream(
-            &base,
-            authority.base_id(crate::metadata::local_authority::Stream::Manifest),
-            segments
-                .iter()
-                .map(|(first, last, body)| (*first, *last, body.as_slice())),
-            scope,
-        )
-    }
-
-    pub fn decode_format_10_stream<'a>(
-        base: &[u8],
-        checkpoint: u64,
-        segments: impl IntoIterator<Item = (u64, u64, &'a [u8])>,
-        scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<Manifest> {
-        let mut manifest = Self::decode_manifest(base)?;
-        if manifest.edit_checkpoint_id != checkpoint {
-            return Err(MidgeError::Corruption(
-                "FORMAT 10 manifest base checkpoint identity disagrees with HEAD".into(),
-            ));
-        }
-        for (first_id, last_id, payload) in segments {
-            check_scope(scope, "FORMAT 10 manifest segment replay")?;
-            if first_id != last_id {
-                return Err(MidgeError::Corruption(
-                    "FORMAT 10 manifest segment must contain one edit identity".into(),
-                ));
-            }
-            let edit: crate::metadata::journal::ManifestEdit = serde_json::from_slice(payload)
-                .map_err(|error| {
-                    MidgeError::Corruption(format!("invalid FORMAT 10 manifest edit: {error}"))
-                })?;
-            edit.validate_for_append()?;
-            manifest.apply_edit(&edit)?;
-            manifest.edit_checkpoint_id = last_id;
-        }
-        Self::validate_persisted_sst_names(&manifest).map_err(MidgeError::RecoveryFailed)?;
         Ok(manifest)
     }
 
@@ -472,6 +394,7 @@ impl ManifestPersistence {
         use cntryl_midge_core::common::MidgeError;
         use cntryl_midge_core::io::traits::FsPath;
 
+        super::format::require_standalone(fs.as_ref())?;
         Self::validate_persisted_sst_names(manifest).map_err(MidgeError::Corruption)?;
         let json = super::codec::encode(super::codec::MANIFEST, manifest)?;
 

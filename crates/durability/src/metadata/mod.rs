@@ -15,7 +15,6 @@ pub mod intent;
 pub mod intent_persistence;
 pub mod journal;
 mod key_bounds;
-pub mod local_authority;
 pub mod manifest;
 pub mod persistence;
 #[cfg(any(test, feature = "internal-testing"))]
@@ -23,7 +22,9 @@ pub mod persistence;
 pub mod recovery_progress_fixture;
 pub mod store;
 
-pub use format::{ensure_or_create_format_marker, validate_format_marker};
+#[cfg(any(test, feature = "internal-testing"))]
+pub use format::ensure_or_create_format_marker;
+pub use format::validate_format_marker;
 pub use frontiers::FamilyFrontier;
 #[cfg(any(test, feature = "internal-testing"))]
 pub use journal::append_edit;

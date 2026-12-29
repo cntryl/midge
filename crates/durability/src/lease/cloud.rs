@@ -9,9 +9,8 @@
 
 use super::clock::LeaseClock;
 use super::traits::{
-    CloudFormatMigrationGate, CloudFormatMigrationPending, CloudMetadataGeneration,
-    CloudMetadataGenerationIdentity, CloudMetadataHead, LeaderAcquisition, LeaderRecord,
-    LeaderStore, LeaseError, LeaseGuard, LeaseValidity, PrimaryLease,
+    CloudMetadataGeneration, CloudMetadataHead, LeaderAcquisition, LeaderRecord, LeaderStore,
+    LeaseError, LeaseGuard, LeaseValidity, PrimaryLease,
 };
 use cntryl_midge_core::common::time::calendar::{parse_rfc3339, rfc3339};
 use cntryl_midge_storage::cloud::{
@@ -40,7 +39,6 @@ const AUTHORITY_SENTINEL_PENDING_BODY: &[u8] = b"midge cloud metadata authority 
 const AUTHORITY_SENTINEL_BODY: &[u8] = b"midge cloud metadata authority v3 initialized\n";
 const METADATA_GENERATIONS_PREFIX: &str = "metadata/generations/";
 pub const MAX_LEASE_DOCUMENT_BYTES: usize = 4096;
-const BACKUP_EXPIRED_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 mod metadata_pointer;
 mod provider;
 
@@ -62,15 +60,6 @@ struct ProviderLeaderStore {
     clock_skew_tolerance: Mutex<Duration>,
     clock: LeaseClock,
     metadata_pointer_cache: Mutex<Option<metadata_pointer::CachedPointer>>,
-    migration_gate_cache: Mutex<Option<CachedMigrationGate>>,
-}
-
-#[derive(Clone)]
-struct CachedMigrationGate {
-    holder_id: String,
-    owner_token: String,
-    epoch: u64,
-    gate: Option<CloudFormatMigrationGate>,
 }
 
 struct LeaseDeadlines {
@@ -118,54 +107,9 @@ impl ProviderLeaderStore {
             clock_skew_tolerance: Mutex::new(clock_skew_tolerance),
             clock,
             metadata_pointer_cache: Mutex::new(None),
-            migration_gate_cache: Mutex::new(None),
         }
     }
 
-    fn cache_migration_gate(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        gate: Option<CloudFormatMigrationGate>,
-    ) {
-        *self
-            .migration_gate_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedMigrationGate {
-            holder_id: holder_id.to_string(),
-            owner_token: self.owner_token.clone(),
-            epoch,
-            gate,
-        });
-    }
-
-    fn invalidate_migration_gate(&self) {
-        *self
-            .migration_gate_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    fn with_cached_migration_gate<T>(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        operation: impl FnOnce(Option<&CloudFormatMigrationGate>) -> T,
-    ) -> Option<T> {
-        self.migration_gate_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|cache| {
-                cache.holder_id == holder_id
-                    && cache.owner_token == self.owner_token
-                    && cache.epoch == epoch
-            })
-            .map(|cache| operation(cache.gate.as_ref()))
-    }
-}
-
-impl ProviderLeaderStore {
     fn read_acquisition_state(
         &self,
         cloud: &CloudStorage,
@@ -175,33 +119,15 @@ impl ProviderLeaderStore {
             Some((document, metadata)) => (Some(document), Some(metadata)),
             None => (None, None),
         };
-        if existing.as_ref().is_some_and(|document| {
-            !matches!(
-                document.version,
-                LeaseDocumentVersion::V4 | LeaseDocumentVersion::V5
-            ) || document.committed_metadata.is_some()
-                || (document.version == LeaseDocumentVersion::V5
-                    && document.migration_gate.is_none())
-        }) {
-            return Err(legacy_metadata_migration_error());
-        }
         let sentinel = provider_read_authority_sentinel(cloud, cloud.callback_timeout())?;
         match (existing.as_ref(), sentinel) {
             (None, AuthoritySentinelState::Missing) => {
                 provider_create_authority_sentinel(cloud, cloud.callback_timeout())?;
             }
-            (None, AuthoritySentinelState::Pending) | (Some(_), AuthoritySentinelState::Active) => {
-            }
+            (_, AuthoritySentinelState::Pending) | (Some(_), AuthoritySentinelState::Active) => {}
             (None, AuthoritySentinelState::Active) => return Err(missing_initialized_lease_error()),
-            (Some(document), AuthoritySentinelState::Pending)
-                if document.committed_metadata.is_none() => {}
             (Some(_), AuthoritySentinelState::Missing) => {
                 return Err(missing_authority_sentinel_error())
-            }
-            (Some(_), AuthoritySentinelState::Pending) => {
-                return Err(LeaseError::Indeterminate(
-                    "pending cloud metadata authority marker accompanies committed metadata".into(),
-                ))
             }
         }
         if let Some(existing) = existing.as_ref() {
@@ -228,8 +154,7 @@ impl ProviderLeaderStore {
         }
         let epoch = existing
             .as_ref()
-            .and_then(|document| document.epoch)
-            .unwrap_or(0)
+            .map_or(0, |document| document.epoch)
             .max(minimum_epoch)
             .checked_add(1)
             .ok_or(LeaseError::EpochExhausted)?;
@@ -238,27 +163,12 @@ impl ProviderLeaderStore {
             now,
             expires_at,
         } = self.lease_deadlines()?;
-        let version = existing
-            .as_ref()
-            .map_or(LeaseDocumentVersion::V4, |document| {
-                if document.version == LeaseDocumentVersion::V5 {
-                    LeaseDocumentVersion::V5
-                } else {
-                    LeaseDocumentVersion::V4
-                }
-            });
-        let migration_gate = existing
-            .as_ref()
-            .and_then(|document| document.migration_gate.clone());
         let document = LeaseDocument {
-            version,
-            epoch: Some(epoch),
+            epoch,
             holder_id: holder_id.to_string(),
-            owner_token: Some(self.owner_token.clone()),
+            owner_token: self.owner_token.clone(),
             acquired_at: rfc3339(now),
             expires_at: rfc3339(expires_at),
-            committed_metadata: None,
-            migration_gate,
         };
         let headers = match metadata {
             Some(metadata) => mutation_precondition_headers(&metadata).ok_or_else(|| {
@@ -309,9 +219,7 @@ impl ProviderLeaderStore {
                 .check("cloud metadata pointer claim acceptance")
                 .map_err(super::traits::scope_lease_error)?;
         }
-        self.validity.activate(epoch, valid_until)?;
-        self.cache_migration_gate(&document.holder_id, epoch, document.migration_gate.clone());
-        Ok(())
+        self.validity.activate(epoch, valid_until)
     }
 }
 
@@ -333,8 +241,8 @@ fn owns_document(
     expected_epoch: u64,
 ) -> bool {
     document.holder_id == holder_id
-        && document.owner_token.as_deref() == Some(owner_token)
-        && document.epoch == Some(expected_epoch)
+        && document.owner_token == owner_token
+        && document.epoch == expected_epoch
 }
 
 /// Primary lease implementation for cloud-backed storage.
@@ -342,11 +250,8 @@ fn owns_document(
 /// The coordination document is written to shared object storage with conditional
 /// create/update headers, including filesystem-backed simulated storage.
 ///
-/// Provider-backed coordination uses a V3 document. Its required field names
-/// differ from the legacy format so older binaries fail to parse and refuse
-/// takeover rather than discarding the committed metadata pointer. Existing
-/// provider V1 documents are rejected.
-///
+/// Only V4 coordination documents can be acquired or renewed. Metadata
+/// publication uses its own owner-scoped conditional writes.
 pub struct CloudStorageLease {
     assigned_epoch: Option<u64>,
     /// Cloud provider configuration.
@@ -764,25 +669,15 @@ impl PrimaryLease for CloudStorageLease {
         Some(Arc::clone(&self.leader_store))
     }
 }
-/// Parsed lease document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeaseDocumentVersion {
-    Legacy,
-    V3,
-    V4,
-    V5,
-}
-
+/// A V4 lease is the only supported provider lease. Its metadata pointer
+/// lives in a separate object and survives lease renewal and handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LeaseDocument {
-    version: LeaseDocumentVersion,
-    epoch: Option<u64>,
+    epoch: u64,
     holder_id: String,
-    owner_token: Option<String>,
+    owner_token: String,
     acquired_at: String,
     expires_at: String,
-    committed_metadata: Option<CloudMetadataGeneration>,
-    migration_gate: Option<CloudFormatMigrationGate>,
 }
 
 impl LeaseDocument {
@@ -811,297 +706,49 @@ impl LeaseDocument {
     }
 }
 
-/// Format a lease document as a simple line-based text file. V3 encodes its
-/// bounded metadata descriptor as JSON on one line.
 fn format_lease_document(doc: &LeaseDocument) -> String {
-    match doc.version {
-        LeaseDocumentVersion::Legacy => {
-            let epoch = doc
-                .epoch
-                .map_or_else(String::new, |epoch| format!("epoch: {epoch}\n"));
-            let owner_token = doc
-                .owner_token
-                .as_ref()
-                .map_or_else(String::new, |token| format!("owner_token: {token}\n"));
-            format!(
-                "{epoch}holder_id: {}\n{owner_token}acquired_at: {}\nexpires_at: {}\n",
-                doc.holder_id, doc.acquired_at, doc.expires_at,
-            )
-        }
-        LeaseDocumentVersion::V3 => {
-            let metadata = serde_json::to_string(&doc.committed_metadata)
-                .expect("metadata generation has infallible JSON serialization");
-            format!(
-                "lease_version: 3\nfencing_epoch: {}\nholder: {}\nowner: {}\nacquired: {}\nexpires: {}\nmetadata: {metadata}\n",
-                doc.epoch.expect("V3 lease has an epoch"),
-                doc.holder_id,
-                doc.owner_token.as_deref().expect("V3 lease has an owner token"),
-                doc.acquired_at,
-                doc.expires_at,
-            )
-        }
-        LeaseDocumentVersion::V5 => {
-            let gate = serde_json::to_string(
-                doc.migration_gate
-                    .as_ref()
-                    .expect("V5 lease has a migration gate"),
-            )
-            .expect("migration gate has infallible JSON serialization");
-            format!(
-                "lease_version: 5\nfencing_epoch: {}\nholder: {}\nowner: {}\nacquired: {}\nexpires: {}\nupgrade: {gate}\n",
-                doc.epoch.expect("V5 lease has an epoch"),
-                doc.holder_id,
-                doc.owner_token.as_deref().expect("V5 lease has an owner token"),
-                doc.acquired_at,
-                doc.expires_at,
-            )
-        }
-        LeaseDocumentVersion::V4 => format!(
-            "lease_version: 4\nfencing_epoch: {}\nholder: {}\nowner: {}\nacquired: {}\nexpires: {}\n",
-            doc.epoch.expect("V4 lease has an epoch"),
-            doc.holder_id,
-            doc.owner_token.as_deref().expect("V4 lease has an owner token"),
-            doc.acquired_at,
-            doc.expires_at,
-        ),
-    }
+    format!(
+        "lease_version: 4\nfencing_epoch: {}\nholder: {}\nowner: {}\nacquired: {}\nexpires: {}\n",
+        doc.epoch, doc.holder_id, doc.owner_token, doc.acquired_at, doc.expires_at,
+    )
 }
 
-/// Preserve the committed metadata pointer in a backup while ensuring the
-/// restored database does not inherit the source database's active lease.
-pub fn expired_backup_lease_document(content: &[u8]) -> Result<Vec<u8>, LeaseError> {
-    if content.len() > MAX_LEASE_DOCUMENT_BYTES {
-        return Err(LeaseError::Indeterminate(
-            "cloud lease document is too large to include in a backup".to_string(),
-        ));
-    }
-    let content = std::str::from_utf8(content).map_err(|_| {
-        LeaseError::Indeterminate("cloud lease document is not valid UTF-8".to_string())
-    })?;
-    let mut document = parse_lease_document(content).ok_or_else(|| {
-        LeaseError::Indeterminate(
-            "cloud lease document is malformed; backup cannot preserve its metadata pointer"
-                .to_string(),
-        )
-    })?;
-    if document.version == LeaseDocumentVersion::V5
-        && !matches!(
-            document.migration_gate.as_ref(),
-            Some(CloudFormatMigrationGate::Active { target_format: 10 })
-        )
-    {
-        return Err(LeaseError::Indeterminate(
-            "pending or unsupported cloud format migration gate cannot be rewritten into a backup"
-                .into(),
-        ));
-    }
-    document.expires_at = BACKUP_EXPIRED_TIMESTAMP.to_string();
-    Ok(format_lease_document(&document).into_bytes())
-}
-
-/// Parse a lease document from the simple key-value text format.
+/// Never interpret an unsupported or malformed lease as a missing lease.
 fn parse_lease_document(content: &str) -> Option<LeaseDocument> {
-    if content.len() > MAX_LEASE_DOCUMENT_BYTES {
-        return None;
-    }
-    if content
-        .lines()
-        .any(|line| line.starts_with("lease_version:"))
+    if content.len() > MAX_LEASE_DOCUMENT_BYTES
+        || !content.ends_with('\n')
+        || content.contains('\r')
     {
-        return match content
-            .lines()
-            .find_map(|line| line.strip_prefix("lease_version: "))?
-        {
-            "5" => parse_v5_lease_document(content),
-            _ => parse_v3_lease_document(content),
-        };
+        return None;
     }
-    parse_legacy_lease_document(content)
-}
-
-fn parse_legacy_lease_document(content: &str) -> Option<LeaseDocument> {
-    let mut epoch = None;
-    let mut holder_id = None;
-    let mut owner_token = None;
-    let mut acquired_at = None;
-    let mut expires_at = None;
-
-    for line in content.lines() {
-        if let Some(value) = line.strip_prefix("epoch: ") {
-            epoch = Some(value.parse::<u64>().ok()?);
-        } else if let Some(value) = line.strip_prefix("holder_id: ") {
-            holder_id = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("owner_token: ") {
-            owner_token = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("acquired_at: ") {
-            acquired_at = Some(value.to_string());
-        } else if let Some(value) = line.strip_prefix("expires_at: ") {
-            expires_at = Some(value.to_string());
-        }
+    let mut lines = content.lines();
+    if lines.next()? != "lease_version: 4" {
+        return None;
     }
-
+    let epoch = lines
+        .next()?
+        .strip_prefix("fencing_epoch: ")?
+        .parse()
+        .ok()?;
+    let holder_id = lines.next()?.strip_prefix("holder: ")?;
+    let owner_token = lines.next()?.strip_prefix("owner: ")?;
+    let acquired_at = lines.next()?.strip_prefix("acquired: ")?;
+    let expires_at = lines.next()?.strip_prefix("expires: ")?;
+    if epoch == 0
+        || holder_id.is_empty()
+        || owner_token.is_empty()
+        || acquired_at.is_empty()
+        || lines.next().is_some()
+    {
+        return None;
+    }
     Some(LeaseDocument {
-        version: LeaseDocumentVersion::Legacy,
         epoch,
-        holder_id: holder_id?,
-        owner_token,
-        acquired_at: acquired_at?,
-        expires_at: expires_at?,
-        committed_metadata: None,
-        migration_gate: None,
+        holder_id: holder_id.into(),
+        owner_token: owner_token.into(),
+        acquired_at: acquired_at.into(),
+        expires_at: expires_at.into(),
     })
-}
-
-fn parse_v3_lease_document(content: &str) -> Option<LeaseDocument> {
-    if !content.ends_with('\n') || content.contains('\r') {
-        return None;
-    }
-    let mut version = None;
-    let mut epoch = None;
-    let mut holder_id = None;
-    let mut owner_token = None;
-    let mut acquired_at = None;
-    let mut expires_at = None;
-    let mut committed_metadata = None;
-    for line in content.lines() {
-        let (name, value) = line.split_once(": ")?;
-        match name {
-            "lease_version" if version.replace(value).is_none() => {}
-            "fencing_epoch" if epoch.replace(value.parse::<u64>().ok()?).is_none() => {}
-            "holder" if holder_id.replace(value.to_string()).is_none() => {}
-            "owner" if owner_token.replace(value.to_string()).is_none() => {}
-            "acquired" if acquired_at.replace(value.to_string()).is_none() => {}
-            "expires" if expires_at.replace(value.to_string()).is_none() => {}
-            "metadata"
-                if committed_metadata
-                    .replace(serde_json::from_str::<Option<CloudMetadataGeneration>>(value).ok()?)
-                    .is_none() => {}
-            _ => return None,
-        }
-    }
-    let version = match version? {
-        "3" => LeaseDocumentVersion::V3,
-        "4" if committed_metadata.is_none() => LeaseDocumentVersion::V4,
-        _ => return None,
-    };
-    let epoch = epoch?;
-    let holder_id = holder_id?;
-    let owner_token = owner_token?;
-    let acquired_at = acquired_at?;
-    let expires_at = expires_at?;
-    if epoch == 0 || holder_id.is_empty() || owner_token.is_empty() || acquired_at.is_empty() {
-        return None;
-    }
-    let committed_metadata = if version == LeaseDocumentVersion::V3 {
-        committed_metadata?
-    } else {
-        None
-    };
-    if let Some(generation) = committed_metadata.as_ref() {
-        validate_metadata_generation(generation).ok()?;
-    }
-    Some(LeaseDocument {
-        version,
-        epoch: Some(epoch),
-        holder_id,
-        owner_token: Some(owner_token),
-        acquired_at,
-        expires_at,
-        committed_metadata,
-        migration_gate: None,
-    })
-}
-
-fn parse_v5_lease_document(content: &str) -> Option<LeaseDocument> {
-    if !content.ends_with('\n') || content.contains('\r') {
-        return None;
-    }
-    let mut version = None;
-    let mut epoch = None;
-    let mut holder_id = None;
-    let mut owner_token = None;
-    let mut acquired_at = None;
-    let mut expires_at = None;
-    let mut migration_gate = None;
-    for line in content.lines() {
-        let (name, value) = line.split_once(": ")?;
-        match name {
-            "lease_version" if version.replace(value).is_none() => {}
-            "fencing_epoch" if epoch.replace(value.parse::<u64>().ok()?).is_none() => {}
-            "holder" if holder_id.replace(value.to_string()).is_none() => {}
-            "owner" if owner_token.replace(value.to_string()).is_none() => {}
-            "acquired" if acquired_at.replace(value.to_string()).is_none() => {}
-            "expires" if expires_at.replace(value.to_string()).is_none() => {}
-            "upgrade"
-                if migration_gate
-                    .replace(serde_json::from_str::<CloudFormatMigrationGate>(value).ok()?)
-                    .is_none() => {}
-            _ => return None,
-        }
-    }
-    if version? != "5" {
-        return None;
-    }
-    let epoch = epoch?;
-    let holder_id = holder_id?;
-    let owner_token = owner_token?;
-    let acquired_at = acquired_at?;
-    let expires_at = expires_at?;
-    let migration_gate = migration_gate?;
-    if epoch == 0 || holder_id.is_empty() || owner_token.is_empty() || acquired_at.is_empty() {
-        return None;
-    }
-    validate_migration_gate(&migration_gate).ok()?;
-    Some(LeaseDocument {
-        version: LeaseDocumentVersion::V5,
-        epoch: Some(epoch),
-        holder_id,
-        owner_token: Some(owner_token),
-        acquired_at,
-        expires_at,
-        committed_metadata: None,
-        migration_gate: Some(migration_gate),
-    })
-}
-
-fn validate_migration_gate(gate: &CloudFormatMigrationGate) -> Result<(), LeaseError> {
-    let valid_digest = |value: &str| {
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    };
-    match gate {
-        CloudFormatMigrationGate::Pending(pending) => {
-            let migration_id = uuid::Uuid::parse_str(&pending.migration_id).map_err(|_| {
-                LeaseError::Indeterminate("cloud migration ID is not a UUID".into())
-            })?;
-            if migration_id.to_string() != pending.migration_id
-                || pending.target_format != 10
-                || pending.source.ordinal == 0
-                || pending.candidate.generation.ordinal
-                    != pending.source.ordinal.checked_add(1).ok_or_else(|| {
-                        LeaseError::Indeterminate("cloud migration source ordinal exhausted".into())
-                    })?
-                || !valid_digest(&pending.source.descriptor_sha256)
-                || !valid_digest(&pending.source_sha256)
-                || !valid_digest(&pending.candidate.generation.descriptor_sha256)
-                || pending.candidate.descriptor_key
-                    != CloudFormatMigrationPending::candidate_descriptor_key(&pending.migration_id)
-            {
-                return Err(LeaseError::Indeterminate(
-                    "cloud pending FORMAT migration descriptor is invalid".into(),
-                ));
-            }
-        }
-        CloudFormatMigrationGate::Active { target_format } if *target_format == 10 => {}
-        CloudFormatMigrationGate::Active { .. } => {
-            return Err(LeaseError::Indeterminate(
-                "cloud active FORMAT gate has an unsupported target".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub fn validate_metadata_generation(
@@ -1111,9 +758,6 @@ pub fn validate_metadata_generation(
         return Err(LeaseError::Internal(
             "committed shared generation has zero ordinal".into(),
         ));
-    }
-    if generation.uses_format_10() {
-        return validate_format_10_generation(generation);
     }
     if generation
         .objects
@@ -1210,78 +854,6 @@ fn validate_immutable_body_key(object: &super::CloudMetadataObject) -> Result<St
     Ok(generation_id.to_owned())
 }
 
-fn validate_format_10_generation(generation: &CloudMetadataGeneration) -> Result<(), LeaseError> {
-    use crate::metadata::files::FORMAT;
-    use crate::metadata::local_authority::{
-        closure_path_parts, HEAD_PATH, MAX_CLOSURE_BYTES, MAX_HEAD_BYTES, MAX_OBJECTS,
-    };
-
-    if generation.objects.len() > MAX_OBJECTS + 3 {
-        return Err(LeaseError::Indeterminate(
-            "cloud FORMAT 10 metadata exceeds its object bound".into(),
-        ));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut total = 0_u64;
-    let mut selected_generation = None;
-    let mut publication_uuid: Option<String> = None;
-    let mut have_manifest_base = false;
-    let mut have_intent_base = false;
-    for object in &generation.objects {
-        let object_publication = validate_immutable_body_key(object)?;
-        if publication_uuid.get_or_insert_with(|| object_publication.clone()) != &object_publication
-        {
-            return Err(LeaseError::Indeterminate(
-                "cloud FORMAT 10 descriptor mixes immutable publication UUIDs".into(),
-            ));
-        }
-        let name = object.file_name.as_str();
-        if object.len == 0 || !seen.insert(name) {
-            return Err(LeaseError::Indeterminate(
-                "cloud FORMAT 10 descriptor contains an empty or duplicate object".into(),
-            ));
-        }
-        total = total.checked_add(object.len).ok_or_else(|| {
-            LeaseError::Indeterminate("cloud FORMAT 10 metadata length overflow".into())
-        })?;
-        match name {
-            FORMAT if object.len == b"midge-format-version=10\n".len() as u64 => continue,
-            HEAD_PATH if object.len <= MAX_HEAD_BYTES as u64 => continue,
-            crate::metadata::files::CLOUD_CUT_PROOF
-                if object.len <= crate::metadata::files::MAX_CLOUD_CUT_PROOF_BYTES as u64 =>
-            {
-                continue;
-            }
-            _ => {}
-        }
-        let (path_generation, body) = closure_path_parts(name)
-            .map_err(|error| LeaseError::Indeterminate(error.to_string()))?;
-        if *selected_generation.get_or_insert(path_generation) != path_generation {
-            return Err(LeaseError::Indeterminate(
-                "cloud FORMAT 10 descriptor mixes metadata generations".into(),
-            ));
-        }
-        have_manifest_base |= body == "manifest/base";
-        have_intent_base |= body == "intent/base";
-    }
-    if total > MAX_CLOSURE_BYTES
-        || !have_manifest_base
-        || !have_intent_base
-        || !seen.contains(FORMAT)
-    {
-        return Err(LeaseError::Indeterminate(
-            "cloud FORMAT 10 descriptor is incomplete or exceeds its read bound".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn legacy_metadata_migration_error() -> LeaseError {
-    LeaseError::Indeterminate(
-        "legacy cloud lease layout is unsupported; rebuild or re-import into FORMAT 9".to_string(),
-    )
-}
-
 fn missing_initialized_lease_error() -> LeaseError {
     LeaseError::Indeterminate(
         "cloud metadata authority was initialized but the lease document is missing; refusing to reset its committed pointer"
@@ -1291,7 +863,7 @@ fn missing_initialized_lease_error() -> LeaseError {
 
 fn missing_authority_sentinel_error() -> LeaseError {
     LeaseError::Indeterminate(
-        "V3 cloud lease is missing its permanent metadata authority sentinel".to_string(),
+        "cloud lease is missing its permanent metadata authority sentinel".to_string(),
     )
 }
 
@@ -1343,57 +915,6 @@ fn provider_read_authority_sentinel(
             "cloud metadata authority sentinel GET: {error}"
         ))),
     }
-}
-
-/// Read the read-only backup authority proof without acquiring or rewriting a lease.
-pub fn read_active_format_10_backup_generation(
-    cloud: &CloudStorage,
-    deadline: &cntryl_midge_core::common::OperationDeadline,
-) -> Result<CloudMetadataGeneration, LeaseError> {
-    read_active_format_10_backup_generation_for_owner(cloud, deadline, None)
-}
-
-pub fn read_active_format_10_backup_generation_for_owner(
-    cloud: &CloudStorage,
-    deadline: &cntryl_midge_core::common::OperationDeadline,
-    expected_owner: Option<(&str, u64)>,
-) -> Result<CloudMetadataGeneration, LeaseError> {
-    let remaining = |context: &str| {
-        deadline
-            .clamp_nonzero(cloud.callback_timeout())
-            .ok_or_else(|| LeaseError::Timeout(format!("{context} exceeded backup deadline")))
-    };
-    let document = provider_read_doc_with_timeout(cloud, remaining("lease read")?)?
-        .ok_or_else(|| LeaseError::Indeterminate("backup cloud lease is missing".into()))?;
-    if document.version != LeaseDocumentVersion::V5
-        || !matches!(
-            document.migration_gate.as_ref(),
-            Some(CloudFormatMigrationGate::Active { target_format: 10 })
-        )
-    {
-        return Err(LeaseError::Indeterminate(
-            "backup cloud lease does not carry the active FORMAT 10 gate".into(),
-        ));
-    }
-    if expected_owner.is_some_and(|(holder, epoch)| {
-        document.holder_id != holder || document.epoch != Some(epoch)
-    }) {
-        return Err(LeaseError::RenewalFailed(
-            "CloudSim backup lease is no longer owned by the capturing engine".into(),
-        ));
-    }
-    if provider_read_authority_sentinel(cloud, remaining("authority sentinel read")?)?
-        != AuthoritySentinelState::Active
-    {
-        return Err(LeaseError::Indeterminate(
-            "backup cloud metadata authority sentinel is not active".into(),
-        ));
-    }
-    metadata_pointer::offline_active_format10_generation(
-        cloud,
-        &document,
-        remaining("metadata pointer read")?,
-    )
 }
 
 fn parse_authority_sentinel(bytes: &[u8]) -> Result<AuthoritySentinelState, LeaseError> {

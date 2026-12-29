@@ -202,7 +202,7 @@ fn ordinary_bodies(count: u64, key: usize) -> BTreeMap<String, Vec<u8>> {
     BTreeMap::from([
         (
             files::FORMAT.to_string(),
-            cntryl_midge_durability::metadata::format::current_format_marker_bytes(),
+            cntryl_midge_durability::metadata::format::standalone_marker_bytes(),
         ),
         (
             files::MANIFEST_SNAPSHOT.to_string(),

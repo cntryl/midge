@@ -1,25 +1,24 @@
-//! Provider-backed leadership and format migration.
+//! Provider-backed leadership and epoch fencing.
 
 #[cfg(test)]
-use super::parse_lease_document;
+use super::{format_lease_document, parse_lease_document};
 use super::{
-    format_lease_document, mutation_precondition_headers, owns_document, provider_read_doc,
+    mutation_precondition_headers, owns_document, provider_read_doc,
     provider_read_doc_with_metadata, provider_read_doc_with_timeout,
-    provider_write_doc_with_timeout, spawn_ambiguous_renewal_reconciler, validate_migration_gate,
-    Arc, CloudFormatMigrationGate, CloudFormatMigrationPending, CloudMetadataGeneration,
-    CloudMetadataGenerationIdentity, CloudMetadataHead, Duration, Instant, LeaderAcquisition,
-    LeaderRecord, LeaderStore, LeaseDeadlines, LeaseDocument, LeaseDocumentVersion, LeaseError,
-    ObjectMetadata, ProviderLeaderStore, MAX_LEASE_DOCUMENT_BYTES, RENEWAL_WRITE_DEADLINE_MARGIN,
+    provider_write_doc_with_timeout, spawn_ambiguous_renewal_reconciler, Arc,
+    CloudMetadataGeneration, CloudMetadataHead, Duration, Instant, LeaderAcquisition, LeaderRecord,
+    LeaderStore, LeaseDeadlines, LeaseDocument, LeaseError, ObjectMetadata, ProviderLeaderStore,
+    RENEWAL_WRITE_DEADLINE_MARGIN,
 };
 use super::{release_expiry, rfc3339};
 
 impl ProviderLeaderStore {
-    pub(super) fn read_migration_lease(
+    pub(super) fn handoff_precondition(
         &self,
         holder_id: &str,
         epoch: u64,
         deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> Result<(LeaseDocument, ObjectMetadata), LeaseError> {
+    ) -> Result<ObjectMetadata, LeaseError> {
         let remaining = deadline
             .remaining()
             .min(self.validity.remaining(epoch)?)
@@ -28,226 +27,16 @@ impl ProviderLeaderStore {
             .ok_or_else(|| LeaseError::RenewalFailed("cloud lease document disappeared".into()))?;
         if !owns_document(&document, holder_id, &self.owner_token, epoch) {
             return Err(LeaseError::RenewalFailed(
-                "cloud lease owner changed during FORMAT migration".into(),
+                "cloud lease owner changed before handoff".into(),
             ));
         }
         if document.is_expired_with_tolerance(self.clock_skew_tolerance(), self.clock.now())? {
             return Err(LeaseError::RenewalFailed(
-                "cloud lease expired during FORMAT migration".into(),
+                "cloud lease expired before handoff".into(),
             ));
         }
         self.validity.remaining(epoch)?;
-        Ok((document, metadata))
-    }
-
-    fn write_migration_gate(
-        &self,
-        expected: &LeaseDocument,
-        metadata: &ObjectMetadata,
-        replacement: &LeaseDocument,
-        holder_id: &str,
-        epoch: u64,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> Result<(), LeaseError> {
-        let encoded = format_lease_document(replacement);
-        if encoded.len() > MAX_LEASE_DOCUMENT_BYTES {
-            return Err(LeaseError::Indeterminate(
-                "cloud FORMAT migration gate exceeds the 4096-byte lease limit".into(),
-            ));
-        }
-        let headers = mutation_precondition_headers(metadata).ok_or_else(|| {
-            LeaseError::Indeterminate(
-                "cloud lease migration transition has no conditional token".into(),
-            )
-        })?;
-        self.invalidate_migration_gate();
-        let write_timeout = deadline
-            .remaining()
-            .min(self.validity.remaining(epoch)?)
-            .min(self.cloud.callback_timeout());
-        if write_timeout.is_zero() {
-            return Err(LeaseError::Timeout(
-                "cloud lease migration transition has no remaining budget".into(),
-            ));
-        }
-        let write_result =
-            provider_write_doc_with_timeout(&self.cloud, replacement, headers, write_timeout);
-        if matches!(&write_result, Err(LeaseError::AcquisitionFailed(_))) {
-            return write_result;
-        }
-        let readback_timeout = deadline
-            .remaining()
-            .min(self.validity.remaining(epoch).unwrap_or(Duration::ZERO))
-            .min(self.cloud.callback_timeout());
-        let readback = provider_read_doc_with_timeout(&self.cloud, readback_timeout);
-        if let Ok(Some(actual)) = &readback {
-            let gate_matches = actual.version == replacement.version
-                && actual.migration_gate == replacement.migration_gate;
-            if gate_matches
-                && owns_document(actual, holder_id, &self.owner_token, epoch)
-                && actual.committed_metadata == replacement.committed_metadata
-            {
-                self.validity.remaining(epoch)?;
-                self.cache_migration_gate(holder_id, epoch, replacement.migration_gate.clone());
-                return Ok(());
-            }
-        }
-        match write_result {
-            Ok(()) => Err(LeaseError::Indeterminate(
-                "cloud lease migration transition changed before exact owner/gate readback".into(),
-            )),
-            Err(write_error) => Err(LeaseError::Indeterminate(format!(
-                "cloud lease migration transition outcome is unknown (expected prior {:?}, current owner {:?}): {write_error}; readback: {}",
-                expected.epoch,
-                readback.as_ref().ok().and_then(|value| value.as_ref()).and_then(|doc| doc.epoch),
-                readback.err().map_or_else(|| "state did not match".into(), |error| error.to_string())
-            ))),
-        }
-    }
-
-    fn read_format_migration_gate_inner(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> Result<Option<CloudFormatMigrationGate>, LeaseError> {
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
-        let (document, _) = self.read_migration_lease(holder_id, epoch, &deadline)?;
-        match document.version {
-            LeaseDocumentVersion::V4 if document.migration_gate.is_none() => {
-                self.cache_migration_gate(holder_id, epoch, None);
-                Ok(None)
-            }
-            LeaseDocumentVersion::V5 => {
-                self.cache_migration_gate(holder_id, epoch, document.migration_gate.clone());
-                Ok(document.migration_gate)
-            }
-            _ => Err(LeaseError::Indeterminate(
-                "cloud lease protocol does not support FORMAT migration gates".into(),
-            )),
-        }
-    }
-
-    fn install_format_10_pending_inner(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        pending: CloudFormatMigrationPending,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        validate_migration_gate(&CloudFormatMigrationGate::Pending(pending.clone()))?;
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
-        let (current, metadata) = self.read_migration_lease(holder_id, epoch, &deadline)?;
-        if current.version != LeaseDocumentVersion::V4
-            || current.committed_metadata.is_some()
-            || current.migration_gate.is_some()
-        {
-            return Err(LeaseError::RenewalFailed(
-                "pending FORMAT migration can only be installed over an ungated v4 lease".into(),
-            ));
-        }
-        let selected = self.migration_selected_generation(holder_id, epoch, &deadline)?;
-        let expected_source = selected
-            .as_ref()
-            .map(CloudMetadataGenerationIdentity::from_generation)
-            .ok_or_else(|| {
-                LeaseError::Indeterminate(
-                    "pending FORMAT migration requires a selected v9 predecessor".into(),
-                )
-            })?;
-        if expected_source != pending.source {
-            return Err(LeaseError::AcquisitionFailed(
-                "selected cloud metadata is not the exact FORMAT migration predecessor".into(),
-            ));
-        }
-        let replacement = LeaseDocument {
-            version: LeaseDocumentVersion::V5,
-            migration_gate: Some(CloudFormatMigrationGate::Pending(pending)),
-            ..current.clone()
-        };
-        self.write_migration_gate(
-            &current,
-            &metadata,
-            &replacement,
-            holder_id,
-            epoch,
-            &deadline,
-        )?;
-        let selected_after = match self.migration_selected_generation(holder_id, epoch, &deadline) {
-            Ok(selected) => selected,
-            Err(error) => {
-                self.invalidate_migration_gate();
-                return Err(error);
-            }
-        };
-        if selected_after.as_ref() != selected.as_ref() {
-            self.invalidate_migration_gate();
-            return Err(LeaseError::Indeterminate(
-                "cloud pointer changed while installing the pending FORMAT migration gate".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn activate_format_10_gate_inner(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        migration_id: &str,
-        candidate: &CloudMetadataGeneration,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
-        let (current, metadata) = self.read_migration_lease(holder_id, epoch, &deadline)?;
-        let Some(CloudFormatMigrationGate::Pending(pending)) = current.migration_gate.as_ref()
-        else {
-            return Err(LeaseError::RenewalFailed(
-                "FORMAT 10 gate finalization requires a pending lease state".into(),
-            ));
-        };
-        if current.version != LeaseDocumentVersion::V5 || pending.migration_id != migration_id {
-            return Err(LeaseError::RenewalFailed(
-                "pending FORMAT migration identity changed before finalization".into(),
-            ));
-        }
-        let candidate_identity = CloudMetadataGenerationIdentity::from_generation(candidate);
-        if candidate_identity != pending.candidate.generation {
-            return Err(LeaseError::AcquisitionFailed(
-                "candidate descriptor differs from the exact pending FORMAT migration".into(),
-            ));
-        }
-        let selected = self.migration_selected_generation(holder_id, epoch, &deadline)?;
-        if selected.as_ref() != Some(candidate) {
-            return Err(LeaseError::AcquisitionFailed(
-                "cloud pointer does not select the exact pending FORMAT 10 candidate".into(),
-            ));
-        }
-        let replacement = LeaseDocument {
-            migration_gate: Some(CloudFormatMigrationGate::Active { target_format: 10 }),
-            ..current.clone()
-        };
-        self.write_migration_gate(
-            &current,
-            &metadata,
-            &replacement,
-            holder_id,
-            epoch,
-            &deadline,
-        )?;
-        let selected_after = match self.migration_selected_generation(holder_id, epoch, &deadline) {
-            Ok(selected) => selected,
-            Err(error) => {
-                self.invalidate_migration_gate();
-                return Err(error);
-            }
-        };
-        if selected_after.as_ref() != Some(candidate) {
-            self.invalidate_migration_gate();
-            return Err(LeaseError::Indeterminate(
-                "cloud pointer changed while finalizing the FORMAT 10 gate".into(),
-            ));
-        }
-        Ok(())
+        Ok(metadata)
     }
 }
 
@@ -285,7 +74,7 @@ impl LeaderStore for ProviderLeaderStore {
     ) -> Result<Option<LeaderRecord>, LeaseError> {
         Ok(
             provider_read_doc_with_timeout(&self.cloud, timeout)?.map(|document| LeaderRecord {
-                epoch: document.epoch.unwrap_or(0),
+                epoch: document.epoch,
                 holder_id: document.holder_id,
                 acquired_at: document.acquired_at,
             }),
@@ -295,41 +84,11 @@ impl LeaderStore for ProviderLeaderStore {
     fn read_current(&self) -> Result<Option<LeaderRecord>, LeaseError> {
         Ok(
             provider_read_doc(&self.cloud)?.map(|document| LeaderRecord {
-                epoch: document.epoch.unwrap_or(0),
+                epoch: document.epoch,
                 holder_id: document.holder_id,
                 acquired_at: document.acquired_at,
             }),
         )
-    }
-
-    fn read_format_migration_gate(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        timeout: Duration,
-    ) -> Result<Option<CloudFormatMigrationGate>, LeaseError> {
-        self.read_format_migration_gate_inner(holder_id, epoch, timeout)
-    }
-
-    fn install_format_10_pending(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        pending: CloudFormatMigrationPending,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        self.install_format_10_pending_inner(holder_id, epoch, pending, timeout)
-    }
-
-    fn activate_format_10_gate(
-        &self,
-        holder_id: &str,
-        epoch: u64,
-        migration_id: &str,
-        candidate: &CloudMetadataGeneration,
-        timeout: Duration,
-    ) -> Result<(), LeaseError> {
-        self.activate_format_10_gate_inner(holder_id, epoch, migration_id, candidate, timeout)
     }
 
     fn read_committed_metadata(&self, timeout: Duration) -> Result<CloudMetadataHead, LeaseError> {
@@ -381,8 +140,7 @@ impl LeaderStore for ProviderLeaderStore {
         let read_timeout = timeout.min(self.validity.remaining(expected_epoch)?);
         match provider_read_doc_with_timeout(&self.cloud, read_timeout)? {
             Some(document)
-                if matches!(document.version, LeaseDocumentVersion::V4 | LeaseDocumentVersion::V5)
-                    && owns_document(
+                if owns_document(
                         &document,
                         expected_holder_id,
                         &self.owner_token,
@@ -394,17 +152,12 @@ impl LeaderStore for ProviderLeaderStore {
                         "cloud lease expired before epoch validation".to_string(),
                     ));
                 }
-                self.cache_migration_gate(
-                    expected_holder_id,
-                    expected_epoch,
-                    document.migration_gate.clone(),
-                );
                 self.validity.remaining(expected_epoch).map(|_| ())
             }
             Some(document) => Err(LeaseError::RenewalFailed(format!(
                 "epoch/holder mismatch: expected holder={expected_holder_id} epoch={expected_epoch}, found holder={} epoch={}",
                 document.holder_id,
-                document.epoch.unwrap_or(0)
+                document.epoch
             ))),
             None => Err(LeaseError::RenewalFailed(
                 "leader record missing".to_string(),
@@ -476,11 +229,7 @@ impl LeaderStore for ProviderLeaderStore {
                 .ok_or_else(|| {
                     LeaseError::RenewalFailed("cloud lease document disappeared".to_string())
                 })?;
-            if !matches!(
-                existing.version,
-                LeaseDocumentVersion::V4 | LeaseDocumentVersion::V5
-            ) || !owns_document(&existing, holder_id, &self.owner_token, expected_epoch)
-            {
+            if !owns_document(&existing, holder_id, &self.owner_token, expected_epoch) {
                 return Err(LeaseError::RenewalFailed(format!(
                     "cloud lease ownership changed (holder: {}, epoch: {:?})",
                     existing.holder_id, existing.epoch
@@ -523,8 +272,6 @@ impl LeaderStore for ProviderLeaderStore {
             }
             match provider_write_doc_with_timeout(&self.cloud, &document, headers, write_timeout) {
                 Ok(()) => {
-                    // Renewal preserves the gate. An older renewal response
-                    // cannot overwrite a concurrently confirmed transition.
                     if let Err(error) = self.validity.advance(expected_epoch, valid_until) {
                         let _ = self.release_leadership(holder_id, expected_epoch);
                         return Err(error);
@@ -585,13 +332,6 @@ impl LeaderStore for ProviderLeaderStore {
             else {
                 return Ok(());
             };
-            if !matches!(
-                current.version,
-                LeaseDocumentVersion::V4 | LeaseDocumentVersion::V5
-            ) {
-                tracing::warn!(%holder_id, "skipping cloud lease release after legacy document replacement");
-                return Ok(());
-            }
             if !owns_document(&current, holder_id, &self.owner_token, expected_epoch) {
                 tracing::warn!(%holder_id, expected_epoch, "skipping stale cloud lease release");
                 return Ok(());
@@ -614,10 +354,7 @@ impl LeaderStore for ProviderLeaderStore {
                 ));
             }
             match provider_write_doc_with_timeout(&self.cloud, &released, headers, remaining) {
-                Ok(()) => {
-                    self.invalidate_migration_gate();
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(LeaseError::AcquisitionFailed(_)) => {
                     // This PUT was definitely rejected. Re-read the current
                     // epoch and preserve its committed pointer.

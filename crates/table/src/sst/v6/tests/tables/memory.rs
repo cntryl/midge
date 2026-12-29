@@ -132,6 +132,43 @@ fn should_cache_child_directories_again_when_read_pressure_subsides() {
 }
 
 #[test]
+fn should_keep_warm_multilevel_probes_resident_when_only_leaf_scratch_fits() {
+    // Arrange
+    let object = multilevel_table();
+    let requests = object.requests.clone();
+    let pool = ResourceBudget::new(48 * 1024 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+    assert!(reader.point_index_depth().unwrap() >= 2);
+    let miss = wide_key(3);
+    let hit = wide_key(4);
+    assert_eq!(reader.get(&miss, u64::MAX, 0).unwrap(), KeyState::Absent);
+    assert_eq!(reader.read_counts().1, 0, "expected a Bloom rejection");
+    let expected = reader.get(&hit, u64::MAX, 0).unwrap();
+    assert!(matches!(expected, KeyState::Value(_, 3, ..)));
+    let validations = reader.directory_validations();
+    let reads = reader.read_counts();
+    let before = requests.load(Ordering::Relaxed);
+    // Leave room for one compressed leaf's fences and a decoded data key.
+    let scratch = directory::PARTITION + hit.len();
+    let held = pool
+        .reserve(pool.limit() - pool.used() - scratch, "concurrent scan")
+        .unwrap();
+
+    // Act
+    let absent = reader.get(&miss, u64::MAX, 0);
+    let found = reader.get(&hit, u64::MAX, 0);
+
+    // Assert
+    assert_eq!(absent.unwrap(), KeyState::Absent);
+    assert_eq!(found.unwrap(), expected);
+    assert_eq!(reader.directory_validations(), validations);
+    assert_eq!(reader.read_counts(), reads);
+    assert_eq!(requests.load(Ordering::Relaxed), before);
+    drop((held, expected, reader));
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_reuse_validated_child_directories_for_warm_multilevel_point_reads() {
     // Arrange
     let object = multilevel_table();
