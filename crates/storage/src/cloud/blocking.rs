@@ -430,17 +430,10 @@ impl<'a> BlockingCloud<'a> {
     ///
     /// # Errors
     /// Refuses unsupported generations, stale proofs and provider failures.
-    pub fn delete_generation(&self, key: &str, metadata: ObjectMetadata) -> MidgeResult<()> {
-        if !metadata.supports_generation_delete() {
-            return Err(MidgeError::InvalidArgument(
-                "no exact generation delete".into(),
-            ));
-        }
-        self.delete_matching(key, metadata)
-    }
-
-    /// Delete the object only while it still has this `ETag`. Use it only for
-    /// a key whose content can never recur, such as one with a random attempt.
+    /// Delete the object only while it still has this identity. GCS compares
+    /// the generation. S3 and Azure compare the `ETag`, which can recur for
+    /// identical bytes. Use it only for a key that nothing can select again,
+    /// such as one with a random or never reused ID.
     ///
     /// # Errors
     /// Reports a changed object and provider failures.

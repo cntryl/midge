@@ -262,6 +262,8 @@ struct Generations {
     live: BTreeMap<String, u64>,
     #[serde(default)]
     suspended: bool,
+    #[serde(default)]
+    by_etag: bool,
 }
 
 #[derive(Default)]
@@ -279,9 +281,12 @@ impl Objects {
         ObjectMetadata {
             size: bytes.len() as u64,
             etag: etag(bytes),
-            generation: self
-                .generation(key)
-                .map(|n| crate::ObjectGeneration::Gcs(n.to_string())),
+            generation: self.generation(key).map(|n| match &self.generations {
+                Some(generations) if generations.by_etag => {
+                    crate::ObjectGeneration::S3(n.to_string())
+                }
+                _ => crate::ObjectGeneration::Gcs(n.to_string()),
+            }),
         }
     }
 
@@ -688,6 +693,17 @@ impl SimulatedObjectStore {
     pub fn versioned(schedule: Schedule) -> Self {
         let store = Self::new(schedule);
         store.lock().objects.generations = Some(Generations::default());
+        store
+    }
+
+    /// Object versions as in S3: a read reports the version, but a
+    /// conditional request can only name the `ETag`.
+    #[must_use]
+    pub fn versioned_by_etag(schedule: Schedule) -> Self {
+        let store = Self::versioned(schedule);
+        if let Some(generations) = &mut store.lock().objects.generations {
+            generations.by_etag = true;
+        }
         store
     }
 

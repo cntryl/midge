@@ -49,5 +49,7 @@ pub(in crate::selection::remote) fn verify_and_delete(
             "midge::cloud::before_metadata_retention_delete"
         );
     }
-    io.delete_generation(key, metadata.clone())
+    // Every retired key holds a random ID, a digest of a unique root or a WAL
+    // segment ID that is never reused, so no later root can select it again.
+    io.delete_matching(key, metadata.clone())
 }

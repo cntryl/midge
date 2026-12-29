@@ -306,7 +306,7 @@ impl VerifiedTable {
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_compaction_orphan_delete");
         // Failure leaves an unreachable object. Never retry unconditionally.
         let _ =
-            BlockingCloud::new(cloud, deadline).delete_generation(&self.id.remote_key(), expected);
+            BlockingCloud::new(cloud, deadline).delete_matching(&self.id.remote_key(), expected);
     }
 
     /// Extra retained storage for the remote handle and its private copy of

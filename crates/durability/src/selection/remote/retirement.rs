@@ -166,9 +166,8 @@ impl Retirement {
         metadata: ObjectMetadata,
         digest: Fingerprint,
     ) -> MidgeResult<Option<Candidate>> {
-        // Avoid holding proof memory and reading an entire retired object
-        // from a provider that cannot enforce the generation on delete.
-        if !metadata.supports_generation_delete() {
+        // Without a version, the object cannot be told from a replacement.
+        if metadata.generation.is_none() {
             return Ok(None);
         }
         // Include growth in the staging vector and the eventual idle queue.
