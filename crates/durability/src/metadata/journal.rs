@@ -311,11 +311,11 @@ pub(crate) use recovery::{
     replay_identified_edits_after_with_fs_unlocked_within,
     salvage_edits_after_with_fs_unlocked_within,
 };
+pub use replay::replay_identified_edits_from_bytes;
 #[cfg(any(test, feature = "internal-testing"))]
 use replay::replay_journal_with_state;
 #[cfg(test)]
 use replay::{open_journal_for_replay, read_journal_record, JournalRecordStatus};
-pub use replay::replay_identified_edits_from_bytes;
 
 /// Append `edit` through a `RealFs` rooted at `db_path`.
 #[cfg(any(test, feature = "internal-testing"))]

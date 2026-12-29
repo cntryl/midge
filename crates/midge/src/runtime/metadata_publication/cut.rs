@@ -841,7 +841,9 @@ fn copy_control_files(
             .map_err(FsError::into_midge)?;
         bodies.insert((*name).into(), bytes.to_vec());
     }
-    if !bodies.get(files::FORMAT).is_some_and(|bytes| cntryl_midge_durability::metadata::format::is_standalone_marker(bytes))
+    if !bodies
+        .get(files::FORMAT)
+        .is_some_and(|bytes| cntryl_midge_durability::metadata::format::is_standalone_marker(bytes))
     {
         return Err(MidgeError::Corruption(
             "metadata cut lacks current FORMAT".into(),

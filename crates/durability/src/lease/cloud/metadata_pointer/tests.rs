@@ -1,7 +1,6 @@
 use super::*;
 use crate::lease::cloud::{
     provider_activate_authority_sentinel, provider_create_authority_sentinel, provider_write_doc,
-    BACKUP_EXPIRED_TIMESTAMP,
 };
 use crate::lease::{LeaderStore, LeaseClock, LeaseValidity};
 use cntryl_midge_core::common::time::calendar::rfc3339;
@@ -155,7 +154,7 @@ fn should_resume_initialization_when_crash_precedes_pointer_claim_or_activation(
         ));
         provider_create_authority_sentinel(&cloud, Duration::from_secs(5)).unwrap();
         let mut crashed = document(7);
-        crashed.expires_at = BACKUP_EXPIRED_TIMESTAMP.into();
+        crashed.expires_at = "1970-01-01T00:00:00Z".into();
         provider_write_doc(&cloud, &crashed, vec![("If-None-Match".into(), "*".into())]).unwrap();
         if pointer_was_claimed {
             store(Arc::clone(&cloud), 7)

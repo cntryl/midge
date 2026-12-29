@@ -378,8 +378,7 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
             )));
         }
     }
-    if !cntryl_midge_durability::metadata::format::is_standalone_marker(&bodies[files::FORMAT])
-    {
+    if !cntryl_midge_durability::metadata::format::is_standalone_marker(&bodies[files::FORMAT]) {
         return Err(MidgeError::CompatibilityError(
             "committed cloud FORMAT differs from the current format".into(),
         ));
@@ -451,7 +450,9 @@ pub(super) fn capture_local_metadata(
             Err(error) => return Err(error.into_midge()),
         }
     }
-    if !local.get(files::FORMAT).is_some_and(|bytes| cntryl_midge_durability::metadata::format::is_standalone_marker(bytes))
+    if !local
+        .get(files::FORMAT)
+        .is_some_and(|bytes| cntryl_midge_durability::metadata::format::is_standalone_marker(bytes))
     {
         return Err(MidgeError::Corruption(
             "cannot commit cloud metadata without current FORMAT".into(),

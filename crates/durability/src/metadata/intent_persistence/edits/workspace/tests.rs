@@ -1,7 +1,4 @@
-use super::{
-    decoded_workspace_bound, IntentLogEntry, MidgeError,
-    OperationDeadline,
-};
+use super::{decoded_workspace_bound, IntentLogEntry, MidgeError, OperationDeadline};
 use crate::metadata::codec;
 use crate::metadata::intent_persistence::edits::{frame_checksum, IntentEdit};
 use cntryl_midge_core::common::MidgeResult;

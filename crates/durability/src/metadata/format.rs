@@ -2,9 +2,9 @@
 //! Standalone actor fixtures use a marker no engine accepts.
 
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use cntryl_midge_core::io::{Fs, FsError, FsPath};
 #[cfg(any(test, feature = "internal-testing"))]
 use cntryl_midge_core::io::staging;
+use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use std::path::Path;
 #[cfg(any(test, feature = "internal-testing"))]
 use std::sync::Arc;
@@ -27,13 +27,15 @@ pub fn validate_format_marker(fs: &dyn Fs, db_path: &Path) -> MidgeResult<u32> {
     let path = db_path.join(FORMAT_FILE);
     let bytes = read_format_marker(fs).map_err(|error| match error {
         FsError::NotFound(message) => MidgeError::CompatibilityError(format!(
-            "failed to read FORMAT marker at '{}': {message}", path.display()
+            "failed to read FORMAT marker at '{}': {message}",
+            path.display()
         )),
         error => error.into_midge(),
     })?;
     if bytes.as_ref() != b"midge-format-version=11\n" {
         return Err(MidgeError::CompatibilityError(format!(
-            "invalid FORMAT marker at '{}': expected FORMAT 11", path.display()
+            "invalid FORMAT marker at '{}': expected FORMAT 11",
+            path.display()
         )));
     }
     Ok(CURRENT_FORMAT_VERSION)
@@ -63,14 +65,19 @@ pub fn is_standalone_marker(bytes: &[u8]) -> bool {
 /// before bootstrap must stop writing if the directory has since been claimed.
 #[cfg(any(test, feature = "internal-testing"))]
 pub(super) fn require_standalone(fs: &dyn Fs) -> MidgeResult<()> {
-    for name in crate::selection::RESERVED_NAMES.into_iter().chain(["metadata/HEAD", "metadata/HEAD.tmp"]) {
+    for name in crate::selection::RESERVED_NAMES
+        .into_iter()
+        .chain(["metadata/HEAD", "metadata/HEAD.tmp"])
+    {
         if fs.exists(&FsPath::new(name)).map_err(FsError::into_midge)? {
             return Err(MidgeError::CompatibilityError(format!(
                 "standalone metadata cannot access database state {name}"
             )));
         }
     }
-    if fs.exists(&FsPath::new(FORMAT_FILE)).map_err(FsError::into_midge)?
+    if fs
+        .exists(&FsPath::new(FORMAT_FILE))
+        .map_err(FsError::into_midge)?
         && !is_standalone_marker(&read_format_marker(fs).map_err(FsError::into_midge)?)
     {
         return Err(MidgeError::CompatibilityError(
@@ -94,12 +101,16 @@ pub(super) fn require_standalone(_: &dyn Fs) -> MidgeResult<()> {
 #[cfg(any(test, feature = "internal-testing"))]
 pub fn ensure_or_create_format_marker(fs: &Arc<dyn Fs>, db_path: &Path) -> MidgeResult<()> {
     require_standalone(fs.as_ref())?;
-    if fs.exists(&FsPath::new(FORMAT_FILE)).map_err(FsError::into_midge)? {
+    if fs
+        .exists(&FsPath::new(FORMAT_FILE))
+        .map_err(FsError::into_midge)?
+    {
         return Ok(());
     }
     if has_persisted_state_without_format_marker(fs.as_ref())? {
         return Err(MidgeError::CompatibilityError(format!(
-            "database at '{}' contains persisted state but no FORMAT marker", db_path.display()
+            "database at '{}' contains persisted state but no FORMAT marker",
+            db_path.display()
         )));
     }
     staging::stage_bytes_with_hook(
@@ -190,9 +201,13 @@ mod tests {
         for version in [9, 10] {
             // Arrange
             let files = [
-                ("FORMAT".to_string(), format!("midge-format-version={version}\n").into_bytes()),
+                (
+                    "FORMAT".to_string(),
+                    format!("midge-format-version={version}\n").into_bytes(),
+                ),
                 ("metadata/HEAD".to_string(), b"obsolete".to_vec()),
-            ].into();
+            ]
+            .into();
             let device = cntryl_midge_core::simulation::crash_fs::CrashDevice::with_files(&files);
             let fs: Arc<dyn Fs> = Arc::new(device.fs());
 
@@ -229,7 +244,10 @@ mod tests {
             // Assert
             assert!(append.is_err() && direct.is_err() && intent.is_err());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-            assert_eq!(std::fs::read_to_string(dir.path().join("FORMAT")).unwrap(), marker);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("FORMAT")).unwrap(),
+                marker
+            );
         }
     }
 
@@ -248,8 +266,7 @@ mod tests {
             Err(MidgeError::CompatibilityError(_))
         ));
         assert_eq!(
-            std::fs::read(temp_dir.path().join(FORMAT_FILE))
-                .expect("read published format marker"),
+            std::fs::read(temp_dir.path().join(FORMAT_FILE)).expect("read published format marker"),
             STANDALONE_MARKER
         );
         assert!(!temp_dir.path().join(FORMAT_FILE_TEMP).exists());
