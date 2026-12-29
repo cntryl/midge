@@ -94,6 +94,15 @@ impl RuntimeState {
             .local()
     }
 
+    /// The installed view of one family and the catalog it was opened from.
+    fn installed_local_view(&self, family: u32) -> Option<(&SstReadView, &Catalog)> {
+        let views = self.manifest.selected_views.as_ref()?;
+        let Selection::Local(selection) = &views.selection else {
+            return None;
+        };
+        Some((views.families.get(&family)?, selection.catalog()))
+    }
+
     /// A DDL transaction stages its next family set without touching the
     /// visible memtables. Only the one expected family may appear or disappear.
     fn check_view_families(
@@ -197,6 +206,7 @@ impl RuntimeState {
                     0,
                     budget,
                     state.memory.as_ref(),
+                    state.installed_local_view(family),
                 )?;
                 selection.protect_view(&view.pinned_sst_names())?;
                 Ok(view)

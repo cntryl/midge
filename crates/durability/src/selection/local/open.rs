@@ -17,12 +17,20 @@ fn identity() -> Identity {
 
 /// The lease and journal share the same filesystem, holder and epoch.
 /// The engine renews the lease and holds the guard until its workers drain.
-pub struct LeasedJournal<R = RecoveredWal> {
+pub struct LeasedJournal {
     pub owner: Identity,
     pub journal: Journal,
-    pub recovered: R,
+    pub recovered: RecoveredWal,
     pub lease: Arc<FileSystemLease>,
     pub guard: LeaseGuard,
+}
+
+/// A journal opened while `keeper` renewed and guarded its lease.
+pub struct OpenedWriter<L> {
+    pub owner: Identity,
+    pub journal: Journal,
+    pub recovered: LocalReplay,
+    pub keeper: L,
 }
 
 pub struct LeaseOptions {
@@ -43,13 +51,16 @@ pub fn open_leased(
     options: LeaseOptions,
     scope: Option<&DeadlineScope>,
 ) -> MidgeResult<LeasedJournal> {
-    let opened = open_writer(fs, memory, options, scope, None, None, |_| Ok(()))?;
+    let opened = open_writer(fs, memory, options, scope, None, None, |lease, guard| {
+        Ok((lease, guard))
+    })?;
+    let (lease, guard) = opened.keeper;
     Ok(LeasedJournal {
         owner: opened.owner,
         journal: opened.journal,
         recovered: opened.recovered.into_resident()?,
-        lease: opened.lease,
-        guard: opened.guard,
+        lease,
+        guard,
     })
 }
 
@@ -74,18 +85,20 @@ impl Deployment<'_> {
 }
 
 /// Acquire the journal and check a planned transfer before advancing ROOT.
+/// `keep` must renew the lease from its first moment: activation reads the
+/// selected history again, which can outlast one grant.
 ///
 /// # Errors
 /// Refuses a mismatched assignment or changes to the admitted history.
-pub fn open_writer(
+pub fn open_writer<L>(
     fs: Arc<dyn Fs>,
     memory: &ResourceBudget,
     options: LeaseOptions,
     scope: Option<&DeadlineScope>,
     deployment: Option<Deployment<'_>>,
     limits: Option<StreamingReplayLimits>,
-    acquired: impl FnOnce(u64) -> MidgeResult<()>,
-) -> MidgeResult<LeasedJournal<LocalReplay>> {
+    keep: impl FnOnce(Arc<FileSystemLease>, LeaseGuard) -> MidgeResult<L>,
+) -> MidgeResult<OpenedWriter<L>> {
     if let Some(scope) = scope {
         scope.check("local selection admission")?;
     }
@@ -112,7 +125,7 @@ pub fn open_writer(
         .clone()
         .acquire_checked(admitted.floor(), scope, || admitted.recheck(fs.as_ref()))?;
     let epoch = lease.epoch();
-    acquired(epoch)?;
+    let keeper = keep(lease.clone(), guard)?;
     admitted.recheck(fs.as_ref())?;
     if let Some(scope) = scope {
         scope.check("local journal activation")?;
@@ -120,12 +133,11 @@ pub fn open_writer(
     let (journal, recovered) =
         admitted.activate(fs, lease.store(), owner, epoch, memory, limits)?;
     lease.lease_validity().remaining(epoch)?;
-    Ok(LeasedJournal {
+    Ok(OpenedWriter {
         owner,
         journal,
         recovered,
-        lease,
-        guard,
+        keeper,
     })
 }
 

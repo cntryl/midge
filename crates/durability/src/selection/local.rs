@@ -33,7 +33,7 @@ pub use journal::{
 pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCache};
 #[cfg(any(test, feature = "internal-testing"))]
 pub use open::open;
-pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal};
+pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal, OpenedWriter};
 pub use tables::TableFactory;
 
 const FORMAT: &str = "FORMAT";

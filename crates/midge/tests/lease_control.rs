@@ -236,13 +236,11 @@ fn should_refuse_crashed_holder_lease_when_lease_clock_stops_short_of_expiry() {
 
     // Assert
     for (mode, takeover) in takeovers {
-        match (mode, takeover.restarted) {
-            (Mode::Local, Err(MidgeError::LeaseHeld(_))) => {}
-            (Mode::SimulatedCloud | Mode::ProviderCloud, Err(MidgeError::Busy(message))) => {
-                assert_eq!(message, "control lease is still live");
-            }
-            (_, result) => panic!("{mode:?}: {result:?}"),
-        }
+        assert!(
+            matches!(takeover.restarted, Err(MidgeError::LeaseHeld(_))),
+            "{mode:?}: {:?}",
+            takeover.restarted.as_ref().map(|(epoch, _)| epoch)
+        );
     }
 }
 
@@ -506,4 +504,58 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
         get(&reopened, b"post-recovery").as_deref(),
         Some(b"v".as_slice())
     );
+}
+
+/// Startup holds the lease this long after acquiring it, as it does while it
+/// reads a large history again. A second writer tries to open meanwhile.
+#[derive(Debug)]
+struct SlowActivation {
+    path: std::path::PathBuf,
+    contender: std::sync::Mutex<Option<MidgeError>>,
+}
+
+impl StartupObserver for SlowActivation {
+    fn observe(&self, event: StartupEvent) {
+        if matches!(event, StartupEvent::LeaseAcquired { .. }) {
+            std::thread::sleep(SHORT_TTL * 3);
+            let contender = OpenOptions::local(&self.path)
+                .build()
+                .and_then(Engine::open);
+            *self.contender.lock().unwrap() = contender.err();
+        }
+    }
+}
+
+const SHORT_TTL: Duration = Duration::from_secs(1);
+
+#[test]
+fn should_open_when_local_verification_outlasts_the_lease_ttl() {
+    // Arrange
+    let directory = tempfile::tempdir().expect("database directory");
+    let mut seeded = Engine::open(OpenOptions::local(directory.path()).build().unwrap())
+        .expect("seed the database");
+    put(&seeded, b"k", WriteOptions::sync()).expect("put");
+    seeded.shutdown(Duration::from_secs(5)).expect("shutdown");
+    let slow = std::sync::Arc::new(SlowActivation {
+        path: directory.path().to_path_buf(),
+        contender: std::sync::Mutex::default(),
+    });
+    let options = OpenOptions::local(directory.path())
+        .lease_ttl(SHORT_TTL)
+        .startup_observer_for_testing(slow.clone())
+        .build()
+        .unwrap();
+
+    // Act
+    let opened = Engine::open(options);
+
+    // Assert
+    let mut engine = opened.expect("the lease must be renewed during startup");
+    put(&engine, b"later", WriteOptions::sync()).expect("the writer still owns its lease");
+    let contender = slow.contender.lock().unwrap().take();
+    assert!(
+        matches!(contender, Some(MidgeError::LeaseHeld(_))),
+        "{contender:?}"
+    );
+    engine.shutdown(Duration::from_secs(5)).expect("shutdown");
 }

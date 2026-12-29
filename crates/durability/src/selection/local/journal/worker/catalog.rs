@@ -10,7 +10,6 @@ use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES};
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
-use cntryl_midge_table::sst::v6::TAIL_BYTES;
 
 mod publication;
 use super::super::retirement::Views;
@@ -62,7 +61,7 @@ impl LocalSelection {
         let payload = usize::try_from(selected.manifest.length + selected.intents.length)
             .map_err(|_| invalid("catalog extent"))?;
         // Reserve the decoded maps and both owned copies of the immutable
-        // root. Release temporary metadata and fingerprint buffers on return.
+        // root. Release the temporary root buffer on return.
         let retained = journal
             .catalog
             .edit_slots()
@@ -71,13 +70,11 @@ impl LocalSelection {
         let charge = journal
             .edit_memory
             .reserve(retained, "selected local catalog")?;
-        let scratch = payload.max(MAX_ROOT_BYTES).max(TAIL_BYTES);
         let _buffers = journal
             .edit_memory
-            .reserve(scratch, "local catalog verification")?;
+            .reserve(MAX_ROOT_BYTES, "local root verification")?;
         let fs = journal.selector.fs.clone();
-        let catalog = Catalog::read(fs.as_ref(), selected)?;
-        catalog.validate_root(selected)?;
+        let catalog = journal.catalog.at(selected)?;
         check_selection(journal, deadline)?;
         Ok(Self {
             views,
@@ -90,7 +87,6 @@ impl LocalSelection {
 }
 
 /// Check the predecessor under the same epoch guard as local publication.
-/// Hashing selected files happens outside this critical section.
 fn check_selection(journal: &Journal, deadline: OperationDeadline) -> MidgeResult<()> {
     let selector = &journal.selector;
     let root = &selector.selected;

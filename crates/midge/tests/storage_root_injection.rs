@@ -827,3 +827,76 @@ fn should_open_strictly_when_power_loss_tears_unsynced_multi_page_tail() {
         assert_eq!(buffered, None);
     }
 }
+
+/// Safety work must follow the size of a flush, not the size of the database.
+#[test]
+fn should_not_read_unrelated_tables_when_publishing_a_local_flush() {
+    use cntryl_midge::__internal::simulation::{Fault, FaultEffect, FaultError, FaultOp};
+    // Arrange: tables of the same family and of another one, whose next read fails.
+    let named = tempfile::tempdir().expect("named directory");
+    let device = CrashDevice::new();
+    let options = OpenOptions::local(named.path())
+        .background_compaction(false)
+        .filesystem_for_testing(Arc::new(device.fs()))
+        .build()
+        .expect("open options");
+    let mut engine = Engine::open(options).expect("open");
+    let default = engine.get_column_family("default").expect("default family");
+    let other = engine.create_column_family("other").expect("second family");
+    let put = |family: u32, key: &[u8]| {
+        let mut tx = engine
+            .begin_tx(family, TransactionMode::ReadWrite)
+            .expect("begin");
+        tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
+        tx.commit(WriteOptions::sync()).expect("commit");
+    };
+    for (family, key) in [(&default, b"a"), (&default, b"b"), (&other, b"c")] {
+        put(family.id(), key);
+        engine.flush_cf(family).expect("seed flush");
+    }
+    let faults: Vec<_> = device
+        .files()
+        .into_keys()
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|e| e == "sst")
+        })
+        .map(|path| {
+            device.inject(Fault {
+                op: FaultOp::Read,
+                path,
+                nth: 1,
+                effect: FaultEffect::Before,
+                error: FaultError::Io,
+            })
+        })
+        .collect();
+    put(default.id(), b"d");
+
+    // Act
+    let flushed = engine.flush_cf(&default);
+    let read = faults.iter().filter(|fault| device.fired(**fault)).count();
+    device.disarm_faults();
+
+    // Assert
+    assert_eq!(faults.len(), 3, "control: every seeded table is watched");
+    assert_eq!(read, 0, "the flush read tables it did not write");
+    flushed.expect("flush");
+    for (family, key) in [
+        (&default, b"a"),
+        (&default, b"b"),
+        (&other, b"c"),
+        (&default, b"d"),
+    ] {
+        let value = engine
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .expect("read")
+            .get(key)
+            .expect("get");
+        assert_eq!(value.as_deref(), Some(&b"value"[..]));
+    }
+    engine
+        .shutdown(std::time::Duration::from_secs(5))
+        .expect("shutdown");
+}

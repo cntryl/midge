@@ -61,6 +61,32 @@ impl RecoveredEngine {
     }
 }
 
+/// Renew a local lease from the moment it is acquired. Dropping the result
+/// releases it, so an open that fails later leaves nothing behind.
+fn keep_local_lease(
+    opts: &OpenOptions,
+    scope: Option<&DeadlineScope>,
+    lease: std::sync::Arc<cntryl_midge_durability::lease::FileSystemLease>,
+    guard: cntryl_midge_durability::lease::LeaseGuard,
+) -> MidgeResult<StartupLease> {
+    let validity = lease.lease_validity();
+    let mut kept = StartupLease::start_acquired(
+        lease,
+        guard,
+        Some(validity),
+        opts.lease_loss_hook(),
+        scope,
+        opts.storage_io_timeout(),
+    )?;
+    kept.cleanup_observer = opts.startup_observer();
+    if let Some(observer) = opts.startup_observer() {
+        observer.observe(crate::runtime::StartupEvent::LeaseAcquired {
+            epoch: kept.writer_epoch,
+        });
+    }
+    Ok(kept)
+}
+
 /// A checked local claim supplies both the journal and the runtime lease.
 /// The optional admission gate belongs to the existing timed startup worker.
 pub(super) struct SelectedLocalStartup<'a> {
@@ -86,12 +112,11 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             clock: opts.lease_clock(),
             storage_io_timeout: timeout,
         };
-        let local::LeasedJournal {
+        let local::OpenedWriter {
             owner,
             mut journal,
             recovered,
-            lease,
-            guard,
+            keeper: startup_lease,
         } = local::open_writer(
             storage_path.root.clone(),
             memory.recovery_memtables(),
@@ -105,23 +130,16 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
                     .map(|(name, epoch)| (name.as_str(), *epoch)),
             }),
             Some(super::StartupWalReplay::limits(opts)),
-            |epoch| {
-                if let Some(observer) = opts.startup_observer() {
-                    observer.observe(crate::runtime::StartupEvent::LeaseAcquired { epoch });
-                }
-                crate::engine::handoff::recovery::verify_activation(opts, &storage_path.root, scope)
+            |lease, guard| {
+                let kept = keep_local_lease(opts, scope, lease, guard)?;
+                crate::engine::handoff::recovery::verify_activation(
+                    opts,
+                    &storage_path.root,
+                    scope,
+                )?;
+                Ok(kept)
             },
         )?;
-        let validity = lease.lease_validity();
-        let mut startup_lease = StartupLease::start_acquired(
-            lease,
-            guard,
-            Some(validity),
-            opts.lease_loss_hook(),
-            scope,
-            timeout,
-        )?;
-        startup_lease.cleanup_observer = opts.startup_observer();
         check_scope(scope, "local journal acquisition")?;
         let recovered = recovered.finish(
             &mut journal,

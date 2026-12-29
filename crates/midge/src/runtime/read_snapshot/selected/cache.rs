@@ -37,6 +37,16 @@ impl Readers {
         );
     }
 
+    /// Keep a table that an earlier view already pinned. Its reader opens on
+    /// the first lookup.
+    pub(super) fn retain(&self, name: String, pin: PinnedTable) {
+        self.slots.lock().insert(name, Slot { pin, reader: None });
+    }
+
+    pub(super) fn pin(&self, name: &str) -> Option<PinnedTable> {
+        self.slots.lock().get(name).map(|slot| slot.pin.clone())
+    }
+
     pub(super) fn get(
         &self,
         name: &str,

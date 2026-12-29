@@ -116,6 +116,38 @@ impl std::fmt::Debug for SelectedTables {
     }
 }
 
+/// Tables that an installed view has already verified and pinned.
+struct Pinned<'a> {
+    tables: HashMap<String, &'a VerifiedTable>,
+    files: HashMap<&'a str, &'a FileMeta>,
+    readers: &'a cache::Readers,
+}
+
+impl<'a> Pinned<'a> {
+    fn new(view: &'a SstReadView, catalog: &'a Catalog, family: u32) -> Option<Self> {
+        Some(Self {
+            tables: catalog
+                .tables()
+                .filter(|(_, table)| table.id().family == family)
+                .map(|(_, table)| (table.id().name(), table))
+                .collect(),
+            files: view
+                .files()
+                .map(|file| (file.name.as_str(), file))
+                .collect(),
+            readers: &view.selected.as_ref()?.readers,
+        })
+    }
+
+    /// Match the whole verified identity, not just the name.
+    fn get(&self, name: &str, table: &VerifiedTable) -> Option<(FileMeta, PinnedTable)> {
+        if **self.tables.get(name)? != *table {
+            return None;
+        }
+        Some(((*self.files.get(name)?).clone(), self.readers.pin(name)?))
+    }
+}
+
 impl SelectedTables {
     /// A level change rebuilds only the ordering index. Keep the exact pinned
     /// readers shared with old snapshots, including remote version handles.
@@ -179,6 +211,7 @@ impl SelectedTables {
             0,
             &memory.foreground,
             Some(memory),
+            None,
             |_, _| {
                 Err(MidgeError::Fenced(
                     "new family unexpectedly contains a table".into(),
@@ -198,6 +231,7 @@ impl SelectedTables {
     }
     /// The caller has verified that the catalog belongs to the pinned root.
     /// Building this shared view performs all potentially failing table opens.
+    /// Tables that `previous` holds from its own catalog are not read again.
     pub(crate) fn open(
         fs: &dyn Fs,
         catalog: &Catalog,
@@ -205,13 +239,16 @@ impl SelectedTables {
         replayed_through: u64,
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
+        previous: Option<(&SstReadView, &Catalog)>,
     ) -> MidgeResult<Arc<SstReadView>> {
+        let pinned = previous.and_then(|(view, old)| Pinned::new(view, old, family));
         Self::open_pinned(
             catalog,
             family,
             replayed_through,
             budget,
             pools,
+            pinned.as_ref(),
             |table, memory| table.pin_local(fs, memory),
         )
     }
@@ -239,6 +276,7 @@ impl SelectedTables {
             replayed_through,
             &memory.foreground,
             Some(memory),
+            None,
             |table, _| selected.pin(table.id(), fs.clone(), deadline),
         )?;
         check()?;
@@ -251,6 +289,7 @@ impl SelectedTables {
         replayed_through: u64,
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
+        previous: Option<&Pinned<'_>>,
         pin: impl Fn(&VerifiedTable, &ReadMemory) -> MidgeResult<PinnedTable>,
     ) -> MidgeResult<Arc<SstReadView>> {
         let mut through = replayed_through.max(catalog.family_frontier(family)?);
@@ -285,35 +324,29 @@ impl SelectedTables {
         );
         let mut files = Vec::with_capacity(count);
         for (level, table) in tables() {
-            let pin = pin(table, &memory)?;
-            let reader = pin.reader(memory.clone())?;
-            let properties = reader.properties()?;
             let name = table.id().name();
+            let pinned = previous.and_then(|pinned| pinned.get(&name, table));
+            let (file, pin, reader) = if let Some((file, pin)) = pinned {
+                (FileMeta { level, ..file }, pin, None)
+            } else {
+                let pin = pin(table, &memory)?;
+                let reader = pin.reader(memory.clone())?;
+                (file_meta(&name, family, level, &reader)?, pin, Some(reader))
+            };
             // The reader slot, immutable FileMeta and GC pin set each own a name.
-            let bytes = properties
-                .lower
-                .len()
-                .saturating_add(properties.upper.len())
+            let key = |key: &Option<Vec<u8>>| key.as_ref().map_or(0, Vec::len);
+            let bytes = key(&file.smallest_key)
+                .saturating_add(key(&file.largest_key))
                 .saturating_add(name.capacity())
                 .saturating_add(name.len().saturating_mul(2));
             // Index entries live with the view, independent of evictable reader pages.
             index.resize(index.bytes().saturating_add(bytes), "selected SST bounds")?;
-            through = through.max(properties.max_sequence);
-            files.push(FileMeta {
-                name: name.clone(),
-                cf_id: family,
-                level,
-                size_bytes: properties.file_bytes,
-                sst_seq: properties.max_sequence,
-                smallest_key: Some(properties.lower.to_vec()),
-                largest_key: Some(properties.upper.to_vec()),
-                smallest_seq: Some(properties.min_sequence),
-                largest_seq: Some(properties.max_sequence),
-                key_bounds_complete: true,
-                earliest_expiration_millis: properties.earliest_expiry,
-                ..FileMeta::default()
-            });
-            readers.insert(name, pin, reader);
+            through = through.max(file.sst_seq);
+            files.push(file);
+            match reader {
+                Some(reader) => readers.insert(name, pin, reader),
+                None => readers.retain(name, pin),
+            }
         }
         let mut view = SstReadView::new(family, files);
         view.selected = Some(Box::new(Self {
@@ -324,6 +357,24 @@ impl SelectedTables {
         }));
         Ok(Arc::new(view))
     }
+}
+
+fn file_meta(name: &str, family: u32, level: u32, reader: &Reader<'_>) -> MidgeResult<FileMeta> {
+    let properties = reader.properties()?;
+    Ok(FileMeta {
+        name: name.to_owned(),
+        cf_id: family,
+        level,
+        size_bytes: properties.file_bytes,
+        sst_seq: properties.max_sequence,
+        smallest_key: Some(properties.lower.to_vec()),
+        largest_key: Some(properties.upper.to_vec()),
+        smallest_seq: Some(properties.min_sequence),
+        largest_seq: Some(properties.max_sequence),
+        key_bounds_complete: true,
+        earliest_expiration_millis: properties.earliest_expiry,
+        ..FileMeta::default()
+    })
 }
 
 impl TryFrom<super::CloudSnapshot<'_>> for ReadSnapshot {
@@ -374,6 +425,7 @@ impl ReadSnapshot {
             family,
             recovered.through,
             budget,
+            None,
             None,
         )?;
         Ok(Self::from_recovered_view(

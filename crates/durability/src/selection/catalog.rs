@@ -81,8 +81,9 @@ struct Proposal {
 pub struct Catalog {
     live: Manifest,
     intents: Intents,
-    // Set only by read() after checking both references and their tables.
-    // Never carry a proof for an older cut into an edited candidate.
+    // Set only by read() and at(), once both references and every table have
+    // been checked. Never carry a proof for an older cut into an edited
+    // candidate.
     verified_local: Option<std::sync::Arc<Root>>,
 }
 
@@ -302,6 +303,20 @@ impl Catalog {
             catalog.verified_local = Some(std::sync::Arc::new(root.clone()));
         }
         Ok(catalog)
+    }
+
+    /// The writer's own catalog, bound to the root that it selected. Every
+    /// table was verified at open or when its edit was staged, and is
+    /// immutable. Reading them again would cost as much as the database.
+    pub(super) fn at(&self, root: &Root) -> MidgeResult<Self> {
+        if root.active.is_none() || root.remote_ancestor.is_some() {
+            return Err(invalid("remote selection supplied for a local catalog"));
+        }
+        self.validate(root)?;
+        Ok(Self {
+            verified_local: Some(std::sync::Arc::new(root.clone())),
+            ..self.clone()
+        })
     }
 
     // Inspection verifies each selected table on the exact handle used to
