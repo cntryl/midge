@@ -114,7 +114,7 @@ fn should_reopen_with_acknowledged_writes_when_power_loss_drops_page_of_unsynced
     let transaction = engine
         .begin_tx(family.id(), TransactionMode::ReadOnly)
         .expect("begin read");
-    assert!(!acknowledged.is_empty());
+    assert_ne!(acknowledged.len(), 0);
     for round in acknowledged {
         assert_eq!(
             transaction.get(&key(round)).expect("get").as_deref(),

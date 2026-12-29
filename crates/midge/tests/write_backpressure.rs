@@ -127,7 +127,7 @@ fn incompressible(seed: u64, length: usize) -> Vec<u8> {
 }
 
 #[test]
-fn should_throttle_flush_and_compaction_writers_when_background_rate_is_low() -> MidgeResult<()> {
+fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeResult<()> {
     // Arrange: four rows of 64 KiB per generation at 1 MiB/s.
     const VALUE_BYTES: usize = 64 * 1024;
     let directory = tempfile::tempdir().unwrap();

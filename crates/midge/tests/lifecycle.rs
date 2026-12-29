@@ -1609,7 +1609,7 @@ mod backpressure {
                     let mut round = 0_u32;
                     while !stop.load(Ordering::Acquire) {
                         round += 1;
-                        let options = if writer % 3 == 0 || round % 7 == 0 {
+                        let options = if writer % 3 == 0 || round.is_multiple_of(7) {
                             WriteOptions::sync()
                         } else {
                             WriteOptions::buffered()
