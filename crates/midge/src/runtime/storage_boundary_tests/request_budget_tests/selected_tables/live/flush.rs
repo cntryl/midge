@@ -83,6 +83,36 @@ pub(super) fn restart_tables<'a>(
 }
 
 #[test]
+fn should_refuse_admission_when_the_selected_lease_expires_after_preparation() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let clock = SimulatedClock::new();
+    let (_store, startup) = startup_with_clock(&fixture, &device, &memory, clock.clone())?;
+    let state = RuntimeState::try_from(startup)?;
+    let config = RuntimeConfig {
+        writer_epoch: state.writer_epoch,
+        wal_durability_policy: DurabilityPolicy::CloudAsync,
+        ..RuntimeConfig::default()
+    };
+    let scope =
+        cntryl_midge_core::common::DeadlineScope::new(OperationDeadline::from_budget(TIMEOUT));
+    let (_runtime, handle, admission) =
+        Runtime::new().0.prepare_with_config(state, config, scope)?;
+
+    // Act
+    clock.advance(std::time::Duration::from_secs(65));
+    let result = admission.accept();
+    admission.cancel();
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
+    assert!(handle.acquire_transaction_guard().is_err());
+    Ok(())
+}
+
+#[test]
 fn should_withhold_a_selected_table_hit_when_the_cloud_lease_expires_during_read() -> MidgeResult<()>
 {
     // Arrange

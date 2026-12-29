@@ -52,6 +52,14 @@ fn should_restore_the_selected_cloud_cut_after_the_source_advances() {
 
     // Assert
     assert!(backup.acquire([15; 16], &deadline).is_err());
+    let cloud = cntryl_midge_storage::cloud::CloudStorage::new(
+        Arc::new(target_store.process()),
+        "db".to_owned(),
+    );
+    assert_eq!(
+        Namespace::read_cloud(&cloud, "", &deadline).unwrap(),
+        Some(Namespace::new(DATABASE, [13; 16], Roles::ALL).unwrap())
+    );
     assert_eq!(restored, selected);
     assert_eq!(selected.predecessor, cut.identity().unwrap());
     assert_eq!(rows, [row(2)]);

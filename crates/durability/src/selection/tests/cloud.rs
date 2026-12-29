@@ -44,6 +44,60 @@ pub(super) fn control(store: &SimulatedObjectStore, clock: &SimulatedClock) -> C
 }
 
 #[test]
+fn should_claim_all_three_roles_when_one_prefix_holds_the_shared_database() -> MidgeResult<()> {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let source = control(&store, &SimulatedClock::new());
+    let cloud = CloudStorage::new(Arc::new(store.process()), "db".to_owned());
+    let deadline = OperationDeadline::unbounded();
+
+    // Act
+    let _writer = source.initialize([7; 16], cloud_root(), &deadline)?;
+
+    // Assert
+    assert_eq!(
+        Namespace::read_cloud(&cloud, "", &deadline)?,
+        Some(Namespace::new(DATABASE, [7; 16], Roles::ALL)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> MidgeResult<()> {
+    // Arrange
+    let store = SimulatedObjectStore::eager();
+    let clock = SimulatedClock::new();
+    let source = control(&store, &clock);
+    let deadline = OperationDeadline::unbounded();
+    source
+        .initialize([7; 16], cloud_root(), &deadline)?
+        .release(&deadline)?;
+    let mut image = store.image();
+    for roles in [
+        Roles::CONTROL,
+        Roles::CONTROL | Roles::WAL,
+        Roles::CONTROL | Roles::SST,
+    ] {
+        let misplaced = SimulatedObjectStore::eager();
+        let cloud = CloudStorage::new(Arc::new(misplaced.process()), "db".to_owned());
+        Namespace::new(DATABASE, [7; 16], roles)?.claim_cloud(&cloud, "", &deadline)?;
+        image.objects.extend(misplaced.image().objects);
+        let target = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+
+        // Act
+        let result = control(&target, &clock).acquire([8; 16], &deadline);
+
+        // Assert
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(_))),
+            "{roles:?}"
+        );
+        assert_eq!(target.image().objects, image.objects);
+    }
+    Ok(())
+}
+
+#[test]
 fn should_preserve_shared_control_when_catalog_memory_is_busy() {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
 
