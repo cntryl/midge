@@ -10,7 +10,6 @@ use crate::compaction::{Compactor, LeveledCompactionConfig};
 use crate::runtime::{next_request_id, RuntimeMsg};
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_table::sst::SstFactory;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

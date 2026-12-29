@@ -3,7 +3,7 @@
 use super::{
     publication::{CompactionPublicationToken, CompactionPublishCompletion, SelectedReceipt},
     Arc, CompressionPolicy, MidgeError, MidgeResult, OperationDeadline, PreparedCompactionOutput,
-    RuntimeState, SstFactory,
+    RuntimeState,
 };
 use cntryl_midge_core::{
     common::{resource_budget::ResourceBudget, write_rate::BackgroundWriteLimiter},
@@ -222,10 +222,7 @@ pub(super) fn verify(
     level: u32,
     budget: &ResourceBudget,
 ) -> MidgeResult<PreparedCompactionOutput> {
-    let table = factory.verify_output(name, budget.clone())?;
-    let fs = factory.output_fs();
-    let reader = table.open_local(fs.as_ref(), budget.clone().into())?;
-    let bounds = reader.properties()?;
+    let (table, bounds) = factory.verify_output_with_properties(name, budget.clone())?;
     Ok(PreparedCompactionOutput {
         scratch: None,
         metadata: FileMeta {

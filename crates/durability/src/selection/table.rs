@@ -10,7 +10,7 @@ use cntryl_midge_core::io::{
 };
 use cntryl_midge_table::sst::{
     read_memory::ReadMemory,
-    v12::{Reader, FOOTER_SIZE, TAIL_BYTES},
+    v12::{Properties, Reader, FOOTER_SIZE, TAIL_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -169,6 +169,15 @@ impl TableId {
     /// # Errors
     /// Rejects missing, misidentified, inconsistent or unreadable candidates.
     pub fn verify(self, fs: &dyn ReadFs, memory: ReadMemory) -> MidgeResult<VerifiedTable> {
+        self.verify_with_properties(fs, memory)
+            .map(|(table, _)| table)
+    }
+
+    pub(super) fn verify_with_properties(
+        self,
+        fs: &dyn ReadFs,
+        memory: ReadMemory,
+    ) -> MidgeResult<(VerifiedTable, Properties)> {
         self.verify_with(fs, memory, Reader::verify)
     }
 
@@ -177,7 +186,7 @@ impl TableId {
         fs: &'a dyn ReadFs,
         memory: ReadMemory,
         check: impl FnOnce(&Reader<'a>) -> MidgeResult<()>,
-    ) -> MidgeResult<VerifiedTable> {
+    ) -> MidgeResult<(VerifiedTable, Properties)> {
         self.validate()?;
         let file = self.file(fs)?;
         let length = file.len().map_err(FsError::into_midge)?;
@@ -187,13 +196,17 @@ impl TableId {
         let digest = fingerprint(file.as_ref(), length, &memory)?;
         let reader = Reader::open(file, self.table, self.family, memory)?;
         check(&reader)?;
-        Ok(VerifiedTable {
-            id: self,
-            length,
-            digest,
-            max_sequence: reader.properties()?.max_sequence,
-            remote: None,
-        })
+        let properties = reader.properties()?;
+        Ok((
+            VerifiedTable {
+                id: self,
+                length,
+                digest,
+                max_sequence: properties.max_sequence,
+                remote: None,
+            },
+            properties,
+        ))
     }
 
     /// # Errors

@@ -3,13 +3,13 @@ use crate::compaction::{execute_compaction, CompactionPlan};
 use cntryl_midge_core::{
     common::DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT,
     simulation::crash_fs::{CrashDevice, Fault, FaultEffect, FaultError, FaultOp},
-    types::KeyState,
+    types::{EntryType, KeyState},
 };
 use cntryl_midge_durability::{
     selection::{local, wal::Transaction},
     wal::{encoding::TxnBatchRecord, WalOpKind, WalWriter},
 };
-use cntryl_midge_table::memtable::SkipListMemtable;
+use cntryl_midge_table::{memtable::SkipListMemtable, sst::traits::SstFactory};
 use std::path::Path;
 
 fn flushed(
@@ -69,6 +69,48 @@ fn candidate(catalog: &CatalogHandle, budget: &ResourceBudget) -> MidgeResult<Lo
         outputs: vec![output.local.unwrap()],
         deadline: OperationDeadline::from_budget(TIMEOUT),
     })
+}
+
+#[test]
+fn should_reuse_verified_output_properties_when_preparing_compaction_publication() -> MidgeResult<()>
+{
+    // Arrange
+    let device = CrashDevice::new();
+    let budget = ResourceBudget::new(8 * 1024 * 1024);
+    let (_writer, catalog) = flushed(&device, &budget)?;
+    let installed = catalog.selected(TIMEOUT)?;
+    let factory = TableFactory::from_selection(&installed, 0, 4096, CompressionPolicy::None)?;
+    let mut writer = factory.create_for_compaction(budget.clone())?;
+    let name = writer.output_name().expect("reserved compaction output");
+    let value = vec![7; 64 * 1024];
+    writer.add_sorted_with_meta(b"a", Some(&value), 2, EntryType::Put, None)?;
+    writer.add_sorted_with_meta(b"z", Some(&value), 3, EntryType::Put, None)?;
+    writer.finish_to_path(Path::new(&name))?;
+    let reopen = device.inject(Fault {
+        op: FaultOp::Open,
+        path: name.clone(),
+        nth: 2,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let output = verify(&factory, &name, 1, &budget)?;
+
+    // Assert
+    assert!(!device.fired(reopen), "verification reopened the candidate");
+    assert!(output.metadata.size_bytes > 2 * 64 * 1024);
+    assert_eq!(
+        output.metadata.smallest_key.as_deref(),
+        Some(b"a".as_slice())
+    );
+    assert_eq!(
+        output.metadata.largest_key.as_deref(),
+        Some(b"z".as_slice())
+    );
+    assert_eq!(output.metadata.smallest_seq, Some(2));
+    assert_eq!(output.metadata.largest_seq, Some(3));
+    Ok(())
 }
 
 #[test]

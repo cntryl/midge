@@ -15,7 +15,7 @@ use cntryl_midge_core::common::{
 };
 use cntryl_midge_table::memtable::{entry_type_of, SkipListMemtable};
 use cntryl_midge_table::sst::traits::{CompactionCursors, DynSstWriter, SstFactory, SstReaderExt};
-use cntryl_midge_table::sst::v12::Reader;
+use cntryl_midge_table::sst::v12::{Properties, Reader};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -216,8 +216,21 @@ impl<'a> TableFactory<'a> {
     /// # Errors
     /// Rejects a foreign path, changed contents or insufficient verification memory.
     pub fn verify_output(&self, name: &str, budget: ResourceBudget) -> MidgeResult<VerifiedTable> {
+        self.verify_output_with_properties(name, budget)
+            .map(|(table, _)| table)
+    }
+
+    /// Return the candidate proof and properties checked on the same handle.
+    ///
+    /// # Errors
+    /// Rejects a foreign path, invalid candidate or insufficient verification memory.
+    pub fn verify_output_with_properties(
+        &self,
+        name: &str,
+        budget: ResourceBudget,
+    ) -> MidgeResult<(VerifiedTable, Properties)> {
         self.identity(Path::new(name))?
-            .verify(self.fs.as_ref(), budget.into())
+            .verify_with_properties(self.fs.as_ref(), budget.into())
     }
 
     fn open_selected(&self, path: &Path, budget: ResourceBudget) -> MidgeResult<Reader<'static>> {

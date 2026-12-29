@@ -107,7 +107,7 @@ impl TableId {
         let (ranges, charge) = frozen_ranges(source, budget)?;
         let mut remaining = ranges.iter();
         let mut actual = Sha256::new();
-        let table = self.verify_with(fs, budget.clone().into(), |reader| {
+        let (table, _) = self.verify_with(fs, budget.clone().into(), |reader| {
             reader.verify_with(
                 |key, state| {
                     let seq = match state {
