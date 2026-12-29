@@ -452,15 +452,6 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_fa
     .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
     // No test measures its setup, so a slow machine must not fail it.
     let deadline = cntryl_midge_core::common::OperationDeadline::unbounded();
-    crate::runtime::ddl::fence_remote_registry_on_startup(
-        &hybrid_storage,
-        &crate::runtime::ddl::DdlLeaseAuthority {
-            store: Arc::clone(&store),
-            holder_id: "test-writer".into(),
-            writer_epoch: 1,
-        },
-        &deadline,
-    )?;
     crate::runtime::hybrid_persistence::mirror_control_metadata_within(
         crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
             cloud: &shared_metadata,
@@ -481,7 +472,6 @@ pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_fa
         wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
         hybrid_storage: Some(Arc::clone(&hybrid_storage)),
         cloud_metadata_storage: Some(shared_metadata),
-        provider_ddl_fencing: true,
         leader_store: Some(store),
         leader_holder_id: Some("test-writer".into()),
         writer_epoch: 1,
@@ -570,7 +560,7 @@ fn should_require_cloud_filename_allocation_when_compacting_in_salvage_mode(
     let state = RuntimeState::try_new(
         directory.path(),
         false,
-        cntryl_midge_durability::RecoveryPolicy::Salvage,
+        cntryl_midge_durability::RecoveryPolicy::Strict,
     )?;
     let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
         Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new()),
@@ -662,10 +652,12 @@ fn should_fail_every_held_request_when_shutdown_drain_restores_deferred_work() {
         .publication
         .verification_barrier
         .deferred_messages
-        .push_back(RuntimeMsg::ManifestPersist {
-            request_id: 8103,
-            origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-        });
+        .push_back(RuntimeMsg::Test(
+            crate::runtime::TestRuntimeMsg::ManifestPersist {
+                request_id: 8103,
+                origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
+            },
+        ));
     event_loop.publication.flush_barrier_waiters.insert(
         0,
         vec![super::flush::FlushBarrierWaiter {
@@ -755,7 +747,7 @@ fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_ackn
     let mut state = RuntimeState::new(db_path.clone(), false);
     state.sequence = 3;
     state.wal.frontiers.set_local_durable_for_test(3);
-    state.reset_cloud_durable_sequence_for_recovery(0);
+    state.wal.frontiers.reset_cloud_for_recovery(0);
     let cloud_root = db_path.join("cloud_store");
     let cloud = Arc::new(
         cntryl_midge_storage::filesystem::FileSystem::new(&cloud_root)
@@ -1464,7 +1456,7 @@ fn persist_pressure_input_layout(event_loop: &EventLoop) {
     let persisted =
         cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
             &event_loop.state.fs,
-            crate::RecoveryPolicy::Strict,
+            cntryl_midge_durability::RecoveryPolicy::Strict,
         )
         .expect("read the durable pressure input layout");
     assert_eq!(persisted.files.len(), event_loop.state.manifest.files.len());
@@ -1844,11 +1836,12 @@ fn should_defer_layout_completion_until_verification_barrier_releases() {
     };
 
     // Act
-    let blocked_mutation =
-        event_loop.gate_message_for_storage_verification(RuntimeMsg::ManifestPersist {
+    let blocked_mutation = event_loop.gate_message_for_storage_verification(RuntimeMsg::Test(
+        crate::runtime::TestRuntimeMsg::ManifestPersist {
             request_id: mutation_request_id,
             origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-        });
+        },
+    ));
     let deferred_completion = event_loop.gate_message_for_storage_verification(completion);
     let deferred_gc = event_loop.gate_message_for_storage_verification(RuntimeMsg::RetryGc);
     let duplicate_gc = event_loop.gate_message_for_storage_verification(RuntimeMsg::RetryGc);

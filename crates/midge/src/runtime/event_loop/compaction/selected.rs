@@ -10,6 +10,7 @@ use crate::runtime::{
     event_loop::coordination::ManifestPublicationOwner,
 };
 use cntryl_midge_core::common::Severity;
+use cntryl_midge_durability::metadata::accounting::Origin;
 use cntryl_midge_durability::selection::remote::CloudCompaction;
 
 impl CompactionCoordinator {
@@ -94,7 +95,11 @@ impl CompactionCoordinator {
             worker.submit_local(LocalPublication {
                 token: token.clone(),
                 installed: state.local_selection()?.clone(),
-                catalog: state.wal.local_catalog()?.clone(),
+                catalog: state.wal.local_catalog()?.with_accounting(
+                    state.metadata_accounting(),
+                    Origin::CompactionBeforeGc,
+                    state.metadata_medium(),
+                ),
                 outputs,
                 deadline,
             })
@@ -124,6 +129,13 @@ impl CompactionCoordinator {
             Self::finish_failed_publication(event_loop, &error);
             return;
         }
+        event_loop
+            .state
+            .metadata_accounting()
+            .selected_checkpoint_committed(
+                Origin::CompactionBeforeGc,
+                event_loop.state.metadata_medium(),
+            );
         event_loop.actors.compaction_actor.finish_publication(
             &mut event_loop.state,
             &pending.token.input_ssts,

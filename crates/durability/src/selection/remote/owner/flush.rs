@@ -7,9 +7,10 @@ use super::{
 use crate::selection::{
     invalid,
     local::TableFactory,
-    table::{FrozenFlush, TableId},
+    table::{FrozenFlush, TableId, VerifiedTable},
 };
-use cntryl_midge_core::{codec::CompressionPolicy, io::FsPath};
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::{codec::CompressionPolicy, common::DeadlineScope, io::FsPath};
 use cntryl_midge_table::memtable::SkipListMemtable;
 
 pub struct CloudFlush {
@@ -25,12 +26,16 @@ pub struct CloudFlush {
 #[derive(Clone)]
 pub struct CloudFlushHandle {
     control: TableHandle,
+    storage: Option<cntryl_midge_storage::LocalStorageBudget>,
+    scope: Option<DeadlineScope>,
+    earlier: Vec<Arc<SkipListMemtable>>,
 }
 
 pub(super) struct Staged {
     installed: Arc<CloudSelection>,
-    proof: FrozenFlush<'static>,
+    proofs: Vec<FrozenFlush<'static>>,
     deadline: OperationDeadline,
+    _charge: ResourceReservation,
 }
 
 pub(super) type Receipt = (Arc<CloudSelection>, TableId);
@@ -41,11 +46,41 @@ impl CacheOwner {
     pub fn flush_handle(&self) -> CloudFlushHandle {
         CloudFlushHandle {
             control: self.table_handle(),
+            storage: None,
+            scope: None,
+            earlier: Vec::new(),
         }
     }
 }
 
 impl CloudFlushHandle {
+    #[must_use]
+    pub fn with_storage(
+        mut self,
+        storage: Option<cntryl_midge_storage::LocalStorageBudget>,
+    ) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// Recovery uploads remain owned by the startup worker until it joins
+    /// them. A cancelled open cannot submit a new edit after staging.
+    #[must_use]
+    pub fn for_recovery(
+        mut self,
+        scope: Option<DeadlineScope>,
+        earlier: Vec<Arc<SkipListMemtable>>,
+    ) -> Self {
+        self.scope = scope;
+        self.earlier = earlier;
+        self
+    }
+
+    #[must_use]
+    pub fn output_count(&self) -> usize {
+        self.earlier.len() + 1
+    }
+
     /// Build a frozen output and await its exact selected receipt. Call on a
     /// flush worker after draining logged transactions through the frozen cut.
     ///
@@ -62,38 +97,94 @@ impl CloudFlushHandle {
         if task.installed.catalog().family_frontier(task.family)? >= task.through {
             return Err(MidgeError::WriteConflict("stale cloud flush cut".into()));
         }
-        let staged = task.stage(memory, deadline)?;
-        self.control
-            .submit(deadline, |reply| Command::Flush(Box::new(staged), reply))
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
+        let staged = task.stage(&self.earlier, memory, self.storage.as_ref(), deadline)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
+        if let Some(scope) = &self.scope {
+            scope.check("recovery checkpoint publication")?;
+        }
+        let receipt = self
+            .control
+            .submit(deadline, |reply| Command::Flush(Box::new(staged), reply))?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::flush_worker::after_control_metadata_publication"
+        );
+        Ok(receipt)
     }
 }
 
 impl CloudFlush {
-    fn stage(self, memory: &ResourceBudget, deadline: &OperationDeadline) -> MidgeResult<Staged> {
+    fn stage(
+        self,
+        earlier: &[Arc<SkipListMemtable>],
+        memory: &ResourceBudget,
+        storage: Option<&cntryl_midge_storage::LocalStorageBudget>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Staged> {
         let factory = TableFactory::bind(
             self.fs.clone(),
             self.installed.catalog(),
             self.installed.root().database,
             self.family,
             self.page_bytes,
-            self.compression,
+            self.compression.clone(),
         )?;
-        let flush = factory.flush(&self.memtable, self.through, memory)?;
+        let count = earlier.len() + 1;
+        let proof_bytes = size_of::<FrozenFlush<'_>>() + 2 * size_of::<VerifiedTable>();
+        let mut charge = memory.reserve(count.saturating_mul(proof_bytes), "cloud flush proofs")?;
+        let mut proofs = Vec::with_capacity(count);
+        for source in earlier.iter().chain(std::iter::once(&self.memtable)) {
+            let proof = self.stage_part(&factory, source, memory, storage, deadline)?;
+            let pins = proof.verified().remote_pin_bytes().saturating_mul(2);
+            charge.resize(charge.bytes().saturating_add(pins), "cloud flush proofs")?;
+            proofs.push(proof);
+        }
+        Ok(Staged {
+            installed: self.installed,
+            proofs,
+            deadline: *deadline,
+            _charge: charge,
+        })
+    }
+
+    fn stage_part(
+        &self,
+        factory: &TableFactory<'_>,
+        source: &Arc<SkipListMemtable>,
+        memory: &ResourceBudget,
+        storage: Option<&cntryl_midge_storage::LocalStorageBudget>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<FrozenFlush<'static>> {
+        if deadline.is_expired() {
+            return Err(MidgeError::Timeout("cloud flush staging expired".into()));
+        }
+        let mut staging = storage
+            .map(|budget| {
+                let bytes = cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
+                    source.encoded_size_upper_bound(),
+                );
+                budget.reserve_flush_staging(bytes)
+            })
+            .transpose()?;
+        let flush = factory.flush(source, self.through, memory)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
         let path = FsPath::new(flush.id().name());
         let proof = flush.upload(
-            self.memtable.clone(),
+            source.clone(),
             self.fs.clone(),
-            self.installed.cloud.clone(),
+            self.installed.stores.sst.clone(),
             deadline,
         );
         // This exclusive scratch file is never selected by the private
         // journal. Remote objects, including uncertain uploads, stay intact.
-        let _ = self.fs.remove_file(&path);
-        Ok(Staged {
-            installed: self.installed,
-            proof: proof?,
-            deadline: *deadline,
-        })
+        if self.fs.remove_file(&path).is_err() {
+            if let Some(reservation) = &mut staging {
+                reservation.retain();
+            }
+        }
+        let proof = proof?;
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
+        Ok(proof)
     }
 }
 
@@ -104,19 +195,29 @@ impl Writer {
         timeout: OperationDeadline,
     ) -> MidgeResult<Receipt> {
         let deadline = timeout.earlier(staged.deadline);
-        let id = staged.proof.id();
-        let through = staged.proof.through();
+        let last = staged.proofs.last().ok_or_else(|| invalid("empty flush"))?;
+        let id = last.id();
+        let through = last.through();
+        let outputs: Vec<_> = staged
+            .proofs
+            .iter()
+            .map(|part| part.verified().clone())
+            .collect();
         // Only the WAL walk and the private family pin can prove the logged
         // subset. Unlogged writes and grant gaps may exceed the shared tip.
         let selected = self.publish_table_edit(
             &staged.installed,
             &deadline,
-            |writer, intent| writer.prepare_flush(intent, staged.proof, &deadline),
+            |writer, intent| writer.prepare_flush_parts(intent, staged.proofs, &deadline),
             |selected| {
                 if selected.catalog().family_frontier(id.family)? != through {
                     return Err(invalid("cloud flush receipt mismatch"));
                 }
-                selected.catalog().live_table(id)?;
+                for output in &outputs {
+                    if selected.catalog().live_table(output.id())? != output {
+                        return Err(invalid("cloud flush output generation mismatch"));
+                    }
+                }
                 Ok(())
             },
         )?;

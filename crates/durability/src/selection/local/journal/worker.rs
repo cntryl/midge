@@ -26,6 +26,18 @@ mod catalog;
 pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
 
 impl Journal {
+    /// Attach this writer's physical WAL syncs to its engine's counters.
+    #[must_use]
+    pub fn wal_counters(&self) -> super::CounterSink {
+        self.counters.clone()
+    }
+
+    /// Observe physical ROOT syncs after transferring ownership to the worker.
+    #[must_use]
+    pub fn root_syncs(&self) -> crate::wal::syncs::PublicationSyncs {
+        self.selector.syncs.clone()
+    }
+
     /// Transfer a fresh active segment to the WAL actor's worker.
     ///
     /// # Errors
@@ -36,6 +48,18 @@ impl Journal {
 }
 
 impl CacheJournal {
+    /// The private WAL belongs to the engine using this cache.
+    #[must_use]
+    pub fn wal_counters(&self) -> super::CounterSink {
+        self.journal.wal_counters()
+    }
+
+    /// Observe private ROOT syncs independently of provider publication.
+    #[must_use]
+    pub fn root_syncs(&self) -> crate::wal::syncs::PublicationSyncs {
+        self.journal.root_syncs()
+    }
+
     /// Run the same worker under the private cache's cloud authority.
     ///
     /// # Errors
@@ -113,6 +137,7 @@ struct Progress {
 enum Edit {
     Reserve(u64),
     Rotate(SelectedWalPrefix),
+    Barrier(SelectedWalPrefix),
 }
 
 enum Request {
@@ -152,6 +177,7 @@ struct BufferedAppends {
 
 struct Worker {
     log: Log,
+    retirement: super::retirement::Retirement,
     buffered: Option<BufferedAppends>,
     progress: Arc<Mutex<Progress>>,
 }
@@ -261,6 +287,25 @@ impl Worker {
         Ok(progress.selected)
     }
 
+    // An explicit empty Sync still owes a WAL barrier. It cannot publish
+    // a new ROOT or cover an append queued after its captured prefix.
+    fn idle_barrier(
+        &mut self,
+        expected: SelectedWalPrefix,
+        effect: PendingWriterEffect,
+    ) -> MidgeResult<SelectedWalPrefix> {
+        if self.buffered.is_some() || self.progress.lock().selected != expected {
+            return Err(invalid("idle barrier requires the current durable prefix"));
+        }
+        with_effect(effect, || {
+            self.log.write(std::iter::empty(), |journal| {
+                journal.ready()?;
+                super::sync_wal(&mut journal.log, &journal.counters)?;
+                Ok(expected)
+            })
+        })
+    }
+
     fn rotate(
         &mut self,
         expected: SelectedWalPrefix,
@@ -289,8 +334,37 @@ impl Worker {
         Ok(selected)
     }
 
+    fn receive(&mut self, requests: &Receiver<Request>) -> Option<Request> {
+        if let Log::Cache(cache) = &mut self.log {
+            while cache.retry_retirement() {
+                match requests.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(request) => return Some(request),
+                    Err(crossbeam::channel::RecvTimeoutError::Disconnected) => return None,
+                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        if let Log::Local(journal) = &self.log {
+            while self.retirement.pending() {
+                self.retirement.reclaim(journal);
+                if !self.retirement.pending() {
+                    break;
+                }
+                match requests.recv_timeout(Duration::from_millis(100)) {
+                    Ok(request) => return Some(request),
+                    Err(crossbeam::channel::RecvTimeoutError::Disconnected) => return None,
+                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        requests.recv().ok()
+    }
+
     fn run(mut self, requests: &Receiver<Request>) {
-        for request in requests {
+        while let Some(request) = self.receive(requests) {
+            if let Log::Local(journal) = &self.log {
+                self.retirement.reclaim(journal);
+            }
             let failed = match request {
                 Request::Stop => break,
                 Request::Catalog(request) => self.catalog(request),
@@ -315,6 +389,7 @@ impl Worker {
                     let result = match edit {
                         Edit::Reserve(through) => self.reserve(through, effect),
                         Edit::Rotate(expected) => self.rotate(expected, effect),
+                        Edit::Barrier(expected) => self.idle_barrier(expected, effect),
                     };
                     let failed = result
                         .as_ref()
@@ -419,15 +494,21 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
             sequence_limit: root.sequence_limit,
         },
     }));
+    let retirement = super::retirement::Retirement::new(active.segment, journal);
     let worker = Worker {
         log,
+        retirement,
         buffered: None,
         progress: progress.clone(),
     };
-    let (requests, receiver) = bounded(1);
+    // The WAL actor and the catalog (or private-cache owner) each await one
+    // receipt at a time. Allow both requests to arrive before the worker
+    // wakes, while preserving one FIFO order across publication and append.
+    let (requests, receiver) = bounded(2);
+    let gate = cntryl_midge_core::failpoints::worker_gate();
     let thread = std::thread::Builder::new()
         .name("midge-journal".into())
-        .spawn(move || worker.run(&receiver))
+        .spawn(move || gate.run(|| worker.run(&receiver)))
         .map_err(MidgeError::Io)?;
     Ok(JournalWriter {
         requests,
@@ -462,6 +543,26 @@ impl JournalWriter {
         enqueue(&self.requests, &self.progress, request)
     }
 
+    fn enqueue_append(
+        &self,
+        request: Request,
+        elapsed: Duration,
+        timeout: Duration,
+    ) -> Result<(), WalAppendError> {
+        let expired = || {
+            WalAppendError::not_queued(MidgeError::Timeout(
+                "journal append admission expired".into(),
+            ))
+        };
+        cntryl_midge_core::failpoints::fail_point!("midge::wal::timeout_before_enqueue", |_| Err(
+            expired()
+        ));
+        if elapsed >= timeout {
+            return Err(expired());
+        }
+        self.enqueue(request).map_err(WalAppendError::unchanged)
+    }
+
     fn append(
         &self,
         prefix: WalAppendPrefix,
@@ -470,14 +571,8 @@ impl JournalWriter {
         group: Option<&WriterEffectGroup>,
     ) -> Result<WalPendingAppend, WalAppendError> {
         let start = std::time::Instant::now();
-        let bytes = units
-            .iter()
-            .try_fold(0usize, |total, unit| {
-                total
-                    .checked_add(unit.retained_memory_bound()?)
-                    .ok_or_else(|| MidgeError::ResourceLimit("journal memory overflow".into()))
-            })
-            .map_err(WalAppendError::unchanged)?;
+        let bytes =
+            crate::selection::wal::append_memory(&units).map_err(WalAppendError::unchanged)?;
         let charge = self
             .memory
             .reserve(bytes, "journal append")
@@ -486,19 +581,17 @@ impl JournalWriter {
             PendingWriterEffect::admit(self.authority.read().clone(), group, timeout)
                 .map_err(WalAppendError::not_queued)?;
         let (response, receiver) = bounded(1);
-        if start.elapsed() >= timeout {
-            return Err(WalAppendError::not_queued(MidgeError::Timeout(
-                "journal append admission expired".into(),
-            )));
-        }
-        self.enqueue(Request::Append {
-            prefix,
-            units,
-            charge,
-            effect,
-            response,
-        })
-        .map_err(WalAppendError::unchanged)?;
+        self.enqueue_append(
+            Request::Append {
+                prefix,
+                units,
+                charge,
+                effect,
+                response,
+            },
+            start.elapsed(),
+            timeout,
+        )?;
         Ok(WalPendingAppend::new(
             receiver,
             Arc::new(|| None),
@@ -549,25 +642,24 @@ impl WalWriter for JournalWriter {
         spill: SpillGroup,
         timeout: Duration,
         root: Option<&WriterEffectGroup>,
+        workspace: Option<ResourceReservation>,
     ) -> Option<Result<PendingSpill, WalAppendError>> {
         let started = std::time::Instant::now();
         let admission = PendingWriterEffect::admit(self.authority.read().clone(), root, timeout)
             .map_err(WalAppendError::not_queued);
         Some(admission.and_then(|(effect, root)| {
             let (pending, chunks, response) =
-                PendingSpill::channel(self.memory.clone(), timeout, root);
-            if started.elapsed() >= timeout {
-                return Err(WalAppendError::not_queued(MidgeError::Timeout(
-                    "journal spill admission expired".into(),
-                )));
-            }
-            self.enqueue(Request::Spill {
-                group: spill,
-                chunks,
-                effect,
-                response,
-            })
-            .map_err(WalAppendError::unchanged)?;
+                PendingSpill::channel(self.memory.clone(), timeout, root, workspace);
+            self.enqueue_append(
+                Request::Spill {
+                    group: spill,
+                    chunks,
+                    effect,
+                    response,
+                },
+                started.elapsed(),
+                timeout,
+            )?;
             Ok(pending)
         }))
     }
@@ -630,7 +722,8 @@ impl WalWriter for JournalWriter {
         }
         let selected = progress.selected;
         if selected.end_offset == progress.position {
-            return Ok(());
+            drop(progress);
+            return self.edit(Edit::Barrier(selected), timeout).map(drop);
         }
         let prefix = WalSyncPrefix {
             barrier_id: 1,

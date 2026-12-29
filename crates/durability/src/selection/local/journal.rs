@@ -5,6 +5,7 @@ use super::{
     MidgeError, MidgeResult, Namespace, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
 };
 use super::{Catalog, Genesis};
+use crate::metadata::{accounted_fs::account_fs, accounting::Operation};
 use crate::selection::table::{FrozenFlush, VerifiedTable};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
@@ -12,14 +13,19 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::io::{
     open_persistent_handle, stream::FileWriter, Durability, File, OpenMode, OpenOptions,
 };
+use cntryl_midge_core::telemetry::CounterSink;
 use std::sync::Arc;
+use std::time::Instant;
 
 mod cache;
 mod group;
+mod replay;
+mod retirement;
 mod worker;
 pub use cache::CacheJournal;
 pub(in crate::selection) use cache::{CacheClaim, CacheReservation, PreparedCache};
 pub use group::AppendedGroup;
+pub use replay::LocalReplay;
 pub(in crate::selection) use worker::CacheHandle;
 pub use worker::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
 
@@ -30,6 +36,27 @@ pub fn segment_path(id: u64) -> FsPath {
 
 fn durable(file: &mut FileWriter) -> MidgeResult<()> {
     file.sync(Durability::Durable).map_err(MidgeError::Io)
+}
+
+// Count a successful WAL barrier even if the subsequent ROOT publication fails.
+fn sync_wal(
+    log: &mut SegmentWriter<FileWriter>,
+    counters: &CounterSink,
+) -> MidgeResult<crate::selection::Prefix> {
+    log.sync(|file| {
+        cntryl_midge_core::failpoints::fail_point!("midge::wal::before_physical_sync");
+        cntryl_midge_core::failpoints::fail_point!("midge::wal::inject_no_space_on_sync", |_| Err(
+            MidgeError::NoSpace("failpoint: no space on WAL sync".into())
+        ));
+        let started = Instant::now();
+        durable(file)?;
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        counters.record(|metrics| {
+            metrics.record_wal_fsync_ns(nanos);
+            metrics.record_wal_fsync_count();
+        });
+        Ok(())
+    })
 }
 
 pub(in crate::selection) fn new_file(fs: &dyn Fs, path: &FsPath) -> MidgeResult<Box<dyn File>> {
@@ -56,7 +83,7 @@ fn create(
     let mut result = Err(invalid("initial WAL creation did not run"));
     lease
         .with_writer_epoch(
-            &hex::encode(initial.owner),
+            &lease.journal_holder(initial.owner),
             initial.epoch,
             DEFAULT_STORAGE_IO_TIMEOUT,
             &mut || {
@@ -100,6 +127,7 @@ pub struct Journal {
     pub(super) catalog: Catalog,
     pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
+    counters: CounterSink,
     sequence_floor: u64,
     selected_through: u64,
 }
@@ -127,6 +155,7 @@ fn successor(current: &Root, publication: Identity) -> MidgeResult<Root> {
 
 fn install(
     selector: &mut Selector,
+    counters: &CounterSink,
     mut candidate: Root,
     next: u64,
     end: u64,
@@ -141,7 +170,7 @@ fn install(
     selector
         .lease
         .with_writer_epoch(
-            &hex::encode(current.owner),
+            &selector.lease.journal_holder(current.owner),
             current.epoch,
             DEFAULT_STORAGE_IO_TIMEOUT,
             &mut || {
@@ -161,11 +190,12 @@ fn install(
                         publication,
                         end,
                         summary,
+                        selector.private_history.as_mut(),
                     )?);
                     let file = new_file(fs, &segment_path(next))?;
                     let mut log =
                         SegmentWriter::start(FileWriter::new(file), current, next, Some(previous))?;
-                    candidate.active = Some(log.sync(durable)?);
+                    candidate.active = Some(sync_wal(&mut log, counters)?);
                     fs.sync_dir(&FsPath::new("."), Durability::Durable)
                         .map_err(FsError::into_midge)?;
                     Ok(log)
@@ -209,6 +239,7 @@ impl Journal {
             catalog,
             selector,
             log,
+            counters: CounterSink::default(),
             sequence_floor: 0,
             selected_through: 0,
         })
@@ -259,12 +290,14 @@ impl Journal {
         reserved.segment_limit = restart.segment_limit;
         selector.publish(reserved)?;
         let selected = successor(&selector.selected, restart.publication)?;
-        let log = install(&mut selector, selected, next, end, summary)?;
+        let counters = CounterSink::default();
+        let log = install(&mut selector, &counters, selected, next, end, summary)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             catalog,
             selector,
             log,
+            counters,
             sequence_floor,
             selected_through: sequence_floor,
         })
@@ -333,7 +366,7 @@ impl Journal {
         self.selector
             .lease
             .with_writer_epoch(
-                &hex::encode(root.owner),
+                &self.selector.lease.journal_holder(root.owner),
                 root.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
@@ -378,9 +411,10 @@ impl Journal {
                 MidgeError::Busy("extend the segment reservation before rotating".into())
             })?;
         self.selector.fenced = true;
-        let prefix = self.log.sync(durable)?;
+        let prefix = sync_wal(&mut self.log, &self.counters)?;
         self.log = install(
             &mut self.selector,
+            &self.counters,
             candidate,
             next,
             prefix.end,
@@ -395,12 +429,14 @@ impl Journal {
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.edit_catalog_at(self.proposal(publication)?, edit)
+        self.publish_catalog(self.proposal(publication)?, false, None, edit)
     }
 
-    fn edit_catalog_at<T>(
+    fn publish_catalog<T>(
         &mut self,
         mut candidate: Root,
+        retire_covered: bool,
+        operation: Option<&Operation>,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         self.ready()?;
@@ -414,27 +450,44 @@ impl Journal {
         let advances_wal = candidate.active != current.active;
         selector.fenced = true;
         if advances_wal {
-            self.log.sync(durable)?;
+            sync_wal(&mut self.log, &self.counters)?;
         }
         let mut result = Err(invalid("metadata staging did not run"));
         let fs = selector.fs.as_ref();
+        // Account only the manifest and intent set, including failed writes.
+        // WAL barriers, table syncs and ROOT replacement have separate counters.
+        let observed = operation.map(|op| account_fs(selector.fs.clone(), op.ledger()));
+        let metadata_fs = observed.as_deref().unwrap_or(fs);
         selector
             .lease
             .with_writer_epoch(
-                &hex::encode(current.owner),
+                &selector.lease.journal_holder(current.owner),
                 current.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
                     result = catalog
                         .sync_changes(&self.catalog, fs)
-                        .and_then(|()| encoded.store(fs, &candidate))
+                        .and_then(|()| {
+                            encoded.store(metadata_fs, &candidate)?;
+                            if let Some(op) = operation {
+                                op.snapshot_durable(candidate.manifest.length);
+                            }
+                            Ok(())
+                        })
                         .and_then(|()| super::history::check_extent(fs, &candidate));
                 },
             )
             .map_err(|e| e.into_writer_effect_error("metadata staging"))?;
         result?;
         selector.fenced = false;
-        selector.publish(candidate)?;
+        // The staged catalog is immutable and validated. Compute coverage
+        // from it before the one ROOT replacement that commits this flush.
+        if retire_covered && candidate.wal.is_some() {
+            if let Some(checkpoint) = super::history::checkpoint(fs, &candidate)? {
+                self.stage_checkpoint(checkpoint, &mut candidate)?;
+            }
+        }
+        self.selector.publish(candidate)?;
         if advances_wal {
             self.selected_through = self.log.last_sequence().max(self.sequence_floor);
         }
@@ -462,13 +515,20 @@ impl Journal {
     /// # Errors
     /// Rejects incomplete WAL coverage, split transactions and inconsistent output.
     pub fn prepare_flush(&mut self, id: Identity, flush: FrozenFlush<'_>) -> MidgeResult<()> {
-        self.prepare_flush_at(self.proposal(id)?, flush)
+        self.prepare_flush_at(self.proposal(id)?, flush, None)
     }
 
-    fn prepare_flush_at(&mut self, candidate: Root, flush: FrozenFlush<'_>) -> MidgeResult<()> {
+    fn prepare_flush_at(
+        &mut self,
+        candidate: Root,
+        flush: FrozenFlush<'_>,
+        operation: Option<&Operation>,
+    ) -> MidgeResult<()> {
         super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
         let id = candidate.publication;
-        self.edit_catalog_at(candidate, |catalog| flush.stage(catalog, id))
+        self.publish_catalog(candidate, false, operation, |catalog| {
+            flush.stage(catalog, id)
+        })
     }
 
     /// # Errors
@@ -480,7 +540,7 @@ impl Journal {
         level: u32,
         outputs: Vec<VerifiedTable>,
     ) -> MidgeResult<()> {
-        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs)
+        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs, None)
     }
 
     fn prepare_compaction_at(
@@ -489,9 +549,10 @@ impl Journal {
         inputs: Vec<Identity>,
         level: u32,
         outputs: Vec<VerifiedTable>,
+        operation: Option<&Operation>,
     ) -> MidgeResult<()> {
         let id = candidate.publication;
-        self.edit_catalog_at(candidate, |catalog| {
+        self.publish_catalog(candidate, false, operation, |catalog| {
             catalog.stage(id, inputs, level, None, outputs)
         })
     }
@@ -536,14 +597,16 @@ impl Journal {
         selector
             .lease
             .with_writer_epoch(
-                &hex::encode(current.owner),
+                &selector.lease.journal_holder(current.owner),
                 current.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
                     result = pending
                         .take()
                         .ok_or_else(|| invalid("repeated retirement"))
-                        .and_then(|checkpoint| checkpoint.stage(fs, candidate));
+                        .and_then(|checkpoint| {
+                            checkpoint.stage(fs, candidate, selector.private_history.as_mut())
+                        });
                 },
             )
             .map_err(|e| e.into_writer_effect_error("retirement"))?;
@@ -566,7 +629,7 @@ impl Journal {
     fn sync_selection(&mut self, candidate: Root, through: u64) -> MidgeResult<&Root> {
         candidate.validate_after(&self.selector.selected)?;
         self.selector.fenced = true;
-        self.log.sync(durable)?;
+        sync_wal(&mut self.log, &self.counters)?;
         self.selector.fenced = false;
         self.selector.publish(candidate)?;
         self.selected_through = through;

@@ -1,21 +1,43 @@
 //! A read cut outlives its writer without retaining any publication authority.
 use super::{
-    Arc, Catalog, CloudStorage, MidgeResult, OperationDeadline, Root, Writer, MAX_ROOT_BYTES,
+    Arc, Catalog, Identity, MidgeResult, OperationDeadline, RemoteStores, Root, Writer,
+    MAX_ROOT_BYTES,
 };
 use crate::selection::table::{PinnedTable, TableId};
+use cntryl_midge_core::io::traits::ReadObserver;
 use cntryl_midge_core::{common::resource_budget::ResourceReservation, io::Fs};
+use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_table::sst::read_memory::ReadMemory;
 
 pub struct CloudSelection {
-    pub(super) cloud: Arc<CloudStorage>,
+    pub(super) stores: RemoteStores,
+    pub(super) namespace: Identity,
     root: Root,
     catalog: Catalog,
     writer_epoch: u64,
     wal_through: u64,
+    read_cache: Option<Arc<RemoteBlockCache>>,
+    read_observer: Option<Arc<dyn ReadObserver>>,
+    _cut: Arc<super::retirement::Cut>,
     _charge: ResourceReservation,
 }
 
 impl Writer {
+    /// Share an advisory range cache across this writer's read snapshots.
+    /// Every pin still checks the selected generation against the provider.
+    #[must_use]
+    pub fn with_read_cache(mut self, cache: Arc<RemoteBlockCache>) -> Self {
+        self.read_cache = Some(cache);
+        self
+    }
+
+    /// Attribute provider reads from this writer's snapshots to their engine.
+    #[must_use]
+    pub fn with_read_observer(mut self, observer: Arc<dyn ReadObserver>) -> Self {
+        self.read_observer = Some(observer);
+        self
+    }
+
     /// Capture the exact catalog and provider verified by this writer.
     ///
     /// # Errors
@@ -35,10 +57,14 @@ impl Writer {
             .edit_memory
             .reserve(retained, "selected cloud catalog")?;
         let selected = Arc::new(CloudSelection {
-            cloud: self.store.cloud.clone(),
+            stores: self.store.stores.clone(),
+            namespace: self.current.namespace,
             root: root.clone(),
             catalog: self.catalog.clone(),
             writer_epoch: self.current.epoch,
+            read_cache: self.read_cache.clone(),
+            read_observer: self.read_observer.clone(),
+            _cut: self.retirement.pin(root.generation)?,
             wal_through: self
                 .wal_tip()
                 .map_or(root.anchor_sequence, |tip| tip.last_sequence),
@@ -52,7 +78,8 @@ impl Writer {
 impl CloudSelection {
     /// A WAL publication or grant may advance the root between catalog edits.
     pub(super) fn matches_catalog(&self, writer: &Writer) -> bool {
-        Arc::ptr_eq(&self.cloud, &writer.store.cloud)
+        self.stores.same_handles(&writer.store.stores)
+            && self.namespace == writer.current.namespace
             && self.writer_epoch == writer.current.epoch
             && self.root.database == writer.selected.database
             && self.root.owner == writer.selected.owner
@@ -100,10 +127,14 @@ impl CloudSelection {
         local: Arc<dyn Fs>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<PinnedTable> {
-        self.catalog
-            .live_table(id)?
-            .remote_view(local, self.cloud.clone(), deadline)?
-            .into_pin()
+        let mut view =
+            self.catalog
+                .live_table(id)?
+                .remote_view(local, self.stores.sst.clone(), deadline)?;
+        if let Some(cache) = &self.read_cache {
+            view = view.with_block_cache(cache.clone());
+        }
+        view.into_pin(self.read_observer.clone())
     }
 
     /// Unlike a snapshot, a manual compaction shares one deadline across the
@@ -121,7 +152,7 @@ impl CloudSelection {
             .saturating_add(size_of::<ResourceReservation>() + 2 * size_of::<usize>());
         let charge = memory.reserve(bytes, "cloud compaction input")?;
         table
-            .remote_view(staging, self.cloud.clone(), &deadline)?
+            .remote_view(staging, self.stores.sst.clone(), &deadline)?
             .into_compaction_pin(deadline, charge)
     }
 }

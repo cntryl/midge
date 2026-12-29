@@ -90,6 +90,35 @@ fn shared_rows(store: &ControlStore) -> MidgeResult<Vec<(Vec<u8>, u64)>> {
     Ok(rows)
 }
 
+/// Shutdown may checkpoint and retire every logged row. Read both sources
+/// through a new owner and a fresh cache, pinned to the same selected root.
+fn verify_released_rows(
+    fixture: &Fixture,
+    store: &ControlStore,
+    expected: &[(Vec<u8>, u64)],
+) -> MidgeResult<()> {
+    use crate::runtime::{read_snapshot::CloudSnapshot, ReadSnapshot};
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let writer = store.acquire([8; 16], &deadline)?;
+    let selected = writer.read_selection()?;
+    let recovered = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
+    let view = ReadSnapshot::try_from(CloudSnapshot {
+        fs: Arc::new(CrashDevice::new().fs()),
+        selected: &selected,
+        recovered: &recovered,
+        family: 0,
+        read_time_millis: 0,
+        memory: &memory,
+        deadline: &deadline,
+    })?;
+    for (key, sequence) in expected {
+        assert_eq!(view.get(key, *sequence)?, Some(b"live".to_vec()));
+        assert_eq!(view.get(key, u64::MAX)?, Some(b"live".to_vec()));
+    }
+    Ok(())
+}
+
 #[test]
 fn should_recover_every_confirmed_cloud_transaction_when_restarting_the_runtime() -> MidgeResult<()>
 {
@@ -148,17 +177,15 @@ fn should_recover_every_confirmed_cloud_transaction_when_restarting_the_runtime(
         after_ack,
         [(b"async".to_vec(), first), (b"strict".to_vec(), second)]
     );
-    assert_eq!(snapshot.get(b"shutdown", third)?, Some(b"live".to_vec()));
+    for (key, sequence) in [
+        (b"async".as_slice(), first),
+        (b"strict", second),
+        (b"shutdown", third),
+    ] {
+        assert_eq!(snapshot.get(key, sequence)?, Some(b"live".to_vec()));
+    }
     assert!(fourth > genesis.sequence_limit);
-    assert_eq!(
-        after_reopen,
-        [
-            (b"async".to_vec(), first),
-            (b"strict".to_vec(), second),
-            (b"shutdown".to_vec(), third),
-            (b"reopened".to_vec(), fourth),
-        ]
-    );
+    assert_eq!(after_reopen, [(b"reopened".to_vec(), fourth)]);
     handle.shutdown(TIMEOUT)?;
     drop(restarted);
     Ok(())
@@ -201,8 +228,7 @@ fn should_extend_both_grants_when_strict_writes_cross_the_initial_limits() -> Mi
     // Assert
     assert!(commits[1].1 > genesis.sequence_limit);
     assert!(commits.windows(2).all(|pair| pair[0].1 < pair[1].1));
-    assert_eq!(shared_rows(&store)?, commits);
-    Ok(())
+    verify_released_rows(&fixture, &store, &commits)
 }
 
 #[test]

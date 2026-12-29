@@ -5,9 +5,9 @@
 //! The fault-injection target runs serially because failpoints are global.
 
 use cntryl_midge::{
-    Bytes, Engine, MidgeError, MidgeResult, OpenOptions, Query, RecoveryPolicy, TransactionMode,
-    WriteOptions,
+    Bytes, Engine, MidgeError, MidgeResult, OpenOptions, Query, TransactionMode, WriteOptions,
 };
+use cntryl_midge_durability::RecoveryPolicy;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -94,7 +94,6 @@ fn install_publication_hold(
 fn options(path: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(path, "compaction-deadline", "owned-publication")
         .background_compaction(false)
-        .recovery_policy(RecoveryPolicy::Strict)
         .storage_io_timeout(Duration::from_secs(4))
         .runtime_response_timeout(CALLER_BUDGET)
         .build()
@@ -317,7 +316,6 @@ const FLUSH_INSTALLED_HOOK: &str = "midge::flush_worker::before_wal_prune";
 fn crash_overlap_options(path: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(path, "compaction-deadline", "overlap-crash")
         .background_compaction(false)
-        .recovery_policy(RecoveryPolicy::Strict)
         .lease_ttl(Duration::from_secs(18))
         .lease_clock_skew_tolerance(Duration::ZERO)
         .storage_io_timeout(Duration::from_secs(4))

@@ -42,7 +42,9 @@ fn mutating_open(options: OpenOptions) -> bool {
 }
 
 fn payload(path: &FsPath) -> Payload {
-    if path.0.strip_suffix(".tmp") == Some(crate::metadata::files::MANIFEST_SNAPSHOT) {
+    if path.0.starts_with("MANIFEST-")
+        || path.0.strip_suffix(".tmp") == Some(crate::metadata::files::MANIFEST_SNAPSHOT)
+    {
         Payload::Snapshot
     } else if path.0 == crate::metadata::files::JOURNAL {
         Payload::Journal

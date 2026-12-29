@@ -63,6 +63,62 @@ fn should_exclude_every_buffered_transaction_begin_when_pinning_a_flush() -> Mid
 }
 
 #[test]
+fn should_refuse_a_cloud_flush_before_upload_when_the_sst_namespace_changes() -> MidgeResult<()> {
+    use crate::selection::remote::{ControlStore, RemoteStores};
+    use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
+
+    // Arrange
+    let cloud = SimulatedObjectStore::eager();
+    let prefix = |name: &str| Arc::new(CloudStorage::new(Arc::new(cloud.process()), name.into()));
+    let shared = prefix("db");
+    let tables = prefix("tables");
+    let store = ControlStore::with_stores(
+        RemoteStores::new(shared.clone(), shared, tables.clone()),
+        DATABASE,
+        Arc::new(SimulatedClock::new()),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+    )?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let frozen = store.recover_memtables(None, &deadline, &memory)?;
+    let task = CloudFlush {
+        installed: writer.read_selection()?,
+        fs,
+        family: 0,
+        through: frozen.through,
+        memtable: frozen.memtables[&0].clone(),
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let owner = writer.into_cache_owner(memory, DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let flush = ResourceBudget::new(1024 * 1024);
+    Namespace::new(DATABASE, [99; 16], Roles::SST)?.claim_cloud(&prefix("other"), "", &deadline)?;
+    BlockingCloud::new(&tables, &deadline).put_with_headers(
+        "NAMESPACE",
+        cloud.object("other/NAMESPACE").unwrap(),
+        vec![],
+    )?;
+    let before = cloud.image();
+
+    // Act
+    let result = owner.flush_handle().publish(task, &flush, &deadline);
+
+    // Assert
+    assert!(result.is_err(), "accepted a foreign SST store");
+    assert_eq!(cloud.image().objects, before.objects);
+    assert_eq!(flush.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_withhold_a_cloud_flush_on_pressure_or_missing_immutable_generation() -> MidgeResult<()> {
     // Arrange
     let cloud = SimulatedObjectStore::eager();

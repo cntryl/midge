@@ -14,6 +14,41 @@ use std::sync::Arc;
 #[cfg(test)]
 mod cache_tests;
 
+/// Actor tests reopen the exact committed publication, including intents,
+/// without going through an engine startup path.
+#[cfg(test)]
+pub(crate) fn restore_actor_publication(
+    cloud: &CloudStorage,
+    store: &dyn LeaderStore,
+    root: &Arc<dyn cntryl_midge_core::io::Fs>,
+) -> MidgeResult<()> {
+    let deadline = OperationDeadline::from_budget(cloud.callback_timeout());
+    let selected = store
+        .read_committed_metadata(deadline.remaining())
+        .map_err(|err| err.into_validation_error("test publication"))?;
+    let CloudMetadataHead::Committed(generation) = selected else {
+        return Err(MidgeError::RecoveryFailed(
+            "expected committed actor publication".into(),
+        ));
+    };
+    let bodies = read_committed_metadata_bodies_within(cloud, &generation, &deadline)?;
+    decode_generation_manifest(&generation, &bodies, &deadline)?;
+    for (path, bytes) in bodies {
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            root.create_dir_all(&FsPath::new(dir))
+                .map_err(FsError::into_midge)?;
+        }
+        cntryl_midge_core::io::staging::stage_bytes(
+            root,
+            &FsPath::new(format!("{path}.tmp")),
+            &FsPath::new(path),
+            &bytes,
+            MidgeError::Internal,
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct FileFingerprint {
     length: usize,
@@ -266,31 +301,20 @@ pub(super) fn read_committed_metadata_bodies_reserved_within(
     deadline: &OperationDeadline,
     reservation: Option<Arc<ResourceReservation>>,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
-    read_selected_bodies(cloud, generation, deadline, reservation, None)
-}
-
-pub(crate) fn read_selected_bodies(
-    cloud: &CloudStorage,
-    generation: &CloudMetadataGeneration,
-    deadline: &OperationDeadline,
-    reservation: Option<Arc<ResourceReservation>>,
-    mut versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
-) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
     if generation.id == SharedGenerationId::NONE {
         return Err(MidgeError::Corruption(
             "committed metadata has zero generation ordinal".into(),
         ));
     }
     if generation.uses_format_10() {
-        return read_format_10_bodies(cloud, generation, deadline, reservation, versions);
+        return read_format_10_bodies(cloud, generation, deadline, reservation);
     }
     if super::metadata_chain::is_chain(generation) {
-        let bodies = super::metadata_chain::read_selected_chain(
+        let bodies = super::metadata_chain::read_with_cut_reserved(
             cloud,
             generation,
             deadline,
             reservation,
-            versions,
         )?
         .0;
         for required in [files::FORMAT, files::MANIFEST_SNAPSHOT] {
@@ -335,13 +359,12 @@ pub(crate) fn read_selected_bodies(
                 "shared metadata has an invalid immutable object key".into(),
             ));
         }
-        let data =
-            read_selected_object(&io, object, versions.as_deref_mut())?.ok_or_else(|| {
-                MidgeError::Corruption(format!(
-                    "committed cloud metadata '{}' is missing",
-                    object.file_name
-                ))
-            })?;
+        let data = io.get_optional(&object.object_key)?.ok_or_else(|| {
+            MidgeError::Corruption(format!(
+                "committed cloud metadata '{}' is missing",
+                object.file_name
+            ))
+        })?;
         if u64::try_from(data.len()).unwrap_or(u64::MAX) != object.len
             || crc32c::crc32c(&data) != object.crc32c
         {
@@ -369,36 +392,11 @@ pub(crate) fn read_selected_bodies(
     Ok(bodies)
 }
 
-pub(super) fn read_selected_object(
-    io: &BlockingCloud<'_>,
-    object: &cntryl_midge_durability::lease::CloudMetadataObject,
-    versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
-) -> MidgeResult<Option<Vec<u8>>> {
-    let Some(versions) = versions else {
-        return io.get_optional(&object.object_key);
-    };
-    let Some(version) = io.range_identity(&object.object_key)? else {
-        return Ok(None);
-    };
-    if version.size != object.len {
-        return Err(MidgeError::Corruption(format!(
-            "committed cloud object '{}' has an invalid length",
-            object.file_name
-        )));
-    }
-    versions.insert(object.object_key.clone(), version.clone());
-    if version.size == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    io.get_identity_range(&object.object_key, version)
-}
-
 fn read_format_10_bodies(
     cloud: &CloudStorage,
     generation: &CloudMetadataGeneration,
     deadline: &OperationDeadline,
     reservation: Option<Arc<ResourceReservation>>,
-    mut versions: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
 ) -> MidgeResult<BTreeMap<String, Vec<u8>>> {
     cntryl_midge_durability::lease::cloud::validate_metadata_generation(generation)
         .map_err(|error| MidgeError::Corruption(error.to_string()))?;
@@ -417,12 +415,9 @@ fn read_format_10_bodies(
                 object.file_name
             ))
         };
-        let data = if let Some(versions) = versions.as_deref_mut() {
-            read_selected_object(&io, object, Some(versions))?
-        } else {
-            io.get_exact_len(&object.object_key, object.len)?
-        }
-        .ok_or_else(missing)?;
+        let data = io
+            .get_exact_len(&object.object_key, object.len)?
+            .ok_or_else(missing)?;
         if u64::try_from(data.len()).unwrap_or(u64::MAX) != object.len
             || crc32c::crc32c(&data) != object.crc32c
         {
@@ -1529,28 +1524,37 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_hydration_before_writing_cache_when_catalog_retired_with_a_newer_generation() {
+    fn should_refuse_wal_retirement_when_the_committed_generation_has_changed() -> MidgeResult<()> {
         // Arrange
         let fixture = Fixture::new();
-        fixture.mirror().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let root = cntryl_midge_core::io::real::test_root(cache.path());
+        fixture.mirror()?;
+        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(5));
+        let snapshot = SharedMetadataSnapshot::new(
+            Arc::clone(&fixture.cloud),
+            ResourceBudget::new(1024 * 1024),
+            fixture.store.clone(),
+            "writer".into(),
+            1,
+            fixture.lock.clone(),
+        );
+        let old = snapshot.committed_retirement_authority_within(&deadline)?;
+        old.verify_current(&deadline)?;
+        cntryl_midge_core::io::staging::stage_bytes(
+            &fixture.fs,
+            &FsPath::new("intent.tmp"),
+            &FsPath::new(files::INTENT_LOG),
+            b"{}",
+            MidgeError::Internal,
+        )?;
+        fixture.mirror()?;
+
         // Act
-        let result =
-            crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata_within(
-                &fixture.cloud,
-                fixture.store.as_ref(),
-                &root,
-                cache.path(),
-                cntryl_midge_durability::RecoveryPolicy::Salvage,
-                SharedGenerationId::FIRST.checked_next().unwrap(),
-                &DeadlineScope::new(OperationDeadline::from_budget(
-                    std::time::Duration::from_secs(5),
-                )),
-            );
+        let stale = old.verify_current(&deadline);
+
         // Assert
-        assert!(matches!(result, Err(MidgeError::RecoveryFailed(_))));
-        assert!(!root.exists(&FsPath::new(files::FORMAT)).unwrap());
-        assert!(!root.exists(&FsPath::new(files::MANIFEST_SNAPSHOT)).unwrap());
+        assert!(matches!(stale, Err(MidgeError::Fenced(_))));
+        let current = snapshot.committed_retirement_authority_within(&deadline)?;
+        assert!(current.generation_id() > old.generation_id());
+        current.verify_current(&deadline)
     }
 }

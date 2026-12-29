@@ -14,14 +14,8 @@
 //! Point operations (get, put, delete, scan) are methods on Transaction.
 //! Transaction finalization and range tombstones are also transaction-scoped.
 
-#[cfg(test)]
-use crate::runtime::RuntimeState;
 use crate::runtime::{next_request_id, Runtime, RuntimeHandle, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-#[cfg(test)]
-use cntryl_midge_durability::lease::PrimaryLease;
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -49,9 +43,9 @@ pub(crate) use verification::{CapturedSelection, VerificationBarrierGuard};
 
 pub use api::{
     BlockCachePolicy, CloudWritePolicy, ConflictPolicy, Direction, DurabilityPolicy, Goal,
-    IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, RecoveryPolicy,
-    ScanIterator, SharedMemoryBudget, Storage, Transaction, TransactionMode, Value,
-    WorkloadProfile, WriteOptions,
+    IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator,
+    SharedMemoryBudget, Storage, Transaction, TransactionMode, Value, WorkloadProfile,
+    WriteOptions,
 };
 pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;
@@ -142,103 +136,12 @@ impl Drop for Engine {
     }
 }
 
-#[cfg(test)]
-type CloudSstRecoveryProof = crate::runtime::cloud_startup::CloudSstRecoveryProof;
-
 impl Engine {
     #[cfg(feature = "internal-testing")]
     pub(crate) fn checkpoint_metrics(
         &self,
     ) -> cntryl_midge_durability::metadata::accounting::MetricsHandle {
         self.metadata_accounting.clone()
-    }
-
-    #[cfg(test)]
-    fn blocking_cloud_get(
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-        key: &str,
-    ) -> MidgeResult<Vec<u8>> {
-        crate::runtime::cloud_startup::cloud_io::BlockingCloudIo::new(cloud).get(key)
-    }
-
-    #[cfg(test)]
-    fn blocking_cloud_put(
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-        key: &str,
-        data: Vec<u8>,
-    ) -> MidgeResult<()> {
-        crate::runtime::cloud_startup::cloud_io::BlockingCloudIo::new(cloud).put(key, data)
-    }
-
-    #[cfg(test)]
-    fn hydrate_cloud_metadata(
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-        lease: &cntryl_midge_durability::lease::CloudStorageLease,
-        db_path: &Path,
-        recovery_policy: RecoveryPolicy,
-    ) -> MidgeResult<()> {
-        crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
-            cloud,
-            lease
-                .get_leader_store()
-                .expect("provider-backed test lease has a leader store")
-                .as_ref(),
-            &cntryl_midge_core::io::real::test_root(db_path),
-            db_path,
-            recovery_policy,
-        )
-    }
-
-    #[cfg(test)]
-    fn mirror_cloud_metadata(
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-        lease: &cntryl_midge_durability::lease::CloudStorageLease,
-        db_path: &Path,
-        recovery_policy: RecoveryPolicy,
-    ) -> MidgeResult<()> {
-        let store = lease
-            .get_leader_store()
-            .expect("provider-backed test lease has a leader store");
-        crate::runtime::cloud_startup::CloudStartupRecovery::mirror_cloud_metadata(
-            cloud,
-            &cntryl_midge_core::io::real::test_root(db_path),
-            recovery_policy,
-            crate::runtime::hybrid_persistence::CloudMetadataMirrorAuthority {
-                store: store.as_ref(),
-                holder_id: &lease.holder_id(),
-                writer_epoch: lease.epoch(),
-            },
-            &crate::runtime::MetadataPublicationLock::default(),
-            |_| Ok(()),
-        )
-    }
-
-    #[cfg(test)]
-    fn validate_manifest_ssts_in_store(
-        state: &mut RuntimeState,
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-    ) -> MidgeResult<()> {
-        crate::runtime::cloud_startup::CloudStartupRecovery::validate_manifest_ssts_in_store(
-            state, cloud,
-        )
-    }
-
-    #[cfg(test)]
-    fn ensure_named_sst_cache_from_cloud_storage(
-        state: &mut RuntimeState,
-        cloud: &cntryl_midge_storage::cloud::CloudStorage,
-        sst_proofs: impl IntoIterator<Item = CloudSstRecoveryProof>,
-    ) -> MidgeResult<()> {
-        crate::runtime::cloud_startup::CloudStartupRecovery::ensure_named_sst_cache_from_cloud_storage(
-            state, cloud, sst_proofs,
-        )
-    }
-
-    #[cfg(test)]
-    fn cloud_recovery_sst_proofs_for_intent_replay(
-        state: &RuntimeState,
-    ) -> Vec<CloudSstRecoveryProof> {
-        crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(state)
     }
 
     /// Open a database with explicit environment selection.
@@ -253,20 +156,16 @@ impl Engine {
     #[tracing::instrument(level = "info", skip_all)]
     pub fn open(mut opts: OpenOptions) -> MidgeResult<Self> {
         #[cfg(feature = "internal-testing")]
-        let prepared_attempt = opts.assigned_writer.as_ref().map(|_| opts.prepared.clone());
+        // Assigned writers always verify the selected cut from storage.
+        let cold_fallback = opts.assigned_writer.is_some();
         let handoff_options = opts.handoff.clone().map(|config| {
             let mut serving = opts.clone();
-            serving.prepared = None;
-            serving.handoff_cache = None;
             serving.assigned_writer = None;
             serving.handoff_point = None;
             (handoff::Control::for_open(config, &mut opts), serving)
         });
         let mut engine = startup::EngineStartup::open_owned(opts)?;
         if let Some((control, opts)) = handoff_options {
-            #[cfg(feature = "internal-testing")]
-            let cold_fallback =
-                prepared_attempt.is_some_and(|stage| stage.is_none_or(|stage| !stage.was_reused()));
             engine.handoff = Some(handoff::Incumbent::start(
                 &engine,
                 opts,
@@ -276,23 +175,6 @@ impl Engine {
             )?);
         }
         Ok(engine)
-    }
-
-    /// Upgrade a closed FORMAT 9 database to FORMAT 10.
-    ///
-    /// The operation verifies the legacy metadata, retains the FORMAT 9
-    /// source files, and switches the durable format marker after the new
-    /// metadata is complete. Retrying a completed upgrade verifies the
-    /// selected metadata. Cloud upgrades record a permanent compatibility
-    /// gate that keeps older writers out before selecting the new metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database cannot be fenced for maintenance,
-    /// its legacy metadata has an ambiguous boundary, or the new metadata
-    /// and marker cannot be durably selected.
-    pub fn upgrade_format_9(opts: &OpenOptions, timeout: Duration) -> MidgeResult<()> {
-        startup::format_upgrade::upgrade(opts, timeout)
     }
 
     /// Get an existing column family by name.
@@ -792,32 +674,6 @@ impl Engine {
 
     // === Column Family Lifecycle ===
 
-    /// Checkpoint the manifest after a column-family change has committed.
-    ///
-    /// The change is already durable in the manifest journal and applied to
-    /// the local registry, so a checkpoint failure must not report the DDL as
-    /// rejected: a caller would retry a create that exists or a drop that
-    /// already happened. The runtime records a failed checkpoint as a
-    /// persistence anomaly; a request that never reached it is only logged.
-    fn checkpoint_after_committed_ddl(&self, operation: &'static str) {
-        if self.cloud_mode {
-            return;
-        }
-        let outcome = next_request_id().and_then(|request_id| {
-            self.runtime_handle
-                .send_and_wait(RuntimeMsg::ManifestPersist {
-                    request_id,
-                    origin: cntryl_midge_durability::metadata::accounting::Origin::Ddl,
-                })
-        });
-        match outcome {
-            Ok(RuntimeResponse::Error { error, .. }) | Err(error) => {
-                tracing::warn!(operation, %error, "manifest checkpoint after committed DDL failed");
-            }
-            Ok(_) => {}
-        }
-    }
-
     /// Create a new column family with the given name
     ///
     /// # Errors
@@ -849,7 +705,6 @@ impl Engine {
         match response {
             RuntimeResponse::ColumnFamilyCreated { cf_id, .. } => {
                 let handle = ColumnFamilyHandle::new(cf_id, name.to_string());
-                self.checkpoint_after_committed_ddl("create_column_family");
 
                 Ok(handle)
             }
@@ -942,7 +797,6 @@ impl Engine {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&cf_id);
                 }
-                self.checkpoint_after_committed_ddl("drop_column_family");
 
                 Ok(())
             }

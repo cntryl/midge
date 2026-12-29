@@ -2,10 +2,10 @@
 
 use super::format10_admission::{AdmissionPhase, AdmissionRecord, Format10AdmissionStore};
 use super::format10_writer::Format10Writer;
-use super::metadata_snapshot::{CloudMetadataMirrorAuthority, CloudMetadataMirrorContext};
-use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use super::metadata_snapshot::CloudMetadataMirrorContext;
+use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{CloudMetadataGeneration, CloudMetadataHead};
-use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
+use cntryl_midge_storage::cloud::BlockingCloud;
 use cntryl_midge_storage::{
     StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome, StoragePrecondition,
     StorageRequest,
@@ -223,26 +223,6 @@ pub(super) fn collect_after_commit(
         retained = state.totals.retained,
         "cloud manifest retention counters"
     );
-}
-
-/// Release the slots that failed upgrades to FORMAT 10 left behind. Each upgrade
-/// runs under its own writer epoch and no migration is pending, so every slot
-/// belongs to an upgrade that can no longer complete.
-pub(crate) fn reclaim_failed_format10_upgrades(
-    cloud: &CloudStorage,
-    deadline: &OperationDeadline,
-    authority: CloudMetadataMirrorAuthority<'_>,
-    source: &CloudMetadataGeneration,
-) -> MidgeResult<()> {
-    let context = CloudMetadataMirrorContext {
-        cloud,
-        fs: &cntryl_midge_core::io::MockFs::new(),
-        publication_lock: &crate::runtime::MetadataPublicationLock::default(),
-        lock_wait_budget: Duration::ZERO,
-        deadline,
-        authority,
-    };
-    reclaim_format10_stages(&context, source, None)
 }
 
 /// Release the slots of publications that can never be selected. The caller

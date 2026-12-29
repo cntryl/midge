@@ -1,8 +1,8 @@
 //! Workers can verify sealed uploads concurrently without writer authority.
 //! Only the live writer can attach a verified successor to its current chain.
 use super::{
-    history, BlockingCloud, CloudStorage, ControlStore, Identity, Link, MidgeError, MidgeResult,
-    OperationDeadline, Root, Writer,
+    history, BlockingCloud, ControlStore, Identity, Link, MidgeError, MidgeResult,
+    OperationDeadline, RemoteStores, Root, Writer,
 };
 use crate::selection::{
     invalid, local,
@@ -14,7 +14,6 @@ use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::traits::SelectedWalPrefix;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::io::{FsError, ReadFs};
-use std::sync::Arc;
 
 mod cache;
 #[cfg(test)]
@@ -23,14 +22,17 @@ pub(in crate::selection) use cache::{CacheUpload, StagedCacheWal};
 
 #[derive(Clone)]
 pub struct UploadPlan {
-    cloud: Arc<CloudStorage>,
+    stores: RemoteStores,
+    namespace: Identity,
     reservation: Root,
     sequence_floor: u64,
     segment_floor: u64,
 }
 
 pub struct StagedWal {
-    cloud: Arc<CloudStorage>,
+    // The WAL prefix alone cannot identify the control that issued the grant.
+    stores: RemoteStores,
+    namespace: Identity,
     database: Identity,
     owner: Identity,
     epoch: u64,
@@ -135,7 +137,9 @@ impl UploadPlan {
             return Err(invalid("unreserved or changed WAL upload"));
         }
         wal::check_writer(root, prefix.segment, previous, bytes)?;
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        self.stores
+            .check_prefix(&self.stores.wal, root.database, self.namespace, deadline)?;
+        let io = BlockingCloud::new(&self.stores.wal, deadline);
         let key = history::key(prefix);
         // A previous worker may already have uploaded a segment that never
         // reached selection. Presence only avoids another create. Both paths
@@ -145,7 +149,8 @@ impl UploadPlan {
         }
         let proof = history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
         Ok(StagedWal {
-            cloud: self.cloud.clone(),
+            stores: self.stores.clone(),
+            namespace: self.namespace,
             database: root.database,
             epoch: root.epoch,
             owner: root.owner,
@@ -177,7 +182,8 @@ impl Writer {
             ));
         }
         Ok(UploadPlan {
-            cloud: self.store.cloud.clone(),
+            stores: self.store.stores.clone(),
+            namespace: self.current.namespace,
             reservation: self.selected.clone(),
             sequence_floor: self.sequence_floor,
             segment_floor: self.segment_floor,
@@ -196,7 +202,8 @@ impl Writer {
         if staged.owner != self.current.owner
             || staged.epoch != self.current.epoch
             || staged.database != candidate.database
-            || !Arc::ptr_eq(&staged.cloud, &self.store.cloud)
+            || staged.namespace != self.current.namespace
+            || !staged.stores.same_handles(&self.store.stores)
         {
             return Err(MidgeError::Fenced("foreign WAL upload".into()));
         }
@@ -206,9 +213,10 @@ impl Writer {
         for &txn in staged.proof.first.values() {
             self.catalog.admit_append(txn)?;
         }
-        let io = BlockingCloud::new(&self.store.cloud, deadline);
+        self.check_staging(deadline)?;
+        let io = self.store.io(deadline);
         history::extend(
-            &io,
+            &io.wal,
             &mut candidate,
             staged.prefix,
             staged.proof.summary.clone(),
@@ -227,17 +235,19 @@ impl ControlStore {
         &self,
         fs: &dyn ReadFs,
         cache: &Root,
+        namespace: Identity,
         snapshot: &mut super::Snapshot,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
         let plan = UploadPlan {
-            cloud: self.cloud.clone(),
+            stores: self.stores.clone(),
+            namespace,
             reservation: cache.clone(),
             sequence_floor: cache.anchor_sequence,
             segment_floor: cache.retired,
         };
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        let io = self.io(deadline);
         crate::selection::history::unpublished_prefixes(fs, cache, snapshot.tip, |prefix| {
             let (staged, _resident) =
                 plan.stage_prefix(fs, prefix, snapshot.tip, memory, deadline, Stage::Recover)?;
@@ -245,7 +255,7 @@ impl ControlStore {
             // Each intermediate history head has a distinct immutable name.
             snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
             history::extend(
-                &io,
+                &io.wal,
                 &mut snapshot.root,
                 prefix,
                 staged.proof.summary,
@@ -277,8 +287,8 @@ impl ControlStore {
         visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<Root> {
         let (_, _, snapshot) = self.recover(deadline)?;
-        let io = BlockingCloud::new(&self.cloud, deadline);
-        history::walk(&io, &snapshot.root, &snapshot.catalog, visit)?;
+        let io = self.io(deadline);
+        history::walk(&io.wal, &snapshot.root, &snapshot.catalog, visit)?;
         Ok(snapshot.root)
     }
 }

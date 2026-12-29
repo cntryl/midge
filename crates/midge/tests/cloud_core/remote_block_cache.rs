@@ -1,12 +1,11 @@
 //! Remote SST blocks are cached on local disk (#938): a working set larger than
-//! the block cache stops paying a provider range read per miss once warm, and a
-//! cold reader open costs one HEAD plus one tail read instead of one request
-//! per metadata block.
+//! the block cache stops paying a provider range read per miss once warm.
+//! Opening the selected view pins each generation before the first lookup.
 
 use cntryl_midge::__internal::simulation::{Operation, Schedule, SimulatedObjectStore};
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, EngineHealth, MemoryBudget, OpenOptions,
-    RecoveryPolicy, TransactionMode, WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, MidgeError, OpenOptions,
+    TransactionMode, WriteOptions,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -89,7 +88,7 @@ fn range_reads(store: &SimulatedObjectStore) -> u64 {
 fn should_preserve_foreign_files_when_reopening_a_cloud_cache() {
     // Arrange
     let seed = tempfile::tempdir().expect("initial cache");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     Engine::open(provider_options(seed.path(), &store))
         .expect("seed database")
         .shutdown(Duration::from_secs(10))
@@ -101,15 +100,13 @@ fn should_preserve_foreign_files_when_reopening_a_cloud_cache() {
     std::fs::write(&file, b"user data").expect("pre-existing file");
 
     // Act
-    for _ in 0..2 {
-        Engine::open(provider_options(dir.path(), &store))
-            .expect("open")
-            .shutdown(Duration::from_secs(10))
-            .expect("close");
+    let before = store.image();
+    let result = Engine::open(provider_options(dir.path(), &store));
 
-        // Assert
-        assert_eq!(std::fs::read(&file).expect("retained file"), b"user data");
-    }
+    // Assert
+    assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(std::fs::read(&file).expect("retained file"), b"user data");
+    assert_eq!(store.image().objects, before.objects);
 }
 
 fn requests(store: &SimulatedObjectStore) -> BTreeMap<Operation, u64> {
@@ -122,8 +119,8 @@ fn read_working_set(engine: &Engine, cf_id: u32) {
         .expect("read transaction");
     for step in 0..1_024_usize {
         let index = (step * 97) % (SST_COUNT * KEYS_PER_SST);
-        let value = tx.get(&key(index)).expect("get").expect("key present");
-        assert_eq!(value.len(), VALUE_BYTES);
+        let actual = tx.get(&key(index)).expect("get").expect("key present");
+        assert_eq!(actual.as_ref(), value(index).as_slice(), "key {index}");
     }
 }
 
@@ -131,7 +128,7 @@ fn read_working_set(engine: &Engine, cf_id: u32) {
 fn should_cut_provider_range_reads_tenfold_given_working_set_four_times_block_cache_when_warm() {
     // Arrange: a cold engine whose working set is four times its block cache.
     let dir = tempfile::tempdir().expect("database directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let mut engine = cold_engine(dir.path(), &store);
     let cf = engine.get_column_family("data").expect("recovered CF");
     let before_cold = range_reads(&store);
@@ -160,25 +157,28 @@ fn should_cut_provider_range_reads_tenfold_given_working_set_four_times_block_ca
 fn should_open_cold_reader_with_at_most_two_provider_requests_given_published_sst_when_read() {
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let mut engine = cold_engine(dir.path(), &store);
     let cf = engine.get_column_family("data").expect("recovered CF");
     let before = requests(&store);
 
-    // Act: the first read of one SST opens its reader and fetches one block.
+    // Act: the selected reader is already pinned at startup.
     let tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("read transaction");
-    assert!(tx.get(&key(0)).expect("get").is_some());
+    assert_eq!(
+        tx.get(&key(0)).unwrap().as_deref(),
+        Some(value(0).as_slice())
+    );
     let after = requests(&store);
 
-    // Assert: one HEAD, one tail read for the metadata, one block read.
+    // Assert: the first lookup reuses the pin and reads only relevant pages.
     let delta = |operation: Operation| {
         after.get(&operation).copied().unwrap_or(0) - before.get(&operation).copied().unwrap_or(0)
     };
-    assert_eq!(delta(Operation::Head), 1, "HEAD requests");
+    assert_eq!(delta(Operation::Head), 0, "redundant HEAD after startup");
     assert!(
-        delta(Operation::RangeRead) <= 2,
+        (1..=2).contains(&delta(Operation::RangeRead)),
         "{} range reads for a cold open plus one block",
         delta(Operation::RangeRead)
     );
@@ -201,7 +201,7 @@ fn cache_files(dir: &Path) -> Vec<std::path::PathBuf> {
 fn should_fall_through_to_provider_given_corrupted_cache_files_when_read() {
     // Arrange: a warm cache, then every cached entry is corrupted on disk.
     let dir = tempfile::tempdir().expect("database directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let mut engine = cold_engine(dir.path(), &store);
     let cf = engine.get_column_family("data").expect("recovered CF");
     read_working_set(&engine, cf.id());
@@ -246,7 +246,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
     // is on disk before the entries it evicts are removed.
     const IN_FLIGHT_SLACK: u64 = 2 * 64 * 1024;
     let dir = tempfile::tempdir().expect("database directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let options = |cache: &Path| {
         OpenOptions::cloud(
             cache,
@@ -291,7 +291,8 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .expect("read transaction");
         for index in 0..SSTS * KEYS_PER_SST {
-            assert!(tx.get(&key(index)).expect("get").is_some());
+            let actual = tx.get(&key(index)).expect("get").expect("key present");
+            assert_eq!(actual.as_ref(), value(index).as_slice(), "key {index}");
         }
     }
     let cached_bytes: u64 = cache_files(dir.path())
@@ -319,19 +320,19 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
 }
 
 #[test]
-fn should_keep_disk_cache_given_salvaged_local_sst_when_reading_published_sst() {
+fn should_preserve_the_local_copy_when_remote_sst_damage_is_detected() {
     // Arrange: four published SSTs; the remote copy of one is corrupted while
-    // a verified local copy survives, so a salvage open retains it and
-    // rebuilds its SST read view around that override.
+    // a verified local copy survives. Strict writable startup refuses the
+    // remote damage and retains the local bytes for read-only inspection.
     let dir = tempfile::tempdir().expect("database directory");
-    let seed = SimulatedObjectStore::eager();
+    let seed = SimulatedObjectStore::versioned(Schedule::Eager);
     let mut seeded = cold_engine(dir.path(), &seed);
     seeded
         .shutdown(Duration::from_secs(30))
         .expect("release the seed lease");
     drop(seeded);
     let mut image = seed.image();
-    let salvaged = image
+    let remote_sst = image
         .objects
         .keys()
         .find(|key| {
@@ -341,11 +342,11 @@ fn should_keep_disk_cache_given_salvaged_local_sst_when_reading_published_sst() 
         })
         .cloned()
         .expect("a published SST");
-    let basename = salvaged.rsplit('/').next().expect("object basename");
-    let local = dir.path().join("sst").join(basename);
-    std::fs::create_dir_all(local.parent().expect("sst dir")).expect("local sst dir");
-    std::fs::write(&local, &image.objects[&salvaged]).expect("preserve the local copy");
-    image.objects.get_mut(&salvaged).expect("remote copy")[0] ^= 1;
+    let basename = remote_sst.rsplit('/').next().expect("object basename");
+    let local = dir.path().join(basename);
+    let original = image.objects[&remote_sst].clone();
+    std::fs::write(&local, &original).expect("preserve the local copy");
+    image.objects.get_mut(&remote_sst).expect("remote copy")[0] ^= 1;
     let store = SimulatedObjectStore::from_image(Schedule::Eager, &image);
     let options = OpenOptions::cloud(
         dir.path(),
@@ -357,36 +358,13 @@ fn should_keep_disk_cache_given_salvaged_local_sst_when_reading_published_sst() 
     .object_store_for_testing(Arc::new(store.process()))
     .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
     .background_compaction(false)
-    .recovery_policy(RecoveryPolicy::Salvage)
     .build()
-    .expect("salvage options");
+    .expect("strict options");
 
-    // Act: a salvage open, then two passes over every SST.
-    let mut engine = Engine::open(options).expect("salvage reopen");
-    let cf = engine.get_column_family("data").expect("recovered CF");
-    assert!(
-        local.exists(),
-        "salvage must preserve the only verified SST copy"
-    );
-    assert_eq!(
-        engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("metrics")
-            .health,
-        EngineHealth::SalvageMode,
-        "the open retained the local copy and rebuilt its SST read view"
-    );
-    read_working_set(&engine, cf.id());
-    let before_warm = range_reads(&store);
-    read_working_set(&engine, cf.id());
-    let warm_reads = range_reads(&store) - before_warm;
+    // Act
+    let result = Engine::open(options);
 
-    // Assert: the published SSTs are served from the disk cache, so the warm
-    // pass reaches the provider for nothing.
-    assert_eq!(
-        warm_reads, 0,
-        "salvage recovery dropped the remote block cache: {warm_reads} range reads warm"
-    );
-    engine.shutdown(Duration::from_secs(30)).expect("shutdown");
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    assert_eq!(std::fs::read(&local).unwrap(), original);
 }

@@ -78,7 +78,7 @@ fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
 fn should_fsync_async_writes_when_remote_publication_is_delayed() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let options = provider_builder(cache.path(), &store, &clock)
         .transaction_memory_pool_size(8 * 1024)
@@ -115,7 +115,7 @@ fn should_fsync_async_writes_when_remote_publication_is_delayed() {
 fn should_cover_commit_sequence_given_cloud_async_write_when_its_upload_lands() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -146,7 +146,7 @@ fn should_report_not_covered_given_late_wal_uploads_when_wait_times_out() {
     // Arrange: open eagerly (startup publishes the WAL catalog), then hang
     // every later WAL object write.
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -175,7 +175,7 @@ fn should_report_not_covered_given_late_wal_uploads_when_wait_times_out() {
 fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -221,7 +221,7 @@ fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_
     // and `wait_cloud_durable` has said it is not covered.
     let cache = tempfile::tempdir().expect("cache");
     let fresh_cache = tempfile::tempdir().expect("fresh cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -273,7 +273,7 @@ fn should_keep_acknowledged_cloud_async_write_given_cache_loss_when_wait_returne
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let fresh_cache = tempfile::tempdir().expect("fresh cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -381,7 +381,7 @@ fn should_return_increasing_assigned_sequences_given_local_writes_when_committed
 fn should_accept_an_assertion_only_strict_commit_when_a_flushed_best_effort_load_came_last() {
     // Arrange: a bulk load that skipped the WAL and is durable in an SST.
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let family = engine.get_column_family("default").expect("default");
@@ -426,7 +426,7 @@ fn should_not_report_a_best_effort_commit_as_cloud_durable_when_a_later_logged_c
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let fresh_cache = tempfile::tempdir().expect("fresh cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -479,7 +479,7 @@ fn load_one(engine: &Engine, cf_id: u32, key: &[u8]) -> u64 {
 fn should_keep_a_logged_commit_durable_when_other_families_alternate_unlogged_writes() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let a = engine.create_column_family("a").expect("family A");
@@ -511,7 +511,7 @@ fn should_recover_a_compressible_entry_at_the_size_limit_when_the_cache_is_lost(
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let fresh = tempfile::tempdir().expect("fresh cache");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let options = |dir: &Path, store: &SimulatedObjectStore| {
         provider_builder(dir, store, &clock)
@@ -559,7 +559,7 @@ fn assert_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Result<(), MidgeError>
 fn should_finish_a_wait_for_a_best_effort_commit_when_its_flush_is_published() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let family = engine.get_column_family("default").expect("default");
@@ -598,7 +598,7 @@ fn should_finish_a_wait_for_a_best_effort_commit_when_its_flush_is_published() {
 fn should_ask_for_a_flush_when_an_assertion_only_strict_commit_follows_an_unflushed_load() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let family = engine.get_column_family("default").expect("default");
@@ -629,9 +629,9 @@ fn should_report_not_covered_when_a_logged_commit_before_a_flushed_load_is_not_u
     // Arrange: the newest commit is a flushed load. The logged commit before
     // it cannot reach the cloud.
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
-    let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
+    let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let loads = engine.create_column_family("loads").expect("loads");
     let cf_id = engine.get_column_family("default").expect("default").id();
     store.set_schedule(late_wal_uploads());
@@ -647,13 +647,26 @@ fn should_report_not_covered_when_a_logged_commit_before_a_flushed_load_is_not_u
         matches!(answer, Ok(false)),
         "commit {logged} is not in the cloud: {answer:?}"
     );
+    store.set_schedule(Schedule::Eager);
+    for sequence in [logged, loaded] {
+        assert!(engine
+            .wait_cloud_durable(sequence, Duration::from_secs(20))
+            .unwrap());
+    }
+    assert!(store.land_late_effects() > 0);
+    engine.shutdown(Duration::from_secs(20)).expect("shutdown");
+    let empty = tempfile::tempdir().expect("fresh cache");
+    let reopened = Engine::open(provider_options(empty.path(), &store, &clock)).expect("reopen");
+    for id in [cf_id, loads.id()] {
+        assert_eq!(read_one(&reopened, id, b"k").as_deref(), Some(&b"v"[..]));
+    }
 }
 
 #[test]
 fn should_report_not_covered_when_no_commit_has_the_sequence() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let cf_id = engine.get_column_family("default").expect("default").id();
@@ -670,7 +683,7 @@ fn should_report_not_covered_when_no_commit_has_the_sequence() {
 fn should_stop_waiting_for_a_best_effort_commit_when_its_family_is_dropped() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(provider_options(cache.path(), &store, &clock)).expect("open");
     let loads = engine.create_column_family("loads").expect("loads");

@@ -964,7 +964,7 @@ fn should_route_each_object_class_to_its_separate_cloud_store() {
         .expect("publish SST");
     storage
         .compare_exchange_remote_object(
-            crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY,
+            "midge_primary_lease.json",
             None,
             br#"{"epoch":17}"#.to_vec(),
         )
@@ -989,7 +989,7 @@ fn should_route_each_object_class_to_its_separate_cloud_store() {
     assert_eq!(
         control_mock.get_uploads(),
         vec![(
-            crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY.to_string(),
+            "midge_primary_lease.json".to_string(),
             br#"{"epoch":17}"#.len() as u64,
         )]
     );

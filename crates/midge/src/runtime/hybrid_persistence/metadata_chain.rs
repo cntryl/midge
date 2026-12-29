@@ -159,18 +159,6 @@ pub(super) fn read_with_cut_reserved(
         std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     >,
 ) -> MidgeResult<DecodedChain> {
-    read_selected_chain(cloud, generation, deadline, reservation, None)
-}
-
-pub(super) fn read_selected_chain(
-    cloud: &CloudStorage,
-    generation: &CloudMetadataGeneration,
-    deadline: &OperationDeadline,
-    reservation: Option<
-        std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>,
-    >,
-    mut observed: Option<&mut crate::runtime::prepared_recovery::ObjectVersions>,
-) -> MidgeResult<DecodedChain> {
     if generation.objects.is_empty() || generation.objects.len() > MAX_CHAIN_OBJECTS {
         return Err(MidgeError::Corruption(
             "cloud manifest chain length is invalid".into(),
@@ -198,11 +186,9 @@ pub(super) fn read_selected_chain(
             .checked_sub(index as u64)
             .ok_or_else(|| MidgeError::Corruption("cloud manifest ordinal underflow".into()))?;
         validate_reference(object, ordinal)?;
-        let encoded =
-            super::metadata_snapshot::read_selected_object(&io, object, observed.as_deref_mut())?
-                .ok_or_else(|| {
-                MidgeError::Corruption("committed cloud manifest object is missing".into())
-            })?;
+        let encoded = io.get_optional(&object.object_key)?.ok_or_else(|| {
+            MidgeError::Corruption("committed cloud manifest object is missing".into())
+        })?;
         if encoded.len() as u64 != object.len || crc32c::crc32c(&encoded) != object.crc32c {
             return Err(MidgeError::Corruption(
                 "cloud manifest object identity differs".into(),

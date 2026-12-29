@@ -94,7 +94,6 @@ pub struct RuntimeHandle {
     pub(crate) pending_cloud_uploads: Arc<crate::runtime::frontiers::ObservedPendingCloudUploads>,
     /// Shared local disk admission for transaction spill runs.
     pub(crate) storage_budget: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    pub(crate) sst_read_fs: Option<Arc<dyn cntryl_midge_core::io::Fs>>,
     pub(super) read_authority: Option<CloudReadAuthority>,
     pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     pub(super) runtime_response_timeout: Duration,

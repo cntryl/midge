@@ -7,6 +7,7 @@ use crate::selection::wal::{SegmentWriter, Transaction};
 use crate::selection::{digest, Root};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpKind};
 use bytes::Bytes;
+use cntryl_midge_core::telemetry::{Metrics, TelemetryConfig};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -67,7 +68,7 @@ fn should_refuse_a_barrier_after_the_spill_source_disconnects_on_the_last_row() 
         txn_id: txn.id,
     };
     let pending = worker
-        .submit_spill(spill, DEFAULT_STORAGE_IO_TIMEOUT, None)
+        .submit_spill(spill, DEFAULT_STORAGE_IO_TIMEOUT, None, None)
         .unwrap()
         .unwrap();
     pending.push(row(2)).unwrap();
@@ -146,6 +147,50 @@ fn should_materialize_the_verified_wal_under_one_recovery_budget() {
     assert!(memory.used() > 0);
     drop(recovered);
     assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn should_refuse_to_publish_a_sync_when_the_local_namespace_is_lost_or_replaced() {
+    use cntryl_midge_core::io::{FsPath, OpenMode, OpenOptions};
+
+    for replace in [false, true] {
+        // Arrange
+        let device = CrashDevice::new();
+        let fs = device.fs();
+        let mut log = journal(&device);
+        let before = local::read(&fs, DATABASE).unwrap();
+        log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+        let path = FsPath::new("NAMESPACE");
+        if replace {
+            let other = Namespace::new(DATABASE, [19; 16], Roles::ALL).unwrap();
+            let mut file = fs
+                .open(
+                    &path,
+                    OpenOptions {
+                        mode: OpenMode::ReadWrite,
+                        create: false,
+                        create_new: false,
+                        truncate: false,
+                    },
+                )
+                .unwrap();
+            file.write_at(0, other.encode().to_vec().into()).unwrap();
+        } else {
+            fs.remove_file(&path).unwrap();
+        }
+        let observed = Namespace::read_local(&fs).unwrap();
+
+        // Act
+        let synced = log.sync_group([8; 16]);
+
+        // Assert
+        assert!(
+            synced.is_err(),
+            "published despite changed claim, replace={replace}"
+        );
+        assert_eq!(local::read(&fs, DATABASE).unwrap(), before);
+        assert_eq!(Namespace::read_local(&fs).unwrap(), observed);
+    }
 }
 
 #[test]
@@ -371,12 +416,94 @@ fn should_recover_only_synced_groups_when_buffered_writes_reach_disk_before_a_cr
     .is_err());
 }
 
+fn observe_wal_syncs(journal: &local::Journal) -> Arc<Metrics> {
+    let counters = Arc::new(Metrics::new(&TelemetryConfig::default().with_enabled(true)));
+    journal.wal_counters().attach(counters.clone());
+    counters
+}
+
+#[test]
+fn should_fence_an_idle_barrier_when_the_existing_wal_cannot_be_synced() {
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+
+    // Arrange
+    let device = CrashDevice::new();
+    let log = journal(&device);
+    let counters = observe_wal_syncs(&log);
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    let worker = log.into_writer(ResourceBudget::new(512 * 1024)).unwrap();
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(before.active.unwrap().segment).0,
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let result = worker.sync_with_timeout(DEFAULT_STORAGE_IO_TIMEOUT);
+
+    // Assert
+    assert!(
+        device.fired(fault),
+        "an idle Sync must issue a physical WAL barrier"
+    );
+    assert!(result.is_err());
+    assert!(worker
+        .sync_with_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+        .is_err());
+    assert_eq!(counters.snapshot().wal_fsync_count, 0);
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+}
+
+#[test]
+fn should_count_only_completed_root_syncs_when_a_publication_step_fails() {
+    for (op, path) in [(FaultOp::Sync, "ROOT.tmp"), (FaultOp::SyncDir, "")] {
+        // Arrange
+        let device = CrashDevice::new();
+        let mut log = journal(&device);
+        log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+        let syncs = log.root_syncs();
+        let counters = observe_wal_syncs(&log);
+        let before = syncs.snapshot();
+        let fault = device.inject(Fault {
+            op,
+            path: path.into(),
+            nth: 1,
+            effect: FaultEffect::Before,
+            error: FaultError::Io,
+        });
+
+        // Act
+        let result = log.sync_group([8; 16]);
+        let after = syncs.snapshot();
+
+        // Assert
+        assert!(device.fired(fault));
+        assert!(result.is_err());
+        assert_eq!(counters.snapshot().wal_fsync_count, 1);
+        let reached_directory = u64::from(op == FaultOp::SyncDir);
+        assert_eq!(after.file_attempts - before.file_attempts, 1);
+        assert_eq!(
+            after.file_completed - before.file_completed,
+            reached_directory
+        );
+        assert_eq!(
+            after.directory_attempts - before.directory_attempts,
+            reached_directory
+        );
+        assert_eq!(after.directory_completed, before.directory_completed);
+        assert!(log.append(batch(4, 1), [Ok([row(5)])]).is_err());
+    }
+}
+
 #[test]
 fn should_fence_without_advancing_the_root_when_the_group_wal_sync_fails() {
     for effect in [FaultEffect::Before, FaultEffect::After] {
         // Arrange
         let device = CrashDevice::new();
         let mut log = journal(&device);
+        let counters = observe_wal_syncs(&log);
         let root = local::read(&device.fs(), DATABASE).unwrap();
         log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
         let fault = device.inject(Fault {
@@ -393,6 +520,7 @@ fn should_fence_without_advancing_the_root_when_the_group_wal_sync_fails() {
         // Assert
         assert!(result.is_err());
         assert!(device.fired(fault));
+        assert_eq!(counters.snapshot().wal_fsync_count, 0);
         assert!(log.append(batch(4, 1), [Ok([row(5)])]).is_err());
         device.power_loss_with(|_| 0);
         assert_eq!(
@@ -795,6 +923,96 @@ fn should_refuse_every_short_selected_prefix_before_applying_the_first_row() {
 
 fn frame_end(bytes: &[u8], start: usize) -> usize {
     start + 8 + u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as usize
+}
+
+#[test]
+fn should_check_the_decoded_value_budget_when_a_full_size_wal_entry_compresses() {
+    use crate::wal::frame::WAL_MAX_RECORD_LEN;
+
+    // Arrange
+    let mut root = first();
+    let mut writer = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let size = WAL_MAX_RECORD_LEN - 34;
+    let mut point = row(2);
+    point.value = Some(Bytes::from(vec![7; size]));
+    writer.append(batch(1, 1), [Ok([point])]).unwrap();
+    let (bytes, prefix, _) = writer.seal().unwrap();
+    root.active = Some(prefix);
+    assert!(bytes.len() < 1024 * 1024);
+
+    // Act
+    let mut corrupt = bytes.clone();
+    let mut damaged = root.clone();
+    // Forge a size above the decoder ceiling with a valid transaction digest,
+    // frame CRC and selected prefix. The LZ4 size precedes the encoded bytes.
+    let body = frame_end(&bytes, 0) + crate::wal::frame::WAL_FRAME_HEADER_LEN;
+    let encoded = body + 40 + 10 + 8 + 3; // TX11 header, member, TTL, key.
+    corrupt[encoded..encoded + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let end = corrupt.len();
+    let hash = digest(&corrupt[body..end - 36]);
+    corrupt[end - 32..].copy_from_slice(&hash);
+    let crc = crc32c::crc32c(&corrupt[body..]);
+    corrupt[body - 4..body].copy_from_slice(&crc.to_le_bytes());
+    damaged.active.as_mut().unwrap().digest = digest(&corrupt);
+    let denied = crate::selection::wal::scan_stream(
+        &mut bytes.as_slice(),
+        &root,
+        prefix,
+        None,
+        1024 * 1024,
+        |_, _| panic!("oversized value reached replay"),
+    );
+    let mut recovered = Vec::new();
+    root.replay_active(&mut Cursor::new(bytes), None, |_, point| {
+        recovered.push(point);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    refuses(&damaged, &corrupt);
+    assert!(matches!(denied, Err(super::MidgeError::ResourceLimit(_))));
+    assert_eq!(recovered.len(), 1);
+    let point = &recovered[0];
+    assert_eq!(point.expiration, Some(123));
+    let value = point.value.as_ref().unwrap();
+    assert_eq!(value.len(), size);
+    assert!(value.iter().all(|byte| *byte == 7));
+}
+
+#[test]
+fn should_refuse_a_full_size_wal_entry_when_its_final_commit_is_torn() {
+    use crate::wal::frame::WAL_MAX_RECORD_LEN;
+
+    // Arrange: a single entry fits one member frame without its commit digest.
+    let mut root = first();
+    let mut writer = SegmentWriter::start(Vec::new(), &root, 1, None).unwrap();
+    let mut point = row(2);
+    let size = WAL_MAX_RECORD_LEN - 60;
+    point.key = Bytes::from(vec![b'x'; size]);
+    writer.append(batch(1, 1), [Ok([point])]).unwrap();
+    let (mut bytes, prefix, _) = writer.seal().unwrap();
+    root.active = Some(prefix);
+    let mut recovered = 0;
+    root.replay_active(&mut Cursor::new(&bytes), None, |_, record| {
+        assert_eq!(record.key.len(), size);
+        assert!(record.key.iter().all(|byte| *byte == b'x'));
+        recovered += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(recovered, 1);
+
+    // Act: the member frame is complete but its commit is absent.
+    let body_end = frame_end(&bytes, frame_end(&bytes, 0));
+    assert!(body_end < bytes.len());
+    bytes.truncate(body_end);
+    let torn = root.active.as_mut().unwrap();
+    torn.end = bytes.len() as u64;
+    torn.digest = digest(&bytes);
+
+    // Assert
+    refuses(&root, &bytes);
 }
 
 #[test]

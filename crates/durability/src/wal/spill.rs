@@ -12,6 +12,7 @@ use cntryl_midge_core::common::{
     MidgeError, MidgeResult,
 };
 use crossbeam::channel::{bounded, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -23,7 +24,7 @@ pub struct SpillGroup {
 
 pub(crate) struct Chunk {
     rows: [TxnBatchRecord; 1],
-    _charge: ResourceReservation,
+    _charge: Option<ResourceReservation>,
 }
 
 impl AsRef<[TxnBatchRecord]> for Chunk {
@@ -35,6 +36,9 @@ impl AsRef<[TxnBatchRecord]> for Chunk {
 pub(crate) struct Chunks {
     source: Receiver<Option<Chunk>>,
     timeout: Duration,
+    // Retain the workspace even if the caller times out while the worker
+    // still holds the encoded frame or its last decoded row.
+    _workspace: Option<Arc<ResourceReservation>>,
 }
 
 impl Iterator for Chunks {
@@ -54,6 +58,7 @@ pub struct PendingSpill {
     sender: Sender<Option<Chunk>>,
     response: Receiver<AppendResult>,
     memory: ResourceBudget,
+    workspace: Option<Arc<ResourceReservation>>,
     timeout: Duration,
     _root: Option<WriterEffectGroup>,
 }
@@ -63,18 +68,25 @@ impl PendingSpill {
         memory: ResourceBudget,
         timeout: Duration,
         root: Option<WriterEffectGroup>,
+        workspace: Option<ResourceReservation>,
     ) -> (Self, Chunks, Sender<AppendResult>) {
         let (sender, source) = bounded(0);
         let (reply, response) = bounded(1);
+        let workspace = workspace.map(Arc::new);
         (
             Self {
                 sender,
                 response,
                 memory,
+                workspace: workspace.clone(),
                 timeout,
                 _root: root,
             },
-            Chunks { source, timeout },
+            Chunks {
+                source,
+                timeout,
+                _workspace: workspace,
+            },
             reply,
         )
     }
@@ -87,9 +99,20 @@ impl PendingSpill {
             .len()
             .saturating_add(row.value.as_ref().map_or(0, bytes::Bytes::len))
             .saturating_add(row.range_end.as_ref().map_or(0, bytes::Bytes::len));
-        let charge = self
-            .memory
-            .reserve(bytes.saturating_add(128).saturating_mul(3), "WAL spill row")?;
+        let frame = bytes.saturating_add(128);
+        let charge = if let Some(workspace) = &self.workspace {
+            if workspace.bytes() < frame.saturating_mul(2) {
+                return Err(MidgeError::ResourceLimit(
+                    "spill row exceeds admitted workspace".into(),
+                ));
+            }
+            None
+        } else {
+            Some(
+                self.memory
+                    .reserve(frame.saturating_mul(3), "WAL spill row")?,
+            )
+        };
         self.sender
             .send_timeout(
                 Some(Chunk {

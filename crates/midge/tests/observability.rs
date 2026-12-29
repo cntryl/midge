@@ -231,18 +231,17 @@ mod telemetry_integration {
                 .metrics()
                 .get_runtime_metrics()
                 .expect("runtime metrics");
-            assert!(
-                after.flush_build_count > before.flush_build_count,
-                "mode: {mode} flush_cf should increment flush_build_count (before: {}, after: {})",
-                before.flush_build_count,
-                after.flush_build_count
-            );
-            assert!(
-                after.flush_publish_count > before.flush_publish_count,
-                "mode: {mode} flush_cf should increment flush_publish_count (before: {}, after: {})",
-                before.flush_publish_count,
-                after.flush_publish_count
-            );
+            assert_eq!(after.flush_build_count, before.flush_build_count + 1, "{mode}");
+            assert_eq!(after.flush_publish_count, before.flush_publish_count + 1, "{mode}");
+            assert_eq!(after.latency.flush.count, before.latency.flush.count + 1, "{mode}");
+            assert!(after.flush_build_ns_total > before.flush_build_ns_total, "{mode}");
+            assert!(after.flush_publish_ns_total > before.flush_publish_ns_total, "{mode}");
+            assert!(after.flush_build_ns_max > 0 && after.flush_publish_ns_max > 0, "{mode}");
+            engine.flush_cf(&cf).expect("already flushed");
+            let idle = engine.metrics().get_runtime_metrics().unwrap();
+            assert_eq!(idle.flush_build_count, after.flush_build_count, "{mode}");
+            assert_eq!(idle.flush_publish_count, after.flush_publish_count, "{mode}");
+            assert_eq!(idle.latency.flush.count, after.latency.flush.count, "{mode}");
 
             let tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)

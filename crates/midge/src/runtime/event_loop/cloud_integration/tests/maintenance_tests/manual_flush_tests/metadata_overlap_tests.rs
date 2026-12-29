@@ -275,9 +275,7 @@ impl Fixture {
             false,
             root,
             cntryl_midge_durability::RecoveryPolicy::Strict,
-            crate::runtime::state::RecoveryWal::Replay {
-                writer_epoch: lease.epoch(),
-            },
+            lease.epoch(),
             None,
             None,
         )?;
@@ -506,10 +504,11 @@ impl Fixture {
     }
 
     fn assert_rows(&self) -> MidgeResult<()> {
-        let snapshot = self
-            .el
-            .create_read_snapshot(0)
-            .expect("readable default family");
+        Self::assert_snapshot_rows(&self.el)
+    }
+
+    fn assert_snapshot_rows(el: &EventLoop) -> MidgeResult<()> {
+        let snapshot = el.create_read_snapshot(0).expect("readable default family");
         let expected = [
             (MANUAL_KEY.to_vec(), MANUAL_VALUE.to_vec()),
             (b"prune-candidate".to_vec(), b"value".to_vec()),
@@ -559,12 +558,10 @@ impl Fixture {
         let cold = tempfile::tempdir()?;
         let fs = cntryl_midge_core::io::real::test_root(cold.path());
         let store = self.lease.get_leader_store().unwrap();
-        crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+        crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
             &self.metadata,
             store.as_ref(),
             &fs,
-            cold.path(),
-            cntryl_midge_durability::RecoveryPolicy::Strict,
         )?;
         let manifest =
             cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
@@ -613,10 +610,26 @@ impl Fixture {
         fs.create_dir_all(&wal).map_err(FsError::into_midge)?;
         let wal = cntryl_midge_core::io::subdirectory(Arc::clone(&fs), &wal.0);
         crate::runtime::wal_history::WalHistory::open(wal, 1, 1)?;
-        let mut reopened = crate::Engine::open(
-            crate::OpenOptions::local(cold.path())
-                .background_compaction(false)
-                .build()?,
+        let mut state = crate::runtime::RuntimeState::recover(
+            cold.path(),
+            false,
+            Arc::clone(&fs),
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+            1,
+            None,
+            None,
+        )?;
+        state.replay_intent_log()?;
+        let reopened = EventLoop::new(
+            state,
+            false,
+            Arc::new(ResponseRouter::new()),
+            crate::runtime::RuntimeConfig {
+                background_compaction: false,
+                writer_epoch: 1,
+                ..crate::runtime::RuntimeConfig::default()
+            },
+            crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         let recovered =
             cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
@@ -631,29 +644,7 @@ impl Fixture {
                 .all(|file| !held_outputs.contains(&file.name)),
             "restart cannot admit held compaction's unselected output names"
         );
-        let transaction = reopened.begin_tx(0, crate::TransactionMode::ReadOnly)?;
-        assert_eq!(transaction.get(MANUAL_KEY)?.as_deref(), Some(MANUAL_VALUE));
-        assert_eq!(
-            transaction.get(b"prune-candidate")?.as_deref(),
-            Some(b"value".as_slice())
-        );
-        let scan = transaction
-            .scan(&crate::Query::new())?
-            .collect::<MidgeResult<Vec<_>>>()?;
-        let actual = scan
-            .into_iter()
-            .map(|(key, value)| (key.to_vec(), value.to_vec()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            actual,
-            [
-                (MANUAL_KEY.to_vec(), MANUAL_VALUE.to_vec()),
-                (b"prune-candidate".to_vec(), b"value".to_vec())
-            ]
-        );
-        drop(transaction);
-        reopened.shutdown(Duration::from_secs(5))?;
-        Ok(())
+        Self::assert_snapshot_rows(&reopened)
     }
 }
 

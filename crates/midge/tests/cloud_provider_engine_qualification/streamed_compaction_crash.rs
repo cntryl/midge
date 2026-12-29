@@ -105,9 +105,11 @@ fn crash_child(root: &Path, dialect: &str) {
         use cntryl_midge::__internal::io::{Fs, RealFs};
         use cntryl_midge::__internal::recovery::{IntentLogEntry, IntentPersistence};
         let fs: Arc<dyn Fs> = Arc::new(RealFs::new(&directory).unwrap());
-        let intents =
-            IntentPersistence::load_with_fs_and_policy(&fs, cntryl_midge::RecoveryPolicy::Strict)
-                .unwrap();
+        let intents = IntentPersistence::load_with_fs_and_policy(
+            &fs,
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+        )
+        .unwrap();
         // Cloud publication may evict the local output. Its durable intent
         // retains the finalized physical identity and byte length.
         let outputs: Vec<_> = intents

@@ -11,10 +11,8 @@ use std::collections::HashMap;
 impl EventLoop {
     pub(super) fn cloud_flush_staging_window(&self) -> Option<u64> {
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .filter(|storage| storage.ephemeral_sst_cache_enabled())
+            .wal_actor
+            .storage_budget()
             // Leave room for the WAL and concurrent local staging.
             .map(|storage| storage.budget_snapshot().max_local_bytes / 2)
     }
@@ -130,9 +128,8 @@ impl EventLoop {
         }
         let required = self.pending_cloud_flush_headroom(growth, window);
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
+            .wal_actor
+            .storage_budget()
             .expect("cloud staging storage")
             .admit_write_flush_headroom(required, || {
                 self.actors
@@ -191,9 +188,8 @@ impl EventLoop {
         };
         let required = self.pending_cloud_flush_headroom(&HashMap::new(), window);
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
+            .wal_actor
+            .storage_budget()
             .expect("cloud staging storage")
             .set_flush_headroom(required)
     }

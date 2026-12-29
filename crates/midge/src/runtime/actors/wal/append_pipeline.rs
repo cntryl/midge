@@ -182,11 +182,7 @@ impl WalActor {
         state: &RuntimeState,
         units: &[SequencedWalUnit],
     ) -> MidgeResult<u64> {
-        let Some(storage) = self
-            .storage_budget
-            .as_ref()
-            .filter(|storage| storage.ephemeral_sst_cache_enabled())
-        else {
+        let Some(storage) = self.storage_budget.as_ref() else {
             return Ok(0);
         };
         let bytes = units.iter().try_fold(0u64, |bytes, unit| {

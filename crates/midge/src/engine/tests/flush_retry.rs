@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
+mod selected;
+
 const CALLER_WAIT: Duration = Duration::from_millis(200);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
 // Fencing tests keep the publication held for the whole observation, so every
@@ -142,7 +144,6 @@ impl StorageBackend for HeldSstStore {
 
 struct RetryFixture {
     engine: Engine,
-    options: OpenOptions,
     directory: tempfile::TempDir,
     gate: Arc<PublicationGate>,
 }
@@ -165,7 +166,11 @@ impl RetryFixture {
             .build()?;
         let gate = Arc::new(PublicationGate::default());
         let (storage, events) = fixture_storage(directory.path(), &gate, storage_io)?;
-        let state = RuntimeState::try_new(directory.path(), false, options.recovery_policy())?;
+        let state = RuntimeState::try_new(
+            directory.path(),
+            false,
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+        )?;
         let created = create_lease_with_validity_and_timeout_and_ttl(
             options.storage(),
             &test_lease_root(options.storage()),
@@ -185,7 +190,6 @@ impl RetryFixture {
             directory.path(),
             &state,
             &created,
-            &storage,
         )?);
         config.sst_read_fs = Some(Arc::new(
             cntryl_midge_storage::remote_sst::RemoteSstFs::new(
@@ -218,7 +222,6 @@ impl RetryFixture {
         );
         Ok(Self {
             engine,
-            options,
             directory,
             gate,
         })
@@ -241,7 +244,6 @@ fn fixture_metadata_storage(
     directory: &std::path::Path,
     state: &RuntimeState,
     created: &CreatedLease,
-    storage: &cntryl_midge_storage::HybridStorage,
 ) -> MidgeResult<Arc<cntryl_midge_storage::cloud::CloudStorage>> {
     let cloud = Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::from_object_store(
@@ -260,16 +262,6 @@ fn fixture_metadata_storage(
         .lease
         .get_leader_store()
         .expect("simulated cloud lease has a shared leader store");
-    let authority = crate::runtime::ddl::DdlLeaseAuthority {
-        store: Arc::clone(&store),
-        holder_id: created.lease.holder_id(),
-        writer_epoch: created.lease.epoch(),
-    };
-    crate::runtime::ddl::fence_remote_registry_on_startup(
-        storage,
-        &authority,
-        &cntryl_midge_core::common::OperationDeadline::from_budget(WORKER_WAIT),
-    )?;
     crate::runtime::hybrid_persistence::mirror_control_metadata_within(
         crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
             cloud: &cloud,
@@ -278,9 +270,9 @@ fn fixture_metadata_storage(
             lock_wait_budget: WORKER_WAIT,
             deadline: &cntryl_midge_core::common::OperationDeadline::from_budget(WORKER_WAIT),
             authority: crate::runtime::hybrid_persistence::CloudMetadataMirrorAuthority {
-                store: authority.store.as_ref(),
-                holder_id: &authority.holder_id,
-                writer_epoch: authority.writer_epoch,
+                store: store.as_ref(),
+                holder_id: &created.lease.holder_id(),
+                writer_epoch: created.lease.epoch(),
             },
         },
         |_| Ok(()),
@@ -437,19 +429,16 @@ fn assert_acknowledged_rows(engine: &Engine, cf: &ColumnFamilyHandle) -> MidgeRe
     Ok(())
 }
 
-fn abandon_accepted_flush(fixture: &RetryFixture, cf: &ColumnFamilyHandle) {
+fn abandon_accepted_flush(engine: &Engine, gate: &PublicationGate, cf: &ColumnFamilyHandle) {
     // Seed the real pipeline without assuming scheduling and SST construction
     // finish inside a short caller wait under a parallel runner.
-    let submitted = fixture.engine.flush_cf_with_timeout(cf, CALLER_WAIT);
-    assert!(
-        fixture.gate.wait_for_start(),
-        "real SST publication never entered"
-    );
+    let submitted = engine.flush_cf_with_timeout(cf, CALLER_WAIT);
+    assert!(gate.wait_for_start(), "real SST publication never entered");
     // This caller starts only after the actual worker owns a held publication.
     let caller_started = Instant::now();
-    let result = fixture.engine.flush_cf_with_timeout(cf, CALLER_WAIT);
+    let result = engine.flush_cf_with_timeout(cf, CALLER_WAIT);
     let returned = Instant::now();
-    let publications = fixture.gate.publications();
+    let publications = gate.publications();
     assert!(
         publications[0].started <= caller_started && caller_started <= returned,
         "short barrier began before actual publication acceptance"
@@ -463,73 +452,6 @@ fn abandon_accepted_flush(fixture: &RetryFixture, cf: &ColumnFamilyHandle) {
         "held pipeline's initial caller unexpectedly settled: {submitted:?}"
     );
     assert!(matches!(result, Err(MidgeError::Timeout(_))), "{result:?}");
-}
-
-fn assert_one_publication(fixture: &RetryFixture) -> MidgeResult<()> {
-    let publications = fixture.gate.publications();
-    assert_eq!(
-        publications.len(),
-        1,
-        "barrier retry duplicated SST publication"
-    );
-    let publication = &publications[0];
-    assert!(publication.completed);
-    assert!(
-        publication.if_absent,
-        "immutable publication lost create-only identity"
-    );
-    let manifest = fixture.manifest()?;
-    assert_eq!(
-        manifest.files.len(),
-        1,
-        "barrier retry duplicated immutable ownership"
-    );
-    let file = &manifest.files[0];
-    assert_eq!(
-        publication.key,
-        cntryl_midge_core::cloud_layout::object_key(&file.name)
-    );
-    assert_eq!(publication.len, file.size_bytes);
-    assert_eq!(Some(publication.crc32c), file.content_crc32c);
-    let bytes = std::fs::read(
-        cntryl_midge_storage::simulated::simulated_cloud_root(fixture.directory.path())
-            .join(&publication.key),
-    )?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), publication.len);
-    assert_eq!(crc32c::crc32c(&bytes), publication.crc32c);
-    Ok(())
-}
-
-#[test]
-fn should_complete_one_cloud_flush_when_abandoned_barrier_callers_retry() -> MidgeResult<()> {
-    // Arrange: the actual worker holds its first immutable conditional write;
-    // ordinary CloudAsync commits and the primary heartbeat remain healthy.
-    let mut fixture = RetryFixture::new()?;
-    let cf = fixture.engine.get_column_family("default").unwrap();
-    acknowledge_rows(&fixture.engine, &cf)?;
-
-    // Act: abandoning two response routes does not cancel accepted ownership.
-    abandon_accepted_flush(&fixture, &cf);
-    let second = fixture.engine.flush_cf_with_timeout(&cf, CALLER_WAIT);
-    assert!(matches!(second, Err(MidgeError::Timeout(_))), "{second:?}");
-    assert!(fixture.engine.is_primary_lease_healthy());
-    assert_eq!(fixture.gate.publications().len(), 1);
-    assert!(fixture.manifest()?.files.is_empty());
-    assert_acknowledged_rows(&fixture.engine, &cf)?;
-    fixture.gate.release();
-    fixture.engine.flush_cf(&cf)?;
-    fixture.engine.flush_cf(&cf)?;
-
-    // Assert: normal retries converge on the same exact durable SST and rows.
-    assert_one_publication(&fixture)?;
-    assert_acknowledged_rows(&fixture.engine, &cf)?;
-    assert!(fixture.engine.is_primary_lease_healthy());
-    fixture.engine.shutdown(WORKER_WAIT)?;
-    let mut reopened = Engine::open(fixture.options.clone())?;
-    let reopened_cf = reopened.get_column_family("default").unwrap();
-    assert_acknowledged_rows(&reopened, &reopened_cf)?;
-    reopened.flush_cf(&reopened_cf)?;
-    reopened.shutdown(WORKER_WAIT)
 }
 
 fn lose_lease(engine: &Engine, expire_validity: bool) -> bool {
@@ -554,7 +476,7 @@ fn assert_terminal_flush_retry(expire_validity: bool) -> MidgeResult<()> {
     let mut fixture = RetryFixture::with_held_timeouts()?;
     let cf = fixture.engine.get_column_family("default").unwrap();
     acknowledge_rows(&fixture.engine, &cf)?;
-    abandon_accepted_flush(&fixture, &cf);
+    abandon_accepted_flush(&fixture.engine, &fixture.gate, &cf);
     let was_healthy = lose_lease(&fixture.engine, expire_validity);
     let (prompt, terminal, completed, held_manifest) = std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();

@@ -177,13 +177,20 @@ fn should_sort_locally_without_changing_durable_wal_manifest_or_cloud_objects() 
         let engine = Engine::open(builder.background_compaction(false).build()?)?;
         let deadline = std::time::Instant::now() + TIMEOUT;
 
-        // Act: a cloud database reserves its first SST names in the background
-        // soon after it opened, which also changes durable files. That happens
-        // once, so it cannot hide a sort that changes them in every round.
+        let local = if cloud {
+            root.path().join("cache")
+        } else {
+            root.path().to_path_buf()
+        };
+        assert!(local.join("ROOT").is_file());
+
+        // Act
+        // Allow independent startup work to settle. Compare the entire
+        // database, including remote objects and the private WAL, each round.
         let changed = loop {
             let before = durable_files(root.path())?;
             let writer = write_scratch(&engine)?;
-            assert!(std::fs::read_dir(root.path().join(SCRATCH))?.count() > 0);
+            assert!(std::fs::read_dir(local.join(SCRATCH))?.count() > 0);
             assert_scratch_output(writer)?;
             let after = durable_files(root.path())?;
             let changed: Vec<_> = before
@@ -221,7 +228,7 @@ fn should_recover_existing_cloud_data_after_using_ordered_scratch() -> MidgeResu
 
     // Assert
     assert_readback(&reopened)?;
-    assert!(!root.path().join(SCRATCH).exists());
+    assert!(!root.path().join("cache").join(SCRATCH).exists());
     Ok(())
 }
 

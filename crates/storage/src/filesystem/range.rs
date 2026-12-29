@@ -11,6 +11,27 @@ pub(super) fn range_io_error(error: &std::io::Error) -> crate::StorageError {
     }
 }
 
+// The simulator publishes new files atomically and stamps replacements in
+// order. Bind the file ID and both change stamps observed on the same handle.
+// Keep the existing fs: condition used by conditional writes and deletes.
+pub(super) fn file_version(size: u64, stamp: String) -> StorageObjectMetadata {
+    StorageObjectMetadata {
+        size,
+        etag: format!("fs:{stamp}"),
+        generation: Some(crate::ObjectGeneration::FileSystem(stamp)),
+    }
+}
+
+pub(super) fn supports_condition(expected: &StorageObjectMetadata) -> bool {
+    match &expected.generation {
+        None => true,
+        Some(crate::ObjectGeneration::FileSystem(stamp)) => {
+            expected.etag.strip_prefix("fs:") == Some(stamp.as_str())
+        }
+        Some(_) => false,
+    }
+}
+
 #[cfg(not(windows))]
 fn range_metadata(metadata: &fs::Metadata) -> Result<StorageObjectMetadata, crate::StorageError> {
     if !metadata.is_file() {
@@ -19,10 +40,10 @@ fn range_metadata(metadata: &fs::Metadata) -> Result<StorageObjectMetadata, crat
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(StorageObjectMetadata {
-            size: metadata.len(),
-            etag: format!(
-                "fs:{}:{}:{}:{}:{}:{}",
+        Ok(file_version(
+            metadata.len(),
+            format!(
+                "{}:{}:{}:{}:{}:{}",
                 metadata.dev(),
                 metadata.ino(),
                 metadata.mtime(),
@@ -30,8 +51,7 @@ fn range_metadata(metadata: &fs::Metadata) -> Result<StorageObjectMetadata, crat
                 metadata.ctime(),
                 metadata.ctime_nsec()
             ),
-            generation: None,
-        })
+        ))
     }
     #[cfg(not(unix))]
     {
@@ -118,7 +138,9 @@ impl FileSystem {
             }
             let path = self.full_path(key)?;
             let _lock = mutation_lock(&path);
-            let _process_lock = self.acquire_process_lock(&path)?;
+            // A range HEAD can be the very first probe of a foreign prefix.
+            // It must not create a lock file there. The returned identity is
+            // rechecked on the open file for every subsequent range.
             range_path_metadata(&path)
         })();
         let result = match result {
@@ -150,7 +172,8 @@ impl FileSystem {
             }
             let path = self.full_path(key)?;
             let _lock = mutation_lock(&path);
-            let _process_lock = self.acquire_process_lock(&path)?;
+            // Atomic replacement cannot redirect an open descriptor. Check
+            // that descriptor on both sides of the read without mutating the store.
             let mut file = fs::File::open(&path).map_err(|error| range_io_error(&error))?;
             let metadata = range_file_metadata(&file)?;
             if !metadata.same_version(expected) {

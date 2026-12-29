@@ -107,6 +107,8 @@ impl CatalogEdit {
         journal: &mut Journal,
         id: Identity,
         deadline: OperationDeadline,
+        table_memory: &super::ResourceBudget,
+        operation: Option<&crate::metadata::accounting::Operation>,
     ) -> MidgeResult<CatalogOutcome> {
         remaining(deadline)?;
         match self {
@@ -126,15 +128,17 @@ impl CatalogEdit {
                 {
                     return Err(invalid("foreign flush output"));
                 }
+                // V6 input and decoded pages belong to the worker budget.
+                // Only metadata edits use the bounded control-object child.
                 let proof = table.verify_flush(
                     journal.selector.fs.as_ref(),
                     &source,
                     through,
-                    &journal.edit_memory,
+                    table_memory,
                 )?;
                 remaining(deadline)?;
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.prepare_flush_at(candidate, proof)?;
+                journal.prepare_flush_at(candidate, proof, operation)?;
             }
             Self::PrepareCompaction {
                 inputs,
@@ -142,11 +146,20 @@ impl CatalogEdit {
                 outputs,
             } => {
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.prepare_compaction_at(candidate, inputs, level, outputs)?;
+                journal.prepare_compaction_at(candidate, inputs, level, outputs, operation)?;
             }
             Self::CommitIntent(intent) => {
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.edit_catalog_at(candidate, |catalog| catalog.settle(intent))?;
+                let flush = journal.catalog.is_flush(intent);
+                let remove_only = journal.catalog.remove_only(intent);
+                journal.publish_catalog(candidate, flush, operation, |catalog| {
+                    catalog.settle(intent)
+                })?;
+                if remove_only {
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::compaction::remove_only_committed"
+                    );
+                }
             }
             Self::RetireCovered => {
                 return journal.retire_covered(id).map(CatalogOutcome::Retired);

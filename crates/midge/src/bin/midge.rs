@@ -285,41 +285,34 @@ fn validate_storage_path(path: &Path) -> Result<(), String> {
         .map(|_| ())
         .map_err(|error| format!("storage path '{}' is inaccessible: {error}", path.display()))?;
 
-    validate_optional_readable_file(&path.join("FORMAT"))?;
-    let manifest_snapshot = path.join("manifest.snapshot.json");
-    let manifest_file = if storage_entry_exists(&manifest_snapshot)? {
-        manifest_snapshot
-    } else {
-        path.join("manifest.json")
-    };
-    for file_name in [
-        manifest_file,
-        path.join("manifest.journal"),
-        path.join("intent_log.json"),
-    ] {
-        validate_optional_readable_file(&file_name)?;
+    // Opening a directory as a read-only file succeeds on some platforms.
+    // Distinguish that access failure from damaged selected bytes.
+    for name in ["FORMAT", "NAMESPACE", "ROOT"] {
+        let entry = path.join(name);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!(
+                    "storage file '{}' is inaccessible: Is a directory",
+                    entry.display()
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "storage entry '{}' is not a regular file",
+                    entry.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "storage entry '{}' is inaccessible: {error}",
+                    entry.display()
+                ))
+            }
+        }
     }
     Ok(())
-}
-
-fn storage_entry_exists(path: &Path) -> Result<bool, String> {
-    path.try_exists().map_err(|error| {
-        format!(
-            "storage entry '{}' is inaccessible: {error}",
-            path.display()
-        )
-    })
-}
-
-fn validate_optional_readable_file(path: &Path) -> Result<(), String> {
-    match std::fs::File::open(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "storage file '{}' is inaccessible: {error}",
-            path.display()
-        )),
-    }
 }
 
 /// Map a verification failure onto the process contract.
@@ -368,6 +361,26 @@ fn exit_code_for_health(health: EngineHealth) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_refuse_a_populated_legacy_store_when_verifying_a_local_path() {
+        // Arrange
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/compatibility/v9_populated_v5_sst_db");
+
+        // Act
+        let result = run(["verify".into(), "--json".into(), path.into_os_string()]);
+
+        // Assert
+        assert_eq!(result.exit_code, EXIT_CORRUPTION, "{result:?}");
+        assert_eq!(result.format, OutputFormat::Json);
+        let OutcomePayload::Error(error) = result.payload else {
+            panic!("expected a compatibility error");
+        };
+        assert_eq!(error.error_kind, ErrorKind::Corruption);
+        assert_eq!(error.schema_version, JSON_SCHEMA_VERSION);
+        assert_eq!(error.verification_scope, JSON_VERIFICATION_SCOPE);
+    }
 
     #[test]
     fn should_preserve_json_format_given_usage_error_when_flag_follows_error() {

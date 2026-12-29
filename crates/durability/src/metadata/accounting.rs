@@ -480,6 +480,14 @@ impl Owner {
         });
     }
 
+    /// A selected root replaces the older manifest checkpoint operation.
+    /// Credit it only after its table and family frontier are installed.
+    pub fn selected_checkpoint_committed(&self, origin: Origin, medium: Medium) {
+        self.update(origin, medium, |bucket| {
+            add(&mut bucket.counters.checkpoint_complete_count, 1)
+        });
+    }
+
     pub fn compaction_committed(&self, medium: Medium, bytes: u64) {
         self.update(Origin::CompactionBeforeGc, medium, |bucket| {
             bucket.counters.fold(&Counters {

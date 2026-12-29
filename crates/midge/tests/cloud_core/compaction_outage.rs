@@ -49,7 +49,7 @@ fn write_and_flush(engine: &Engine, round: usize) -> MidgeResult<()> {
 #[test]
 fn should_keep_accepting_writes_when_an_outage_interrupted_a_compaction() {
     // Arrange: a compaction has failed because the store refused metadata.
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
@@ -59,7 +59,7 @@ fn should_keep_accepting_writes_when_an_outage_interrupted_a_compaction() {
     store.set_schedule(Schedule::Seeded {
         seed: 7,
         fates: vec![Fate::FailBefore(Failure::Server)],
-        scope: vec!["outage/manifest/".into(), "outage/metadata".into()],
+        scope: vec!["outage/MANIFEST-".into(), "outage/INTENTS-".into()],
         operations: vec![Operation::Put],
     });
     let interrupted = engine.compact_all();

@@ -42,8 +42,8 @@ impl CacheOwner {
 }
 
 impl CloudCompactionHandle {
-    /// Upload a verified replacement set on the publication worker. The
-    /// caller retains ownership of the local output files.
+    /// Upload a verified replacement set on the publication worker.
+    /// Staging owns cleanup of rejected scratch files until submission.
     ///
     /// # Errors
     /// Refuses unproven replacements, changed input sets, stale catalogs and
@@ -56,6 +56,10 @@ impl CloudCompactionHandle {
     ) -> MidgeResult<Arc<CloudSelection>> {
         self.control.check(&task.installed, &task.fs, deadline)?;
         let staged = task.stage(memory, deadline)?;
+        cntryl_midge_core::failpoints::fail_point!(&format!(
+            "midge::compaction::output::{}",
+            staged.family
+        ));
         self.control
             .submit(deadline, |reply| Command::Compact(Box::new(staged), reply))
     }
@@ -65,9 +69,8 @@ impl CloudCompaction {
     fn replacements(&mut self) -> MidgeResult<Vec<Identity>> {
         let catalog = self.installed.catalog();
         let through = catalog.family_frontier(self.family)?;
-        // A remove-only result has no V6 proof authorizing data loss.
-        if self.inputs.is_empty() || self.outputs.is_empty() {
-            return Err(invalid("empty cloud compaction replacement"));
+        if self.inputs.is_empty() {
+            return Err(invalid("cloud compaction lacks inputs"));
         }
         self.inputs.sort_unstable();
         self.outputs
@@ -128,6 +131,41 @@ impl CloudCompaction {
             );
         let mut charge = memory.reserve(bytes.saturating_mul(2), "cloud compaction proof")?;
         let inputs = self.replacements()?;
+        let mut uploaded = 0;
+        if let Err(error) = self.stage_outputs(memory, deadline, &mut charge, &mut uploaded) {
+            // These fresh, conditional creates were never submitted to the
+            // control owner. Once a command can be in flight, recovery alone
+            // can decide whether its outputs are live.
+            for output in &self.outputs[..uploaded] {
+                output.discard_unsubmitted(&self.installed.stores.sst, deadline);
+            }
+            // replacements() proved that no live table has one of these
+            // identities. A failed job cannot reuse its local scratch.
+            for output in &self.outputs {
+                let _ = self
+                    .fs
+                    .remove_file(&cntryl_midge_core::io::FsPath::new(output.id().name()));
+            }
+            return Err(error);
+        }
+        Ok(Staged {
+            installed: self.installed,
+            family: self.family,
+            inputs,
+            level: self.level,
+            outputs: self.outputs,
+            deadline: *deadline,
+            _charge: charge,
+        })
+    }
+
+    fn stage_outputs(
+        &mut self,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+        charge: &mut ResourceReservation,
+        uploaded: &mut usize,
+    ) -> MidgeResult<()> {
         for output in &mut self.outputs {
             if deadline.is_expired() {
                 return Err(MidgeError::Timeout(
@@ -142,30 +180,33 @@ impl CloudCompaction {
             }
             let bound = checked.upload_and_bind(
                 self.fs.clone(),
-                self.installed.cloud.clone(),
+                self.installed.stores.sst.clone(),
                 deadline,
                 memory,
             )?;
             if !bound.same_content(output) {
                 return Err(invalid("cloud compaction upload mismatch"));
             }
+            *output = bound;
+            *uploaded += 1;
             charge.resize(
                 charge
                     .bytes()
-                    .saturating_add(bound.remote_pin_bytes().saturating_mul(2)),
+                    .saturating_add(output.remote_pin_bytes().saturating_mul(2)),
                 "cloud compaction proof",
             )?;
-            *output = bound;
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::compaction::after_remote_partition_verified",
+                |_| Err(MidgeError::Io(std::io::Error::other(
+                    "partition staging interrupted"
+                )))
+            );
         }
-        Ok(Staged {
-            installed: self.installed,
-            family: self.family,
-            inputs,
-            level: self.level,
-            outputs: self.outputs,
-            deadline: *deadline,
-            _charge: charge,
-        })
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::compaction::before_control_submission",
+            |_| Err(MidgeError::NoSpace("compaction admission failed".into()))
+        );
+        Ok(())
     }
 }
 
@@ -208,6 +249,10 @@ impl Writer {
             &staged.installed,
             &deadline,
             |writer, intent| {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::intent::inject_no_space_on_save",
+                    |_| Err(MidgeError::NoSpace("compaction intent write failed".into()))
+                );
                 writer.prepare_compaction(
                     intent,
                     staged.inputs.clone(),

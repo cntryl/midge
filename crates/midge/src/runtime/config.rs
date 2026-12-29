@@ -76,7 +76,6 @@ pub struct RuntimeConfig {
     pub(crate) compaction_concurrency: usize,
     pub(crate) flush_concurrency: usize,
     pub(crate) memtable_apply_workers: usize,
-    pub(crate) startup_sst_probes: usize,
     pub(crate) write_backpressure: crate::config::WriteBackpressureConfig,
     pub(crate) compaction_levels: crate::config::CompactionLevelConfig,
     pub(crate) ttl_clock: Arc<cntryl_midge_core::common::time::ObservedClock>,
@@ -90,14 +89,11 @@ pub struct RuntimeConfig {
     pub(crate) shutdown_cloud_drain_timeout: Duration,
     pub cloud_runtime_policy: CloudRuntimePolicy,
     pub(crate) retry_policy: RuntimeRetryPolicy,
+    pub local_storage: Option<cntryl_midge_storage::LocalStorageBudget>,
     pub hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     pub hybrid_storage_events:
         Option<crossbeam::channel::Receiver<cntryl_midge_storage::StorageEvent>>,
     pub cloud_metadata_storage: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    /// Provider-backed cloud requires a lease-epoch-fenced V2 DDL registry.
-    /// Simulated cloud fixtures may attach metadata storage for mirror tests
-    /// without enabling the provider DDL protocol.
-    pub(crate) provider_ddl_fencing: bool,
     /// Runtime-owned mutual exclusion for control-location metadata authority.
     /// It is deliberately independent of a cloud dispatcher so separately
     /// constructed dispatchers still serialize the same runtime's publication.
@@ -109,7 +105,6 @@ pub struct RuntimeConfig {
     /// manifest-covered cleanup.
     pub(crate) recovered_cloud_wal_entries:
         BTreeMap<u64, cntryl_midge_durability::wal::cloud_catalog::CatalogEntry>,
-    pub(crate) recovered_cloud_wal_anchor_sequence: u64,
     pub recovered_cloud_wal_segments: BTreeMap<u64, u64>,
     /// Locally recovered sealed WAL segments that were not present in remote
     /// storage and must resume upload before later segments advance the cloud
@@ -153,7 +148,6 @@ impl Default for RuntimeConfig {
             compaction_concurrency: 1,
             flush_concurrency: 1,
             memtable_apply_workers: 2,
-            startup_sst_probes: 32,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
             ttl_clock: Arc::new(cntryl_midge_core::common::time::ObservedClock::default()),
@@ -164,14 +158,13 @@ impl Default for RuntimeConfig {
             shutdown_cloud_drain_timeout: crate::config::DEFAULT_CLOUD_SHUTDOWN_DRAIN_TIMEOUT,
             cloud_runtime_policy: CloudRuntimePolicy::default(),
             retry_policy: RuntimeRetryPolicy::default(),
+            local_storage: None,
             hybrid_storage: None,
             hybrid_storage_events: None,
             cloud_metadata_storage: None,
-            provider_ddl_fencing: false,
             metadata_publication_lock: crate::runtime::MetadataPublicationLock::default(),
             sst_read_fs: None,
             recovered_cloud_wal_entries: BTreeMap::new(),
-            recovered_cloud_wal_anchor_sequence: 0,
             recovered_cloud_wal_segments: BTreeMap::new(),
             recovered_local_wal_segments: BTreeMap::new(),
             compression_policy: cntryl_midge_core::codec::CompressionPolicy::default(),

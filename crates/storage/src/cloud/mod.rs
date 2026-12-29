@@ -76,7 +76,7 @@ mod list_budget;
 
 pub use blocking::BlockingCloud;
 pub use config::CloudWritePolicyConfig;
-pub use config::{CloudRetryPolicy, CloudWritePolicy};
+pub use config::{CloudRetryPolicy, CloudWritePolicy, WalUploadRetryPolicy};
 
 use super::{StorageBackend, StorageCallback, StorageEvent, StorageObjectMetadata, StorageOutcome};
 #[cfg(test)]

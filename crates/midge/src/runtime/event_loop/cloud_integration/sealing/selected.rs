@@ -52,6 +52,44 @@ impl EventLoop {
         }
     }
 
+    // A full mailbox rejected the command before taking ownership. Keep
+    // this cut and its waiters together until the owner accepts it. Once
+    // submitted, only the original receipt may settle the transition.
+    pub(super) fn try_submit_selected_seal(
+        &mut self,
+        ticket: &crate::runtime::wal_transition::WalSealTicket,
+    ) -> MidgeResult<CloudSealStage> {
+        match self
+            .actors
+            .wal_actor
+            .submit_selected_seal(&mut self.state, ticket)
+        {
+            Ok(reply) => Ok(CloudSealStage::Selected(reply)),
+            Err(MidgeError::Busy(_)) => Ok(CloudSealStage::AwaitingControl),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn retry_selected_seal(&mut self, mut pending: PendingCloudSeal) {
+        let attempt = if pending.deadline.is_expired() {
+            Err(MidgeError::Timeout(
+                "private WAL seal admission expired".into(),
+            ))
+        } else {
+            self.try_submit_selected_seal(&pending.ticket)
+        };
+        match attempt {
+            Ok(stage) => {
+                pending.stage = Some(stage);
+                self.pipeline.pending_cloud_seal = Some(pending);
+            }
+            Err(error) => {
+                self.settle_failed_seal_step(pending.ticket, &error);
+                self.fail_started_cloud_seal(pending.waiters, &error);
+            }
+        }
+    }
+
     pub(super) fn progress_selected_seal(
         &mut self,
         mut pending: PendingCloudSeal,
@@ -198,6 +236,13 @@ impl EventLoop {
                 ));
             }
             if deadline.is_expired() {
+                if self.state.wal.cloud_owner().is_some_and(
+                    cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload,
+                ) {
+                    return Err(MidgeError::Timeout(
+                        "drain deadline expired with runtime-owned cloud uploads pending".into(),
+                    ));
+                }
                 return Err(MidgeError::OutcomeUnknown(
                     "private WAL drain deadline expired".into(),
                 ));

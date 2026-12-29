@@ -1,4 +1,4 @@
-use cntryl_midge::{Engine, OpenOptions, RecoveryPolicy};
+use cntryl_midge::{Engine, OpenOptions};
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,16 +24,8 @@ pub fn exercise_open_and_verify(path: &Path) {
     let _ = cntryl_midge::StorageVerifier::verify_path(path);
     let result = Engine::open(
         OpenOptions::local(path)
-            .recovery_policy(RecoveryPolicy::Strict)
             .build()
             .expect("build strict recovery options"),
-    );
-    finish_open(result);
-    let result = Engine::open(
-        OpenOptions::local(path)
-            .recovery_policy(RecoveryPolicy::Salvage)
-            .build()
-            .expect("build salvage recovery options"),
     );
     finish_open(result);
 }

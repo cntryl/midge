@@ -86,11 +86,11 @@ fn check_refusal(reason: RejectedDecision) -> MidgeResult<()> {
     }
     assert_eq!(before, after);
     assert!(!submitted.was_submitted());
-    assert_eq!(
-        shared_rows(&store)?,
-        [(b"saved".to_vec(), first), (b"still-live".to_vec(), later)]
-    );
-    Ok(())
+    verify_released_rows(
+        &fixture,
+        &store,
+        &[(b"saved".to_vec(), first), (b"still-live".to_vec(), later)],
+    )
 }
 
 #[test]
@@ -195,11 +195,11 @@ fn should_resume_the_incumbent_when_a_cloud_handoff_is_abandoned() -> MidgeResul
     );
     assert!(!submitted.was_submitted());
     assert_eq!(before, [(b"before".to_vec(), first)]);
-    assert_eq!(
-        shared_rows(&store)?,
-        [(b"before".to_vec(), first), (b"after".to_vec(), later)]
-    );
-    Ok(())
+    verify_released_rows(
+        &fixture,
+        &store,
+        &[(b"before".to_vec(), first), (b"after".to_vec(), later)],
+    )
 }
 
 #[test]
@@ -232,6 +232,5 @@ fn should_require_the_unlogged_family_before_parking_the_cloud_writer() -> Midge
         "{frozen:?}"
     );
     assert!(later > first);
-    assert_eq!(shared_rows(&store)?, [(b"other".to_vec(), later)]);
-    Ok(())
+    verify_released_rows(&fixture, &store, &[(b"other".to_vec(), later)])
 }

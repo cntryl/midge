@@ -8,15 +8,12 @@ use crate::runtime::{Runtime, RuntimeState};
 use cntryl_midge_core::common::MidgeResult;
 
 mod assembly;
-mod cloud_format_upgrade;
+pub(super) use assembly::resolve_cloud;
+pub(super) use streaming_recovery::StartupWalReplay;
 mod deadline;
-use crate::runtime::cloud_startup::CloudStartupRecovery;
-mod epoch_floor;
-pub(super) mod format_upgrade;
-mod format_upgrade_cloud;
 pub(super) mod lease_selection;
+#[cfg(test)]
 pub(super) mod lost_wal;
-mod recovery;
 mod storage;
 mod storage_root;
 pub(super) use storage_root::existing_host_root;
@@ -28,15 +25,10 @@ pub use test_control::{install_manual_caller_expiry, OwnerExit};
 mod timing;
 
 struct StartupStoragePath {
-    prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     db_path: PathBuf,
     memory_mode: bool,
     /// Every database file is reached through this root (#808).
     root: Arc<dyn cntryl_midge_core::io::Fs>,
-    /// The directory had a FORMAT marker before this open wrote anything.
-    /// Without one it cannot hold residue of an earlier run, so startup
-    /// deletes nothing in it: the path may be a mistake (#1357).
-    held_database: bool,
 }
 
 struct StartupLease {
@@ -50,18 +42,7 @@ struct StartupLease {
     cleanup_observer: Option<Arc<dyn crate::runtime::StartupObserver>>,
 }
 
-struct RuntimeStorageMaterialization {
-    state: RuntimeState,
-    runtime_config: crate::runtime::RuntimeConfig,
-    /// The object store whose SSTs back the manifest, checked at startup.
-    sst_inventory: Option<Arc<dyn cntryl_midge_storage::inventory::ObjectInventory>>,
-    cloud_storage_for_restore: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    cloud_metadata_storage_for_mirror: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    /// The disk cache of remote SST ranges, so a recovery path that rebuilds
-    /// the SST read view keeps serving from it (#938).
-    remote_block_cache: Option<Arc<cntryl_midge_storage::remote_block_cache::RemoteBlockCache>>,
-    streaming_wal: Option<streaming_recovery::StartupWalReplay>,
-}
+struct RuntimeStorageMaterialization;
 
 struct RuntimeRecoveryMaterialization {
     state: RuntimeState,
@@ -72,6 +53,7 @@ struct RuntimeRecoveryMaterialization {
 }
 
 struct StartedRuntime {
+    local_storage: Option<cntryl_midge_storage::LocalStorageBudget>,
     max_replayable_txn_bytes: Option<usize>,
     memory: crate::runtime::memory::EngineMemory,
     #[cfg(feature = "internal-testing")]

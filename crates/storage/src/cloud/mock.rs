@@ -16,6 +16,7 @@ fn usize_to_u64(value: usize) -> u64 {
 pub struct MockCloudBackend {
     storage: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     gens: Arc<Mutex<HashMap<String, u64>>>,
+    next_generation: std::sync::atomic::AtomicU64,
     /// Serializes conditional mutation checks with their corresponding write
     /// or delete. Separate storage and generation maps otherwise permit a
     /// stale request to pass a read-then-write race.
@@ -32,6 +33,7 @@ impl MockCloudBackend {
         Self {
             storage: Arc::new(Mutex::new(HashMap::new())),
             gens: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             mutation_lock: Arc::new(Mutex::new(())),
             uploads: Arc::new(Mutex::new(Vec::new())),
             downloads: Arc::new(Mutex::new(Vec::new())),
@@ -109,7 +111,7 @@ impl crate::cloud::CloudReadCapability for MockCloudBackend {
             let actual = StorageObjectMetadata {
                 size: data.len() as u64,
                 etag: format!("mock-gen-{generation}"),
-                generation: None,
+                generation: Some(crate::ObjectGeneration::S3(generation.to_string())),
             };
             if !actual.same_version(&expected) {
                 return Err(CloudError::PreconditionFailed(
@@ -159,7 +161,7 @@ impl crate::cloud::CloudReadCapability for MockCloudBackend {
                 ObjectMetadata {
                     size: data.len() as u64,
                     etag: format!("mock-gen-{generation}"),
-                    generation: None,
+                    generation: Some(crate::ObjectGeneration::S3(generation.to_string())),
                 },
             )),
             _ => CloudOutcome::Err(CloudError::NotFound(key.to_string())),
@@ -270,14 +272,16 @@ impl crate::cloud::CloudWriteCapability for MockCloudBackend {
             }
         }
 
-        // Perform put: store data and bump generation (etag)
+        // Version IDs are distinct from If-Match ETags. Keep versions unique
+        // across deletion so a stale pin can never read a recreated object.
+        let new_gen = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut store = self.storage.lock();
             store.insert(key.clone(), data.clone());
         }
-        let mut gens = self.gens.lock();
-        let new_gen = gens.get(&key).copied().unwrap_or(0).saturating_add(1);
-        gens.insert(key.clone(), new_gen);
+        self.gens.lock().insert(key.clone(), new_gen);
 
         self.uploads.lock().push((key.clone(), data.len() as u64));
         let event = CloudEvent::Put {
@@ -420,7 +424,7 @@ impl crate::cloud::CloudHeadCapability for MockCloudBackend {
                 ObjectMetadata {
                     size: data.len() as u64,
                     etag: format!("mock-gen-{gen}"),
-                    generation: None,
+                    generation: Some(crate::ObjectGeneration::S3(gen.to_string())),
                 }
             })
             .ok_or(MidgeError::NotFound);
@@ -438,6 +442,39 @@ impl CloudBackend for MockCloudBackend {}
 mod tests {
     use super::*;
     use crate::cloud::{CloudHeadCapability, CloudWriteCapability};
+
+    #[test]
+    fn should_reject_a_pinned_read_when_a_mock_table_is_recreated_at_the_same_size() {
+        use crate::cloud::{BlockingCloud, CloudDeleteCapability};
+        use cntryl_midge_core::common::OperationDeadline;
+
+        // Arrange
+        let backend = Arc::new(MockCloudBackend::new());
+        let cloud = CloudStorage::new(backend.clone(), String::new());
+        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(10));
+        let io = BlockingCloud::new(&cloud, &deadline);
+        io.put_with_headers("table", vec![1], vec![]).unwrap();
+        let original = io.range_identity("table").unwrap().unwrap();
+
+        // Act
+        let (tx, rx) = std::sync::mpsc::channel();
+        backend.submit_delete("table", vec![], tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            CloudEvent::Delete {
+                result: CloudOutcome::Ok(()),
+                ..
+            }
+        ));
+        io.put_with_headers("table", vec![2], vec![]).unwrap();
+        let replacement = io.range_identity("table").unwrap().unwrap();
+        let stale = io.get_identity_range("table", original.clone());
+
+        // Assert
+        assert!(stale.is_err());
+        assert!(original.generation.is_some());
+        assert_ne!(original.generation, replacement.generation);
+    }
 
     #[test]
     fn should_name_new_data_by_its_new_version_when_head_meets_a_running_put() {

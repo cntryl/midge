@@ -60,9 +60,26 @@ pub struct FsLeaderStore {
     operation_scope: Option<cntryl_midge_core::common::DeadlineScope>,
     incoming_scope: Option<cntryl_midge_core::common::DeadlineScope>,
     writer_effects: Arc<WriterEffectCoordinator>,
+    deployment: Option<u64>,
 }
 
 impl FsLeaderStore {
+    pub(super) fn set_deployment(&mut self, generation: Option<u64>) {
+        self.deployment = generation;
+    }
+
+    /// ROOT contains the writer UUID. A planned transfer also advertises
+    /// the deployment generation on the lease. Every effect checks both.
+    pub(crate) fn journal_holder(&self, owner: [u8; 16]) -> String {
+        match self.deployment {
+            Some(generation) => format!(
+                "midge-handoff-v1/{generation}/{}",
+                uuid::Uuid::from_bytes(owner)
+            ),
+            None => hex::encode(owner),
+        }
+    }
+
     /// Create a new filesystem leader store backed by the given `Fs`, which
     /// stamps its records from `clock`.
     #[cfg(any(test, feature = "internal-testing"))]
@@ -87,6 +104,7 @@ impl FsLeaderStore {
             operation_scope: None,
             incoming_scope: None,
             writer_effects: Arc::default(),
+            deployment: None,
         }
     }
 
@@ -103,6 +121,7 @@ impl FsLeaderStore {
             operation_scope: Some(scope),
             incoming_scope,
             writer_effects: Arc::clone(&self.writer_effects),
+            deployment: self.deployment,
         }
     }
 
@@ -977,6 +996,18 @@ impl LeaderStore for FsLeaderStore {
     ) -> Result<(), LeaseError> {
         self.scoped_for_timeout(timeout)?
             .validate_epoch(expected_holder_id, expected_epoch)
+    }
+
+    fn validate_write_admission(
+        &self,
+        expected_holder_id: &str,
+        expected_epoch: u64,
+        timeout: Duration,
+    ) -> Result<(), LeaseError> {
+        // Refuse a busy filesystem fence while no WAL work has been queued.
+        // Release it here so the journal can acquire its own effect on the worker.
+        self.begin_group(expected_holder_id, expected_epoch, timeout)
+            .map(drop)
     }
 }
 

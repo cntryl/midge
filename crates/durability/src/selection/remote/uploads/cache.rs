@@ -45,6 +45,7 @@ impl CacheUpload {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<StagedCacheWal> {
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_upload");
         let (wal, resident) = self.plan.stage_prefix(
             self.fs.as_ref(),
             self.prefix,
@@ -205,7 +206,13 @@ impl Writer {
             return Err(MidgeError::Fenced("stale private WAL upload".into()));
         }
         self.publish_wal(*uuid::Uuid::new_v4().as_bytes(), &staged.wal, deadline)?;
-        self.cache_publication(cut)
+        let progress = self.cache_publication(cut)?;
+        if matches!(progress, CachePublication::Selected(_)) {
+            // Retire only the shared prefix confirmed by the control CAS.
+            // The worker preserves later appends and outstanding sync tickets.
+            self.refresh_cache(deadline)?;
+        }
+        Ok(progress)
     }
 
     /// Seal the queued private prefix, then publish it in predecessor order.

@@ -5,6 +5,7 @@
 use super::namespace::{LocalClaim, Namespace};
 use super::{invalid, Identity, Root, MAX_ROOT_BYTES, ROOT, STAGED_ROOT};
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderStore};
+use crate::wal::syncs::PublicationSyncs;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
 use std::sync::Arc;
@@ -20,16 +21,19 @@ pub use super::recovery::recover_memtables;
 pub use catalog::{metadata_path, Catalog, Genesis};
 pub use cut::{backup, read_backup, restore, BackupCut};
 pub use history::{history_path, replay};
-pub use inspect::{inspect, salvage_tables, salvage_wal, Inspection, TableEvidence, WalEvidence};
+pub use inspect::{
+    handoff_identity, inspect, salvage_tables, salvage_wal, Inspection, TableEvidence,
+    TableResidue, WalEvidence,
+};
 use journal::Restart;
 pub use journal::{
     segment_path, AppendedGroup, CacheJournal, CatalogEdit, CatalogHandle, CatalogOutcome, Journal,
-    LocalSelection,
+    LocalReplay, LocalSelection,
 };
 pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCache};
 #[cfg(any(test, feature = "internal-testing"))]
 pub use open::open;
-pub use open::{open_leased, LeaseOptions, LeasedJournal};
+pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal};
 pub use tables::TableFactory;
 
 const FORMAT: &str = "FORMAT";
@@ -93,8 +97,11 @@ pub fn read(fs: &dyn ReadFs, database: Identity) -> MidgeResult<Root> {
 }
 
 pub(super) struct Selector {
+    private_history: Option<super::history::PrivateHistory>,
     fs: Arc<dyn Fs>,
     lease: Arc<FsLeaderStore>,
+    syncs: PublicationSyncs,
+    namespace: Namespace,
     selected: Root,
     fenced: bool,
 }
@@ -116,10 +123,14 @@ impl Selector {
         {
             return Err(invalid("initial owner or generation"));
         }
-        replace(&fs, &lease, None, &initial)?;
+        let syncs = PublicationSyncs::default();
+        replace(&fs, &lease, owner, None, &initial, &syncs)?;
         Ok(Self {
+            private_history: None,
             fs,
             lease,
+            namespace: owner,
+            syncs,
             selected: initial,
             fenced: false,
         })
@@ -130,17 +141,20 @@ impl Selector {
     pub fn open(
         fs: Arc<dyn Fs>,
         lease: Arc<FsLeaderStore>,
-        database: Identity,
+        namespace: Namespace,
     ) -> MidgeResult<Self> {
+        let database = namespace.local_database()?;
         let selected = read(fs.as_ref(), database)?;
-        if !Namespace::read_local(fs.as_ref())?
-            .is_some_and(|owner| owner.matches_local(database, selected.remote_ancestor.is_some()))
-        {
+        check_namespace(fs.as_ref(), namespace)?;
+        if !namespace.matches_local(database, selected.remote_ancestor.is_some()) {
             return Err(invalid("wrong local ownership"));
         }
         Ok(Self {
+            private_history: None,
             fs,
             lease,
+            namespace,
+            syncs: PublicationSyncs::default(),
             selected,
             fenced: false,
         })
@@ -155,25 +169,41 @@ impl Selector {
         }
         candidate.validate_after(&self.selected)?;
         self.fenced = true;
-        replace(&self.fs, &self.lease, Some(&self.selected), &candidate)?;
+        replace(
+            &self.fs,
+            &self.lease,
+            self.namespace,
+            Some(&self.selected),
+            &candidate,
+            &self.syncs,
+        )?;
         self.selected = candidate;
         self.fenced = false;
         Ok(())
     }
 }
 
+fn check_namespace(fs: &dyn Fs, expected: Namespace) -> MidgeResult<()> {
+    if Namespace::read_local(fs)? != Some(expected) {
+        return Err(MidgeError::Fenced("local namespace changed".into()));
+    }
+    Ok(())
+}
+
 fn replace(
     fs: &Arc<dyn Fs>,
     lease: &FsLeaderStore,
+    namespace: Namespace,
     expected: Option<&Root>,
     next: &Root,
+    syncs: &PublicationSyncs,
 ) -> MidgeResult<()> {
     let bytes = next.encode()?;
     let target = FsPath::new(ROOT);
     let mut result = Err(MidgeError::Fenced("ROOT mutation did not run".into()));
     let mut started = false;
     let authority = lease.with_writer_epoch(
-        &hex::encode(next.owner),
+        &lease.journal_holder(next.owner),
         next.epoch,
         DEFAULT_STORAGE_IO_TIMEOUT,
         &mut || {
@@ -186,12 +216,27 @@ fn replace(
                     return Err(MidgeError::Fenced("ROOT predecessor changed".into()));
                 }
                 if expected.is_none() {
+                    check_namespace(fs.as_ref(), namespace)?;
                     write_marker(fs.as_ref())?;
                 }
-                staging::stage_bytes_typed(fs, &FsPath::new(STAGED_ROOT), &target, &bytes, || {
-                    started = true;
-                    Ok(())
-                })
+                staging::stage_bytes_typed_observed(
+                    fs,
+                    &FsPath::new(STAGED_ROOT),
+                    &target,
+                    &bytes,
+                    || {
+                        check_namespace(fs.as_ref(), namespace)?;
+                        cntryl_midge_core::failpoints::fail_point!(
+                            "midge::selection::before_root_replace",
+                            |_| Err(MidgeError::NoSpace(
+                                "injected ROOT publication failure".into()
+                            ))
+                        );
+                        started = true;
+                        Ok(())
+                    },
+                    Some(&|event| syncs.record(event)),
+                )
             })();
         },
     );

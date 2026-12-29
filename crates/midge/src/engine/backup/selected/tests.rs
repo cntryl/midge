@@ -307,6 +307,119 @@ fn should_restore_only_the_synced_prefix_when_writes_continue_after_barrier_rele
 }
 
 #[test]
+fn should_refuse_a_complete_legacy_local_backup_before_creating_a_restore_target() -> MidgeResult<()>
+{
+    // Arrange
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/compatibility/v9_populated_v5_sst_db");
+    let artifact = tempfile::tempdir()?;
+    let mut objects = Vec::new();
+    for path in [
+        "FORMAT",
+        "intent_log.json",
+        "manifest.snapshot.json",
+        "sst/000000_00_00000000000000000001.sst",
+        "wal/00000000000000000002.wal",
+        "wal/LEDGER",
+    ] {
+        let target = artifact.path().join("objects").join(path);
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::copy(source.join(path), &target)?;
+        let (size_bytes, crc32c) = hash_file(&target)?;
+        objects.push(BackupObject {
+            path: path.into(),
+            size_bytes,
+            crc32c,
+        });
+    }
+    let manifest = BackupManifest {
+        backup_version: 1,
+        backup_id: uuid::Uuid::new_v4().to_string(),
+        captured_at: "2026-12-01T00:00:00Z".into(),
+        durability_frontier: 1,
+        database_format_version: 9,
+        engine_version: "0.10".into(),
+        storage_kind: BackupStorageKind::Local,
+        objects,
+    };
+    let inventory = artifact.path().join("backup.json");
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(&inventory, &bytes)?;
+    let destination = tempfile::tempdir()?;
+    let target = destination.path().join("restored");
+
+    // Act
+    let result = crate::engine::Engine::restore_backup(
+        artifact.path(),
+        OpenOptions::local(target.clone()).build()?,
+    );
+
+    // Assert
+    assert!(
+        matches!(result, Err(MidgeError::CompatibilityError(_))),
+        "{result:?}"
+    );
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(inventory)?, bytes);
+    for object in manifest.objects {
+        let path = artifact.path().join("objects").join(object.path);
+        assert_eq!(hash_file(&path)?, (object.size_bytes, object.crc32c));
+    }
+    Ok(())
+}
+
+#[test]
+fn should_report_the_reopened_frontier_when_a_prepared_flush_holds_unlogged_rows() -> MidgeResult<()>
+{
+    use cntryl_midge_core::{codec::CompressionPolicy, types::KeyState};
+    use cntryl_midge_table::memtable::SkipListMemtable;
+
+    // Arrange
+    let source = tempfile::tempdir()?;
+    let fs = crate::engine::startup::existing_host_root(source.path())?;
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let (mut journal, initial) =
+        local::open(fs.clone(), [1; 16], &memory, DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let frozen = SkipListMemtable::new();
+    frozen.put_with_seq(b"extra".to_vec(), b"value".to_vec(), 2, None)?;
+    let factory = local::TableFactory::new(&journal, 0, 4096, CompressionPolicy::None)?;
+    let flush = factory.flush(&frozen, 3, &memory)?;
+    journal.prepare_flush([2; 16], flush)?;
+    let artifact = tempfile::tempdir()?;
+    let backup = crate::engine::startup::existing_host_root(artifact.path())?;
+    local::backup(fs.as_ref(), backup.as_ref(), initial.root.database, [3; 16])?;
+    let destination = tempfile::tempdir()?;
+    let target = destination.path().join("restored");
+
+    // Act
+    let manifest = crate::engine::Engine::restore_backup(
+        artifact.path(),
+        OpenOptions::local(target.clone()).build()?,
+    )?;
+    let restored = crate::engine::startup::existing_host_root(&target)?;
+    let (_writer, reopened) = local::open(
+        restored.clone(),
+        [4; 16],
+        &memory,
+        DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let catalog = local::Catalog::read(restored.as_ref(), &reopened.root)?;
+    let through = catalog.family_frontier(0)?;
+    let (_, table) = catalog.tables().next().expect("reconciled flush");
+    let reader = table.open_local(restored.as_ref(), memory.into())?;
+
+    // Assert
+    assert_eq!(through, 3);
+    assert!(matches!(
+        reader.get(b"extra", through, 0)?,
+        KeyState::Value(value, 2, None, _) if value == b"value"[..]
+    ));
+    assert_eq!(manifest.durability_frontier, through);
+    assert_eq!(local::read_backup(backup.as_ref())?.through, through);
+    Ok(())
+}
+
+#[test]
 fn should_select_the_first_strict_commit_before_any_backup_or_periodic_sync() -> MidgeResult<()> {
     // Arrange
     let source = tempfile::tempdir()?;

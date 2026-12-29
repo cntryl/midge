@@ -118,6 +118,16 @@ impl EventLoop {
             return Ok(());
         }
         self.progress_selected_publication();
+        if self
+            .state
+            .wal
+            .cloud_owner()
+            .is_some_and(cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload)
+        {
+            return Err(MidgeError::Busy(
+                "cloud family change requires the pending WAL upload".into(),
+            ));
+        }
         if self.pipeline.selected_publication.is_some()
             || self.pipeline.pending_cloud_seal.is_some()
         {
@@ -166,6 +176,12 @@ impl EventLoop {
         pending: &PendingFamily,
         selection: Arc<CloudSelection>,
     ) -> MidgeResult<RuntimeResponse> {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::ddl::before_selected_visibility",
+            |_| Err(MidgeError::OutcomeUnknown(
+                "cloud family selected before local installation failed".into(),
+            ))
+        );
         self.pipeline.wal_transition.ensure_ready()
             .and_then(|()| self.check_lease_health())
             .and_then(|()| self.state.install_cloud_family_change(selection, &pending.edit, pending.publication))

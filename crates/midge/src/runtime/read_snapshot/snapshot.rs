@@ -307,9 +307,9 @@ impl ReadSnapshot {
                     continue;
                 }
                 let reader = match &self.sst_view.selected {
-                    Some(tables) => {
-                        super::selected::ScanReader::Selected(tables.reader(&file_meta)?)
-                    }
+                    Some(tables) => super::selected::ScanReader::Selected(
+                        tables.reader(&file_meta, &self.diagnostics)?,
+                    ),
                     None => super::selected::ScanReader::File(self.sst_reader(&file_meta)?),
                 };
                 if let Some(seq) =

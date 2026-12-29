@@ -2,55 +2,21 @@
 //! outlast itself.
 
 use cntryl_midge::__internal::simulation::{
-    Failure, Fate, Operation, RequestId, Schedule, SimulatedClock, SimulatedObjectStore,
+    Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
 };
-use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, MidgeError, MidgeResult, OpenOptions,
-    TransactionMode, WriteOptions,
-};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use cntryl_midge::{Engine, MidgeError, MidgeResult, TransactionMode, WriteOptions};
 use std::time::{Duration, Instant};
 
-const REGISTRY: &str = "outage/metadata/ddl.registry.json";
-const SHUTDOWN: Duration = Duration::from_secs(20);
+#[path = "../common/cloud_family.rs"]
+mod fixture;
+
+use fixture::{
+    crash, get, open, open_process, put, refused_before_submission, unanswered, CONTROL, MANIFEST,
+    SHUTDOWN,
+};
+
 /// Far beyond the first retries, so only a stop that never ends exceeds it.
 const RESUME_LIMIT: Duration = Duration::from_mins(1);
-
-fn open(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> Engine {
-    open_process(cache, &store.process(), clock)
-}
-
-/// Open an engine that the caller can crash through `process`.
-fn open_process(cache: &Path, process: &SimulatedObjectStore, clock: &SimulatedClock) -> Engine {
-    Engine::open(
-        OpenOptions::cloud(
-            cache,
-            CloudStorageLocation::new(
-                CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret"),
-                "outage/",
-            ),
-        )
-        .object_store_for_testing(Arc::new(process.clone()))
-        .lease_clock_for_testing(Arc::new(clock.clone()))
-        // Renewed every third of this, so no renewal reads the lease during a
-        // test that fails one read of it by its position.
-        .lease_ttl(Duration::from_mins(10))
-        .build()
-        .expect("build simulated cloud options"),
-    )
-    .expect("open simulated cloud engine")
-}
-
-fn put(engine: &Engine, family: &str, value: &str) -> MidgeResult<()> {
-    let family = engine
-        .get_column_family(family)
-        .ok_or_else(|| MidgeError::InvalidArgument(format!("no family {family}")))?;
-    let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
-    write.put(b"key".to_vec(), value.as_bytes().to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())
-}
 
 fn put_async(engine: &Engine, value: &str) -> u64 {
     let family = engine.get_column_family("default").expect("default family");
@@ -65,17 +31,7 @@ fn put_async(engine: &Engine, value: &str) -> u64 {
         .expect("accept write")
 }
 
-fn get(engine: &Engine, family: &str) -> Option<Vec<u8>> {
-    let family = engine.get_column_family(family)?;
-    let read = engine
-        .begin_tx(family.id(), TransactionMode::ReadOnly)
-        .expect("begin read");
-    read.get(b"key")
-        .expect("read key")
-        .map(|value| value.to_vec())
-}
-
-/// Refuse registry writes, without applying them, while `change` runs.
+/// Refuse the manifest upload before the control submission.
 fn interrupted<T>(
     store: &SimulatedObjectStore,
     failure: Failure,
@@ -84,74 +40,12 @@ fn interrupted<T>(
     store.set_schedule(Schedule::Seeded {
         seed: 7,
         fates: vec![Fate::FailBefore(failure)],
-        scope: vec![REGISTRY.into()],
+        scope: vec![MANIFEST.into()],
         operations: vec![Operation::Put],
     });
     let error = change().err();
     store.set_schedule(Schedule::Eager);
     error
-}
-
-/// Apply registry writes, but lose every reply, while `change` runs.
-fn unanswered<T>(
-    store: &SimulatedObjectStore,
-    change: impl FnOnce() -> MidgeResult<T>,
-) -> MidgeResult<T> {
-    store.set_schedule(Schedule::Seeded {
-        seed: 7,
-        fates: vec![Fate::FailAfter(Failure::Timeout)],
-        scope: vec![REGISTRY.into()],
-        operations: vec![Operation::Put],
-    });
-    let result = change();
-    store.set_schedule(Schedule::Eager);
-    result
-}
-
-/// Fail one lease read of `change` after another, until it is the read right
-/// before the registry write. That one leaves the change prepared on disk.
-fn refused_before_submission<T>(
-    store: &SimulatedObjectStore,
-    cache: &Path,
-    mut change: impl FnMut() -> MidgeResult<T>,
-) -> MidgeError {
-    let lease_reads = || {
-        let trace = store.trace().into_iter().map(|(request, _)| request);
-        trace
-            .filter(|request| request.operation == Operation::Get && request.key.contains("lease"))
-            .collect::<Vec<_>>()
-    };
-    let key = lease_reads()
-        .first()
-        .expect("the lease was read")
-        .key
-        .clone();
-    for skipped in 0..16 {
-        let read = RequestId {
-            operation: Operation::Get,
-            key: key.clone(),
-            occurrence: lease_reads().len() as u64 + skipped,
-        };
-        store.set_schedule(Schedule::Scripted(BTreeMap::from([(
-            read,
-            Fate::FailBefore(Failure::Server),
-        )])));
-        let result = change();
-        store.set_schedule(Schedule::Eager);
-        let error = result.err().expect("a lease read of the change must fail");
-        if cache.join("ddl.prepare.json").exists() {
-            return error;
-        }
-    }
-    panic!("no lease read failed after the change was prepared");
-}
-
-/// End the process without a clean shutdown and let its lease run out.
-fn crash(mut engine: Engine, process: &SimulatedObjectStore, clock: &SimulatedClock) {
-    process.process_crash();
-    let _ = engine.shutdown(Duration::from_millis(200));
-    drop(engine);
-    clock.advance(Duration::from_mins(20));
 }
 
 /// Write until it is accepted, with no other call that could settle the change.
@@ -168,10 +62,51 @@ fn write_until_accepted(engine: &Engine) -> MidgeResult<()> {
 }
 
 #[test]
+fn should_fence_an_unconfirmed_create_when_its_control_write_lands_after_takeover() {
+    // Arrange
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("writer cache");
+    let fresh = tempfile::tempdir().expect("replacement cache");
+    let process = store.process();
+    let engine = open_process(cache.path(), &process, &clock);
+    put(&engine, "default", "before").expect("acknowledged write");
+    store.set_schedule(Schedule::Seeded {
+        seed: 7,
+        fates: vec![Fate::Late],
+        scope: vec![CONTROL.into()],
+        operations: vec![Operation::Put],
+    });
+
+    // Act
+    let error = engine
+        .create_column_family("orders")
+        .expect_err("unknown control");
+    store.set_schedule(Schedule::Eager);
+    let fenced = put(&engine, "default", "stale");
+    crash(engine, &process, &clock);
+    let mut successor = open(fresh.path(), &store, &clock);
+    let control = store.object(CONTROL).unwrap();
+    let late = store.land_late_effects();
+
+    // Assert
+    assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error:?}");
+    assert!(matches!(fenced, Err(MidgeError::Fenced(_))), "{fenced:?}");
+    assert!(late > 0);
+    assert_eq!(store.object(CONTROL).unwrap(), control);
+    assert!(successor.get_column_family("orders").is_none());
+    assert_eq!(
+        get(&successor, "default").as_deref(),
+        Some(b"before".as_slice())
+    );
+    successor.shutdown(SHUTDOWN).expect("shutdown");
+}
+
+#[test]
 fn should_resume_writes_when_an_outage_interrupted_a_column_family_create() {
     for failure in [Failure::Server, Failure::Timeout] {
         // Arrange
-        let store = SimulatedObjectStore::new(Schedule::Eager);
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let cache = tempfile::tempdir().expect("create cache");
         let mut engine = open(cache.path(), &store, &clock);
@@ -179,17 +114,23 @@ fn should_resume_writes_when_an_outage_interrupted_a_column_family_create() {
         let refused = interrupted(&store, failure, || engine.create_column_family("orders"));
 
         // Act
+        assert!(engine.get_column_family("orders").is_none());
         let resumed = write_until_accepted(&engine);
+        let retried = engine.create_column_family("orders");
         let created = put(&engine, "orders", "first");
         let shutdown = engine.shutdown(SHUTDOWN);
 
         // Assert
         assert!(
-            matches!(refused, Some(MidgeError::Fenced(_))),
+            matches!(
+                refused,
+                Some(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+            ),
             "{refused:?}"
         );
         resumed.expect("writes resume after the outage");
-        created.expect("the interrupted create takes effect");
+        retried.expect("retry the unselected create");
+        created.expect("the retried create takes effect");
         shutdown.expect("shut down after the outage");
         let empty = tempfile::tempdir().expect("create empty cache");
         let mut reopened = open(empty.path(), &store, &clock);
@@ -211,7 +152,7 @@ fn should_resume_writes_when_an_outage_interrupted_a_column_family_create() {
 fn should_resume_writes_when_an_outage_interrupted_a_column_family_drop() {
     for failure in [Failure::Server, Failure::Timeout] {
         // Arrange
-        let store = SimulatedObjectStore::new(Schedule::Eager);
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let cache = tempfile::tempdir().expect("create cache");
         let mut engine = open(cache.path(), &store, &clock);
@@ -223,17 +164,23 @@ fn should_resume_writes_when_an_outage_interrupted_a_column_family_drop() {
         let refused = interrupted(&store, failure, || engine.drop_column_family(orders.id()));
 
         // Act
+        assert_eq!(get(&engine, "orders").as_deref(), Some(b"first".as_slice()));
         let resumed = write_until_accepted(&engine);
+        let retried = engine.drop_column_family(orders.id());
         let still_listed = engine.get_column_family("orders").is_some();
         let shutdown = engine.shutdown(SHUTDOWN);
 
         // Assert
         assert!(
-            matches!(refused, Some(MidgeError::Fenced(_))),
+            matches!(
+                refused,
+                Some(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+            ),
             "{refused:?}"
         );
         resumed.expect("writes resume after the outage");
-        assert!(!still_listed, "the interrupted drop takes effect");
+        retried.expect("retry the unselected drop");
+        assert!(!still_listed, "the retried drop takes effect");
         shutdown.expect("shut down after the outage");
         let empty = tempfile::tempdir().expect("create empty cache");
         let mut reopened = open(empty.path(), &store, &clock);
@@ -251,7 +198,7 @@ fn should_resume_writes_when_an_outage_interrupted_a_column_family_drop() {
 #[test]
 fn should_resume_writes_when_an_outage_also_interrupted_accepted_uploads() {
     // Arrange: every upload fails while accepted writes still need theirs.
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
@@ -269,16 +216,22 @@ fn should_resume_writes_when_an_outage_also_interrupted_accepted_uploads() {
 
     // Act
     let durable = engine.wait_cloud_durable(accepted, RESUME_LIMIT);
+    assert!(engine.get_column_family("orders").is_none());
+    let retried = engine.create_column_family("orders");
     let resumed = write_until_accepted(&engine);
     let shutdown = engine.shutdown(SHUTDOWN);
 
     // Assert
     assert!(!matches!(uploading, Ok(true)), "{uploading:?}");
     assert!(
-        matches!(refused, Some(MidgeError::Fenced(_))),
+        matches!(
+            refused,
+            Some(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+        ),
         "{refused:?}"
     );
     assert!(matches!(durable, Ok(true)), "{durable:?}");
+    retried.expect("retry the refused family edit");
     resumed.expect("writes resume after the outage");
     shutdown.expect("shut down after the outage");
     let empty = tempfile::tempdir().expect("create empty cache");
@@ -294,9 +247,9 @@ fn should_resume_writes_when_an_outage_also_interrupted_accepted_uploads() {
 }
 
 #[test]
-fn should_shut_down_when_an_interrupted_column_family_create_is_unsettled() {
+fn should_shut_down_when_an_interrupted_column_family_create_was_not_selected() {
     // Arrange
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
@@ -310,7 +263,10 @@ fn should_shut_down_when_an_interrupted_column_family_create_is_unsettled() {
 
     // Assert
     assert!(
-        matches!(refused, Some(MidgeError::Fenced(_))),
+        matches!(
+            refused,
+            Some(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+        ),
         "{refused:?}"
     );
     shutdown.expect("shut down after the outage");
@@ -328,12 +284,12 @@ fn should_shut_down_when_an_interrupted_column_family_create_is_unsettled() {
 #[test]
 fn should_flush_a_new_family_when_the_reply_to_its_create_was_lost() {
     // Arrange
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
     let orders = unanswered(&store, || engine.create_column_family("orders"))
-        .expect("the registry shows the create");
+        .expect("the selected root shows the create");
     put(&engine, "orders", "first").expect("write to the new family");
 
     // Act
@@ -360,16 +316,16 @@ fn should_flush_a_new_family_when_the_reply_to_its_create_was_lost() {
 #[test]
 fn should_reopen_the_same_directory_when_a_create_then_its_drop_lost_their_replies() {
     // Arrange
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let process = store.process();
     let engine = open_process(cache.path(), &process, &clock);
     put(&engine, "default", "kept").expect("write before the changes");
     let orders = unanswered(&store, || engine.create_column_family("orders"))
-        .expect("the registry shows the create");
+        .expect("the selected root shows the create");
     unanswered(&store, || engine.drop_column_family(orders.id()))
-        .expect("the registry shows the drop");
+        .expect("the selected root shows the drop");
 
     // Act
     crash(engine, &process, &clock);
@@ -389,7 +345,7 @@ fn should_reopen_the_same_directory_when_a_create_then_its_drop_lost_their_repli
 #[test]
 fn should_keep_a_family_when_its_drop_was_refused_before_submission() {
     // Arrange
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
@@ -397,8 +353,7 @@ fn should_keep_a_family_when_its_drop_was_refused_before_submission() {
         .create_column_family("orders")
         .expect("create family")
         .id();
-    let refused =
-        refused_before_submission(&store, cache.path(), || engine.drop_column_family(orders));
+    let refused = refused_before_submission(&store, || engine.drop_column_family(orders));
 
     // Act: the family stays in use, then an unrelated change follows.
     let write = put(&engine, "orders", "acknowledged");
@@ -410,7 +365,13 @@ fn should_keep_a_family_when_its_drop_was_refused_before_submission() {
     let mut reopened = open(empty.path(), &store, &clock);
 
     // Assert
-    assert!(!matches!(refused, MidgeError::Fenced(_)), "{refused:?}");
+    assert!(
+        matches!(
+            refused,
+            MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_)
+        ),
+        "{refused:?}"
+    );
     write.expect("writes go on after a refused drop");
     other.expect("the next change succeeds");
     assert!(listed, "the refused drop was applied by the next change");
@@ -424,13 +385,12 @@ fn should_keep_a_family_when_its_drop_was_refused_before_submission() {
 #[test]
 fn should_not_create_a_family_when_its_create_was_refused_before_submission() {
     // Arrange
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
-    let refused = refused_before_submission(&store, cache.path(), || {
-        engine.create_column_family("orders").map(|_| ())
-    });
+    let refused =
+        refused_before_submission(&store, || engine.create_column_family("orders").map(|_| ()));
 
     // Act
     let other = engine.create_column_family("other").map(|_| ());
@@ -440,7 +400,13 @@ fn should_not_create_a_family_when_its_create_was_refused_before_submission() {
     let mut reopened = open(cache.path(), &store, &clock);
 
     // Assert
-    assert!(!matches!(refused, MidgeError::Fenced(_)), "{refused:?}");
+    assert!(
+        matches!(
+            refused,
+            MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_)
+        ),
+        "{refused:?}"
+    );
     other.expect("the next change succeeds");
     assert!(!listed, "the refused create was applied by the next change");
     assert!(reopened.get_column_family("orders").is_none());

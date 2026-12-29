@@ -4,6 +4,20 @@
 
 mod common;
 
+/// Resolve the exact local selection before damaging one of its members.
+fn selected_root(path: &std::path::Path) -> cntryl_midge_durability::selection::Root {
+    use cntryl_midge_durability::selection::local::{salvage_wal, WalEvidence};
+    let fs = cntryl_midge_core::io::RealFs::open_existing(path).unwrap();
+    salvage_wal(&fs, |event| {
+        assert!(
+            matches!(event, WalEvidence::Record(_)),
+            "incomplete WAL history"
+        );
+        Ok(())
+    })
+    .unwrap()
+}
+
 mod durability_wal {
     //! WAL (Write-Ahead Log) Durability Tests
     //!
@@ -25,9 +39,8 @@ mod durability_wal {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::{
-        Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-    };
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge_durability::selection::local::{salvage_wal, WalEvidence};
     use tempfile::TempDir;
 
     fn wait_for_retained_wal_members(
@@ -43,7 +56,7 @@ mod durability_wal {
                 .get_runtime_metrics()
                 .unwrap()
                 .wal_current_segment_id;
-            if current > previous && sealed_wal_segments(root).len() >= count {
+            if current > previous && sealed_wal_segment_files(root).len() >= count {
                 return;
             }
             assert!(
@@ -58,26 +71,12 @@ mod durability_wal {
     // WAL RECOVERY TESTS
     // ============================================================================
 
-    /// Sealed WAL segment files: every segment but the newest, which is the
-    /// open one.
-    fn sealed_wal_segments(db_path: &std::path::Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(db_path.join("wal"))
-            .expect("read wal dir")
-            .map(|entry| entry.expect("read WAL directory entry"))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| cntryl_midge::__internal::wal::parse_segment_file_name(name).is_some())
-            .collect();
-        names.sort();
-        names.pop();
-        names
-    }
-
     #[test]
-    fn should_remove_local_wal_segment_when_flushed_segment_contains_delete() {
+    fn should_retire_the_local_wal_prefix_when_a_flushed_segment_contains_a_delete() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        {
+        let (deleted_at, selected, pinned) = {
             let mut engine =
                 Engine::open(OpenOptions::local(db_path).build().expect("build options"))
                     .expect("open engine");
@@ -94,7 +93,12 @@ mod durability_wal {
             tx.delete(b"k1".to_vec()).expect("delete k1");
             tx.put(b"k2".to_vec(), b"v2".to_vec(), None)
                 .expect("put k2");
-            tx.commit(WriteOptions::sync()).expect("commit delete");
+            let deleted_at = tx
+                .commit_with_sequence(WriteOptions::sync())
+                .expect("commit delete");
+            let selected = super::selected_root(db_path).active.unwrap();
+            let pinned =
+                std::fs::File::open(open_wal_segment(db_path)).expect("pin delete segment");
 
             // Act: the first flush seals the segment holding the delete, and
             // the next flush's prune can retire it once its data is published.
@@ -109,14 +113,23 @@ mod durability_wal {
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown");
-        }
+            (deleted_at, selected, pinned)
+        };
 
         // Assert
-        assert_eq!(
-            sealed_wal_segments(db_path),
-            Vec::<String>::new(),
-            "flushed segments must be retired even when they contain deletes"
+        // The selected retirement anchor releases replay obligations.
+        // Physical reclamation is a later operation.
+        let root = super::selected_root(db_path);
+        assert!(
+            root.retired >= selected.segment,
+            "the segment containing the delete must retire"
         );
+        assert_ne!(root.anchor, [0; 32]);
+        assert!(root.anchor_sequence >= deleted_at);
+        assert!(root.active.unwrap().segment > root.retired);
+        selected
+            .verify(pinned)
+            .expect("retired prefix remains readable through its pin");
         let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
             .expect("reopen");
         let cf = reopened.get_column_family("deletes").expect("get cf");
@@ -257,6 +270,7 @@ mod durability_wal {
             tx.commit(WriteOptions::sync()).expect("sync commit");
         }
         let original = open_wal_segment(directory.path());
+        let selected = super::selected_root(directory.path()).active.unwrap();
         let previous = engine
             .metrics()
             .get_runtime_metrics()
@@ -269,7 +283,9 @@ mod durability_wal {
             .expect("seal shared WAL by flushing default");
         wait_for_retained_wal_members(&engine, directory.path(), previous, 1);
         let active = open_wal_segment(directory.path());
-        let sealed = std::fs::read(&original).expect("idle family retains original WAL");
+        let length = std::fs::metadata(&original)
+            .expect("idle family retains original WAL")
+            .len();
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -280,9 +296,10 @@ mod durability_wal {
             active, original,
             "flush must install a successor WAL member"
         );
-        assert!(cntryl_midge::__internal::wal::segment::footer_link(&sealed)
-            .expect("decode sealed member")
-            .is_some());
+        assert_eq!(length, selected.end);
+        let current = super::selected_root(directory.path());
+        assert!(current.wal.is_some());
+        assert!(current.active.unwrap().segment > selected.segment);
         for cf in [&retained, &flushed] {
             let read = reopened
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -610,12 +627,9 @@ mod durability_wal {
     }
 
     #[test]
-    fn should_tolerate_corrupted_tail_given_recovery_mode_set_when_reopening() {
+    fn should_refuse_corrupted_wal_after_a_valid_prefix() {
         // Arrange
-        // Unlike `should_fail_strict_but_salvage_valid_prefix_given_corrupted_first_wal_frame_when_reopening`,
-        // which corrupts the very first frame (leaving nothing valid to salvage), this
-        // corrupts a *later* frame so Salvage mode must actually preserve the valid
-        // records that precede the corruption rather than merely open successfully.
+        // Corrupt a later frame after a valid first commit.
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         let wal_path = first_wal_segment(db_path);
@@ -650,29 +664,13 @@ mod durability_wal {
         // first frame untouched.
         corrupt_byte(&wal_path, offset_of_second_frame + 4);
 
-        // Act: Salvage mode must open despite the mid-stream corruption.
-        let reopened = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage recovery should tolerate corruption after a valid prefix");
-        let cf = reopened.get_column_family("test").expect("get cf");
-        let cf_id = cf.id();
+        // Act
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
-        // Assert: the valid prefix before the corruption is preserved, the corrupted
-        // record is not.
-        let tx = reopened.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
-        assert_eq!(
-            tx.get(b"valid_key_1").expect("get"),
-            Some(Bytes::from_static(b"value_1")),
-            "record committed before the corruption must survive salvage recovery"
-        );
-        assert_eq!(
-            tx.get(b"valid_key_2").expect("get"),
-            None,
-            "corrupted record must not be recovered even in salvage mode"
+        // Assert
+        assert!(
+            reopened.is_err(),
+            "writable startup must fail closed on WAL damage"
         );
     }
 
@@ -765,16 +763,11 @@ mod durability_wal {
 
         // Act: deleting bytes below a persisted fsync boundary is data loss, not an
         // unacknowledged torn append. Strict mode must refuse to discard that commit.
-        let result = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        );
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
         assert!(
-            matches!(result, Err(MidgeError::Corruption(message)) if message.contains("fsync boundary")),
+            matches!(result, Err(MidgeError::Corruption(message)) if message.contains("WAL")),
             "strict recovery must reject missing acknowledged WAL bytes"
         );
     }
@@ -801,16 +794,14 @@ mod durability_wal {
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before interrupted append");
         }
+        let prefix = super::selected_root(db_path).active.unwrap();
         append_partial_frame_bytes(&wal_log);
+        let torn = std::fs::read(&wal_log).expect("read interrupted append");
 
         {
-            let mut engine = Engine::open(
-                OpenOptions::local(db_path)
-                    .recovery_policy(RecoveryPolicy::Strict)
-                    .build()
-                    .expect("build options"),
-            )
-            .expect("strict recovery should tolerate the torn tail");
+            let mut engine =
+                Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+                    .expect("strict recovery should tolerate the torn tail");
             let cf = engine.get_column_family("trust").expect("get trust cf");
             let mut tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -824,13 +815,8 @@ mod durability_wal {
         }
 
         // Act
-        let reopened = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        )
-        .expect("strict reopen after a post-restart commit should succeed");
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+            .expect("strict reopen after a post-restart commit should succeed");
         let cf = reopened.get_column_family("trust").expect("get trust cf");
 
         // Assert
@@ -846,31 +832,27 @@ mod durability_wal {
             tx.get(b"after").expect("get after"),
             Some(Bytes::from_static(b"value"))
         );
-        // The restart sealed the torn segment after its replayed prefix
-        // (#843), so the post-restart commit stays in a later segment.
-        let sealed = std::fs::read(&wal_log).expect("read sealed torn segment");
-        assert!(cntryl_midge::__internal::wal::segment::footer_link(&sealed)
-            .expect("decode sealed torn segment")
-            .is_some());
-        let later_records: usize = wal_segment_files(db_path)
-            .into_iter()
-            .filter(|(_, path)| *path != wal_log)
-            .map(|(_, path)| {
-                let bytes = std::fs::read(path).expect("read later segment");
-                cntryl_midge::__internal::wal::segment::records(&bytes)
-                    .expect("decode later segment")
-                    .len()
-            })
-            .sum();
-        assert!(
-            later_records > 0,
-            "post-restart commit should remain in a later WAL segment"
-        );
+        // The torn suffix is preserved but never selected. Recovery takes
+        // a fresh segment before acknowledging new writes (#843).
+        assert_eq!(std::fs::read(&wal_log).unwrap(), torn);
+        let fs = cntryl_midge_core::io::RealFs::open_existing(db_path).unwrap();
+        let mut recovered = Vec::new();
+        salvage_wal(&fs, |evidence| {
+            let WalEvidence::Record(row) = evidence else {
+                panic!("selected history must have no omissions");
+            };
+            recovered.push((row.record.key, row.selected));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0], (Bytes::from_static(b"prefix"), prefix));
+        assert_eq!(recovered[1].0, b"after".as_slice());
+        assert!(recovered[1].1.segment > prefix.segment);
     }
 
     #[test]
-    fn should_fail_strict_but_salvage_valid_prefix_given_corrupted_first_wal_frame_when_reopening()
-    {
+    fn should_fail_closed_given_corrupted_first_wal_frame_when_reopening() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -892,32 +874,23 @@ mod durability_wal {
                 .expect("shutdown before corruption");
         }
 
-        let first_frame_payload = (cntryl_midge::__internal::wal::segment::HEADER_LEN
-            + cntryl_midge::__internal::wal::frame::WAL_FRAME_HEADER_LEN)
-            as u64;
-        corrupt_byte(&open_wal_segment(db_path), first_frame_payload);
+        let wal = open_wal_segment(db_path);
+        let bytes = std::fs::read(&wal).unwrap();
+        let frame = cntryl_midge::__internal::wal::frame::WAL_FRAME_HEADER_LEN;
+        let (length, _) =
+            cntryl_midge::__internal::wal::frame::decode_frame_header(&bytes[..frame]).unwrap();
+        corrupt_byte(&wal, (length + 2 * frame) as u64);
 
         // Act
-        let Err(strict_error) = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        ) else {
+        let Err(strict_error) =
+            Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        else {
             panic!("strict recovery must reject corruption at byte zero frame");
         };
 
-        let salvaged = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage recovery should preserve valid prefix if possible");
-
         // Assert
         match strict_error {
-            MidgeError::RecoveryFailed(message) | MidgeError::Corruption(message) => {
+            MidgeError::Corruption(message) => {
                 assert!(
                     message.to_ascii_lowercase().contains("crc")
                         || message.to_ascii_lowercase().contains("corrupt"),
@@ -926,16 +899,10 @@ mod durability_wal {
             }
             other => panic!("expected corruption-oriented error, got {other}"),
         }
-
-        let cf = salvaged.get_column_family("trust").expect("get trust cf");
-        let tx = salvaged
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin salvage read tx");
-        assert_eq!(tx.get(b"first").expect("get first"), None);
     }
 
     #[test]
-    fn should_drop_partial_wal_entry_given_manual_tail_append_when_reopening_in_salvage_mode() {
+    fn should_drop_partial_wal_entry_given_manual_tail_append_when_reopening_strictly() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -961,13 +928,8 @@ mod durability_wal {
         append_partial_frame_bytes(&open_wal_segment(db_path));
 
         // Act
-        let reopened = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage recovery should discard partial entry");
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+            .expect("strict recovery should discard an incomplete trailing append");
         let cf = reopened.get_column_family("trust").expect("get trust cf");
 
         // Assert
@@ -1812,10 +1774,8 @@ mod durability_atomicity {
         let donor = tempfile::tempdir().expect("donor database");
         let donor_file = flushed_default_sst(donor.path(), b"unlisted", b"must stay absent");
         flushed_default_sst(directory.path(), b"owned", b"acknowledged");
-        let orphan = directory
-            .path()
-            .join("sst/000000_00_00000000000000000099.sst");
-        std::fs::copy(donor_file, &orphan).expect("plant valid unlisted SST");
+        let orphan = directory.path().join(donor_file.file_name().unwrap());
+        std::fs::copy(&donor_file, &orphan).expect("plant valid unlisted SST");
         assert!(orphan.exists());
 
         // Act
@@ -1832,7 +1792,14 @@ mod durability_atomicity {
             read.get(b"owned").unwrap(),
             Some(Bytes::from_static(b"acknowledged"))
         );
-        assert!(!orphan.exists(), "startup must remove the unowned output");
+        assert_eq!(
+            std::fs::read(orphan).unwrap(),
+            std::fs::read(donor_file).unwrap()
+        );
+        assert_eq!(
+            reopened.metrics().get_runtime_metrics().unwrap().health,
+            cntryl_midge::EngineHealth::Degraded
+        );
     }
 
     fn flushed_default_sst(root: &std::path::Path, key: &[u8], value: &[u8]) -> std::path::PathBuf {
@@ -1857,7 +1824,7 @@ mod durability_atomicity {
             .flat_map(|level| &level.files)
             .next()
             .expect("published SST");
-        let path = root.join("sst").join(&file.name);
+        let path = root.join(&file.name);
         engine.shutdown(std::time::Duration::from_secs(5)).unwrap();
         path
     }
@@ -1935,35 +1902,22 @@ mod durability_atomicity {
         // Arrange
         let directory = tempfile::tempdir().expect("database directory");
         let owned = flushed_default_sst(directory.path(), b"key", b"flushed value");
-        std::fs::remove_file(owned).expect("remove manifest-owned SST");
+        let name = owned.file_name().unwrap().to_str().unwrap();
+        let root = std::fs::read(directory.path().join("ROOT")).unwrap();
+        std::fs::remove_file(&owned).expect("remove manifest-owned SST");
 
         // Act
-        let error = match Engine::open(OpenOptions::local(directory.path()).build().unwrap()) {
-            Err(error) => error,
-            Ok(mut engine) => {
-                let family = engine.get_column_family("default").unwrap();
-                let read = engine
-                    .begin_tx(family.id(), TransactionMode::ReadOnly)
-                    .unwrap();
-                let result = read.get(b"key");
-                drop(read);
-                engine.shutdown(std::time::Duration::from_secs(5)).unwrap();
-                result.expect_err(
-                    "missing authoritative SST must not become a successful missing-key read",
-                )
-            }
-        };
+        let error = Engine::open(OpenOptions::local(directory.path()).build().unwrap())
+            .err()
+            .expect("missing selected SST must prevent writable startup");
 
         // Assert
         assert!(
-            matches!(
-                &error,
-                cntryl_midge::MidgeError::NotFound
-                    | cntryl_midge::MidgeError::RecoveryFailed(_)
-                    | cntryl_midge::MidgeError::Corruption(_)
-            ) || matches!(&error, cntryl_midge::MidgeError::Io(error) if error.kind() == std::io::ErrorKind::NotFound),
-            "missing SST must report unavailable or corrupt authority: {error:?}"
+            matches!(&error, cntryl_midge::MidgeError::Corruption(message) if message.contains(name)),
+            "missing SST must identify the damaged selection: {error:?}"
         );
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(directory.path().join("ROOT")).unwrap(), root);
     }
 
     #[test]
@@ -2695,11 +2649,10 @@ mod concurrent_commit_durability {
     }
 }
 
-mod recovery_policy_api {
-    use cntryl_midge::{
-        Engine, EngineHealth, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode,
-        WriteOptions,
-    };
+mod strict_recovery {
+    use super::selected_root;
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge_durability::selection::local::{metadata_path, segment_path};
     use std::fs;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -2712,9 +2665,8 @@ mod recovery_policy_api {
             .expect("shutdown initialized engine");
     }
 
-    /// Leave the database with a sealed WAL segment that recovery replays:
-    /// an unflushed write in a second column family holds segment 1 after a
-    /// flush of the default family seals it. Returns that segment's path.
+    /// An unflushed family retains the first segment across a flush and
+    /// writer takeover. Corruption tests require a proven sealed segment.
     fn initialize_with_sealed_wal_segment(db_path: &std::path::Path) -> std::path::PathBuf {
         let mut engine = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
             .expect("initialize engine");
@@ -2736,90 +2688,65 @@ mod recovery_policy_api {
         engine
             .shutdown(Duration::from_secs(30))
             .expect("shutdown initialized engine");
-        let sealed = db_path
-            .join("wal")
-            .join(cntryl_midge::__internal::wal::segment_file_name(1));
+        let mut next = Engine::open(OpenOptions::local(db_path).build().unwrap()).unwrap();
+        next.shutdown(Duration::from_secs(30)).unwrap();
+        let root = selected_root(db_path);
+        let sealed = db_path.join(segment_path(1).0);
         assert!(
             sealed.exists()
-                && db_path
-                    .join("wal")
-                    .join(cntryl_midge::__internal::wal::segment_file_name(2))
-                    .exists(),
-            "the flush must seal segment 1 and the retaining family must hold it"
+                && root.wal.is_some()
+                && root.retired == 0
+                && root.active.unwrap().segment > 1,
+            "the previous segment must be sealed and the unflushed family must hold it"
         );
         sealed
     }
 
-    fn write_corrupt_wal(db_path: &std::path::Path) {
-        // A sealed segment is not allowed to hide an incomplete/corrupt prefix;
-        // the open segment's tail is intentionally tolerated by strict replay.
-        let sealed = initialize_with_sealed_wal_segment(db_path);
-        fs::write(sealed, b"\x01\x02\x03").expect("write corrupt wal");
-    }
-
     #[test]
-    fn should_fail_strict_open_when_manifest_journal_is_corrupt() {
+    fn should_fail_strict_open_when_the_selected_manifest_is_truncated() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         initialize_format_marker(db_path);
 
-        fs::write(
-            db_path.join("manifest.journal"),
-            b"not-a-valid-manifest-journal",
-        )
-        .expect("write corrupt manifest journal");
+        let path = db_path.join(metadata_path(&selected_root(db_path).manifest).unwrap().0);
+        fs::write(&path, b"truncated").expect("truncate selected manifest");
 
         // Act
-        let result = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert_eq!(fs::read(path).unwrap(), b"truncated");
+    }
+
+    #[test]
+    fn should_refuse_an_older_manifest_when_the_selected_manifest_is_missing() {
+        // Arrange
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path();
+        let mut engine = Engine::open(OpenOptions::local(db_path).build().unwrap()).unwrap();
+        let initial = selected_root(db_path);
+        engine.create_column_family("later").unwrap();
+        engine.shutdown(Duration::from_secs(5)).unwrap();
+        let current = selected_root(db_path);
+        assert_ne!(current.manifest, initial.manifest);
+        let previous = db_path.join(metadata_path(&initial.manifest).unwrap().0);
+        let bytes = fs::read(&previous).unwrap();
+        let path = db_path.join(metadata_path(&current.manifest).unwrap().0);
+        fs::remove_file(&path).unwrap();
+
+        // Act
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert!(!path.exists());
+        assert_eq!(fs::read(previous).unwrap(), bytes);
+        assert_eq!(
+            fs::read(db_path.join("ROOT")).unwrap(),
+            current.encode().unwrap()
         );
-
-        // Assert
-        match result {
-            Err(MidgeError::RecoveryFailed(message)) => {
-                assert!(
-                    message.contains("manifest"),
-                    "expected manifest recovery context, got: {message}"
-                );
-            }
-            Ok(_) => panic!("expected strict recovery failure, got successful open"),
-            Err(other) => panic!("expected RecoveryFailed, got: {other}"),
-        }
-    }
-
-    #[test]
-    fn should_open_in_salvage_mode_when_manifest_journal_is_corrupt() {
-        // Arrange
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        initialize_format_marker(db_path);
-
-        fs::write(
-            db_path.join("manifest.journal"),
-            b"not-a-valid-manifest-journal",
-        )
-        .expect("write corrupt manifest journal");
-
-        // Act
-        let engine = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage open");
-
-        // Assert
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(metrics.health, EngineHealth::SalvageMode);
-        assert_eq!(metrics.salvage_mode_opens, 1);
     }
 
     fn sst_files(db_path: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -2847,7 +2774,7 @@ mod recovery_policy_api {
     }
 
     #[test]
-    fn should_retain_sst_files_when_salvage_rejects_unreadable_manifest() {
+    fn should_retain_sst_files_when_strict_startup_rejects_unreadable_manifest() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -2870,85 +2797,48 @@ mod recovery_policy_api {
         }
         let before = sst_file_names(db_path);
         assert!(!before.is_empty(), "flush should have produced an SST");
-        for name in [
-            "manifest.json",
-            "manifest.snapshot.json",
-            "manifest.journal",
-        ] {
-            let path = db_path.join(name);
-            if path.exists() {
-                let mut bytes = fs::read(&path).expect("read current-format authority");
-                *bytes.last_mut().expect("authority contains a checksum") ^= 0xff;
-                fs::write(&path, bytes).expect("corrupt manifest checksum");
-            }
-        }
+        let path = db_path.join(metadata_path(&selected_root(db_path).manifest).unwrap().0);
+        let mut bytes = fs::read(&path).expect("read selected manifest");
+        *bytes.last_mut().expect("nonempty manifest") ^= 0xff;
+        fs::write(&path, &bytes).expect("damage selected manifest");
 
         // Act
-        let Err(MidgeError::Corruption(message)) = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        ) else {
-            panic!("salvage must reject a database without readable manifest authority");
-        };
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
-        assert!(
-            message.contains("metadata CRC32C mismatch"),
-            "unexpected error: {message}"
-        );
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert_eq!(fs::read(path).unwrap(), bytes);
         assert_eq!(
             sst_file_names(db_path),
             before,
-            "failed salvage must leave every SST in place when manifest authority is unreadable"
+            "failed startup must leave every SST in place when manifest authority is unreadable"
         );
     }
 
     #[test]
-    fn should_fail_strict_open_when_intent_log_is_corrupt() {
+    fn should_fail_strict_open_when_the_selected_intents_are_truncated() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         initialize_format_marker(db_path);
 
-        fs::write(db_path.join("intent_log.json"), "not-json").expect("write corrupt intent log");
+        let path = db_path.join(metadata_path(&selected_root(db_path).intents).unwrap().0);
+        fs::write(&path, b"truncated").expect("truncate selected intents");
 
         // Act
-        let result = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        );
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
-        match result {
-            Err(MidgeError::RecoveryFailed(message)) => {
-                assert!(
-                    message.contains("intent"),
-                    "expected intent recovery context, got: {message}"
-                );
-            }
-            Ok(_) => panic!("expected strict recovery failure, got successful open"),
-            Err(other) => panic!("expected RecoveryFailed, got: {other}"),
-        }
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert_eq!(fs::read(path).unwrap(), b"truncated");
     }
 
     #[test]
-    fn should_reopen_strictly_when_salvage_opened_a_corrupt_intent_log() {
-        // Arrange: a flush leaves complete frames in the intent log, and one
-        // byte inside the first of them is damaged.
+    fn should_refuse_a_corrupt_intent_log_without_rewriting_it() {
+        // Arrange: damage one byte in the intents selected after a flush.
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        let open = |policy| {
-            Engine::open(
-                OpenOptions::local(db_path)
-                    .recovery_policy(policy)
-                    .build()
-                    .expect("build options"),
-            )
-        };
+        let open = || Engine::open(OpenOptions::local(db_path).build().expect("build options"));
         let put = |engine: &Engine, key: &[u8]| {
             let mut tx = engine
                 .begin_tx(0, cntryl_midge::TransactionMode::ReadWrite)
@@ -2958,58 +2848,22 @@ mod recovery_policy_api {
                 .expect("sync commit");
         };
         {
-            let mut engine = open(RecoveryPolicy::Strict).expect("first open");
+            let mut engine = open().expect("first open");
             let cf = engine.get_column_family("default").expect("default family");
             put(&engine, b"before");
             engine.flush_cf(&cf).expect("flush before corruption");
             engine.shutdown(Duration::from_secs(5)).expect("shutdown");
         }
-        let intent_log = db_path.join("intent_log.json");
+        let intent_log = db_path.join(metadata_path(&selected_root(db_path).intents).unwrap().0);
         let mut bytes = fs::read(&intent_log).expect("read intent log");
         bytes[20] ^= 0x01;
         fs::write(&intent_log, &bytes).expect("damage intent log");
-        assert!(matches!(
-            open(RecoveryPolicy::Strict),
-            Err(MidgeError::RecoveryFailed(_))
-        ));
-
-        // Act: salvage accepts the database, so it must be usable again.
-        let mut engine = open(RecoveryPolicy::Salvage).expect("salvage open");
-        let cf = engine.get_column_family("default").expect("default family");
-        put(&engine, b"after");
-        let flush = engine.flush_cf(&cf);
-        let stopped = engine.shutdown(Duration::from_secs(5));
-        drop(engine);
-        let reopened = open(RecoveryPolicy::Strict);
+        // Act
+        let result = open();
 
         // Assert
-        assert!(
-            flush.is_ok() && stopped.is_ok() && reopened.is_ok(),
-            "flush={flush:?} shutdown={stopped:?} strict reopen={:?}",
-            reopened.as_ref().err()
-        );
-        let reopened = reopened.expect("strict reopen");
-        let read = reopened
-            .begin_tx(0, cntryl_midge::TransactionMode::ReadOnly)
-            .expect("begin read");
-        for key in [b"before".as_slice(), b"after"] {
-            assert_eq!(
-                read.get(key).expect("read key").as_deref(),
-                Some(&b"value"[..])
-            );
-        }
-        let preserved: Vec<_> = fs::read_dir(db_path)
-            .expect("read database directory")
-            .map(|entry| entry.expect("directory entry"))
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("intent_log.json.corrupt.")
-            })
-            .map(|entry| fs::read(entry.path()).expect("read preserved intent log"))
-            .collect();
-        assert_eq!(preserved, [bytes], "the damaged log stays for inspection");
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert_eq!(fs::read(&intent_log).expect("reread intent log"), bytes);
     }
 
     #[test]
@@ -3017,15 +2871,11 @@ mod recovery_policy_api {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        write_corrupt_wal(db_path);
+        let sealed = initialize_with_sealed_wal_segment(db_path);
+        fs::write(&sealed, b"\x01\x02\x03").expect("truncate sealed WAL");
 
         // Act
-        let result = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        );
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
         match result {
@@ -3041,28 +2891,23 @@ mod recovery_policy_api {
     }
 
     #[test]
-    fn should_open_in_salvage_mode_when_wal_is_corrupt() {
+    fn should_refuse_corrupt_wal_during_writable_startup() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        write_corrupt_wal(db_path);
+        let sealed = initialize_with_sealed_wal_segment(db_path);
+        let root = fs::read(db_path.join("ROOT")).unwrap();
+        let mut bytes = fs::read(&sealed).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&sealed, &bytes).expect("damage sealed WAL payload");
 
         // Act
-        let engine = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage open");
+        let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
-        let metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(metrics.health, EngineHealth::SalvageMode);
-        assert_eq!(metrics.salvage_mode_opens, 1);
+        assert!(matches!(result, Err(MidgeError::Corruption(_))));
+        assert_eq!(fs::read(sealed).unwrap(), bytes);
+        assert_eq!(fs::read(db_path.join("ROOT")).unwrap(), root);
     }
 
     #[test]
@@ -3071,21 +2916,24 @@ mod recovery_policy_api {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
 
-        fs::write(db_path.join("manifest.json"), "{}\n").expect("write manifest without marker");
+        initialize_format_marker(db_path);
+        let selected = selected_root(db_path);
+        let manifest = db_path.join(metadata_path(&selected.manifest).unwrap().0);
+        let bytes = fs::read(&manifest).unwrap();
+        fs::remove_file(db_path.join("FORMAT")).unwrap();
 
         // Act
         let result = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
-        match result {
-            Err(MidgeError::CompatibilityError(message)) => {
-                assert!(
-                    message.contains("FORMAT"),
-                    "expected format-marker compatibility context, got: {message}"
-                );
-            }
-            Ok(_) => panic!("expected compatibility failure, got successful open"),
-            Err(other) => panic!("expected CompatibilityError, got: {other}"),
-        }
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(message)) if message.contains("FORMAT"))
+        );
+        assert!(!db_path.join("FORMAT").exists());
+        assert_eq!(fs::read(manifest).unwrap(), bytes);
+        assert_eq!(
+            fs::read(db_path.join("ROOT")).unwrap(),
+            selected.encode().unwrap()
+        );
     }
 }

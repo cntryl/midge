@@ -1600,12 +1600,10 @@ fn should_not_reuse_reserved_sst_names_when_replacement_restores_from_cloud_meta
     drop(first);
     let replacement = tempfile::tempdir()?;
     let leader_store = lease.get_leader_store().expect("cloud leader store");
-    crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+    crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
         &cloud,
         leader_store.as_ref(),
         &cntryl_midge_core::io::real::test_root(replacement.path()),
-        replacement.path(),
-        cntryl_midge_durability::RecoveryPolicy::Strict,
     )?;
 
     // Act

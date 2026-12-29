@@ -32,7 +32,7 @@ pub(super) fn table_startup<'a>(
     startup_with_clock(fixture, device, memory, SimulatedClock::new())
 }
 
-fn startup_with_clock<'a>(
+pub(super) fn startup_with_clock<'a>(
     fixture: &'a Fixture,
     device: &CrashDevice,
     memory: &'a EngineMemory,
@@ -93,7 +93,7 @@ pub(super) fn restart_tables<'a>(
 }
 
 #[test]
-fn should_reopen_compacted_and_unlogged_rows_when_cloud_roles_are_split() -> MidgeResult<()> {
+fn should_reopen_all_checkpointed_rows_when_cloud_roles_are_split() -> MidgeResult<()> {
     // Arrange
     let meta = Fixture::new(Dialect::GcsXml);
     let wal = Fixture::new(Dialect::GcsXml);
@@ -308,15 +308,19 @@ fn should_reopen_the_selected_cloud_table_when_a_flush_precedes_later_wal_rows()
     let fixture = Fixture::new(Dialect::GcsXml);
     let device = CrashDevice::new();
     let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
-    let (store, runtime, handle) = start_tables(&fixture, &device, &memory)?;
+    let clock = SimulatedClock::new();
+    let (store, startup) = startup_with_clock(&fixture, &device, &memory, clock.clone())?;
+    let (runtime, handle) = start(startup)?;
     let first = put(&handle, b"table", DurabilityPolicy::Strict)?;
     let (_, pinned) = handle.snapshot_cache.load_family(0).unwrap();
 
     // Act
     flush(&handle, 0)?;
     let (_, installed) = handle.snapshot_cache.load_family(0).unwrap();
-    let later = put(&handle, b"tail", DurabilityPolicy::Strict)?;
-    handle.shutdown(TIMEOUT)?;
+    let later = strict(&handle, b"tail")?;
+    // End this lease before shutdown can checkpoint the tail as well.
+    clock.advance(std::time::Duration::from_secs(120));
+    let _ = handle.shutdown(TIMEOUT);
     drop((runtime, handle));
     let startup = restart_tables(&fixture, &device, &store, &memory)?;
     let frontier = startup.writer.catalog().family_frontier(0)?;

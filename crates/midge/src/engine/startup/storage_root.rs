@@ -8,10 +8,9 @@ use super::super::OpenOptions;
 use super::super::IN_MEMORY_OPEN_COUNTER;
 use super::StartupStoragePath;
 use crate::config::Storage;
-use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::selection::namespace::Namespace;
-use cntryl_midge_storage::cloud::CloudStorage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -28,9 +27,10 @@ impl StartupStoragePath {
         opts: &OpenOptions,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
-        Self::resolve_with_probe(opts, scope, |fs, path| {
-            cntryl_midge_durability::metadata::format::probe_format_marker(fs, path).map(drop)
-        })
+        if matches!(opts.storage(), Storage::Local { .. }) {
+            return Self::resolve_selected_local(opts, scope);
+        }
+        Self::resolve_with_probe(opts, scope, |_, _| Ok(()))
     }
 
     /// A new local selection can claim only an empty directory. Probe an
@@ -40,10 +40,7 @@ impl StartupStoragePath {
         opts: &OpenOptions,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
-        if !matches!(opts.storage(), Storage::Local { .. })
-            || opts.prepared.is_some()
-            || opts.handoff.is_some()
-        {
+        if !matches!(opts.storage(), Storage::Local { .. }) {
             return Err(MidgeError::InvalidArgument(
                 "local selection requires an independent local database".into(),
             ));
@@ -69,7 +66,9 @@ impl StartupStoragePath {
         scope: Option<&DeadlineScope>,
         probe: impl Fn(&dyn Fs, &Path) -> MidgeResult<()>,
     ) -> MidgeResult<Self> {
-        probe_cloud_claims(opts, scope)?;
+        if let Some(scope) = scope {
+            scope.check("local storage admission")?;
+        }
         let (db_path, memory_mode) = match opts.storage() {
             Storage::InMemory => {
                 let counter = IN_MEMORY_OPEN_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -85,12 +84,11 @@ impl StartupStoragePath {
                 (path, true)
             }
             Storage::Local { path } => (path.clone(), false),
-            Storage::Cloud {
-                local_cache_path, ..
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => {
+                return Err(MidgeError::InvalidArgument(
+                    "cloud cache requires a verified remote selection".into(),
+                ));
             }
-            | Storage::CloudSimulated {
-                local_cache_path, ..
-            } => (local_cache_path.clone(), false),
         };
         let root: Arc<dyn Fs> = if let Some(injected) = opts.injected_filesystem() {
             if !memory_mode {
@@ -113,84 +111,11 @@ impl StartupStoragePath {
             )
         };
         Ok(Self {
-            prepared: opts.prepared.clone(),
             db_path,
             memory_mode,
             root,
-            held_database: false,
         })
     }
-
-    /// Note whether the directory already holds a database. The caller owns
-    /// the writer lease, so no other process can create one meanwhile, and
-    /// has not written a FORMAT marker yet.
-    pub(super) fn detect_database(&mut self) -> MidgeResult<()> {
-        self.held_database = !self.memory_mode
-            && self
-                .root
-                .exists(&FsPath::new(
-                    cntryl_midge_durability::metadata::files::FORMAT,
-                ))
-                .map_err(FsError::into_midge)?;
-        Ok(())
-    }
-}
-
-/// A partially initialized namespace has no usable lease or catalog yet.
-/// Probe each physical store before creating even a private cache directory.
-fn probe_cloud_claims(opts: &OpenOptions, scope: Option<&DeadlineScope>) -> MidgeResult<()> {
-    let timeout = opts.storage_io_timeout();
-    let deadline = scope.map_or_else(
-        || OperationDeadline::from_budget(timeout),
-        DeadlineScope::deadline,
-    );
-    let probe = |store: &CloudStorage| {
-        if let Some(scope) = scope {
-            scope.check("cloud namespace admission")?;
-            Namespace::refuse_claimed_cloud(&store.with_startup_scope(scope.clone()), &deadline)
-        } else {
-            Namespace::refuse_claimed_cloud(store, &deadline)
-        }
-    };
-    match opts.storage() {
-        Storage::Cloud { topology, .. } => {
-            let stores = crate::engine::handoff::recovery::CloudStores::provider(opts, topology)?;
-            probe(&stores.control)?;
-            if !Arc::ptr_eq(&stores.wal, &stores.control) {
-                probe(&stores.wal)?;
-            }
-            if !Arc::ptr_eq(&stores.sst, &stores.control) && !Arc::ptr_eq(&stores.sst, &stores.wal)
-            {
-                probe(&stores.sst)?;
-            }
-        }
-        Storage::CloudSimulated {
-            local_cache_path, ..
-        } => {
-            if let Some(backend) = opts.injected_object_store() {
-                probe(&CloudStorage::new_with_timeout(
-                    backend,
-                    String::new(),
-                    timeout,
-                ))?;
-            } else if local_cache_path.is_dir() && opts.injected_filesystem().is_none() {
-                let root = existing_host_root(local_cache_path)?;
-                let store = cntryl_midge_storage::simulated::SimulatedCloud::locate(
-                    root.as_ref(),
-                    None,
-                    timeout,
-                )?;
-                if let Some(directory) = store.cache_root_exclusion() {
-                    if let Some(scope) = scope {
-                        scope.check("simulated cloud namespace admission")?;
-                    }
-                    Namespace::refuse_claimed_local(root.as_ref(), directory)?;
-                }
-            }
-        }
-        Storage::Local { .. } | Storage::InMemory => {}
-    }
-    Ok(())
 }
 
 /// Open an existing host database directory for offline inspection, without

@@ -69,6 +69,7 @@ pub struct StorageBudgetActor {
     compaction_wal_headroom: u64,
     /// Space ordinary writes leave available to seal, journal, and retire WAL.
     wal_control_headroom: u64,
+    pub(crate) retiring_wal_bytes: u64,
     /// Next opaque reservation identity.
     next_reservation_id: u64,
     /// Cloud inputs can be absent locally; only confirmed local deletion
@@ -103,6 +104,7 @@ impl StorageBudgetActor {
             retained_compaction_reservations: HashSet::new(),
             compaction_wal_headroom: 0,
             wal_control_headroom: 0,
+            retiring_wal_bytes: 0,
             next_reservation_id: 1,
             ephemeral_sst_cache: false,
             last_watermark_state: WatermarkState::Normal,
@@ -286,7 +288,9 @@ impl StorageBudgetActor {
         missing: u64,
         reclaimable_wal: u64,
     ) -> bool {
-        let reclaimable = reclaimable_wal.min(self.disk_state.wal_bytes);
+        let reclaimable = reclaimable_wal
+            .saturating_add(self.retiring_wal_bytes)
+            .min(self.disk_state.wal_bytes);
         if missing <= reclaimable {
             return true;
         }
@@ -420,6 +424,17 @@ impl StorageBudgetActor {
         let _ = self.resize_flush_headroom(self.flush_headroom_target);
     }
 
+    /// A waiting worker may use unassigned headroom but cannot borrow the
+    /// reservation of an output which is still being built or uploaded.
+    pub(crate) fn check_flush_capacity(&self, bytes: u64) -> Result<(), ReservationResult> {
+        if bytes.saturating_sub(self.flush_headroom_bytes())
+            > self.disk_state.free_bytes(self.policy.max_local_bytes)
+        {
+            return Err(ReservationResult::RejectNoSpace);
+        }
+        Ok(())
+    }
+
     /// Reserve output space for one flush and return its operation token.
     pub fn reserve_for_flush_with_token(
         &mut self,
@@ -432,11 +447,7 @@ impl StorageBudgetActor {
                 .copied()
                 .unwrap_or(0);
             let transferred = held.min(est_size);
-            if est_size.saturating_sub(transferred)
-                > self.disk_state.free_bytes(self.policy.max_local_bytes)
-            {
-                return Err(ReservationResult::RejectNoSpace);
-            }
+            self.check_flush_capacity(est_size)?;
             if let Some(token) = self.flush_headroom {
                 if held == transferred {
                     self.flush_reservations.remove(&token);

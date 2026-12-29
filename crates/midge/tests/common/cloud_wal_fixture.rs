@@ -63,30 +63,26 @@ pub fn get_cf_by_handle(
     tx.get(key).expect("get value")
 }
 
-pub fn list_files_with_extension(dir: &Path, extension: &str) -> Vec<PathBuf> {
-    list_files(dir)
-        .into_iter()
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(extension))
-        .collect()
-}
-
-fn list_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    collect_files(dir, &mut files);
-    files
-}
-
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
-    for entry in
-        fs::read_dir(dir).unwrap_or_else(|error| panic!("read_dir({}): {error}", dir.display()))
-    {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_files(&path, files);
-        } else {
-            files.push(path);
-        }
-    }
+/// Only sealed remote segments live directly under the WAL prefix.
+pub fn remote_wal_segments(dir: &Path) -> Vec<PathBuf> {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|error| panic!("read_dir({}): {error}", dir.display()));
+    let mut segments = entries
+        .map(|entry| entry.expect("WAL entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split_once('-'))
+                .is_some_and(|(segment, digest)| {
+                    segment.len() == 20
+                        && segment.parse::<u64>().is_ok()
+                        && digest.len() == 64
+                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
+        .collect::<Vec<_>>();
+    segments.sort_unstable();
+    segments
 }
 
 pub fn wait_for_remote_wal_count_at_least(dir: &Path, expected: usize) -> Vec<PathBuf> {
@@ -99,7 +95,7 @@ where
 {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let files = list_files_with_extension(dir, "wal");
+        let files = remote_wal_segments(dir);
         if predicate(&files) {
             return files;
         }

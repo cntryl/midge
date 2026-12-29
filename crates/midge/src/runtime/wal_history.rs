@@ -38,6 +38,7 @@ pub(crate) struct WalHistoryFence {
 }
 
 impl WalHistoryFence {
+    #[cfg(test)]
     pub(crate) fn new(
         store: Arc<dyn LeaderStore>,
         holder_id: String,
@@ -102,8 +103,9 @@ fn with_writer_fence<T>(
 pub(crate) trait LedgerJournal: Send {
     fn set_storage_budget(&mut self, _storage: Arc<HybridStorage>) {}
 
-    fn sync_counts(&self) -> cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot {
-        cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot::default()
+    #[cfg(test)]
+    fn sync_counts(&self) -> cntryl_midge_durability::wal::syncs::PublicationSyncSnapshot {
+        cntryl_midge_durability::wal::syncs::PublicationSyncSnapshot::default()
     }
     /// The ledger as persisted.
     fn ledger(&self) -> &WalLedger;
@@ -121,7 +123,8 @@ impl LedgerJournal for LedgerStore {
         LedgerStore::set_storage_budget(self, storage);
     }
 
-    fn sync_counts(&self) -> cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot {
+    #[cfg(test)]
+    fn sync_counts(&self) -> cntryl_midge_durability::wal::syncs::PublicationSyncSnapshot {
         LedgerStore::sync_counts(self)
     }
     fn ledger(&self) -> &WalLedger {
@@ -182,9 +185,10 @@ impl std::fmt::Debug for WalHistory {
 }
 
 impl WalHistory {
+    #[cfg(test)]
     pub(crate) fn ledger_sync_counts(
         &self,
-    ) -> cntryl_midge_durability::wal::ledger_store::LedgerSyncSnapshot {
+    ) -> cntryl_midge_durability::wal::syncs::PublicationSyncSnapshot {
         self.journal.sync_counts()
     }
     /// The ledger as stored in `wal`, without changing anything: for epoch
@@ -195,6 +199,7 @@ impl WalHistory {
     ///
     /// Fails, as the writable open would, when segment files hold records
     /// but no ledger names them.
+    #[cfg(test)]
     pub(crate) fn read(wal: &Arc<dyn ReadFs>) -> MidgeResult<Option<WalLedger>> {
         if let Some((ledger, _tail)) = LedgerStore::load(wal.as_ref())? {
             return Ok(Some(ledger));
@@ -248,21 +253,9 @@ impl WalHistory {
 
     /// Open the existing ledger in `wal` for writing and sweep the files it
     /// does not name; `None` when there is none.
-    #[cfg(any(test, feature = "internal-testing"))]
+    #[cfg(test)]
     pub(crate) fn load(wal: Arc<dyn Fs>, epoch: u64) -> MidgeResult<Option<Self>> {
         Self::load_inner(wal, epoch, None)
-    }
-
-    /// Open the existing ledger bound to the acquired writer lease while it
-    /// republishes the ledger and sweeps orphan files.
-    pub(crate) fn load_with_fence(
-        wal: Arc<dyn Fs>,
-        epoch: u64,
-        fence: &WalHistoryFence,
-    ) -> MidgeResult<Option<Self>> {
-        with_writer_fence(Some(fence), epoch, || {
-            Self::load_inner(wal, epoch, Some(fence.clone()))
-        })
     }
 
     fn load_inner(
@@ -289,48 +282,7 @@ impl WalHistory {
         Ok(Some(history))
     }
 
-    /// Start a new history in `wal`, continuing `anchor` (the genesis link,
-    /// or a cloud catalog's head for a fresh cache) in segment `open`:
-    /// create the segment, then record it. A crash between the two leaves a
-    /// segment holding no record and no ledger, and the next open starts
-    /// again.
-    ///
-    /// # Errors
-    ///
-    /// `RecoveryFailed` when a segment file already holds records no ledger
-    /// names, and the I/O or ledger error otherwise.
-    pub(crate) fn genesis(
-        wal: Arc<dyn Fs>,
-        epoch: u64,
-        anchor: ChainLink,
-        open: SegmentId,
-    ) -> MidgeResult<Self> {
-        Self::genesis_inner(wal, epoch, anchor, open, HolderId::new(), None)
-    }
-
-    /// [`Self::genesis`] bound to the acquired writer lease across creation
-    /// of the segment and its authoritative ledger entry.
-    pub(crate) fn genesis_with_fence(
-        wal: Arc<dyn Fs>,
-        epoch: u64,
-        anchor: ChainLink,
-        open: SegmentId,
-        fence: &WalHistoryFence,
-    ) -> MidgeResult<Self> {
-        with_writer_fence(Some(fence), epoch, || {
-            Self::genesis_inner(
-                wal,
-                epoch,
-                anchor,
-                open,
-                HolderId::new(),
-                Some(fence.clone()),
-            )
-        })
-    }
-
-    /// [`Self::genesis`] for a fixed `holder`, so fixtures can build
-    /// segments that belong to the ledger.
+    /// Create a ledger with an explicit holder for fixture segments.
     #[cfg(test)]
     pub(crate) fn genesis_held_by(
         wal: Arc<dyn Fs>,
@@ -678,6 +630,7 @@ impl WalHistory {
     /// # Errors
     ///
     /// The copy's error, or the ledger's refusal or write error.
+    #[cfg(test)]
     pub(crate) fn prepare_open_cut(
         &mut self,
         cut: cntryl_midge_durability::wal::planner::OpenCut,
@@ -711,6 +664,7 @@ impl WalHistory {
     /// # Errors
     ///
     /// The I/O or ledger error.
+    #[cfg(test)]
     pub(crate) fn rebase(
         &mut self,
         anchor: ChainLink,
@@ -719,6 +673,7 @@ impl WalHistory {
         self.under_writer_fence(|history| history.rebase_inner(anchor, open_at_least))
     }
 
+    #[cfg(test)]
     fn rebase_inner(&mut self, anchor: ChainLink, open_at_least: SegmentId) -> MidgeResult<()> {
         let wal = self.files_for("rebase")?;
         let ledger = self.ledger();
@@ -911,6 +866,7 @@ fn keep_aside(wal: &dyn Fs, cut: Option<SegmentId>, dropped: &[SegmentId]) -> Mi
 
 /// Durably copy segment `id` beside itself, under a name recovery ignores, so
 /// the bytes salvage is about to cut off stay available for inspection.
+#[cfg(test)]
 fn retain_segment_copy(wal: &dyn Fs, id: SegmentId) -> MidgeResult<FsPath> {
     let name = FsPath::new(cntryl_midge_durability::wal::segment_file_name(id));
     let retained = unused_retained_name(wal, &name)?;
@@ -929,6 +885,7 @@ fn retain_segment_copy(wal: &dyn Fs, id: SegmentId) -> MidgeResult<FsPath> {
 }
 
 /// A `<segment>.salvage-retained[.n]` name that does not exist yet.
+#[cfg(test)]
 fn unused_retained_name(wal: &dyn Fs, name: &FsPath) -> MidgeResult<FsPath> {
     for suffix in 0_u32..=u32::MAX {
         let retained = if suffix == 0 {

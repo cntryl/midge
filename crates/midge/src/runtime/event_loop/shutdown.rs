@@ -180,9 +180,6 @@ impl EventLoop {
         trace_shutdown_phase("strict-wal-pipeline-drain", None, || {
             self.drain_shutdown_wal_pipeline();
         });
-        trace_shutdown_phase("ddl-recovery", None, || {
-            self.settle_ambiguous_ddl_for_shutdown();
-        });
         if let Err(error) =
             trace_shutdown_phase("sync-current-wal", None, || self.sync_current_wal())
         {
@@ -328,6 +325,9 @@ impl EventLoop {
             return Err(MidgeError::WriteStall(
                 "unlogged cloud writes require a flush".into(),
             ));
+        }
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            owner.reclaim_before_close(deadline);
         }
         self.actors.wal_actor.close_private_wal(&self.state)?;
         self.state.wal.take_cloud_owner()?.release(deadline)
@@ -636,12 +636,6 @@ impl EventLoop {
         let mut cf_ids: Vec<_> = self.state.column_families.keys().copied().collect();
         if self.state.wal.cloud_owner().is_some() {
             self.state.ensure_metadata_current()?;
-            // The selected WAL already covers every logged row. Only a
-            // family with unlogged commits needs a table before release.
-            cf_ids.retain(|&family| {
-                self.state
-                    .family_awaits_flush_for_durability(family, self.state.applied_sequence)
-            });
         }
         cf_ids.sort_unstable();
         for cf_id in cf_ids {

@@ -98,13 +98,17 @@ fn checked_range(offset: u64, len: u64, file_len: usize) -> FsResult<(usize, usi
     Ok((start, end))
 }
 
+/// Directory sync and selection admission both use `.` for the root.
+fn is_root(path: &FsPath) -> bool {
+    matches!(path.0.trim_end_matches('/'), "" | ".")
+}
+
 /// Key prefix for the children of directory `path`; the root lists all keys.
 fn dir_prefix(path: &FsPath) -> String {
-    let trimmed = path.0.trim_end_matches('/');
-    if trimmed.is_empty() {
+    if is_root(path) {
         String::new()
     } else {
-        format!("{trimmed}/")
+        format!("{}/", path.0.trim_end_matches('/'))
     }
 }
 
@@ -120,7 +124,7 @@ impl ReadFs for MockFs {
 
     fn exists(&self, path: &FsPath) -> FsResult<bool> {
         let files = self.files.lock();
-        if path.0.is_empty() || files.contains_key(&path.0) {
+        if is_root(path) || files.contains_key(&path.0) {
             return Ok(true);
         }
         let prefix = dir_prefix(path);
@@ -169,7 +173,7 @@ impl ReadFs for MockFs {
             .map(|(name, is_dir)| DirEntry { name, is_dir })
             .collect();
 
-        if entries.is_empty() && !path.0.is_empty() && !directories.contains(&path.0) {
+        if entries.is_empty() && !is_root(path) && !directories.contains(&path.0) {
             return Err(FsError::NotFound(path.0.clone()));
         }
 
@@ -227,6 +231,9 @@ impl Fs for MockFs {
     }
 
     fn create_dir_all(&self, path: &FsPath) -> FsResult<()> {
+        if is_root(path) {
+            return Ok(());
+        }
         let mut directories = self.directories.lock();
         let mut current = String::new();
         for part in path.0.split('/').filter(|part| !part.is_empty()) {
@@ -498,6 +505,40 @@ impl File for MockPersistentFile {
 mod tests {
     use super::*;
     use crate::io::OpenMode;
+
+    #[test]
+    fn should_expose_the_same_root_entries_when_listing_dot_and_empty_paths() -> FsResult<()> {
+        // Arrange
+        let fs = MockFs::new();
+        let dot = FsPath::new(".");
+        let root = FsPath::new("");
+        assert!(fs.exists(&dot)?);
+        assert!(fs.list_dir(&dot)?.is_empty());
+
+        // Act
+        fs.create_dir_all(&dot)?;
+        fs.create_dir_all(&FsPath::new("txn"))?;
+        fs.open(
+            &FsPath::new("NAMESPACE"),
+            OpenOptions {
+                mode: OpenMode::ReadWrite,
+                create: true,
+                create_new: true,
+                truncate: false,
+            },
+        )?;
+
+        // Assert
+        for path in [&dot, &root] {
+            let entries = fs.list_dir(path)?;
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].name, "NAMESPACE");
+            assert!(!entries[0].is_dir);
+            assert_eq!(entries[1].name, "txn");
+            assert!(entries[1].is_dir);
+        }
+        Ok(())
+    }
 
     #[test]
     fn should_read_written_data_when_writing() -> FsResult<()> {

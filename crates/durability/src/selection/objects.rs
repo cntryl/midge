@@ -3,9 +3,21 @@ use super::{
     catalog::metadata_path, digest, invalid, wire, Identity, Kind, Reference, CONTROL_LIMIT,
 };
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
-use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use serde::{de::DeserializeOwned, Serialize};
+
+/// An immutable upload can land late, but without a control submission its
+/// contents are unreachable. Preserve the object and let the caller retry
+/// with new IDs. Never apply this to the control CAS or a private ROOT write.
+pub(super) fn unselected_error(error: MidgeError) -> MidgeError {
+    match error {
+        MidgeError::OutcomeUnknown(reason) => MidgeError::Io(std::io::Error::other(format!(
+            "unselected object: {reason}"
+        ))),
+        other => other,
+    }
+}
 
 /// Provider identities belong to a single namespace. Copy from a pinned
 /// version and verify its content before binding the destination version.
@@ -73,6 +85,15 @@ pub(super) fn store(
     id: Identity,
     bytes: &[u8],
 ) -> MidgeResult<Reference> {
+    store_with_identity(io, kind, id, bytes).map(|(reference, _)| reference)
+}
+
+pub(super) fn store_with_identity(
+    io: &BlockingCloud<'_>,
+    kind: Kind,
+    id: Identity,
+    bytes: &[u8],
+) -> MidgeResult<(Reference, ObjectMetadata)> {
     let mut reference = Reference::from_bytes(kind, id, bytes, None);
     let key = key(&reference)?;
     io.put_immutable_terminal(&key, bytes)?;
@@ -80,8 +101,8 @@ pub(super) fn store(
         .range_identity(&key)?
         .ok_or_else(|| invalid("missing staged metadata"))?;
     reference.version = Some(version(&head)?);
-    verify(io, &reference, &key, head)?;
-    Ok(reference)
+    verify(io, &reference, &key, head.clone())?;
+    Ok((reference, head))
 }
 
 pub(super) fn load<T: DeserializeOwned + Serialize>(

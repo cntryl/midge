@@ -5,7 +5,6 @@ use crate::engine::startup::test_control::{
     self, CheckpointTestBoundaries, OneShotBarrier, OpenTestControl, OwnerExit,
 };
 use crate::runtime::{StartupEvent, StartupObserver};
-use cntryl_midge_durability::lease::PrimaryLease;
 use crossbeam::channel::{self, Receiver, Sender};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -211,7 +210,7 @@ impl Drop for AttemptOwner {
 }
 
 fn bounded_options(path: &Path, trace: Arc<OwnershipTrace>) -> OpenOptions {
-    OpenOptions::cloud_simulated(path, "bucket", "streaming-recovery")
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(BUDGET)
         .with_memtable_size_limit(64 * 1024)
         .background_compaction(false)
@@ -224,7 +223,7 @@ fn bounded_options(path: &Path, trace: Arc<OwnershipTrace>) -> OpenOptions {
 /// The verification reopen carries its own aggregate deadline, so a real stall
 /// fails as a Timeout instead of waiting for the parent's backstop.
 fn verification_options(path: &Path) -> OpenOptions {
-    OpenOptions::cloud_simulated(path, "bucket", "streaming-recovery")
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(BUDGET)
         .with_memtable_size_limit(64 * 1024)
         .background_compaction(false)
@@ -233,47 +232,23 @@ fn verification_options(path: &Path) -> OpenOptions {
         .unwrap()
 }
 
-fn authoritative_catalog(
-    path: &Path,
-) -> cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog {
-    cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(path.join("cloud_store/wal/publication-catalog.v1.json")).unwrap(),
-    )
-    .unwrap()
-}
-
 struct Seed {
     path: PathBuf,
-    source: Vec<u8>,
-    catalog: cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
+    source: selected::Source,
 }
 
 impl Seed {
     fn new(path: PathBuf) -> Self {
-        let mut initial = Engine::open(options(&path, BUDGET)).unwrap();
-        initial.shutdown(Duration::from_secs(10)).unwrap();
-        drop(initial);
         let source = publish_wal(&path, RECORDS);
         assert!(source.len() as u64 > BUDGET);
-        let catalog = authoritative_catalog(&path);
-        Self {
-            path,
-            source,
-            catalog,
-        }
+        Self { path, source }
     }
 
     fn assert_history(&self) {
-        let catalog = authoritative_catalog(&self.path);
-        assert_eq!(self.catalog.entries(), catalog.entries());
-        let key = &catalog.entry(1).unwrap().object_key();
-        assert_eq!(
-            std::fs::read(self.path.join("cloud_store").join(key)).unwrap(),
-            self.source
-        );
+        self.source.assert_unchanged(&self.path);
     }
 
-    fn recover(&self, reservation: Option<(std::ffi::OsString, u64)>) {
+    fn recover(&self, orphan: Option<&str>) {
         phase("reopen started");
         let started = Instant::now();
         let mut recovered =
@@ -292,14 +267,8 @@ impl Seed {
             );
         }
         drop(tx);
-        if let Some((name, frontier)) = reservation {
-            let after =
-                cntryl_midge_durability::metadata::ManifestPersistence::load(&self.path).unwrap();
-            assert!(after.next_sst_seqs.get(&0).copied().unwrap() >= frontier);
-            assert!(!after
-                .files
-                .iter()
-                .any(|file| std::ffi::OsStr::new(&file.name) == name.as_os_str()));
+        if let Some(name) = orphan {
+            assert!(!installed(&recovered).contains(name));
         }
         recovered.shutdown(Duration::from_secs(10)).unwrap();
         phase("reopen done");
@@ -378,29 +347,14 @@ fn aggregate_deadline(seed: &Seed, delayed: bool) {
 }
 
 fn real_contender_is_denied(path: &Path) -> bool {
-    let contender = Arc::new(cntryl_midge_durability::lease::CloudStorageLease::new(
-        cntryl_midge_durability::lease::CloudLeaseConfig {
-            bucket: "bucket".into(),
-            prefix: "streaming-recovery".into(),
-        },
-        cntryl_midge_storage::simulated::simulated_cloud_root(path),
-    ));
-    let contention = contender.try_acquire();
-    let denied = matches!(
-        contention,
-        Err(cntryl_midge_durability::lease::LeaseError::AcquisitionFailed(_))
-    );
-    if let Ok(guard) = contention {
-        guard.release();
-    }
-    denied
+    let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(SETUP_BOUND);
+    matches!(
+        selected::store(path).acquire([8; 16], &deadline),
+        Err(crate::MidgeError::Busy(_))
+    )
 }
 
-fn held_evidence(
-    seed: &Seed,
-    trace: &OwnershipTrace,
-    gate: &PublicationGate,
-) -> (std::ffi::OsString, u64) {
+fn held_evidence(seed: &Seed, trace: &OwnershipTrace, gate: &PublicationGate) -> String {
     assert_eq!(gate.entered.load(Ordering::Acquire), 1);
     assert_eq!(*trace.cleanup.lock().unwrap(), None);
     assert_eq!(trace.admitted.load(Ordering::Acquire), 0);
@@ -408,29 +362,26 @@ fn held_evidence(
         real_contender_is_denied(&seed.path),
         "real contender acquired while accepted publisher was held"
     );
-    let uploaded: Vec<_> = std::fs::read_dir(seed.path.join("cloud_store/sst"))
-        .expect("positively observed completed upload must have its real SST directory")
-        .map(|entry| entry.unwrap().path())
-        .collect();
+    let uploaded = selected::uploaded(&seed.path);
     assert_eq!(
         uploaded.len(),
         1,
         "one actual completed SST upload required"
     );
-    assert!(std::fs::metadata(&uploaded[0]).unwrap().len() > 0);
-    let manifest =
-        cntryl_midge_durability::metadata::ManifestPersistence::load(&seed.path).unwrap();
-    assert!(manifest.files.is_empty());
+    assert!(
+        std::fs::metadata(seed.path.join("db/cloud_store/sst").join(&uploaded[0]))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(selected::uncovered(&seed.path).len() as u64, RECORDS);
     seed.assert_history();
     // Check after ALL contender/filesystem observations, not only before them.
     gate.assert_not_escaped();
     assert_eq!(*trace.cleanup.lock().unwrap(), None);
     assert_eq!(trace.admitted.load(Ordering::Acquire), 0);
     assert_eq!(gate.entered.load(Ordering::Acquire), 1);
-    (
-        uploaded[0].file_name().unwrap().to_owned(),
-        manifest.next_sst_seqs[&0],
-    )
+    uploaded.into_iter().next().unwrap()
 }
 
 struct ControlledCaller {
@@ -533,7 +484,7 @@ fn accepted_checkpoint(seed: &Seed, delayed: bool, reject_upload: bool, disconne
     hold.0.assert_not_escaped();
     drop(hold);
     seed.assert_history();
-    seed.recover(Some(reservation));
+    seed.recover(Some(&reservation));
 }
 
 #[test]

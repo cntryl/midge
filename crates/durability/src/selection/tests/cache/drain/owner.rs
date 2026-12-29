@@ -113,6 +113,72 @@ fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResu
 }
 
 #[test]
+fn should_restore_a_predecessor_backup_when_the_new_owner_retires_inherited_wal() -> MidgeResult<()>
+{
+    use crate::selection::remote::CloudFlush;
+    use cntryl_midge_core::codec::CompressionPolicy;
+
+    // Arrange: a predecessor cut may outlive both its cache and writer.
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let store = control(&cloud, &clock);
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let DrainedOwner {
+        owner,
+        worker,
+        checkpoint,
+    } = drained_owner(&store, deadline)?;
+    let cut = owner
+        .capture_backup(BackupCapture {
+            checkpoint,
+            memory: memory.clone(),
+        })?
+        .recv_timeout(TIMEOUT)
+        .unwrap()?;
+    drop(worker);
+    owner.release(&deadline)?;
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let (writer, cache, recovered) =
+        store.start_fresh_cache(fs.clone(), [9; 16], &memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let worker = cache.into_writer(memory.clone())?;
+    let successor = writer.into_cache_owner(memory.clone(), TIMEOUT)?;
+
+    // Act: the successor has no way to observe the predecessor's live pins.
+    successor.flush_handle().publish(
+        CloudFlush {
+            installed,
+            fs,
+            family: 0,
+            through: recovered.through,
+            memtable: recovered.memtables[&0].clone(),
+            page_bytes: 4096,
+            compression: CompressionPolicy::None,
+        },
+        &memory,
+        &deadline,
+    )?;
+    drop(worker);
+    successor.release(&deadline)?;
+    let selected = store.read(&deadline)?;
+    assert!(selected.wal.is_none());
+    assert_eq!(selected.anchor_sequence, cut.through());
+
+    // Assert: copying after retirement must still read and restore the
+    // original WAL, manifest and intent objects without consulting the SST.
+    let archive = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
+    let target = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
+    let archived = cut.copy_to(&archive, [10; 16], &deadline)?;
+    assert!(archived.wal.is_some());
+    archive.restore(&target, [11; 16], &memory, &deadline)?;
+    let restored = target.recover_memtables(None, &deadline, &memory)?;
+    assert!(restored.memtables[&0].contains_key_sequence(b"key", 2));
+    assert_eq!(restored.through, 3);
+    Ok(())
+}
+
+#[test]
 fn should_refuse_a_handoff_when_the_captured_positions_disagree() -> MidgeResult<()> {
     let mismatches: [fn(&mut CloudCheckpoint); 4] = [
         |cut| cut.applied += 1,

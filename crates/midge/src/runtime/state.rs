@@ -30,7 +30,6 @@ mod unlogged;
 
 pub(crate) use accounting::FlushPublicationAccounting;
 pub(crate) use manifest::FlushManifestPublication;
-pub(crate) use recovery::RecoveryWal;
 
 /// Local recovery owns its filesystem and derives its epoch from the claim.
 pub(crate) struct LocalStartup<'a> {
@@ -178,10 +177,6 @@ pub struct ColumnFamilyState {
     /// Commits in the active memtable that skipped the WAL.
     unlogged: unlogged::UnloggedCommits,
 }
-
-/// Root directory for SSTs a salvage open kept but could not prove
-/// referenced. Startup cleanup never deletes anything under it.
-pub(crate) const SALVAGE_RETAINED_DIR: &str = "salvage-retained";
 
 impl ColumnFamilyState {
     pub fn new(_id: u32, _name: String) -> Self {
@@ -457,15 +452,9 @@ pub struct RecoveryStatus {
     pub policy: cntryl_midge_durability::RecoveryPolicy,
     pub opened_in_salvage_mode: bool,
     pub persistence_anomaly_detected: bool,
-    /// Set by the DDL path when a remote authority switch could not be
-    /// resolved. The event loop reads this instead of matching the phrase
-    /// "DDL authority is ambiguous" in an error message.
+    /// A local edit may have committed without a corresponding view.
+    /// The event loop fences further writes until recovery selects it.
     pub ddl_authority_ambiguous: bool,
-    /// A committed column-family change that memory shows but the local journal
-    /// lacks. Replay rejects any later edit about the family, so the change is
-    /// journaled first. There is never a second one: the next change settles
-    /// this one before it starts.
-    pub unjournaled_family_change: Option<cntryl_midge_durability::metadata::ManifestEdit>,
     pub metadata: MetadataSync,
 }
 
@@ -476,7 +465,6 @@ impl RecoveryStatus {
             opened_in_salvage_mode,
             persistence_anomaly_detected: false,
             ddl_authority_ambiguous: false,
-            unjournaled_family_change: None,
             metadata: MetadataSync::Current,
         }
     }
@@ -583,18 +571,7 @@ impl ManifestRuntimeState {
         self.manifest = manifest;
     }
 
-    pub(crate) fn replace_files(
-        &mut self,
-        files: Vec<cntryl_midge_durability::metadata::FileMeta>,
-    ) {
-        assert!(
-            self.selected_views.is_none(),
-            "replace selected files through the catalog"
-        );
-        self.read_views.get_mut().invalidate();
-        self.manifest.files = files;
-    }
-
+    #[cfg(test)]
     pub(crate) fn add_file(&mut self, file: cntryl_midge_durability::metadata::FileMeta) {
         assert!(
             self.selected_views.is_none(),
@@ -604,6 +581,7 @@ impl ManifestRuntimeState {
         self.manifest.add_file(file);
     }
 
+    #[cfg(test)]
     pub(crate) fn retain_files(
         &mut self,
         mut keep: impl FnMut(&cntryl_midge_durability::metadata::FileMeta) -> bool,
@@ -664,6 +642,7 @@ impl ManifestRuntimeState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_edit(
         &mut self,
         edit: &cntryl_midge_durability::metadata::ManifestEdit,
@@ -777,9 +756,6 @@ pub struct RuntimeState {
     /// Authoritative SST views used during cloud intent replay. Local SST
     /// staging is disposable and is not a prerequisite for recovery.
     pub(crate) recovery_sst_fs: Option<Arc<dyn Fs>>,
-    /// Locally verified recovery copies retained only when explicit salvage
-    /// cannot use the authoritative cloud object.
-    pub(crate) salvaged_local_ssts: HashSet<String>,
     /// Engine-scoped TTL clock with a process-local nondecreasing floor.
     pub(crate) ttl_clock: Arc<cntryl_midge_core::common::time::ObservedClock>,
 
@@ -875,9 +851,12 @@ impl RuntimeState {
             crate::runtime::storage_residue::HealthInputs {
                 opened_in_salvage_mode: self.opened_in_salvage_mode(),
                 write_stalled: self.has_any_hard_write_stall(),
-                persistence_anomaly_detected: self.persistence_anomaly_detected(),
+                persistence_anomaly_detected: self.persistence_anomaly_detected()
+                    || self.wal.cloud_owner().is_some_and(
+                        cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload,
+                    ),
                 pending_intents: self.intent_log.len(),
-                orphan_ssts: residue.unaccounted_sst_count(&self.manifest),
+                orphan_ssts: residue.unaccounted_ssts,
             },
         )
     }
@@ -977,17 +956,17 @@ impl RuntimeState {
         telemetry: &cntryl_midge_core::telemetry::metrics::MetricsSnapshot,
         read_path: &crate::diagnostics::ReadPathDiagnosticsSnapshot,
     ) -> cntryl_midge_core::types::RuntimeMetricsSnapshot {
-        let ledger_syncs = self.wal.history.ledger_sync_counts();
+        let root_syncs = self.wal.root_sync_counts();
         let admission = &self.write_pressure.admission;
         cntryl_midge_core::types::RuntimeMetricsSnapshot {
-            wal_ledger_file_sync_attempts: ledger_syncs.file_attempts,
-            wal_ledger_file_syncs: ledger_syncs.file_completed,
-            wal_ledger_directory_sync_attempts: ledger_syncs.directory_attempts,
-            wal_ledger_directory_syncs: ledger_syncs.directory_completed,
+            wal_root_file_sync_attempts: root_syncs.file_attempts,
+            wal_root_file_syncs: root_syncs.file_completed,
+            wal_root_directory_sync_attempts: root_syncs.directory_attempts,
+            wal_root_directory_syncs: root_syncs.directory_completed,
             wal_accounted_syncs: telemetry
                 .wal_fsync_count
-                .saturating_add(ledger_syncs.file_completed)
-                .saturating_add(ledger_syncs.directory_completed),
+                .saturating_add(root_syncs.file_completed)
+                .saturating_add(root_syncs.directory_completed),
             write_slowdown_ns_total: admission.slowdown_ns.load(Ordering::Relaxed),
             write_slowdown_count: admission.slowdown_count.load(Ordering::Relaxed),
             background_rate_limited_bytes: admission.limited_bytes.load(Ordering::Relaxed),
@@ -1162,8 +1141,20 @@ impl RuntimeState {
     fn storage_residue_assessment(
         &self,
     ) -> crate::runtime::storage_residue::StorageResidueAssessment {
-        if self.is_memory_mode() {
-            return crate::runtime::storage_residue::StorageResidueAssessment::default();
+        use crate::runtime::storage_residue::StorageResidueAssessment;
+        if let Ok(selection) = self.local_selection() {
+            let residue = selection
+                .catalog()
+                .table_residue(self.fs.as_ref())
+                .unwrap_or_default();
+            return StorageResidueAssessment {
+                orphan_ssts: residue.obsolete,
+                unaccounted_ssts: residue.unaccounted,
+                ..Default::default()
+            };
+        }
+        if self.is_memory_mode() || self.manifest.is_selected() {
+            return StorageResidueAssessment::default();
         }
 
         crate::runtime::storage_residue::StorageResidueAssessment::scan(
@@ -1172,347 +1163,6 @@ impl RuntimeState {
             |_| Ok(()),
         )
         .unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    pub fn cleanup_storage_residue(&mut self) {
-        if let Err(error) = self.cleanup_storage_residue_within() {
-            tracing::warn!(%error, "startup residue cleanup stopped");
-        }
-    }
-
-    fn storage_residue_assessment_within(
-        &self,
-    ) -> MidgeResult<crate::runtime::storage_residue::StorageResidueAssessment> {
-        self.check_startup_scope("storage residue inventory")?;
-        let residue = crate::runtime::storage_residue::StorageResidueAssessment::scan(
-            self.fs.as_ref(),
-            &self.manifest,
-            |context| self.check_startup_scope(context),
-        )?;
-        self.check_startup_scope("storage residue inventory completion")?;
-        Ok(residue)
-    }
-
-    pub(crate) fn cleanup_storage_residue_within(&mut self) -> MidgeResult<()> {
-        self.check_startup_scope("storage residue cleanup")?;
-        if self.is_memory_mode() {
-            return Ok(());
-        }
-
-        self.cleanup_flush_staging_residue()?;
-        self.cleanup_repair_scratch_residue()?;
-
-        let residue = self.storage_residue_assessment_within()?;
-
-        for temp_name in residue.sst_temp_files {
-            self.check_startup_scope("startup residue entry")?;
-            let path = FsPath::new(cntryl_midge_core::cloud_layout::object_key(&temp_name));
-            match self.fs.remove_file(&path) {
-                Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "deleted non-authoritative SST temp residue");
-                }
-                Err(FsError::NotFound(_)) => {}
-                Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.0.as_str(),
-                        error = %error,
-                        "failed to delete non-authoritative SST temp residue"
-                    );
-                }
-            }
-        }
-
-        if self.opened_in_salvage_mode() && !residue.orphan_ssts.is_empty() {
-            // A salvaged manifest may be a fallback or a truncated replay, so
-            // "not in the manifest" does not prove an SST is garbage. Move
-            // every candidate out of the SST directory for operator-controlled
-            // recovery: left in place, the next strict open would see a
-            // readable manifest without them and delete them.
-            self.quarantine_salvage_retained_ssts(&residue.orphan_ssts)?;
-            self.cleanup_root_staging_residue()?;
-            return Ok(());
-        }
-
-        for orphan_name in residue.orphan_ssts {
-            self.check_startup_scope("startup residue entry")?;
-            let path = FsPath::new(cntryl_midge_core::cloud_layout::object_key(&orphan_name));
-            let injected_delete_failure = cntryl_midge_core::failpoints::is_active(
-                "midge::recovery::inject_orphan_sst_delete_failure",
-            );
-            if injected_delete_failure {
-                self.mark_persistence_anomaly();
-                tracing::warn!(
-                    path = %path.0.as_str(),
-                    "failed to delete orphan SST residue during startup cleanup"
-                );
-                continue;
-            }
-            match self.fs.remove_file(&path) {
-                Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "deleted orphan SST residue during startup cleanup");
-                }
-                Err(FsError::NotFound(_)) => {}
-                Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-                Err(error) => {
-                    self.mark_persistence_anomaly();
-                    tracing::warn!(
-                        path = %path.0.as_str(),
-                        error = %error,
-                        "failed to delete orphan SST residue during startup cleanup"
-                    );
-                }
-            }
-        }
-
-        self.cleanup_root_staging_residue()?;
-        self.check_startup_scope("startup residue completion")
-    }
-
-    fn cleanup_flush_staging_residue(&mut self) -> MidgeResult<()> {
-        self.check_startup_scope("flush staging residue")?;
-        let staging_dir = cntryl_midge_table::sst::fs::FLUSH_STAGING_DIR;
-        match self.fs.remove_dir_all(&FsPath::new(staging_dir)) {
-            Ok(()) => {
-                tracing::info!(
-                    path = staging_dir,
-                    "deleted non-authoritative flush staging residue during startup"
-                );
-            }
-            Err(FsError::NotFound(_)) => {}
-            Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-            Err(error) => {
-                self.mark_persistence_anomaly();
-                tracing::warn!(
-                    path = staging_dir,
-                    error = %error,
-                    "failed to delete non-authoritative flush staging residue"
-                );
-            }
-        }
-        self.check_startup_scope("startup residue completion")
-    }
-
-    /// Repair runs never enter the manifest. Cleanup runs only during startup
-    /// after the writer lease is acquired, before a new worker may use the
-    /// directory.
-    fn cleanup_repair_scratch_residue(&mut self) -> MidgeResult<()> {
-        self.check_startup_scope("repair scratch residue")?;
-        let directory = cntryl_midge_table::sst::fs::REPAIR_SCRATCH_DIR;
-        match self.fs.remove_dir_all(&FsPath::new(directory)) {
-            Ok(()) => {
-                tracing::info!(path = directory, "deleted stale overlap-repair scratch");
-            }
-            Err(FsError::NotFound(_)) => {}
-            Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-            Err(error) => {
-                self.mark_persistence_anomaly();
-                tracing::warn!(path = directory, error = %error, "retaining unclean overlap-repair scratch");
-            }
-        }
-        self.check_startup_scope("startup residue completion")
-    }
-
-    /// Move SSTs a salvage open could not prove unreferenced into
-    /// `salvage-retained/<millis>/`, which startup cleanup never deletes.
-    /// A file that cannot be moved stays in place and marks an anomaly.
-    fn quarantine_salvage_retained_ssts(&mut self, sst_names: &[String]) -> MidgeResult<()> {
-        self.check_startup_scope("salvage SST quarantine")?;
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis());
-        let quarantine = FsPath::new(format!("{SALVAGE_RETAINED_DIR}/{millis}"));
-        if let Err(error) = self.fs.create_dir_all(&quarantine) {
-            if matches!(error, FsError::Timeout(_)) {
-                return Err(error.into_midge());
-            }
-            self.mark_persistence_anomaly();
-            tracing::warn!(
-                error = %error,
-                retained = sst_names.len(),
-                "salvage mode could not create its SST quarantine; SSTs stay in place"
-            );
-            return Ok(());
-        }
-        let mut moved = 0usize;
-        for name in sst_names {
-            self.check_startup_scope("startup residue entry")?;
-            let from = FsPath::new(cntryl_midge_core::cloud_layout::object_key(name));
-            let to = FsPath::new(format!("{}/{name}", quarantine.0));
-            match self.fs.rename_atomic(&from, &to) {
-                Ok(()) => moved += 1,
-                Err(FsError::NotFound(_)) => {}
-                Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-                Err(error) => {
-                    self.mark_persistence_anomaly();
-                    tracing::warn!(
-                        path = %from.0.as_str(),
-                        error = %error,
-                        "salvage mode could not quarantine an unlisted SST; it stays in place"
-                    );
-                }
-            }
-        }
-        for dir in [
-            FsPath::new(cntryl_midge_core::cloud_layout::object_key("")),
-            quarantine.clone(),
-            FsPath::new(SALVAGE_RETAINED_DIR),
-            FsPath::new(""),
-        ] {
-            self.check_startup_scope("salvage SST quarantine directory")?;
-            let dir = FsPath::new(dir.0.trim_end_matches('/'));
-            if let Err(error) = self
-                .fs
-                .sync_dir(&dir, cntryl_midge_core::io::Durability::Durable)
-            {
-                if matches!(error, FsError::Timeout(_)) {
-                    return Err(error.into_midge());
-                }
-                self.mark_persistence_anomaly();
-                tracing::warn!(dir = %dir.0.as_str(), error = %error, "failed to sync salvage quarantine directory");
-            }
-        }
-        tracing::warn!(
-            retained = sst_names.len(),
-            moved,
-            quarantine = %quarantine.0.as_str(),
-            orphan_ssts = ?sst_names,
-            "salvage mode quarantined SSTs missing from the recovered manifest"
-        );
-        self.check_startup_scope("startup residue completion")
-    }
-
-    /// Delete the temporary files an interrupted run left in the database
-    /// root, by the names midge gives them and no others (#1357).
-    fn cleanup_root_staging_residue(&mut self) -> MidgeResult<()> {
-        use crate::runtime::storage_residue::{
-            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
-        };
-
-        self.check_startup_scope("root staging residue")?;
-        let root = FsPath::new("");
-        let mut temp_files = Vec::new();
-        let mut staging_dirs = Vec::new();
-
-        match self.fs.list_dir(&root) {
-            Ok(entries) => {
-                for entry in entries {
-                    self.check_startup_scope("startup residue entry")?;
-                    if entry.is_dir {
-                        if entry.name == RETIRED_STAGING_PARENT {
-                            staging_dirs.push(RETIRED_WAL_STAGING_DIR);
-                        }
-                    } else if is_root_staging_file(&entry.name) {
-                        temp_files.push(entry.name);
-                    }
-                }
-            }
-            Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-            Err(error) => {
-                tracing::debug!(error = %error, "skipping root residue cleanup because root listing failed");
-                return Ok(());
-            }
-        }
-
-        temp_files.sort();
-        staging_dirs.sort_unstable();
-
-        for temp_name in temp_files {
-            self.check_startup_scope("startup residue entry")?;
-            let path = FsPath::new(temp_name);
-            match self.fs.remove_file(&path) {
-                Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "deleted root staging temp residue");
-                }
-                Err(FsError::NotFound(_)) => {}
-                Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-                Err(error) => {
-                    self.mark_persistence_anomaly();
-                    tracing::warn!(
-                        path = %path.0.as_str(),
-                        error = %error,
-                        "failed to delete root staging temp residue"
-                    );
-                }
-            }
-        }
-
-        for dir_name in staging_dirs {
-            self.check_startup_scope("startup residue entry")?;
-            let path = FsPath::new(dir_name);
-            let result = if cntryl_midge_core::failpoints::is_active(
-                "midge::recovery::inject_root_staging_delete_failure",
-            ) {
-                Err(FsError::Io("injected root staging cleanup failure".into()))
-            } else {
-                crate::runtime::storage_residue::cleanup_staged_wal(self.fs.as_ref(), &path)
-            };
-            match result {
-                Ok(()) => {
-                    tracing::info!(path = %path.0.as_str(), "cleaned staged WAL files");
-                }
-                Err(FsError::NotFound(_)) => {}
-                Err(error @ FsError::Timeout(_)) => return Err(error.into_midge()),
-                Err(error) => {
-                    self.mark_persistence_anomaly();
-                    tracing::warn!(
-                        path = %path.0.as_str(),
-                        error = %error,
-                        "failed to delete stale staging directory"
-                    );
-                }
-            }
-        }
-        self.check_startup_scope("startup residue completion")
-    }
-
-    /// Physical scratch left after startup cleanup. Nested SST/WAL staging
-    /// remains in their own resident-byte totals and must not be counted twice.
-    pub(crate) fn retained_startup_scratch_bytes(&self) -> MidgeResult<u64> {
-        use crate::runtime::storage_residue::{
-            is_root_staging_file, RETIRED_STAGING_PARENT, RETIRED_WAL_STAGING_DIR,
-        };
-
-        if self.mode.persistence.is_memory() {
-            return Ok(0);
-        }
-        let root = FsPath::new("");
-        let mut directories = vec![root.clone()];
-        let mut bytes = 0_u64;
-        while let Some(directory) = directories.pop() {
-            self.check_startup_scope("startup scratch directory")?;
-            for entry in self.fs.list_dir(&directory).map_err(FsError::into_midge)? {
-                self.check_startup_scope("startup scratch entry")?;
-                let path = if directory == root {
-                    FsPath::new(entry.name)
-                } else {
-                    FsPath::new(format!("{}/{}", directory.0, entry.name))
-                };
-                let is_scratch = if directory == root {
-                    if entry.is_dir {
-                        matches!(path.0.as_str(), RETIRED_STAGING_PARENT | "txn")
-                    } else {
-                        is_root_staging_file(&path.0)
-                    }
-                } else {
-                    directory.0 != RETIRED_STAGING_PARENT || path.0 == RETIRED_WAL_STAGING_DIR
-                };
-                if !is_scratch {
-                    continue;
-                }
-                if entry.is_dir {
-                    directories.push(path);
-                } else {
-                    bytes = bytes
-                        .checked_add(self.fs.metadata(&path).map_err(FsError::into_midge)?.len)
-                        .ok_or_else(|| {
-                            MidgeError::NoSpace("startup scratch byte accounting overflow".into())
-                        })?;
-                }
-            }
-        }
-        Ok(bytes)
     }
 
     /// Create the WAL and SST directories below `root`. `Fs::create_dir_all`
@@ -1609,12 +1259,6 @@ impl RuntimeState {
         }
     }
 
-    /// Raise the sequence to at least `floor`: recovered state proves every
-    /// sequence up to it was handed out.
-    pub(crate) fn raise_sequence_to(&mut self, floor: u64) {
-        self.sequence = self.sequence.max(floor);
-    }
-
     /// Start this process's WAL epoch `epoch`, before it admits work (#843).
     ///
     /// Every sequence an earlier process may have handed out, which is
@@ -1662,6 +1306,7 @@ impl RuntimeState {
         Ok(sealed)
     }
 
+    #[cfg(test)]
     pub fn restore_sequence_floor_from_manifest(&mut self) {
         let sequence_floor = Self::manifest_visible_sequence_floor(&self.manifest);
         if self.sequence < sequence_floor {
@@ -1672,11 +1317,6 @@ impl RuntimeState {
             self.compaction_output_generation.max(self.sequence).max(
                 Self::manifest_compaction_output_generation_floor(&self.manifest),
             );
-    }
-
-    /// Seed cloud acknowledgement from the hydrated catalog's retired anchor.
-    pub(crate) fn reset_cloud_durable_sequence_for_recovery(&mut self, anchor_sequence: u64) {
-        self.wal.frontiers.reset_cloud_for_recovery(anchor_sequence);
     }
 
     /// Get the next transaction ID

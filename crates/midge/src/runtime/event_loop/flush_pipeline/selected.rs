@@ -70,7 +70,9 @@ impl EventLoop {
                 .ok_or_else(|| MidgeError::Fenced("missing cloud flush budget".into()))?;
             self.actors.flush_actor.submit_cloud(CloudFlushTask {
                 identity,
-                handle: owner.flush_handle(),
+                handle: owner
+                    .flush_handle()
+                    .with_storage(self.actors.wal_actor.storage_budget().cloned()),
                 memory,
                 timeout: self.pipeline.storage_io_timeout,
                 flush: CloudFlush {
@@ -104,10 +106,19 @@ impl EventLoop {
         if self.state.wal.pending_writes != 0 {
             self.sync_current_wal()?;
         }
+        // Seal this cut through the same transition as an ordinary rotation.
+        // A different family may still need the segment after the flush.
+        if self.actors.wal_actor.open_tail().record_count != 0 {
+            self.rotate_local_wal_transition()?;
+        }
         let task = LocalFlushTask {
             identity,
             memtable: flush.memtable.clone(),
-            catalog: self.state.wal.local_catalog()?.clone(),
+            catalog: self.state.wal.local_catalog()?.with_accounting(
+                self.state.metadata_accounting(),
+                flush.accounting.origin,
+                self.state.metadata_medium(),
+            ),
             installed: Arc::clone(self.state.local_selection()?),
             page_bytes: 32 * 1024,
             compression: self.pipeline.compression.clone(),
@@ -144,7 +155,16 @@ impl EventLoop {
                 let budget = self.state.local_view_budget()?;
                 self.state.install_local_views(cut, &budget)?;
             }
-            FlushSelection::Cloud(receipt) => self.state.install_cloud_view(receipt.view)?,
+            FlushSelection::Cloud(receipt) => {
+                let retired = receipt.selected().root().retired
+                    > self.state.cloud_selection()?.root().retired;
+                self.state.install_cloud_view(receipt.view)?;
+                if retired {
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::cloud::after_selected_wal_retirement"
+                    );
+                }
+            }
         }
         self.settle_installed_flush(identity, &output.name(), bytes, None, false);
         Ok(output)

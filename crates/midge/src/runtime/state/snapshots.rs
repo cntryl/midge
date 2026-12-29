@@ -173,14 +173,16 @@ impl RuntimeState {
                 {
                     return Ok(view);
                 }
-                SelectedTables::open(
+                let view = SelectedTables::open(
                     state.fs.as_ref(),
                     selection.catalog(),
                     family,
                     0,
                     budget,
                     state.memory.as_ref(),
-                )
+                )?;
+                selection.protect_view(&view.pinned_sst_names())?;
+                Ok(view)
             },
         )
     }
@@ -439,18 +441,14 @@ impl RuntimeState {
     /// are safe for the GC actor to delete only after the caller publishes the
     /// updated manifest to any remote authority.
     pub fn reclaim_dropped_column_families(&mut self) -> MidgeResult<Vec<String>> {
-        let mut candidates = self
+        // Selected catalogs retire tables in the same edit as the drop.
+        // Only their owning publisher can verify and unlink a retired file.
+        if self.manifest.is_selected() {
+            return Ok(Vec::new());
+        }
+        let candidates = self
             .manifest
             .reclaimable_column_family_files(self.oldest_active_snapshot_sequence());
-        // Journaling a reclaim for a family whose drop never reached the
-        // journal would make replay fail; leaking its files is safe.
-        candidates.retain(|(cf_id, _)| {
-            !matches!(
-                &self.recovery.unjournaled_family_change,
-                Some(cntryl_midge_durability::metadata::ManifestEdit::DropColumnFamilyAt { id, .. })
-                    if id == cf_id
-            )
-        });
         let edits = candidates
             .iter()
             .map(|(cf_id, names)| {

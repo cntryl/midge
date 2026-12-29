@@ -49,6 +49,7 @@ fn flush_record_is_bounded(
 /// not the output span, which also covers keys the input never held. A file
 /// without complete bounds may hold any key and overlaps everything; a file
 /// without sequences cannot be judged and is skipped.
+#[cfg(test)]
 fn l0_level_order_violations(
     remaining: &[cntryl_midge_durability::metadata::FileMeta],
     compacted: &[cntryl_midge_durability::metadata::FileMeta],
@@ -107,11 +108,6 @@ impl RuntimeState {
         if self.is_memory_mode() {
             return Ok(());
         }
-        // The copy on disk must hold everything it is about to replace.
-        if let Err(error) = self.journal_visible_family_change(Origin::Ddl) {
-            self.fence_metadata_until_reloaded();
-            return Err(error);
-        }
         // Strict: only startup may salvage-heal (see RuntimeState::load_manifest).
         // Load both before assigning either: a manifest fresher than its
         // intents is as unsafe to publish from as two stale files.
@@ -148,30 +144,13 @@ impl RuntimeState {
         }
     }
 
-    /// Journal a committed column-family change that only memory shows. If an
-    /// earlier attempt did reach the disk, replay accepts the repeated edit.
-    pub(crate) fn journal_visible_family_change(&mut self, origin: Origin) -> MidgeResult<()> {
-        let Some(edit) = &self.recovery.unjournaled_family_change else {
-            return Ok(());
-        };
-        if !self.is_memory_mode() {
-            let edit_id = self.manifest_store.append_for(origin, edit)?;
-            self.manifest.note_applied_journal_edit(edit_id);
-        }
-        self.recovery.unjournaled_family_change = None;
-        Ok(())
-    }
-
-    /// Bring memory and the local journal together before either is published:
-    /// journal what only memory has, and retry a reload that failed earlier. A
-    /// no-op while they match.
+    /// Retry an earlier failed reload before publishing a new cut.
     pub(crate) fn sync_metadata_with_journal(&mut self) -> MidgeResult<()> {
         if self.manifest.is_selected() {
             // Only the catalog worker can reconcile a FORMAT 11 publication.
             // Loading the legacy files could replace our selected read views.
             return self.ensure_metadata_current();
         }
-        self.journal_visible_family_change(Origin::Ddl)?;
         if self.recovery.metadata == super::MetadataSync::ReloadRequired {
             self.reload_persisted_metadata().map_err(|error| {
                 cntryl_midge_core::common::MidgeError::Fenced(format!(
@@ -460,46 +439,6 @@ impl RuntimeState {
         self.commit_flush_publication_in_phase(publication, None)
     }
 
-    pub(crate) fn commit_recovery_checkpoint_parts(
-        &mut self,
-        cf_id: u32,
-        sequence: u64,
-        files: Vec<cntryl_midge_durability::metadata::FileMeta>,
-    ) -> MidgeResult<()> {
-        use cntryl_midge_durability::metadata::ManifestEdit;
-
-        self.ensure_metadata_current()?;
-        if files.iter().any(|file| file.cf_id != cf_id) {
-            return Err(cntryl_midge_core::MidgeError::Internal(
-                "recovery checkpoint spans multiple column families".into(),
-            ));
-        }
-        let mut edits = Vec::with_capacity(files.len() + 1);
-        edits.extend(files.into_iter().map(ManifestEdit::AddSst));
-        edits.push(ManifestEdit::AdvanceFlushFrontier {
-            cf_id,
-            freeze_sequence: sequence,
-        });
-        let batch = ManifestEdit::Batch(edits);
-        let prepared = self.manifest.prepare_edit(&batch)?;
-        match self.manifest_store.append_for(Origin::Recovery, &batch) {
-            Ok(edit_id) => {
-                prepared.commit();
-                self.manifest.note_applied_journal_edit(edit_id);
-            }
-            Err(error) => {
-                drop(prepared);
-                self.fence_metadata_until_reloaded();
-                return Err(error);
-            }
-        }
-        let checkpoint = self
-            .manifest_store
-            .save_snapshot_for(Origin::Recovery, &self.manifest)?;
-        self.manifest.adopt_checkpoint(checkpoint);
-        Ok(())
-    }
-
     pub(crate) fn commit_flush_manifest_retaining_intent(
         &mut self,
         publication: FlushManifestPublication<'_>,
@@ -735,7 +674,10 @@ impl RuntimeState {
     pub(crate) fn manifest_has_file(&self, sst_name: &str) -> bool {
         self.manifest.files.iter().any(|file| file.name == sst_name)
     }
+}
 
+#[cfg(test)]
+impl RuntimeState {
     pub(super) fn insert_manifest_file_if_missing(
         &mut self,
         file_meta: &cntryl_midge_durability::metadata::intent::FileMeta,

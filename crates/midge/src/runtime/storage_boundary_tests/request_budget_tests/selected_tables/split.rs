@@ -49,6 +49,47 @@ fn should_refuse_a_table_present_only_in_the_control_store() -> MidgeResult<()> 
 }
 
 #[test]
+fn should_reject_a_flush_proof_from_another_store_with_the_same_generation() -> MidgeResult<()> {
+    // Arrange
+    let meta = Fixture::new(Dialect::GcsXml);
+    let data = Fixture::new(Dialect::GcsXml);
+    let source = store(&meta, &meta, &data)?;
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(15));
+    let mut writer = source.initialize([3; 16], genesis(), &deadline)?;
+    let rows = frozen_rows();
+    let table = remote_flush(&meta, cloud(&meta), &deadline, &rows, 3);
+    let id = table.id();
+    let different = Point {
+        key: b"k".to_vec(),
+        value: Some(b"x".to_vec()),
+        op_type: EntryType::Put,
+        sequence: 2,
+        expiration: None,
+    };
+    stage_table(&data, id, std::iter::once(different));
+    let (verified, generation) = meta.object(&id.remote_key());
+    let (unverified, other_generation) = data.object(&id.remote_key());
+    assert_eq!(
+        (verified.len(), generation),
+        (unverified.len(), other_generation)
+    );
+    assert_ne!(verified, unverified);
+    let before = source.read(&deadline)?;
+
+    // Act
+    let result = writer.prepare_flush([6; 16], table, &deadline);
+
+    // Assert
+    assert!(
+        result.is_err(),
+        "the issuing store alone verified the content"
+    );
+    assert_eq!(source.read(&deadline)?, before);
+    assert!(!writer.read_selection()?.has_pending_intents());
+    Ok(())
+}
+
+#[test]
 fn should_rebind_a_selected_table_to_the_split_restore_destination() -> MidgeResult<()> {
     // Arrange
     let source_meta = Fixture::new(Dialect::GcsXml);

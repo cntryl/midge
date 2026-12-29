@@ -117,7 +117,7 @@ impl PointReadWalk {
                 .record_candidate_sst_file_checked();
         }
         let (state, covered, touched, blocks) = if let Some(tables) = &snapshot.sst_view.selected {
-            let reader = tables.reader(file_meta)?;
+            let reader = tables.reader(file_meta, &snapshot.diagnostics)?;
             let before = reader.read_counts().1;
             let (state, covered) = reader.raw_state_at(key, self.snapshot_seq)?;
             (

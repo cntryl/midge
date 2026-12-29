@@ -1,7 +1,7 @@
 //! Cargo regressions driven by actual planner/replay, HEAD inventory and
 //! journal recovery work. No custom watchdog executable or clock is involved.
 
-use crate::runtime::cloud_startup::recovery_progress_fixture::{
+use crate::runtime::recovery_progress_fixture::{
     prepare_recovery_progress_fixture, PreparedRecoveryProgressFixture,
     RecoveryProgressFixtureMode, RecoveryProgressFixtureResult,
 };

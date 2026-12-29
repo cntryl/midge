@@ -1,4 +1,4 @@
-//! Recover an existing shared selection and retain its exclusive cache lock.
+//! Open a shared selection and retain its exclusive cache lock.
 //! A cache with prior state must pass exact same-cache recovery. It cannot be
 //! discarded and reopened as a fresh cache on failure.
 
@@ -7,12 +7,158 @@ use super::{
     OpenOptions, RecoveredEngine, RuntimeRecoveryMaterialization, RuntimeState,
     RuntimeStorageMaterialization, StartupAdmission, StartupAuthority, StartupStoragePath, Storage,
 };
-use crate::runtime::{state::CloudStartup, StartupEvent};
+use crate::{
+    engine::startup::streaming_recovery::{CloudRecoveryMemory, StartupWalReplay},
+    runtime::{state::CloudStartup, StartupEvent},
+};
 use cntryl_midge_core::{common::OperationDeadline, io::Fs};
-use cntryl_midge_durability::selection::{namespace::Namespace, remote::ControlStore};
+use cntryl_midge_durability::selection::{
+    remote::{ControlStore, ReplayBudget},
+    Genesis, Root,
+};
 
+mod admission;
+pub(in crate::engine) use admission::resolve as resolve_cloud;
+mod checkpoint;
 #[cfg(test)]
 mod tests;
+
+pub(super) struct ConfiguredCloudStartup<'a> {
+    pub opts: &'a OpenOptions,
+    pub scope: Option<&'a DeadlineScope>,
+    pub start: Instant,
+}
+
+fn cloud_deadline(opts: &OpenOptions, scope: Option<&DeadlineScope>) -> OperationDeadline {
+    scope.map_or_else(
+        || OperationDeadline::from_budget(opts.storage_io_timeout()),
+        DeadlineScope::deadline,
+    )
+}
+
+fn with_read_cache(
+    writer: cntryl_midge_durability::selection::remote::Writer,
+    fs: &Arc<dyn Fs>,
+    opts: &OpenOptions,
+) -> cntryl_midge_durability::selection::remote::Writer {
+    let share = opts.remote_block_cache_bytes();
+    if share == 0 {
+        return writer;
+    }
+    // The cache lock and the exact private selection are already held. If a
+    // directory contains unrelated files the block cache leaves it intact.
+    match cntryl_midge_storage::remote_block_cache::RemoteBlockCache::open(fs.clone(), share) {
+        Ok(cache) => writer.with_read_cache(Arc::new(cache)),
+        Err(error) => {
+            tracing::warn!(%error, "remote SST block cache unavailable");
+            writer
+        }
+    }
+}
+
+impl TryFrom<ConfiguredCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
+    type Error = MidgeError;
+
+    fn try_from(startup: ConfiguredCloudStartup<'_>) -> MidgeResult<Self> {
+        let ConfiguredCloudStartup { opts, scope, start } = startup;
+        check_scope(scope, "cloud provider admission")?;
+        validate_options(opts)?;
+        let deadline = cloud_deadline(opts, scope);
+        let admitted = super::super::timing::measure("storage_materialization", || {
+            admission::resolve(opts, &deadline)
+        })?;
+        SelectedCloudStartup {
+            opts,
+            scope,
+            start,
+            fs: admitted.fs,
+            store: &admitted.store,
+        }
+        .start_with_deadline(deadline, admitted.genesis)
+    }
+}
+
+fn validate_options(opts: &OpenOptions) -> MidgeResult<()> {
+    if opts.assigned_writer.is_some() != opts.handoff_point.is_some()
+        || (opts.assigned_writer.is_some() && opts.handoff.is_none())
+    {
+        return Err(MidgeError::InvalidArgument(
+            "ordinary cloud recovery cannot accept a prepared replacement".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn acquire(
+    store: &ControlStore,
+    opts: &OpenOptions,
+    fs: Arc<dyn Fs>,
+    genesis: Option<Genesis>,
+    budget: ReplayBudget<'_>,
+    deadline: &OperationDeadline,
+) -> MidgeResult<admission::Acquired> {
+    use crate::engine::handoff::cloud;
+    let Some((holder, epoch)) = opts.assigned_writer.as_ref() else {
+        return admission::acquire(store, fs, genesis, budget, deadline);
+    };
+    if genesis.is_some() {
+        return Err(MidgeError::Fenced(
+            "assigned cloud database disappeared".into(),
+        ));
+    }
+    let point = opts
+        .handoff_point
+        .as_ref()
+        .ok_or_else(|| MidgeError::Fenced("missing handoff proof".into()))?;
+    let target = cloud::target(holder)?;
+    let offer = store.pending_handoff_bounded(target, budget.limits.max_frame_bytes, deadline)?;
+    if offer.selected().epoch.checked_add(1) != Some(*epoch)
+        || cloud::authority(offer.selected())? != point.authority
+    {
+        return Err(MidgeError::Fenced(
+            "assigned cloud writer received a different cut".into(),
+        ));
+    }
+    offer
+        .accept_checkpoint_cache(fs, budget, deadline)
+        .map(Into::into)
+}
+
+fn cache_path(opts: &OpenOptions) -> MidgeResult<&std::path::Path> {
+    match opts.storage() {
+        Storage::Cloud {
+            local_cache_path, ..
+        }
+        | Storage::CloudSimulated {
+            local_cache_path, ..
+        } => Ok(local_cache_path),
+        _ => Err(MidgeError::InvalidArgument("expected cloud storage".into())),
+    }
+}
+
+// Acceptance extends the offered writer's reservations. Re-read that exact
+// successor before installing any replayed rows.
+fn verify_successor(
+    store: &ControlStore,
+    root: &Root,
+    max_frame_bytes: usize,
+    deadline: &OperationDeadline,
+) -> MidgeResult<()> {
+    let current = store
+        .handoff_source(max_frame_bytes, deadline)
+        .map_err(|error| match error {
+            MidgeError::Timeout(_) | MidgeError::ResourceLimit(_) => error,
+            _ => {
+                MidgeError::RecoveryFailed(format!("unreadable assigned cloud selection: {error}"))
+            }
+        })?;
+    if &current != root {
+        return Err(MidgeError::RecoveryFailed(
+            "assigned cloud selection changed".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub(in crate::engine::startup) struct SelectedCloudStartup<'a> {
     pub opts: &'a OpenOptions,
@@ -26,52 +172,71 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
     type Error = MidgeError;
 
     fn try_from(startup: SelectedCloudStartup<'_>) -> MidgeResult<Self> {
+        validate_options(startup.opts)?;
+        let deadline = cloud_deadline(startup.opts, startup.scope);
+        startup.start_with_deadline(deadline, None)
+    }
+}
+
+impl SelectedCloudStartup<'_> {
+    fn start_with_deadline(
+        self,
+        deadline: OperationDeadline,
+        genesis: Option<Genesis>,
+    ) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
         let SelectedCloudStartup {
             opts,
             scope,
             start,
             fs,
             store,
-        } = startup;
+        } = self;
         check_scope(scope, "cloud startup entry")?;
-        let (Storage::Cloud {
-            local_cache_path, ..
-        }
-        | Storage::CloudSimulated {
-            local_cache_path, ..
-        }) = opts.storage()
-        else {
-            return Err(MidgeError::InvalidArgument("expected cloud storage".into()));
-        };
-        if opts.prepared.is_some() || opts.handoff.is_some() || opts.handoff_point.is_some() {
-            return Err(MidgeError::InvalidArgument(
-                "ordinary cloud recovery cannot accept a prepared replacement".into(),
-            ));
-        }
-
+        let local_cache_path = cache_path(opts)?;
         let memory = EngineMemory::new(opts);
         let timeout = opts.storage_io_timeout();
-        let deadline = scope.map_or_else(
-            || OperationDeadline::from_budget(timeout),
-            DeadlineScope::deadline,
-        );
-        let held_database = Namespace::read_local(fs.as_ref())?.is_some();
         let store = store.clone().with_catalog_budget(&memory.compaction);
-        let owner = *uuid::Uuid::new_v4().as_bytes();
-        let replay_pool = memory.recovery_memtables();
-        check_scope(scope, "cloud cache acquisition")?;
-        let (writer, cache, replay) = if held_database {
-            store.resume_cache(fs.clone(), owner, replay_pool, &deadline)?
-        } else {
-            store.start_fresh_cache(fs.clone(), owner, replay_pool, &deadline)?
+        let limits = StartupWalReplay::limits(opts);
+        let recovery = CloudRecoveryMemory::new(opts, limits);
+        let decode = genesis
+            .is_none()
+            .then(|| recovery.reserve_decode_window(limits))
+            .transpose()?;
+        let budget = ReplayBudget {
+            memory: &recovery.budget,
+            resident: (!opts.has_explicit_cloud_wal_recovery_memory())
+                .then(|| memory.recovery_memtables()),
+            limits,
+            working_bytes: opts.working_storage_budget_bytes(),
         };
+        check_scope(scope, "cloud cache acquisition")?;
+        if opts.handoff.is_some() {
+            cntryl_midge_core::failpoints::fail_point!("midge::handoff::before_private_cache_lock");
+        }
+        check_scope(scope, "cloud cache lock")?;
+        let admission::Acquired {
+            writer,
+            mut cache,
+            replay,
+            checkpoints,
+        } = acquire(&store, opts, fs.clone(), genesis, budget, &deadline)?;
         let cache_guard = writer.cache_guard(&cache, &fs)?;
+        // Only the exclusive owner of this verified private cache may
+        // discard transaction and ordered-query runs left by its predecessor.
+        crate::runtime::transaction_spill::cleanup_orphaned_runs(fs.as_ref())?;
+        check_scope(scope, "cloud orphaned spill cleanup")?;
+        let local_storage = cache.attach_storage_budget(opts.working_storage_budget_bytes())?;
         let epoch = replay.root.epoch;
         if let Some(observer) = opts.startup_observer() {
             observer.observe(StartupEvent::LeaseAcquired { epoch });
         }
         check_scope(scope, "cloud cache recovery")?;
-        let state = RuntimeState::try_from(CloudStartup {
+        let writer =
+            with_read_cache(writer, &fs, opts).with_lease_loss_hook(opts.lease_loss_hook());
+        if opts.assigned_writer.is_some() {
+            verify_successor(&store, &replay.root, limits.max_frame_bytes, &deadline)?;
+        }
+        let mut state = RuntimeState::try_from(CloudStartup {
             db_path: local_cache_path,
             fs: fs.clone(),
             writer,
@@ -81,26 +246,38 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
             timeout,
             deadline,
         })?;
-        let runtime_config = RuntimeStorageMaterialization::cloud_writer_config(
+        if let Some(plan) = checkpoints {
+            checkpoint::publish(
+                plan,
+                &mut state,
+                opts,
+                &recovery.checkpoint_pool(),
+                &memory,
+                &deadline,
+                scope,
+            )
+            .inspect_err(|_| checkpoint::release_failed(&mut state, opts))?;
+        }
+        drop(decode);
+        let mut runtime_config = RuntimeStorageMaterialization::cloud_writer_config(
             opts,
             epoch,
             opts.cloud_runtime_policy(),
             memory.compaction.clone(),
             scope,
         );
+        runtime_config.local_storage = Some(local_storage);
         let recovered = RuntimeRecoveryMaterialization {
             recovered_sequence: state.applied_sequence,
             recovered_cf_metas: state.manifest.column_families.clone(),
             state,
             runtime_config,
-            cloud_wal_recovery_memory: None,
+            cloud_wal_recovery_memory: Some(recovery.snapshot(limits)),
         };
         let storage_path = StartupStoragePath {
-            prepared: None,
-            db_path: local_cache_path.clone(),
+            db_path: local_cache_path.to_path_buf(),
             memory_mode: false,
             root: fs,
-            held_database,
         };
         RecoveredEngine {
             recovered,

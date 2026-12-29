@@ -4,6 +4,44 @@ use super::{object_is_definitively_missing, FileSystem};
 use crate::inventory::ObjectInventory;
 
 #[test]
+fn should_exclude_only_private_lock_files_when_listing_a_new_simulated_claim(
+) -> cntryl_midge_core::MidgeResult<()> {
+    use crate::cloud::{BlockingCloud, CloudListPageRequest, CloudStorage};
+    use std::sync::Arc;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let store = Arc::new(FileSystem::new(temp.path())?);
+    let cloud = CloudStorage::from_object_store(store.clone(), std::time::Duration::from_secs(5));
+    let deadline = cntryl_midge_core::OperationDeadline::unbounded();
+    let io = BlockingCloud::new(&cloud, &deadline);
+    io.put_with_precondition("NAMESPACE", vec![1], &crate::StoragePrecondition::IfAbsent)?;
+    let list = || CloudListPageRequest {
+        continuation: None,
+        max_keys: 3,
+    };
+
+    // Act
+    let initial = io.list_page("", list())?.unwrap();
+    std::fs::write(temp.path().join(".midge-locks/foreign"), b"residue")?;
+    std::fs::write(temp.path().join(".midge-locks/stripe-3f.lock"), b"residue")?;
+    let changed = io.list_page("", list())?.unwrap();
+
+    // Assert
+    assert_eq!(initial.keys, ["NAMESPACE"]);
+    assert_eq!(
+        changed.keys,
+        [
+            ".midge-locks/foreign",
+            ".midge-locks/stripe-3f.lock",
+            "NAMESPACE"
+        ]
+    );
+    assert_eq!(store.keys_under("", None)?, changed.keys);
+    Ok(())
+}
+
+#[test]
 fn should_treat_missing_child_as_indeterminate_when_classifying_under_a_file(
 ) -> cntryl_midge_core::MidgeResult<()> {
     // Arrange: Unix reports this path as ENOTDIR before the classifier runs,

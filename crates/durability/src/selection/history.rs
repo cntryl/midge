@@ -13,12 +13,16 @@ use crate::selection::{
     wire, Kind, Prefix, Reference, MAX_CONTROL_BYTES, MAX_ROOT_BYTES,
 };
 use crate::wal::encoding::TxnBatchRecord;
+use crate::wal::frame::WAL_MAX_RECORD_LEN;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{stream::FileReader, Durability};
 use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
 use serde::{Deserialize, Serialize};
 
 pub(super) mod cloud;
+
+mod private;
+pub(super) use private::PrivateHistory;
 
 const MAGIC: [u8; 8] = *b"MDGEWH11";
 const MAX_PAGES: u8 = 14;
@@ -101,6 +105,7 @@ pub(super) fn extend(
     id: Identity,
     end: u64,
     summary: Summary,
+    budget: Option<&mut PrivateHistory>,
 ) -> MidgeResult<Reference> {
     let mut page = match &root.wal {
         Some(reference) => Page::read(fs, root, reference)?,
@@ -121,20 +126,32 @@ pub(super) fn extend(
         },
         root.wal.clone(),
     )?;
-    let reference = store_page(fs, id, bytes)?;
+    let reference = store_page(fs, id, bytes, budget)?;
     let mut candidate = root.clone();
     candidate.wal = Some(reference.clone());
     check_extent(fs, &candidate)?;
     Ok(reference)
 }
 
-fn store_page(fs: &dyn Fs, id: Identity, bytes: Vec<u8>) -> MidgeResult<Reference> {
+fn store_page(
+    fs: &dyn Fs,
+    id: Identity,
+    bytes: Vec<u8>,
+    mut budget: Option<&mut PrivateHistory>,
+) -> MidgeResult<Reference> {
+    let charge = budget
+        .as_deref_mut()
+        .map(|tracker| tracker.admit(bytes.len()))
+        .transpose()?;
     let reference = Reference::from_bytes(Kind::WalHistory, id, &bytes, None);
     let mut file = new_file(fs, &history_path(id))?;
     file.write_at(0, bytes.into())
         .map_err(FsError::into_midge)?;
     file.sync(Durability::Durable)
         .map_err(FsError::into_midge)?;
+    if let (Some(tracker), Some(charge)) = (budget, charge) {
+        tracker.record(reference.clone(), charge);
+    }
     Ok(reference)
 }
 
@@ -265,13 +282,16 @@ fn walk(
     pages: &[Page],
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
-    walk_segments(fs, root, pages, |_, txn, row| visit(txn, row))
+    walk_segments(fs, root, pages, WAL_MAX_RECORD_LEN, |_, txn, row| {
+        visit(txn, row)
+    })
 }
 
 fn walk_segments(
     fs: &dyn ReadFs,
     root: &Root,
     pages: &[Page],
+    max_frame_bytes: usize,
     mut visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     let mut previous = anchor(root);
@@ -279,9 +299,14 @@ fn walk_segments(
         let path = segment_path(prefix.segment);
         let file = super::local::required_file(fs, &path)?;
         let mut source = FileReader::new(file).map_err(MidgeError::Io)?;
-        let result = wal::scan(&mut source, root, prefix, previous, |txn, row| {
-            visit(prefix.segment, txn, row)
-        })?;
+        let result = wal::scan_stream(
+            &mut source,
+            root,
+            prefix,
+            previous,
+            max_frame_bytes,
+            |txn, row| visit(prefix.segment, txn, row),
+        )?;
         previous = Some(result.link);
         Ok::<_, MidgeError>(result)
     };
@@ -322,11 +347,22 @@ pub(super) fn verify_cache_suffix(
     root: &Root,
     remote_tip: Option<Link>,
     catalog: &super::Catalog,
+    visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    verify_bounded_suffix(fs, root, remote_tip, catalog, WAL_MAX_RECORD_LEN, visit)
+}
+
+pub(super) fn verify_bounded_suffix(
+    fs: &dyn ReadFs,
+    root: &Root,
+    remote_tip: Option<Link>,
+    catalog: &super::Catalog,
+    max_frame_bytes: usize,
     mut visit: impl FnMut(Transaction, TxnBatchRecord, bool) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     let pages = pages(fs, root)?;
     let covered = remote_tip.map_or(0, |link| link.segment);
-    let last = walk_segments(fs, root, &pages, |segment, txn, row| {
+    let last = walk_segments(fs, root, &pages, max_frame_bytes, |segment, txn, row| {
         if segment > covered {
             visit(txn, row, catalog.needs_replay(txn)?)?;
         }
@@ -486,8 +522,15 @@ impl Checkpoint {
         Ok(())
     }
 
-    pub(super) fn stage(self, fs: &dyn Fs, candidate: &mut Root) -> MidgeResult<()> {
-        self.rewrite(candidate, |id, bytes| store_page(fs, id, bytes))?;
+    pub(super) fn stage(
+        self,
+        fs: &dyn Fs,
+        candidate: &mut Root,
+        mut budget: Option<&mut PrivateHistory>,
+    ) -> MidgeResult<()> {
+        self.rewrite(candidate, |id, bytes| {
+            store_page(fs, id, bytes, budget.as_deref_mut())
+        })?;
         fs.sync_dir(&FsPath::new("."), Durability::Durable)
             .map_err(FsError::into_midge)?;
         check_extent(fs, candidate)

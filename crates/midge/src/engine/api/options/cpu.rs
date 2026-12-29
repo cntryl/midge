@@ -32,11 +32,6 @@ impl CpuBudget {
         self.whole_cores().div_ceil(2).clamp(1, 4)
     }
 
-    pub(super) fn startup_probes(&self) -> usize {
-        // Inventory HEADs wait on I/O and share the provider executor.
-        self.provider_workers() * 2
-    }
-
     pub(super) fn maintenance_workers(
         &self,
         pools: &DerivedMemoryPools,
@@ -181,7 +176,6 @@ mod tests {
                 budget.maintenance_workers(&pools, 512 * 1024 * 1024),
                 budget.apply_workers(),
                 budget.provider_workers(),
-                budget.startup_probes(),
             )
         });
         pools.compaction_memory_pool_size = 20 * 1024 * 1024;
@@ -191,11 +185,11 @@ mod tests {
         assert_eq!(
             profiles,
             [
-                ((1, 1), 1, 1, 2),
-                ((1, 1), 1, 1, 2),
-                ((1, 1), 2, 1, 2),
-                ((2, 2), 2, 2, 4),
-                ((4, 4), 2, 4, 8)
+                ((1, 1), 1, 1),
+                ((1, 1), 1, 1),
+                ((1, 1), 2, 1),
+                ((2, 2), 2, 2),
+                ((4, 4), 2, 4)
             ]
         );
         assert_eq!(constrained, (1, 1));

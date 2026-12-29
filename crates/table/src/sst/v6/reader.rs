@@ -6,13 +6,14 @@ use super::{
 use crate::sst::bloom::reader::BloomView;
 use crate::sst::cache::{BlockCache, CacheKey, CachePolicyType};
 use crate::sst::fs::SstFileIo;
+use crate::sst::read_path_metrics::SstReadObserver;
 use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
 use cntryl_midge_core::types::KeyState;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod cursor;
 mod directories;
@@ -30,6 +31,7 @@ pub struct Reader<'a> {
     file: Box<dyn ReadFile + 'a>,
     cache: Option<ReaderCache>,
     reads: ReadCounts,
+    observer: OnceLock<Arc<dyn SstReadObserver>>,
     memory: ReadMemory,
     footer: Footer,
     tail: Bytes,
@@ -118,6 +120,7 @@ impl<'a> Reader<'a> {
                 directories: Mutex::new(DirectoryCache::new(directory_capacity)),
             }),
             reads: ReadCounts::default(),
+            observer: OnceLock::new(),
             memory,
             footer,
             tail,
@@ -296,11 +299,25 @@ impl<'a> Reader<'a> {
         removed
     }
 
+    /// Bind this immutable reader to the diagnostics of its owning engine.
+    pub fn observe_reads<T: SstReadObserver + 'static>(&self, observer: &Arc<T>) {
+        self.observer.get_or_init(|| observer.clone());
+    }
+
     fn child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
         // The cache belongs to this exact table version. A child identity
         // includes its kind, ordinal and full extent within that table.
         let key = Self::child_key(child, kind);
-        if let Some(hit) = self.cache.as_ref().and_then(|cache| cache.pages.get(&key)) {
+        let hit = self.cache.as_ref().and_then(|cache| cache.pages.get(&key));
+        if let (Some(_), Some(observer)) = (&self.cache, self.observer.get()) {
+            observer.record_block_cache_lookup(hit.is_some());
+            if hit.is_some() {
+                observer.sst_metrics().record_block_cache_hit();
+            } else {
+                observer.sst_metrics().record_block_cache_miss();
+            }
+        }
+        if let Some(hit) = hit {
             return Ok(Arc::new(Page {
                 ordinal: child.ordinal,
                 data: hit.data,
@@ -346,6 +363,9 @@ impl<'a> Reader<'a> {
     fn read_child(&self, child: Child, kind: Kind) -> MidgeResult<Arc<Page>> {
         let page = self.frame(child.handle, kind, Some(child.ordinal))?;
         if matches!(kind, Kind::Points | Kind::Ranges) {
+            if let Some(observer) = self.observer.get() {
+                observer.sst_metrics().record_data_block_read();
+            }
             self.reads.data_pages.fetch_add(1, Ordering::Relaxed);
             self.reads
                 .decoded_bytes
@@ -474,12 +494,19 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
             } else {
-                if !record.bloom.is_empty()
-                    && BloomView::parse(record.bloom)?
+                if !record.bloom.is_empty() {
+                    let reject = BloomView::parse(record.bloom)?
                         .contains(key)
-                        .definitely_not_present()
-                {
-                    return Ok(true);
+                        .definitely_not_present();
+                    if let Some(observer) = self.observer.get() {
+                        observer.sst_metrics().record_bloom_check();
+                        if reject {
+                            observer.sst_metrics().record_bloom_reject();
+                        }
+                    }
+                    if reject {
+                        return Ok(true);
+                    }
                 }
                 let page = self.child(record.child, Kind::Points)?;
                 let (_, done) = SstFileIo::merge_point_run(

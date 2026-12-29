@@ -252,7 +252,7 @@ fn should_keep_spilled_append_retryable_when_wal_admission_fails_before_first_fr
         FsWalFactoryIo::new(fs)
             .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
     );
-    actor.set_storage_budget(Arc::clone(&setup.hybrid_storage));
+    actor.set_storage_budget(&setup.hybrid_storage);
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(8192));
     let mut write_set = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,
@@ -346,7 +346,7 @@ fn should_release_wal_admission_when_failed_append_is_durably_rolled_back() -> M
             FsWalFactoryIo::new(fs.clone())
                 .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
         );
-        actor.set_storage_budget(setup.hybrid_storage.clone());
+        actor.set_storage_budget(&setup.hybrid_storage);
         let seed = prepare_put_transaction(
             &mut actor,
             &mut state,
@@ -524,7 +524,7 @@ fn should_retain_wal_admission_when_failed_append_has_no_rollback_proof() -> Mid
             cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
         )?;
         actor.replace_writer_for_test(Box::new(UncertainAppendWriter { timeout }));
-        actor.set_storage_budget(setup.hybrid_storage.clone());
+        actor.set_storage_budget(&setup.hybrid_storage);
 
         // Act
         let result =
@@ -624,7 +624,7 @@ fn should_keep_wal_open_when_spilled_transaction_exceeds_remaining_wal_budget() 
         FsWalFactoryIo::new(Arc::clone(&fs))
             .create_writer(&cntryl_midge_durability::wal::segment_file_name(1))?,
     );
-    actor.set_storage_budget(Arc::clone(&setup.hybrid_storage));
+    actor.set_storage_budget(&setup.hybrid_storage);
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(8192));
     let mut write_set = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,

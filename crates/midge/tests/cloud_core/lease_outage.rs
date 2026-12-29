@@ -1,5 +1,5 @@
-//! Default settings: a lease read that fails during a commit must not stop the
-//! writes that follow it.
+//! A lost control readback after submission requires a fresh grant before
+//! further writes. A successor must still recover what actually landed.
 
 use cntryl_midge::__internal::simulation::{
     Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
@@ -49,42 +49,56 @@ fn holds(engine: &Engine, key: &str) -> bool {
 }
 
 #[test]
-fn should_accept_later_writes_when_a_lease_read_failed_during_a_commit() {
+fn should_recover_a_selected_commit_when_its_control_readback_fails() {
     for failure in [Failure::Timeout, Failure::Server, Failure::Transport] {
-        for options in [WriteOptions::cloud_strict(), WriteOptions::cloud_async()] {
+        for asynchronous in [false, true] {
             // Arrange
-            let store = SimulatedObjectStore::new(Schedule::Eager);
+            let store = SimulatedObjectStore::versioned(Schedule::Eager);
             let clock = SimulatedClock::new();
             let cache = tempfile::tempdir().expect("create cache");
-            let mut engine = open(cache.path(), &store, &clock);
-            put(&engine, "before", options).expect("write before the outage");
+            let engine = open(cache.path(), &store, &clock);
+            put(&engine, "before", WriteOptions::cloud_strict()).unwrap();
+            let before = store.object(LEASE).expect("control");
             store.set_schedule(Schedule::Seeded {
                 seed: 7,
                 fates: vec![Fate::FailBefore(failure)],
                 scope: vec![LEASE.into()],
-                operations: vec![Operation::Get],
+                operations: vec![Operation::RangeRead],
             });
-            let refused = put(&engine, "refused", options);
-            store.set_schedule(Schedule::Eager);
 
             // Act
-            let later = put(&engine, "later", options);
-            let shutdown = engine.shutdown(SHUTDOWN);
+            let result = if asynchronous {
+                let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+                tx.put(b"during".to_vec(), b"value".to_vec(), None).unwrap();
+                let sequence = tx
+                    .commit_with_sequence(WriteOptions::cloud_async())
+                    .unwrap();
+                engine.wait_cloud_durable(sequence, SHUTDOWN)
+            } else {
+                put(&engine, "during", WriteOptions::cloud_strict()).map(|()| true)
+            };
+            store.set_schedule(Schedule::Eager);
+            let later = put(&engine, "stale", WriteOptions::cloud_strict());
 
             // Assert
-            assert!(
-                matches!(refused, Err(MidgeError::Busy(_))),
-                "nothing was logged, so the commit reports that it may be retried: {refused:?}"
+            assert_ne!(
+                store.object(LEASE).unwrap(),
+                before,
+                "the CAS must have landed"
             );
-            later.expect("write after the outage");
-            shutdown.expect("shut down after the outage");
-            let empty = tempfile::tempdir().expect("create empty cache");
+            assert!(
+                matches!(result, Err(MidgeError::OutcomeUnknown(_))),
+                "{result:?}"
+            );
+            assert!(matches!(later, Err(MidgeError::Fenced(_))), "{later:?}");
+            drop(engine);
+            clock.advance(Duration::from_mins(10));
+            let empty = tempfile::tempdir().expect("fresh cache");
             let mut reopened = open(empty.path(), &store, &clock);
-            assert!(holds(&reopened, "before") && holds(&reopened, "later"));
-            assert!(
-                !holds(&reopened, "refused"),
-                "a refused write is not applied"
-            );
+            assert!(holds(&reopened, "before") && holds(&reopened, "during"));
+            assert!(!holds(&reopened, "stale"));
+            put(&reopened, "later", WriteOptions::cloud_strict()).expect("write after recovery");
+            assert!(holds(&reopened, "later"));
             reopened
                 .shutdown(SHUTDOWN)
                 .expect("shut down recovered engine");

@@ -225,66 +225,6 @@ fn should_rebuild_one_read_view_after_manifest_file_batch() {
 }
 
 #[test]
-#[cfg(feature = "failpoints")]
-fn should_count_retained_recovery_files_when_startup_cleanup_fails() -> MidgeResult<()> {
-    // Arrange
-    let _test_guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let scenario = fail::FailScenario::setup();
-    let dir = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(dir.path().to_path_buf(), false);
-    let retained = dir.path().join("cloud_recovery/wal/retained.wal");
-    std::fs::create_dir_all(retained.parent().expect("WAL staging directory"))?;
-    std::fs::write(&retained, [0x5A; 257])?;
-    fail::cfg(
-        "midge::recovery::inject_root_staging_delete_failure",
-        "return",
-    )
-    .expect("configure cleanup failure");
-
-    // Act
-    state.cleanup_storage_residue();
-    let bytes = state.retained_startup_scratch_bytes()?;
-    fail::remove("midge::recovery::inject_root_staging_delete_failure");
-    scenario.teardown();
-
-    // Assert
-    assert!(retained.exists());
-    assert!(state.persistence_anomaly_detected());
-    assert_eq!(bytes, 257);
-    Ok(())
-}
-
-#[test]
-fn should_count_startup_scratch_residue_without_counting_sst_or_wal_staging_twice(
-) -> MidgeResult<()> {
-    // Arrange
-    let dir = tempfile::tempdir()?;
-    let state = RuntimeState::new(dir.path().to_path_buf(), false);
-    for (path, bytes) in [
-        ("txn/one.run", 17),
-        ("txn/one.ranges", 23),
-        ("cloud_recovery/wal/recovered.wal", 19),
-        ("manifest.json.tmp", 11),
-        ("sst/.flush-staging/output.sst", 200),
-        ("wal/current.wal", 100),
-        ("cloud_store/sst/remote.sst", 400),
-        ("thesis.tmp", 800),
-        ("cloud_recovery/keys.txt", 1600),
-    ] {
-        let path = dir.path().join(path);
-        std::fs::create_dir_all(path.parent().expect("file directory"))?;
-        std::fs::write(path, vec![0x5A; bytes])?;
-    }
-
-    // Act
-    let bytes = state.retained_startup_scratch_bytes()?;
-
-    // Assert
-    assert_eq!(bytes, 70);
-    Ok(())
-}
-
-#[test]
 fn should_recover_compaction_generation_from_reserved_sst_namespace_without_published_outputs() {
     // Arrange
     let mut manifest = cntryl_midge_durability::metadata::Manifest::default();
@@ -1414,45 +1354,6 @@ fn should_replay_intent_log_idempotently_given_duplicate_publish_intents_when_re
 }
 
 #[test]
-fn should_sweep_non_authoritative_flush_staging_during_startup_cleanup() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create state directory");
-    let mut state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-    let staging_dir = state.host_sst_dir().join(".flush-staging");
-    std::fs::create_dir_all(&staging_dir).expect("create flush staging directory");
-    std::fs::write(staging_dir.join("1-1.sst"), b"unpublished")
-        .expect("write abandoned staging file");
-
-    // Act
-    state.cleanup_storage_residue();
-
-    // Assert
-    assert!(
-        !staging_dir.exists(),
-        "startup cleanup must remove the entire non-authoritative staging tree"
-    );
-    assert!(!state.persistence_anomaly_detected());
-}
-
-#[test]
-fn should_sweep_non_authoritative_overlap_repair_runs_during_startup_cleanup() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create state directory");
-    let mut state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-    let repair_dir = state.host_sst_dir().join(".compaction-repair");
-    std::fs::create_dir_all(&repair_dir).expect("create repair scratch directory");
-    std::fs::write(repair_dir.join("abandoned.sst"), b"non-authoritative")
-        .expect("write abandoned repair run");
-
-    // Act
-    state.cleanup_storage_residue();
-
-    // Assert
-    assert!(!repair_dir.exists());
-    assert!(!state.persistence_anomaly_detected());
-}
-
-#[test]
 fn should_not_apply_wal_record_given_unknown_column_family_when_recovering() {
     // Arrange
     let mut column_families = HashMap::new();
@@ -1862,12 +1763,10 @@ fn should_not_restore_a_flushed_file_when_compaction_already_replaced_it() {
     let (mut state, name) = state_with_replaced_flush_output(directory.path(), 1);
 
     // Act
-    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&state);
     state.replay_intent_log().expect("replay flush record");
 
     // Assert: restoring it could bring back keys that were deleted since.
     assert!(!state.manifest_has_file(&name));
-    assert!(proofs.is_empty(), "startup must not require the old file");
 }
 
 #[test]
@@ -1898,13 +1797,11 @@ fn should_not_restore_a_flushed_file_when_its_family_was_dropped() {
         RuntimeState::try_new(directory.path(), false, policy).expect("reopen state");
 
     // Act
-    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&reopened);
     let replay = reopened.replay_intent_log();
 
     // Assert
     assert!(replay.is_ok(), "{replay:?}");
     assert!(!reopened.manifest_has_file(&name));
-    assert!(proofs.is_empty(), "startup must not require the old file");
 }
 
 #[test]
@@ -1914,12 +1811,10 @@ fn should_restore_a_flushed_file_when_the_frontier_does_not_cover_it() {
     let (mut state, name) = state_with_replaced_flush_output(directory.path(), 0);
 
     // Act
-    let proofs = crate::runtime::cloud_startup::CloudStartupRecovery::cloud_recovery_sst_proofs_for_intent_replay(&state);
     state.replay_intent_log().expect("replay flush record");
 
     // Assert
     assert!(state.manifest_has_file(&name));
-    assert_eq!(proofs.len(), 1);
 }
 
 #[test]
@@ -2291,87 +2186,6 @@ fn should_fail_closed_when_output_durable_compaction_manifest_is_partial() {
     assert!(state.manifest_has_file(&first_input_name));
     assert!(state.host_sst_dir().join(&first_input_name).exists());
     assert!(state.host_sst_dir().join(&output_name).exists());
-}
-
-#[test]
-fn should_delete_untracked_compaction_output_during_startup_residue_cleanup() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create residue directory");
-    let mut state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-    let orphan_name = cntryl_midge_core::cloud_layout::file_name(0, 1, 9);
-    let _orphan = write_valid_sst_for_recovery_test(&state, &orphan_name, 1, b"orphan", 9);
-    assert!(state.host_sst_dir().join(&orphan_name).exists());
-
-    // Act
-    state.cleanup_storage_residue();
-
-    // Assert
-    assert!(!state.host_sst_dir().join(orphan_name).exists());
-}
-
-#[test]
-fn should_retain_salvage_kept_sst_when_later_strict_cleanup_runs() {
-    // Arrange: a salvage open keeps an SST its recovered manifest does not
-    // list. The next normal open sees a readable manifest without it.
-    let temp_dir = tempfile::tempdir().expect("create residue directory");
-    let mut salvage = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-    let kept_name = cntryl_midge_core::cloud_layout::file_name(0, 1, 9);
-    let _kept = write_valid_sst_for_recovery_test(&salvage, &kept_name, 1, b"kept", 9);
-    salvage.mark_opened_in_salvage_mode();
-    salvage.cleanup_storage_residue();
-    drop(salvage);
-    let mut strict = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-
-    // Act
-    strict.cleanup_storage_residue();
-
-    // Assert
-    let retained = walk_files(temp_dir.path()).into_iter().any(|path| {
-        path.file_name()
-            .is_some_and(|name| name == kept_name.as_str())
-    });
-    assert!(
-        retained,
-        "strict cleanup must not delete an SST a salvage open retained"
-    );
-}
-
-#[test]
-fn should_ignore_salvage_sst_that_vanishes_before_quarantine_rename() {
-    // Arrange: this SST was observed as residue, then disappeared before the
-    // quarantine rename could run.
-    let temp_dir = tempfile::tempdir().expect("create residue directory");
-    let mut state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
-    let vanished_name = cntryl_midge_core::cloud_layout::file_name(0, 1, 10);
-    let _vanished = write_valid_sst_for_recovery_test(&state, &vanished_name, 1, b"vanished", 10);
-    std::fs::remove_file(state.host_sst_dir().join(&vanished_name))
-        .expect("remove SST before quarantine");
-    state.mark_opened_in_salvage_mode();
-
-    // Act
-    state
-        .quarantine_salvage_retained_ssts(std::slice::from_ref(&vanished_name))
-        .expect("a vanished SST is already absent from the quarantine source");
-
-    // Assert
-    assert!(!state.persistence_anomaly_detected());
-    assert!(!state.host_sst_dir().join(vanished_name).exists());
-}
-
-fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                found.push(path);
-            }
-        }
-    }
-    found
 }
 
 #[test]
@@ -3837,7 +3651,7 @@ fn state_on_device(
         false,
         Arc::new(device.fs()),
         cntryl_midge_durability::RecoveryPolicy::Strict,
-        crate::runtime::state::RecoveryWal::Replay { writer_epoch: 1 },
+        1,
         None,
         None,
     )

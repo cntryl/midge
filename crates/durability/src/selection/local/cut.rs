@@ -50,7 +50,10 @@ fn copy(source: &dyn ReadFs, target: &dyn Fs, path: &FsPath, length: u64) -> Mid
 
 fn inspect(fs: &dyn ReadFs, root: &Root) -> MidgeResult<(Catalog, u64)> {
     let catalog = Catalog::read(fs, root)?;
-    let mut through = history::verify(fs, root, &catalog)?.link.last_sequence;
+    let mut through = history::verify(fs, root, &catalog)?
+        .link
+        .last_sequence
+        .max(catalog.pending_flush_frontier());
     for (family, _) in catalog.families() {
         through = through.max(catalog.family_frontier(family)?);
     }
@@ -68,20 +71,33 @@ fn stage(source: &dyn ReadFs, target: &dyn Fs, root: &Root, claim: Namespace) ->
         return Err(invalid("backup or restore destination is occupied"));
     }
     claim.claim_local(target)?;
+    let copy_object = |path: &FsPath, length| {
+        copy(source, target, path, length)?;
+        #[cfg(feature = "failpoints")]
+        if claim.matches_local(root.database, false) {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::backup::after_restore_object_copy",
+                |_| Err(super::MidgeError::Internal(
+                    "failpoint: restore interrupted during object copy".into()
+                ))
+            );
+        } else {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::backup::after_object_copy",
+                |_| Err(super::MidgeError::Internal(
+                    "failpoint: backup interrupted during object copy".into()
+                ))
+            );
+        }
+        Ok::<_, super::MidgeError>(())
+    };
     for reference in [&root.manifest, &root.intents] {
-        copy(source, target, &metadata_path(reference)?, reference.length)?;
+        copy_object(&metadata_path(reference)?, reference.length)?;
     }
     for table in catalog.selected_tables() {
-        copy(
-            source,
-            target,
-            &FsPath::new(table.id().name()),
-            table.length(),
-        )?;
+        copy_object(&FsPath::new(table.id().name()), table.length())?;
     }
-    history::inventory(source, root, |path, length| {
-        copy(source, target, &path, length)
-    })?;
+    history::inventory(source, root, |path, length| copy_object(&path, length))?;
     target
         .sync_dir(&dir, Durability::Durable)
         .map_err(FsError::into_midge)?;
@@ -159,7 +175,7 @@ fn copy_cut(
         captured_at,
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    finish(target, CUT, wire::encode(MAGIC, &cut)?)?;
+    cut.write_marker(target)?;
     Ok(cut)
 }
 
@@ -193,36 +209,57 @@ pub fn restore(
     Ok(root)
 }
 
+impl BackupCut {
+    /// Publish the host marker once the selected objects have been staged.
+    ///
+    /// # Errors
+    /// Refuses an existing marker or incomplete file or directory sync.
+    pub fn write_marker(&self, target: &dyn Fs) -> MidgeResult<()> {
+        finish(target, CUT, wire::encode(MAGIC, self)?)
+    }
+
+    /// Decode the bounded marker. A caller must also verify the selected
+    /// namespace and every referenced object before accepting the cut.
+    ///
+    /// # Errors
+    /// Refuses active roots and malformed, partial or incompatible markers.
+    pub fn read_marker(source: &dyn ReadFs) -> MidgeResult<Self> {
+        if source
+            .exists(&FsPath::new(ROOT))
+            .map_err(FsError::into_midge)?
+        {
+            return Err(invalid("foreign backup namespace"));
+        }
+        let file = source
+            .open_read(&FsPath::new(CUT))
+            .map_err(|e| e.into_midge_for_existing_file(CUT))?;
+        let size = file.len().map_err(FsError::into_midge)?;
+        if size > MAX_ROOT_BYTES as u64 {
+            return Err(invalid("oversized backup cut"));
+        }
+        let bytes = file.read_at(0, size).map_err(FsError::into_midge)?;
+        if bytes.len() as u64 != size {
+            return Err(invalid("short backup cut"));
+        }
+        let cut: Self = wire::decode(MAGIC, &bytes)?;
+        if parse_rfc3339(&cut.captured_at).is_none() || cut.engine_version.is_empty() {
+            return Err(invalid("invalid backup metadata"));
+        }
+        Ok(cut)
+    }
+}
+
 /// Read and verify the complete cut before creating any restore paths.
 ///
 /// # Errors
 /// Refuses foreign claims, active stores, corrupt contents and extra files.
 pub fn read_backup(source: &dyn ReadFs) -> MidgeResult<BackupCut> {
-    if source
-        .exists(&FsPath::new(ROOT))
-        .map_err(FsError::into_midge)?
-    {
-        return Err(invalid("foreign backup namespace"));
-    }
-    let file = source
-        .open_read(&FsPath::new(CUT))
-        .map_err(|e| e.into_midge_for_existing_file(CUT))?;
-    let size = file.len().map_err(FsError::into_midge)?;
-    if size > MAX_ROOT_BYTES as u64 {
-        return Err(invalid("oversized backup cut"));
-    }
-    let bytes = file.read_at(0, size).map_err(FsError::into_midge)?;
-    if bytes.len() as u64 != size {
-        return Err(invalid("short backup cut"));
-    }
-    let cut: BackupCut = wire::decode(MAGIC, &bytes)?;
+    let cut = BackupCut::read_marker(source)?;
     let root = &cut.root;
     let expected = Namespace::new(root.database, cut.attempt, Roles::BACKUP)?;
     if Namespace::read_local(source)? != Some(expected)
         || root.remote_ancestor.is_some()
         || root.active.is_none()
-        || parse_rfc3339(&cut.captured_at).is_none()
-        || cut.engine_version.is_empty()
     {
         return Err(invalid("foreign or remote selection"));
     }

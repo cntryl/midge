@@ -38,7 +38,8 @@ impl TableHandle {
         let mailbox = self.mailbox.upgrade().ok_or_else(stopped)?;
         mailbox.check(fs, installed.writer_epoch())?;
         if mailbox.database != installed.root().database
-            || !mailbox.cloud.ptr_eq(&Arc::downgrade(&installed.cloud))
+            || mailbox.namespace != installed.namespace
+            || !mailbox.stores.same_handles(&installed.stores)
         {
             return Err(MidgeError::Fenced("foreign cloud table selection".into()));
         }
@@ -47,7 +48,14 @@ impl TableHandle {
                 "unresolved cloud table intent".into(),
             ));
         }
-        Ok(())
+        // A provider read must not keep the control worker alive during shutdown.
+        drop(mailbox);
+        installed.stores.check_prefix(
+            &installed.stores.sst,
+            installed.root().database,
+            installed.namespace,
+            deadline,
+        )
     }
 
     pub(super) fn submit<T>(
@@ -96,21 +104,32 @@ impl Writer {
         }
         // Once prepare may be selected, any missing final proof requires
         // recovery before either the writer or its private cache can advance.
-        self.commit_intent(intent, publication, deadline)
-            .and_then(|()| self.read_selection())
-            .and_then(|selected| {
-                let root = selected.root();
-                if root.publication != publication
-                    || root.manifest.id != publication
-                    || root.intents.id != publication
-                    || selected.has_pending_intents()
-                {
-                    return Err(invalid("cloud table receipt mismatch"));
-                }
-                verify(&selected)?;
-                Ok(selected)
-            })
-            .map_err(|error| self.unresolved_table_edit(&error))
+        let flush = self.catalog.is_flush(intent);
+        let remove_only = self.catalog.remove_only(intent);
+        self.publish_catalog(publication, deadline, flush, |catalog| {
+            catalog.settle(intent)
+        })
+        .and_then(|()| {
+            if remove_only {
+                cntryl_midge_core::failpoints::fail_point!(
+                    "midge::compaction::remove_only_committed"
+                );
+            }
+            self.read_selection()
+        })
+        .and_then(|selected| {
+            let root = selected.root();
+            if root.publication != publication
+                || root.manifest.id != publication
+                || root.intents.id != publication
+                || selected.has_pending_intents()
+            {
+                return Err(invalid("cloud table receipt mismatch"));
+            }
+            verify(&selected)?;
+            Ok(selected)
+        })
+        .map_err(|error| self.unresolved_table_edit(&error))
     }
 
     fn unresolved_table_edit(&mut self, error: &MidgeError) -> MidgeError {

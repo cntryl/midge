@@ -131,17 +131,17 @@ impl LedgerSyncSample {
     fn between(start: &RuntimeMetricsSnapshot, end: &RuntimeMetricsSnapshot) -> Self {
         Self {
             file_attempts: end
-                .wal_ledger_file_sync_attempts
-                .saturating_sub(start.wal_ledger_file_sync_attempts),
+                .wal_root_file_sync_attempts
+                .saturating_sub(start.wal_root_file_sync_attempts),
             file_completed: end
-                .wal_ledger_file_syncs
-                .saturating_sub(start.wal_ledger_file_syncs),
+                .wal_root_file_syncs
+                .saturating_sub(start.wal_root_file_syncs),
             directory_attempts: end
-                .wal_ledger_directory_sync_attempts
-                .saturating_sub(start.wal_ledger_directory_sync_attempts),
+                .wal_root_directory_sync_attempts
+                .saturating_sub(start.wal_root_directory_sync_attempts),
             directory_completed: end
-                .wal_ledger_directory_syncs
-                .saturating_sub(start.wal_ledger_directory_syncs),
+                .wal_root_directory_syncs
+                .saturating_sub(start.wal_root_directory_syncs),
             accounted: end
                 .wal_accounted_syncs
                 .saturating_sub(start.wal_accounted_syncs),

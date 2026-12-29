@@ -58,8 +58,10 @@ fn should_count_each_selected_row_once_when_inspecting_a_buffered_cloud_writer()
     assert_eq!(report.sst_files_verified, 1);
     assert_eq!(report.data_blocks_verified, 1);
     assert_eq!(report.wal_boundary, Some(private));
-    assert_eq!(report.wal_recovery_records_replayed, 3);
-    assert_eq!(report.wal_recovery_bytes_replayed, 5 + 6 + 7 + 3 * 4);
+    // The first row is now reachable only through the selected table.
+    // Count each remaining WAL row once, even across the shared overlap.
+    assert_eq!(report.wal_recovery_records_replayed, 2);
+    assert_eq!(report.wal_recovery_bytes_replayed, 6 + 7 + 2 * 4);
     assert!(private > shared && buffered > private && unlogged > buffered && later > unlogged);
     Ok(())
 }
@@ -190,12 +192,17 @@ fn should_exclude_the_unused_grant_when_inspecting_an_idle_reopened_cache() -> M
     let device = CrashDevice::new();
     let path = fixture.directory.path();
     let memory = EngineMemory::new(&crate::OpenOptions::local(path).build()?);
-    let (store, runtime, handle) = flush::start_tables(&fixture, &device, &memory)?;
+    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    let (store, startup) = flush::startup_with_clock(&fixture, &device, &memory, clock.clone())?;
+    let (runtime, handle) = start(startup)?;
     let commit = strict(&handle, b"logged")?;
     let grant = store
         .read(&OperationDeadline::from_budget(TIMEOUT))?
         .sequence_limit;
-    handle.shutdown(TIMEOUT)?;
+    // Force takeover with real WAL to inspect before a clean release
+    // can move it into the table frontier.
+    clock.advance(std::time::Duration::from_secs(120));
+    let _ = handle.shutdown(TIMEOUT);
     drop((runtime, handle));
     let startup = flush::restart_tables(&fixture, &device, &store, &memory)?;
     let fs = startup.fs.clone();

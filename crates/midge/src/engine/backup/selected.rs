@@ -2,7 +2,7 @@
 //! on the source or the unpublished restore directory.
 use super::{
     hash_file, paths, sync_directory, BackupManifest, BackupObject, BackupStorageKind, MidgeError,
-    MidgeResult, OpenOptions, Path, Storage,
+    MidgeResult, OpenOptions, Path,
 };
 use crate::runtime::ReadSnapshot;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, time::unix_time_millis};
@@ -37,19 +37,6 @@ fn inventory(artifact: &Path) -> MidgeResult<Vec<BackupObject>> {
     Ok(objects)
 }
 
-fn manifest(cut: BackupCut, objects: Vec<BackupObject>) -> BackupManifest {
-    BackupManifest {
-        backup_version: 2,
-        backup_id: uuid::Uuid::from_bytes(cut.attempt).to_string(),
-        captured_at: cut.captured_at,
-        durability_frontier: cut.through,
-        database_format_version: 11,
-        engine_version: cut.engine_version,
-        storage_kind: BackupStorageKind::Local,
-        objects,
-    }
-}
-
 /// The caller has released the runtime barrier. Copy the captured selector
 /// and its exact extents even if the active WAL has grown in the meantime.
 pub(super) fn capture(
@@ -80,11 +67,24 @@ pub(super) fn capture(
     cntryl_midge_core::failpoints::fail_point!("midge::backup::before_backup_publish");
     paths::publish(stage.path(), destination)?;
     sync_directory(parent)?;
-    Ok(manifest(cut, objects))
+    Ok(BackupManifest::from_cut(
+        cut,
+        objects,
+        BackupStorageKind::Local,
+    ))
 }
 
 fn verify_restored(path: &Path, cut: &BackupCut, memory: &ResourceBudget) -> MidgeResult<()> {
     let fs = crate::engine::startup::existing_host_root(path)?;
+    // The live merged view excludes prepared outputs. Verify their V6 pages
+    // too, since takeover will finish those edits before serving reads.
+    let inspected = local::inspect(fs.as_ref(), memory)?
+        .ok_or_else(|| MidgeError::Corruption("missing restored selection".into()))?;
+    if inspected.generation != cut.root.generation || inspected.orphan_tables != 0 {
+        return Err(MidgeError::Corruption(
+            "unexpected restored inventory".into(),
+        ));
+    }
     let recovered = local::recover_memtables(fs.as_ref(), cut.root.database, memory)?;
     if recovered.root != cut.root {
         return Err(MidgeError::Corruption("restored selection changed".into()));
@@ -115,12 +115,16 @@ fn verify_restored(path: &Path, cut: &BackupCut, memory: &ResourceBudget) -> Mid
     Ok(())
 }
 
-pub(super) fn restore(artifact: &Path, options: &OpenOptions) -> MidgeResult<BackupManifest> {
-    let Storage::Local { path } = options.storage() else {
-        return Err(MidgeError::NotSupported(
-            "a local FORMAT 11 cut requires a local destination".into(),
+pub(super) fn restore(
+    artifact: &Path,
+    path: &Path,
+    options: &OpenOptions,
+) -> MidgeResult<BackupManifest> {
+    if !artifact.join("NAMESPACE").try_exists()? && !artifact.join("CUT").try_exists()? {
+        return Err(MidgeError::CompatibilityError(
+            "local restore requires a FORMAT 11 backup".into(),
         ));
-    };
+    }
     let source = crate::engine::startup::existing_host_root(artifact)?;
     let objects = inventory(artifact)?;
     let cut = local::read_backup(source.as_ref())?;
@@ -152,5 +156,9 @@ pub(super) fn restore(artifact: &Path, options: &OpenOptions) -> MidgeResult<Bac
     cntryl_midge_core::failpoints::fail_point!("midge::backup::before_restore_publish");
     paths::publish(stage.path(), &target)?;
     sync_directory(parent)?;
-    Ok(manifest(cut, objects))
+    Ok(BackupManifest::from_cut(
+        cut,
+        objects,
+        BackupStorageKind::Local,
+    ))
 }

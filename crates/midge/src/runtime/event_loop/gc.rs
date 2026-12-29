@@ -12,7 +12,7 @@ impl GcCoordinator {
         event_loop: &mut EventLoop,
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> HandleOutcome {
-        if event_loop.local_ddl_requires_restart() {
+        if event_loop.ddl_requires_restart() {
             event_loop
                 .actors
                 .gc_actor

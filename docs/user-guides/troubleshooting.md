@@ -31,10 +31,10 @@ tell whether there were any.
 1. Close the database everywhere and keep a copy of its directory.
 2. Put the original `wal/` directory back, mount its volume, or restore a
    backup. Then open the database as usual.
-3. If the WAL cannot be found, or if you removed it on purpose, open the
-   database once with `RecoveryPolicy::Salvage`. It keeps every flushed row,
-   starts a new WAL and reports `SalvageMode`. Rows that were only in the lost
-   WAL are gone. Shut it down and go back to `RecoveryPolicy::Strict`.
+3. If the WAL cannot be found, keep the database closed and run the read-only
+   `midge salvage --json <db-path>` command on a stable copy. It exports only
+   data supported by the selected metadata and WAL evidence; it does not make
+   the original database writable. See the [salvage instructions](verification.md#read-only-format-11-salvage).
 
 Do not create an empty `wal/` directory to get past the error. If nothing was
 ever flushed, the database then looks like a new one and opens empty without a

@@ -75,6 +75,7 @@ pub mod config;
 pub mod filesystem;
 #[doc(hidden)]
 pub mod hybrid;
+pub use hybrid::backend::LocalStorageBudget;
 pub use hybrid::HybridStorage;
 #[doc(hidden)]
 pub mod inventory;
@@ -160,13 +161,17 @@ pub enum ObjectGeneration {
     Gcs(String),
     S3(String),
     Azure(String),
+    /// Host simulator file ID and ordered replacement stamp.
+    FileSystem(String),
 }
 
 impl ObjectGeneration {
     #[must_use]
     pub fn id(&self) -> &str {
         match self {
-            Self::Gcs(value) | Self::S3(value) | Self::Azure(value) => value,
+            Self::Gcs(value) | Self::S3(value) | Self::Azure(value) | Self::FileSystem(value) => {
+                value
+            }
         }
     }
 

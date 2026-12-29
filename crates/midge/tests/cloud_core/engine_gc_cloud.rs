@@ -1,27 +1,22 @@
-//! Cloud SST reclamation after compaction and protection of referenced objects.
+//! Cloud SST retirement and protection of selected objects.
 
 use crate::cloud_sst_fixture::sst_object_names;
+use crate::cloud_wal_fixture::reset_dir;
 use crate::common::*;
+use crate::selected_sst_names;
 use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
-fn should_collect_orphaned_cloud_objects_after_compaction() {
-    eprintln!("\n=== Cloud GC: Collect Orphaned Objects ===");
-
-    // Arrange: a real simulated cloud backend (filesystem-backed bucket),
-    // not "local" mode standing in for it, so we can observe the actual
-    // cloud object store before and after compaction.
+fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
+    // Arrange: produce several overlapping cloud tables.
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let db_path = temp_dir.path();
-    let engine = Engine::open(
-        OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-orphan-objects")
-            .background_compaction(false)
-            .build()
-            .expect("build simulated cloud options"),
-    )
-    .expect("open simulated cloud engine");
+    let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-orphan-objects")
+        .background_compaction(false)
+        .build()
+        .expect("build simulated cloud options");
+    let mut engine = Engine::open(options.clone()).expect("open simulated cloud engine");
     let cf = engine.create_column_family("test").expect("create cf");
 
     // Write the same overlapping key range across four separate flushes.
@@ -51,45 +46,31 @@ fn should_collect_orphaned_cloud_objects_after_compaction() {
         "expected all four flushed SSTs to be mirrored to cloud storage, got {before_objects:?}"
     );
 
-    // Act: Compact. Each merge batch stays bounded, while compact_all walks
-    // every batch until the logical L0 debt is clear.
-    engine.compact_all().expect("compact_all");
+    assert_eq!(selected_sst_names(&engine), before_objects);
 
-    // The cloud delete of orphaned inputs runs on a background worker, so
-    // poll until at least one pre-compaction object is gone and at least
-    // one new object has appeared (bounded wait).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut after_objects;
-    loop {
-        after_objects = sst_object_names(&cloud_sst_dir);
-        let removed = before_objects.difference(&after_objects).count();
-        let added = after_objects.difference(&before_objects).count();
-        if removed > 0 && added > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for orphaned cloud SST objects to be collected; \
-             before={before_objects:?} after={after_objects:?}"
-        );
-        thread::sleep(Duration::from_millis(50));
+    // Act: retire every overlapping input in the selected catalog.
+    engine.compact_all().expect("compact_all");
+    let compacted = selected_sst_names(&engine);
+    assert!(!compacted.is_empty());
+    assert!(before_objects.is_disjoint(&compacted));
+    let after_objects = sst_object_names(&cloud_sst_dir);
+    assert!(compacted.is_subset(&after_objects));
+    assert!(
+        before_objects.is_subset(&after_objects),
+        "publication defers physical collection"
+    );
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    drop(engine);
+    reset_dir(&db_path.join("cache"));
+    for retired in &before_objects {
+        std::fs::remove_file(cloud_sst_dir.join(retired)).expect("remove retired input");
     }
 
-    // Assert: at least one pre-compaction object is actually gone from cloud
-    // storage (a real orphan collection, not a no-op), and the compacted
-    // output object is present in its place.
-    let removed: Vec<_> = before_objects.difference(&after_objects).collect();
-    let added: Vec<_> = after_objects.difference(&before_objects).collect();
-    assert!(
-        !removed.is_empty(),
-        "expected at least one orphaned cloud object to be collected after compaction"
-    );
-    assert!(
-        !added.is_empty(),
-        "expected the compacted output SST to be present in cloud storage"
-    );
-
-    // Assert: all data survived compaction.
+    // Assert: a fresh reader requires only the compacted outputs.
+    let engine = Engine::open(options).expect("reopen without retired inputs");
+    assert_eq!(selected_sst_names(&engine), compacted);
+    assert!(sst_object_names(&cloud_sst_dir).is_disjoint(&before_objects));
+    let cf = engine.get_column_family("test").expect("recovered family");
     let tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin_tx");
@@ -102,8 +83,6 @@ fn should_collect_orphaned_cloud_objects_after_compaction() {
             "latest acknowledged version of {key}"
         );
     }
-
-    eprintln!("✓ Cloud GC successfully cleaned up orphaned objects");
 }
 
 #[test]

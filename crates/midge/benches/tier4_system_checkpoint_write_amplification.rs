@@ -12,7 +12,7 @@ mod stress_config;
 
 use cntryl_midge::__internal::checkpoint::{metrics_handle, MetricsHandle, Snapshot};
 use cntryl_midge::{
-    ColumnFamilyHandle, Engine, MemoryBudget, MidgeResult, OpenOptions, Query, RecoveryPolicy,
+    ColumnFamilyHandle, Engine, MemoryBudget, MidgeResult, OpenOptions, Query,
     RuntimeMetricsSnapshot, TransactionMode, WriteOptions,
 };
 use cntryl_stress::{
@@ -176,7 +176,6 @@ impl Attempt {
 
 fn options(path: &Path) -> Result<OpenOptions, String> {
     OpenOptions::local(path)
-        .recovery_policy(RecoveryPolicy::Strict)
         .memory_budget(MemoryBudget::Bytes(512 * 1024 * 1024))
         .transaction_memory_pool_size(32 * 1024 * 1024)
         .with_memtable_size_limit(MEMTABLE_BYTES)

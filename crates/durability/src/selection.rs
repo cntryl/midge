@@ -8,6 +8,7 @@ use std::io::Read;
 
 mod cache_authority;
 mod catalog;
+mod checkpoints;
 mod history;
 pub use catalog::{Catalog, Genesis};
 pub mod local;

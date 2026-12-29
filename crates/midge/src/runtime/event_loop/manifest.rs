@@ -7,15 +7,14 @@ use crossbeam::channel::Receiver;
 pub(super) struct ManifestCoordinator;
 
 impl ManifestCoordinator {
-    fn reject_uncertain_local_ddl(event_loop: &EventLoop, request_id: u64) -> bool {
-        if event_loop.local_ddl_requires_restart() {
+    fn reject_uncertain_ddl(event_loop: &EventLoop, request_id: u64) -> bool {
+        if event_loop.ddl_requires_restart() {
             event_loop.respond(
                 request_id,
                 RuntimeResponse::Error {
                     request_id,
                     error: cntryl_midge_core::common::MidgeError::Fenced(
-                        "local DDL journal outcome is unknown; reopen before further changes"
-                            .into(),
+                        "DDL authority is ambiguous; reopen before further changes".into(),
                     ),
                 },
             );
@@ -23,38 +22,6 @@ impl ManifestCoordinator {
         } else {
             false
         }
-    }
-
-    pub(super) fn ddl_authority(
-        event_loop: &EventLoop,
-    ) -> cntryl_midge_core::common::MidgeResult<Option<crate::runtime::ddl::DdlLeaseAuthority>>
-    {
-        if !event_loop.actors.cloud_coordinator.provider_ddl_fencing {
-            return Ok(None);
-        }
-        Ok(Some(crate::runtime::ddl::DdlLeaseAuthority {
-            store: event_loop
-                .authority
-                .fencing
-                .leader_store
-                .clone()
-                .ok_or_else(|| {
-                    cntryl_midge_core::common::MidgeError::Fenced(
-                        "provider cloud DDL requires a leader store".into(),
-                    )
-                })?,
-            holder_id: event_loop
-                .authority
-                .fencing
-                .leader_holder_id
-                .clone()
-                .ok_or_else(|| {
-                    cntryl_midge_core::common::MidgeError::Fenced(
-                        "provider cloud DDL requires a lease holder".into(),
-                    )
-                })?,
-            writer_epoch: event_loop.authority.fencing.writer_epoch,
-        }))
     }
 
     #[cfg(test)]
@@ -97,12 +64,13 @@ impl ManifestCoordinator {
         HandleOutcome::Continue
     }
 
+    #[cfg(test)]
     pub(super) fn persist(
         event_loop: &mut EventLoop,
         request_id: u64,
         origin: cntryl_midge_durability::metadata::accounting::Origin,
     ) -> HandleOutcome {
-        if Self::reject_uncertain_local_ddl(event_loop, request_id) {
+        if Self::reject_uncertain_ddl(event_loop, request_id) {
             return HandleOutcome::Continue;
         }
         let deadline = event_loop.registered_request_deadline(request_id);
@@ -136,33 +104,20 @@ impl ManifestCoordinator {
         name: &str,
     ) -> HandleOutcome {
         let deadline = event_loop.registered_request_deadline(request_id);
-        if Self::reject_uncertain_local_ddl(event_loop, request_id) {
+        if Self::reject_uncertain_ddl(event_loop, request_id) {
             return HandleOutcome::Continue;
         }
         if event_loop.state.wal.cloud_owner().is_some() {
             return event_loop.create_cloud_family(request_id, name);
         }
-        let authority = match Self::ddl_authority(event_loop) {
-            Ok(authority) => authority,
-            Err(error) => {
-                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-                return HandleOutcome::Continue;
-            }
-        };
         if let Err(error) = crate::runtime::ddl::validate_column_family_name(name) {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }
-        if let Some(authority) = &authority {
-            if let Err(error) = authority.validate(&deadline) {
-                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-                return HandleOutcome::Continue;
-            }
-        }
-        if Self::reject_unsettled_ddl(event_loop, request_id, &deadline) {
+        if let Err(error) = event_loop.validate_runtime_writer_lease_within(&deadline) {
+            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;
         }
-
         let result = event_loop.force_wal_sync(msg_rx).and_then(|()| {
             let cf_id =
                 if let Some(existing) = event_loop.state.manifest.get_column_family_by_name(name) {
@@ -176,21 +131,12 @@ impl ManifestCoordinator {
                         } => *id,
                         _ => unreachable!("create_edit returned a non-create edit"),
                     };
-                    crate::runtime::ddl::execute_within(
-                        &mut event_loop.state,
-                        event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                        &edit,
-                        authority.as_ref(),
-                        &deadline,
-                    )?;
-                    event_loop.authority.fencing.ddl_authority_ambiguous = false;
+                    crate::runtime::ddl::execute_within(&mut event_loop.state, &edit, &deadline)?;
                     cf_id
                 };
 
-            // Local journal application (and remote DDL CAS in cloud mode) is
-            // the authority switch. A later auxiliary metadata mirror error
-            // must not report the create as rejected and strand Engine's
-            // public handle registry behind the runtime state.
+            // Publish handles before replying, including when a post-commit
+            // checkpoint fails or the caller times out.
             event_loop.publish_snapshot();
             event_loop.publish_family_catalog();
             Self::finish_committed_create(event_loop, cf_id, &deadline);
@@ -207,26 +153,6 @@ impl ManifestCoordinator {
         event_loop.publish_family_catalog();
         event_loop.respond(request_id, resp);
         HandleOutcome::Continue
-    }
-
-    /// Settle an earlier change with an unknown result, or answer the request
-    /// with the reason it cannot run yet.
-    fn reject_unsettled_ddl(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> bool {
-        if !event_loop.authority.fencing.ddl_authority_ambiguous {
-            return false;
-        }
-        let Err(error) = Self::settle_ambiguous_ddl(event_loop, deadline) else {
-            return false;
-        };
-        let error = cntryl_midge_core::common::MidgeError::Fenced(format!(
-            "DDL authority remains ambiguous: {error}"
-        ));
-        event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-        true
     }
 
     pub(super) fn finish_committed_create(
@@ -261,57 +187,21 @@ impl ManifestCoordinator {
         discard_unflushed: bool,
     ) -> HandleOutcome {
         let deadline = event_loop.registered_request_deadline(request_id);
-        if Self::reject_uncertain_local_ddl(event_loop, request_id) {
+        if Self::reject_uncertain_ddl(event_loop, request_id) {
             return HandleOutcome::Continue;
         }
         if event_loop.state.wal.cloud_owner().is_some() {
             let edit = crate::runtime::ddl::drop_edit(&event_loop.state, cf_id, discard_unflushed);
             return event_loop.start_cloud_family(request_id, edit);
         }
-        let authority = match Self::ddl_authority(event_loop) {
-            Ok(authority) => authority,
-            Err(error) => {
-                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-                return HandleOutcome::Continue;
-            }
-        };
-        if let Some(authority) = &authority {
-            if let Err(error) = authority.validate(&deadline) {
-                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-                return HandleOutcome::Continue;
-            }
-        }
-        if event_loop.authority.fencing.ddl_authority_ambiguous {
-            if Self::reject_unsettled_ddl(event_loop, request_id, &deadline) {
-                return HandleOutcome::Continue;
-            }
-            let drop_committed = event_loop
-                .state
-                .manifest
-                .column_families
-                .iter()
-                .any(|cf| cf.id == cf_id && cf.deleted_at.is_some());
-            if drop_committed {
-                Self::respond_result(event_loop, request_id, Ok(()));
-                return HandleOutcome::Continue;
-            }
-        }
-
         // Validate before I/O so Busy/InvalidArgument remains the deterministic
         // result even when the WAL device is unhealthy. The event loop is
         // serialized, so the validated state cannot change before execution.
         let result = crate::runtime::ddl::drop_edit(&event_loop.state, cf_id, discard_unflushed)
             .and_then(|edit| {
+                event_loop.validate_runtime_writer_lease_within(&deadline)?;
                 event_loop.sync_current_wal()?;
-                crate::runtime::ddl::execute_within(
-                    &mut event_loop.state,
-                    event_loop.actors.cloud_coordinator.hybrid_storage.as_ref(),
-                    &edit,
-                    authority.as_ref(),
-                    &deadline,
-                )?;
-                event_loop.authority.fencing.ddl_authority_ambiguous = false;
-                Ok(())
+                crate::runtime::ddl::execute_within(&mut event_loop.state, &edit, &deadline)
             });
         if let Err(error) = result {
             Self::record_ddl_authority_ambiguity(event_loop);
@@ -344,10 +234,8 @@ impl ManifestCoordinator {
             .is_running();
         let _ = event_loop.retry_gc_within(deadline);
 
-        // The DDL registry/local journal authority switch has already
-        // committed. An auxiliary manifest mirror failure must not report the
-        // drop as rejected and leave Engine's handle registry split from
-        // runtime state. Surface it through degraded health instead.
+        // The drop already committed, so an auxiliary mirror failure only
+        // degrades health. The public handle registry must see the drop.
         // Reclamation above can already own a captured cut containing this
         // committed drop. No control-file edit follows that capture here.
         let mirrored_by_reclamation = !mirror_was_running
@@ -386,15 +274,10 @@ impl ManifestCoordinator {
         }
     }
 
-    /// Promote a DDL ambiguity recorded by the DDL path into runtime fencing.
-    ///
-    /// The DDL path marks the state when it cannot resolve a remote authority
-    /// switch. Reading that flag keeps the decision independent of how the
-    /// error is worded or wrapped on its way here.
+    /// A post-commit visibility failure needs a fresh selected view on reopen.
     fn record_ddl_authority_ambiguity(event_loop: &mut EventLoop) {
         if event_loop.state.take_ddl_authority_ambiguous() {
             event_loop.authority.fencing.ddl_authority_ambiguous = true;
-            event_loop.authority.ddl_recovery.failed();
             event_loop.state.mark_persistence_anomaly();
             event_loop.publish_snapshot();
         }

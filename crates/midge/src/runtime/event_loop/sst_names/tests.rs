@@ -380,7 +380,7 @@ fn should_use_shared_prefetched_name_cursor_when_wal_sequence_is_high() -> Midge
     let mut event_loop = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
-    event_loop.state.raise_sequence_to(1_000_000);
+    event_loop.state.sequence = event_loop.state.sequence.max(1_000_000);
     event_loop.state.allocate_sequences(1)?;
     let sequence = event_loop.state.sequence;
     event_loop.prefetch_flush_sst_names_if_due();

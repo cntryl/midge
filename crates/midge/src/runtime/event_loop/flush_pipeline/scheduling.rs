@@ -122,6 +122,13 @@ impl EventLoop {
         cf.active_memtable_started_in_segment = open_segment;
         cf.active_memtable_started_at_wal_bytes = appended_bytes;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_freeze");
+        if let Some(storage) = self.actors.wal_actor.storage_budget() {
+            let bytes = flush_staging_bytes(frozen.encoded_size_upper_bound());
+            if !storage.check_flush_capacity(bytes) {
+                self.state
+                    .defer_flush_until_staging_available(flush.flush_id, bytes);
+            }
+        }
         self.publish_snapshot();
         Ok(Some(flush.flush_id))
     }
@@ -145,7 +152,6 @@ impl EventLoop {
             || self.state.is_memory_mode()
             || (self.state.manifest.is_selected()
                 && (self.wal_group_in_flight()
-                    || self.pipeline.selected_publication.is_some()
                     || self.publication.publication_gate.is_active()
                     || self.state.ensure_metadata_current().is_err()))
             || (self.pipeline.inline_flush_worker && self.publication.publication_gate.is_active())
@@ -163,6 +169,20 @@ impl EventLoop {
         cf: u32,
         id: u64,
     ) -> bool {
+        // Unlogged loads can only become durable by flushing. A sealed
+        // WAL from another family may still be uploading. The owner pins
+        // and checks the private suffix before advancing this frontier.
+        if self.pipeline.selected_publication.is_some()
+            && !self
+                .state
+                .immutable_flush_by_id(id)
+                .is_some_and(|(_, flush)| {
+                    self.state
+                        .family_awaits_flush_for_durability(cf, flush.sequence)
+                })
+        {
+            return false;
+        }
         !self.flush_waits_for_metadata_mirror(cf, id)
             && self.actors.flush_actor.can_start_or_resume(cf, id)
     }
@@ -197,9 +217,9 @@ impl EventLoop {
         if self.flush_start_blocked(allow_during_shutdown) {
             return;
         }
-        let hybrid = self.actors.cloud_coordinator.hybrid_storage.as_ref();
+        let storage = self.actors.wal_actor.storage_budget();
         self.state.wake_flushes_with_available_staging(|| {
-            hybrid.map_or(0, |storage| {
+            storage.map_or(0, |storage| {
                 let budget = storage.budget_snapshot();
                 budget
                     .free_bytes

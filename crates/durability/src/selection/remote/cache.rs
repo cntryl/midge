@@ -2,7 +2,7 @@
 //! same ancestor and the exact last overlapping segment, including its digest.
 use super::{
     history, invalid, BlockingCloud, Catalog, ControlStore, Identity, MidgeError, MidgeResult,
-    Namespace, OperationDeadline, Root, Selected, Snapshot, Writer, MAX_ROOT_BYTES,
+    Namespace, OperationDeadline, Root, Selected, Snapshot, StoreIo, Writer, MAX_ROOT_BYTES,
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
@@ -120,22 +120,23 @@ impl Writer {
         let pin = cache.pin_family(family, through)?;
         let fs = cache.fs.as_ref();
         let root = local::read(fs, self.selected.database)?;
-        let io = BlockingCloud::new(&self.store.cloud, deadline);
+        let io = self.store.io(deadline);
         validate_cache(&io, &root, &self.selected)?;
-        let mut pending = false;
+        let mut pending = None;
         crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, row| {
             if txn.family == family && txn.begin <= through {
                 check(txn, &row)?;
-                pending = true;
+                pending.get_or_insert(txn.begin);
             }
             Ok(())
         })?;
         // Validate the whole suffix and its ancestry before reporting a
         // retryable conflict. A missing row or split cut is still corruption.
-        if pending {
-            return Err(MidgeError::Busy(
-                "publish the private WAL before changing its family frontier".into(),
-            ));
+        if let Some(begin) = pending {
+            return Err(MidgeError::Busy(format!(
+                "publish private WAL transaction {begin} before advancing family {family} through {through}, shared tip {:?}",
+                self.tip.map(|link| link.last_sequence)
+            )));
         }
         Ok(pin)
     }
@@ -251,7 +252,10 @@ impl Writer {
         Ok(worker)
     }
 
-    fn refresh_cache(&mut self, deadline: &OperationDeadline) -> MidgeResult<SelectedWalPrefix> {
+    pub(super) fn refresh_cache(
+        &mut self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<SelectedWalPrefix> {
         let worker = self.cache_worker(deadline)?;
         let grant = CacheGrant {
             database: self.selected.database,
@@ -316,22 +320,25 @@ fn ancestor(
     Err(invalid("unproven remote cache ancestor"))
 }
 
-pub(super) fn validate_cache(
-    io: &BlockingCloud<'_>,
-    cache: &Root,
-    remote: &Root,
-) -> MidgeResult<()> {
-    validate_claim(io, cache, remote, None)
+pub(super) fn validate_cache(io: &StoreIo<'_>, cache: &Root, remote: &Root) -> MidgeResult<()> {
+    validate_claim(
+        io,
+        cache,
+        remote,
+        None,
+        crate::wal::frame::WAL_MAX_RECORD_LEN,
+    )
 }
 
 fn validate_claim(
-    io: &BlockingCloud<'_>,
+    io: &StoreIo<'_>,
     cache: &Root,
     remote: &Root,
     lease: Option<&LeaderRecord>,
+    max_frame_bytes: usize,
 ) -> MidgeResult<()> {
     let base = ancestor(
-        io,
+        &io.control,
         remote,
         cache
             .remote_ancestor
@@ -345,8 +352,8 @@ fn validate_claim(
     {
         return Err(invalid("cache reservation disagrees with its ancestor"));
     }
-    let catalog = Catalog::read_cloud(io, &base)?;
-    let tip = history::walk(io, &base, &catalog, |_, _| Ok(()))?;
+    let catalog = Catalog::read_cloud(&io.control, &io.sst, &base)?;
+    let tip = history::verify_bounded(&io.wal, &base, &catalog, max_frame_bytes, |_, _, _| Ok(()))?;
     if tip != crate::selection::history::anchor(cache) {
         return Err(invalid("cache anchor disagrees with the selected ancestor"));
     }
@@ -372,7 +379,7 @@ impl ControlStore {
         let cache = local::read(fs, self.database)?;
         let (control, version, snapshot) = self.recover(deadline)?;
         control.check_cache(&cache, &snapshot)?;
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        let io = self.io(deadline);
         validate_cache(&io, &cache, &snapshot.root)?;
         Catalog::read(fs, &cache)?;
         let suffix = |visit: &mut dyn FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>| {
@@ -385,9 +392,10 @@ impl ControlStore {
             )
         };
         suffix(&mut |_, _| Ok(()))?;
-        history::walk(&io, &snapshot.root, &snapshot.catalog, &mut visit)?;
+        history::walk(&io.wal, &snapshot.root, &snapshot.catalog, &mut visit)?;
         suffix(&mut visit)?;
-        if self.load(&io)? != (control, version) || local::read(fs, self.database)? != cache {
+        if self.load(&io.control)? != (control, version) || local::read(fs, self.database)? != cache
+        {
             return Err(MidgeError::Fenced(
                 "selection changed during cache recovery".into(),
             ));

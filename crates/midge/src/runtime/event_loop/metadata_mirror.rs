@@ -9,6 +9,7 @@ mod worker;
 
 #[derive(Clone)]
 pub(super) enum MirrorContinuation {
+    #[cfg(test)]
     Request {
         request_id: u64,
     },
@@ -327,6 +328,7 @@ impl EventLoop {
         result: MidgeResult<()>,
     ) {
         match continuation {
+            #[cfg(test)]
             MirrorContinuation::Request { request_id } => {
                 let result = self.accept_metadata_mirror_result(result, "manifest persist");
                 if result.is_err() {

@@ -7,27 +7,7 @@ use super::{
     STORAGE_CALLBACK_TIMEOUT, WAL_UPLOAD_WORKER_QUEUE_CAPACITY,
 };
 
-/// How long a failed WAL upload waits before its next attempt: `base_delay`
-/// after the first failure, doubled per further failure, up to `max_delay`.
-///
-/// A segment that keeps failing therefore cannot spin. The production cap
-/// stays short because callers and a shutdown drain wait on this path: a
-/// longer one spends their budget waiting instead of retrying.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WalUploadRetryPolicy {
-    pub base_delay: Duration,
-    pub max_delay: Duration,
-}
-
-impl WalUploadRetryPolicy {
-    /// The delay before the attempt that follows the `failures`-th failure.
-    pub(crate) fn delay_after(self, failures: u32) -> Duration {
-        let doublings = failures.saturating_sub(1).min(16);
-        self.base_delay
-            .saturating_mul(1 << doublings)
-            .min(self.max_delay)
-    }
-}
+use crate::cloud::WalUploadRetryPolicy;
 
 /// WAL uploads that left the queue but whose WAL the writer still owes the
 /// cloud: verified, yet not published, because an earlier upload has not
@@ -37,15 +17,6 @@ impl WalUploadRetryPolicy {
 pub struct HeldUploads {
     pub entries: usize,
     pub bytes: u64,
-}
-
-impl Default for WalUploadRetryPolicy {
-    fn default() -> Self {
-        Self {
-            base_delay: Duration::from_millis(50),
-            max_delay: Duration::from_secs(1),
-        }
-    }
 }
 
 impl UploadState {

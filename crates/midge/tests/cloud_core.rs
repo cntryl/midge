@@ -32,11 +32,31 @@ mod ddl_outage;
 #[path = "cloud_core/lease_outage.rs"]
 mod lease_outage;
 
-#[path = "cloud_core/format10_outage.rs"]
-mod format10_outage;
+#[path = "cloud_core/metadata_outage.rs"]
+mod metadata_outage;
 
 #[path = "cloud_core/remote_block_cache.rs"]
 mod remote_block_cache;
+
+use common::selected_cloud_root;
+
+fn private_cache_root(directory: &std::path::Path) -> cntryl_midge_durability::selection::Root {
+    let fs = cntryl_midge_core::io::RealFs::open_existing(directory.join("cache")).unwrap();
+    let database = selected_cloud_root(directory).database;
+    cntryl_midge_durability::selection::local::read(&fs, database).expect("private cache selection")
+}
+
+fn selected_sst_names(engine: &cntryl_midge::Engine) -> std::collections::BTreeSet<String> {
+    engine
+        .metrics()
+        .get_storage_layout()
+        .expect("selected storage layout")
+        .levels
+        .into_iter()
+        .flat_map(|level| level.files)
+        .map(|file| file.name)
+        .collect()
+}
 
 mod cloud_recovery {
     //! Reopen Consistency After Flush And Background Upload Activity
@@ -353,24 +373,21 @@ mod cloud_remote_sst {
                 .expect("WAL retirement metrics");
             let local = metrics.local_storage.expect("bounded cloud storage");
             assert!(local.total_committed_bytes <= local.max_local_bytes);
-            let active =
-                cntryl_midge::__internal::wal::segment_file_name(metrics.wal_current_segment_id);
-            let sealed_remains = std::fs::read_dir(root.join("wal"))
-                .expect("local WAL directory")
-                .map(|entry| entry.expect("local WAL entry"))
-                .any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "wal")
-                        && entry.file_name().to_str() != Some(active.as_str())
-                });
-            let empty_active = std::fs::metadata(root.join("wal").join(active)).is_ok_and(|file| {
-                file.len() == cntryl_midge::__internal::wal::segment::HEADER_LEN as u64
-            });
-            if !sealed_remains && empty_active {
+            let private = crate::private_cache_root(root);
+            let active = private.active.expect("selected private WAL");
+            let path = cntryl_midge_durability::selection::local::segment_path(active.segment);
+            let file = std::fs::File::open(root.join("cache").join(path.0)).unwrap();
+            let through = engine.cloud_durable_sequence().expect("shared frontier");
+            if private.wal.is_none()
+                && private.anchor_sequence >= through
+                && file.metadata().unwrap().len() == active.end
+            {
+                active.verify(file).expect("exact active WAL prefix");
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "flushed WAL must retire before the next independent row: sealed={sealed_remains}, local={local:?}"
+                "flushed WAL did not retire through {through}: private={private:?}, local={local:?}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -405,6 +422,9 @@ mod cloud_remote_sst {
             .expect("write transaction");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
+        // Keep the first block outside the V6 tail loaded with the pin.
+        let padding = crate::hybrid_storage::incompressible_value(128 * 1024, 7);
+        tx.put(b"z".to_vec(), padding, None).unwrap();
         tx.commit(WriteOptions::cloud_strict())
             .expect("cloud commit");
         engine.flush_cf(&cf).expect("flush");
@@ -460,7 +480,7 @@ mod cloud_remote_sst {
         assert_eq!(warm.remote_range_bytes_total, cold.remote_range_bytes_total);
         assert_eq!(other.remote_range_requests_total, 0);
         assert_eq!(other.remote_range_bytes_total, 0);
-        assert_eq!(sst_bytes(&directory.path().join("sst")), 0);
+        assert_eq!(sst_bytes(&directory.path().join("cache")), 0);
         drop(tx);
         engine
             .shutdown(Duration::from_secs(30))
@@ -509,7 +529,7 @@ mod cloud_remote_sst {
                 .expect("cloud commit");
             engine.flush_cf(&cf).expect("flush");
             assert_eq!(
-                sst_bytes(&dir.path().join("sst")),
+                sst_bytes(&dir.path().join("cache")),
                 0,
                 "published SSTs must be evicted"
             );
@@ -523,7 +543,7 @@ mod cloud_remote_sst {
         assert!(sst_bytes(&dir.path().join("cloud_store/sst")) > local_budget);
         let mut reopened = Engine::open(options).expect("cold reopen");
         assert_eq!(
-            sst_bytes(&dir.path().join("sst")),
+            sst_bytes(&dir.path().join("cache")),
             0,
             "startup must not hydrate SSTs"
         );
@@ -545,7 +565,7 @@ mod cloud_remote_sst {
 
         // Assert
         assert_eq!(
-            sst_bytes(&dir.path().join("sst")),
+            sst_bytes(&dir.path().join("cache")),
             0,
             "reads and compaction must leave published SSTs remote"
         );
@@ -567,8 +587,9 @@ mod cloud_remote_sst {
             .expect("verify remote-only SSTs");
         assert!(
             !verification.authoritative,
-            "cloud-mode verification must not claim full remote authority"
+            "cloud verification is scoped to the captured cut"
         );
+        assert!(verification.data_blocks_verified > 0);
         reopened
             .shutdown(Duration::from_secs(30))
             .expect("shutdown reopened engine");
@@ -589,6 +610,8 @@ mod cloud_remote_sst {
             .expect("transaction");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
+        let padding = crate::hybrid_storage::incompressible_value(128 * 1024, 7);
+        tx.put(b"z".to_vec(), padding, None).unwrap();
         tx.commit(WriteOptions::cloud_strict()).expect("commit");
         engine.flush_cf(&cf).expect("flush");
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
@@ -600,12 +623,12 @@ mod cloud_remote_sst {
             .expect("published SST")
             .path();
         let mut bytes = std::fs::read(&path).expect("fixture SST");
+        let mut reopened = Engine::open(options).expect("admit the intact generation");
+        let cf = reopened.get_column_family("data").expect("CF");
         bytes[4] ^= 0x80;
         std::fs::write(path, bytes).expect("inject data-block corruption");
 
         // Act
-        let mut reopened = Engine::open(options).expect("startup only validates metadata");
-        let cf = reopened.get_column_family("data").expect("CF");
         let tx = reopened
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .expect("read transaction");
@@ -616,7 +639,7 @@ mod cloud_remote_sst {
             result.is_err(),
             "corruption must not be returned as a missing key"
         );
-        assert_eq!(sst_bytes(&dir.path().join("sst")), 0);
+        assert_eq!(sst_bytes(&dir.path().join("cache")), 0);
         drop(tx);
         reopened
             .shutdown(Duration::from_secs(30))
@@ -624,16 +647,14 @@ mod cloud_remote_sst {
     }
 }
 
-mod cloud_salvage_local {
-    //! Explicit salvage may read a verified local SST when cloud authority is lost.
+mod cloud_sst_refusal {
+    //! Strict writable startup refuses remote loss and retains a verified cache file.
 
-    use cntryl_midge::{
-        Engine, EngineHealth, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-    };
+    use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
     use std::time::Duration;
 
     #[test]
-    fn should_read_verified_local_sst_during_salvage_when_remote_object_is_missing_or_invalid() {
+    fn should_preserve_local_sst_when_strict_startup_refuses_remote_damage() {
         for remote_failure in ["missing", "truncated", "same-size corruption"] {
             // Arrange
             let dir = tempfile::tempdir().expect("database directory");
@@ -658,9 +679,9 @@ mod cloud_salvage_local {
                 .map(|entry| entry.expect("remote entry").path())
                 .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
                 .expect("remote SST");
-            let local = dir.path().join("sst").join(remote.file_name().unwrap());
-            std::fs::create_dir_all(local.parent().unwrap()).expect("local cache directory");
-            std::fs::copy(&remote, &local).expect("preserve valid local copy");
+            let local = dir.path().join("cache").join(remote.file_name().unwrap());
+            let original = std::fs::read(&remote).unwrap();
+            std::fs::write(&local, &original).expect("preserve valid local copy");
             match remote_failure {
                 "missing" => std::fs::remove_file(&remote).expect("remove remote"),
                 "truncated" => {
@@ -672,41 +693,20 @@ mod cloud_salvage_local {
                     std::fs::write(&remote, bytes).expect("corrupt remote without changing size");
                 }
             }
-            let salvage_options =
+            // Act
+            let result = Engine::open(
                 OpenOptions::cloud_simulated(dir.path(), "bucket", "salvage-local")
                     .background_compaction(false)
-                    .recovery_policy(RecoveryPolicy::Salvage)
                     .build()
-                    .expect("salvage options");
-            // Act
-            let mut reopened = Engine::open(salvage_options).expect("salvage reopen");
-            let cf = reopened.get_column_family("data").expect("recovered CF");
-            let tx = reopened
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("read transaction");
-            let actual = tx.get(b"key").expect("verified salvage read");
+                    .expect("strict options"),
+            );
+
             // Assert
-            assert_eq!(actual.as_deref(), Some(b"verified local value".as_slice()));
-            assert!(
-                local.exists(),
-                "salvage must preserve the only verified SST copy"
-            );
-            assert_eq!(
-                reopened
-                    .metrics()
-                    .get_runtime_metrics()
-                    .expect("metrics")
-                    .health,
-                EngineHealth::SalvageMode
-            );
-            drop(tx);
-            reopened
-                .storage_verifier()
-                .verify_storage(Duration::from_secs(30))
-                .expect("verify salvage local copy");
-            reopened
-                .shutdown(Duration::from_secs(30))
-                .expect("salvage shutdown");
+            assert!(matches!(
+                result,
+                Err(cntryl_midge::MidgeError::Corruption(_))
+            ));
+            assert_eq!(std::fs::read(&local).unwrap(), original);
         }
     }
 }
@@ -849,7 +849,7 @@ mod cloud_write_durability {
         // Arrange
         let cache = tempfile::tempdir().expect("writer cache");
         let fresh_cache = tempfile::tempdir().expect("fresh cache");
-        let store = SimulatedObjectStore::new(Schedule::Eager);
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let mut engine =
             Engine::open(provider_options(cache.path(), &store, &clock)).expect("writer");
@@ -908,7 +908,7 @@ mod cloud_write_durability {
         // Arrange
         let cache = tempfile::tempdir().expect("writer cache");
         let fresh_cache = tempfile::tempdir().expect("fresh cache");
-        let store = SimulatedObjectStore::new(Schedule::Eager);
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let mut engine =
             Engine::open(provider_options(cache.path(), &store, &clock)).expect("writer");
@@ -1185,551 +1185,207 @@ mod engine_cloud {
     }
 }
 
-mod cloud_snapshot_orphan_sweep {
-    use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-    use std::path::Path;
-    use std::time::{Duration, Instant};
+mod cloud_snapshot_retirement {
+    use super::selected_sst_names;
+    use crate::cloud_wal_fixture::reset_dir;
+    use cntryl_midge::{Engine, OpenOptions, Transaction, TransactionMode, WriteOptions};
+    use std::time::Duration;
 
-    fn remote_sst_names(root: &Path) -> Vec<String> {
-        let directory = root.join("cloud_store/sst");
-        let mut names = std::fs::read_dir(directory)
-            .expect("remote SST inventory")
-            .map(|entry| {
-                entry
-                    .expect("remote SST entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|name| {
-                Path::new(name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
-            })
-            .collect::<Vec<_>>();
-        names.sort();
-        names
-    }
-
-    fn wait_for_sweep(engine: &Engine, previous_attempts: u64) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            let metrics = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("read sweep metrics");
-            if metrics.cloud_orphan_list_attempts > previous_attempts {
-                return metrics.cloud_orphan_list_attempts;
-            }
-            assert!(Instant::now() < deadline, "idle sweeper did not run");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn wait_for_remote_reclaim(engine: &Engine, root: &Path, sst_name: &str) {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            if !root.join("cloud_store/sst").join(sst_name).exists() {
-                return;
-            }
-            let metrics = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("read reclaim metrics");
-            assert!(
-                Instant::now() < deadline,
-                "sweeper did not reclaim {sst_name}; metrics={metrics:?}"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn wait_for_retained_sweep(engine: &Engine, previous_retained: u64) {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            let metrics = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("read retained sweep metrics");
-            if metrics.cloud_orphan_retained > previous_retained {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "idle sweeper did not observe the remaining snapshot SST protection"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn assert_cold_reopen_after_reclaim(options: OpenOptions, root: &Path, old_sst: &str) {
-        let mut reopened = Engine::open(options).expect("reopen after scheduled sweep");
-        let cf = reopened
-            .get_column_family("default")
-            .expect("default CF after reopen");
-        let read = reopened
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin recovery read");
-        assert_eq!(
-            read.get(b"snapshot-key").expect("read recovered value"),
-            Some(bytes::Bytes::from_static(b"after"))
-        );
-        drop(read);
-        assert!(
-            !root.join("cloud_store/sst").join(old_sst).exists(),
-            "cold reopen must not restore the reclaimed predecessor SST"
-        );
-        reopened
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown reopened engine");
-    }
-
-    fn seed_predecessor_sst(options: &OpenOptions, root: &Path) -> String {
-        let mut predecessor = Engine::open(options.clone()).expect("open predecessor");
-        let cf = predecessor
-            .get_column_family("default")
-            .expect("default CF");
-        let mut seed = predecessor
+    fn publish_version(engine: &Engine, value: &[u8], seed: bool) {
+        let cf = engine.get_column_family("default").expect("default CF");
+        let mut tx = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin seed transaction");
-        seed.put(b"snapshot-key".to_vec(), b"before".to_vec(), None)
-            .expect("seed value");
-        seed.commit(WriteOptions::cloud_strict())
-            .expect("strict seed commit");
-        predecessor.flush_cf(&cf).expect("publish predecessor SST");
-        let old_sst = remote_sst_names(root)
-            .into_iter()
-            .next()
-            .expect("predecessor SST");
-        predecessor
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown predecessor");
-        drop(predecessor);
-        old_sst
+            .unwrap();
+        tx.put(b"snapshot-key".to_vec(), value.to_vec(), None)
+            .unwrap();
+        if seed {
+            tx.put(b"shared-key".to_vec(), b"shared".to_vec(), None)
+                .unwrap();
+        }
+        tx.commit(WriteOptions::cloud_strict())
+            .expect("strict commit");
+        engine.flush_cf(&cf).expect("publish SST");
     }
 
-    fn publish_compacted_successor(
-        options: &OpenOptions,
-        old_sst: &str,
-        root: &Path,
-    ) -> (
-        Engine,
-        cntryl_midge::Transaction,
-        cntryl_midge::Transaction,
-        (u64, u64, u64),
-    ) {
-        let successor = Engine::open(options.clone()).expect("open successor");
-        let cf = successor.get_column_family("default").expect("default CF");
-        let snapshot = successor
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin public snapshot");
-        assert_eq!(
-            snapshot.get(b"snapshot-key").expect("read old value"),
-            Some(bytes::Bytes::from_static(b"before"))
-        );
-        let mut overwrite = successor
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin overwrite transaction");
-        overwrite
-            .put(b"snapshot-key".to_vec(), b"after".to_vec(), None)
-            .expect("overwrite value");
-        overwrite
-            .commit(WriteOptions::cloud_strict())
-            .expect("strict overwrite commit");
-        successor.flush_cf(&cf).expect("publish successor SST");
-        let later_snapshot = successor
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin later snapshot generation");
-        assert_eq!(
-            later_snapshot
-                .get(b"snapshot-key")
-                .expect("read later snapshot value"),
-            Some(bytes::Bytes::from_static(b"after"))
-        );
-        let later_layout = successor
-            .metrics()
-            .get_storage_layout()
-            .expect("read later generation layout");
-        assert!(
-            later_layout
-                .levels
-                .iter()
-                .flat_map(|level| &level.files)
-                .any(|file| file.name == old_sst),
-            "later snapshot generation must still include the shared predecessor SST"
-        );
-        successor.compact_all().expect("compact successor SSTs");
-        let layout = successor
-            .metrics()
-            .get_storage_layout()
-            .expect("read successor layout");
-        assert!(
-            layout
-                .levels
-                .iter()
-                .flat_map(|level| &level.files)
-                .all(|file| file.name != old_sst),
-            "compaction must retire the predecessor SST"
-        );
-        assert!(root.join("cloud_store/sst").join(old_sst).exists());
-        let before_sweep = successor
-            .metrics()
-            .get_runtime_metrics()
-            .expect("read initial sweep metrics");
-        (
-            successor,
-            snapshot,
-            later_snapshot,
-            (
-                before_sweep.cloud_orphan_list_attempts,
-                before_sweep.cloud_orphan_delete_attempts,
-                before_sweep.cloud_orphan_retained,
-            ),
-        )
+    fn snapshot(engine: &Engine) -> Transaction {
+        let cf = engine.get_column_family("default").expect("default CF");
+        engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap()
     }
 
-    fn assert_pinned_snapshots_survive_sweep(
-        successor: &Engine,
-        root: &Path,
-        old_sst: &str,
-        before_sweep: (u64, u64, u64),
-        current_lists: u64,
-        snapshot: &cntryl_midge::Transaction,
-        later_snapshot: &cntryl_midge::Transaction,
-    ) {
-        let while_pinned = successor
-            .metrics()
-            .get_runtime_metrics()
-            .expect("read pinned sweep metrics");
-        assert!(while_pinned.cloud_orphan_retained > before_sweep.2);
+    fn assert_visible(tx: &Transaction, value: &[u8]) {
+        assert_eq!(tx.get(b"snapshot-key").unwrap().as_deref(), Some(value));
         assert_eq!(
-            while_pinned.cloud_orphan_delete_attempts, before_sweep.1,
-            "a sweep must not attempt to delete the pinned predecessor SST"
+            tx.get(b"shared-key").unwrap().as_deref(),
+            Some(&b"shared"[..])
         );
-        assert!(root.join("cloud_store/sst").join(old_sst).exists());
-        assert_eq!(
-            snapshot.get(b"snapshot-key").expect("read pinned value"),
-            Some(bytes::Bytes::from_static(b"before"))
-        );
-        assert_eq!(
-            later_snapshot
-                .get(b"snapshot-key")
-                .expect("read later pinned value"),
-            Some(bytes::Bytes::from_static(b"after"))
-        );
-        assert!(
-            current_lists > before_sweep.0,
-            "the idle sweeper must run at least once"
-        );
-    }
-
-    fn release_snapshot_generations_and_reclaim(
-        successor: &Engine,
-        root: &Path,
-        old_sst: &str,
-        current_lists: u64,
-        snapshot: cntryl_midge::Transaction,
-        later_snapshot: cntryl_midge::Transaction,
-    ) {
-        drop(snapshot);
-        let after_first_release = successor
-            .metrics()
-            .get_runtime_metrics()
-            .expect("read partial-release metrics");
-        wait_for_retained_sweep(successor, after_first_release.cloud_orphan_retained);
-        assert!(
-            root.join("cloud_store/sst").join(old_sst).exists(),
-            "shared SST must remain while the later source generation is pinned"
-        );
-
-        drop(later_snapshot);
-        let metrics = successor
-            .metrics()
-            .get_runtime_metrics()
-            .expect("read post-release sweep metrics");
-        wait_for_sweep(
-            successor,
-            metrics.cloud_orphan_list_attempts.max(current_lists),
-        );
-        wait_for_remote_reclaim(successor, root, old_sst);
     }
 
     #[test]
     fn should_keep_shared_sst_pinned_across_snapshot_generations_until_final_release() {
-        // Arrange: predecessor epoch publishes an SST that the successor may sweep.
+        // Arrange: both generations require a key that only the first SST supplies.
         let directory = tempfile::tempdir().expect("database directory");
         let root = directory.path();
-        let options = OpenOptions::cloud_simulated(root, "bucket", "snapshot-sweep")
+        let options = OpenOptions::cloud_simulated(root, "bucket", "snapshot-retirement")
             .background_compaction(false)
             .build()
             .expect("options");
-        let old_sst = seed_predecessor_sst(&options, root);
+        let mut predecessor = Engine::open(options.clone()).expect("open predecessor");
+        publish_version(&predecessor, b"before", true);
+        let inputs = selected_sst_names(&predecessor);
+        assert_eq!(inputs.len(), 1);
+        let old_sst = inputs.first().unwrap();
+        let path = root.join("cloud_store/sst").join(old_sst);
+        let original = std::fs::read(&path).expect("predecessor SST");
+        predecessor.shutdown(Duration::from_secs(30)).unwrap();
+        drop(predecessor);
+        let mut successor = Engine::open(options.clone()).expect("open successor");
+        let first = snapshot(&successor);
+        assert_visible(&first, b"before");
+        publish_version(&successor, b"after", false);
+        let second = snapshot(&successor);
+        assert_visible(&second, b"after");
+        let shared = selected_sst_names(&successor);
+        assert!(shared.contains(old_sst));
+        assert_eq!(shared.len(), 2);
 
-        // Act: successor compacts while both snapshot generations are pinned.
-        let (mut successor, snapshot, later_snapshot, (prior_lists, prior_deletes, prior_retained)) =
-            publish_compacted_successor(&options, &old_sst, root);
-        let current_lists = wait_for_sweep(&successor, prior_lists);
+        // Act: retire both input tables from the current selection.
+        successor.compact_all().expect("compact successor SSTs");
 
-        // Assert: the idle sweep retains both the SST and each public read.
-        assert_pinned_snapshots_survive_sweep(
-            &successor,
-            root,
-            &old_sst,
-            (prior_lists, prior_deletes, prior_retained),
-            current_lists,
-            &snapshot,
-            &later_snapshot,
-        );
-
-        // Release generations in order; reclaim only after the last pin drops.
-        release_snapshot_generations_and_reclaim(
-            &successor,
-            root,
-            &old_sst,
-            current_lists,
-            snapshot,
-            later_snapshot,
-        );
-        successor
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown successor");
+        // Assert: both snapshots still need the predecessor after publication.
+        let live = selected_sst_names(&successor);
+        assert!(!live.is_empty());
+        assert!(live.is_disjoint(&shared));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_visible(&first, b"before");
+        assert_visible(&second, b"after");
+        drop(first);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_visible(&second, b"after");
+        drop(second);
+        successor.shutdown(Duration::from_secs(30)).unwrap();
         drop(successor);
 
-        // Reopen from the selected cloud metadata after both collectors have
-        // run; the reclaimed predecessor must not be needed for current data.
-        assert_cold_reopen_after_reclaim(options, root, &old_sst);
+        // FORMAT 11 defers physical collection and recovers only live tables.
+        reset_dir(&root.join("cache"));
+        let mut reopened = Engine::open(options).expect("cold reopen after release");
+        assert_eq!(selected_sst_names(&reopened), live);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_visible(&snapshot(&reopened), b"after");
+        reopened.shutdown(Duration::from_secs(30)).unwrap();
     }
 }
 
-mod cloud_wal_salvage_prefix {
-    //! Cloud WAL salvage recovers a consistent prefix of history.
-
-    use cntryl_midge::{
-        Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-    };
-    use std::path::{Path, PathBuf};
+mod cloud_wal_strict_refusal {
+    //! Strict writable startup refuses a damaged published cloud WAL chain.
+    use crate::cloud_wal_fixture::put_default;
+    use cntryl_midge::__internal::simulation::StoreImage;
+    use cntryl_midge::__internal::simulation::{Schedule, SimulatedClock, SimulatedObjectStore};
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use std::path::Path;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    fn options(path: &Path, policy: RecoveryPolicy) -> OpenOptions {
-        OpenOptions::cloud_simulated(path, "bucket", "salvage-prefix")
+    fn options(path: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> OpenOptions {
+        OpenOptions::cloud_simulated(path, "bucket", "chain")
+            .object_store_for_testing(Arc::new(store.clone()))
+            .lease_clock_for_testing(Arc::new(clock.clone()))
             .background_compaction(false)
             .lease_ttl(Duration::from_secs(18))
             .lease_clock_skew_tolerance(Duration::from_millis(100))
-            .recovery_policy(policy)
             .build()
             .expect("options")
     }
 
-    /// The crash image still holds the live writer's lease until it expires.
-    fn open_after_lease_expiry(path: &Path, policy: RecoveryPolicy) -> Engine {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            match Engine::open(options(path, policy)) {
-                Err(MidgeError::LeaseHeld(_)) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                result => return result.expect("open after lease expiry"),
-            }
-        }
-    }
-
-    fn put(engine: &Engine, cf_id: u32, key: &[u8]) {
-        let mut tx = engine
-            .begin_tx(cf_id, TransactionMode::ReadWrite)
-            .expect("transaction");
-        tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
-        tx.commit(WriteOptions::cloud_strict())
-            .expect("cloud commit");
-    }
-
-    fn visible(engine: &Engine, keys: &[&[u8]]) -> Vec<bool> {
-        let cf = engine.get_column_family("data").expect("column family");
-        let tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("read transaction");
-        keys.iter()
-            .map(|key| tx.get(key).expect("read").is_some())
-            .collect()
-    }
-
-    fn files(root: &Path) -> Vec<PathBuf> {
-        let entries = match std::fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(error) => panic!("list cloud fixture files {}: {error}", root.display()),
-        };
-        let mut out = Vec::new();
-        for entry in entries {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                out.extend(files(&path));
-            } else {
-                out.push(path);
-            }
-        }
-        out.sort();
-        out
-    }
-
-    /// Copy a live engine's files as a crash would leave them.
-    ///
-    /// The engine writes a manifest object and then moves the pointer to it.
-    /// A copy that overlaps this can hold the new pointer without its object,
-    /// which no crash leaves behind, so such a copy is taken again.
-    fn crash_image(source: &Path, destination: &Path) {
-        let committed = || {
-            std::fs::read(source.join("cloud_store/metadata/committed-pointer.v1"))
-                .expect("committed pointer")
-        };
-        let give_up = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            assert!(
-                std::time::Instant::now() < give_up,
-                "manifest publications never paused for a copy"
-            );
-            let before = committed();
-            copy_dir(source, destination);
-            if committed() == before {
-                return;
-            }
-            std::fs::remove_dir_all(destination).expect("drop the torn image");
-        }
-    }
-
-    fn copy_dir(source: &Path, destination: &Path) {
-        for path in files(source) {
-            // A lease renewal in flight leaves this lock behind, which a real
-            // restart must clear by hand; it is not what this image tests.
-            if path
-                .file_name()
-                .is_some_and(|name| name == ".midge_leader.lock")
-            {
-                continue;
-            }
-            let target = destination.join(path.strip_prefix(source).expect("prefix"));
-            std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
-            // The live engine may remove a file mid-copy; the image then
-            // matches a crash taken just after that removal.
-            match std::fs::copy(&path, &target) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                result => {
-                    result.expect("copy");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn should_recover_consistent_prefix_when_cloud_salvage_finds_lost_segment() {
-        // Arrange: a crash image with three published WAL segments, the
-        // middle one corrupted and no local copy left to fill the hole.
-        let live = tempfile::tempdir().expect("live directory");
-        let image = tempfile::tempdir().expect("crash image");
-        let mut engine = Engine::open(options(live.path(), RecoveryPolicy::Strict)).expect("open");
-        let cf = engine.create_column_family("data").expect("column family");
+    fn crashed_store(clock: &SimulatedClock) -> SimulatedObjectStore {
+        let live = tempfile::tempdir().expect("live cache");
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
+        let process = store.process();
+        let mut engine = Engine::open(options(live.path(), &process, clock)).expect("open");
         for key in [b"x", b"y", b"z"] {
-            put(&engine, cf.id(), key);
+            put_default(&engine, key, b"value", WriteOptions::cloud_strict());
         }
-        crash_image(live.path(), image.path());
-        engine.shutdown(Duration::from_secs(30)).expect("shutdown");
-        let segments: Vec<_> = files(&image.path().join("cloud_store/wal/epochs"))
-            .into_iter()
-            .filter(|path| path.extension().is_some_and(|extension| extension == "wal"))
-            .collect();
-        assert!(segments.len() >= 3, "each strict commit seals a segment");
-        let mut bytes = std::fs::read(&segments[1]).expect("read segment");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 1;
-        std::fs::write(&segments[1], bytes).expect("corrupt segment");
-        for path in files(&image.path().join("wal")) {
-            std::fs::remove_file(path).expect("drop local WAL copy");
-        }
+        process.process_crash();
+        let _ = engine.shutdown(Duration::from_millis(200));
+        drop(engine);
+        clock.advance(Duration::from_mins(1));
+        store
+    }
 
-        // Act
-        let mut salvaged = open_after_lease_expiry(image.path(), RecoveryPolicy::Salvage);
-        let after_salvage = visible(&salvaged, &[b"x", b"y", b"z"]);
-        let cf = salvaged.get_column_family("data").expect("column family");
-        put(&salvaged, cf.id(), b"w");
-        salvaged
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown");
-        let mut reopened =
-            Engine::open(options(image.path(), RecoveryPolicy::Strict)).expect("strict reopen");
-        let after_reopen = visible(&reopened, &[b"x", b"y", b"z", b"w"]);
-        reopened
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown");
-
-        // Assert
+    fn intact_chain(clock: &SimulatedClock) -> (StoreImage, String) {
+        let store = crashed_store(clock);
+        let image = store.image();
+        let segments = image
+            .objects
+            .keys()
+            .filter(|key| key.starts_with("wal/"))
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(
-            after_salvage,
-            [true, false, false],
-            "no writes past the hole"
+            segments.len(),
+            3,
+            "each strict commit seals one WAL segment"
         );
-        assert_eq!(after_reopen, [true, false, false, true]);
-        // Segment 1 was replayed and flushed, so normal pruning may remove it.
-        let kept: Vec<bool> = segments.iter().map(|path| path.exists()).collect();
-        assert!(
-            kept[1..].iter().all(|kept| *kept),
-            "salvage keeps unreplayed WAL objects: {kept:?}"
+
+        // A fresh cache can recover the intact image before losing the middle link.
+        let intact = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+        let good_cache = tempfile::tempdir().expect("control cache");
+        let mut recovered =
+            Engine::open(options(good_cache.path(), &intact, clock)).expect("intact chain");
+        let tx = recovered
+            .begin_tx(0, TransactionMode::ReadOnly)
+            .expect("read");
+        for key in [b"x", b"y", b"z"] {
+            assert_eq!(tx.get(key).unwrap().as_deref(), Some(b"value".as_slice()));
+        }
+        drop(tx);
+        recovered
+            .shutdown(Duration::from_secs(10))
+            .expect("release");
+        (image, segments[1].clone())
+    }
+
+    fn assert_chain_refused(image: &StoreImage, clock: &SimulatedClock) {
+        let cache = tempfile::tempdir().expect("private cache");
+        let broken = SimulatedObjectStore::from_image(Schedule::Eager, image);
+        let opened = Engine::open(options(cache.path(), &broken, clock));
+        let Err(error) = opened else {
+            panic!("admitted incomplete cloud WAL");
+        };
+        assert!(matches!(error, MidgeError::Corruption(_)), "{error:?}");
+        assert_eq!(
+            broken.image().objects,
+            image.objects,
+            "refusal changed shared data"
         );
     }
 
     #[test]
-    fn should_not_reuse_set_aside_sequences_when_salvage_open_crashes_before_flush() {
-        // Arrange: the same lost-middle-segment crash image as above.
-        let live = tempfile::tempdir().expect("live directory");
-        let image = tempfile::tempdir().expect("crash image");
-        let second_image = tempfile::tempdir().expect("salvage crash image");
-        let mut engine = Engine::open(options(live.path(), RecoveryPolicy::Strict)).expect("open");
-        let cf = engine.create_column_family("data").expect("column family");
-        for key in [b"x", b"y", b"z"] {
-            put(&engine, cf.id(), key);
-        }
-        let set_aside_max = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics")
-            .current_sequence;
-        crash_image(live.path(), image.path());
-        engine.shutdown(Duration::from_secs(30)).expect("shutdown");
-        let segments: Vec<_> = files(&image.path().join("cloud_store/wal/epochs"))
-            .into_iter()
-            .filter(|path| path.extension().is_some_and(|extension| extension == "wal"))
-            .collect();
-        assert!(segments.len() >= 3, "each strict commit seals a segment");
-        let mut bytes = std::fs::read(&segments[1]).expect("read segment");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 1;
-        std::fs::write(&segments[1], bytes).expect("corrupt segment");
-        for path in files(&image.path().join("wal")) {
-            std::fs::remove_file(path).expect("drop local WAL copy");
-        }
-        // The salvage open sets segments 2 and 3 aside, then crashes before
-        // anything it accepts is flushed.
-        let mut salvaged = open_after_lease_expiry(image.path(), RecoveryPolicy::Salvage);
-        crash_image(image.path(), second_image.path());
-        salvaged
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown");
+    fn should_refuse_a_lost_cloud_segment_during_writable_startup() {
+        // Arrange
+        let clock = SimulatedClock::new();
+        let (mut image, middle) = intact_chain(&clock);
 
         // Act
-        let mut reopened = open_after_lease_expiry(second_image.path(), RecoveryPolicy::Salvage);
-        let cf = reopened.get_column_family("data").expect("column family");
-        put(&reopened, cf.id(), b"w");
-        let new_sequence = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics")
-            .current_sequence;
-        reopened
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown");
+        image
+            .objects
+            .remove(&middle)
+            .expect("remove the middle segment");
 
         // Assert
-        assert!(
-            new_sequence > set_aside_max,
-            "new write took sequence {new_sequence}, reusing set-aside WAL up to {set_aside_max}"
-        );
+        assert_chain_refused(&image, &clock);
+    }
+
+    #[test]
+    fn should_refuse_a_corrupt_cloud_segment_during_writable_startup() {
+        // Arrange
+        let clock = SimulatedClock::new();
+        let (mut image, middle) = intact_chain(&clock);
+
+        // Act
+        let segment = image.objects.get_mut(&middle).expect("middle segment");
+        *segment.last_mut().expect("nonempty sealed segment") ^= 1;
+
+        // Assert
+        assert_chain_refused(&image, &clock);
     }
 }

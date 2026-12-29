@@ -1,11 +1,12 @@
 //! Local family changes use the same selector and lease as sequenced WAL
 //! groups. All fallible view construction precedes the runtime family switch.
-use super::{apply_family_visibility, Arc, ManifestEdit, MidgeError, MidgeResult, RuntimeState};
+use super::{apply_family_visibility, ManifestEdit, MidgeError, MidgeResult, RuntimeState};
 use cntryl_midge_core::common::{OperationDeadline, Severity};
 use cntryl_midge_durability::selection::{
     local::{CatalogEdit, CatalogOutcome},
     Identity,
 };
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;

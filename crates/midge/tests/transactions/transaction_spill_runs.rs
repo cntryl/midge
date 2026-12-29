@@ -5,7 +5,6 @@ use crate::spill_fixture::{
     spill_shutdown_timeout,
 };
 use bytes::Bytes;
-use cntryl_midge::__internal::wal::WalOpKind;
 use cntryl_midge::{
     Engine, MemoryBudget, MidgeError, OpenOptions, Query, TransactionMode, WriteOptions,
 };
@@ -490,7 +489,6 @@ fn should_frame_large_transaction_with_one_commit_marker() {
         .shutdown(spill_shutdown_timeout())
         .expect("shutdown committed engine");
     let frames = read_wal_frames(&crate::common::open_wal_segment(temp.path()));
-    let records = frames.iter().map(|(record, _)| record).collect::<Vec<_>>();
 
     let mut reopened = open_local(temp.path(), 8 * 1024);
     assert_spill_members(&reopened, "chunked", 12, Some(&[b'x'; 8 * 1024]));
@@ -499,32 +497,17 @@ fn should_frame_large_transaction_with_one_commit_marker() {
         .expect("shutdown reopened engine");
 
     // Assert
-    assert_eq!(
-        records.first().map(|record| record.op),
-        Some(WalOpKind::TxnBegin)
-    );
-    assert_eq!(
-        records.last().map(|record| record.op),
-        Some(WalOpKind::TxnCommit)
-    );
     assert!(
-        records.len() >= 4,
-        "large transaction must use more than one bounded chunk: {records:?}"
+        frames.sizes.len() >= 2,
+        "expected bounded chunks: {frames:?}"
     );
-    assert!(records
-        .iter()
-        .all(|record| record.op != WalOpKind::TxnBatch));
-    assert_eq!(
-        records
-            .iter()
-            .filter(|record| record.op == WalOpKind::TxnCommit)
-            .count(),
-        1
-    );
+    assert_eq!(frames.members, 12);
+    assert!(frames.committed, "missing final transaction digest");
     assert!(
         frames
+            .sizes
             .iter()
-            .all(|(_, payload_len)| *payload_len < logical_value_bytes),
+            .all(|&length| length < logical_value_bytes),
         "no WAL frame may reconstruct the complete transaction"
     );
 }

@@ -66,14 +66,15 @@ mod proofs;
 mod publication;
 mod queues;
 mod reservations;
+pub use reservations::{FlushStaging, LocalStorageBudget};
 mod upload_body;
 mod upload_intake;
 mod uploads;
 
+#[cfg(any(test, feature = "internal-testing"))]
+pub use crate::cloud::WalUploadRetryPolicy;
 use proofs::PruneWorkerRegistry;
 pub use proofs::{GuardedObjectProof, RemoteObjectProof};
-#[cfg(any(test, feature = "internal-testing"))]
-pub use queues::WalUploadRetryPolicy;
 use queues::{BoundedEventQueue, UploadQueue};
 pub use queues::{HeldUploads, HybridQueueLimits};
 

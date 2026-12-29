@@ -49,12 +49,17 @@ impl<R: Read> Frames<'_, R> {
         Ok(())
     }
 
-    fn next(&mut self, limit: usize) -> MidgeResult<Bytes> {
+    fn next(&mut self, limit: usize, workspace: usize) -> MidgeResult<Bytes> {
         let mut header = [0; WAL_FRAME_HEADER_LEN];
         self.take(&mut header)?;
         let (length, crc) = decode_frame_header(&header)?;
         if length == 0 || length > limit || length as u64 > self.remaining {
             return Err(invalid("invalid WAL frame extent"));
+        }
+        if length > workspace {
+            return Err(MidgeError::ResourceLimit(
+                "selected WAL frame exceeds the recovery decoder limit".into(),
+            ));
         }
         let mut payload = vec![0; length];
         self.take(&mut payload)?;
@@ -65,14 +70,23 @@ impl<R: Read> Frames<'_, R> {
     fn transaction(
         &mut self,
         progress: &mut Progress,
+        max_frame_bytes: usize,
         mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<()> {
-        let first = self.next(WAL_MAX_RECORD_LEN)?;
-        let txn = Chunks::transaction(&first)?;
+        let mut frame = self.next(WAL_MAX_RECORD_LEN, max_frame_bytes)?;
+        let txn = Chunks::transaction(&frame)?;
         let mut chunks = Chunks::new(txn, progress.admit(txn)?);
-        chunks.decode(first, &mut visit)?;
-        while !chunks.complete() {
-            chunks.decode(self.next(WAL_MAX_RECORD_LEN)?, &mut visit)?;
+        loop {
+            chunks.decode(
+                frame,
+                max_frame_bytes,
+                || self.next(super::records::TRAILER, max_frame_bytes),
+                &mut visit,
+            )?;
+            if chunks.complete() {
+                break;
+            }
+            frame = self.next(WAL_MAX_RECORD_LEN, max_frame_bytes)?;
         }
         progress.commit(txn);
         Ok(())
@@ -90,11 +104,11 @@ fn open<'a, R: Read>(
         remaining: prefix.end,
         hash: Sha256::new(),
     };
-    Header::decode(&frames.next(HEADER)?)?.validate(root, prefix.segment, previous)?;
+    Header::decode(&frames.next(HEADER, HEADER)?)?.validate(root, prefix.segment, previous)?;
     Ok(frames)
 }
 
-pub(in crate::selection) fn scan<R: Read + Seek>(
+fn scan<R: Read + Seek>(
     source: &mut R,
     root: &Root,
     prefix: Prefix,
@@ -102,7 +116,7 @@ pub(in crate::selection) fn scan<R: Read + Seek>(
     visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     source.rewind().map_err(MidgeError::Io)?;
-    scan_stream(source, root, prefix, previous, visit)
+    scan_stream(source, root, prefix, previous, WAL_MAX_RECORD_LEN, visit)
 }
 
 pub(in crate::selection) fn scan_stream<R: Read>(
@@ -110,12 +124,13 @@ pub(in crate::selection) fn scan_stream<R: Read>(
     root: &Root,
     prefix: Prefix,
     previous: Option<Link>,
+    max_frame_bytes: usize,
     mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     let mut frames = open(source, root, prefix, previous)?;
     let mut progress = Progress::new(previous, root.sequence_limit);
     while frames.remaining > 0 {
-        frames.transaction(&mut progress, &mut visit)?;
+        frames.transaction(&mut progress, max_frame_bytes, &mut visit)?;
     }
     if frames.hash.finalize()[..] != prefix.digest {
         return Err(invalid("WAL selection digest mismatch"));
@@ -166,7 +181,7 @@ impl Root {
                 }
                 break (selected, None);
             }
-            match frames.transaction(&mut progress, |_, _| Ok(())) {
+            match frames.transaction(&mut progress, WAL_MAX_RECORD_LEN, |_, _| Ok(())) {
                 Ok(()) => {}
                 Err(error @ MidgeError::Corruption(_)) => {
                     break (

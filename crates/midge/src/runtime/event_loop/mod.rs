@@ -25,7 +25,6 @@ mod compaction;
 mod compaction_retry;
 mod control;
 mod coordination;
-mod ddl_recovery;
 mod dispatch;
 mod durability_sync;
 mod fencing;
@@ -200,7 +199,6 @@ struct AuthorityReadResources {
     read_resources: Option<Arc<ReadResources>>,
     fencing: fencing::RuntimeFence,
     compaction_fence: compaction::CompactionPublicationFence,
-    ddl_recovery: ddl_recovery::DdlRecovery,
 }
 
 struct ShutdownState {
@@ -248,6 +246,9 @@ impl EventLoop {
         wal_actor: &mut WalActor,
         config: &super::RuntimeConfig,
     ) {
+        if let Some(storage) = &config.local_storage {
+            wal_actor.set_local_budget(storage.clone());
+        }
         wal_actor.set_max_replayable_txn_bytes(config.max_replayable_txn_bytes);
         wal_actor.attach_counters(&state.diagnostics);
         if let Some(storage) = &config.hybrid_storage {
@@ -790,9 +791,7 @@ impl EventLoop {
         self.publication
             .metadata_publication_lock
             .configure_capture_memory(memory);
-        self.actors
-            .wal_actor
-            .set_storage_budget(Arc::clone(&storage));
+        self.actors.wal_actor.set_storage_budget(&storage);
         self.actors.cloud_coordinator.attach_hybrid_storage(storage);
     }
 
@@ -821,9 +820,8 @@ impl EventLoop {
         self.authority.fencing.check_lease()
     }
 
-    fn local_ddl_requires_restart(&self) -> bool {
+    fn ddl_requires_restart(&self) -> bool {
         self.authority.fencing.ddl_authority_ambiguous
-            && self.actors.cloud_coordinator.hybrid_storage.is_none()
     }
 
     fn validate_runtime_writer_lease_within(

@@ -48,6 +48,8 @@ pub struct PinnedTable {
     // Snapshot indexes charge their own pins. A compaction instead keeps
     // the charge on its handle until both streaming cursors are gone.
     _compaction: Option<Arc<ResourceReservation>>,
+    // An open table may outlive the read cut that pinned it.
+    _remote_read: Option<Arc<()>>,
 }
 
 impl ReadFile for PinnedTable {
@@ -243,6 +245,7 @@ impl VerifiedTable {
             file: Arc::from(file),
             id: self.id,
             _compaction: None,
+            _remote_read: None,
         })
     }
 

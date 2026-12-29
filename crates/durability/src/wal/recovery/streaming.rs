@@ -1467,7 +1467,7 @@ impl ReplayState<'_> {
     }
 }
 
-fn record_memtable_bytes(record: &WalRecord) -> usize {
+pub(crate) fn record_memtable_bytes(record: &WalRecord) -> usize {
     match record.op.role() {
         WalOpRole::RangeDelete => size_bound::range_bytes(
             record.key.len(),

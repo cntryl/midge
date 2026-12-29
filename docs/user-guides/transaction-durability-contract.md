@@ -14,7 +14,7 @@ This contract describes the current intended semantics for the supported local-f
 - single-process embedded deployment
 - local-disk storage mode
 - cloud-backed storage mode with explicit cloud durability options
-- `RecoveryPolicy::Strict`
+- strict writable startup
 
 ## Core Model
 
@@ -454,9 +454,9 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 - After `cloud_strict()`: in cloud-backed mode, local cache loss after cloud acknowledgment should not lose the committed write.
 - During flush or compaction: output files may exist, but manifest-visible state remains authoritative until publication completes.
 
-### `RecoveryPolicy::Strict`
+### Writable startup
 
-`Strict` is the supported production recovery policy for the local-first target.
+Writable startup uses strict recovery and exposes no salvage policy setter.
 
 - open fails on untrustworthy manifest, intent-log, or WAL state
 - open fails when a local database that was used before has lost its WAL; see
@@ -464,13 +464,9 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 - corruption and compatibility failures are treated as hard-stop conditions
 - operators are expected to inspect and repair or restore rather than continue on an uncertain prefix
 
-### `RecoveryPolicy::Salvage`
-
-`Salvage` is a degraded recovery path.
-
-- it may keep only a valid prefix
-- it is intended for investigation and operator-controlled recovery
-- it is not part of the default production contract unless promoted explicitly
+For investigation, the CLI provides explicit read-only salvage to a separate
+export. It never repairs or reopens the source as a writable database. See
+the [verification and salvage guide](verification.md#read-only-format-11-salvage).
 
 ## What Midge Does Not Promise
 

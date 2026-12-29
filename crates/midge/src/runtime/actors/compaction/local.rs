@@ -158,7 +158,6 @@ impl LocalPublication {
         if root.epoch != token.writer_epoch
             || inputs.is_empty()
             || inputs.len() != token.input_ssts.len()
-            || self.outputs.is_empty()
             || self.outputs.len() != token.output_ssts.len()
             || self.outputs.iter().any(|table| {
                 let id = table.id();

@@ -2,9 +2,10 @@
 //! databases without a WAL must open all the same.
 
 use cntryl_midge::{
-    Engine, EngineHealth, MidgeError, OpenOptions, RecoveryPolicy, StorageVerifier,
-    TransactionMode, WriteOptions,
+    Engine, EngineHealth, MidgeError, OpenOptions, StorageVerifier, TransactionMode, WriteOptions,
 };
+use cntryl_midge_core::io::RealFs;
+use cntryl_midge_durability::selection::local::{salvage_wal, segment_path, WalEvidence};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,14 +13,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn open(path: &Path) -> cntryl_midge::MidgeResult<Engine> {
     Engine::open(OpenOptions::local(path).build()?)
-}
-
-fn salvage(path: &Path) -> cntryl_midge::MidgeResult<Engine> {
-    Engine::open(
-        OpenOptions::local(path)
-            .recovery_policy(RecoveryPolicy::Salvage)
-            .build()?,
-    )
 }
 
 fn put(engine: &Engine, key: &str, value: &str, options: WriteOptions) {
@@ -62,9 +55,28 @@ fn closed_database() -> tempfile::TempDir {
     directory
 }
 
-/// Strict recovery and offline verification both refuse, and name what is
-/// missing and the way out; the refusal changes nothing the next open reads.
-fn assert_refused(path: &Path) {
+/// Find the segment selected for the unflushed record, even when a
+/// subsequent open has already started a fresh WAL.
+fn wal_only_segment(path: &Path) -> u64 {
+    let root = RealFs::open_existing(path).unwrap();
+    let mut segment = None;
+    salvage_wal(&root, |evidence| {
+        let WalEvidence::Record(row) = evidence else {
+            panic!("expected intact WAL evidence before damage");
+        };
+        if row.record.key.as_ref() == b"wal-only" {
+            segment = Some(row.selected.segment);
+        }
+        Ok(())
+    })
+    .unwrap();
+    segment.expect("the WAL must contain the acknowledged record")
+}
+
+/// Neither recovery nor verification may replace a missing selected WAL.
+fn assert_refused(path: &Path, missing: u64) {
+    let root = std::fs::read(path.join("ROOT")).unwrap();
+    let name = segment_path(missing).0;
     for _ in 0..2 {
         let verified = StorageVerifier::verify_path(path).map(|report| report.health);
         let opened = open(path).err();
@@ -72,17 +84,19 @@ fn assert_refused(path: &Path) {
             assert!(
                 matches!(
                     &error,
-                    Some(MidgeError::RecoveryFailed(message))
-                        if message.contains("WAL") && message.contains("RecoveryPolicy::Salvage")
+                    Some(MidgeError::Corruption(message))
+                        if message.contains(&name)
                 ),
                 "the loss was accepted silently: {error:?}"
             );
         }
+        assert_eq!(std::fs::read(path.join("ROOT")).unwrap(), root);
+        assert!(!path.join(&name).exists());
     }
 }
 
 #[test]
-fn should_refuse_strict_open_when_the_wal_directory_with_acknowledged_writes_is_gone() {
+fn should_refuse_strict_open_when_a_sealed_wal_with_acknowledged_writes_is_gone() {
     // Arrange
     let directory = closed_database();
     let control = open(directory.path()).expect("control open");
@@ -91,13 +105,13 @@ fn should_refuse_strict_open_when_the_wal_directory_with_acknowledged_writes_is_
         "the row survives while the WAL is there"
     );
     close(control);
+    let segment = wal_only_segment(directory.path());
 
     // Act
-    std::fs::remove_dir_all(directory.path().join("wal")).expect("lose the WAL directory");
+    std::fs::remove_file(directory.path().join(segment_path(segment).0)).unwrap();
 
     // Assert
-    assert_refused(directory.path());
-    assert!(!directory.path().join("wal").exists());
+    assert_refused(directory.path(), segment);
 }
 
 #[test]
@@ -107,57 +121,28 @@ fn should_refuse_strict_open_when_the_lost_wal_held_every_row() {
     let engine = open(directory.path()).expect("open");
     put(&engine, "wal-only", "value", WriteOptions::sync());
     close(engine);
+    let segment = wal_only_segment(directory.path());
 
     // Act
-    std::fs::remove_dir_all(directory.path().join("wal")).expect("lose the WAL directory");
+    std::fs::remove_file(directory.path().join(segment_path(segment).0)).unwrap();
 
     // Assert
-    assert_refused(directory.path());
+    assert_refused(directory.path(), segment);
 }
 
 #[test]
-fn should_refuse_strict_open_when_the_wal_directory_lost_its_files() {
+fn should_refuse_strict_open_when_the_selected_active_wal_is_missing() {
     // Arrange
     let directory = closed_database();
-    let wal = directory.path().join("wal");
-
-    // Act: as an empty mount point in its place looks.
-    std::fs::remove_dir_all(&wal).expect("lose the WAL directory");
-    std::fs::create_dir(&wal).expect("empty directory");
-
-    // Assert
-    assert_refused(directory.path());
-}
-
-#[test]
-fn should_go_on_with_a_new_wal_when_salvage_opens_a_database_without_its_wal() {
-    // Arrange
-    let directory = closed_database();
-    std::fs::remove_dir_all(directory.path().join("wal")).expect("lose the WAL directory");
-    assert_refused(directory.path());
+    let root = RealFs::open_existing(directory.path()).unwrap();
+    let selected = salvage_wal(&root, |_| Ok(())).unwrap();
+    let active = selected.active.expect("selected WAL");
 
     // Act
-    let salvaged = salvage(directory.path()).expect("salvage");
-    let health = salvaged
-        .metrics()
-        .get_runtime_metrics()
-        .expect("metrics")
-        .health;
-    let kept = (get(&salvaged, "flushed"), get(&salvaged, "wal-only"));
-    put(&salvaged, "flushed", "overwritten", WriteOptions::sync());
-    put(&salvaged, "new", "value", WriteOptions::sync());
-    close(salvaged);
+    std::fs::remove_file(directory.path().join(segment_path(active.segment).0)).unwrap();
 
-    // Assert: the flushed row is kept, the loss is reported, and what was
-    // written since replays over the old rows under strict recovery.
-    assert_eq!(kept, (Some("value".into()), None));
-    assert_eq!(health, EngineHealth::SalvageMode);
-    let report = StorageVerifier::verify_path(directory.path()).expect("verify");
-    assert_eq!(report.health, EngineHealth::Healthy);
-    let strict = open(directory.path()).expect("strict open after salvage");
-    assert_eq!(get(&strict, "flushed").as_deref(), Some("overwritten"));
-    assert_eq!(get(&strict, "new").as_deref(), Some("value"));
-    close(strict);
+    // Assert
+    assert_refused(directory.path(), active.segment);
 }
 
 #[test]
@@ -181,63 +166,64 @@ fn should_open_strictly_when_every_write_skipped_the_wal() {
 }
 
 #[test]
-fn should_open_in_memory_under_every_policy() {
-    for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
+fn should_open_in_memory_under_strict_recovery() {
+    // Arrange
+    let options = OpenOptions::in_memory().build();
+
+    // Act
+    let engine = Engine::open(options.expect("options")).expect("open in memory");
+    put(&engine, "key", "value", WriteOptions::buffered());
+
+    // Assert: memory has no WAL to lose.
+    assert_eq!(get(&engine, "key").as_deref(), Some("value"));
+    assert_eq!(
+        engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("metrics")
+            .health,
+        EngineHealth::Healthy
+    );
+    close(engine);
+}
+
+#[test]
+fn should_refuse_format_nine_before_recovery_even_when_wal_is_present_or_missing() {
+    for remove_wal in [false, true] {
         // Arrange
-        let options = OpenOptions::in_memory().recovery_policy(policy).build();
+        let database = closed_database();
+        if remove_wal {
+            let segment = wal_only_segment(database.path());
+            std::fs::remove_file(database.path().join(segment_path(segment).0)).unwrap();
+        }
+        std::fs::write(database.path().join("FORMAT"), b"midge-format-version=9\n")
+            .expect("mark the populated database as FORMAT 9");
 
         // Act
-        let engine = Engine::open(options.expect("options")).expect("open in memory");
-        put(&engine, "key", "value", WriteOptions::buffered());
+        let verification = StorageVerifier::verify_path(database.path());
+        let opening = open(database.path());
 
-        // Assert: memory has no WAL to lose.
-        assert_eq!(get(&engine, "key").as_deref(), Some("value"));
+        // Assert
+        for error in [verification.err(), opening.err()] {
+            assert!(
+                matches!(error, Some(MidgeError::CompatibilityError(_))),
+                "FORMAT 9 must be refused before WAL recovery; remove_wal={remove_wal}: {error:?}"
+            );
+        }
         assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("metrics")
-                .health,
-            EngineHealth::Healthy
+            std::fs::read(database.path().join("FORMAT")).expect("read retained marker"),
+            b"midge-format-version=9\n"
         );
-        close(engine);
     }
 }
 
 #[test]
-fn should_tell_a_lost_wal_apart_when_format_nine_is_upgraded() {
-    // Arrange: one FORMAT 9 database is whole, the other has lost its WAL.
-    let whole = closed_database();
-    let lost = closed_database();
-    std::fs::remove_dir_all(lost.path().join("wal")).expect("lose the WAL directory");
-    let before = open(whole.path()).expect("strict open before the upgrade");
-    assert_eq!(get(&before, "wal-only").as_deref(), Some("value"));
-    close(before);
-
-    // Act
-    let upgraded = [whole.path(), lost.path()].map(|path| {
-        let options = OpenOptions::local(path).build().expect("options");
-        Engine::upgrade_format_9(&options, TIMEOUT)
-    });
-
-    // Assert
-    assert!(upgraded[0].is_ok(), "{upgraded:?}");
-    let after = open(whole.path()).expect("strict open after the upgrade");
-    assert_eq!(get(&after, "wal-only").as_deref(), Some("value"));
-    close(after);
-    assert_refused(lost.path());
-    close(salvage(lost.path()).expect("salvage"));
-    close(open(lost.path()).expect("strict open after salvage"));
-}
-
-#[test]
 fn should_open_strictly_when_a_cloud_cache_has_no_wal() {
-    // Arrange: a simulated cloud keeps its objects below the cache. Its
-    // catalog names the WAL, so the cache may lose all of its own.
+    // Arrange: the simulator keeps the authoritative objects alongside
+    // the private cache. Losing the entire cache is recoverable.
     let directory = tempfile::tempdir().expect("directory");
     let cloud = || {
         OpenOptions::cloud_simulated(directory.path(), "bucket", "missing-wal")
-            .recovery_policy(RecoveryPolicy::Strict)
             .build()
             .expect("cloud options")
     };
@@ -247,18 +233,12 @@ fn should_open_strictly_when_a_cloud_cache_has_no_wal() {
     put(&engine, "wal-only", "value", WriteOptions::cloud_strict());
     close(engine);
 
-    for keep in [&["cloud_store", "FORMAT"][..], &["cloud_store"]] {
-        // Act: lose the cache's WAL and metadata, then the marker as well.
-        for entry in std::fs::read_dir(directory.path()).expect("list the cache") {
-            let entry = entry.expect("cache entry");
-            if keep.iter().any(|kept| entry.file_name() == *kept) {
-                continue;
-            }
-            if entry.file_type().expect("file type").is_dir() {
-                std::fs::remove_dir_all(entry.path()).expect("remove directory");
-            } else {
-                std::fs::remove_file(entry.path()).expect("remove file");
-            }
+    let cache = directory.path().join("cache");
+    for recreate in [false, true] {
+        // Act
+        std::fs::remove_dir_all(&cache).expect("remove private cache");
+        if recreate {
+            std::fs::create_dir(&cache).expect("empty replacement cache");
         }
         let reopened = Engine::open(cloud()).expect("strict open with a cold cache");
 
@@ -272,16 +252,25 @@ fn should_open_strictly_when_a_cloud_cache_has_no_wal() {
 /// A first open that was interrupted leaves a database without a WAL too.
 #[cfg(feature = "internal-testing")]
 mod interrupted_first_open {
-    use super::{Engine, OpenOptions};
+    use super::{close, Duration, Engine, MidgeError, OpenOptions, TIMEOUT};
     use cntryl_midge::__internal::simulation::{
-        CrashDevice, Fault, FaultEffect, FaultError, FaultOp,
+        CrashDevice, Fault, FaultEffect, FaultError, FaultOp, SimulatedClock,
     };
     use std::path::Path;
     use std::sync::Arc;
 
-    fn open_on(named: &Path, device: &CrashDevice) -> cntryl_midge::MidgeResult<Engine> {
+    fn open_on(
+        named: &Path,
+        device: &CrashDevice,
+        elapsed: Duration,
+    ) -> cntryl_midge::MidgeResult<Engine> {
+        let clock = SimulatedClock::new();
+        clock.advance(elapsed);
         Engine::open(
             OpenOptions::local(named)
+                .lease_ttl(TIMEOUT)
+                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_for_testing(Arc::new(clock))
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .build()?,
         )
@@ -299,7 +288,7 @@ mod interrupted_first_open {
             effect: FaultEffect::Before,
             error: FaultError::Io,
         });
-        let opened = open_on(named.path(), &device);
+        let opened = open_on(named.path(), &device, Duration::ZERO);
         if !device.fired(fault) {
             return None;
         }
@@ -309,10 +298,13 @@ mod interrupted_first_open {
     }
 
     #[test]
-    fn should_open_strictly_when_the_first_open_stopped_at_any_storage_effect() {
-        let mut refused = Vec::new();
+    fn should_refuse_incomplete_selections_when_the_first_open_was_interrupted() {
+        let mut saw_empty = false;
+        let mut saw_complete = false;
+        let mut saw_partial_marker = false;
         let mut images = 0;
         for op in [
+            FaultOp::Open,
             FaultOp::CreateDirAll,
             FaultOp::Write,
             FaultOp::Sync,
@@ -334,26 +326,42 @@ mod interrupted_first_open {
                         Some(seed) => device.power_loss(seed),
                         None => device.process_crash(),
                     }
-                    let files: Vec<_> = device.files().into_keys().collect();
-                    // Before the marker this is no database yet, only a lease.
-                    if !files.iter().any(|file| file == "FORMAT") {
-                        continue;
-                    }
+                    let files = device.files();
                     images += 1;
-
-                    // Act
                     let named = tempfile::tempdir().expect("named directory");
-                    if let Err(error) = open_on(named.path(), &device) {
-                        refused.push(format!(
-                            "{op:?} {nth}, power loss {power_loss:?}, {files:?}: {error}"
-                        ));
+
+                    // Act: wait out any lease left by the crashed creator.
+                    let opened = open_on(named.path(), &device, TIMEOUT * 2);
+
+                    // Assert: only publication of a complete ROOT permits
+                    // takeover. A marker alone cannot authorize a new cut.
+                    let context = format!(
+                        "{op:?} {nth}, power loss {power_loss:?}, files {:?}",
+                        files.keys()
+                    );
+                    if files.is_empty() || files.contains_key("ROOT") {
+                        saw_empty |= files.is_empty();
+                        saw_complete |= files.contains_key("ROOT");
+                        let engine = opened.unwrap_or_else(|error| panic!("{context}: {error}"));
+                        close(engine);
+                    } else {
+                        saw_partial_marker |= files.contains_key("FORMAT");
+                        assert!(
+                            matches!(
+                                opened,
+                                Err(MidgeError::Corruption(_) | MidgeError::CompatibilityError(_))
+                            ),
+                            "{context}: {:?}",
+                            opened.err()
+                        );
+                        assert_eq!(device.files(), files, "{context}");
                     }
                 }
             }
         }
 
         // Assert
-        assert_eq!(refused, Vec::<String>::new());
-        assert!(images > 20, "only {images} images were opened");
+        assert!(saw_empty && saw_complete && saw_partial_marker);
+        assert!(images > 20, "only {images} crash images were checked");
     }
 }

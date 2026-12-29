@@ -1,8 +1,8 @@
 //! Online and offline storage verification, including persisted intent validation.
 
 use cntryl_midge::{Engine, MidgeError, OpenOptions};
-use serde_json::json;
-use std::path::Path;
+#[path = "../common/selected_history.rs"]
+mod fixture;
 use std::time::Duration;
 
 #[test]
@@ -28,152 +28,66 @@ fn should_reject_storage_verification_in_memory_mode() {
     }
 }
 
-fn write_empty_storage_fixture(db_path: &Path) {
-    std::fs::write(db_path.join("FORMAT"), "midge-format-version=9\n")
-        .expect("write format marker");
-    std::fs::write(
-        db_path.join("manifest.json"),
-        crate::common::metadata_fixtures::manifest(&json!({
-            "flushed_through": [{"cf_id": 0, "through_sequence": 0}],
-            "files": [],
-            "column_families": [],
-            "next_sst_seqs": {},
-            "edit_checkpoint_id": 0
-        })),
-    )
-    .expect("write empty manifest");
-}
-
 #[test]
 fn should_not_create_storage_directories_when_offline_verification_runs() {
     // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp directory");
-    write_empty_storage_fixture(temp_dir.path());
-    let wal_dir = temp_dir.path().join("wal");
-    let sst_dir = temp_dir.path().join("sst");
-    // Without `wal/` the database has lost its WAL and does not verify.
-    std::fs::create_dir(&wal_dir).expect("create empty WAL directory");
-    assert!(!sst_dir.exists());
+    let dir = tempfile::tempdir().unwrap();
+    Engine::open(OpenOptions::local(dir.path()).build().unwrap()).unwrap()
+        .shutdown(Duration::from_secs(5)).unwrap();
+    let contents = || std::fs::read_dir(dir.path()).unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        }).collect::<std::collections::BTreeMap<_, _>>();
+    let before = contents();
 
     // Act
-    cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-        .expect("verify empty storage fixture");
+    let report = cntryl_midge::StorageVerifier::verify_path(dir.path()).unwrap();
 
     // Assert
-    assert_eq!(
-        std::fs::read_dir(&wal_dir)
-            .expect("list WAL directory")
-            .count(),
-        0,
-        "offline verification must not create WAL files"
-    );
-    assert!(
-        !sst_dir.exists(),
-        "offline verification must not create sst/"
-    );
+    assert!(report.authoritative);
+    assert_eq!(before, contents());
+    assert!(!dir.path().join("sst").exists());
+    assert!(!dir.path().join("wal").exists());
 }
 
 #[test]
-fn should_reject_parent_sst_name_when_intent_log_is_loaded() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp directory");
-    write_empty_storage_fixture(temp_dir.path());
-    std::fs::write(
-        temp_dir.path().join("intent_log.json"),
-        crate::common::metadata_fixtures::intents(&json!([
-            {
-                "SstAdded": {
-                    "file_meta": {
-                        "name": "../escape.sst",
-                        "level": 0,
-                        "size_bytes": 0,
-                        "cf_id": 0,
-                        "sst_seq": 1,
-                        "sublevel": 0
-                    }
-                }
-            }
-        ])),
-    )
-    .expect("write unsafe intent");
+fn should_refuse_legacy_intent_paths_before_verification_can_follow_them() {
+    for name in ["../escape.sst", "/tmp/escape.sst"] {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent_log.json");
+        let intents = crate::common::metadata_fixtures::intents(&serde_json::json!([
+            {"CompactionApplied": {"removed": [name], "added": []}}
+        ]));
+        std::fs::write(dir.path().join("FORMAT"), "midge-format-version=9\n").unwrap();
+        std::fs::write(&path, &intents).unwrap();
 
-    // Act
-    let error = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-        .expect_err("unsafe persisted SST name must fail verification");
+        // Act
+        let result = cntryl_midge::StorageVerifier::verify_path(dir.path());
 
-    // Assert
-    assert!(
-        error.to_string().contains("SST name"),
-        "expected persisted-name error, got: {error}"
-    );
-}
-
-#[test]
-fn should_reject_absolute_sst_name_when_intent_log_is_loaded() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp directory");
-    write_empty_storage_fixture(temp_dir.path());
-    std::fs::write(
-        temp_dir.path().join("intent_log.json"),
-        crate::common::metadata_fixtures::intents(&json!([
-            {
-                "CompactionApplied": {
-                    "removed": ["/tmp/escape.sst"],
-                    "added": []
-                }
-            }
-        ])),
-    )
-    .expect("write unsafe intent");
-
-    // Act
-    let error = cntryl_midge::StorageVerifier::verify_path(temp_dir.path())
-        .expect_err("absolute persisted SST name must fail verification");
-
-    // Assert
-    assert!(
-        error.to_string().contains("SST name"),
-        "expected persisted-name error, got: {error}"
-    );
+        // Assert
+        assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+        assert_eq!(std::fs::read(path).unwrap(), intents);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 #[test]
 fn should_report_local_storage_as_authoritative_when_recovery_intents_remain() {
     // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp directory");
-    // Metadata without a WAL does not verify; a first open creates one.
-    Engine::open(
-        OpenOptions::local(temp_dir.path())
-            .build()
-            .expect("build local options"),
-    )
-    .expect("open new database")
-    .shutdown(Duration::from_secs(5))
-    .expect("close new database");
-    write_empty_storage_fixture(temp_dir.path());
-    std::fs::write(
-        temp_dir.path().join("intent_log.json"),
-        crate::common::metadata_fixtures::intents(&json!([
-            {
-                "WalSynced": {
-                    "segment_id": 7,
-                    "seqno": 11
-                }
-            }
-        ])),
-    )
-    .expect("write recovery intent");
+    let dir = tempfile::tempdir().unwrap();
+    let (root, staged) = fixture::selected_history(dir.path(), false);
+    let bytes = std::fs::read(dir.path().join(&staged)).unwrap();
 
     // Act
-    let report =
-        cntryl_midge::StorageVerifier::verify_path(temp_dir.path()).expect("verify local storage");
+    let report = cntryl_midge::StorageVerifier::verify_path(dir.path()).unwrap();
 
     // Assert
-    assert!(
-        report.authoritative,
-        "pending recovery work affects health, not local storage authority"
-    );
+    assert!(report.authoritative);
     assert_eq!(report.intent_entries_loaded, 1);
+    assert_eq!(report.manifest_epoch, root.generation);
+    assert_eq!(std::fs::read(dir.path().join(staged)).unwrap(), bytes);
 }
 
 #[test]

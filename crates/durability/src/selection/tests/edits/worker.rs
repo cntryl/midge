@@ -217,7 +217,93 @@ fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
 }
 
 #[test]
+fn should_reclaim_only_exact_retired_wal_files_when_the_last_backup_cut_is_released() {
+    use cntryl_midge_core::io::{Fs, OpenMode, OpenOptions, ReadFs};
+
+    for replaced in [true, false] {
+        // Arrange
+        let device = CrashDevice::new();
+        let memory = ResourceBudget::new(2 * 1024 * 1024);
+        let (writer, handle) = journal(&device)
+            .into_writer_with_catalog(memory.clone())
+            .unwrap();
+        append_one(writer.as_ref(), 1);
+        writer.sync_with_timeout(TIMEOUT).unwrap();
+        let captured = handle.selected(TIMEOUT).unwrap();
+        let retired = captured.root().active.unwrap();
+        let path = local::segment_path(retired.segment);
+        writer
+            .rotate_selected(writer.selected_prefix().unwrap(), TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let wal = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+        let source = &wal.memtables[&0];
+        let selected = handle.selected(TIMEOUT).unwrap();
+        let factory =
+            TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
+        let table = factory.flush(source, wal.through, &memory).unwrap().id();
+        handle
+            .publish(
+                selected.root(),
+                [10; 16],
+                CatalogEdit::PrepareFlush {
+                    table,
+                    source: source.clone(),
+                    through: wal.through,
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        drop(selected);
+        let pending = handle.selected(TIMEOUT).unwrap();
+
+        // Act
+        handle
+            .publish(
+                pending.root(),
+                [11; 16],
+                CatalogEdit::CommitIntent([10; 16]),
+                TIMEOUT,
+            )
+            .unwrap();
+        drop(pending);
+        assert_eq!(
+            handle.selected(TIMEOUT).unwrap().root().retired,
+            retired.segment
+        );
+        let destination = CrashDevice::new();
+        let backup = captured.backup(&destination.fs(), [13; 16]).unwrap();
+        assert_eq!(backup.through, wal.through);
+        if replaced {
+            let fs = device.fs();
+            let mut file = fs
+                .open(
+                    &path,
+                    OpenOptions {
+                        mode: OpenMode::ReadWrite,
+                        create: false,
+                        create_new: false,
+                        truncate: false,
+                    },
+                )
+                .unwrap();
+            file.write_at(0, bytes::Bytes::from_static(b"foreign"))
+                .unwrap();
+            assert_eq!(fs.metadata(&path).unwrap().len, retired.end);
+        }
+        drop(captured);
+        drop(writer);
+
+        // Assert
+        assert_eq!(device.fs().exists(&path).unwrap(), replaced);
+        assert_eq!(recovered(&device).1, [] as [u64; 0]);
+    }
+}
+
+#[test]
 fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() {
+    use cntryl_midge_core::io::ReadFs;
+
     // Arrange
     let device = CrashDevice::new();
     let memory = ResourceBudget::new(2 * 1024 * 1024);
@@ -278,6 +364,9 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     let compacted = handle.selected(TIMEOUT).unwrap();
     assert_eq!(compacting.root().active, live.root().active);
     assert_eq!(compacted.root().active, live.root().active);
+    let retired_path = cntryl_midge_core::io::FsPath::new(table.name());
+    assert!(device.fs().exists(&retired_path).unwrap());
+    drop((selected, pending, live, compacting));
     assert_eq!(writer.selected_prefix(), Some(prefix));
     assert_eq!(recovered(&device).1, [] as [u64; 0]);
     writer.sync_with_timeout(TIMEOUT).unwrap();
@@ -289,6 +378,7 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     // Assert
     assert_eq!(writer.selected_prefix().unwrap().through, 6);
     assert_eq!(retired, CatalogOutcome::Retired(1));
+    assert!(!device.fs().exists(&retired_path).unwrap());
     drop(writer);
     device.power_loss_with(|_| 0);
     assert_eq!(local::read(&device.fs(), DATABASE).unwrap().retired, 1);
@@ -337,6 +427,93 @@ fn should_fence_both_handles_when_catalog_selection_fails() {
     drop(writer);
     device.power_loss_with(|_| 0);
     assert_eq!(&local::read(&device.fs(), DATABASE).unwrap(), before.root());
+}
+
+#[test]
+fn should_keep_inherited_inputs_when_a_predecessor_backup_outlives_its_writer() {
+    // Arrange
+    let device = CrashDevice::new();
+    let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(device.fs());
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let (journal, _) = local::open(fs.clone(), WRITER, &memory, TIMEOUT).unwrap();
+    let (writer, handle) = journal.into_writer_with_catalog(memory.clone()).unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let selected = handle.selected(TIMEOUT).unwrap();
+    let database = selected.root().database;
+    let wal = local::recover_memtables(&device.fs(), database, &memory).unwrap();
+    let source = &wal.memtables[&0];
+    let factory =
+        TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
+    let table = factory.flush(source, wal.through, &memory).unwrap().id();
+    let edit = CatalogEdit::PrepareFlush {
+        table,
+        source: source.clone(),
+        through: wal.through,
+    };
+    handle
+        .publish(selected.root(), [10; 16], edit, TIMEOUT)
+        .unwrap();
+    let pending = handle.selected(TIMEOUT).unwrap();
+    handle
+        .publish(
+            pending.root(),
+            [11; 16],
+            CatalogEdit::CommitIntent([10; 16]),
+            TIMEOUT,
+        )
+        .unwrap();
+    let old_cut = handle.selected(TIMEOUT).unwrap();
+    drop(writer);
+
+    // Act
+    let (next, _) = local::open(fs, [12; 16], &memory, TIMEOUT).unwrap();
+    let (_successor, handle) = next.into_writer_with_catalog(memory.clone()).unwrap();
+    let installed = handle.selected(TIMEOUT).unwrap();
+    let factory =
+        TableFactory::from_selection(&installed, 0, 4096, CompressionPolicy::None).unwrap();
+    let replacement = factory.flush(source, wal.through, &memory).unwrap().id();
+    let output = factory
+        .verify_output(&replacement.name(), memory.clone())
+        .unwrap();
+    let edit = CatalogEdit::PrepareCompaction {
+        inputs: vec![table.table],
+        level: 1,
+        outputs: vec![output],
+    };
+    handle
+        .publish(installed.root(), [13; 16], edit, TIMEOUT)
+        .unwrap();
+    let prepared = handle.selected(TIMEOUT).unwrap();
+    handle
+        .publish(
+            prepared.root(),
+            [14; 16],
+            CatalogEdit::CommitIntent([13; 16]),
+            TIMEOUT,
+        )
+        .unwrap();
+    drop((installed, prepared));
+    assert!(handle
+        .selected(TIMEOUT)
+        .unwrap()
+        .catalog()
+        .retired(table.table));
+
+    // Assert
+    let backup = CrashDevice::new();
+    old_cut.backup(&backup.fs(), [15; 16]).unwrap();
+    let restored = CrashDevice::new();
+    let root = local::restore(&backup.fs(), &restored.fs(), database, [16; 16]).unwrap();
+    let catalog = local::Catalog::read(&restored.fs(), &root).unwrap();
+    let (_, input) = catalog.tables().next().unwrap();
+    assert_eq!(input.id(), table);
+    let restored_fs = restored.fs();
+    let reader = input.open_local(&restored_fs, memory.into()).unwrap();
+    assert!(matches!(
+        reader.get(b"key", 3, 0).unwrap(),
+        KeyState::Value(_, 2, None, _)
+    ));
 }
 
 #[test]

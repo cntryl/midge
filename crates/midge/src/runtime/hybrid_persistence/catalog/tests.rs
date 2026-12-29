@@ -412,41 +412,37 @@ fn should_preserve_catalog_when_validity_expires_during_provider_read() {
     }
 }
 
-/// Plans strict recovery as cloud startup does, over a cache whose WAL
-/// ledger starts past every cataloged segment.
+/// This fixture retains one sealed member plus its new, empty successor.
 fn strict_recovery(
     root: &std::path::Path,
-    remote: &Arc<dyn cntryl_midge_storage::StorageBackend>,
     catalog: &WalPublicationCatalog,
-) -> crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery {
+) -> cntryl_midge_durability::wal::planner::RecoveryPlan {
+    use cntryl_midge_durability::wal::{format, planner, segment_file_name};
     let wal: Arc<dyn cntryl_midge_core::io::Fs> =
         Arc::new(cntryl_midge_core::io::RealFs::new(root.join("wal")).unwrap());
-    // A cache that joined the catalog: its first segment follows the head.
-    let history = match crate::runtime::wal_history::WalHistory::load(Arc::clone(&wal), 0).unwrap()
-    {
-        Some(history) => history,
-        None => crate::runtime::wal_history::WalHistory::genesis(
-            wal,
-            0,
-            catalog.head(),
-            catalog.next_segment_id(),
-        )
-        .unwrap(),
-    };
-    crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery::build(
-        &cntryl_midge_core::io::real::test_root(root),
-        Some(history.ledger()),
-        remote,
-        catalog,
+    let history = crate::runtime::wal_history::WalHistory::load(wal, 0)
+        .unwrap()
+        .unwrap();
+    let id = history.ledger().open_segment();
+    let bytes = std::fs::read(root.join("wal").join(segment_file_name(id))).unwrap();
+    assert_eq!(bytes.len(), format::HEADER_LEN);
+    let mut probes = planner::Probes::default();
+    probes.local.insert(
+        id,
+        planner::Probe::Open(planner::OpenProbe {
+            header: format::SegmentHeader::decode(&bytes).unwrap(),
+            len: bytes.len() as u64,
+            valid_bytes: bytes.len() as u64,
+            record_count: 0,
+            max_sequence: 0,
+            end: planner::OpenEnd::Whole,
+        }),
+    );
+    planner::plan(
         cntryl_midge_durability::RecoveryPolicy::Strict,
-        std::time::Duration::from_secs(5),
-        127,
-        cntryl_midge_durability::wal::recovery::streaming::StreamingReplayLimits {
-            max_frame_bytes: 128 * 1024,
-            max_pending_txn_bytes: 256 * 1024,
-            max_memtable_encoded_bytes: 256 * 1024,
-            target_memtable_encoded_bytes: 256 * 1024,
-        },
+        catalog,
+        Some(history.ledger()),
+        &probes,
     )
     .unwrap()
 }
@@ -582,8 +578,7 @@ fn should_preserve_republished_wal_when_predecessor_validity_expires_before_dele
     let successor = successor_storage(&remote);
     let catalog = successor.fence_cloud_wal_catalog(8).unwrap();
     assert!(
-        !strict_recovery(&retained, &remote, &catalog)
-            .plan
+        !strict_recovery(&retained, &catalog)
             .local_segments
             .contains_key(&1),
         "the catalog retired segment 1, so no writer owes it again"

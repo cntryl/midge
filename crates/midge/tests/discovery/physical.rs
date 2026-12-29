@@ -1,21 +1,22 @@
 //! Replayable serial process-abort tuples, independent of logical shrinking.
 
 use super::driver::{self, Backend, Fixture, ReadPath};
-use cntryl_midge::__internal::wal::catalog::WalPublicationCatalog;
+use crate::common::selected_cloud_root;
+use cntryl_midge::__internal::simulation::SimulatedClock;
 use cntryl_midge::{Engine, Query, TransactionMode, WriteOptions};
+use cntryl_midge_durability::selection::Root;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CHILD_ENV: &str = "MIDGE_DISCOVERY_CRASH_CASE";
 const CHILD_TEST: &str = "physical::should_abort_physical_history_when_child_requested";
-const DEFER_WAL_PRUNE: &str = "midge::cloud::defer_wal_prune_admission";
 const RESTORE_TRIGGER: &str = "midge::backup::after_restore_object_copy";
 const COMPACTION_TRIGGERS: [&str; 3] = [
-    "slice7::after_compaction_output_durable_before_manifest_publish",
-    "slice6::after_compaction_update_before_manifest_persist",
-    "slice6::after_manifest_persist_before_sst_gc",
+    "midge::compaction::remove_only_prepared",
+    "midge::compaction::remove_only_staged",
+    "midge::compaction::remove_only_committed",
 ];
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -96,162 +97,129 @@ fn assert_restored(case: &CrashCase, counters: &mut Counters) {
     engine.shutdown(Duration::from_secs(10)).unwrap();
 }
 
-fn assert_remove_only_intent(path: &Path) {
-    use cntryl_midge::__internal::io::{Fs, RealFs};
-    use cntryl_midge::__internal::recovery::{IntentLogEntry, IntentPersistence};
-    let fs: std::sync::Arc<dyn Fs> = std::sync::Arc::new(RealFs::open_existing(path).unwrap());
-    let intents =
-        IntentPersistence::load_with_fs_and_policy(&fs, cntryl_midge::RecoveryPolicy::Strict)
-            .expect("strict production replay of durable compaction intent");
-    assert!(
-        intents.iter().any(|intent| matches!(intent,
-            IntentLogEntry::CompactionPublish { added, removed, .. }
-                if added.is_empty() && !removed.is_empty()
-        )),
-        "named abort must follow actual filtering to empty output: {intents:?}"
-    );
+#[derive(Deserialize, Serialize)]
+struct RetirementEvidence {
+    retained_before: Root,
+    retired: Root,
+    retired_after_reopen: Root,
+    deleted: u64,
 }
 
-fn cloud_wal_catalogs(path: &Path) -> [WalPublicationCatalog; 2] {
-    [
-        "publication-catalog.v1.json",
-        "publication-catalog.v1.mirror.json",
-    ]
-    .map(|name| {
-        WalPublicationCatalog::decode(
-            &std::fs::read(path.join("cloud_store/wal").join(name)).unwrap(),
-        )
-        .unwrap()
-    })
+fn pin_cloud_wal(engine: &Engine) {
+    let idle = engine.create_column_family("idle").unwrap();
+    let mut pin = engine
+        .begin_tx(idle.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    pin.put(b"pin".to_vec(), b"retained".to_vec(), None)
+        .unwrap();
+    pin.commit(WriteOptions::cloud_strict()).unwrap();
 }
 
-fn catalogs_are_retired(catalogs: &[WalPublicationCatalog]) -> bool {
-    catalogs.iter().all(|catalog| catalog.entries().is_empty())
+fn assert_retirement(before: &Root, after: &Root, through: u64) {
+    assert_eq!(before.database, after.database);
+    assert!(before.wal.is_some() && before.anchor_sequence < through);
+    assert!(after.wal.is_none());
+    assert!(after.retired > before.retired);
+    assert!(after.anchor_sequence >= through);
+    assert_ne!(before.anchor, after.anchor);
 }
 
-/// The catalog documents `evidence` recorded under `key`, decoded.
-fn evidence_catalogs(evidence: &serde_json::Value, key: &str) -> Vec<WalPublicationCatalog> {
-    evidence[key]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|catalog| {
-            WalPublicationCatalog::decode(&serde_json::to_vec(catalog).unwrap()).unwrap()
-        })
-        .collect()
-}
-
-fn retire_cloud_wal_before_compaction(mut engine: Engine, case: &CrashCase) -> Engine {
+fn retire_cloud_wal_before_compaction(
+    mut engine: Engine,
+    case: &CrashCase,
+    deleted: u64,
+) -> Engine {
     let path = case.root.join("db");
-    let retained = cloud_wal_catalogs(&path);
-    assert!(
-        retained.iter().all(|catalog| !catalog.entries().is_empty()),
-        "the regression must start with authoritative WAL still retained"
-    );
-    fail::remove(DEFER_WAL_PRUNE);
-    let family = engine.get_column_family("default").unwrap();
-    engine.flush_cf(&family).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if catalogs_are_retired(&cloud_wal_catalogs(&path)) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "cloud WAL retirement did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Catalog publication precedes delivery of the prune completion to the
-    // event loop. Reopen captures the retired authority instead of racing that
-    // delivery or guessing when the runtime's tombstone horizon moved.
+    let retained_before = selected_cloud_root(&path);
+    let idle = engine.get_column_family("idle").unwrap();
+    engine.flush_cf(&idle).unwrap();
+    let retired = selected_cloud_root(&path);
+    assert_retirement(&retained_before, &retired, deleted);
     engine.shutdown(Duration::from_secs(10)).unwrap();
     drop(engine);
     let engine = Engine::open(options(&path, case.backend).unwrap()).unwrap();
-    let retired = cloud_wal_catalogs(&path);
-    assert!(catalogs_are_retired(&retired));
+    // A new owner can seal the predecessor's empty tail. Verify the
+    // selected bytes have no rows and preserve the exact retirement cut.
+    let verified = engine
+        .storage_verifier()
+        .verify_storage(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(verified.wal_recovery_records_replayed, 0);
+    let proof = RetirementEvidence {
+        retained_before,
+        retired,
+        retired_after_reopen: selected_cloud_root(&path),
+        deleted,
+    };
     std::fs::write(
         case.root.join("wal-retirement.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "retained_before": retained,
-            "retired_after_reopen": retired,
-        }))
-        .unwrap(),
+        serde_json::to_vec_pretty(&proof).unwrap(),
     )
     .unwrap();
     engine
 }
 
-fn expire_aborted_local_owner(path: &Path) {
-    let local = path.join(".midge_leader");
-    if local.exists() {
-        let text = std::fs::read_to_string(&local).unwrap();
-        let body = text
-            .lines()
-            .filter(|line| !line.starts_with("checksum: "))
-            .map(|line| {
-                if line.starts_with("acquired_at: ") {
-                    "acquired_at: 1970-01-01T00:00:00Z"
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        let checksum = crc32c::crc32c(body.as_bytes());
-        std::fs::write(local, format!("{body}checksum: {checksum}\n")).unwrap();
-    }
-    let lease = path.join("cloud_store").join("midge_primary_lease.json");
-    if lease.exists() {
-        let text = std::fs::read_to_string(&lease).unwrap();
-        let mut expired = text
-            .lines()
-            .map(|line| {
-                if line.starts_with("acquired: ") {
-                    "acquired: 1970-01-01T00:00:00Z"
-                } else if line.starts_with("expires: ") {
-                    "expires: 1970-01-01T00:00:00Z"
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        expired.push('\n');
-        std::fs::write(lease, expired).unwrap();
-    }
-    crate::common::crash::clear_crashed_process_acquisition_lock(path);
-}
-
 fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
     let path = case.root.join("db");
     if matches!(case.backend, Backend::CloudSimulated) {
-        let evidence: serde_json::Value =
+        let evidence: RetirementEvidence =
             serde_json::from_slice(&std::fs::read(case.root.join("wal-retirement.json")).unwrap())
                 .unwrap();
-        assert!(evidence_catalogs(&evidence, "retained_before")
-            .iter()
-            .all(|catalog| !catalog.entries().is_empty()));
-        assert!(catalogs_are_retired(&evidence_catalogs(
-            &evidence,
-            "retired_after_reopen"
-        )));
+        assert_retirement(
+            &evidence.retained_before,
+            &evidence.retired,
+            evidence.deleted,
+        );
+        let recovered = evidence.retired_after_reopen;
+        assert_eq!(recovered.database, evidence.retired.database);
+        assert!(recovered.epoch > evidence.retired.epoch);
+        assert_eq!(recovered.retired, evidence.retired.retired);
+        assert_eq!(recovered.anchor, evidence.retired.anchor);
+        assert_eq!(recovered.anchor_sequence, evidence.retired.anchor_sequence);
     }
-    assert_remove_only_intent(&path);
-    expire_aborted_local_owner(&path);
-    // Repeat reopen to detect publication/cleanup state that succeeds only once.
+    let cache = if matches!(case.backend, Backend::CloudSimulated) {
+        path.join("cache")
+    } else {
+        path.clone()
+    };
+    crate::common::crash::clear_crashed_process_acquisition_lock(&cache);
+    let clock = SimulatedClock::new();
+    clock.advance(Duration::from_mins(5));
+    let options = driver::builder(
+        &path,
+        Fixture {
+            backend: case.backend,
+            read_path: ReadPath::Resident,
+        },
+    )
+    .unwrap()
+    .lease_clock_for_testing(std::sync::Arc::new(clock))
+    .build()
+    .unwrap();
+    // Every named crash phase requires a real remove-only intent. Both
+    // restarts must finish it without consulting an old format or an SST list.
     for _ in 0..2 {
-        let mut engine = Engine::open(options(&path, case.backend).unwrap()).unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
         counters.successful_reopens += 1;
         let cf = engine.get_column_family("default").unwrap();
+        let layout = engine.metrics().get_storage_layout().unwrap();
+        assert!(layout
+            .levels
+            .iter()
+            .flat_map(|level| &level.files)
+            .all(|file| file.cf_id != cf.id()));
         {
             let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
             let rows = tx.scan(&Query::new()).unwrap().try_collect().unwrap();
+            assert!(rows.is_empty(), "obsolete values must remain deleted");
+        }
+        if let Some(idle) = engine.get_column_family("idle") {
+            let read = engine
+                .begin_tx(idle.id(), TransactionMode::ReadOnly)
+                .unwrap();
             assert_eq!(
-                rows.len(),
-                0,
-                "obsolete values must remain deleted across recovery"
+                read.get(b"pin").unwrap().as_deref(),
+                Some(b"retained".as_slice())
             );
         }
         counters.validated_scans += 1;
@@ -388,19 +356,21 @@ fn should_abort_physical_history_when_child_requested() {
             &case.scenario,
             case.ordinal,
         );
-        if matches!(case.backend, Backend::CloudSimulated) {
-            fail::cfg(DEFER_WAL_PRUNE, "return").unwrap();
-        }
         let engine = Engine::open(options(&path, case.backend).unwrap()).unwrap();
+        if matches!(case.backend, Backend::CloudSimulated) {
+            pin_cloud_wal(&engine);
+        }
         let cf = engine.get_column_family("default").unwrap();
         let mut tx = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .unwrap();
         tx.delete_range(b"key-".to_vec(), b"key.".to_vec()).unwrap();
-        tx.commit(write_options(case.backend)).unwrap();
+        let deleted = tx
+            .commit_with_sequence(write_options(case.backend))
+            .unwrap();
         engine.flush_cf(&cf).unwrap();
         let engine = if matches!(case.backend, Backend::CloudSimulated) {
-            retire_cloud_wal_before_compaction(engine, &case)
+            retire_cloud_wal_before_compaction(engine, &case, deleted)
         } else {
             engine
         };
@@ -417,8 +387,8 @@ fn should_collect_tombstone_when_live_runtime_receives_cloud_wal_retirement() {
     let scenario = fail::FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    fail::cfg(DEFER_WAL_PRUNE, "return").unwrap();
     let mut engine = Engine::open(options(path, Backend::CloudSimulated).unwrap()).unwrap();
+    pin_cloud_wal(&engine);
     let cf = engine.get_column_family("default").unwrap();
     let mut put = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -433,30 +403,27 @@ fn should_collect_tombstone_when_live_runtime_receives_cloud_wal_retirement() {
     delete
         .delete_range(b"key-".to_vec(), b"key.".to_vec())
         .unwrap();
-    delete.commit(WriteOptions::cloud_strict()).unwrap();
+    let deleted = delete
+        .commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap();
     engine.flush_cf(&cf).unwrap();
-    let retained = cloud_wal_catalogs(path);
-    let expected = retained[0].entries().len();
-    assert!(expected >= 2);
-    assert!(!catalogs_are_retired(&retained));
-    let delivered = "midge::cloud::after_wal_prune_complete";
+    let retained = selected_cloud_root(path);
+    assert!(retained.wal.is_some());
+    let delivered = "midge::cloud::after_selected_wal_retirement";
     let (tx, rx) = std::sync::mpsc::channel();
     fail::cfg_callback(delivered, move || {
         tx.send(()).unwrap();
     })
     .unwrap();
 
-    // Act: every completion is observed after event-loop delivery. No reopen or
-    // catalog polling substitutes for the live runtime moving its horizon.
-    fail::remove(DEFER_WAL_PRUNE);
-    engine.flush_cf(&cf).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for _ in 0..expected {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("live event loop must deliver every admitted prune completion");
-    }
+    // Act: one selected flush delivers the entire covered prefix.
+    engine
+        .flush_cf(&engine.get_column_family("idle").unwrap())
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("installed retirement receipt");
     fail::remove(delivered);
-    assert!(catalogs_are_retired(&cloud_wal_catalogs(path)));
+    assert_retirement(&retained, &selected_cloud_root(path), deleted);
     engine.compact_all().unwrap();
 
     // Assert: real compaction collects the tombstone in this same Engine.

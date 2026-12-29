@@ -136,8 +136,19 @@ impl EventLoop {
         snapshot.remote_range_failures_total = read_path.remote_range_failures_total;
         snapshot.remote_range_latency_ns_total = read_path.remote_range_latency_ns_total;
         snapshot.remote_range_latency_ns_max = read_path.remote_range_latency_ns_max;
-        if let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage {
-            let budget = storage.budget_snapshot();
+        let budget = self
+            .actors
+            .wal_actor
+            .storage_budget()
+            .map(cntryl_midge_storage::LocalStorageBudget::budget_snapshot)
+            .or_else(|| {
+                self.actors
+                    .cloud_coordinator
+                    .hybrid_storage
+                    .as_ref()
+                    .map(|storage| storage.budget_snapshot())
+            });
+        if let Some(budget) = budget {
             snapshot.hybrid_max_local_bytes = budget.max_local_bytes;
             snapshot.hybrid_total_committed_bytes = budget.total_committed_bytes;
             snapshot.hybrid_free_bytes = budget.free_bytes;

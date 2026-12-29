@@ -66,6 +66,11 @@ impl<'a> BlockingCloud<'a> {
             Ok(event) => match extract(event) {
                 Some(CloudOutcome::Ok(value)) => Ok(Some(value)),
                 Some(CloudOutcome::Err(error)) if is_not_found_error(&error) => Ok(None),
+                Some(CloudOutcome::Err(error)) if error.is_precondition_failed() => {
+                    Err(MidgeError::WriteConflict(format!(
+                        "cloud {operation} '{key}' lost its version"
+                    )))
+                }
                 Some(CloudOutcome::Err(error)) => Err(contextualize_operation_error(
                     &error,
                     format_args!("cloud {operation} '{key}' failed"),
@@ -364,6 +369,9 @@ impl<'a> BlockingCloud<'a> {
         match event {
             Ok(CloudEvent::Put { result, .. }) => match result {
                 CloudOutcome::Ok(()) => Ok(()),
+                CloudOutcome::Err(error) if error.is_precondition_failed() => Err(
+                    MidgeError::WriteConflict(format!("cloud put '{key}' lost its precondition")),
+                ),
                 CloudOutcome::Err(error) => Err(contextualize_operation_error(
                     &error,
                     format_args!("cloud put '{key}' failed"),
@@ -380,6 +388,39 @@ impl<'a> BlockingCloud<'a> {
                 "cloud put callback closed for '{key}'"
             ))),
         }
+    }
+
+    /// Delete only where the provider condition names the exact immutable
+    /// generation. A reusable content `ETag` cannot distinguish a recreation.
+    ///
+    /// # Errors
+    /// Refuses unsupported generations, stale proofs and provider failures.
+    pub fn delete_generation(&self, key: &str, metadata: ObjectMetadata) -> MidgeResult<()> {
+        use crate::{ObjectGeneration, StoragePrecondition};
+        let exact = match &metadata.generation {
+            Some(ObjectGeneration::Gcs(id)) => id.parse::<u64>().is_ok_and(|n| n > 0),
+            Some(ObjectGeneration::FileSystem(stamp)) => {
+                !stamp.is_empty() && metadata.etag.strip_prefix("fs:") == Some(stamp.as_str())
+            }
+            _ => false,
+        };
+        if !exact {
+            return Err(MidgeError::InvalidArgument(
+                "no exact generation delete".into(),
+            ));
+        }
+        let deadline = self.begin("delete", key)?;
+        let mut headers = StoragePrecondition::IfMatch(metadata)
+            .headers()
+            .map_err(|error| MidgeError::Internal(error.to_string()))?;
+        super::set_request_timeout_header(&mut headers, self.remaining(&deadline, "delete", key)?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud.submit_delete_with_headers(key, headers, tx);
+        self.wait(&rx, &deadline, "delete", key, |event| match event {
+            CloudEvent::Delete { result, .. } => Some(result),
+            _ => None,
+        })
+        .map(drop)
     }
 
     pub fn put_with_precondition(

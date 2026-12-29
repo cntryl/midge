@@ -30,6 +30,7 @@ pub(crate) struct CloudFlushCompletion {
 pub(crate) struct CloudFlushReceipt {
     table: TableId,
     pub(crate) view: PreparedCloudView,
+    pub(crate) output_bytes: u64,
 }
 
 impl CloudFlushReceipt {
@@ -59,7 +60,7 @@ impl CloudFlushTask {
         );
     }
 
-    fn execute(
+    pub(crate) fn execute(
         self,
         budget: &ResourceBudget,
         deadline: &OperationDeadline,
@@ -73,50 +74,73 @@ impl CloudFlushTask {
         let (selected, table) = self.handle.publish(self.flush, budget, deadline)?;
         // The remote edit is durable. A failed open must keep the source
         // frozen and force reconciliation, never a second publication.
-        let view = check_flush_delta(&installed, &selected, table, self.identity)
-            .and_then(|()| {
-                PreparedCloudView::open(
-                    installed,
-                    selected,
-                    table.family,
-                    &fs,
-                    &self.memory,
-                    deadline,
-                )
+        check_flush_delta(
+            &installed,
+            &selected,
+            table,
+            self.identity,
+            self.handle.output_count(),
+        )
+        .and_then(|output_bytes| {
+            let view = PreparedCloudView::open(
+                installed,
+                selected,
+                table.family,
+                &fs,
+                &self.memory,
+                deadline,
+            )?;
+            Ok(CloudFlushReceipt {
+                table,
+                view,
+                output_bytes,
             })
-            .map_err(|error| {
-                MidgeError::OutcomeUnknown(format!(
-                    "published cloud flush cannot be installed ({error})"
-                ))
-            })?;
-        Ok(CloudFlushReceipt { table, view })
+        })
+        .map_err(|error| {
+            MidgeError::OutcomeUnknown(format!(
+                "published cloud flush cannot be installed ({error})"
+            ))
+        })
     }
 }
 
 // Compare the entire live inventory once on the worker. The catalog stores
-// tables in identity order, so excluding the new L0 must yield the exact input.
+// tables in identity order, so excluding the new L0s must yield the exact input.
 fn check_flush_delta(
     installed: &CloudSelection,
     selected: &CloudSelection,
     table: TableId,
     identity: FlushIdentity,
-) -> MidgeResult<()> {
+    expected: usize,
+) -> MidgeResult<u64> {
     let old = installed.catalog();
     let new = selected.catalog();
+    let mut originals = old.tables().peekable();
+    let mut found = false;
+    let mut count = 0;
+    let mut bytes = 0_u64;
+    for (level, file) in new.tables() {
+        if originals.peek() == Some(&(level, file)) {
+            originals.next();
+        } else if level == 0 && file.id().family == identity.cf_id {
+            found |= file.id() == table;
+            count += 1;
+            bytes = bytes.saturating_add(file.length());
+        } else {
+            return Err(MidgeError::Fenced("foreign cloud flush output".into()));
+        }
+    }
     if table.family != identity.cf_id
         || table.database != installed.root().database
         || selected.writer_epoch() != identity.writer_epoch
         || selected.has_pending_intents()
         || old.family_frontier(table.family)? >= identity.sequence
         || new.family_frontier(table.family)? != identity.sequence
-        || !new
-            .tables()
-            .any(|(level, file)| level == 0 && file.id() == table)
-        || !old
-            .tables()
-            .eq(new.tables().filter(|(_, file)| file.id() != table))
+        || originals.next().is_some()
+        || count != expected
+        || !found
     {
         return Err(MidgeError::Fenced("unexpected cloud flush catalog".into()));
     }
-    Ok(())
+    Ok(bytes)
 }

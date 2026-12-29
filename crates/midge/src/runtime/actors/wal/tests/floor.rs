@@ -18,7 +18,7 @@ fn should_protect_spilled_transaction_participants_until_all_generations_publish
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.set_storage_budget(setup.hybrid_storage.clone());
+    actor.set_storage_budget(&setup.hybrid_storage);
     // A transaction is single-family (#843): one spilled transaction per
     // family, both in segment 7.
     let mut sources = Vec::new();

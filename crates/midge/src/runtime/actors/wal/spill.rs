@@ -4,6 +4,7 @@ use super::{TxnSequencePlan, WalActor};
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
@@ -131,6 +132,7 @@ impl WalActor {
             },
             &mut wal_may_have_changed,
             None,
+            None,
         );
         // An ambiguous writer failure may still land bytes after it returns.
         // Keep the full reservation until restart reconciles the poisoned WAL;
@@ -212,7 +214,7 @@ impl WalActor {
             self.ensure_replayable_transaction(Self::spilled_replay_bytes(source, Some(memory))?)?;
         }
         let memory_growth = Self::reserve_spilled_memtable(state, source, cf_id, Some(memory))?;
-        let (_append_reservation, append_memory) = source.reserve_append_workspace(memory)?;
+        let (append_reservation, append_memory) = source.reserve_append_workspace(memory)?;
         let sequence_plan = self.allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         let op_bytes = Self::preflight_spilled_ops(
@@ -244,6 +246,7 @@ impl WalActor {
             },
             &mut wal_may_have_changed,
             group,
+            Some(append_reservation),
         );
         if append_result.is_ok() || !wal_may_have_changed {
             self.settle_wal_append(admitted, previous_position);
@@ -547,7 +550,7 @@ impl WalActor {
         context: &SpilledTransactionContext<'_>,
     ) -> MidgeResult<u64> {
         let plan = context.sequence_plan;
-        let mut bytes = 0;
+        let mut bytes = 0_u64;
         context
             .source
             .for_each_bounded(context.memory, |ordinal, op| {
@@ -558,7 +561,18 @@ impl WalActor {
                 })?;
                 let op = TransactionApplyOp::from_source(op, sequence, context.commit_time_millis);
                 if context.effective_durability != DurabilityPolicy::BestEffort {
-                    bytes = Self::add_spilled_frame(bytes, &op.wal_record(plan.txn_id))?;
+                    if state.manifest.is_selected() {
+                        let last = sequence.checked_add(1) == Some(plan.commit_seq);
+                        let size = cntryl_midge_durability::selection::wal::spill_frame_len(
+                            &op.spill_row(),
+                            last,
+                        )?;
+                        bytes = bytes.checked_add(size as u64).ok_or_else(|| {
+                            MidgeError::ResourceLimit("WAL transaction size overflow".into())
+                        })?;
+                    } else {
+                        bytes = Self::add_spilled_frame(bytes, &op.wal_record(plan.txn_id))?;
+                    }
                 }
                 Self::preflight_point(state, &op).map(|_| ())
             })?;
@@ -593,21 +607,23 @@ impl WalActor {
         durability: DurabilityPolicy,
         mut bytes: u64,
     ) -> MidgeResult<u64> {
-        let Some(storage) = self.storage_budget.as_ref().filter(|storage| {
-            self.writer().is_some()
-                && storage.ephemeral_sst_cache_enabled()
-                && durability != DurabilityPolicy::BestEffort
-        }) else {
+        let Some(storage) = self
+            .storage_budget
+            .as_ref()
+            .filter(|_| self.writer().is_some() && durability != DurabilityPolicy::BestEffort)
+        else {
             return Ok(0);
         };
-        for (kind, sequence) in [
-            (WalOpKind::TxnBegin, plan.begin_seq),
-            (WalOpKind::TxnCommit, plan.commit_seq),
-        ] {
-            let mut record =
-                WalRecord::new_cf(plan.cf_id, kind, Bytes::from_static(b"txn"), None, sequence);
-            record.txn_id = Some(plan.txn_id);
-            bytes = Self::add_spilled_frame(bytes, &record)?;
+        if !state.manifest.is_selected() {
+            for (kind, sequence) in [
+                (WalOpKind::TxnBegin, plan.begin_seq),
+                (WalOpKind::TxnCommit, plan.commit_seq),
+            ] {
+                let mut record =
+                    WalRecord::new_cf(plan.cf_id, kind, Bytes::from_static(b"txn"), None, sequence);
+                record.txn_id = Some(plan.txn_id);
+                bytes = Self::add_spilled_frame(bytes, &record)?;
+            }
         }
         storage.admit_write_wal(bytes, || self.reclaimable_cloud_wal_bytes(state))?;
         Ok(bytes)
@@ -619,6 +635,7 @@ impl WalActor {
         context: &SpilledTransactionContext<'_>,
         wal_may_have_changed: &mut bool,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        workspace: Option<ResourceReservation>,
     ) -> MidgeResult<(usize, usize)> {
         if matches!(context.effective_durability, DurabilityPolicy::BestEffort) {
             return Ok((0, 0));
@@ -629,7 +646,13 @@ impl WalActor {
             .and_then(cntryl_midge_durability::wal::WalWriter::selected_prefix)
             .is_some()
         {
-            return self.append_journal_spill(request_id, context, wal_may_have_changed, group);
+            return self.append_journal_spill(
+                request_id,
+                context,
+                wal_may_have_changed,
+                group,
+                workspace,
+            );
         }
         let mut begin = WalRecord::new_cf(
             context.sequence_plan.cf_id,
@@ -698,6 +721,7 @@ impl WalActor {
         context: &SpilledTransactionContext<'_>,
         wal_may_have_changed: &mut bool,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+        workspace: Option<ResourceReservation>,
     ) -> MidgeResult<(usize, usize)> {
         use cntryl_midge_durability::wal::{append_completion::WalAppendPrefix, spill::SpillGroup};
         let writer = self
@@ -722,7 +746,7 @@ impl WalActor {
             family: plan.cf_id,
         };
         let pending = writer
-            .submit_spill(spill, self.storage_io_timeout, group)
+            .submit_spill(spill, self.storage_io_timeout, group, workspace)
             .ok_or_else(|| MidgeError::Internal("journal lost spill capability".into()))?
             .map_err(|failure| failure.error)?;
         *wal_may_have_changed = true;
@@ -736,9 +760,6 @@ impl WalActor {
                 let row = TransactionApplyOp::from_source(op, seq, context.commit_time_millis);
                 pending.push(row.spill_row())
             })?;
-        cntryl_midge_core::failpoints::fail_point!(
-            "midge::wal::spilled_txn_after_ops_append_before_commit"
-        );
         let receipt = pending.finish().map_err(|failure| failure.error)?;
         if receipt.prefix != prefix
             || receipt.start_offset != previous

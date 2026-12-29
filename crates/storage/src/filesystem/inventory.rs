@@ -33,6 +33,23 @@ pub(super) fn object_is_definitively_missing(path: &Path, error: &std::io::Error
             .is_some_and(|metadata| metadata.is_dir())
 }
 
+// Conditional writes leave empty native lock stripes in the store directory.
+// Exclude only those files so unknown entries still block bootstrap.
+fn private_lock(key: &str, entry: &fs::DirEntry) -> MidgeResult<bool> {
+    let Some(index) = key
+        .strip_prefix(".midge-locks/stripe-")
+        .and_then(|name| name.strip_suffix(".lock"))
+    else {
+        return Ok(false);
+    };
+    Ok(index.len() == 2
+        && index
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && usize::from_str_radix(index, 16).is_ok_and(|id| id < super::CONDITIONAL_LOCK_STRIPES)
+        && entry.metadata()?.len() == 0)
+}
+
 impl crate::inventory::ObjectInventory for FileSystem {
     fn keys_page(
         &self,
@@ -92,6 +109,7 @@ impl crate::inventory::ObjectInventory for FileSystem {
                 .join("/");
             if key.starts_with(prefix)
                 && page.continuation.as_ref().is_none_or(|after| &key > after)
+                && !private_lock(&key, &entry)?
             {
                 selected.insert(key);
                 if selected.len() > page.max_keys + 1 {
@@ -167,7 +185,7 @@ impl crate::inventory::ObjectInventory for FileSystem {
                     .map(|component| component.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
-                if key.starts_with(prefix) {
+                if key.starts_with(prefix) && !private_lock(&key, &entry)? {
                     keys.push(key);
                 }
             }

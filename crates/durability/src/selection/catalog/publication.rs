@@ -8,16 +8,51 @@ use super::{
 use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
 
 impl Catalog {
+    pub(in crate::selection) fn is_flush(&self, intent: Identity) -> bool {
+        self.intents
+            .pending
+            .get(&intent)
+            .is_some_and(|edit| edit.through.is_some())
+    }
+
     pub(in crate::selection) fn pending_count(&self) -> usize {
         self.intents.pending.len()
+    }
+
+    // Takeover installs every verified preparation before exposing any rows.
+    // A pending flush can contain unlogged writes beyond the selected WAL.
+    pub(in crate::selection) fn pending_flush_frontier(&self) -> u64 {
+        self.intents
+            .pending
+            .values()
+            .filter_map(|edit| edit.through)
+            .max()
+            .unwrap_or_default()
     }
 
     pub(in crate::selection) fn next_pending(&self) -> Option<Identity> {
         self.intents.pending.keys().next().copied()
     }
 
-    pub(in crate::selection) fn retained_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
-        self.selected_tables().chain(self.live.retired.values())
+    pub(in crate::selection) fn compaction_inputs(&self, intent: Identity) -> &[Identity] {
+        self.intents
+            .pending
+            .get(&intent)
+            .map_or(&[], |edit| edit.inputs.as_slice())
+    }
+
+    pub(in crate::selection) fn retired_table(&self, id: Identity) -> Option<&VerifiedTable> {
+        self.live.retired.get(&id)
+    }
+
+    pub(in crate::selection) fn retired_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
+        self.live.retired.values()
+    }
+
+    pub(in crate::selection) fn retired_tables_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut VerifiedTable> {
+        self.live.retired.values_mut()
     }
 
     pub(in crate::selection) fn selected_tables(&self) -> impl Iterator<Item = &VerifiedTable> {
@@ -52,12 +87,18 @@ impl Catalog {
         self.intents.pending.contains_key(&id)
     }
 
+    pub(in crate::selection) fn remove_only(&self, id: Identity) -> bool {
+        self.intents.pending.get(&id).is_some_and(|intent| {
+            intent.through.is_none() && !intent.inputs.is_empty() && intent.outputs.is_empty()
+        })
+    }
+
     pub(super) fn validate_intents(&self, root: &Root) -> MidgeResult<()> {
         let mut outputs = BTreeSet::new();
         let mut locked = BTreeSet::new();
         let mut flushing = BTreeSet::new();
         for (id, edit) in &self.intents.pending {
-            if *id == [0; 16] || edit.outputs.is_empty() {
+            if *id == [0; 16] || (edit.through.is_some() && edit.outputs.is_empty()) {
                 return Err(invalid("empty publication"));
             }
             let FamilyFrontier::Live { through_sequence } = self.live.frontiers.get(edit.family)?
@@ -152,11 +193,22 @@ impl Catalog {
         through: Option<u64>,
         outputs: Vec<VerifiedTable>,
     ) -> MidgeResult<()> {
-        let family = outputs
-            .first()
-            .ok_or_else(|| invalid("no publication outputs"))?
-            .id()
-            .family;
+        // A complete merge can collect every row. Its exact, live inputs
+        // identify the family and stay selected until this intent settles.
+        // A flush always needs output proving its new coverage.
+        let family = match (outputs.first(), through) {
+            (Some(output), _) => output.id().family,
+            (None, None) => {
+                inputs
+                    .first()
+                    .and_then(|input| self.live.tables.get(input))
+                    .ok_or_else(|| invalid("missing compaction input"))?
+                    .table
+                    .id()
+                    .family
+            }
+            (None, Some(_)) => return Err(invalid("empty flush")),
+        };
         if self.pending(id) {
             return Err(invalid("duplicate intent"));
         }
@@ -174,6 +226,10 @@ impl Catalog {
     }
 
     pub(in crate::selection) fn settle(&mut self, id: Identity) -> MidgeResult<()> {
+        let remove_only = self.remove_only(id);
+        if remove_only {
+            cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_prepared");
+        }
         let edit = self
             .intents
             .pending
@@ -200,6 +256,9 @@ impl Catalog {
             self.live
                 .frontiers
                 .set_validated(edit.family, FamilyFrontier::Live { through_sequence });
+        }
+        if remove_only {
+            cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_staged");
         }
         Ok(())
     }

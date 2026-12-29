@@ -41,6 +41,7 @@ impl RuntimeState {
             memory,
             timeout,
         } = startup;
+        let counters = journal.wal_counters();
         let mut wal = WalState::try_from((journal, memory.clone()))?;
         let selected = Arc::new(wal.local_catalog()?.selected(timeout)?);
         if selected.root().owner != owner || !selected.belongs_to(&fs) {
@@ -61,6 +62,7 @@ impl RuntimeState {
         wal.frontiers =
             crate::runtime::frontiers::WalFrontiers::recovered_at(recovered.wal.recovered_sequence);
         let mut state = Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, pools)?;
+        state.diagnostics.attach(&counters);
         let budget = state.local_view_budget()?;
         state.install_local_views(selected, &budget)?;
         Ok(state)
@@ -85,6 +87,8 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
             return Err(MidgeError::Timeout("cloud startup deadline expired".into()));
         }
         writer.check_cache_binding(&cache, &fs)?;
+        let diagnostics = Arc::new(super::RuntimeDiagnostics::default());
+        let writer = writer.with_read_observer(diagnostics.clone());
         let selected = writer.read_selection()?;
         let root = selected.root();
         if root != &replay.root {
@@ -110,9 +114,11 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         let cloud_through = selected.wal_through();
         let ages = std::mem::take(&mut replay.sealed_segments);
         let recovered = selected_recovery(root, selected.catalog(), replay, cloud_through)?;
+        diagnostics.attach(&cache.wal_counters());
+        let syncs = cache.root_syncs();
         let private = cache.into_writer(memory.wal.clone())?;
         let owner = writer.into_cache_owner(memory.wal.clone(), timeout)?;
-        let mut wal = WalState::with_cache(private, owner)?;
+        let mut wal = WalState::with_cache(private, owner, syncs)?;
         wal.check_cloud_selection(&fs, &selected)?;
         let prefix = wal
             .selected
@@ -134,6 +140,7 @@ impl TryFrom<CloudStartup<'_>> for RuntimeState {
         wal.frontiers.reset_cloud_for_recovery(cloud_through);
         let mut state =
             Self::assemble_selected(db_path, fs, wal, root.epoch, recovered, Some(memory))?;
+        state.diagnostics = diagnostics;
         // Generic recovery initializes every non-empty family at segment one.
         // Rebase its flush counter on the verified chain after that reset.
         // The unused portion of a previous reservation is not WAL backlog.

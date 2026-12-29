@@ -162,7 +162,7 @@ pub mod __internal {
         }
     }
     pub mod recovery {
-        pub use crate::runtime::cloud_startup::recovery_progress_fixture::{
+        pub use crate::runtime::recovery_progress_fixture::{
             prepare_inventory_progress_fixture, prepare_recovery_progress_fixture,
             PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode,
             RecoveryProgressFixtureResult,
@@ -357,7 +357,7 @@ pub use config::WriteBackpressureConfig;
 // Configuration
 pub use engine::{
     BlockCachePolicy, CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions,
-    OpenOptionsBuilder, RecoveryPolicy, SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
+    OpenOptionsBuilder, SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
 };
 
 // Key/value types

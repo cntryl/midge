@@ -69,39 +69,56 @@ pub(in crate::engine) struct Incumbent {
 impl Incumbent {
     pub(in crate::engine) fn start(
         engine: &Engine,
-        opts: OpenOptions,
+        mut opts: OpenOptions,
         control: Arc<Control>,
         #[cfg(feature = "internal-testing")] cold_fallback: bool,
     ) -> MidgeResult<Self> {
-        let lease = engine
-            .lease_state
-            .lease
-            .as_ref()
-            .expect("open engine lease");
-        let worker =
-            Worker {
-                mailbox: Mailbox(lease.get_leader_store().ok_or_else(|| {
-                    MidgeError::NotSupported("lease lacks handoff support".into())
-                })?),
-                runtime: engine.runtime_handle.clone(),
-                ordered_scratch: Arc::clone(
-                    engine
-                        .lease_state
-                        .ordered_scratch
-                        .as_ref()
-                        .expect("open scratch owners"),
-                ),
-                heartbeat: engine
+        let (mailbox, holder, epoch, local) =
+            if super::cloud::configured(&opts) {
+                let deadline = OperationDeadline::from_budget(opts.storage_io_timeout());
+                let cloud = super::cloud::Participant::connect(&mut opts, &deadline)?;
+                let mailbox = Mailbox::Cloud(cloud.clone());
+                engine.runtime_handle.ensure_read_authority()?;
+                let (holder, epoch) =
+                    cloud.advertise(&mailbox, &opts, control.config.generation, &deadline)?;
+                engine.runtime_handle.ensure_read_authority()?;
+                (mailbox, holder, epoch, None)
+            } else {
+                let lease = engine
                     .lease_state
-                    .heartbeat
+                    .lease
                     .clone()
-                    .expect("open lease heartbeat"),
-                lease: Arc::clone(lease),
-                holder: lease.holder_id(),
-                epoch: lease.epoch(),
-                opts,
-                control: Arc::clone(&control),
+                    .ok_or_else(|| MidgeError::Fenced("missing local handoff lease".into()))?;
+                let heartbeat =
+                    engine.lease_state.heartbeat.clone().ok_or_else(|| {
+                        MidgeError::Fenced("missing local handoff heartbeat".into())
+                    })?;
+                let mailbox = Mailbox::Local(lease.get_leader_store().ok_or_else(|| {
+                    MidgeError::NotSupported("lease lacks handoff support".into())
+                })?);
+                (
+                    mailbox,
+                    lease.holder_id(),
+                    lease.epoch(),
+                    Some(LocalLease { heartbeat, lease }),
+                )
             };
+        let worker = Worker {
+            mailbox,
+            runtime: engine.runtime_handle.clone(),
+            ordered_scratch: Arc::clone(
+                engine
+                    .lease_state
+                    .ordered_scratch
+                    .as_ref()
+                    .expect("open scratch owners"),
+            ),
+            local,
+            holder,
+            epoch,
+            opts,
+            control: Arc::clone(&control),
+        };
         engine
             .runtime_handle
             .lifecycle
@@ -162,12 +179,16 @@ impl Drop for Incumbent {
     }
 }
 
+struct LocalLease {
+    heartbeat: Arc<Mutex<LeaseHeartbeat>>,
+    lease: Arc<dyn cntryl_midge_durability::lease::PrimaryLease>,
+}
+
 struct Worker {
     mailbox: Mailbox,
     runtime: RuntimeHandle,
     ordered_scratch: Arc<crate::engine::ordered_scratch::OrderedScratchOwners>,
-    heartbeat: Arc<Mutex<LeaseHeartbeat>>,
-    lease: Arc<dyn cntryl_midge_durability::lease::PrimaryLease>,
+    local: Option<LocalLease>,
     holder: String,
     epoch: u64,
     opts: OpenOptions,
@@ -221,11 +242,7 @@ impl Worker {
         if self.runtime.is_open()
             && !matches!(error, MidgeError::Fenced(_))
             && !self.control.stopping.load(Ordering::Acquire)
-            && self
-                .heartbeat
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_healthy()
+            && self.healthy()
         {
             self.runtime
                 .lifecycle
@@ -313,31 +330,14 @@ impl Worker {
     }
 
     fn capture(&self, deadline: &OperationDeadline) -> MidgeResult<recovery::RecoveryPoint> {
-        // Cloud generations are immutable. A reader can stage the selected generation
-        // without blocking admitted writes while its provider requests complete.
-        if matches!(
-            self.opts.storage(),
-            crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
-        ) {
-            let cntryl_midge_durability::lease::CloudMetadataHead::Committed(generation) = self
-                .mailbox
-                .0
-                .read_committed_metadata(remaining(deadline)?)?
-            else {
-                return Err(MidgeError::Busy("cloud metadata not published".into()));
-            };
-            let identity =
-                cntryl_midge_durability::lease::CloudMetadataGenerationIdentity::from_generation(
-                    &generation,
-                );
-            return Ok(recovery::RecoveryPoint {
-                sequence: self.runtime.snapshot_cache.applied_sequence(),
-                families: recovery::families(&self.runtime),
-                authority: recovery::Authority {
-                    metadata: identity.descriptor_sha256,
-                    tail: String::new(),
-                },
-            });
+        if matches!(self.mailbox, Mailbox::Cloud(_)) {
+            return recovery::capture(
+                &self.opts,
+                &self.mailbox,
+                &self.runtime,
+                self.runtime.snapshot_cache.applied_sequence(),
+                deadline,
+            );
         }
         let mut barrier = loop {
             match VerificationBarrierGuard::acquire_for_backup(&self.runtime, remaining(deadline)?)
@@ -377,7 +377,6 @@ impl Worker {
         if cloud {
             self.start_cloud_checkpoint(&deadline)?;
         }
-        recovery::CloudStores::warm(&mut self.opts, &deadline)?;
         let mut ready = record.clone();
         ready.point = Some(self.capture(&deadline)?);
         ready.phase = Phase::Prepared;
@@ -419,6 +418,18 @@ impl Worker {
         }
     }
 
+    fn healthy(&self) -> bool {
+        self.local.as_ref().map_or_else(
+            || self.runtime.ensure_read_authority().is_ok(),
+            |local| {
+                local
+                    .heartbeat
+                    .try_lock()
+                    .is_ok_and(|guard| guard.check_handoff_authority(self.epoch).is_ok())
+            },
+        )
+    }
+
     fn drain(&self, record: &Record) -> MidgeResult<()> {
         let deadline = OperationDeadline::from_budget(
             attempt_deadline(record, &self.opts.lease_clock())
@@ -444,10 +455,7 @@ impl Worker {
                     ) && !gate.close()
                         && self.runtime.is_open()
                         && !self.control.stopping.load(Ordering::Acquire)
-                        && self
-                            .heartbeat
-                            .try_lock()
-                            .is_ok_and(|guard| guard.check_handoff_authority(self.epoch).is_ok())
+                        && self.healthy()
                     {
                         self.runtime
                             .lifecycle
@@ -500,6 +508,20 @@ impl Worker {
         if self.control.stopping.load(Ordering::Acquire) {
             return Err(MidgeError::Busy("incumbent is shutting down".into()));
         }
+        let Some(local) = &self.local else {
+            let result = super::cloud::offer(&resume, &ready, sequence, deadline);
+            if submitted.close() {
+                self.runtime.lifecycle.begin_shutdown();
+                self.control.publish(WriterState::Retired);
+                self.control.stopping.store(true, Ordering::Release);
+                return result.map_err(|error| {
+                    MidgeError::LeaseIndeterminate(format!("cloud offer: {error}"))
+                });
+            }
+            return result.and(Err(MidgeError::Busy(
+                "cloud offer did not reach the writer".into(),
+            )));
+        };
         let result = self.mailbox.backend()?.assign(
             &self.holder,
             self.epoch,
@@ -511,7 +533,8 @@ impl Worker {
                         "handoff expired before assignment".into(),
                     ));
                 }
-                self.heartbeat
+                local
+                    .heartbeat
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .check_handoff_authority(self.epoch)?;
@@ -525,11 +548,12 @@ impl Worker {
         tracing::debug!(target: "midge::handoff", admitted_ms = admitted.as_millis(), checkpoint_ms = checkpoint.as_millis(), confirmed_ms = confirmed.as_millis(), assigned_ms = started.elapsed().as_millis(), "writer handoff drain");
         drop(resume);
         if submitted.was_submitted() {
-            self.heartbeat
+            local
+                .heartbeat
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .stop();
-            self.lease.retire_handoff(self.epoch);
+            local.lease.retire_handoff(self.epoch);
             result.map_err(|error| {
                 MidgeError::LeaseIndeterminate(format!("directed lease assignment: {error}"))
             })

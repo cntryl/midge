@@ -22,11 +22,15 @@ impl CloudPublication {
         let Self {
             token,
             handle,
-            task,
+            mut task,
             memory,
             deadline,
         } = self;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Builders emit tables in key order. The admitted token orders
+            // their names by immutable identity within this database/family.
+            task.outputs
+                .sort_unstable_by_key(|output| output.id().table);
             if task.installed.writer_epoch() != token.writer_epoch
                 || task.family != token.cf_id
                 || task.level != token.target_level
@@ -35,7 +39,7 @@ impl CloudPublication {
                     .outputs
                     .iter()
                     .map(|table| table.id().name())
-                    .eq(token.output_ssts.iter().cloned())
+                    .eq(token.output_ssts.iter().map(String::as_str))
             {
                 return Err(MidgeError::Fenced("cloud compaction token changed".into()));
             }

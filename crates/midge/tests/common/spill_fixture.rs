@@ -1,7 +1,6 @@
 //! Shared fixtures for transaction spill and interrupted commit recovery.
 
 use bytes::Bytes;
-use cntryl_midge::__internal::wal::WalRecord;
 use cntryl_midge::{Engine, MemoryBudget, OpenOptions, Query, TransactionMode};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,30 +96,61 @@ pub fn spill_files(db_path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Every record frame of the segment file `path` with its payload
-/// length, after the segment header; a footer frame is skipped.
-pub fn read_wal_frames(path: &Path) -> Vec<(WalRecord, usize)> {
-    use cntryl_midge::__internal::wal::{encoding, frame, segment};
+/// The single transaction these fixtures write fits in ordinary TX11
+/// chunks. Check the physical envelope even when recovery ignores its tail.
+#[derive(Debug, Default)]
+pub struct SpillFrames {
+    pub sizes: Vec<usize>,
+    pub members: u32,
+    pub committed: bool,
+}
+
+pub fn read_wal_frames(path: &Path) -> SpillFrames {
+    use bytes::Buf;
+    use cntryl_midge::__internal::wal::frame;
+    use sha2::{Digest, Sha256};
 
     let bytes = fs::read(path).expect("read active WAL");
-    let mut frames = Vec::new();
-    let mut offset = segment::HEADER_LEN;
+    let mut frames = SpillFrames::default();
+    let mut offset = 0;
+    let mut identity = None;
+    let mut digest = Sha256::new();
     while offset < bytes.len() {
         let header_end = offset + frame::WAL_FRAME_HEADER_LEN;
-        let (payload_len, expected_crc) = frame::decode_frame_header(&bytes[offset..header_end])
+        let (length, crc) = frame::decode_frame_header(&bytes[offset..header_end])
             .expect("decode WAL frame header");
-        let payload_start = header_end;
-        let payload_end = payload_start + payload_len;
-        let payload = &bytes[payload_start..payload_end];
-        frame::verify_frame_crc(payload, expected_crc).expect("verify WAL frame CRC");
-        offset = payload_end;
-        if segment::is_footer_payload(payload) {
+        let payload = &bytes[header_end..header_end + length];
+        frame::verify_frame_crc(payload, crc).expect("verify WAL frame CRC");
+        let header = offset == 0;
+        offset = header_end + length;
+        if header {
+            assert!(payload.starts_with(b"MDGEWL11"));
             continue;
         }
-        frames.push((
-            encoding::decode(payload).expect("decode WAL record"),
-            payload_len,
-        ));
+        assert!(!frames.committed, "unexpected data after commit");
+        assert!(payload.starts_with(b"TX11"));
+        let mut fields = &payload[4..];
+        let family = fields.get_u32_le();
+        let id = fields.get_u64_le();
+        let begin = fields.get_u64_le();
+        let commit = fields.get_u64_le();
+        let transaction = (family, id, begin, commit);
+        assert_eq!(*identity.get_or_insert(transaction), transaction);
+        assert_eq!(commit - begin - 1, 12);
+        assert_eq!(fields.get_u32_le(), frames.members, "chunk start");
+        let count = fields.get_u32_le();
+        assert!(count > 0 && count <= 12 - frames.members);
+        frames.members += count;
+        frames.sizes.push(length);
+        if frames.members == 12 {
+            let (body, mut trailer) = payload.split_at(length - 36);
+            digest.update(body);
+            assert_eq!(trailer.get_u32_le(), frames.members);
+            assert_eq!(trailer, &digest.finalize_reset()[..], "commit digest");
+            frames.committed = true;
+        } else {
+            digest.update(payload);
+        }
     }
     frames
 }

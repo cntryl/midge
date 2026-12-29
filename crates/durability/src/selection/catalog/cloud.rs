@@ -1,8 +1,8 @@
 //! Shared manifest and intent snapshots use the same payloads as local
 //! recovery. Each reference also commits to the provider's read identity.
 use super::{invalid, Catalog, Encoded, Kind, MidgeResult, Root, INTENTS, MANIFEST};
-use crate::selection::objects::{load, store};
-use cntryl_midge_storage::cloud::BlockingCloud;
+use crate::selection::objects::{load, store_with_identity, CopyObjects};
+use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 
 impl Encoded {
     pub(in crate::selection) fn stage_cloud(
@@ -11,10 +11,24 @@ impl Encoded {
         root: &mut Root,
         catalog: &Catalog,
     ) -> MidgeResult<()> {
-        root.manifest = store(io, Kind::Manifest, root.publication, &self.manifest)?;
-        root.intents = store(io, Kind::Intents, root.publication, &self.intents)?;
+        self.stage_versions(io, root, catalog).map(drop)
+    }
+
+    fn stage_versions(
+        &self,
+        io: &BlockingCloud<'_>,
+        root: &mut Root,
+        catalog: &Catalog,
+    ) -> MidgeResult<[ObjectMetadata; 2]> {
+        let (manifest, manifest_version) =
+            store_with_identity(io, Kind::Manifest, root.publication, &self.manifest)?;
+        let (intents, intent_version) =
+            store_with_identity(io, Kind::Intents, root.publication, &self.intents)?;
+        root.manifest = manifest;
+        root.intents = intents;
         root.validate()?;
-        catalog.validate(root)
+        catalog.validate(root)?;
+        Ok([manifest_version, intent_version])
     }
 }
 
@@ -33,30 +47,30 @@ impl Catalog {
 
     pub(in crate::selection) fn copy_to(
         &mut self,
-        copy: &crate::selection::objects::CopyObjects<'_>,
+        control: &BlockingCloud<'_>,
+        sst: &CopyObjects<'_>,
         root: &mut Root,
     ) -> MidgeResult<()> {
         for placement in self.live.tables.values_mut() {
-            placement.table.copy_to(copy)?;
+            placement.table.copy_to(sst)?;
         }
         for intent in self.intents.pending.values_mut() {
             for output in &mut intent.outputs {
-                output.copy_to(copy)?;
+                output.copy_to(sst)?;
             }
         }
         self.live.edit = root.publication;
         self.intents.edit = root.publication;
-        self.encode()?.stage_cloud(&copy.target, root, self)
+        self.encode()?.stage_cloud(control, root, self)
     }
 
     pub(in crate::selection) fn read_cloud(
-        io: &BlockingCloud<'_>,
+        control: &BlockingCloud<'_>,
+        sst: &BlockingCloud<'_>,
         root: &Root,
     ) -> MidgeResult<Self> {
-        let catalog = Self::read_cloud_metadata(io, root)?;
-        for table in catalog.selected_tables() {
-            table.check_remote(io)?;
-        }
+        let catalog = Self::read_cloud_metadata(control, root)?;
+        super::VerifiedTable::check_inventory(sst, catalog.selected_tables())?;
         Ok(catalog)
     }
 
@@ -84,8 +98,8 @@ impl Catalog {
         io: &BlockingCloud<'_>,
         previous: &Self,
         root: &mut Root,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<[ObjectMetadata; 2]> {
         self.encode_edit(previous, root)?
-            .stage_cloud(io, root, self)
+            .stage_versions(io, root, self)
     }
 }

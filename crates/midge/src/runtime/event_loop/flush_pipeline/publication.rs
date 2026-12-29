@@ -528,6 +528,14 @@ impl EventLoop {
                     size_bytes,
                     started.elapsed(),
                 );
+                if self.state.manifest.is_selected() {
+                    self.state
+                        .metadata_accounting()
+                        .selected_checkpoint_committed(
+                            accounting.origin,
+                            self.state.metadata_medium(),
+                        );
+                }
             } else {
                 self.state
                     .metadata_accounting()
@@ -561,15 +569,15 @@ impl EventLoop {
         self.refresh_write_stall_timing();
         self.wake_write_stall_waiters();
         self.complete_flush_waiters(cf_id);
-        if self.state.manifest.is_selected() {
-            // Only the catalog worker can replace V6 files or advance the
-            // selected WAL anchor. Never let legacy cleanup remove either.
-            return;
-        }
         #[cfg(feature = "otel")]
         flush_origin.in_scope(|| self.schedule_compaction_after_flush_publication(name));
         #[cfg(not(feature = "otel"))]
         self.schedule_compaction_after_flush_publication(name);
+        // The selected journal reclaims retired inputs under the same
+        // authority as publication, after all readers release their cuts.
+        if self.state.manifest.is_selected() {
+            return;
+        }
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_wal_prune");
         if cloud_metadata_published {
             self.actors

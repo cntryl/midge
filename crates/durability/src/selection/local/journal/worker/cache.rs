@@ -122,6 +122,12 @@ impl Worker {
         // history head and the next header. Idle barriers consume no IDs.
         if !cache.journal.log.is_empty() {
             cache.rotate(*uuid::Uuid::new_v4().as_bytes())?;
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::wal::lose_writer_after_private_rotation",
+                |_| Err(MidgeError::Fenced(
+                    "lost private WAL writer after rotation".into()
+                ))
+            );
         }
         let root = cache.selected()?;
         let active = root.active.ok_or_else(|| invalid("missing cache WAL"))?;

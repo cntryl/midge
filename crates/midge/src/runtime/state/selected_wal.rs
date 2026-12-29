@@ -5,12 +5,14 @@ use crate::runtime::wal_history::WalHistory;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::local::{CatalogHandle, Journal};
 use cntryl_midge_durability::selection::remote::{CacheOwner, CloudCheckpoint, CloudSelection};
+use cntryl_midge_durability::wal::syncs::{PublicationSyncSnapshot, PublicationSyncs};
 use cntryl_midge_durability::wal::WalWriter;
 use parking_lot::Mutex;
 
 pub(super) struct SelectedJournal {
     writer: Mutex<Option<Box<dyn WalWriter>>>,
     authority: Authority,
+    syncs: PublicationSyncs,
 }
 
 enum Authority {
@@ -25,8 +27,9 @@ impl TryFrom<(Journal, ResourceBudget)> for WalState {
     type Error = MidgeError;
 
     fn try_from((journal, memory): (Journal, ResourceBudget)) -> MidgeResult<Self> {
+        let syncs = journal.root_syncs();
         let (writer, catalog) = journal.into_writer_with_catalog(memory.clone())?;
-        Self::with_journal(writer, Authority::Local { catalog, memory })
+        Self::with_journal(writer, Authority::Local { catalog, memory }, syncs)
     }
 }
 
@@ -68,11 +71,26 @@ impl RuntimeState {
 }
 
 impl WalState {
-    pub(super) fn with_cache(writer: Box<dyn WalWriter>, owner: CacheOwner) -> MidgeResult<Self> {
-        Self::with_journal(writer, Authority::Private(owner))
+    pub(super) fn with_cache(
+        writer: Box<dyn WalWriter>,
+        owner: CacheOwner,
+        syncs: PublicationSyncs,
+    ) -> MidgeResult<Self> {
+        Self::with_journal(writer, Authority::Private(owner), syncs)
     }
 
-    fn with_journal(writer: Box<dyn WalWriter>, authority: Authority) -> MidgeResult<Self> {
+    pub(super) fn root_sync_counts(&self) -> PublicationSyncSnapshot {
+        self.journal
+            .as_ref()
+            .map(|journal| journal.syncs.snapshot())
+            .unwrap_or_default()
+    }
+
+    fn with_journal(
+        writer: Box<dyn WalWriter>,
+        authority: Authority,
+        syncs: PublicationSyncs,
+    ) -> MidgeResult<Self> {
         let prefix = writer
             .selected_prefix()
             .ok_or_else(|| MidgeError::Fenced("journal writer has no selection".into()))?;
@@ -80,6 +98,7 @@ impl WalState {
             selected: Some(prefix),
             journal: Some(Box::new(SelectedJournal {
                 authority,
+                syncs,
                 writer: Mutex::new(Some(writer)),
             })),
             ..Self::new(WalHistory::in_memory(prefix.writer_epoch))

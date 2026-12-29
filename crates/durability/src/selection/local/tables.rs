@@ -161,10 +161,12 @@ impl<'a> TableFactory<'a> {
         through: u64,
         budget: &ResourceBudget,
     ) -> MidgeResult<FrozenFlush<'s>> {
+        cntryl_midge_core::failpoints::fail_point!("midge::recovery::before_name_reservation");
         let mut writer = self.create_for_compaction(budget.clone())?;
         let name = writer
             .output_name()
             .ok_or_else(|| invalid("missing V6 output ID"))?;
+        cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_name_reservation");
         source.visit_frozen_versions(budget, |key, value, seq, expiration, op| {
             writer.add_sorted_with_meta(key, value, seq, entry_type_of(op), expiration)
         })?;

@@ -29,6 +29,7 @@ fn paused_writer(
     let root = fixture.dialect.path(CloudObjectLayout::LEASE_OBJECT_KEY);
     let (entered, held) = bounded(1);
     let mut uploaded = false;
+    let mut table_held = false;
     let server = NativeHttpServer::start(move |_, request| {
         if request.method == "PUT" {
             let segment = request.path.starts_with(&wal);
@@ -39,13 +40,15 @@ fn paused_writer(
             }
             let point = match &pause {
                 Pause::Upload => segment.then_some(PauseAt::Request),
-                Pause::Table => request
-                    .path
-                    .starts_with(&tables)
-                    .then_some(PauseAt::Request),
+                // Shutdown can checkpoint another table. Only hold the
+                // upload that the test explicitly releases.
+                Pause::Table if !table_held && request.path.starts_with(&tables) => {
+                    table_held = true;
+                    Some(PauseAt::Request)
+                }
                 Pause::Publication => publication.then_some(PauseAt::Request),
                 Pause::Control(armed) if request.path == root => armed.try_recv().ok(),
-                Pause::Control(_) => None,
+                Pause::Table | Pause::Control(_) => None,
             };
             if let Some(point) = point {
                 let path = request.path.clone();
@@ -181,15 +184,14 @@ fn should_keep_writes_in_order_when_a_cloud_grant_is_pending() -> MidgeResult<()
     ));
     assert_eq!(before, None);
     assert!(genesis.sequence_limit < commits[0] && commits[0] < commits[1]);
-    let rows = shared_rows(&shared)?;
-    assert_eq!(
-        &rows[5..],
-        [
+    verify_released_rows(
+        &fixture,
+        &shared,
+        &[
             (b"first".to_vec(), commits[0]),
-            (b"second".to_vec(), commits[1])
-        ]
-    );
-    Ok(())
+            (b"second".to_vec(), commits[1]),
+        ],
+    )
 }
 
 #[test]
@@ -337,6 +339,6 @@ fn should_drain_publication_when_shutdown_interrupts_a_pending_cloud_ack() -> Mi
     ));
     assert!(!returned_early);
     assert_eq!(before.len(), 0);
-    assert_eq!(shared_rows(&shared)?, [(b"pending".to_vec(), sequence)]);
+    verify_released_rows(&fixture, &shared, &[(b"pending".to_vec(), sequence)])?;
     Ok(())
 }

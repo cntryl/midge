@@ -1525,6 +1525,15 @@ impl CompactionJobActor {
             error => error,
         })?;
         check_manual_deadline(work.manual_deadline, "after compute")?;
+        if selected.is_some()
+            && output_ssts.is_empty()
+            && !plan.point_tombstone_gc_eligible
+            && !plan.range_tombstone_gc_eligible
+        {
+            return Err(MidgeError::Corruption(
+                "compaction produced no tables without a tombstone collection proof".into(),
+            ));
+        }
         Ok(output_ssts)
     }
 

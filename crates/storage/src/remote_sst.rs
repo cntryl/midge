@@ -49,6 +49,7 @@ impl RemoteSstFile {
             Some(ObjectGeneration::S3(id)) => ("s3", id.as_str()),
             Some(ObjectGeneration::Azure(id)) => ("azure", id.as_str()),
             Some(ObjectGeneration::Gcs(id)) => ("gcs", id.as_str()),
+            Some(ObjectGeneration::FileSystem(id)) => ("fs", id.as_str()),
             None => ("etag", ""),
         };
         format!(

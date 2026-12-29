@@ -95,6 +95,13 @@ struct Driver {
 }
 
 pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions> {
+    builder(root, fixture)?.build()
+}
+
+pub(super) fn builder(
+    root: &Path,
+    fixture: Fixture,
+) -> MidgeResult<cntryl_midge::OpenOptionsBuilder> {
     let builder = match fixture.backend {
         Backend::Local => OpenOptions::local(root),
         Backend::CloudSimulated => OpenOptions::cloud_simulated(root, "discovery", "model/"),
@@ -120,7 +127,7 @@ pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions>
             )
         }
     };
-    builder
+    Ok(builder
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
         .transaction_memory_pool_size(match fixture.read_path {
             ReadPath::Resident => 2 * 1024 * 1024,
@@ -128,8 +135,7 @@ pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions>
         })
         .with_memtable_size_limit(64 * 1024)
         .with_memtable_flush_threshold(64 * 1024)
-        .background_compaction(false)
-        .build()
+        .background_compaction(false))
 }
 
 impl Driver {

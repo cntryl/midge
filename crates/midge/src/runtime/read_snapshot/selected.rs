@@ -114,8 +114,14 @@ impl SelectedTables {
         )
     }
 
-    pub(super) fn reader(&self, file: &FileMeta) -> MidgeResult<Arc<Reader<'static>>> {
-        self.readers.get(&file.name, &self.memory)
+    pub(super) fn reader(
+        &self,
+        file: &FileMeta,
+        diagnostics: &Arc<crate::diagnostics::RuntimeDiagnostics>,
+    ) -> MidgeResult<Arc<Reader<'static>>> {
+        let reader = self.readers.get(&file.name, &self.memory)?;
+        reader.observe_reads(diagnostics);
+        Ok(reader)
     }
     /// The caller has verified that the catalog belongs to the pinned root.
     /// Building this shared view performs all potentially failing table opens.
@@ -340,7 +346,9 @@ impl ReadSnapshot {
 
     pub(super) fn scan_reader(&self, file: &FileMeta) -> MidgeResult<ScanReader> {
         match &self.sst_view.selected {
-            Some(tables) => tables.reader(file).map(ScanReader::Selected),
+            Some(tables) => tables
+                .reader(file, &self.diagnostics)
+                .map(ScanReader::Selected),
             None => self.scan_sst_reader(file).map(ScanReader::File),
         }
     }

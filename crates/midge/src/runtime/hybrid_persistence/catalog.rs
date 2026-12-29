@@ -43,6 +43,7 @@ impl std::ops::Deref for AdmittedCatalog {
     }
 }
 impl AdmittedCatalog {
+    #[cfg(test)]
     pub(super) fn empty(storage: &HybridStorage, epoch: u64) -> MidgeResult<Self> {
         let catalog = WalPublicationCatalog::empty(epoch).map_err(MidgeError::Internal)?;
         Ok(Self {
@@ -81,6 +82,7 @@ impl AdmittedCatalog {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn fence_to(&mut self, writer_epoch: u64) -> Result<bool, CatalogRefusal> {
         self.catalog.fence_to(writer_epoch)
     }
@@ -96,6 +98,7 @@ impl AdmittedCatalog {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn set_aside_suffix(
         &mut self,
         fencing_epoch: u64,
@@ -362,7 +365,8 @@ impl<T> Mutation<T> {
 /// What a mutation does when no catalog exists yet.
 #[derive(Clone, Copy)]
 pub(super) enum Missing {
-    /// Create an empty one owned by this epoch (lease acquisition).
+    /// Seed a catalog for isolated provider tests.
+    #[cfg(test)]
     Create(u64),
     /// Refuse: every other mutation needs an existing catalog.
     Refuse,
@@ -408,6 +412,7 @@ pub(super) fn mutate_wal_catalog_within<T, R>(
         match load_and_repair_catalog_with_authority(storage, deadline, validate)? {
             Some(authority) => (authority.catalog, Some(authority.primary), None),
             None => match missing {
+                #[cfg(test)]
                 Missing::Create(epoch) => (AdmittedCatalog::empty(storage, epoch)?, None, None),
                 Missing::Refuse => {
                     return Err(MidgeError::Internal(

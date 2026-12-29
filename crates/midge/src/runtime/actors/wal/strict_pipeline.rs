@@ -22,7 +22,10 @@ impl WalActor {
             .is_some_and(cntryl_midge_durability::wal::WalWriter::supports_sync_submission)
     }
 
-    pub(crate) fn prepared_retained_bytes(prepared: &[PreparedTransactionAppend]) -> usize {
+    pub(crate) fn prepared_retained_bytes(
+        prepared: &[PreparedTransactionAppend],
+        selected: bool,
+    ) -> usize {
         prepared.iter().fold(0usize, |total, unit| {
             let operations = unit.apply_ops.iter().fold(0usize, |bytes, op| {
                 let payload = match op {
@@ -41,12 +44,19 @@ impl WalActor {
             total
                 .saturating_add(std::mem::size_of::<PreparedTransactionAppend>())
                 .saturating_add(operations)
-                .saturating_add(
-                    unit.wal_batch
-                        .unit
-                        .as_ref()
-                        .map_or(0, |wal| wal.retained_memory_bound().unwrap_or(usize::MAX)),
-                )
+                .saturating_add(unit.wal_batch.unit.as_ref().map_or(0, |wal| {
+                    // Apply operations and the queued WAL records share
+                    // Bytes. The journal charges its own copy and frame.
+                    if selected {
+                        wal.operations
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<
+                                cntryl_midge_durability::wal::WalRecord,
+                            >())
+                    } else {
+                        wal.retained_memory_bound().unwrap_or(usize::MAX)
+                    }
+                }))
         })
     }
 

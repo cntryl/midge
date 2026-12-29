@@ -1,11 +1,10 @@
-//! #808 WAL authority regressions: the native-provider predecessor cache, and
-//! salvage substituting an intact local segment for a damaged cloud copy.
+//! #808 WAL authority regressions: native-provider predecessor cache and
+//! strict refusal of damaged cloud publication members.
 use crate::common::crash;
 use cntryl_midge::__internal::simulation::SimulatedClock;
-use cntryl_midge::__internal::wal::catalog::WalPublicationCatalog;
 #[cfg(feature = "sqrzl-tests")]
 use cntryl_midge::{CloudProviderConfig, CloudStorageLocation};
-use cntryl_midge::{Engine, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions};
+use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
 #[cfg(feature = "sqrzl-tests")]
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -62,7 +61,7 @@ fn should_abort_predecessor_when_audit_child_is_requested() {
     };
     let case: Case = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let _scenario = fail::FailScenario::setup();
-    fail::cfg("midge::cloud::inject_fail_wal_upload", "return").unwrap();
+    fail::cfg("midge::cloud::before_wal_upload", "pause").unwrap();
     let engine = Engine::open(options(&case, &case.root)).unwrap();
     let cf = engine.get_column_family("default").unwrap();
     // Act
@@ -155,60 +154,43 @@ const SUBSTITUTE_CHILD: &str =
     "wal_authority_regressions::should_abort_before_local_retirement_when_substitute_child_is_requested";
 const SUBSTITUTE_ENV: &str = "MIDGE_808_SUBSTITUTE_ROOT";
 const SUBSTITUTE_SCENARIO: &str = "substitute-upload-collision";
-/// Cloud-mode local retirement of an acknowledged segment, before the ledger
-/// records it.
+/// The remote control selects the sealed member before cache retirement.
 const LOCAL_RETIREMENT: &str = "midge::cloud::before_local_wal_retirement";
 const SUBSTITUTE_LEASE_TTL: Duration = Duration::from_secs(30);
 const SUBSTITUTE_REPAIR_CHILD: &str =
     "wal_authority_regressions::should_abort_during_substitute_repair_child_when_requested";
 const SUBSTITUTE_REPAIR_ENV: &str = "MIDGE_808_SUBSTITUTE_REPAIR_TRIGGER";
 const SUBSTITUTE_REPAIR_SCENARIO: &str = "substitute-repair";
-const AFTER_SUBSTITUTE_CHECKPOINT: &str =
-    "midge::startup::substituted_wal_after_checkpoint_before_catalog_retire";
-const AFTER_SUBSTITUTE_CATALOG_RETIRE: &str =
-    "midge::startup::substituted_wal_after_catalog_retire_before_local_rebase";
+const BEFORE_TAKEOVER: &str = "midge::startup::before_cache_takeover";
+const BEFORE_REBASE: &str = "midge::startup::after_cache_takeover_before_rebase";
 
 fn substitute_options(root: &Path, clock: SimulatedClock) -> OpenOptions {
     OpenOptions::cloud_simulated(root, "audit", "substitute")
         .background_compaction(false)
         .runtime_response_timeout(Duration::from_secs(5))
         .storage_io_timeout(Duration::from_secs(2))
-        .recovery_policy(RecoveryPolicy::Salvage)
         .lease_ttl(SUBSTITUTE_LEASE_TTL)
         .lease_clock_for_testing(Arc::new(clock))
         .build()
         .unwrap()
 }
 
-fn prepare_damaged_substituted_segment(root: &Path) -> (std::path::PathBuf, Vec<u8>) {
-    // Arrange: a predecessor leaves its cataloged local WAL before retiring
-    // it, then the test damages only the immutable cloud object.
+fn prepare_acknowledged_segment(root: &Path) -> std::path::PathBuf {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", SUBSTITUTE_CHILD, "--nocapture"])
         .env(SUBSTITUTE_ENV, root);
     crash::run_child_expect_abort(&mut child, SUBSTITUTE_SCENARIO, LOCAL_RETIREMENT, root);
-    let catalog = WalPublicationCatalog::decode(
-        &std::fs::read(root.join("cloud_store/wal/publication-catalog.v1.json")).unwrap(),
-    )
-    .unwrap();
-    let entry = catalog
-        .entries()
-        .first()
-        .expect("acknowledged segment cataloged");
-    let id = entry.id();
-    let remote = root.join("cloud_store").join(entry.object_key());
+    assert!(crate::common::selected_cloud_root(root).wal.is_some());
+    let [remote]: [std::path::PathBuf; 1] =
+        crate::cloud_wal_fixture::remote_wal_segments(&root.join("cloud_store/wal"))
+            .try_into()
+            .expect("exactly one published WAL");
     let original = std::fs::read(&remote).unwrap();
-    let local = std::fs::read(
-        root.join("wal")
-            .join(cntryl_midge::__internal::wal::segment_file_name(id)),
-    )
-    .expect("the crash kept the acknowledged segment's local copy");
-    assert_eq!(local, original, "the local member is the cataloged bytes");
-    let mut corrupt = original;
-    corrupt[8] ^= 1;
-    std::fs::write(&remote, &corrupt).unwrap();
-    (remote, corrupt)
+    let local = std::fs::read(crate::common::first_wal_segment(&root.join("cache")))
+        .expect("the crash kept the acknowledged segment's local copy");
+    assert_eq!(local, original, "the local member is the selected bytes");
+    remote
 }
 
 #[test]
@@ -256,66 +238,49 @@ fn should_abort_during_substitute_repair_child_when_requested() {
 }
 
 #[test]
-fn should_allow_strict_writes_when_salvage_substitutes_intact_local_segment() {
-    // Arrange: a process dies after segment 1 is cataloged and acknowledged
-    // but before its local copy retires, so the WAL ledger still names an
-    // intact local member. Then the cataloged remote object is damaged.
+fn should_refuse_damaged_cloud_segment_even_when_an_old_local_copy_exists() {
+    // Arrange: damage the selected object while retaining the private bytes.
     let dir = tempfile::tempdir().unwrap();
-    let (remote, corrupt) = prepare_damaged_substituted_segment(dir.path());
+    let remote = prepare_acknowledged_segment(dir.path());
+    let mut corrupt = std::fs::read(&remote).unwrap();
+    corrupt[8] ^= 1;
+    std::fs::write(&remote, &corrupt).unwrap();
+    let control = std::fs::read(dir.path().join("cloud_store/midge_primary_lease.json")).unwrap();
     // The restarted process's clock runs past the dead one's lease.
     let clock = SimulatedClock::new();
     clock.advance(SUBSTITUTE_LEASE_TTL * 2);
 
-    // Act: the real startup planner substitutes the verified local bytes.
-    let mut recovered = Engine::open(substitute_options(dir.path(), clock)).unwrap();
-    let cf = recovered.get_column_family("default").unwrap();
-    assert_eq!(get(&recovered, b"seed"), Some(b"value".to_vec()));
-    let mut tx = recovered
-        .begin_tx(cf.id(), TransactionMode::ReadWrite)
-        .unwrap();
-    tx.put(b"after-salvage".to_vec(), b"new".to_vec(), None)
-        .unwrap();
-    let commit = tx.commit(WriteOptions::cloud_strict());
-    let shutdown = recovered.shutdown(Duration::from_secs(10));
+    // Act: strict writable startup refuses the damaged authoritative object.
+    let recovered = Engine::open(substitute_options(dir.path(), clock));
 
-    // Assert: the damaged immutable key is not overwritten by the substitute.
-    assert!(
-        commit.is_ok(),
-        "substituted old identity blocks new strict writes: {commit:?}"
-    );
-    assert!(
-        shutdown.is_ok(),
-        "recovered engine shutdown failed: {shutdown:?}"
-    );
+    // Assert: refusal leaves the damaged immutable object unchanged.
+    assert!(matches!(
+        recovered,
+        Err(cntryl_midge::MidgeError::Corruption(_))
+    ));
     assert_eq!(std::fs::read(&remote).unwrap(), corrupt);
-
-    // Arrange: reopen after the repair's SST and catalog authority are durable.
-    let reopen_clock = SimulatedClock::new();
-    reopen_clock.advance(SUBSTITUTE_LEASE_TTL * 2);
-
-    // Act
-    let mut reopened = Engine::open(substitute_options(dir.path(), reopen_clock)).unwrap();
-
-    // Assert: both the substituted row and successor commit survive the reopen.
-    assert_eq!(get(&reopened, b"seed"), Some(b"value".to_vec()));
-    assert_eq!(get(&reopened, b"after-salvage"), Some(b"new".to_vec()));
-    assert!(reopened.shutdown(Duration::from_secs(10)).is_ok());
+    assert_eq!(
+        std::fs::read(dir.path().join("cloud_store/midge_primary_lease.json")).unwrap(),
+        control
+    );
 }
 
 #[test]
-fn should_recover_substitute_repair_when_crash_precedes_catalog_retirement() {
-    recover_substitute_repair_after_crash_at(AFTER_SUBSTITUTE_CHECKPOINT);
+fn should_resume_verified_cache_when_crash_precedes_takeover() {
+    recover_cache_after_crash_at(BEFORE_TAKEOVER);
 }
 
 #[test]
-fn should_recover_substitute_repair_when_crash_follows_catalog_retirement() {
-    recover_substitute_repair_after_crash_at(AFTER_SUBSTITUTE_CATALOG_RETIRE);
+fn should_resume_verified_cache_when_crash_follows_takeover_before_rebase() {
+    recover_cache_after_crash_at(BEFORE_REBASE);
 }
 
-fn recover_substitute_repair_after_crash_at(trigger: &str) {
-    // Arrange: preserve the acknowledged cache and damage the remote copy.
+fn recover_cache_after_crash_at(trigger: &str) {
+    // Arrange: the private copy still exists when the first owner dies.
     let dir = tempfile::tempdir().unwrap();
-    let (remote, corrupt) = prepare_damaged_substituted_segment(dir.path());
+    let remote = prepare_acknowledged_segment(dir.path());
+    let original = std::fs::read(&remote).unwrap();
+    let selected = crate::common::selected_cloud_root(dir.path());
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", SUBSTITUTE_REPAIR_CHILD, "--nocapture"])
@@ -324,13 +289,25 @@ fn recover_substitute_repair_after_crash_at(trigger: &str) {
 
     // Act: crash at the selected durable authority boundary, then recover normally.
     crash::run_child_expect_abort(&mut child, SUBSTITUTE_REPAIR_SCENARIO, trigger, dir.path());
+    let interrupted = crate::common::selected_cloud_root(dir.path());
+    assert_eq!(
+        interrupted.epoch,
+        selected.epoch + u64::from(trigger == BEFORE_REBASE)
+    );
+    if trigger == BEFORE_TAKEOVER {
+        assert_eq!(interrupted.wal, selected.wal);
+    } else {
+        // Taking over can extend the history with the former active header.
+        assert!(interrupted.wal.is_some());
+        assert_eq!(interrupted.retired, selected.retired);
+        assert_eq!(interrupted.anchor, selected.anchor);
+    }
     let clock = SimulatedClock::new();
     clock.advance(SUBSTITUTE_LEASE_TTL * 4);
     let mut recovered = Engine::open(substitute_options(dir.path(), clock)).unwrap();
 
-    // Assert: acknowledged data remains available, the damaged key is not
-    // overwritten, and the interrupted repair can finish on the next open.
+    // Assert: the next owner resumes the exact immutable publication.
     assert_eq!(get(&recovered, b"seed"), Some(b"value".to_vec()));
-    assert_eq!(std::fs::read(&remote).unwrap(), corrupt);
+    assert_eq!(std::fs::read(&remote).unwrap(), original);
     assert!(recovered.shutdown(Duration::from_secs(10)).is_ok());
 }

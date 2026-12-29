@@ -13,8 +13,8 @@ This matrix defines what Midge supports today and what must be true before a cap
 | `WriteOptions::best_effort()` | Supported with explicit caveats | Supported only for documented reloadable-data workflows |
 | `WriteOptions::cloud_async()` | Supported as the non-blocking cloud-backed durability mode | Freeze semantics at 1.0 |
 | `WriteOptions::cloud_strict()` | Supported as the waited-for cloud durability mode | Freeze semantics at 1.0 |
-| `RecoveryPolicy::Strict` | Supported | Production recovery default |
-| `RecoveryPolicy::Salvage` | Diagnostic/degraded path | Keep out of production contract unless explicitly promoted |
+| Writable recovery | Strict only; unsupported or damaged formats fail closed | Keep strict refusal behavior at every open entry point |
+| Read-only salvage | FORMAT 11 CLI export only | Preserve evidence and never activate a salvaged store for writes |
 | Verification APIs | Present; CLI JSON uses schema version 1 | Preserve the CLI JSON and process exit-code contracts; stabilize Rust API compatibility and operator guidance before 1.0 |
 | Offline `midge verify` | Present | Required part of upgrade/recovery workflow before 1.0 |
 

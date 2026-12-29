@@ -6,18 +6,21 @@ use super::{
     ResourceReservation, RwLock, Sender, WalWriter, Worker, WriteAuthority,
 };
 use crate::lease::LeaderStore;
+use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{local, Catalog, Identity, Root, MAX_ROOT_BYTES};
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_table::sst::v6::TAIL_BYTES;
 
 mod publication;
+use super::super::retirement::Views;
 pub use publication::{CatalogEdit, CatalogOutcome};
 
 /// A verified cut remains immutable across later WAL and catalog publications.
 pub struct LocalSelection {
+    views: Arc<Views>,
     pub(in crate::selection::local) fs: Arc<dyn Fs>,
-    root: Root,
+    root: Arc<Root>,
     catalog: Catalog,
     _charge: ResourceReservation,
 }
@@ -40,7 +43,20 @@ impl LocalSelection {
         &self.catalog
     }
 
-    fn read(journal: &Journal, deadline: OperationDeadline) -> MidgeResult<Self> {
+    /// Register the immutable family view while this catalog is still pinned.
+    /// The journal releases its protection when the last reader drops the set.
+    ///
+    /// # Errors
+    /// Returns a resource limit if the pin cannot be retained.
+    pub fn protect_view(&self, names: &Arc<std::collections::HashSet<String>>) -> MidgeResult<()> {
+        self.views.track(names)
+    }
+
+    fn read(
+        journal: &Journal,
+        deadline: OperationDeadline,
+        views: Arc<Views>,
+    ) -> MidgeResult<Self> {
         journal.ready()?;
         let selected = &journal.selector.selected;
         let payload = usize::try_from(selected.manifest.length + selected.intents.length)
@@ -64,8 +80,9 @@ impl LocalSelection {
         catalog.validate_root(selected)?;
         check_selection(journal, deadline)?;
         Ok(Self {
+            views,
             fs,
-            root: selected.clone(),
+            root: Arc::new(selected.clone()),
             catalog,
             _charge: charge,
         })
@@ -81,10 +98,13 @@ fn check_selection(journal: &Journal, deadline: OperationDeadline) -> MidgeResul
     selector
         .lease
         .with_writer_epoch(
-            &hex::encode(root.owner),
+            &selector.lease.journal_holder(root.owner),
             root.epoch,
             remaining(deadline)?.min(DEFAULT_STORAGE_IO_TIMEOUT),
-            &mut || observed = local::read(selector.fs.as_ref(), root.database),
+            &mut || {
+                observed = local::check_namespace(selector.fs.as_ref(), selector.namespace)
+                    .and_then(|()| local::read(selector.fs.as_ref(), root.database));
+            },
         )
         .map_err(|error| error.into_writer_effect_error("local catalog selection"))?;
     if observed? != *root {
@@ -108,6 +128,7 @@ pub struct CatalogHandle {
     progress: Arc<Mutex<Progress>>,
     authority: Arc<RwLock<Option<WriteAuthority>>>,
     memory: ResourceBudget,
+    accounting: Option<(Owner, Origin, Medium)>,
 }
 
 impl Journal {
@@ -129,6 +150,7 @@ impl Journal {
             progress: writer.progress.clone(),
             authority: writer.authority.clone(),
             memory: writer.memory.clone(),
+            accounting: None,
         };
         Ok((Box::new(writer), handle))
     }
@@ -138,6 +160,8 @@ pub(super) struct Publication {
     expected: Root,
     id: Identity,
     edit: CatalogEdit,
+    table_memory: ResourceBudget,
+    accounting: Option<(Owner, Origin, Medium)>,
     _charge: ResourceReservation,
 }
 
@@ -156,6 +180,16 @@ pub(super) enum CatalogRequest {
 }
 
 impl CatalogHandle {
+    /// Attribute this task's prepared and settled table edits to its original
+    /// owner and origin, even if the writer finishes after a caller timeout.
+    #[must_use]
+    pub fn with_accounting(&self, owner: &Owner, origin: Origin, medium: Medium) -> Self {
+        Self {
+            accounting: Some((owner.clone(), origin, medium)),
+            ..self.clone()
+        }
+    }
+
     /// Obtain the verified selection at one point in the WAL worker's queue.
     ///
     /// # Errors
@@ -199,6 +233,8 @@ impl CatalogHandle {
                 expected: expected.clone(),
                 id,
                 edit,
+                table_memory: self.memory.clone(),
+                accounting: self.accounting.clone(),
                 _charge: charge,
             }),
             response,
@@ -256,8 +292,15 @@ impl Worker {
             } => {
                 let result = with_effect(effect, || {
                     remaining(deadline)?;
-                    LocalSelection::read(self.log.journal(), deadline)
+                    LocalSelection::read(
+                        self.log.journal(),
+                        deadline,
+                        self.retirement.views.clone(),
+                    )
                 });
+                if let Ok(selected) = &result {
+                    self.retirement.pin(&selected.root);
+                }
                 self.catalog_reply(&response, result)
             }
             CatalogRequest::Publish {
@@ -280,7 +323,25 @@ impl Worker {
                         return Err(MidgeError::WriteConflict("stale catalog selection".into()));
                     }
                     check_selection(journal, deadline)?;
-                    publication.edit.apply(journal, publication.id, deadline)
+                    let previous = journal.selector.selected.clone();
+                    let tables =
+                        super::super::retirement::Tables::capture(journal, &publication.edit);
+                    let operation = publication.accounting.map(|(owner, origin, medium)| {
+                        owner.begin(OperationKind::Checkpoint, origin, medium)
+                    });
+                    let result = publication.edit.apply(
+                        journal,
+                        publication.id,
+                        deadline,
+                        &publication.table_memory,
+                        operation.as_ref(),
+                    );
+                    if let Some(operation) = operation {
+                        operation.finish(result.is_ok());
+                    }
+                    let outcome = result?;
+                    self.retirement.defer(journal, &previous, tables);
+                    Ok(outcome)
                 });
                 self.catalog_reply(&response, result)
             }

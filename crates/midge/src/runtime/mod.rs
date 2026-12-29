@@ -11,7 +11,6 @@
 //! - **Actors**: Stateless handlers that process messages and return state updates
 
 pub mod actors;
-pub(crate) mod cloud_startup;
 pub(crate) mod ddl;
 pub mod durability;
 pub mod event_loop;
@@ -19,10 +18,11 @@ pub mod frontiers;
 pub(crate) mod hybrid_persistence;
 pub(crate) mod keyed_group_commit;
 pub(crate) mod memory;
-pub(crate) mod prepared_recovery;
 pub(crate) mod range_cover;
 pub(crate) mod read_resources;
 pub mod read_snapshot;
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) mod recovery_progress_fixture;
 pub(crate) mod retry_schedule;
 pub mod snapshot_cache;
 pub(crate) mod snapshot_pins;

@@ -212,6 +212,65 @@ fn should_reject_windows_case_alias_before_mutation() {
 }
 
 #[test]
+fn should_preserve_both_paths_when_the_cloud_inventory_does_not_match_its_cut(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let options = |path: &Path| OpenOptions::cloud_simulated(path, "bucket", "prefix").build();
+    let engine = Engine::open(options(&directory.path().join("source"))?)?;
+    let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    let timeout = Duration::from_secs(10);
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    let original = engine.backup_to(&first, timeout)?;
+    let other = engine.backup_to(&second, timeout)?;
+    assert_eq!(original.durability_frontier, other.durability_frontier);
+    assert_ne!(original.backup_id, other.backup_id);
+    let wal = original
+        .objects
+        .iter()
+        .find(|entry| entry.path.starts_with("cloud_store/wal/"))
+        .expect("selected WAL object");
+    for defect in ["changed WAL", "foreign CUT", "extra object"] {
+        let attempt = tempfile::tempdir_in(directory.path())?;
+        let artifact = attempt.path().join("backup");
+        let target = attempt.path().join("restored");
+        for entry in &original.objects {
+            let path = artifact.join(&entry.path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::copy(first.join(&entry.path), path)?;
+        }
+        match defect {
+            "changed WAL" => {
+                let path = artifact.join(&wal.path);
+                let mut bytes = std::fs::read(&path)?;
+                bytes[0] ^= 1;
+                std::fs::write(path, bytes)?;
+            }
+            "foreign CUT" => {
+                std::fs::copy(second.join("CUT"), artifact.join("CUT"))?;
+            }
+            _ => std::fs::write(artifact.join("cloud_store/unknown"), b"extra")?,
+        }
+        let before = inventory(&artifact);
+
+        // Act
+        let result = Engine::restore_backup(&artifact, options(&target)?);
+
+        // Assert
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(_))),
+            "{defect}: {result:?}"
+        );
+        assert!(!target.exists(), "{defect}");
+        assert_eq!(inventory(&artifact), before, "{defect}");
+    }
+    Ok(())
+}
+
+#[test]
 fn should_enforce_path_isolation_when_using_relative_cloud_simulated_paths() {
     // Arrange
     let cwd = std::env::current_dir().unwrap();

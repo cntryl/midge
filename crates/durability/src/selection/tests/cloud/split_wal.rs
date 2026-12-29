@@ -5,6 +5,7 @@ use crate::selection::{
         cache::append_one,
         wal::{batch, row},
     },
+    wal::SegmentWriter,
 };
 use cntryl_midge_core::common::{
     resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT,
@@ -46,6 +47,30 @@ fn replace_wal_claim(
 }
 
 #[test]
+fn should_refuse_an_upload_when_the_wal_namespace_changes_after_planning() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::eager();
+    let store = split(&objects, &SimulatedClock::new())?;
+    let deadline = OperationDeadline::unbounded();
+    let writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let mut segment = SegmentWriter::start(Vec::new(), &store.read(&deadline)?, 1, None)?;
+    segment.append(batch(1, 1), [Ok([row(2)])])?;
+    let (body, sealed, _) = segment.seal()?;
+    let plan = writer.upload_plan()?;
+    replace_wal_claim(&objects, &deadline)?;
+    let before = objects.image();
+
+    // Act
+    let staged = plan.stage(&body, sealed, None, &deadline);
+
+    // Assert
+    assert!(staged.is_err(), "uploaded into a replaced WAL store");
+    assert_eq!(objects.image().objects, before.objects);
+    assert_eq!(writer.wal_tip(), None);
+    Ok(())
+}
+
+#[test]
 fn should_reject_a_staged_receipt_when_the_wal_namespace_changes() -> MidgeResult<()> {
     // Arrange
     let objects = SimulatedObjectStore::eager();
@@ -61,11 +86,10 @@ fn should_reject_a_staged_receipt_when_the_wal_namespace_changes() -> MidgeResul
         writer
             .upload_plan()?
             .stage_cached(&device.fs(), sealed.segment, &memory, &deadline)?;
-    let control = "control/midge_primary_lease.json";
-    let before = objects.object(control).unwrap();
+    replace_wal_claim(&objects, &deadline)?;
+    let before = objects.image();
 
     // Act
-    replace_wal_claim(&objects, &deadline)?;
     let published = writer.publish_wal([10; 16], &staged, &deadline);
 
     // Assert
@@ -73,9 +97,47 @@ fn should_reject_a_staged_receipt_when_the_wal_namespace_changes() -> MidgeResul
         published.is_err(),
         "selected a receipt from a replaced WAL store"
     );
-    assert_eq!(objects.object(control), Some(before));
+    assert_eq!(objects.image().objects, before.objects);
     assert_eq!(writer.wal_tip(), None);
     assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_leave_the_live_suffix_untouched_when_the_wal_claim_changes_before_retirement(
+) -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::eager();
+    let store = split(&objects, &SimulatedClock::new())?;
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let family = writer.create_family("events", [8; 16], &deadline)?;
+    let root = store.read(&deadline)?;
+    let plan = writer.upload_plan()?;
+    // Dropping events covers only the first segment. Retirement must
+    // preserve the second segment in a rewritten history page.
+    for (id, begin, cf, publication) in [(1, 1, family, [9; 16]), (2, 5, 0, [10; 16])] {
+        let previous = writer.wal_tip();
+        let mut segment = SegmentWriter::start(Vec::new(), &root, id, previous)?;
+        let mut txn = batch(begin, 1);
+        txn.family = cf;
+        let mut record = row(begin + 1);
+        record.cf_id = cf;
+        segment.append(txn, [Ok([record])])?;
+        let (body, sealed, _) = segment.seal()?;
+        let staged = plan.stage(&body, sealed, previous, &deadline)?;
+        writer.publish_wal(publication, &staged, &deadline)?;
+    }
+    writer.drop_family(family, [11; 16], &deadline)?;
+    replace_wal_claim(&objects, &deadline)?;
+    let before = objects.image();
+
+    // Act
+    let retired = writer.retire_covered([12; 16], &deadline);
+
+    // Assert
+    assert!(retired.is_err(), "retired WAL under a replaced claim");
+    assert_eq!(objects.image().objects, before.objects);
     Ok(())
 }
 

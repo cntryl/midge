@@ -576,6 +576,7 @@ impl RuntimeState {
         self.recovery.opened_in_salvage_mode
     }
 
+    #[cfg(test)]
     pub fn mark_opened_in_salvage_mode(&mut self) {
         self.recovery.opened_in_salvage_mode = true;
     }

@@ -443,14 +443,15 @@ fn should_preserve_snapshot_isolation_when_spill_pressure_is_released() {
 
     // Act: consume real caller-owned spill capacity while the old snapshot lives.
     let mut expected = rewrite_rows_under_snapshot(&engine, &cf, &old, &initial);
-    let (hog, spill_charge) = exhaust_spill_capacity(&engine, &cf, directory.path());
+    let cache = directory.path().join("cache");
+    let (hog, spill_charge) = exhaust_spill_capacity(&engine, &cf, &cache);
     assert_rejects_write_under_pressure(&engine, &cf);
     assert_exact(&old, &initial);
     let current = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
     assert_exact(&current, &expected);
     drop(current);
     drop(hog);
-    assert_spill_capacity_released(&engine, directory.path(), spill_charge);
+    assert_spill_capacity_released(&engine, &cache, spill_charge);
     let mut resumed = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();

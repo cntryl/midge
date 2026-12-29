@@ -18,12 +18,11 @@ impl cntryl_midge::Clock for TtlClock {
 }
 
 fn spill_runs(opts: &common::MidgeOptions) -> Vec<std::path::PathBuf> {
-    let root = match &opts.storage_mode {
-        common::StorageMode::LocalDisk { db_path } => db_path,
-        common::StorageMode::CloudBacked { local_cache_path } => local_cache_path,
+    let directory = match &opts.storage_mode {
+        common::StorageMode::LocalDisk { db_path } => db_path.join("txn"),
+        common::StorageMode::CloudBacked { local_cache_path } => local_cache_path.join("cache/txn"),
         common::StorageMode::Memory => panic!("spill fixtures require durable storage"),
     };
-    let directory = root.join("txn");
     if !directory.exists() {
         return Vec::new();
     }
@@ -4445,15 +4444,22 @@ mod transaction_semantics_hardening {
         key: &[u8],
         value: &[u8],
     ) -> (std::path::PathBuf, Vec<u8>) {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
         let mut seed = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin seed transaction");
         seed.put(key.to_vec(), value.to_vec(), None)
             .expect("put seed value");
+        // Force the target page outside the 64 KiB V6 tail cached on open.
+        // The existence check must read its bytes from the corrupted file.
+        let mut filler = vec![0; 96 * 1024];
+        StdRng::seed_from_u64(11).fill(filler.as_mut_slice());
+        seed.put(b"z-filler".to_vec(), filler, None)
+            .expect("fill later page");
         seed.commit(WriteOptions::sync()).expect("commit seed");
         engine.flush_cf(cf).expect("flush seed");
 
-        let sst_paths: Vec<_> = std::fs::read_dir(db_path.join("sst"))
+        let sst_paths: Vec<_> = std::fs::read_dir(db_path)
             .expect("read sst directory")
             .map(|entry| entry.expect("read SST directory entry"))
             .map(|entry| entry.path())
@@ -5109,17 +5115,11 @@ mod transaction_snapshot_tracking {
 
     fn wait_for_sst_files_removed(db_path: &Path, names: &[String], timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        while names
-            .iter()
-            .any(|name| db_path.join("sst").join(name).exists())
-            && Instant::now() < deadline
-        {
+        while names.iter().any(|name| db_path.join(name).exists()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            names
-                .iter()
-                .all(|name| !db_path.join("sst").join(name).exists()),
+            names.iter().all(|name| !db_path.join(name).exists()),
             "retired inputs should become reclaimable after the snapshot closes"
         );
     }
@@ -5678,7 +5678,7 @@ mod transaction_snapshot_tracking {
         assert!(
             retired_input_names
                 .iter()
-                .all(|name| db_path.join("sst").join(name.as_str()).exists()),
+                .all(|name| db_path.join(name.as_str()).exists()),
             "snapshot-pinned compaction inputs must remain on disk until the scan closes"
         );
         drop(read);
@@ -7406,7 +7406,7 @@ mod transaction_delete_range_window {
     fn spill_dir(opts: &MidgeOptions) -> std::path::PathBuf {
         match &opts.storage_mode {
             StorageMode::LocalDisk { db_path } => db_path.join("txn"),
-            StorageMode::CloudBacked { local_cache_path } => local_cache_path.join("txn"),
+            StorageMode::CloudBacked { local_cache_path } => local_cache_path.join("cache/txn"),
             StorageMode::Memory => unreachable!("memory mode never spills"),
         }
     }

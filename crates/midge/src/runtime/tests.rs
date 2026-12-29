@@ -259,15 +259,6 @@ impl CloudAsyncRuntime {
         .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
         let deadline =
             cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5));
-        crate::runtime::ddl::fence_remote_registry_on_startup(
-            &hybrid,
-            &crate::runtime::ddl::DdlLeaseAuthority {
-                store: Arc::clone(&leader_store),
-                holder_id: "test-writer".into(),
-                writer_epoch: 1,
-            },
-            &deadline,
-        )?;
         crate::runtime::hybrid_persistence::mirror_control_metadata_within(
             crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
                 cloud: &shared_metadata,
@@ -298,7 +289,6 @@ impl CloudAsyncRuntime {
             hybrid_storage: Some(hybrid),
             cloud_metadata_storage: Some(shared_metadata),
             cloud_runtime_policy: policy,
-            provider_ddl_fencing: true,
             leader_store: Some(Arc::clone(&leader_store)),
             leader_holder_id: Some("test-writer".into()),
             writer_epoch: 1,
@@ -2637,10 +2627,10 @@ fn should_count_abandoned_request_given_routed_transaction_when_caller_times_out
 fn should_defer_layout_mutating_messages_when_publication_gate_classifies() {
     // Arrange
     let deferred = vec![
-        RuntimeMsg::ManifestPersist {
+        RuntimeMsg::Test(crate::runtime::TestRuntimeMsg::ManifestPersist {
             request_id: 1,
             origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-        },
+        }),
         RuntimeMsg::ManifestCreateColumnFamily {
             request_id: 2,
             name: "cf".to_string(),
@@ -2756,10 +2746,10 @@ fn should_classify_messages_when_verification_barrier_is_active() {
             sequence: 1,
             wait_for_ack: false,
         },
-        RuntimeMsg::ManifestPersist {
+        RuntimeMsg::Test(crate::runtime::TestRuntimeMsg::ManifestPersist {
             request_id: 5,
             origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-        },
+        }),
         RuntimeMsg::CompactAll { request_id: 6 },
     ];
     let deferred = vec![

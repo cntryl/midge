@@ -67,7 +67,7 @@ fn should_reject_local_metadata_changed_after_the_final_handoff_confirmation() {
     };
     let incumbent = Engine::open(options(1).build().unwrap()).unwrap();
     incumbent.create_column_family("important").unwrap();
-    let manifest = directory.path().join("manifest.snapshot.json");
+    let manifest = directory.path().join("ROOT");
     let candidate = options(2)
         .startup_observer_for_testing(std::sync::Arc::new(DamageOnOwnership(manifest.clone())))
         .build()
@@ -192,9 +192,15 @@ fn should_reject_a_changed_cloud_catalog_before_repairing_the_assigned_database(
     let result = std::thread::scope(|threads| {
         let promote = threads.spawn(move || prepared.promote(TIMEOUT));
         owned.recv_timeout(TIMEOUT).unwrap();
-        let mirror = store.get_uploads().into_iter().map(|(key, _)| key).find(|key| key.ends_with(cntryl_midge_core::cloud_layout::CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY)).unwrap();
+        let history = store
+            .get_uploads()
+            .into_iter()
+            .rev()
+            .map(|(key, _)| key)
+            .find(|key| key.starts_with("HISTORY-"))
+            .expect("selected WAL history at takeover");
         let (done, deleted) = std::sync::mpsc::channel();
-        store.submit_delete(&mirror, Vec::new(), done);
+        store.submit_delete(&history, Vec::new(), done);
         deleted.recv_timeout(TIMEOUT).unwrap();
         store.clear_history();
         resume.send(()).unwrap();
@@ -204,9 +210,10 @@ fn should_reject_a_changed_cloud_catalog_before_repairing_the_assigned_database(
     // Assert
     assert!(matches!(result, Err(MidgeError::RecoveryFailed(_))));
     assert_eq!(incumbent.writer_state(), WriterState::Retired);
-    assert!(store.get_uploads().iter().all(|(key, _)| !key.ends_with(
-        cntryl_midge_core::cloud_layout::CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY
-    )));
+    assert!(store
+        .get_uploads()
+        .iter()
+        .all(|(key, _)| !key.starts_with("HISTORY-")));
 }
 
 #[test]
@@ -396,7 +403,7 @@ fn verify_promoted_cloud_recovery(recovery_bytes: Option<usize>) {
 }
 
 #[test]
-fn should_preserve_the_selected_format_10_generation_when_promoting_a_replacement() {
+fn should_preserve_the_selected_generation_when_promoting_a_replacement() {
     for cloud in [false, true] {
         // Arrange
         let root = tempfile::tempdir().unwrap();
@@ -412,13 +419,12 @@ fn should_preserve_the_selected_format_10_generation_when_promoting_a_replacemen
         };
         let bootstrap = options("seed").build().unwrap();
         let mut seed = Engine::open(bootstrap.clone()).unwrap();
-        let cf = seed.create_column_family("upgraded").unwrap();
+        let cf = seed.create_column_family("retained").unwrap();
         let mut tx = seed.begin_tx(cf.id(), TransactionMode::ReadWrite).unwrap();
-        tx.put(b"before upgrade".to_vec(), vec![33], None).unwrap();
+        tx.put(b"before transfer".to_vec(), vec![33], None).unwrap();
         tx.commit(WriteOptions::best_effort()).unwrap();
         seed.flush_cf(&cf).unwrap();
         seed.shutdown(TIMEOUT).unwrap();
-        Engine::upgrade_format_9(&bootstrap, TIMEOUT).unwrap();
         let owner = |cache, generation| {
             options(cache)
                 .writer_handoff(WriterHandoffConfig::new(generation))
@@ -434,12 +440,12 @@ fn should_preserve_the_selected_format_10_generation_when_promoting_a_replacemen
         // Assert
         assert_eq!(incumbent.writer_state(), WriterState::Retired);
         let verify = |engine: &Engine| {
-            assert_eq!(engine.get_column_family("upgraded").unwrap().id(), cf.id());
+            assert_eq!(engine.get_column_family("retained").unwrap().id(), cf.id());
             assert_eq!(
                 engine
                     .begin_tx(cf.id(), TransactionMode::ReadOnly)
                     .unwrap()
-                    .get(b"before upgrade")
+                    .get(b"before transfer")
                     .unwrap()
                     .as_deref(),
                 Some([33].as_slice())
@@ -501,7 +507,7 @@ fn should_refuse_promotion_when_prepared_cloud_metadata_disappears() {
     let key = store
         .get_range_downloads()
         .into_iter()
-        .find(|key| key.split('/').any(|part| part == "manifest"))
+        .find(|key| key.starts_with("MANIFEST-"))
         .expect("selected immutable metadata object");
     let (done, result) = std::sync::mpsc::channel();
     store.submit_delete(&key, Vec::new(), done);

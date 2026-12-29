@@ -75,7 +75,7 @@ pub(crate) enum Op {
     /// A clean shutdown, then a power loss that keeps nothing unsynced: the
     /// shutdown's completed lease release unlinked its lock last (#811).
     PowerLossAfterShutdown,
-    /// Fail the `nth` later removal of a file below `wal/`.
+    /// Fail removal of the `nth` newest local WAL file.
     FailWalRemoval {
         nth: u64,
     },

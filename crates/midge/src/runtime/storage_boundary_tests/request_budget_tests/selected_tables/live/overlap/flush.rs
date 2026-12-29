@@ -188,9 +188,9 @@ fn should_keep_a_newer_private_append_when_the_cloud_table_upload_is_held() -> M
     assert!(matches!(result, RuntimeResponse::Ok { .. }), "{result:?}");
     assert_eq!(view.get(b"frozen", later)?, Some(b"live".to_vec()));
     assert_eq!(view.get(b"active", later)?, Some(b"live".to_vec()));
-    assert_eq!(
-        shared_rows(&shared)?.last(),
-        Some(&(b"active".to_vec(), later))
-    );
-    Ok(())
+    verify_released_rows(
+        &fixture,
+        &shared,
+        &[(b"frozen".to_vec(), first), (b"active".to_vec(), later)],
+    )
 }

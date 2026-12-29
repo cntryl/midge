@@ -20,12 +20,9 @@ mod downsized_wal;
 #[path = "cloud_provider_engine_qualification/overlapped_memory.rs"]
 mod overlapped_memory;
 
-#[cfg(feature = "failpoints")]
-use cntryl_midge::MidgeError;
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudStorageTopology, ColumnFamilyHandle,
-    Engine, MemoryBudget, OciCredentialSource, OpenOptions, RecoveryPolicy, TransactionMode,
-    WriteOptions,
+    Engine, MemoryBudget, MidgeError, OciCredentialSource, OpenOptions, TransactionMode, WriteOptions,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -42,27 +39,27 @@ mod startup_deadline;
 mod authority_publication;
 
 #[test]
-fn should_recover_upgraded_format_10_from_a_fresh_provider_cache() {
+fn should_recover_the_active_format_from_a_fresh_provider_cache() {
     // Arrange
-    let label = "sqrzl-format-10-upgrade";
+    let label = "sqrzl-active-format-recovery";
     require_sqrzl(label);
     let providers = [
-        CloudProviderConfig::sqrzl_s3("midge-sqrzl-format-10-s3"),
-        CloudProviderConfig::sqrzl_azure("midge-sqrzl-format-10-azure"),
-        CloudProviderConfig::sqrzl_gcs_json("midge-sqrzl-format-10-gcs-json"),
-        CloudProviderConfig::sqrzl_gcs("midge-sqrzl-format-10-gcs-xml"),
+        CloudProviderConfig::sqrzl_s3("midge-sqrzl-active-format-s3"),
+        CloudProviderConfig::sqrzl_azure("midge-sqrzl-active-format-azure"),
+        CloudProviderConfig::sqrzl_gcs_json("midge-sqrzl-active-format-gcs-json"),
+        CloudProviderConfig::sqrzl_gcs("midge-sqrzl-active-format-gcs-xml"),
     ];
 
     // Act
     for provider in &providers {
-        check_format_10_provider_upgrade(label, provider);
+        check_active_format_provider_recovery(label, provider);
     }
 
     // Assert
     // The helper verifies both writes and the selected format after cache loss.
 }
 
-fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig) {
+fn check_active_format_provider_recovery(label: &str, provider: &CloudProviderConfig) {
     let namespace = format!("engine/{label}/{}/", uuid::Uuid::new_v4());
     ensure_sqrzl_namespace(provider)
         .unwrap_or_else(|error| panic!("{label}: preparing {provider:?}: {error}"));
@@ -72,19 +69,16 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
             root.path().join(cache),
             CloudStorageLocation::new(provider.clone(), namespace.clone()),
         )
-        .recovery_policy(RecoveryPolicy::Strict)
         .build()
-        .expect("provider upgrade options")
+        .expect("provider options")
     };
     let timeout = Duration::from_secs(45);
-    let mut legacy = Engine::open(options("legacy")).expect("open FORMAT 9");
-    let family = legacy
+    let mut initial = Engine::open(options("initial")).expect("open new provider database");
+    let family = initial
         .create_column_family("archives")
         .expect("create family");
-    put_upgrade_value(&legacy, &family, b"legacy");
-    legacy.shutdown(timeout).expect("close FORMAT 9");
-
-    begin_provider_format_10_upgrade(&options("upgrade"), timeout);
+    put_upgrade_value(&initial, &family, b"initial");
+    initial.shutdown(timeout).expect("close initial database");
     let mut current = Engine::open(options("current"))
         .unwrap_or_else(|error| panic!("{label}: opening {provider:?}: {error}"));
     let family = current
@@ -100,7 +94,7 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
     let read = recovered
         .begin_tx(family.id(), TransactionMode::ReadOnly)
         .expect("begin read");
-    for key in [b"legacy".as_slice(), b"current".as_slice()] {
+    for key in [b"initial".as_slice(), b"current".as_slice()] {
         assert_eq!(
             read.get(key).expect("read acknowledged value"),
             Some(Bytes::from_static(key))
@@ -109,28 +103,11 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
     drop(read);
     assert_eq!(
         std::fs::read(root.path().join("recovered/FORMAT")).expect("hydrated FORMAT marker"),
-        b"midge-format-version=10\n"
+        b"midge-format-version=11\n"
     );
     recovered
         .shutdown(timeout)
         .expect("close recovered database");
-}
-
-fn begin_provider_format_10_upgrade(options: &OpenOptions, timeout: Duration) {
-    #[cfg(feature = "failpoints")]
-    {
-        let _guard = sqrzl_compaction_failpoint_test_lock();
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::format10::after_pending_cloud_gate", "return")
-            .expect("interrupt migration after the compatibility gate becomes durable");
-        let result = Engine::upgrade_format_9(options, timeout);
-        drop(scenario);
-        assert!(matches!(result, Err(MidgeError::Internal(message))
-            if message == "interrupted after durable pending FORMAT 10 gate"));
-        // The next ordinary startup must resume the explicit migration.
-    }
-    #[cfg(not(feature = "failpoints"))]
-    Engine::upgrade_format_9(options, timeout).expect("upgrade provider metadata");
 }
 
 fn put_upgrade_value(engine: &Engine, family: &ColumnFamilyHandle, key: &'static [u8]) {

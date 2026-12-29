@@ -10,6 +10,7 @@ use cntryl_midge_core::common::{resource_budget::ResourceReservation, DeadlineSc
 use cntryl_midge_core::io::{scope_read_fs, Fs, ReadFs};
 
 pub struct CloudInspection {
+    _pin: Arc<super::CloudSelection>,
     store: ControlStore,
     control: Control,
     version: ObjectMetadata,
@@ -83,6 +84,7 @@ impl Writer {
         }
         self.cache_worker(&deadline)?;
         Ok(CloudInspection {
+            _pin: checkpoint.installed.clone(),
             store: self.store.clone(),
             control: self.current.clone(),
             version: self.version.clone(),
@@ -108,8 +110,6 @@ impl CloudInspection {
         let (control, version) = self.store.load(io)?;
         if control != self.control
             || version != self.version
-            || !Namespace::read_cloud(&self.store.cloud, "", deadline)?
-                .is_some_and(|ns| ns.matches_shared(self.store.database))
             || Namespace::read_local(fs)? != Some(self.namespace)
             || local::read(fs, self.store.database)? != self.private
         {
@@ -117,7 +117,8 @@ impl CloudInspection {
                 "selection changed during cloud inspection".into(),
             ));
         }
-        Ok(())
+        self.store
+            .check_namespaces(super::Purpose::Shared, self.control.namespace, deadline)
     }
 
     /// Check both chains and all selected tables without publishing a cut.
@@ -134,18 +135,27 @@ impl CloudInspection {
             return Err(MidgeError::Fenced("foreign cloud inspection cache".into()));
         }
         let scoped = scope_read_fs(fs.clone(), DeadlineScope::new(deadline));
-        let io =
-            BlockingCloud::new(&self.store.cloud, &deadline).with_reservation(self.charge.clone());
-        self.recheck(&io, scoped.as_ref(), &deadline)?;
-        let root = self.control.selected.read(&io, self.store.database)?;
+        let io = self
+            .store
+            .io(&deadline)
+            .with_reservation(self.charge.clone());
+        self.recheck(&io.control, scoped.as_ref(), &deadline)?;
+        let root = self
+            .control
+            .selected
+            .read(&io.control, self.store.database)?;
         cache::validate_cache(&io, &self.private, &root)?;
         Catalog::read(scoped.as_ref(), &self.private)?;
-        let catalog = Catalog::read_cloud_metadata(&io, &root)?;
+        let catalog = Catalog::read_cloud_metadata(&io.control, &root)?;
         let mut report = local::Inspection::for_catalog(&root, &catalog);
         let memory = self.memory.clone().into();
         for table in catalog.selected_tables() {
-            let properties =
-                table.inspect_remote(fs.clone(), self.store.cloud.clone(), &deadline, &memory)?;
+            let properties = table.inspect_remote(
+                fs.clone(),
+                self.store.stores.sst.clone(),
+                &deadline,
+                &memory,
+            )?;
             report.table(&properties);
         }
 
@@ -153,7 +163,7 @@ impl CloudInspection {
             report.record(txn, &row);
             Ok(())
         };
-        let tip = history::verify_with(&io, &root, &catalog, |txn, row, age| {
+        let tip = history::verify_with(&io.wal, &root, &catalog, |txn, row, age| {
             count(txn, row, age.is_some())
         })?;
         if tip != self.tip {
@@ -165,7 +175,7 @@ impl CloudInspection {
         if last.link.last_sequence.max(self.sequence_floor) != self.through {
             return Err(invalid("private inspection WAL boundary mismatch"));
         }
-        self.recheck(&io, scoped.as_ref(), &deadline)?;
+        self.recheck(&io.control, scoped.as_ref(), &deadline)?;
         Ok(report)
     }
 }

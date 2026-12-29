@@ -810,10 +810,12 @@ fn should_read_every_accepted_value_size_when_the_memory_budget_is_small() {
         let engine = open_with_memory(path.path(), budget);
         let family = engine.get_column_family("default").unwrap();
         let mut accepted = Vec::new();
+        let mut refused = None;
         for (index, sixteenths) in (1_u8..=4).enumerate() {
             let length = budget / 16 * usize::from(sixteenths);
             let value = incompressible(length, index as u64 + 1);
-            if put_synced(&engine, &[sixteenths], value).is_err() {
+            if let Err(error) = put_synced(&engine, &[sixteenths], value) {
+                refused = Some(error);
                 break;
             }
             engine.flush_cf(&family).unwrap();
@@ -828,7 +830,10 @@ fn should_read_every_accepted_value_size_when_the_memory_budget_is_small() {
         let scanned = [false, true].map(|reverse| scan_totals(&engine, reverse));
 
         // Assert
-        assert!(accepted.len() >= 2, "accepted {accepted:?} at {budget}");
+        assert!(
+            accepted.len() >= 2,
+            "accepted {accepted:?} at {budget}, refusal {refused:?}"
+        );
         let expected: Vec<_> = accepted.iter().map(|&(_, size)| Ok(Some(size))).collect();
         assert_eq!(read, expected, "point reads at {budget}");
         let total = accepted.iter().map(|&(_, size)| size).sum();

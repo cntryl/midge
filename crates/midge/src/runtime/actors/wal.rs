@@ -343,7 +343,7 @@ pub struct WalActor {
     fenced_writer: Option<Box<dyn WalWriter>>,
     /// Operational counters of the owning engine; shared with every writer.
     counters: cntryl_midge_core::telemetry::CounterSink,
-    storage_budget: Option<Arc<cntryl_midge_storage::HybridStorage>>,
+    storage_budget: Option<cntryl_midge_storage::LocalStorageBudget>,
     /// The event loop's read resources (reader and block caches), shared by
     /// transaction validation so its SST reads reuse cached readers (#492).
     read_resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
@@ -909,8 +909,18 @@ impl WalActor {
         }
     }
 
-    pub(crate) fn set_storage_budget(&mut self, storage: Arc<cntryl_midge_storage::HybridStorage>) {
-        self.storage_budget = Some(storage);
+    pub(crate) fn set_storage_budget(&mut self, storage: &cntryl_midge_storage::HybridStorage) {
+        self.storage_budget = storage
+            .ephemeral_sst_cache_enabled()
+            .then(|| storage.local_budget());
+    }
+
+    pub(crate) fn set_local_budget(&mut self, budget: cntryl_midge_storage::LocalStorageBudget) {
+        self.storage_budget = Some(budget);
+    }
+
+    pub(crate) fn storage_budget(&self) -> Option<&cntryl_midge_storage::LocalStorageBudget> {
+        self.storage_budget.as_ref()
     }
 
     #[cfg(test)]
@@ -935,9 +945,6 @@ impl WalActor {
         else {
             return Ok(0);
         };
-        if !storage.ephemeral_sst_cache_enabled() {
-            return Ok(0);
-        }
         let bytes = records.iter().try_fold(0_u64, |total, record| {
             let frame = cntryl_midge_durability::wal::encoding::record_frame_size_bound(record)?;
             total

@@ -892,68 +892,6 @@ struct CommitThenBlockCatalogCasCallbackBackend {
     retained_callbacks: Mutex<Vec<cntryl_midge_storage::StorageCallback>>,
 }
 
-struct DeadlineRecordingDdlBackend {
-    inner: Arc<cntryl_midge_storage::filesystem::FileSystem>,
-    registry_head_deadlines: Mutex<Vec<cntryl_midge_core::common::OperationDeadline>>,
-    registry_cas_deadlines: Mutex<Vec<cntryl_midge_core::common::OperationDeadline>>,
-}
-
-struct DelayedCommitDdlBackend {
-    inner: Arc<cntryl_midge_storage::filesystem::FileSystem>,
-    registry_writes_to_delay: AtomicUsize,
-    delayed_results: Arc<Mutex<Vec<bool>>>,
-    commit_gate: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl DelayedCommitDdlBackend {
-    /// Report a timeout for the first `delayed` registry writes, and submit
-    /// them only after `release_commit`.
-    fn new(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>, delayed: usize) -> Self {
-        Self {
-            inner,
-            registry_writes_to_delay: AtomicUsize::new(delayed),
-            delayed_results: Arc::new(Mutex::new(Vec::new())),
-            commit_gate: Arc::new((Mutex::new(false), Condvar::new())),
-        }
-    }
-
-    /// Whether each delayed write was applied, in the order they finished.
-    fn delayed_results(&self, expected: usize) -> Vec<bool> {
-        let deadline = Instant::now() + Duration::from_mins(1);
-        loop {
-            let results = self.delayed_results.lock().unwrap().clone();
-            if results.len() == expected {
-                return results;
-            }
-            assert!(Instant::now() < deadline, "delayed writes were lost");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn release_commit(&self) {
-        let (released, ready) = &*self.commit_gate;
-        *released.lock().unwrap() = true;
-        ready.notify_all();
-    }
-}
-
-impl Drop for DelayedCommitDdlBackend {
-    fn drop(&mut self) {
-        // Also release the provider worker if an earlier test assertion fails.
-        self.release_commit();
-    }
-}
-
-impl DeadlineRecordingDdlBackend {
-    fn new(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>) -> Self {
-        Self {
-            inner,
-            registry_head_deadlines: Mutex::new(Vec::new()),
-            registry_cas_deadlines: Mutex::new(Vec::new()),
-        }
-    }
-}
-
 impl CommitThenBlockCatalogCasCallbackBackend {
     fn new(inner: Arc<cntryl_midge_storage::filesystem::FileSystem>) -> Self {
         Self {
@@ -1145,178 +1083,6 @@ impl cntryl_midge_storage::StorageBackend for CommitThenBlockCatalogCasCallbackB
                 return;
             }
             let _ = callback.send(event);
-            return;
-        }
-        self.inner.submit_write_request(request, data, callback);
-    }
-}
-
-impl cntryl_midge_storage::StorageBackend for DeadlineRecordingDdlBackend {
-    fn submit_range_read_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        range: std::ops::Range<u64>,
-        callback: cntryl_midge_storage::RangeReadCallback,
-    ) {
-        self.inner
-            .submit_range_read_request(request, range, callback);
-    }
-
-    fn submit_range_head_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        self.inner.submit_range_head_request(request, callback);
-    }
-
-    fn submit_metadata_read_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::MetadataReadCallback,
-    ) {
-        self.inner.submit_metadata_read_request(request, callback);
-    }
-
-    fn submit_head_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        if request.key == crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY {
-            self.registry_head_deadlines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request.deadline);
-        }
-        self.inner.submit_head_request(request, callback);
-    }
-
-    fn submit_delete_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        self.inner.submit_delete_request(request, callback);
-    }
-
-    fn submit_write_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        data: Vec<u8>,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        if request.key == crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY {
-            self.registry_cas_deadlines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request.deadline);
-            let _ = callback.send(cntryl_midge_storage::StorageEvent::WriteComplete {
-                key: request.key,
-                result: cntryl_midge_storage::StorageOutcome::Err(
-                    cntryl_midge_storage::storage_timeout_error(
-                        "remote request timed out before mutation",
-                    ),
-                ),
-            });
-            return;
-        }
-        self.inner.submit_write_request(request, data, callback);
-    }
-}
-
-impl cntryl_midge_storage::StorageBackend for DelayedCommitDdlBackend {
-    fn submit_range_read_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        range: std::ops::Range<u64>,
-        callback: cntryl_midge_storage::RangeReadCallback,
-    ) {
-        self.inner
-            .submit_range_read_request(request, range, callback);
-    }
-
-    fn submit_range_head_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        self.inner.submit_range_head_request(request, callback);
-    }
-
-    fn submit_metadata_read_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::MetadataReadCallback,
-    ) {
-        self.inner.submit_metadata_read_request(request, callback);
-    }
-
-    fn submit_head_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        self.inner.submit_head_request(request, callback);
-    }
-
-    fn submit_delete_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        self.inner.submit_delete_request(request, callback);
-    }
-
-    fn submit_write_request(
-        &self,
-        request: cntryl_midge_storage::StorageRequest,
-        data: Vec<u8>,
-        callback: cntryl_midge_storage::StorageCallback,
-    ) {
-        if request.key == crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY
-            && self
-                .registry_writes_to_delay
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok()
-        {
-            let timeout = request.remaining_timeout();
-            let key = request.key.clone();
-            let inner = Arc::clone(&self.inner);
-            let delayed_results = Arc::clone(&self.delayed_results);
-            let commit_gate = Arc::clone(&self.commit_gate);
-            std::thread::spawn(move || {
-                let (released, ready) = &*commit_gate;
-                drop(
-                    ready
-                        .wait_while(released.lock().unwrap(), |released| !*released)
-                        .unwrap(),
-                );
-                // This fixture models a provider mutation already admitted
-                // before the caller's timeout, with no cancellation guarantee.
-                let mut request = request;
-                request.deadline = cntryl_midge_core::common::OperationDeadline::unbounded();
-                let (tx, rx) = std::sync::mpsc::channel();
-                inner.submit_write_request(request, data, tx);
-                let committed = matches!(
-                    rx.recv(),
-                    Ok(cntryl_midge_storage::StorageEvent::WriteComplete {
-                        result: cntryl_midge_storage::StorageOutcome::Ok(()),
-                        ..
-                    })
-                );
-                delayed_results.lock().unwrap().push(committed);
-            });
-            let _ = callback.send(cntryl_midge_storage::StorageEvent::WriteComplete {
-                key,
-                result: cntryl_midge_storage::StorageOutcome::Err(
-                    cntryl_midge_storage::storage_timeout_error(format!(
-                        "remote request timed out after submission (budget {timeout:?})"
-                    )),
-                ),
-            });
             return;
         }
         self.inner.submit_write_request(request, data, callback);
@@ -2643,229 +2409,6 @@ fn should_bound_create_metadata_mirror_by_runtime_response_deadline(
 }
 
 #[test]
-fn should_share_create_deadline_with_remote_ddl_registry_cas(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: record the provider-facing deadline for the registry read and
-    // CAS. Both must use the caller's original budget, including time spent
-    // on earlier storage operations.
-    let mut el = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    )?;
-    el.routing.runtime_response_timeout = Duration::from_secs(30);
-    let cloud_fs = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
-            .expect("open deadline-bounded DDL cloud backend"),
-    );
-    let ddl_cloud = Arc::new(DeadlineRecordingDdlBackend::new(cloud_fs));
-    el.actors.cloud_coordinator.hybrid_storage =
-        Some(Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-            ddl_cloud.clone(),
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )));
-    let request_id = 9_603;
-    let caller_started = Instant::now()
-        .checked_sub(Duration::from_secs(5))
-        .expect("test clock supports a queued request");
-    let caller_deadline = cntryl_midge_core::common::OperationDeadline::from_start(
-        caller_started,
-        Duration::from_secs(30),
-    );
-    let response_rx = el.routing.router.register_with_deadline(
-        request_id,
-        "ManifestCreateColumnFamily",
-        caller_started,
-        caller_deadline,
-    );
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
-
-    // Act
-    el.handle_runtime_msg(
-        RuntimeMsg::ManifestCreateColumnFamily {
-            request_id,
-            name: "ddl-deadline-bounded".to_string(),
-        },
-        &msg_rx,
-    );
-    // Assert
-    let response = response_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("DDL deadline response");
-    assert!(
-        matches!(
-            response,
-            RuntimeResponse::Error {
-                error: cntryl_midge_core::common::MidgeError::Fenced(_),
-                ..
-            }
-        ),
-        // A provider timeout raised after the write was submitted cannot
-        // prove the mutation was refused, so DDL fences instead of reporting
-        // a plain Timeout.
-        "unexpected DDL deadline response: {response:?}"
-    );
-    let head_deadlines = ddl_cloud
-        .registry_head_deadlines
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cas_deadlines = ddl_cloud
-        .registry_cas_deadlines
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(
-        cas_deadlines.len(),
-        1,
-        "the DDL registry CAS must be attempted once"
-    );
-    let first_read_deadline = head_deadlines
-        .first()
-        .expect("the DDL registry must be read before the CAS");
-    assert_eq!(
-        *first_read_deadline, caller_deadline,
-        "the registry read must retain the caller's original deadline"
-    );
-    assert_eq!(
-        cas_deadlines[0], *first_read_deadline,
-        "the DDL CAS must use the original deadline rather than a fresh timeout"
-    );
-    assert!(
-        el.state
-            .manifest
-            .get_column_family_by_name("ddl-deadline-bounded")
-            .is_none(),
-        "a registry CAS that did not start within budget must not commit locally"
-    );
-    Ok(())
-}
-
-/// An event loop whose first `delayed` registry writes time out and land later.
-fn delayed_ddl_event_loop(
-    delayed: usize,
-) -> cntryl_midge_core::common::MidgeResult<(EventLoop, Arc<DelayedCommitDdlBackend>)> {
-    let mut el = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    )?;
-    let cloud_fs = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(el.state.db_path.join("cloud_store"))
-            .expect("open delayed DDL cloud backend"),
-    );
-    let delayed_cloud = Arc::new(DelayedCommitDdlBackend::new(cloud_fs, delayed));
-    el.actors.cloud_coordinator.hybrid_storage =
-        Some(Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-            delayed_cloud.clone(),
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )));
-    Ok((el, delayed_cloud))
-}
-
-fn request_family(el: &mut EventLoop, request_id: u64, name: &str) -> RuntimeResponse {
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
-    let response = el
-        .routing
-        .router
-        .register(request_id, "ManifestCreateColumnFamily");
-    el.handle_runtime_msg(
-        RuntimeMsg::ManifestCreateColumnFamily {
-            request_id,
-            name: name.to_string(),
-        },
-        &msg_rx,
-    );
-    response.try_recv().expect("the request is answered inline")
-}
-
-fn is_fenced(response: &RuntimeResponse) -> bool {
-    matches!(
-        response,
-        RuntimeResponse::Error {
-            error: cntryl_midge_core::common::MidgeError::Fenced(_),
-            ..
-        }
-    )
-}
-
-/// The families the registry's operations create, in order.
-fn registry_creates(el: &EventLoop) -> Vec<String> {
-    let path = el
-        .state
-        .db_path
-        .join("cloud_store")
-        .join(crate::runtime::ddl::REMOTE_DDL_REGISTRY_KEY);
-    let registry: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).expect("read registry")).expect("registry");
-    registry["operations"]
-        .as_array()
-        .expect("registry operations")
-        .iter()
-        .map(|operation| {
-            operation["edit"]["CreateColumnFamily"]["name"]
-                .as_str()
-                .expect("create operation")
-                .to_string()
-        })
-        .collect()
-}
-
-#[test]
-fn should_keep_ddl_fenced_until_delayed_cas_commit_is_observed(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: both the first write and its retry time out, so nothing proves
-    // whether the change will commit.
-    let (mut el, delayed_cloud) = delayed_ddl_event_loop(2)?;
-    let first = request_family(&mut el, 9_604, "delayed-authority");
-    let blocked = request_family(&mut el, 9_605, "must-stay-fenced");
-    let fenced_while_unknown = el.authority.fencing.ddl_authority_ambiguous
-        && el.state.db_path.join("ddl.prepare.json").exists();
-
-    // Act
-    delayed_cloud.release_commit();
-    let applied = delayed_cloud.delayed_results(2);
-    let settled = request_family(&mut el, 9_606, "delayed-authority");
-
-    // Assert
-    assert!(is_fenced(&first), "unexpected response: {first:?}");
-    assert!(is_fenced(&blocked), "unexpected response: {blocked:?}");
-    assert!(fenced_while_unknown);
-    assert_eq!(applied.iter().filter(|applied| **applied).count(), 1);
-    assert!(matches!(
-        settled,
-        RuntimeResponse::ColumnFamilyCreated { .. }
-    ));
-    assert!(!el.authority.fencing.ddl_authority_ambiguous);
-    assert!(!el.state.db_path.join("ddl.prepare.json").exists());
-    assert!(
-        !el.state.take_ddl_authority_ambiguous(),
-        "a stale report would fence the engine after a later failure"
-    );
-    assert_eq!(registry_creates(&el), ["delayed-authority"]);
-    Ok(())
-}
-
-#[test]
-fn should_apply_ddl_once_when_its_delayed_cas_lands_after_the_retry(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the first write is still in flight when the retry commits.
-    let (mut el, delayed_cloud) = delayed_ddl_event_loop(1)?;
-    let first = request_family(&mut el, 9_607, "retried");
-    let retried = request_family(&mut el, 9_608, "retried");
-    let later = request_family(&mut el, 9_609, "later");
-
-    // Act
-    delayed_cloud.release_commit();
-    let applied = delayed_cloud.delayed_results(1);
-
-    // Assert
-    assert!(is_fenced(&first), "unexpected response: {first:?}");
-    assert!(matches!(
-        retried,
-        RuntimeResponse::ColumnFamilyCreated { .. }
-    ));
-    assert!(matches!(later, RuntimeResponse::ColumnFamilyCreated { .. }));
-    assert_eq!(applied, [false], "the late write must fail its condition");
-    assert_eq!(registry_creates(&el), ["retried", "later"]);
-    Ok(())
-}
-
-#[test]
 fn should_preserve_provider_timeout_from_manifest_metadata_mirror(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange: lease acquisition succeeds, then the provider reports a typed
@@ -2885,10 +2428,10 @@ fn should_preserve_provider_timeout_from_manifest_metadata_mirror(
 
     // Act
     el.handle_runtime_msg(
-        RuntimeMsg::ManifestPersist {
+        RuntimeMsg::Test(crate::runtime::TestRuntimeMsg::ManifestPersist {
             request_id,
             origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-        },
+        }),
         &msg_rx,
     );
 
@@ -2941,8 +2484,7 @@ impl cntryl_midge_durability::lease::LeaderStore for NewerHolderLeaderStore {
 #[test]
 fn should_fence_existing_cloud_column_family_create_after_lease_takeover(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: the local handle already exists, so create takes its idempotent
-    // path without entering the remote DDL registry CAS.
+    // Arrange: even an existing family requires a current writer lease.
     let mut el = create_test_cloud_event_loop(
         cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
     )?;
@@ -2951,7 +2493,6 @@ fn should_fence_existing_cloud_column_family_create_after_lease_takeover(
     el.actors.cloud_coordinator.cloud_metadata_storage = Some(Arc::new(
         cntryl_midge_storage::cloud::CloudStorage::with_mock(),
     ));
-    el.actors.cloud_coordinator.provider_ddl_fencing = true;
     el.authority.fencing.writer_epoch = 1;
     el.authority.fencing.leader_store = Some(Arc::new(NewerHolderLeaderStore));
     el.authority.fencing.leader_holder_id = Some("old-writer".to_string());
@@ -10569,7 +10110,7 @@ fn should_extend_cloud_frontier_over_reserved_sequences_without_records(
     let db_path = directory.path().to_path_buf();
     let mut state = RuntimeState::new(db_path.clone(), false);
     state.wal.history.reserve(1000)?;
-    state.raise_sequence_to(3);
+    state.sequence = state.sequence.max(3);
     state.wal.frontiers.reset_cloud_for_recovery(3);
     let hybrid_storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
         Arc::new(
@@ -10639,7 +10180,7 @@ fn should_wait_for_recovered_tail_when_cloud_durability_targets_a_reserved_seque
     let mut bytes = std::fs::read(&segment)?;
     bytes.extend(body);
     std::fs::write(&segment, bytes)?;
-    state.raise_sequence_to(1);
+    state.sequence = state.sequence.max(1);
     state.wal.frontiers.advance_local_to(1);
     state.wal.history.reserve(1000)?;
     state.wal.frontiers.reset_cloud_for_recovery(0);

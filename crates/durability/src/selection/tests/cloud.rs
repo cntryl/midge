@@ -102,6 +102,36 @@ fn should_reject_writer_acquisition_when_a_shared_prefix_lacks_a_data_role() -> 
 }
 
 #[test]
+fn should_leave_no_staged_control_objects_after_a_creation_claim_changes() -> MidgeResult<()> {
+    for catalog_edit in [false, true] {
+        // Arrange
+        let objects = SimulatedObjectStore::eager();
+        let source = control(&objects, &SimulatedClock::new());
+        let deadline = OperationDeadline::unbounded();
+        let mut writer = source.initialize([7; 16], cloud_root(), &deadline)?;
+        replace_shared_claim(&objects, &deadline)?;
+        let before = objects.image();
+
+        // Act
+        let result = if catalog_edit {
+            writer.create_family("new", [8; 16], &deadline).map(|_| ())
+        } else {
+            writer.reserve([8; 16], 2, 1, &deadline).map(|_| ())
+        };
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(
+            objects.keys().len(),
+            before.objects.len(),
+            "staged after losing the claim"
+        );
+        assert_eq!(objects.image().objects, before.objects);
+    }
+    Ok(())
+}
+
+#[test]
 fn should_refuse_renewal_after_the_creation_claim_is_replaced() -> MidgeResult<()> {
     // Arrange
     let objects = SimulatedObjectStore::eager();

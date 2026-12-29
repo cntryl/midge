@@ -80,15 +80,9 @@ fn should_find_no_violation_when_synced_writes_survive_crashes() {
 #[test]
 fn should_find_no_violation_when_buffered_writes_retire_through_power_loss() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: a power loss can cut a rotation between creating its segment
-    // and recording it in the ledger; the open sweeps that empty orphan and
-    // the next rotation creates the same name again. The ledger never named
-    // the first file, but the reuse check counts names on the device.
+    // Arrange: a power loss may leave an unselected successor file.
     let workloads = control_seeds(32);
-    let config = Config {
-        segment_reuse: false,
-        ..Config::default()
-    };
+    let config = Config::default();
 
     // Act
     let finding = campaign(Profile::RetentionControl, workloads, 30, config);
@@ -100,9 +94,7 @@ fn should_find_no_violation_when_buffered_writes_retire_through_power_loss() {
 #[test]
 fn should_keep_created_families_when_process_crash_precedes_power_loss() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: the review's lead is that a manifest journal created but not
-    // dir-synced before a process crash loses its name at the next power
-    // loss.
+    // Arrange: a catalog publication must survive both crashes.
     let workloads = control_seeds(32);
 
     // Act
@@ -116,10 +108,7 @@ fn should_keep_created_families_when_process_crash_precedes_power_loss() {
 fn should_keep_best_effort_deleted_keys_absent_when_recovering_completed_flushes() {
     let _campaign_guard = campaign_test_guard();
     // Arrange
-    let config = Config {
-        segment_reuse: false,
-        ..Config::default()
-    };
+    let config = Config::default();
 
     // Act
     let finding = campaign(Profile::BestEffortDelete, DETECTION_SEEDS, 16, config);
@@ -128,12 +117,8 @@ fn should_keep_best_effort_deleted_keys_absent_when_recovering_completed_flushes
     assert_clean("best-effort-delete", finding);
 }
 
-/// Formerly the detection of `failed-local-unlink`: a failed removal of a
-/// flushed WAL segment left its file in `wal/`, and the next open listed the
-/// directory and replayed it, bringing a deleted key back. Retirement now
-/// makes the ledger's new log start durable before it unlinks, so a file
-/// whose removal fails is an orphan recovery never replays and the next open
-/// sweeps (#842).
+/// A retained, retired WAL file cannot bring a deleted key back. Only the
+/// chain selected by ROOT is eligible for replay (#842).
 #[test]
 fn should_keep_deleted_keys_absent_when_wal_removals_fail() {
     let _campaign_guard = campaign_test_guard();
@@ -149,8 +134,8 @@ fn should_keep_deleted_keys_absent_when_wal_removals_fail() {
 
 /// Formerly the detection of `restarted-segment-id`: once flushes retired
 /// every sealed segment, a restart allocated its segment id from what the
-/// WAL directory still listed and durably gave a retired name again. The
-/// segment ledger now allocates every id past each one it ever named (#842).
+/// directory still listed and durably gave a retired name again. The
+/// selected reservation now excludes previously allocated IDs (#842).
 #[test]
 fn should_not_reuse_segment_names_when_flushes_retire_every_sealed_segment() {
     let _campaign_guard = campaign_test_guard();
@@ -166,8 +151,7 @@ fn should_not_reuse_segment_names_when_flushes_retire_every_sealed_segment() {
 
 /// Formerly the detection of `recovered-tail-not-durable`: recovery replayed
 /// a buffered WAL tail from the page cache and served it without making it
-/// durable, so a later power loss lost it. The event loop now seals the
-/// recovered tail durably before it serves anything (#843).
+/// durable. Only a selected prefix can be served after a restart (#843).
 #[test]
 fn should_find_no_violation_when_buffered_tails_meet_power_loss() {
     let _campaign_guard = campaign_test_guard();
@@ -181,12 +165,8 @@ fn should_find_no_violation_when_buffered_tails_meet_power_loss() {
     assert_clean("buffered-crashes-control", finding);
 }
 
-/// #811: a completed lease release unlinks its acquisition lock without a
-/// directory sync, so a power loss before any later one brings the lock back
-/// and refuses every open. Every open republishes the segment ledger and
-/// syncs `wal/` after taking its lease (#842), and on the simulated device a
-/// directory sync commits every earlier namespace change, the unlink
-/// included. The release a clean shutdown completes has no open after it.
+/// A completed lease release must survive power loss without a subsequent
+/// open syncing the directory on its behalf (#811).
 #[test]
 fn should_allow_successor_when_power_loss_follows_completed_lease_release() {
     let _campaign_guard = campaign_test_guard();
@@ -213,86 +193,116 @@ fn should_allow_successor_when_power_loss_follows_completed_lease_release() {
     assert_clean("completed-lease-release", found);
 }
 
-/// Registered case `recovered-tail-not-durable`, found by the buffered-crash
-/// campaign: recovery replayed a buffered WAL tail from the page cache and
-/// served it, but never made it durable, so a later power loss lost data the
-/// engine had already returned. Recovery now seals the tail with a footer and
-/// fsyncs it before serving (#843).
+/// A recovery must never expose bytes it can lose on the next crash (#843).
 #[test]
 fn should_keep_recovered_tail_when_power_is_lost_after_a_process_crash() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: a buffered put, then the process dies and a restarted process
-    // recovers and serves the replayed tail.
+    // Arrange: one buffered put is selected by a subsequent strict group.
+    // A later buffered suffix reaches the page cache outside that group.
     let mut campaign = Campaign::new(Config::default(), 0);
     campaign.recover(Stop::Clean).expect("first open");
-    campaign
+    assert!(campaign
         .write(0, 1, false, Durability::Buffered)
-        .expect("buffered put");
+        .expect("buffered put"));
+    assert!(campaign
+        .write(0, 2, false, Durability::Sync)
+        .expect("select buffered prefix"));
+    assert!(campaign
+        .write(0, 3, false, Durability::Buffered)
+        .expect("unselected tail"));
     campaign.crash_process();
     campaign
         .recover(Stop::ProcessCrash)
         .expect("recover from the process crash");
     let served = campaign.served(&(DEFAULT.to_string(), vec![1]));
+    let unselected = campaign.served(&(DEFAULT.to_string(), vec![3]));
 
     // Act: power is lost with nothing unsynced reaching the device.
     campaign.lose_power_with(|_| 0);
     let recovered = campaign.recover(Stop::PowerLoss);
 
     // Assert
-    assert!(served, "recovery did not serve the buffered tail");
+    assert!(served, "recovery lost the selected buffered write");
+    assert!(!unselected, "recovery served an unselected tail");
     assert!(
         recovered.is_ok(),
         "recovered WAL tail was served, then lost after power loss: {recovered:?}"
     );
 }
 
-/// Registered RED case `lost-buffered-delete`, found by the retention
-/// control's nightly budget: a buffered delete is flushed into an SST, a power
-/// loss drops its unsynced WAL record, and compaction then drops the flushed
-/// tombstone together with the put it shadowed, so recovery replays the put.
-///
-/// A completed flush wakes its caller before the event loop syncs the WAL to
-/// seal the active segment for pruning, so whether the delete's record is
-/// still unsynced when power is lost is a race the event loop often wins. The
-/// WAL's next sync fails and drops its writeback, so either way the device
-/// keeps the WAL from before the delete.
+/// Publishing a flush must first select a buffered deletion. If that
+/// selection fails, the caller cannot be told that the flush succeeded.
 #[test]
-fn should_not_resurrect_flushed_delete_when_power_loss_drops_its_wal_record() {
+fn should_refuse_a_flush_when_the_buffered_delete_cannot_be_synced() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: a synced put, a buffered delete of it and a completed flush,
-    // then power is lost with the WAL page from before the delete.
+    // Arrange
     let mut campaign = Campaign::new(Config::default(), 0);
     campaign.recover(Stop::Clean).expect("first open");
-    campaign
+    assert!(campaign
         .write(0, 1, false, Durability::Sync)
-        .expect("synced put");
-    campaign
+        .expect("synced put"));
+    assert!(campaign
         .write(0, 1, true, Durability::Buffered)
-        .expect("buffered delete");
-    campaign.inject(Fault {
+        .expect("buffered delete"));
+    let fault = campaign.inject(Fault {
         op: FaultOp::Sync,
-        path: "wal".into(),
+        path: cntryl_midge_durability::selection::local::segment_path(1).0,
         nth: 1,
         effect: FaultEffect::Before,
         error: FaultError::Io,
     });
-    campaign.flush(0).expect("flush the buffered delete");
+
+    // Act
+    let result = campaign.flush(0);
+    let sync_failed = campaign.fired(fault);
     campaign.lose_power_with(|_| 0);
     let recovered = campaign.recover(Stop::PowerLoss);
 
-    // Act
-    campaign.apply(&Op::Compact, &[]).expect("compact");
-    let after_compaction = campaign.apply(&Op::ProcessCrash, &[]);
-
     // Assert
-    assert!(
-        recovered.is_ok(),
-        "recovery after the power loss: {recovered:?}"
-    );
-    assert!(
-        after_compaction.is_ok(),
-        "flushed delete resurrected after compaction: {after_compaction:?}"
-    );
+    assert!(sync_failed, "the flush never reached the WAL barrier");
+    assert!(result.is_err(), "failed WAL sync was acknowledged");
+    recovered.expect("recover the previous selection");
+    assert!(campaign.served(&(DEFAULT.to_string(), vec![1])));
+}
+
+/// An unlogged deletion may have no WAL record at all. A buffered deletion
+/// must reach a barrier before its flush. Neither may be resurrected by
+/// replaying the earlier put after compaction.
+#[test]
+fn should_not_resurrect_flushed_delete_when_power_loss_drops_its_wal_record() {
+    let _campaign_guard = campaign_test_guard();
+    for durability in [Durability::BestEffort, Durability::Buffered] {
+        // Arrange
+        let mut campaign = Campaign::new(Config::default(), 0);
+        campaign.recover(Stop::Clean).expect("first open");
+        assert!(campaign
+            .write(0, 1, false, Durability::Sync)
+            .expect("synced put"));
+        assert!(campaign.write(0, 1, true, durability).expect("delete"));
+        campaign.flush(0).expect("flush the delete");
+        assert!(campaign
+            .write(0, 2, false, Durability::Buffered)
+            .expect("unselected tail"));
+        campaign.lose_power_with(|_| 0);
+        campaign
+            .recover(Stop::PowerLoss)
+            .expect("recover the flush");
+        let resurrected = campaign.served(&(DEFAULT.to_string(), vec![1]));
+        let tail = campaign.served(&(DEFAULT.to_string(), vec![2]));
+
+        // Act
+        campaign.apply(&Op::Compact, &[]).expect("compact");
+        let after_compaction = campaign.apply(&Op::ProcessCrash, &[]);
+
+        // Assert
+        assert!(!resurrected, "recovery resurrected a flushed deletion");
+        assert!(!tail, "recovery served the unselected tail");
+        assert!(
+            after_compaction.is_ok(),
+            "flushed delete resurrected after compaction: {after_compaction:?}"
+        );
+        assert!(!campaign.served(&(DEFAULT.to_string(), vec![1])));
+    }
 }
 
 #[test]
@@ -321,15 +331,9 @@ fn should_recover_async_cloud_acknowledgement_from_the_same_cache_after_power_lo
 #[test]
 fn should_find_no_violation_when_provider_writes_survive_takeovers() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: a power loss can cut a rotation between creating its segment
-    // and recording it in the ledger; the open sweeps that empty orphan and
-    // the next rotation creates the same name again. The ledger never named
-    // the first file, but the reuse check counts names on the device.
+    // Arrange
     let workloads = control_seeds(16);
-    let config = Config {
-        segment_reuse: false,
-        ..Config::cloud(Mode::ProviderCloud)
-    };
+    let config = Config::cloud(Mode::ProviderCloud);
 
     // Act
     let finding = campaign(Profile::CloudControl, workloads, 24, config);
@@ -338,21 +342,14 @@ fn should_find_no_violation_when_provider_writes_survive_takeovers() {
     assert_clean("provider-control", finding);
 }
 
-/// Found by the provider control (seed 15): a restart reserves a block of
-/// sequences in the cache's WAL ledger and a flush then records the family's
-/// frontier at a sequence inside that block. A fresh-cache takeover has no
-/// ledger, so it starts its sequences from the SSTs and the catalog, below
-/// the frontier, and the next recovery skips its acknowledged strict put as
-/// already flushed.
+/// A fresh cache must start above every sequence the old writer reserved,
+/// including a flushed family frontier inside the reservation (seed 15).
 #[test]
 fn should_keep_strict_put_when_a_fresh_cache_takes_over_after_a_flush() {
     let _campaign_guard = campaign_test_guard();
     // Arrange: a restart moves the sequence past its predecessor's
     // reservation, then a flush records the family's frontier there.
-    let config = Config {
-        segment_reuse: false,
-        ..Config::cloud(Mode::ProviderCloud)
-    };
+    let config = Config::cloud(Mode::ProviderCloud);
     let workload = [
         Op::Delete {
             family: 0,
@@ -386,15 +383,9 @@ fn should_keep_strict_put_when_a_fresh_cache_takes_over_after_a_flush() {
 #[test]
 fn should_find_no_violation_when_simulated_cloud_writes_survive_crashes() {
     let _campaign_guard = campaign_test_guard();
-    // Arrange: a power loss can cut a rotation between creating its segment
-    // and recording it in the ledger; the open sweeps that empty orphan and
-    // the next rotation creates the same name again. The ledger never named
-    // the first file, but the reuse check counts names on the device.
+    // Arrange
     let workloads = control_seeds(16);
-    let config = Config {
-        segment_reuse: false,
-        ..Config::cloud(Mode::SimulatedCloud)
-    };
+    let config = Config::cloud(Mode::SimulatedCloud);
 
     // Act
     let finding = campaign(Profile::CloudControl, workloads, 24, config);
@@ -415,7 +406,6 @@ fn should_keep_earlier_writes_when_a_segment_exhausts_its_upload_attempts() {
     // A successful clean shutdown promises every acknowledged write before
     // a fresh-cache takeover, including the segment whose uploads fail.
     let config = Config {
-        segment_reuse: false,
         store_faults: StoreFaults::FailSegment {
             segment: 1,
             attempts: 3,
@@ -456,7 +446,6 @@ fn should_find_no_violation_when_cloud_uploads_fail() {
     // effect, lose their answer or land late.
     let workloads = control_seeds(16);
     let config = Config {
-        segment_reuse: false,
         store_faults: StoreFaults::Seeded,
         ..Config::cloud(Mode::ProviderCloud)
     };

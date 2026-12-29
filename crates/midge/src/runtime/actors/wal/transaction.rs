@@ -385,7 +385,9 @@ impl WalActor {
         prepared: &[PreparedTransactionAppend],
         strict: bool,
     ) -> MidgeResult<()> {
-        let _workspace = if self.writer().is_some() {
+        // The selected journal owns its frame reservation until the worker
+        // settles the append, including after a caller timeout.
+        let _workspace = if self.writer().is_some() && state.wal.selected.is_none() {
             state
                 .memory
                 .as_ref()

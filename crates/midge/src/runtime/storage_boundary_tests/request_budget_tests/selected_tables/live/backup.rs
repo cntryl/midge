@@ -81,6 +81,10 @@ fn should_include_unlogged_rows_only_when_their_cloud_table_is_selected() -> Mid
     let selected = store.read(&OperationDeadline::from_budget(TIMEOUT))?;
     let through = cut.through();
     assert_eq!(cut.root(), &selected);
+    // Drop the only live reference to the table, then let shutdown run
+    // reclamation. The captured backup must pin the earlier catalog and SST.
+    families::retire(&handle, family, false)?;
+    assert!(handle.snapshot_cache.load_family(family).is_none());
     handle.shutdown(TIMEOUT)?;
     drop((runtime, handle));
     let deadline = OperationDeadline::from_budget(TIMEOUT);
@@ -134,8 +138,7 @@ fn should_exclude_unused_reservations_when_capturing_after_cloud_restart() -> Mi
     // Assert
     assert!(cut.root().sequence_limit > applied);
     assert_eq!(cut.through(), applied);
-    assert_eq!(shared_rows(&store)?, [(b"before".to_vec(), applied)]);
-    Ok(())
+    verify_released_rows(&fixture, &store, &[(b"before".to_vec(), applied)])
 }
 
 #[test]
@@ -170,9 +173,9 @@ fn should_leave_the_archive_empty_when_the_captured_root_generation_changes() ->
     // Assert
     result.expect_err("replacement generation must not be copied");
     assert_eq!(archive.state.lock().unwrap().objects.len(), 0);
-    assert_eq!(
-        shared_rows(&store)?,
-        [(b"first".to_vec(), first), (b"later".to_vec(), later)]
-    );
-    Ok(())
+    verify_released_rows(
+        &fixture,
+        &store,
+        &[(b"first".to_vec(), first), (b"later".to_vec(), later)],
+    )
 }

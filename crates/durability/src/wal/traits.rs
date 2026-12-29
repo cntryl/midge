@@ -250,6 +250,7 @@ pub trait WalWriter: Send + Sync {
         _spill: crate::wal::spill::SpillGroup,
         _timeout: Duration,
         _group: Option<&crate::lease::WriterEffectGroup>,
+        _workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
     ) -> Option<Result<crate::wal::spill::PendingSpill, WalAppendError>> {
         None
     }

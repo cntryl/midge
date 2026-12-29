@@ -5,8 +5,10 @@ use super::{
     Control, ControlStore, Identity, Instant, MidgeError, MidgeResult, ObjectMetadata,
     OperationDeadline, Root, Snapshot, Writer,
 };
+use crate::lease::handoff::RECORD_KEY;
 use crate::selection::{local::CacheJournal, RecoveredWal};
 use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::Fs};
+use cntryl_midge_storage::StoragePrecondition;
 use std::sync::Arc;
 
 pub struct Handoff<'a> {
@@ -48,6 +50,84 @@ impl Writer {
 }
 
 impl ControlStore {
+    /// Read the live incumbent and its verified shared cut before coordinating
+    /// preparation. A mailbox record by itself never establishes ownership.
+    ///
+    /// # Errors
+    /// Rejects expiry, a terminal offer or a mismatched control and selection.
+    pub fn handoff_source(
+        &self,
+        max_frame_bytes: usize,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Root> {
+        let (control, _, selected) =
+            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes)?;
+        if control.owner != selected.root.owner
+            || control.epoch != selected.root.epoch
+            || control.expires <= self.clock.now_millis().saturating_add(self.skew)
+            || control.handoff.is_some()
+            || control.recovering_cache.is_some()
+        {
+            return Err(MidgeError::LeaseUnavailable(
+                "no serving cloud incumbent".into(),
+            ));
+        }
+        Ok(selected.root)
+    }
+
+    /// Read a versioned, bounded coordination message on the control prefix.
+    ///
+    /// # Errors
+    /// Rejects malformed extents and changes during the pinned read.
+    pub fn handoff_message(
+        &self,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Option<(Vec<u8>, ObjectMetadata)>> {
+        let io = self.io(deadline).control;
+        let Some(version) = io.range_identity(RECORD_KEY)? else {
+            return Ok(None);
+        };
+        if version.size == 0 || version.size > 4096 {
+            return Err(super::invalid("handoff mailbox extent"));
+        }
+        let bytes = io
+            .get_identity_range(RECORD_KEY, version.clone())?
+            .ok_or_else(|| MidgeError::WriteConflict("handoff mailbox disappeared".into()))?;
+        Ok(Some((bytes, version)))
+    }
+
+    /// Compare and replace the coordination message. Only the selected
+    /// control can authorize an actual promotion.
+    ///
+    /// # Errors
+    /// Refuses uncertain receipts and invalid message sizes.
+    pub fn replace_handoff_message(
+        &self,
+        previous: Option<&ObjectMetadata>,
+        body: &[u8],
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<bool> {
+        if body.is_empty() || body.len() > 4096 {
+            return Err(super::invalid("handoff mailbox extent"));
+        }
+        let condition = previous
+            .cloned()
+            .map_or(StoragePrecondition::IfAbsent, StoragePrecondition::IfMatch);
+        let io = self.io(deadline).control;
+        if let Err(error) = io.put_with_precondition(RECORD_KEY, body.to_vec(), &condition) {
+            match self.handoff_message(deadline) {
+                Ok(Some((actual, _))) if actual == body => return Ok(true),
+                Ok(Some((_, current))) if Some(&current) != previous => return Ok(false),
+                _ => {
+                    return Err(MidgeError::LeaseIndeterminate(format!(
+                        "cloud handoff mailbox update: {error}"
+                    )))
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Read the exact offer for this candidate. The candidate must verify the
     /// referenced history and prepare its cache before accepting the offer.
     ///
@@ -58,7 +138,21 @@ impl ControlStore {
         owner: Identity,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Handoff<'_>> {
-        let (control, version, selected) = self.recover(deadline)?;
+        self.pending_handoff_bounded(owner, crate::wal::frame::WAL_MAX_RECORD_LEN, deadline)
+    }
+
+    /// Pin a directed offer within the candidate's decoder workspace.
+    ///
+    /// # Errors
+    /// Refuses an expired or foreign offer and oversized selected frames.
+    pub fn pending_handoff_bounded(
+        &self,
+        owner: Identity,
+        max_frame_bytes: usize,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Handoff<'_>> {
+        let (control, version, selected) =
+            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes)?;
         if control.handoff != Some(owner) {
             return Err(MidgeError::Fenced("no handoff for this writer".into()));
         }
@@ -77,6 +171,21 @@ impl ControlStore {
 }
 
 impl Handoff<'_> {
+    /// Accept into an empty cache with bounded replay before engine admission.
+    ///
+    /// # Errors
+    /// Rejects a changed offer, an occupied cache or an uncheckpointable WAL.
+    pub fn accept_checkpoint_cache(
+        self,
+        fs: Arc<dyn Fs>,
+        budget: super::ReplayBudget<'_>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Writer, CacheJournal, super::CacheReplay)> {
+        self.check()?;
+        self.store
+            .open_checkpoint_offer(fs, self.owner, budget, deadline, Some(&self))
+    }
+
     pub(super) fn check(&self) -> MidgeResult<()> {
         if self
             .store

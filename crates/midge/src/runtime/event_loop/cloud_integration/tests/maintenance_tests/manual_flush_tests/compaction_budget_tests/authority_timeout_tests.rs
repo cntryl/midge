@@ -18,6 +18,7 @@ struct RetainedEvidence {
 
 struct RecoveryInputs {
     db_path: PathBuf,
+    writer_epoch: u64,
     cloud: Arc<CloudStorage>,
     authority: Arc<dyn cntryl_midge_durability::lease::LeaderStore>,
     remote: Arc<dyn cntryl_midge_storage::StorageBackend>,
@@ -29,6 +30,7 @@ impl RecoveryInputs {
     fn capture(fixture: &BudgetFixture) -> Self {
         Self {
             db_path: fixture.el.state.db_path.clone(),
+            writer_epoch: fixture.lease.epoch(),
             cloud: Arc::clone(&fixture.cloud),
             authority: fixture.lease.get_leader_store().expect("actual authority"),
             remote: fixture
@@ -45,28 +47,18 @@ impl RecoveryInputs {
     }
 
     fn recover_same_path(&self) -> MidgeResult<()> {
-        crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+        crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
             &self.cloud,
             self.authority.as_ref(),
             &cntryl_midge_core::io::real::test_root(&self.db_path),
-            &self.db_path,
-            cntryl_midge_durability::RecoveryPolicy::Strict,
         )?;
         let root = cntryl_midge_core::io::real::test_root(&self.db_path);
-        let history = crate::runtime::wal_history::WalHistory::open(
-            cntryl_midge_core::io::subdirectory(
-                Arc::clone(&root),
-                cntryl_midge_durability::wal::WAL_DIR,
-            ),
-            1,
-            0,
-        )?;
         let mut recovered = RuntimeState::recover(
             &self.db_path,
             false,
             root,
             cntryl_midge_durability::RecoveryPolicy::Strict,
-            crate::runtime::state::RecoveryWal::Deferred(history),
+            self.writer_epoch,
             None,
             None,
         )?;
@@ -283,13 +275,15 @@ fn assert_committed_cas(
         actual,
         cntryl_midge_durability::lease::CloudMetadataHead::Committed(after.clone())
     );
-    let scope =
-        cntryl_midge_core::common::DeadlineScope::new(OperationDeadline::from_budget(FIXTURE_WAIT));
+    let deadline = OperationDeadline::from_budget(FIXTURE_WAIT);
     for generation in [&before, &after] {
-        crate::runtime::cloud_startup::CloudStartupRecovery::read_committed_cloud_metadata_within(
+        let bodies = crate::runtime::hybrid_persistence::read_committed_metadata_bodies_within(
             &recovery.cloud,
             generation,
-            &scope,
+            &deadline,
+        )?;
+        crate::runtime::hybrid_persistence::decode_generation_manifest(
+            generation, &bodies, &deadline,
         )?;
     }
     Ok(())

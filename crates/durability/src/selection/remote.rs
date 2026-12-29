@@ -2,8 +2,10 @@
 //! root is inert until its exact version is selected. The coordinator owns a
 //! single writer handle and runs these blocking calls outside the event loop.
 
+use super::checkpoints::TransactionBounds;
 use super::namespace::{Namespace, Roles};
 use super::{digest, invalid, wire, Catalog, Fingerprint, Genesis, Identity, Root, MAX_ROOT_BYTES};
+use crate::wal::recovery::streaming::StreamingReplayLimits;
 use cntryl_midge_core::cloud_layout::CloudObjectLayout;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::time::{Clock, ObservedClock};
@@ -16,11 +18,13 @@ use std::time::{Duration, Instant};
 
 mod backup;
 mod cache;
+mod checkpoints;
 mod handoff;
 mod inspect;
 mod owner;
 mod publication;
 mod reads;
+mod retirement;
 mod stores;
 mod uploads;
 use super::cache_authority::CacheCut;
@@ -28,6 +32,7 @@ pub use super::cache_authority::PRIVATE_CACHE_LOCK;
 use super::history::cloud as history;
 use super::wal::Link;
 pub use backup::{BackupCapture, CloudBackupCut};
+pub use checkpoints::{CacheReplay, CheckpointReplay, ReplayBudget};
 pub use handoff::Handoff;
 pub use inspect::CloudInspection;
 pub use owner::{
@@ -36,6 +41,7 @@ pub use owner::{
 };
 pub use reads::CloudSelection;
 pub use stores::RemoteStores;
+use stores::{Purpose, StoreIo};
 #[cfg(test)]
 pub(super) use uploads::CachePublication;
 pub use uploads::{CacheBarrier, StagedWal, UploadPlan};
@@ -74,7 +80,11 @@ impl Selected {
             .headers()
             .map_err(|_| invalid("missing root version"))?;
         let bytes = io
-            .get_identity_range(&Self::key(self.digest), identity)?
+            .get_identity_range(&Self::key(self.digest), identity)
+            .map_err(|error| match error {
+                MidgeError::WriteConflict(_) => invalid("selected remote root changed"),
+                other => other,
+            })?
             .ok_or_else(|| invalid("selected remote root disappeared"))?;
         if self.length != bytes.len() as u64 || self.digest != digest(&bytes) {
             return Err(invalid("selected remote root changed"));
@@ -110,6 +120,8 @@ impl Selected {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Control {
     database: Identity,
+    // Immutable creation identity across renewals, publications and takeovers.
+    namespace: Identity,
     revision: u64,
     // Two processes can propose identical revisions, owners and expirations.
     // Readback after an uncertain CAS must identify this specific attempt.
@@ -141,7 +153,7 @@ impl Control {
 
 #[derive(Clone)]
 pub struct ControlStore {
-    cloud: Arc<CloudStorage>,
+    stores: RemoteStores,
     edit_memory: ResourceBudget,
     database: Identity,
     clock: Arc<ObservedClock>,
@@ -189,10 +201,15 @@ pub struct Writer {
     version: ObjectMetadata,
     selected: Root,
     catalog: Catalog,
+    retirement: retirement::Retirement,
+    owned_catalog: Option<[ObjectMetadata; 2]>,
     tip: Option<Link>,
     sequence_floor: u64,
     segment_floor: u64,
     cache: Option<Arc<super::cache_authority::CacheAuthority>>,
+    read_cache: Option<Arc<cntryl_midge_storage::remote_block_cache::RemoteBlockCache>>,
+    read_observer: Option<Arc<dyn cntryl_midge_core::io::traits::ReadObserver>>,
+    loss_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     cache_generation: u64,
     valid_until: Instant,
     fenced: bool,
@@ -208,6 +225,24 @@ impl ControlStore {
         ttl: Duration,
         skew: Duration,
     ) -> MidgeResult<Self> {
+        Self::with_stores(
+            RemoteStores::new(cloud.clone(), cloud.clone(), cloud),
+            database,
+            clock,
+            ttl,
+            skew,
+        )
+    }
+
+    /// # Errors
+    /// Rejects empty identities and unusable lease intervals.
+    pub fn with_stores(
+        stores: RemoteStores,
+        database: Identity,
+        clock: Arc<dyn Clock>,
+        ttl: Duration,
+        skew: Duration,
+    ) -> MidgeResult<Self> {
         let millis =
             |d: Duration| u64::try_from(d.as_millis()).map_err(|_| invalid("lease duration"));
         let ttl = millis(ttl)?;
@@ -218,7 +253,7 @@ impl ControlStore {
             ));
         }
         Ok(Self {
-            cloud,
+            stores,
             edit_memory: ResourceBudget::new(super::CONTROL_LIMIT),
             database,
             clock: Arc::new(ObservedClock::new(clock)),
@@ -254,6 +289,7 @@ impl ControlStore {
             .ok_or_else(|| invalid("control disappeared"))?;
         let control: Control = wire::decode(MAGIC, &bytes)?;
         if control.database != self.database
+            || control.namespace == [0; 16]
             || control.epoch == 0
             || control.revision == 0
             || control.attempt == [0; 16]
@@ -277,30 +313,80 @@ impl ControlStore {
         &self,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
-        if !Namespace::read_cloud(&self.cloud, "", deadline)?
-            .is_some_and(|ns| ns.matches_shared(self.database))
-        {
-            return Err(invalid("foreign control namespace"));
-        }
-        self.read_selection(deadline)
+        self.read_selection(Purpose::Shared, deadline)
     }
 
     fn read_selection(
         &self,
+        purpose: Purpose,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
-        let io = BlockingCloud::new(&self.cloud, deadline);
-        let (control, version) = self.load(&io)?;
-        let root = control.selected.read(&io, self.database)?;
+        self.read_bounded(purpose, deadline, crate::wal::frame::WAL_MAX_RECORD_LEN)
+    }
+
+    fn read_bounded(
+        &self,
+        purpose: Purpose,
+        deadline: &OperationDeadline,
+        max_frame_bytes: usize,
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
+        self.read_for_replay(
+            purpose,
+            deadline,
+            StreamingReplayLimits {
+                max_frame_bytes,
+                ..StreamingReplayLimits::local()
+            },
+        )
+    }
+
+    fn read_for_replay(
+        &self,
+        purpose: Purpose,
+        deadline: &OperationDeadline,
+        limits: StreamingReplayLimits,
+    ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
+        let (control, version, root, catalog) = self.read_catalog(purpose, deadline)?;
+        let io = self.io(deadline);
+        // A pending flush can cover rows that would otherwise need replay.
+        // Check those rows only after reconciling the selected intents.
+        let preflight =
+            catalog.pending_count() == 0 && limits.max_memtable_encoded_bytes != usize::MAX;
+        let mut bounds = TransactionBounds::default();
+        let tip = history::verify_bounded(
+            &io.wal,
+            &root,
+            &catalog,
+            limits.max_frame_bytes,
+            |txn, row, age| {
+                if preflight && age.is_some() {
+                    bounds.admit(txn, row, limits)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok((control, version, Snapshot { root, catalog, tip }))
+    }
+
+    // Probe selection metadata before touching a new private cache. WAL
+    // replay must still use the caller's configured decoder allowance.
+    fn read_catalog(
+        &self,
+        purpose: Purpose,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Control, ObjectMetadata, Root, Catalog)> {
+        let io = self.io(deadline);
+        let (control, version) = self.load(&io.control)?;
+        self.check_namespaces(purpose, control.namespace, deadline)?;
+        let root = control.selected.read(&io.control, self.database)?;
         if root.epoch > control.epoch
             || (control.recovering_cache.is_some() && root.epoch != control.epoch)
             || (root.epoch == control.epoch && control.expires != 0 && root.owner != control.owner)
         {
             return Err(invalid("root writer exceeds selected ownership"));
         }
-        let catalog = Catalog::read_cloud(&io, &root)?;
-        let tip = history::walk(&io, &root, &catalog, |_, _| Ok(()))?;
-        Ok((control, version, Snapshot { root, catalog, tip }))
+        let catalog = Catalog::read_cloud(&io.control, &io.sst, &root)?;
+        Ok((control, version, root, catalog))
     }
 
     /// # Errors
@@ -315,22 +401,33 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<super::RecoveredWal> {
         let (_, _, snapshot) = self.recover(deadline)?;
-        snapshot.materialize(&BlockingCloud::new(&self.cloud, deadline), memory)
+        snapshot.materialize(&self.io(deadline).wal, memory)
     }
 
     fn compare(
         &self,
+        purpose: Purpose,
         proposed: &Control,
         condition: &StoragePrecondition,
         deadline: &OperationDeadline,
     ) -> MidgeResult<ObjectMetadata> {
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        self.check_namespaces(purpose, proposed.namespace, deadline)?;
+        let io = self.io(deadline).control;
         let bytes = wire::encode(MAGIC, proposed)?;
         let reply = io.put_with_precondition(CONTROL, bytes, condition);
+        cntryl_midge_core::failpoints::fail_point!("midge::selection::after_control_put");
         // A failed reply may follow an applied mutation. The predecessor
         // still being visible does not exclude a delayed request.
         match self.load(&io) {
             Ok((actual, version)) if actual == *proposed => Ok(version),
+            // Only a definitive conditional rejection and a proven newer
+            // epoch establish loss of authority. A timeout remains unknown.
+            Ok((actual, _))
+                if actual.epoch > proposed.epoch
+                    && matches!(reply, Err(MidgeError::WriteConflict(_))) =>
+            {
+                Err(MidgeError::Fenced("cloud writer was replaced".into()))
+            }
             _ => Err(MidgeError::OutcomeUnknown(format!(
                 "cannot confirm control revision {} after conditional publication: {reply:?}",
                 proposed.revision
@@ -356,16 +453,13 @@ impl ControlStore {
             return Err(invalid("initial shared root"));
         }
         let (mut root, catalog, bodies) = genesis.prepare()?;
-        Namespace::new(self.database, attempt, Roles::ALL)?.claim_cloud(
-            &self.cloud,
-            "",
-            deadline,
-        )?;
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        self.claim_namespaces(Purpose::Shared, attempt, deadline)?;
+        let io = self.io(deadline).control;
         bodies.stage_cloud(&io, &mut root, &catalog)?;
         let selected = Selected::stage(&io, &root)?;
         let control = Control {
             database: self.database,
+            namespace: attempt,
             revision: 1,
             attempt: *uuid::Uuid::new_v4().as_bytes(),
             epoch: root.epoch,
@@ -434,14 +528,19 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<Writer> {
         let valid_until = self.valid_until(current.expires)?;
-        let version = self.compare(&current, condition, deadline)?;
+        let version = self.compare(Purpose::Shared, &current, condition, deadline)?;
         let takeover = current.epoch != snapshot.root.epoch;
         let writer = Writer {
             store: self.clone(),
+            retirement: retirement::Retirement::new(&self.edit_memory),
+            owned_catalog: None,
             current,
             version,
             tip: snapshot.tip,
             cache: None,
+            read_cache: None,
+            read_observer: None,
+            loss_hook: None,
             cache_generation: 0,
             sequence_floor: if takeover {
                 snapshot.root.sequence_limit
@@ -471,6 +570,12 @@ impl ControlStore {
 }
 
 impl Writer {
+    fn check_staging(&self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        self.check()?;
+        self.store
+            .check_namespaces(Purpose::Shared, self.current.namespace, deadline)
+    }
+
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
@@ -482,17 +587,49 @@ impl Writer {
         deadline: &OperationDeadline,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
+        self.publish_catalog(publication, deadline, false, edit)
+    }
+
+    fn publish_catalog<T>(
+        &mut self,
+        publication: Identity,
+        deadline: &OperationDeadline,
+        retire_covered: bool,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
         let (mut catalog, value, _staging) =
             self.catalog
                 .edit(&self.selected, &self.store.edit_memory, edit)?;
-        let io = BlockingCloud::new(&self.store.cloud, deadline);
+        let io = self.store.io(deadline);
         for table in catalog.selected_tables() {
-            table.check_remote(&io)?;
+            table.check_remote(&io.sst)?;
         }
-        catalog.stage_cloud_edit(&io, &self.catalog, &mut candidate)?;
-        history::check_extent(&io, &candidate)?;
+        self.check_staging(deadline)?;
+        let versions = catalog
+            .stage_cloud_edit(&io.control, &self.catalog, &mut candidate)
+            .map_err(super::objects::unselected_error)?;
+        let retired = if retire_covered && candidate.wal.is_some() {
+            history::retire(&io.wal, &mut candidate, &catalog, self.segment_floor)?
+        } else {
+            None
+        };
+        history::check_extent(&io.wal, &candidate)?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::cloud::after_metadata_chain_upload_before_pointer_cas"
+        );
+        let previous_generation = self.selected.generation;
+        let previous = [
+            self.selected.manifest.clone(),
+            self.selected.intents.clone(),
+        ];
         self.publish_verified(candidate, deadline)?;
+        self.defer_owned_catalog(previous_generation, previous, versions);
+        if let Some(wal) = retired {
+            self.defer_owned_wal(previous_generation, wal);
+        }
+        self.retirement
+            .defer_tables(previous_generation, &mut catalog, &self.store.stores.sst);
         self.catalog = catalog;
         Ok(value)
     }
@@ -595,7 +732,7 @@ impl Writer {
         let condition = StoragePrecondition::IfMatch(self.version.clone());
         let version = self
             .store
-            .compare(&candidate, &condition, deadline)
+            .compare(Purpose::Shared, &candidate, &condition, deadline)
             .inspect_err(|_| {
                 if let Some(cache) = &self.cache {
                     cache.fence();
@@ -664,6 +801,7 @@ impl Writer {
         {
             return Err(invalid("unverified shared history change"));
         }
+        self.check_staging(deadline)?;
         self.publish_verified(root, deadline)
     }
 
@@ -676,7 +814,8 @@ impl Writer {
         // Only the predecessor and its WAL tip are already confirmed. Keep
         // the old private ROOT recoverable even if the next CAS is uncertain.
         self.checkpoint_cache(deadline)?;
-        let selected = Selected::stage(&BlockingCloud::new(&self.store.cloud, deadline), &root)?;
+        let selected = Selected::stage(&self.store.io(deadline).control, &root)
+            .map_err(super::objects::unselected_error)?;
         self.apply(
             Control {
                 selected,

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::selection::{
     invalid, local,
-    remote::{BlockingCloud, Selected},
+    remote::{Purpose, Selected},
     wal::initial_prefix,
 };
 
@@ -41,9 +41,10 @@ impl CloudCheckpoint {
                 "cloud checkpoint does not cover the applied cut".into(),
             ));
         }
-        let (control, version) = writer
+        let (control, version) = writer.store.load(&writer.store.io(deadline).control)?;
+        writer
             .store
-            .load(&BlockingCloud::new(&writer.store.cloud, deadline))?;
+            .check_namespaces(Purpose::Shared, writer.current.namespace, deadline)?;
         if control != writer.current
             || version != writer.version
             || control.selected.digest != writer.selected.identity()?

@@ -343,34 +343,44 @@ impl Fixture {
         catalog: &cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
         expected: u64,
     ) {
-        let local: Arc<dyn cntryl_midge_core::io::Fs> =
-            Arc::new(cntryl_midge_core::io::MockFs::new());
-        let remote: Arc<dyn cntryl_midge_storage::StorageBackend> =
-            Arc::new(CloudStorage::new(self.backend(), "db".into()));
-        let recovered =
-            crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery::build(
-                &local,
-                None,
-                &remote,
-                catalog,
-                cntryl_midge_durability::RecoveryPolicy::Strict,
-                Duration::from_secs(5),
-                127,
-                cntryl_midge_durability::wal::recovery::streaming::StreamingReplayLimits {
-                    max_frame_bytes: 128 * 1024,
-                    max_pending_txn_bytes: 256 * 1024,
-                    max_memtable_encoded_bytes: 256 * 1024,
-                    target_memtable_encoded_bytes: 256 * 1024,
+        use cntryl_midge_durability::wal::{
+            format, planner, recovery::ReplaySegments, segment_file_name,
+        };
+        let cloud = CloudStorage::new(self.backend(), "db".into());
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+        let io = cntryl_midge_storage::cloud::BlockingCloud::new(&cloud, &deadline);
+        let root = tempfile::tempdir().unwrap();
+        let mut probes = planner::Probes::default();
+        for entry in catalog.entries() {
+            let bytes = io.get_optional(&entry.object_key()).unwrap().unwrap();
+            entry.validate_bytes(&bytes).unwrap();
+            probes.remote.insert(
+                entry.id(),
+                planner::Probe::Sealed {
+                    header: format::SegmentHeader::decode(&bytes).unwrap(),
+                    link: format::segment::footer_link(&bytes).unwrap().unwrap(),
                 },
-            )
-            .unwrap();
+            );
+            std::fs::write(root.path().join(segment_file_name(entry.id())), bytes).unwrap();
+        }
+        let plan = planner::plan(
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+            catalog,
+            None,
+            &probes,
+        )
+        .unwrap();
+        let segments = ReplaySegments::from_plan(plan.anchor, &plan.replay, |id| {
+            cntryl_midge_core::io::FsPath::new(segment_file_name(id))
+        });
+        let local = cntryl_midge_core::io::real::test_root(root.path());
         let mut memtables = HashMap::from([(
             0,
             Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new()),
         )]);
         let stats = cntryl_midge_durability::wal::recovery::replay_wal_with_frontiers_within(
-            recovered.fs.as_ref(),
-            &recovered.segments,
+            local.as_ref(),
+            &segments,
             &mut memtables,
             cntryl_midge_durability::wal::recovery::ReplayPolicy::Strict,
             &cntryl_midge_durability::metadata::frontiers::FlushFrontiers::default(),

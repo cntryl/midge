@@ -232,11 +232,6 @@ pub enum RuntimeMsg {
     },
 
     // === Manifest Actor ===
-    /// Persist manifest to disk.
-    ManifestPersist {
-        request_id: u64,
-        origin: cntryl_midge_durability::metadata::accounting::Origin,
-    },
 
     // === Column Family Lifecycle ===
     /// Create a new column family.
@@ -406,6 +401,11 @@ pub enum TestRuntimeMsg {
     },
 
     // === Manifest Actor ===
+    /// Persist manifest to disk.
+    ManifestPersist {
+        request_id: u64,
+        origin: cntryl_midge_durability::metadata::accounting::Origin,
+    },
     /// Update manifest with new SST.
     ManifestAddSst {
         request_id: u64,
@@ -529,8 +529,7 @@ impl RuntimeMsg {
     /// rather than let it mutate the layout mid-publication.
     pub(crate) fn defers_under_publication_gate(&self) -> bool {
         match self {
-            RuntimeMsg::ManifestPersist { .. }
-            | RuntimeMsg::ManifestCreateColumnFamily { .. }
+            RuntimeMsg::ManifestCreateColumnFamily { .. }
             | RuntimeMsg::ManifestDropColumnFamily { .. }
             | RuntimeMsg::CompactionComplete { .. }
             | RuntimeMsg::CompactAll { .. }
@@ -552,7 +551,6 @@ impl RuntimeMsg {
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
             | RuntimeMsg::WaitCloudDurable { request_id, .. }
-            | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
             | RuntimeMsg::CompactAll { request_id } => VerificationBarrierAction::Reject {
@@ -579,7 +577,6 @@ impl RuntimeMsg {
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
             | RuntimeMsg::WaitCloudDurable { request_id, .. }
-            | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
             | RuntimeMsg::GetReadAmpMetrics { request_id }
@@ -617,7 +614,6 @@ impl RuntimeMsg {
             RuntimeMsg::WalSync { .. } => "WalSync",
             RuntimeMsg::SealWalForCloud { .. } => "SealWalForCloud",
             RuntimeMsg::WaitCloudDurable { .. } => "WaitCloudDurable",
-            RuntimeMsg::ManifestPersist { .. } => "ManifestPersist",
             RuntimeMsg::ManifestCreateColumnFamily { .. } => "ManifestCreateColumnFamily",
             RuntimeMsg::ManifestDropColumnFamily { .. } => "ManifestDropColumnFamily",
             RuntimeMsg::GetReadAmpMetrics { .. } => "GetReadAmpMetrics",
@@ -652,7 +648,8 @@ impl TestRuntimeMsg {
     fn defers_under_publication_gate(&self) -> bool {
         matches!(
             self,
-            TestRuntimeMsg::ManifestAddSst { .. }
+            TestRuntimeMsg::ManifestPersist { .. }
+                | TestRuntimeMsg::ManifestAddSst { .. }
                 | TestRuntimeMsg::ManifestCompactionComplete { .. }
                 | TestRuntimeMsg::RunCompaction { .. }
         )
@@ -665,7 +662,8 @@ impl TestRuntimeMsg {
             | TestRuntimeMsg::DeleteObsoleteSsts { .. }
             | TestRuntimeMsg::ManifestAddSst { .. }
             | TestRuntimeMsg::ManifestCompactionComplete { .. } => VerificationBarrierAction::Defer,
-            TestRuntimeMsg::WalAppend { request_id, .. }
+            TestRuntimeMsg::ManifestPersist { request_id, .. }
+            | TestRuntimeMsg::WalAppend { request_id, .. }
             | TestRuntimeMsg::WalAppendDeleteRange { request_id, .. }
             | TestRuntimeMsg::WalRotate { request_id }
             | TestRuntimeMsg::CheckGc { request_id }
@@ -688,6 +686,7 @@ impl TestRuntimeMsg {
             | TestRuntimeMsg::WalRotate { request_id }
             | TestRuntimeMsg::CheckGc { request_id }
             | TestRuntimeMsg::DeleteObsoleteSsts { request_id, .. }
+            | TestRuntimeMsg::ManifestPersist { request_id, .. }
             | TestRuntimeMsg::ManifestAddSst { request_id, .. }
             | TestRuntimeMsg::ManifestCompactionComplete { request_id, .. }
             | TestRuntimeMsg::Read { request_id, .. }
@@ -713,6 +712,7 @@ impl TestRuntimeMsg {
             TestRuntimeMsg::WalRotate { .. } => "WalRotate",
             TestRuntimeMsg::CheckGc { .. } => "CheckGc",
             TestRuntimeMsg::DeleteObsoleteSsts { .. } => "DeleteObsoleteSsts",
+            TestRuntimeMsg::ManifestPersist { .. } => "ManifestPersist",
             TestRuntimeMsg::ManifestAddSst { .. } => "ManifestAddSst",
             TestRuntimeMsg::ManifestCompactionComplete { .. } => "ManifestCompactionComplete",
             TestRuntimeMsg::Read { .. } => "Read",

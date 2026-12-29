@@ -1,5 +1,5 @@
 use super::publication::{publish_object_atomically, Publish};
-use super::range::{mutation_lock, range_path_metadata};
+use super::range::{mutation_lock, range_path_metadata, supports_condition};
 use super::{
     fs, FileSystem, StorageBackend, StorageCallback, StorageEvent, StorageObjectMetadata,
     StorageOutcome, StoragePrecondition, StorageRequest,
@@ -74,7 +74,7 @@ impl StorageBackend for FileSystem {
                     ));
                 }
                 StoragePrecondition::IfMatch(expected) => {
-                    if expected.generation.is_some() {
+                    if !supports_condition(&expected) {
                         if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                         {
                             return Ok(());
@@ -150,7 +150,7 @@ impl StorageBackend for FileSystem {
                     publish_object_atomically(&self.base_path, &path, &data, Publish::CreateNew)
                 }
                 StoragePrecondition::IfMatch(expected) => {
-                    if expected.generation.is_some() {
+                    if !supports_condition(&expected) {
                         return Err(crate::StorageError::precondition_failed(
                             "filesystem cannot enforce generation precondition",
                         ));

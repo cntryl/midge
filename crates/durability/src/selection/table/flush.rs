@@ -146,6 +146,14 @@ impl TableId {
 }
 
 impl FrozenFlush<'_> {
+    pub(in crate::selection) fn verified(&self) -> &VerifiedTable {
+        &self.table
+    }
+
+    pub(in crate::selection) fn max_sequence(&self) -> u64 {
+        self.table.max_sequence
+    }
+
     pub(in crate::selection) fn through(&self) -> u64 {
         self.through
     }
@@ -237,11 +245,25 @@ impl FrozenFlush<'_> {
         Ok(())
     }
 
+    pub(in crate::selection) fn verify_destination(
+        &mut self,
+        cloud: &Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<()> {
+        self.table.verify_destination(cloud, deadline, memory)
+    }
+
     pub(in crate::selection) fn stage(
         self,
         catalog: &mut Catalog,
         id: Identity,
     ) -> MidgeResult<()> {
+        let through = self.through;
+        catalog.stage(id, vec![], 0, Some(through), vec![self.into_verified()?])
+    }
+
+    pub(in crate::selection) fn into_verified(self) -> MidgeResult<VerifiedTable> {
         // A shared memtable reference permits interior mutation. Recheck after
         // WAL membership so a late insert cannot stand in for a missing row.
         if frozen_points(self.source.get(), &self.budget)? != self.points {
@@ -255,6 +277,6 @@ impl FrozenFlush<'_> {
         if count != self.ranges.len() {
             return Err(invalid("frozen ranges changed during flush"));
         }
-        catalog.stage(id, vec![], 0, Some(self.through), vec![self.table])
+        Ok(self.table)
     }
 }

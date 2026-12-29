@@ -3,6 +3,33 @@ use std::time::Duration;
 
 const DEFAULT_CLOUD_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Backoff for a sealed WAL object that can be verified before retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalUploadRetryPolicy {
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl WalUploadRetryPolicy {
+    /// Double the delay for each successive failure up to the configured cap.
+    #[must_use]
+    pub fn delay_after(self, failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(16);
+        self.base_delay
+            .saturating_mul(1 << doublings)
+            .min(self.max_delay)
+    }
+}
+
+impl Default for WalUploadRetryPolicy {
+    fn default() -> Self {
+        Self {
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_secs(1),
+        }
+    }
+}
+
 /// Bounded transient retries. Mutation replay requires an independent
 /// provider or caller reconciliation proof even when retries are configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

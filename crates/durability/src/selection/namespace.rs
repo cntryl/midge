@@ -60,34 +60,24 @@ fn incompatible() -> MidgeError {
 }
 
 impl Namespace {
-    /// Check a filesystem-backed object store without opening a writable
-    /// backend. A partial claim is sufficient to refuse startup.
-    ///
-    /// # Errors
-    /// Propagates I/O failures and refuses an existing claim.
-    pub fn refuse_claimed_local(fs: &dyn ReadFs, directory: &str) -> MidgeResult<()> {
-        if fs
-            .exists(&FsPath::new(format!("{directory}/{NAMESPACE}")))
-            .map_err(FsError::into_midge)?
-        {
-            return Err(incompatible());
-        }
-        Ok(())
+    pub(super) fn database(self) -> super::Identity {
+        self.database
     }
 
-    /// Check for an exclusive claim before this build attempts to bootstrap
-    /// a different format. A torn claim still reserves the prefix.
-    ///
-    /// # Errors
-    /// Propagates failed probes and refuses any existing claim.
-    pub fn refuse_claimed_cloud(
+    pub(super) fn require_empty_cloud(
         cloud: &CloudStorage,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
-        if BlockingCloud::new(cloud, deadline)
-            .head_optional(NAMESPACE)?
-            .is_some()
-        {
+        let page = BlockingCloud::new(cloud, deadline)
+            .list_page(
+                "",
+                CloudListPageRequest {
+                    continuation: None,
+                    max_keys: 1,
+                },
+            )?
+            .ok_or_else(|| MidgeError::NotSupported("bounded namespace listing required".into()))?;
+        if page.continuation.is_some() || !page.keys.is_empty() {
             return Err(incompatible());
         }
         Ok(())
@@ -96,7 +86,9 @@ impl Namespace {
     /// # Errors
     /// Rejects empty identities and an invalid combination of storage roles.
     pub fn new(database: [u8; 16], attempt: [u8; 16], roles: Roles) -> MidgeResult<Self> {
-        if database == [0; 16] || attempt == [0; 16] || !matches!(roles.0, 1..=8 | 16) {
+        // BACKUP alone covers a complete archive. A split archive adds the
+        // subset of control, WAL and SST roles held by this particular prefix.
+        if database == [0; 16] || attempt == [0; 16] || !matches!(roles.0, 1..=8 | 16..=22) {
             return Err(incompatible());
         }
         Ok(Self {
@@ -106,7 +98,7 @@ impl Namespace {
         })
     }
 
-    fn encode(self) -> [u8; LENGTH] {
+    pub(super) fn encode(self) -> [u8; LENGTH] {
         let mut bytes = [0; LENGTH];
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..24].copy_from_slice(&self.database);
@@ -195,11 +187,6 @@ impl Namespace {
         Ok(LocalClaim(self))
     }
 
-    /// A single shared prefix also owns the WAL and table objects.
-    pub(super) fn matches_shared(self, database: super::Identity) -> bool {
-        self.database == database && self.roles == Roles::ALL
-    }
-
     pub(super) fn local_database(self) -> MidgeResult<super::Identity> {
         if self.roles != Roles::ALL {
             return Err(incompatible());
@@ -209,10 +196,6 @@ impl Namespace {
 
     pub(super) fn matches_local(self, database: super::Identity, cache: bool) -> bool {
         self.database == database && self.roles == if cache { Roles::CACHE } else { Roles::ALL }
-    }
-
-    pub(super) fn matches_backup(self, database: super::Identity) -> bool {
-        self.database == database && self.roles == Roles::BACKUP
     }
 
     /// # Errors
@@ -250,43 +233,61 @@ impl Namespace {
         prefix: &str,
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
-        let key = format!("{prefix}{NAMESPACE}");
-        let io = BlockingCloud::new(cloud, deadline);
+        if self.preflight_cloud(cloud, prefix, deadline)? {
+            return Ok(());
+        }
+        self.create_cloud(cloud, prefix, deadline)
+    }
+
+    /// A split store cannot adopt a marker by matching the caller's attempt.
+    /// Another control prefix could already own that exact marker.
+    pub(super) fn create_cloud(
+        self,
+        cloud: &CloudStorage,
+        prefix: &str,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        BlockingCloud::new(cloud, deadline).put_with_precondition(
+            &format!("{prefix}{NAMESPACE}"),
+            self.encode().to_vec(),
+            &StoragePrecondition::IfAbsent,
+        )?;
+        if !self.preflight_cloud(cloud, prefix, deadline)? {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
+    /// Return true for a retry of our own claim, false for a vacant prefix.
+    pub(super) fn preflight_cloud(
+        self,
+        cloud: &CloudStorage,
+        prefix: &str,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<bool> {
         let existing = Self::read_cloud(cloud, prefix, deadline)?;
         if existing.is_some_and(|value| value != self) {
             return Err(incompatible());
         }
-        let check = || {
-            let page = io
-                .list_page(
-                    prefix,
-                    CloudListPageRequest {
-                        continuation: None,
-                        max_keys: 2,
-                    },
-                )?
-                .ok_or_else(|| {
-                    MidgeError::NotSupported("bounded namespace listing required".into())
-                })?;
-            if page.continuation.is_some()
-                || page
-                    .keys
-                    .iter()
-                    .any(|name| cloud.strip_namespace(name) != key)
-            {
-                return Err(incompatible());
-            }
-            Ok(())
-        };
-        check()?;
-        if existing.is_none() {
-            io.put_with_precondition(&key, self.encode().to_vec(), &StoragePrecondition::IfAbsent)?;
-        }
-        check()?;
-        if Self::read_cloud(cloud, prefix, deadline)? != Some(self) {
+        let key = format!("{prefix}{NAMESPACE}");
+        let page = BlockingCloud::new(cloud, deadline)
+            .list_page(
+                prefix,
+                CloudListPageRequest {
+                    continuation: None,
+                    max_keys: 2,
+                },
+            )?
+            .ok_or_else(|| MidgeError::NotSupported("bounded namespace listing required".into()))?;
+        if page.continuation.is_some()
+            || page
+                .keys
+                .iter()
+                .any(|name| cloud.strip_namespace(name) != key)
+        {
             return Err(incompatible());
         }
-        Ok(())
+        Ok(existing.is_some())
     }
 }
 

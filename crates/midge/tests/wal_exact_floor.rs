@@ -5,10 +5,8 @@ use cntryl_midge::__internal::io::{
 };
 use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock};
 use cntryl_midge::__internal::wal::frame::{decode_frame_header, WAL_FRAME_HEADER_LEN};
-use cntryl_midge::__internal::wal::segment::HEADER_LEN;
-use cntryl_midge::{
-    Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-};
+use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge_durability::selection::local::segment_path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,33 +30,25 @@ impl Store {
         builder.build().expect("options")
     }
 
-    fn open_wal_path(&self) -> FsPath {
-        let id = self
-            .fs
-            .list_dir(&FsPath::new("wal"))
-            .expect("WAL directory")
-            .iter()
-            .filter_map(|entry| cntryl_midge::__internal::wal::parse_segment_file_name(&entry.name))
-            .max()
-            .expect("open WAL");
-        FsPath::new(format!(
-            "wal/{}",
-            cntryl_midge::__internal::wal::segment_file_name(id)
-        ))
+    fn root(&self) -> bytes::Bytes {
+        let file = self.fs.open_read(&FsPath::new("ROOT")).expect("read ROOT");
+        file.read_at(0, file.len().expect("ROOT length"))
+            .expect("ROOT bytes")
     }
 
-    fn wal_bytes(&self) -> Vec<u8> {
-        let file = self.fs.open_read(&self.open_wal_path()).expect("read WAL");
-        file.read_at(0, file.len().expect("WAL length"))
-            .expect("WAL bytes")
-            .to_vec()
+    fn wal_length(&self) -> u64 {
+        self.fs
+            .open_read(&segment_path(1))
+            .expect("first WAL")
+            .len()
+            .unwrap()
     }
 
-    fn shorten(&self, end: usize) {
+    fn shorten(&self, end: u64) {
         let mut file = self
             .fs
             .open(
-                &self.open_wal_path(),
+                &segment_path(1),
                 FileOptions {
                     mode: OpenMode::ReadWrite,
                     create: false,
@@ -67,16 +57,9 @@ impl Store {
                 },
             )
             .expect("open WAL");
-        file.truncate(end as u64).expect("lose suffix");
+        file.truncate(end).expect("lose suffix");
         file.sync(Durability::Durable).expect("persist damage");
     }
-}
-
-/// The end of the first frame of the open segment.
-fn first_frame_end(bytes: &[u8]) -> usize {
-    let (payload, _) = decode_frame_header(&bytes[HEADER_LEN..HEADER_LEN + WAL_FRAME_HEADER_LEN])
-        .expect("first frame");
-    HEADER_LEN + WAL_FRAME_HEADER_LEN + payload
 }
 
 fn commit_sync(engine: &Engine, key: &[u8]) {
@@ -96,28 +79,16 @@ fn should_reject_a_truncated_acknowledged_frame_after_clean_shutdown() {
     let options = store.options();
     let mut engine = Engine::open(options).expect("open");
     commit_sync(&engine, b"first");
-    let before = engine
-        .metrics()
-        .get_runtime_metrics()
-        .expect("metrics")
-        .wal_ledger_file_syncs;
+    let before = store.root();
+    let first_end = store.wal_length();
     commit_sync(&engine, b"later");
-    let after = engine
-        .metrics()
-        .get_runtime_metrics()
-        .expect("metrics")
-        .wal_ledger_file_syncs;
-    assert!(
-        after > before,
-        "the second commit must have a durable proof"
-    );
+    assert_ne!(store.root(), before, "second commit must advance ROOT");
 
     // Act
     engine.shutdown(Duration::from_secs(5)).expect("shutdown");
     drop(engine);
-    let bytes = store.wal_bytes();
-    let end = first_frame_end(&bytes) + 3;
-    assert!(bytes.len() > end);
+    let end = first_end + 3;
+    assert!(store.wal_length() > end);
     store.shorten(end);
 
     // Assert: shutdown cannot weaken the acknowledged boundary.
@@ -146,8 +117,7 @@ impl Crashed {
             device: CrashDevice::new(),
             clock: SimulatedClock::new(),
         };
-        let engine =
-            Engine::open(crashed.options(&crashed.device, RecoveryPolicy::Strict)).expect("open");
+        let engine = Engine::open(crashed.options(&crashed.device)).expect("open");
         for key in keys {
             commit_sync(&engine, key);
         }
@@ -167,11 +137,10 @@ impl Crashed {
         crashed
     }
 
-    fn options(&self, device: &CrashDevice, policy: RecoveryPolicy) -> OpenOptions {
+    fn options(&self, device: &CrashDevice) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(device.fs());
         let builder = OpenOptions::local(self.named.path())
             .background_compaction(false)
-            .recovery_policy(policy)
             .lease_ttl(LEASE_TTL)
             .lease_clock_skew_tolerance(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
@@ -215,24 +184,13 @@ fn read_value(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     tx.get(key).expect("get").map(|value| value.to_vec())
 }
 
-/// Flip one byte of the first frame of the open segment on `device`.
+/// Flip one byte of the first transaction, leaving the framed segment
+/// header intact.
 fn damage_first_frame(device: &CrashDevice) {
     let fs = device.fs();
-    let id = fs
-        .list_dir(&FsPath::new("wal"))
-        .expect("WAL directory")
-        .iter()
-        .filter_map(|entry| cntryl_midge::__internal::wal::parse_segment_file_name(&entry.name))
-        .max()
-        .expect("open WAL");
-    let path = FsPath::new(format!(
-        "wal/{}",
-        cntryl_midge::__internal::wal::segment_file_name(id)
-    ));
-    let at = (HEADER_LEN + WAL_FRAME_HEADER_LEN) as u64;
     let mut file = fs
         .open(
-            &path,
+            &segment_path(1),
             FileOptions {
                 mode: OpenMode::ReadWrite,
                 create: false,
@@ -241,6 +199,9 @@ fn damage_first_frame(device: &CrashDevice) {
             },
         )
         .expect("open WAL");
+    let header = file.read_at(0, WAL_FRAME_HEADER_LEN as u64).unwrap();
+    let (length, _) = decode_frame_header(&header).expect("segment header frame");
+    let at = (length + 2 * WAL_FRAME_HEADER_LEN) as u64;
     let byte = file.read_at(at, 1).expect("frame byte")[0];
     file.write_at(at, bytes::Bytes::from(vec![byte ^ 0xff]))
         .expect("damage frame");
@@ -259,7 +220,7 @@ fn should_replay_the_synced_prefix_across_buffered_tail_power_losses() {
     // acknowledged write replays.
     assert!(!forks.is_empty());
     for fork in forks {
-        let options = crashed.options(&fork, RecoveryPolicy::Strict);
+        let options = crashed.options(&fork);
         let mut reopened = Engine::open(options).expect("strict open above the floor");
         for key in [b"first".as_slice(), b"later"] {
             assert_eq!(
@@ -280,7 +241,7 @@ fn should_refuse_damaged_acknowledged_history_even_after_a_later_buffered_write(
     damage_first_frame(&damaged);
 
     // Act
-    let result = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict));
+    let result = Engine::open(crashed.options(&damaged));
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Corruption(_))));
@@ -295,7 +256,7 @@ fn should_fail_strict_when_damaged_acknowledged_frame_is_below_the_exact_floor()
     damage_first_frame(&damaged);
 
     // Act
-    let result = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict));
+    let result = Engine::open(crashed.options(&damaged));
 
     // Assert: the control. Exact floors keep detecting this loss.
     let error = result.err().expect("strict recovery rejects the damage");
@@ -303,26 +264,22 @@ fn should_fail_strict_when_damaged_acknowledged_frame_is_below_the_exact_floor()
 }
 
 #[test]
-fn should_keep_the_exact_boundary_after_salvage() {
-    // Arrange: damage acknowledged history before the salvage open.
+fn should_refuse_damaged_acknowledged_history_before_writes() {
+    // Arrange: damage acknowledged history before writable startup.
     let crashed = Crashed::run(&[b"first", b"later"], None);
     let damaged = crashed.device.fork();
     damaged.power_loss_with(|_| 0);
     damage_first_frame(&damaged);
-    let mut salvaged =
-        Engine::open(crashed.options(&damaged, RecoveryPolicy::Salvage)).expect("salvage open");
-    commit_sync(&salvaged, b"next");
+    let before = damaged.files();
 
     // Act
-    salvaged.shutdown(Duration::from_secs(5)).expect("shutdown");
-    drop(salvaged);
+    let result = Engine::open(crashed.options(&damaged));
 
-    // Assert: a strict reopen finds the salvaged state and the new commit.
-    let mut reopened = Engine::open(crashed.options(&damaged, RecoveryPolicy::Strict))
-        .expect("strict reopen after salvage");
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
     assert_eq!(
-        read_value(&reopened, b"next").as_deref(),
-        Some(&b"acknowledged"[..])
+        damaged.files(),
+        before,
+        "refusal must preserve the evidence"
     );
-    reopened.shutdown(Duration::from_secs(5)).expect("shutdown");
 }

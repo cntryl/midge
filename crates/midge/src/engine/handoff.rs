@@ -1,15 +1,14 @@
 //! A live incumbent and a replacement exchange one epoch-bound record.
 //! All repair and writable recovery still run through fenced engine startup.
 
+pub(super) mod cloud;
 mod incumbent;
-mod private_cache;
 pub(super) mod recovery;
 
 use super::{Engine, OpenOptions};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::lease::{handoff::writer_generation, LeaderStore, LeaseClock};
 pub(super) use incumbent::{Control, Incumbent};
-pub(crate) use private_cache::{PrivateCache, PRIVATE_CACHE_LOCK};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc::SyncSender, Arc};
 use std::time::Duration;
@@ -52,6 +51,10 @@ pub struct WriterHandoffConfig {
 }
 
 impl WriterHandoffConfig {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     #[must_use]
     pub fn new(generation: u64) -> Self {
         Self {
@@ -86,6 +89,7 @@ impl WriterHandoffConfig {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Phase {
+    Serving,
     Prepare,
     Prepared,
     Request,
@@ -100,7 +104,7 @@ enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     #[serde(skip)]
-    revision: Option<cntryl_midge_durability::lease::handoff::Revision>,
+    revision: Option<Revision>,
     version: u8,
     topology: String,
     incumbent: String,
@@ -132,49 +136,75 @@ impl Record {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Revision {
+    Local(cntryl_midge_durability::lease::handoff::Revision),
+    Cloud(cntryl_midge_storage::cloud::ObjectMetadata),
+}
+
 #[derive(Clone)]
-struct Mailbox(Arc<dyn LeaderStore>);
+enum Mailbox {
+    Local(Arc<dyn LeaderStore>),
+    Cloud(Arc<cloud::Participant>),
+}
 
 impl Mailbox {
     fn connect_candidate(
         opts: &mut OpenOptions,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Self> {
-        // Reuse the candidate's transports through admission. Its lease receives a
-        // fresh owner token and monotonic validity deadline.
-        if matches!(opts.storage(), crate::Storage::Cloud { .. }) {
-            recovery::CloudStores::warm(opts, deadline)?;
+        if cloud::configured(opts) {
+            return cloud::Participant::connect(opts, deadline).map(Self::Cloud);
         }
         let lease = super::startup::replacement_lease(opts, remaining(deadline)?)?;
         lease
             .get_leader_store()
-            .map(Self)
+            .map(Self::Local)
             .ok_or_else(|| MidgeError::NotSupported("storage lacks writer handoff".into()))
     }
 
+    fn incumbent(&self, deadline: &OperationDeadline) -> MidgeResult<(String, u64)> {
+        match self {
+            Self::Cloud(cloud) => cloud.incumbent(self, deadline),
+            Self::Local(lease) => lease
+                .read_current_with_timeout(remaining(deadline)?)?
+                .map(|owner| (owner.holder_id, owner.epoch))
+                .ok_or_else(|| MidgeError::LeaseUnavailable("no incumbent writer".into())),
+        }
+    }
+
     fn backend(&self) -> MidgeResult<&dyn cntryl_midge_durability::lease::handoff::HandoffStore> {
-        self.0
+        let Self::Local(lease) = self else {
+            return Err(MidgeError::Internal("local mailbox required".into()));
+        };
+        lease
             .handoff()
             .ok_or_else(|| MidgeError::NotSupported("lease lacks writer handoff".into()))
     }
 
     fn read(&self, timeout: Duration) -> MidgeResult<Option<Record>> {
-        self.backend()?
-            .read(timeout)?
-            .map(|entry| {
-                if entry.body.len() > 4096 {
+        let current = match self {
+            Self::Cloud(cloud) => cloud.read(timeout)?,
+            Self::Local(_) => self
+                .backend()?
+                .read(timeout)?
+                .map(|entry| (entry.body, Revision::Local(entry.revision))),
+        };
+        current
+            .map(|(body, revision)| {
+                if body.len() > 4096 {
                     return Err(MidgeError::Corruption(
                         "writer handoff record exceeds 4 KiB".into(),
                     ));
                 }
-                let mut record: Record = serde_json::from_slice(&entry.body)
+                let mut record: Record = serde_json::from_slice(&body)
                     .map_err(|e| MidgeError::Corruption(format!("invalid handoff record: {e}")))?;
                 if record.version != 1 {
                     return Err(MidgeError::NotSupported(
                         "unknown writer handoff version".into(),
                     ));
                 }
-                record.revision = Some(entry.revision);
+                record.revision = Some(revision);
                 Ok(record)
             })
             .transpose()
@@ -185,12 +215,19 @@ impl Mailbox {
             |record: &Record| serde_json::to_vec(record).expect("handoff fields serialize");
         let deadline = OperationDeadline::from_budget(timeout);
         let wire = encode(next);
+        let revision = old.and_then(|record| record.revision.as_ref());
+        if let Self::Cloud(cloud) = self {
+            return cloud.replace(revision, &wire, &deadline);
+        }
+        let expected = match revision {
+            Some(Revision::Local(value)) => Some(value),
+            None => None,
+            Some(Revision::Cloud(_)) => {
+                return Err(MidgeError::Fenced("foreign handoff revision".into()))
+            }
+        };
         let backend = self.backend()?;
-        match backend.replace(
-            old.and_then(|record| record.revision.as_ref()),
-            &wire,
-            timeout,
-        ) {
+        match backend.replace(expected, &wire, timeout) {
             Err(error @ cntryl_midge_durability::lease::LeaseError::Indeterminate(_)) => {
                 // An applied mailbox transition may lose its response. The writer
                 // identity and phase make readback specific to this attempt.
@@ -249,11 +286,8 @@ impl Engine {
             MidgeError::InvalidArgument("writer_handoff configuration is required".into())
         })?;
         let mailbox = Mailbox::connect_candidate(&mut opts, &deadline)?;
-        let owner = mailbox
-            .0
-            .read_current_with_timeout(remaining(&deadline)?)?
-            .ok_or_else(|| MidgeError::LeaseUnavailable("no incumbent writer".into()))?;
-        let generation = writer_generation(&owner.holder_id).ok_or_else(|| {
+        let (incumbent, epoch) = mailbox.incumbent(&deadline)?;
+        let generation = writer_generation(&incumbent).ok_or_else(|| {
             MidgeError::NotSupported("incumbent does not advertise writer handoff".into())
         })?;
         if config.generation <= generation {
@@ -261,20 +295,15 @@ impl Engine {
                 "replacement requires a newer deployment generation".into(),
             ));
         }
-        owner
-            .epoch
+        epoch
             .checked_add(1)
             .ok_or(MidgeError::LeaseEpochExhausted)?;
-        if matches!(
-            opts.storage(),
-            crate::Storage::Cloud { .. } | crate::Storage::CloudSimulated { .. }
-        ) {
-            let root = super::startup::handoff_root(&opts)?;
-            opts.handoff_cache = PrivateCache::reserve(&opts, &root)?;
+        if let Mailbox::Cloud(cloud) = &mailbox {
+            cloud.require_fresh_candidate()?;
         }
         let old = mailbox.read(remaining(&deadline)?)?;
         if old.as_ref().is_some_and(|r| {
-            r.epoch == owner.epoch
+            r.epoch == epoch
                 && !r.expired(&opts.lease_clock())
                 && !matches!(
                     r.phase,
@@ -289,8 +318,8 @@ impl Engine {
             revision: None,
             version: 1,
             topology: recovery::topology(&opts),
-            incumbent: owner.holder_id,
-            epoch: owner.epoch,
+            incumbent,
+            epoch,
             candidate: config.new_identity(),
             phase: Phase::Prepare,
             reason: None,
@@ -321,10 +350,7 @@ impl Engine {
                     .point
                     .as_ref()
                     .ok_or_else(|| MidgeError::Corruption("missing preparation base".into()))?;
-                recovery::CloudStores::warm(&mut prepared.opts, &deadline)?;
-                prepared.opts.prepared =
-                    recovery::stage(&prepared.opts, &prepared.mailbox, base, &deadline)?
-                        .map(Arc::new);
+                recovery::stage(&prepared.opts, &prepared.mailbox, &deadline)?;
                 prepared.status.prepared_sequence = base.sequence;
                 prepared.record = current;
                 return Ok(prepared);
@@ -389,8 +415,9 @@ impl PreparedReplacement {
     pub fn promote(mut self, timeout: Duration) -> MidgeResult<Engine> {
         let deadline = OperationDeadline::from_budget(timeout);
         let mut request = self.record.clone();
-        if let Some(cache) = &self.opts.handoff_cache {
-            cache.retire_prior_wal()?;
+        if let Mailbox::Cloud(cloud) = &self.mailbox {
+            cloud.require_fresh_candidate()?;
+            cloud.verify_base(&self.record, &deadline)?;
         }
         request.phase = Phase::Request;
         request.expires_in(remaining(&deadline)?, &self.opts.lease_clock());
@@ -431,14 +458,16 @@ impl PreparedReplacement {
         &self,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Option<recovery::RecoveryPoint>> {
-        let owner = self
-            .mailbox
-            .0
-            .read_current_with_timeout(remaining(deadline)?)?;
-        if !owner.is_some_and(|owner| {
-            owner.holder_id == self.record.candidate
-                && self.record.epoch.checked_add(1) == Some(owner.epoch)
-        }) {
+        let assigned = match &self.mailbox {
+            Mailbox::Cloud(cloud) => cloud.assigned(&self.record, deadline)?,
+            Mailbox::Local(lease) => lease
+                .read_current_with_timeout(remaining(deadline)?)?
+                .is_some_and(|owner| {
+                    owner.holder_id == self.record.candidate
+                        && self.record.epoch.checked_add(1) == Some(owner.epoch)
+                }),
+        };
+        if !assigned {
             return Ok(None);
         }
         self.record
@@ -475,10 +504,6 @@ impl PreparedReplacement {
                         MidgeError::Corruption("missing final handoff point".into())
                     })?;
                     recovery::verify(&self.opts, &self.mailbox, point, deadline)?;
-                    if matches!(self.opts.prepared.as_deref(), Some(crate::runtime::prepared_recovery::PreparedRecovery::Local {identity,..}) if identity != &point.authority.metadata)
-                    {
-                        self.opts.prepared = None;
-                    }
                     if self
                         .mailbox
                         .transition(&self.record, Phase::Ready, remaining(deadline)?)?

@@ -2,7 +2,7 @@
 //! cannot change the shared catalog, reserve new IDs or retire remote data.
 use super::{
     create, initial_prefix, Fs, FsLeaderStore, Identity, Journal, LeaderStore, LocalClaim,
-    MidgeError, MidgeResult, Root, Selector, Transaction, TxnBatchRecord,
+    MidgeError, MidgeResult, Namespace, Root, Selector, Transaction, TxnBatchRecord,
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use crate::lease::LeaseClock;
@@ -11,7 +11,9 @@ use crate::selection::{catalog::Encoded, wal::Link, Catalog, Prefix};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use std::sync::{Arc, Weak};
 
+mod disk;
 pub struct CacheJournal {
+    disk: Option<disk::PrivateWal>,
     pub(super) journal: Journal,
     family_charge: ResourceReservation,
     pub(super) authority: Weak<CacheAuthority>,
@@ -42,7 +44,7 @@ pub(in crate::selection) struct CacheReservation<'a> {
 
 pub(in crate::selection) enum CacheClaim<'a> {
     Fresh(LocalClaim),
-    Resume(&'a Root, Arc<FsLeaderStore>),
+    Resume(&'a Root, Arc<FsLeaderStore>, Namespace),
 }
 
 pub(in crate::selection) struct PreparedCache {
@@ -57,8 +59,10 @@ pub(in crate::selection) struct PreparedCache {
 impl CacheJournal {
     /// Rebase to the confirmed remote cut without selecting any buffered
     /// bytes. The next append and the outstanding sync ticket still refer
-    /// to the same active file. Keep the old files for interrupted recovery.
+    /// to the same active file. Retire sealed files only after local selection.
     pub(super) fn extend(&mut self, grant: &CacheGrant) -> MidgeResult<()> {
+        let mut retiring = Vec::new();
+        let tracked = self.disk.is_some();
         self.write(std::iter::empty(), |journal| {
             journal.ready()?;
             let current = &journal.selector.selected;
@@ -86,6 +90,16 @@ impl CacheJournal {
             next.segment_limit = grant.segment_limit;
             if let Some(shared) = crate::selection::history::shared_prefix(fs, current, grant.tip)?
             {
+                if tracked {
+                    crate::selection::history::visit_prefixes(fs, current, |prefix, _| {
+                        if grant.tip.is_some_and(|tip| prefix.segment <= tip.segment)
+                            && Some(prefix) != current.active
+                        {
+                            retiring.push(prefix);
+                        }
+                        Ok(())
+                    })?;
+                }
                 journal.stage_checkpoint(shared, &mut next)?;
             }
             let selector = &mut journal.selector;
@@ -97,14 +111,20 @@ impl CacheJournal {
             super::super::replace(
                 &selector.fs,
                 &selector.lease,
+                selector.namespace,
                 Some(&selector.selected),
                 &next,
+                &selector.syncs,
             )?;
             selector.selected = next;
             selector.fenced = false;
             journal.log.extend_limit(&selector.selected);
             Ok(())
-        })
+        })?;
+        if let Some(disk) = &mut self.disk {
+            disk.defer(retiring);
+        }
+        Ok(())
     }
 }
 
@@ -191,16 +211,20 @@ impl CacheJournal {
             sequence_floor,
         } = prepared;
         let (log, selector) = match claim {
-            CacheClaim::Resume(old, lease) => {
+            CacheClaim::Resume(old, lease, namespace) => {
                 let log = create(fs.as_ref(), &lease, &initial, &bodies, Some(old))?;
                 // Ordinary local successors cannot change their remote ancestor.
                 // Here the new remote grant already selects the entire old WAL.
-                super::super::replace(&fs, &lease, Some(old), &initial)?;
+                let syncs = crate::wal::syncs::PublicationSyncs::default();
+                super::super::replace(&fs, &lease, namespace, Some(old), &initial, &syncs)?;
                 (
                     log,
                     Selector {
+                        private_history: None,
                         fs,
                         lease,
+                        syncs,
+                        namespace,
                         selected: initial,
                         fenced: false,
                     },
@@ -230,9 +254,11 @@ impl CacheJournal {
         Ok(Self {
             authority,
             family_charge,
+            disk: None,
             sealed_tip: previous,
             journal: Journal {
                 edit_memory: super::ResourceBudget::new(crate::selection::CONTROL_LIMIT),
+                counters: super::CounterSink::default(),
                 catalog: families,
                 selector,
                 log,
@@ -317,6 +343,10 @@ impl CacheJournal {
     /// # Errors
     /// Refuses exhausted reservations, failed barriers and stale ownership.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<Prefix> {
+        if let Some(disk) = &self.disk {
+            let bytes = crate::wal::frame::encoded_frame_len(crate::selection::wal::HEADER)?;
+            disk.budget.admit_wal_control_bytes(bytes as u64)?;
+        }
         let (prefix, tip) = self.write(std::iter::empty(), |journal| {
             let previous = journal.log.prefix()?;
             let tip = Link {

@@ -1,8 +1,5 @@
 use super::{invalid, records::Chunks, Header, Link, Prefix, Progress, Root, Summary, Transaction};
-use crate::wal::{
-    encoding::TxnBatchRecord,
-    frame::{append_frame, append_frame_encoded},
-};
+use crate::wal::{encoding::TxnBatchRecord, frame::append_frame};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -16,7 +13,6 @@ pub struct SegmentWriter<W> {
     end: u64,
     hash: Sha256,
     progress: Progress,
-    frame: Vec<u8>,
     failed: bool,
 }
 
@@ -32,6 +28,7 @@ impl<W: Write> SegmentWriter<W> {
     pub(in crate::selection) fn append_unit(
         &mut self,
         unit: &crate::wal::sequenced::SequencedWalUnit,
+        frame: &mut Vec<u8>,
     ) -> MidgeResult<()> {
         if self.failed {
             return Err(invalid("interrupted WAL append"));
@@ -39,13 +36,15 @@ impl<W: Write> SegmentWriter<W> {
         self.failed = true;
         let txn = Transaction::from(unit);
         let mut state = Chunks::new(txn, self.progress.admit(txn)?);
-        append_frame_encoded(&mut self.frame, |out| {
-            state.encode_views(crate::wal::encoding::txn_batch_views(&unit.operations), out)
-        })?;
+        frame.clear();
+        state.encode_views(
+            crate::wal::encoding::txn_batch_views(&unit.operations),
+            frame,
+        )?;
         if !state.complete() {
             return Err(invalid("unfinished WAL transaction"));
         }
-        self.write_frame()?;
+        self.write_frame(frame)?;
         self.progress.commit(txn);
         self.failed = false;
         Ok(())
@@ -73,23 +72,22 @@ impl<W: Write> SegmentWriter<W> {
             end: 0,
             hash: Sha256::new(),
             progress: Progress::new(previous, reservation.sequence_limit),
-            frame: Vec::new(),
             failed: false,
         };
-        append_frame(&mut writer.frame, &header.encode())?;
-        writer.write_frame()?;
+        let mut frame = Vec::new();
+        append_frame(&mut frame, &header.encode())?;
+        writer.write_frame(&frame)?;
         Ok(writer)
     }
 
-    fn write_frame(&mut self) -> MidgeResult<()> {
+    fn write_frame(&mut self, frame: &[u8]) -> MidgeResult<()> {
         let end = self
             .end
-            .checked_add(self.frame.len() as u64)
+            .checked_add(frame.len() as u64)
             .ok_or_else(|| invalid("WAL offset overflow"))?;
-        self.dst.write_all(&self.frame).map_err(MidgeError::Io)?;
+        self.dst.write_all(frame).map_err(MidgeError::Io)?;
         self.end = end;
-        self.hash.update(&self.frame);
-        self.frame.clear();
+        self.hash.update(frame);
         Ok(())
     }
 
@@ -108,10 +106,23 @@ impl<W: Write> SegmentWriter<W> {
         }
         self.failed = true;
         let mut state = Chunks::new(txn, self.progress.admit(txn)?);
+        let mut frame = Vec::new();
         for chunk in chunks {
             let chunk = chunk?;
-            append_frame_encoded(&mut self.frame, |out| state.encode(chunk.as_ref(), out))?;
-            self.write_frame()?;
+            frame.clear();
+            state.encode(chunk.as_ref(), &mut frame)?;
+            // TX11 stores its commit digest in the final chunk. Expose the
+            // preceding chunks to crash tests before that frame is written.
+            #[cfg(feature = "failpoints")]
+            if state.complete() {
+                const BEFORE_COMMIT: &str =
+                    "midge::wal::spilled_txn_after_ops_append_before_commit";
+                if fail::list().iter().any(|(name, _)| name == BEFORE_COMMIT) {
+                    self.dst.flush().map_err(MidgeError::Io)?;
+                    cntryl_midge_core::failpoints::fail_point!(BEFORE_COMMIT);
+                }
+            }
+            self.write_frame(&frame)?;
         }
         if !state.complete() {
             return Err(invalid("unfinished WAL transaction"));

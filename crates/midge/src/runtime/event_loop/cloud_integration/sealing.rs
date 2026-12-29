@@ -27,6 +27,7 @@ pub(in crate::runtime::event_loop) struct PendingCloudSeal {
 }
 
 enum CloudSealStage {
+    AwaitingControl,
     Selected(selected::SealReceipt),
     PrefixSync {
         physical: cntryl_midge_durability::wal::traits::WalPendingSync,
@@ -84,10 +85,8 @@ impl EventLoop {
             plan.expected_max_sequence,
         )?;
         let submitted = if self.state.wal.cloud_owner().is_some() {
-            self.actors
-                .wal_actor
-                .submit_selected_seal(&mut self.state, &ticket)
-                .map(|receipt| (CloudSealStage::Selected(receipt), ticket.max_sequence()))
+            self.try_submit_selected_seal(&ticket)
+                .map(|stage| (stage, ticket.max_sequence()))
         } else {
             self.actors
                 .wal_actor
@@ -183,7 +182,10 @@ impl EventLoop {
         let Some(mut pending) = self.pipeline.pending_cloud_seal.take() else {
             return;
         };
-        if !pending.failed && pending.deadline.is_expired() {
+        if !pending.failed
+            && pending.deadline.is_expired()
+            && !matches!(pending.stage, Some(CloudSealStage::AwaitingControl))
+        {
             let error = cntryl_midge_core::common::MidgeError::OutcomeUnknown(
                 "CloudAsync WAL seal deadline expired; admitted sync remains owned until completion".into(),
             );
@@ -199,6 +201,7 @@ impl EventLoop {
             return;
         };
         match stage {
+            CloudSealStage::AwaitingControl => self.retry_selected_seal(pending),
             CloudSealStage::Selected(receipt) => self.progress_selected_seal(pending, receipt),
             CloudSealStage::PrefixSync { physical, expected } => {
                 self.progress_cloud_seal_prefix(pending, physical, expected);
@@ -219,6 +222,7 @@ impl EventLoop {
             return;
         };
         let terminal = match &stage {
+            CloudSealStage::AwaitingControl => true,
             CloudSealStage::Selected(receipt) => !matches!(
                 receipt.try_recv(),
                 Err(crossbeam::channel::TryRecvError::Empty)

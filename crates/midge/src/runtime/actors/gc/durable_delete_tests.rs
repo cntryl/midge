@@ -311,12 +311,10 @@ fn should_rediscover_original_delete_obligation_when_cloud_recovery_loses_local_
     let fs = cntryl_midge_core::io::real::test_root(cold.path());
 
     // Act
-    crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+    crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
         &fixture.cloud,
         fixture.store.as_ref(),
         &fs,
-        cold.path(),
-        cntryl_midge_durability::RecoveryPolicy::Strict,
     )
     .unwrap();
     let recovered = ManifestPersistence::load_with_fs_and_policy(

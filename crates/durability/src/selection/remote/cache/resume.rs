@@ -1,14 +1,19 @@
 //! Recover selected cloud history and reserve fresh IDs in one control CAS.
 //! A surviving cache must also prove its ancestry and complete private suffix.
 //! Only that path can bridge an interrupted replacement of its old ROOT.
-use super::super::{Control, Handoff, Snapshot, StoragePrecondition};
+use super::super::{
+    BlockingCloud, CacheReplay, Control, Handoff, Purpose, ReplayBudget, Snapshot,
+    StoragePrecondition,
+};
 use super::{
-    check_fresh, claim_fresh, invalid, local, validate_claim, BlockingCloud, CacheClaim,
-    CacheJournal, CacheLock, Catalog, ControlStore, Fs, FsLeaderStore, Identity, MidgeError,
-    MidgeResult, Namespace, OperationDeadline, Root, Selected, Writer,
+    check_fresh, claim_fresh, invalid, local, validate_claim, CacheClaim, CacheJournal, CacheLock,
+    Catalog, ControlStore, Fs, FsLeaderStore, Identity, MidgeError, MidgeResult, Namespace,
+    OperationDeadline, Root, Selected, StoreIo, Writer,
 };
 use crate::lease::{LeaderRecord, LeaderStore, LeaseClock, LeaseError};
+use crate::selection::checkpoints::TransactionBounds;
 use crate::selection::RecoveredWal;
+use crate::wal::recovery::streaming::StreamingReplayLimits;
 use crate::wal::sequence::RESERVATION_BLOCK;
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
@@ -21,6 +26,25 @@ use std::sync::Arc;
 enum CacheSource<'a> {
     Fresh(Option<&'a Handoff<'a>>),
     Existing(Namespace, &'a Root),
+}
+
+#[derive(Clone, Copy)]
+struct CacheRead<'a> {
+    memory: &'a ResourceBudget,
+    limits: StreamingReplayLimits,
+}
+
+fn require_empty(fs: &dyn Fs) -> MidgeResult<()> {
+    if !fs
+        .list_dir(&FsPath::new("."))
+        .map_err(FsError::into_midge)?
+        .is_empty()
+    {
+        return Err(MidgeError::CompatibilityError(
+            "fresh cloud recovery requires an empty cache".into(),
+        ));
+    }
+    Ok(())
 }
 
 // The control epoch can advance without publishing a new data generation.
@@ -58,7 +82,8 @@ impl<'a> Takeover<'a> {
         namespace: Namespace,
         cache: &'a Root,
         snapshot: &Snapshot,
-        io: &BlockingCloud<'_>,
+        io: &StoreIo<'_>,
+        limits: StreamingReplayLimits,
     ) -> MidgeResult<Self> {
         let lease = Arc::new(FsLeaderStore::with_timeout(
             fs.clone(),
@@ -69,14 +94,28 @@ impl<'a> Takeover<'a> {
             .read_current()
             .map_err(MidgeError::from)?
             .ok_or_else(|| MidgeError::Fenced("missing private cache lease".into()))?;
-        validate_claim(io, cache, &snapshot.root, Some(&previous_lease))?;
+        validate_claim(
+            io,
+            cache,
+            &snapshot.root,
+            Some(&previous_lease),
+            limits.max_frame_bytes,
+        )?;
         Catalog::read(fs.as_ref(), cache)?;
-        crate::selection::history::cache_suffix(
+        let mut bounds = TransactionBounds::default();
+        crate::selection::history::verify_bounded_suffix(
             fs.as_ref(),
             cache,
             snapshot.tip,
             &snapshot.catalog,
-            |txn, _| snapshot.catalog.admit_append(txn),
+            limits.max_frame_bytes,
+            |txn, row, replay| {
+                if replay {
+                    snapshot.catalog.admit_append(txn)?;
+                    bounds.admit(txn, row, limits)?;
+                }
+                Ok(())
+            },
         )?;
         // Reject an incompatible cache before creating a lock file. Verify
         // the same cut under the lock before staging any private WAL.
@@ -149,7 +188,7 @@ impl<'a> Takeover<'a> {
         Ok((
             writer,
             self.lock,
-            CacheClaim::Resume(self.cache, self.lease),
+            CacheClaim::Resume(self.cache, self.lease, self.namespace),
         ))
     }
 }
@@ -170,9 +209,12 @@ impl ControlStore {
         }
         let read_memory = memory.clone().into();
         for output in snapshot.catalog.pending_outputs() {
-            output
-                .clone()
-                .bind_remote(fs.clone(), self.cloud.clone(), deadline, &read_memory)?;
+            output.clone().bind_remote(
+                fs.clone(),
+                self.stores.sst.clone(),
+                deadline,
+                &read_memory,
+            )?;
         }
         let (mut next, (), charge) =
             snapshot
@@ -183,11 +225,11 @@ impl ControlStore {
                     }
                     Ok(())
                 })?;
-        let io = BlockingCloud::new(&self.cloud, deadline);
+        let io = self.io(deadline);
         for table in next.selected_tables() {
-            table.check_remote(&io)?;
+            table.check_remote(&io.sst)?;
         }
-        next.stage_cloud_edit(&io, &snapshot.catalog, &mut snapshot.root)?;
+        next.stage_cloud_edit(&io.control, &snapshot.catalog, &mut snapshot.root)?;
         snapshot.catalog = next;
         Ok(Some(charge))
     }
@@ -216,16 +258,8 @@ impl ControlStore {
         deadline: &OperationDeadline,
         offer: Option<&Handoff<'_>>,
     ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
-        if !fs
-            .list_dir(&FsPath::new("."))
-            .map_err(FsError::into_midge)?
-            .is_empty()
-        {
-            return Err(MidgeError::CompatibilityError(
-                "fresh cloud recovery requires an empty cache".into(),
-            ));
-        }
-        self.open_cache(fs, owner, memory, deadline, CacheSource::Fresh(offer))
+        require_empty(fs.as_ref())?;
+        self.open_resident(fs, owner, memory, deadline, CacheSource::Fresh(offer))
     }
 
     /// Resume a drained cache after clean release, or a selected private
@@ -247,7 +281,7 @@ impl ControlStore {
             .filter(|ns| ns.matches_local(self.database, true))
             .ok_or_else(|| invalid("foreign private cache"))?;
         let cache = local::read(fs.as_ref(), self.database)?;
-        self.open_cache(
+        self.open_resident(
             fs,
             owner,
             memory,
@@ -256,7 +290,7 @@ impl ControlStore {
         )
     }
 
-    fn open_cache(
+    fn open_resident(
         &self,
         fs: Arc<dyn Fs>,
         owner: Identity,
@@ -264,43 +298,133 @@ impl ControlStore {
         deadline: &OperationDeadline,
         source: CacheSource<'_>,
     ) -> MidgeResult<(Writer, CacheJournal, RecoveredWal)> {
+        self.open_cache(
+            fs,
+            owner,
+            CacheRead {
+                memory,
+                limits: StreamingReplayLimits::local(),
+            },
+            deadline,
+            source,
+            |snapshot, io| snapshot.materialize(io, memory),
+        )
+    }
+
+    /// Check every transaction against the startup allowance before changing
+    /// the grant. Any returned checkpoint plan must finish before admission.
+    ///
+    /// # Errors
+    /// Refuses invalid or occupied caches and uncheckpointable WAL units.
+    pub fn open_checkpoint_cache(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        budget: ReplayBudget<'_>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<(Writer, CacheJournal, CacheReplay)> {
+        self.open_checkpoint_offer(fs, owner, budget, deadline, None)
+    }
+
+    pub(in crate::selection::remote) fn open_checkpoint_offer(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        budget: ReplayBudget<'_>,
+        deadline: &OperationDeadline,
+        offer: Option<&Handoff<'_>>,
+    ) -> MidgeResult<(Writer, CacheJournal, CacheReplay)> {
+        let cache;
+        let source = if offer.is_some() {
+            require_empty(fs.as_ref())?;
+            CacheSource::Fresh(offer)
+        } else if let Some(namespace) = Namespace::read_local(fs.as_ref())? {
+            if !namespace.matches_local(self.database, true) {
+                return Err(invalid("foreign private cache"));
+            }
+            cache = local::read(fs.as_ref(), self.database)?;
+            CacheSource::Existing(namespace, &cache)
+        } else {
+            require_empty(fs.as_ref())?;
+            CacheSource::Fresh(None)
+        };
+        self.open_cache(
+            fs,
+            owner,
+            CacheRead {
+                memory: budget.memory,
+                limits: budget.limits,
+            },
+            deadline,
+            source,
+            |snapshot, io| budget.prepare(snapshot, io),
+        )
+    }
+
+    fn check_source(
+        &self,
+        owner: Identity,
+        source: CacheSource<'_>,
+        old: &Control,
+        version: &cntryl_midge_storage::cloud::ObjectMetadata,
+        snapshot: &Snapshot,
+    ) -> MidgeResult<()> {
+        match source {
+            // A directed offer pins the precise provider revision. Never
+            // switch to an ordinary takeover if it has changed or expired.
+            CacheSource::Fresh(Some(offer)) => return offer.verify(owner, old, version, snapshot),
+            CacheSource::Fresh(None) => {}
+            CacheSource::Existing(_, cache) => old.check_cache(cache, snapshot)?,
+        }
+        if old.expires != 0 && self.clock.now_millis() <= old.expires.saturating_add(self.skew) {
+            return Err(MidgeError::Busy("control lease is still live".into()));
+        }
+        Ok(())
+    }
+
+    fn open_cache<T>(
+        &self,
+        fs: Arc<dyn Fs>,
+        owner: Identity,
+        read: CacheRead<'_>,
+        deadline: &OperationDeadline,
+        source: CacheSource<'_>,
+        replay: impl FnOnce(&Snapshot, &BlockingCloud<'_>) -> MidgeResult<T>,
+    ) -> MidgeResult<(Writer, CacheJournal, T)> {
         if owner == [0; 16] {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
-        let (old, version, mut snapshot) = self.recover(deadline)?;
-        let (existing, offer) = match source {
+        let CacheRead { memory, limits } = read;
+        let (old, version, mut snapshot) =
+            self.read_for_replay(Purpose::Shared, deadline, limits)?;
+        self.check_source(owner, source, &old, &version, &snapshot)?;
+        let io = self.io(deadline);
+        let (takeover, offer) = match source {
             CacheSource::Fresh(offer) => (None, offer),
             CacheSource::Existing(namespace, cache) => {
-                old.check_cache(cache, &snapshot)?;
-                (Some((namespace, cache)), None)
+                let prior = Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io, limits)?;
+                (Some(prior), None)
             }
         };
-        if let Some(offer) = offer {
-            // A directed offer pins the precise provider revision. Never
-            // switch to an ordinary takeover if it has changed or expired.
-            offer.verify(owner, &old, &version, &snapshot)?;
-        } else if old.expires != 0
-            && self.clock.now_millis() <= old.expires.saturating_add(self.skew)
-        {
-            return Err(MidgeError::Busy("control lease is still live".into()));
-        }
-        let io = BlockingCloud::new(&self.cloud, deadline);
-        let takeover = existing
-            .map(|(namespace, cache)| {
-                Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io)
-            })
-            .transpose()?;
+        let existing = takeover.as_ref().map(|prior| prior.cache);
 
         let previous = snapshot.root;
         snapshot.root = cache_successor(&previous, owner, old.epoch)?;
         if let Some(prior) = &takeover {
-            self.stage_suffix(fs.as_ref(), prior.cache, &mut snapshot, memory, deadline)?;
+            self.stage_suffix(
+                fs.as_ref(),
+                prior.cache,
+                old.namespace,
+                &mut snapshot,
+                memory,
+                deadline,
+            )?;
         }
         // Check private writes against the prepared cuts above. Materialize
         // only rows still uncovered by the proposed final family frontiers.
         let staging = self.stage_pending(&mut snapshot, &fs, memory, deadline)?;
         snapshot.root.validate_after(&previous)?;
-        let recovered = snapshot.materialize(&io, memory)?;
+        let recovered = replay(&snapshot, &io.wal)?;
 
         let attempt = *uuid::Uuid::new_v4().as_bytes();
         let prepared = local::CacheReservation {
@@ -311,14 +435,14 @@ impl ControlStore {
             segment_floor: previous.segment_limit,
             sequence_floor: previous.sequence_limit,
         }
-        .prepare(attempt, existing.map(|(_, cache)| cache))?;
+        .prepare(attempt, existing)?;
         let proposal = Control {
-            selected: Selected::stage(&io, &snapshot.root)?,
+            selected: Selected::stage(&io.control, &snapshot.root)?,
             owner,
             epoch: snapshot.root.epoch,
             expires: self.expiration()?,
             handoff: None,
-            recovering_cache: existing.map(|(_, cache)| cache.identity()).transpose()?,
+            recovering_cache: existing.map(Root::identity).transpose()?,
             ..old.successor()?
         };
         let publish = || {
@@ -333,7 +457,12 @@ impl ControlStore {
             )
         };
         let (mut writer, lock, claim) = if let Some(prior) = takeover {
-            prior.claim(owner, old.epoch, publish)?
+            cntryl_midge_core::failpoints::fail_point!("midge::startup::before_cache_takeover");
+            let claimed = prior.claim(owner, old.epoch, publish)?;
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::startup::after_cache_takeover_before_rebase"
+            );
+            claimed
         } else {
             // Recheck emptiness and exclude another creator before changing
             // cloud ownership. Only this attempt may finish the local claim.

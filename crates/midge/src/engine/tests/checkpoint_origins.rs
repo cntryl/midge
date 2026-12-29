@@ -85,7 +85,7 @@ fn should_attribute_cloud_shutdown_flush_when_acknowledged_rows_remain_active() 
         assert_eq!(shutdown.publication_attempts, 1);
         assert_eq!(shutdown.publication_failures, 0);
         assert!(shutdown.flush_committed_sst_bytes > 0);
-        assert!(shutdown.checkpoint_complete_count > 0);
+        assert_eq!(shutdown.checkpoint_complete_count, 1);
         assert_eq!(
             delta
                 .bucket(Origin::CloudFlush, Medium::Persistent)
@@ -147,8 +147,8 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
         verify_rows(&reopened);
         reopened.shutdown(Duration::from_secs(30)).unwrap();
 
-        // Assert: this small journal stays below the local checkpoint cadence;
-        // its actual publication cost and rewritten SST credit remain distinct.
+        // Assert: each rewrite persists a prepare and commit snapshot, with
+        // one installed checkpoint and separate credit for rewritten SSTs.
         assert!(compactions_after > compactions_before);
         let forced = &measured
             .bucket(Origin::CompactionBeforeGc, Medium::Persistent)
@@ -158,9 +158,18 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
             compactions_after - compactions_before
         );
         assert!(forced.compaction_committed_sst_bytes > 0);
-        assert!(forced.journal_append_attempts > 0);
-        assert!(forced.journal_durable_bytes > 0);
-        assert_eq!(forced.checkpoint_complete_count, 0);
+        assert_eq!(
+            forced.snapshot_durable_count,
+            2 * forced.compaction_committed_count
+        );
+        assert!(forced.snapshot_durable_bytes > 0);
+        assert!(forced.issued_bytes[2] > 0);
+        assert_eq!(forced.journal_append_attempts, 0);
+        assert_eq!(forced.journal_durable_bytes, 0);
+        assert_eq!(
+            forced.checkpoint_complete_count,
+            forced.compaction_committed_count
+        );
         assert_eq!(forced.flush_committed_count, 0);
         assert_eq!(
             measured

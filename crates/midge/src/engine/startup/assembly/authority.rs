@@ -4,16 +4,11 @@ use super::{
     Arc, LeaseGuard, LeaseState, MidgeError, MidgeResult, RuntimeRecoveryMaterialization,
     StartupLease, StartupStoragePath,
 };
-use crate::{engine::handoff::PrivateCache, runtime::RuntimeHandle};
+use crate::runtime::RuntimeHandle;
 
 pub(super) enum StartupAuthority {
-    Facade {
-        lease: Box<StartupLease>,
-        cache: Option<PrivateCache>,
-    },
-    CloudRuntime {
-        cache_guard: Option<LeaseGuard>,
-    },
+    Facade { lease: Box<StartupLease> },
+    CloudRuntime { cache_guard: Option<LeaseGuard> },
 }
 
 impl StartupAuthority {
@@ -22,7 +17,7 @@ impl StartupAuthority {
         recovered: &RuntimeRecoveryMaterialization,
         storage: &StartupStoragePath,
     ) -> MidgeResult<()> {
-        if let Self::Facade { lease, .. } = self {
+        if let Self::Facade { lease } = self {
             return lease.ensure_healthy("before runtime creation");
         }
         let state = &recovered.state;
@@ -54,7 +49,7 @@ impl StartupAuthority {
 
     pub(super) fn ensure_healthy(&self, handle: &RuntimeHandle, phase: &str) -> MidgeResult<()> {
         match self {
-            Self::Facade { lease, .. } => lease.ensure_healthy(phase),
+            Self::Facade { lease } => lease.ensure_healthy(phase),
             Self::CloudRuntime { .. } => handle.ensure_read_authority(),
         }
     }
@@ -68,7 +63,7 @@ impl StartupAuthority {
                 .ok_or_else(|| {
                     MidgeError::Internal("cloud cache guard already transferred".into())
                 }),
-            Self::Facade { lease, cache } => {
+            Self::Facade { lease } => {
                 if lease.lease_guard.is_none() {
                     return Err(MidgeError::Internal(
                         "startup lease guard was already transferred".into(),
@@ -78,14 +73,6 @@ impl StartupAuthority {
                 let guard = lease.lease_guard.take().ok_or_else(|| {
                     MidgeError::Internal("startup lease guard was already transferred".into())
                 })?;
-                let guard = if let Some(cache) = cache.take() {
-                    LeaseGuard::new(move || {
-                        drop(guard);
-                        drop(cache);
-                    })
-                } else {
-                    guard
-                };
                 Ok(LeaseState::new(
                     Arc::clone(&lease.lease),
                     guard,

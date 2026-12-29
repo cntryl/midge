@@ -4,19 +4,38 @@ use super::{fingerprint, invalid, MidgeResult, ReadMemory, Reader, TableId, Veri
 use cntryl_midge_core::common::{
     resource_budget::ResourceReservation, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT,
 };
-use cntryl_midge_core::io::Fs;
+use cntryl_midge_core::io::{traits::ReadObserver, Fs};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+const DIGEST_WINDOW: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Version {
     generation: cntryl_midge_storage::ObjectGeneration,
     etag: String,
+    // Generations are scoped to a provider and key. Only a full content
+    // check on this handle can authorize the fast path for a new output.
+    #[serde(skip)]
+    issuer: Weak<CloudStorage>,
+    // Only a conditional create by this owner starts a lifetime we can
+    // observe completely. Deserialized generations may have other readers.
+    #[serde(skip)]
+    readers: Option<Arc<()>>,
 }
+
+// The transient issuer is never part of the persisted provider identity.
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.etag == other.etag
+    }
+}
+
+impl Eq for Version {}
 
 impl Version {
     pub(super) fn valid(&self) -> bool {
@@ -31,6 +50,8 @@ impl Version {
         let version = Self {
             generation,
             etag: head.etag.clone(),
+            issuer: Weak::new(),
+            readers: None,
         };
         if !version.valid() {
             return Err(invalid("invalid immutable generation"));
@@ -49,13 +70,17 @@ impl TableId {
 pub struct RemoteView {
     id: TableId,
     fs: RemoteSstFs,
+    readers: Option<Arc<()>>,
 }
 
 impl RemoteView {
     // The owned handle keeps the provider's immutable generation and uses a
     // conditional range for every miss, including after reader eviction.
-    pub(in crate::selection) fn into_pin(self) -> MidgeResult<super::PinnedTable> {
-        self.into_pin_with(None)
+    pub(in crate::selection) fn into_pin(
+        self,
+        observer: Option<Arc<dyn ReadObserver>>,
+    ) -> MidgeResult<super::PinnedTable> {
+        self.into_pin_with(None, observer)
     }
 
     pub(in crate::selection) fn into_compaction_pin(
@@ -64,15 +89,17 @@ impl RemoteView {
         charge: ResourceReservation,
     ) -> MidgeResult<super::PinnedTable> {
         self.fs = self.fs.with_deadline(deadline);
-        self.into_pin_with(Some(Arc::new(charge)))
+        self.into_pin_with(Some(Arc::new(charge)), None)
     }
 
     fn into_pin_with(
         self,
         charge: Option<Arc<ResourceReservation>>,
+        observer: Option<Arc<dyn ReadObserver>>,
     ) -> MidgeResult<super::PinnedTable> {
+        let instrumented_fs = observer.and_then(|observer| self.fs.with_read_observer(observer));
         let file: Box<dyn super::ReadFile> = super::open_persistent_handle(
-            &self.fs,
+            instrumented_fs.as_deref().unwrap_or(&self.fs),
             &super::FsPath::new(self.id.name()),
             super::OpenOptions::READ_ONLY,
         )
@@ -81,6 +108,7 @@ impl RemoteView {
             file: Arc::from(file),
             id: self.id,
             _compaction: charge,
+            _remote_read: self.readers,
         })
     }
 
@@ -121,7 +149,11 @@ impl VerifiedTable {
         memory: &super::ResourceBudget,
     ) -> MidgeResult<Self> {
         self.upload(local.as_ref(), &cloud, deadline, memory)?;
-        self.bind_remote(local, cloud, deadline, &memory.clone().into())
+        let mut table = self.bind_remote(local, cloud, deadline, &memory.clone().into())?;
+        if let Some(version) = &mut table.remote {
+            version.readers = Some(Arc::new(()));
+        }
+        Ok(table)
     }
 
     fn upload(
@@ -145,9 +177,54 @@ impl VerifiedTable {
         if bytes.len() != length || crate::selection::digest(&bytes) != self.digest {
             return Err(invalid("V6 bytes changed before upload"));
         }
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_sst_upload", |_| {
+            Err(cntryl_midge_core::MidgeError::Io(std::io::Error::other(
+                "cloud SST upload failed",
+            )))
+        });
         BlockingCloud::new(cloud, deadline)
             .with_reservation(Arc::new(charge))
             .put_immutable_terminal(&self.id.remote_key(), &bytes)
+            .map_err(crate::selection::objects::unselected_error)
+    }
+
+    fn issued_metadata(&self, cloud: &Arc<CloudStorage>) -> Option<ObjectMetadata> {
+        let version = self.remote.as_ref()?;
+        if !version.issuer.ptr_eq(&Arc::downgrade(cloud)) || version.readers.is_none() {
+            return None;
+        }
+        Some(ObjectMetadata {
+            size: self.length,
+            generation: Some(version.generation.clone()),
+            etag: version.etag.clone(),
+        })
+    }
+
+    /// An older timeline can still need this table. The persisted
+    /// retirement proof itself must never keep its former readers alive.
+    pub(in crate::selection) fn take_retirement(
+        &mut self,
+        cloud: &Arc<CloudStorage>,
+    ) -> Option<(Weak<()>, ObjectMetadata)> {
+        let metadata = self.issued_metadata(cloud)?;
+        let readers = self.remote.as_mut()?.readers.take()?;
+        Some((Arc::downgrade(&readers), metadata))
+    }
+
+    /// Only the staging owner can supply a verified, never-submitted
+    /// replacement. Keep the original generation even if the key changed.
+    pub(in crate::selection) fn discard_unsubmitted(
+        &self,
+        cloud: &Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+    ) {
+        let Some(expected) = self.issued_metadata(cloud) else {
+            return;
+        };
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_compaction_orphan_delete");
+        // Failure leaves an unreachable object. Never retry unconditionally.
+        let _ =
+            BlockingCloud::new(cloud, deadline).delete_generation(&self.id.remote_key(), expected);
     }
 
     /// Extra retained storage for the remote handle and its private copy of
@@ -172,27 +249,57 @@ impl VerifiedTable {
         copy.body(&key, head, self.digest)?;
         self.remote = None;
         let (head, version) = self.identity(&copy.target)?;
-        let mut hash = sha2::Sha256::new();
-        let mut start = 0;
         let _window = copy
             .memory
-            .reserve(64 * 1024, "V6 copied table verification")?;
+            .reserve(DIGEST_WINDOW, "V6 copied table verification")?;
+        self.check_digest(&copy.target, &head)?;
+        self.remote = Some(version);
+        Ok(())
+    }
+
+    // Only newly prepared outputs need issuer evidence. Reopened catalog
+    // entries still use their immutable generation for HEAD-only checks.
+    pub(in crate::selection) fn verify_destination(
+        &mut self,
+        cloud: &Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &super::ResourceBudget,
+    ) -> MidgeResult<()> {
+        let version = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| invalid("unverified remote table"))?;
+        let issuer = Arc::downgrade(cloud);
+        if version.issuer.ptr_eq(&issuer) {
+            return Ok(());
+        }
+        let charge = memory.reserve(DIGEST_WINDOW, "V6 destination verification")?;
+        let io = BlockingCloud::new(cloud, deadline).with_reservation(Arc::new(charge));
+        let (head, mut verified) = self.identity(&io)?;
+        self.check_digest(&io, &head)?;
+        verified.issuer = issuer;
+        self.remote = Some(verified);
+        Ok(())
+    }
+
+    fn check_digest(&self, io: &BlockingCloud<'_>, head: &ObjectMetadata) -> MidgeResult<()> {
+        let key = self.id.remote_key();
+        let mut hash = sha2::Sha256::new();
+        let mut start = 0;
         while start < self.length {
-            let end = start.saturating_add(64 * 1024).min(self.length);
-            let bytes = copy
-                .target
+            let end = start.saturating_add(DIGEST_WINDOW as u64).min(self.length);
+            let bytes = io
                 .get_identity_slice(&key, start..end, head.clone())?
-                .ok_or_else(|| invalid("missing copied table"))?;
+                .ok_or_else(|| invalid("missing remote table"))?;
             if bytes.len() as u64 != end - start {
-                return Err(invalid("short copied table"));
+                return Err(invalid("short remote table"));
             }
             hash.update(&bytes);
             start = end;
         }
         if hash.finalize()[..] != self.digest {
-            return Err(invalid("copied table digest mismatch"));
+            return Err(invalid("remote table digest mismatch"));
         }
-        self.remote = Some(version);
         Ok(())
     }
 
@@ -200,11 +307,54 @@ impl VerifiedTable {
         let head = io
             .range_identity(&self.id.remote_key())?
             .ok_or_else(|| invalid("selected remote table is absent"))?;
-        let version = Version::from_head(&head)?;
+        let version = self.check_head(&head)?;
+        Ok((head, version))
+    }
+
+    fn check_head(&self, head: &ObjectMetadata) -> MidgeResult<Version> {
+        let version = Version::from_head(head)?;
         if head.size != self.length || self.remote.as_ref().is_some_and(|v| v != &version) {
             return Err(invalid("selected remote table version changed"));
         }
-        Ok((head, version))
+        Ok(version)
+    }
+
+    /// Validate every immutable table generation before using the inventory.
+    ///
+    /// # Errors
+    /// Rejects missing or changed objects and any incomplete provider check.
+    pub fn check_inventory<'a>(
+        io: &BlockingCloud<'_>,
+        tables: impl IntoIterator<Item = &'a Self>,
+    ) -> MidgeResult<()> {
+        const MAX_IN_FLIGHT: usize = 32;
+        let mut progress =
+            cntryl_midge_core::telemetry::recovery_progress::WorkProgress::new("sst_inventory");
+        let mut tables = tables.into_iter();
+        loop {
+            let batch: Vec<_> = tables
+                .by_ref()
+                .take(MAX_IN_FLIGHT)
+                .map(|table| (table, table.id.remote_key()))
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let mut pending = Vec::with_capacity(batch.len());
+            for (table, key) in &batch {
+                if table.remote.is_none() {
+                    return Err(invalid("unverified remote table"));
+                }
+                pending.push((table, io.begin_range_identity(key)?));
+            }
+            for (table, response) in pending {
+                let head = response()?.ok_or_else(|| invalid("selected remote table is absent"))?;
+                table.check_head(&head)?;
+                progress.completed_operation();
+            }
+        }
+        progress.finish();
+        Ok(())
     }
 
     pub(in crate::selection) fn check_remote(&self, io: &BlockingCloud<'_>) -> MidgeResult<()> {
@@ -267,12 +417,14 @@ impl VerifiedTable {
         deadline: &OperationDeadline,
         memory: &ReadMemory,
     ) -> MidgeResult<Self> {
-        let (fs, version) = self.pin(local, cloud, deadline)?;
+        let issuer = Arc::downgrade(&cloud);
+        let (fs, mut version) = self.pin(local, cloud, deadline)?;
         let fs = fs.with_deadline(*deadline);
         let file = self.id.file(&fs)?;
         if fingerprint(file.as_ref(), self.length, memory)? != self.digest {
             return Err(invalid("uploaded V6 bytes differ from verified content"));
         }
+        version.issuer = issuer;
         self.remote = Some(version);
         Ok(self)
     }
@@ -292,6 +444,13 @@ impl VerifiedTable {
             return Err(invalid("unverified remote table"));
         }
         let (fs, _) = self.pin(local, cloud, deadline)?;
-        Ok(RemoteView { id: self.id, fs })
+        Ok(RemoteView {
+            id: self.id,
+            fs,
+            readers: self
+                .remote
+                .as_ref()
+                .and_then(|version| version.readers.clone()),
+        })
     }
 }

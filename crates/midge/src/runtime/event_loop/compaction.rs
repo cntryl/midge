@@ -66,10 +66,9 @@ impl EventLoop {
             if plan.output_seq == 0 {
                 plan.output_seq = crate::runtime::next_request_id()?;
             }
-            // The selected catalog requires a replacement table. Keep
-            // deletion markers even when every value was removed.
-            plan.point_tombstone_gc_eligible = false;
-            plan.range_tombstone_gc_eligible = false;
+            // The family frontier survives even a remove-only merge. The
+            // planner's overlap proof and the snapshot horizon still govern
+            // collection when another family pins the same WAL segment.
             return Ok((plan, false));
         }
         if plan.output_seq == 0 {
@@ -1611,13 +1610,7 @@ impl CompactionCoordinator {
             Self::finish_selected(event_loop, &pending, completion);
             return;
         }
-        let result = if event_loop.awaits_column_family_change() {
-            // The next phase is refused for now, so run this one again later.
-            completion.result.and(event_loop.check_lease_health())
-        } else {
-            completion.result
-        };
-        if let Err(error) = result {
+        if let Err(error) = completion.result {
             if !Self::retry_failed_phase(event_loop, completion.phase, &error) {
                 Self::finish_failed_publication(event_loop, &error);
             }

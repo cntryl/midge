@@ -12,7 +12,11 @@ pub(super) fn create(handle: &RuntimeHandle) -> MidgeResult<u32> {
     }
 }
 
-fn retire(handle: &RuntimeHandle, cf_id: u32, discard_unflushed: bool) -> MidgeResult<()> {
+pub(super) fn retire(
+    handle: &RuntimeHandle,
+    cf_id: u32,
+    discard_unflushed: bool,
+) -> MidgeResult<()> {
     let msg = RuntimeMsg::ManifestDropColumnFamily {
         request_id: next_request_id()?,
         cf_id,
@@ -34,11 +38,26 @@ fn should_age_replayed_families_by_sealed_segments_when_takeover_skips_reserved_
         let device = CrashDevice::new();
         let memory =
             EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
-        let (store, runtime, handle) = flush::start_tables(&fixture, &device, &memory)?;
+        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+        let (store, startup) =
+            flush::startup_with_clock(&fixture, &device, &memory, clock.clone())?;
+        let (runtime, handle) = start(startup)?;
         let orders = create(&handle)?;
         strict(&handle, b"first")?;
         let last = put_family(&handle, orders, b"second", DurabilityPolicy::Strict)?;
-        handle.shutdown(TIMEOUT)?;
+        let seal = RuntimeMsg::SealWalForCloud {
+            request_id: next_request_id()?,
+            sequence: last,
+            wait_for_ack: true,
+        };
+        assert!(matches!(
+            handle.send_and_wait_timeout(seal, TIMEOUT)?,
+            Some(RuntimeResponse::Ok { .. })
+        ));
+        // Preserve two real WAL segments across takeover. A clean release
+        // would checkpoint both families and reset their segment ages.
+        clock.advance(std::time::Duration::from_secs(120));
+        let _ = handle.shutdown(TIMEOUT);
         drop((runtime, handle));
 
         // Act

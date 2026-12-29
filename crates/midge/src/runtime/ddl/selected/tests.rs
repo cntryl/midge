@@ -1,4 +1,4 @@
-use super::super::{create_edit, drop_edit, execute_within, LOCAL_DDL_PREPARE_FILE};
+use super::super::{create_edit, drop_edit, execute_within};
 use super::{
     Arc, CatalogEdit, ManifestEdit, MidgeError, MidgeResult, OperationDeadline, RuntimeState,
 };
@@ -25,13 +25,7 @@ fn open(device: &CrashDevice, memory: &ResourceBudget, owner: u8) -> MidgeResult
 }
 
 fn execute(state: &mut RuntimeState, edit: &ManifestEdit) -> MidgeResult<()> {
-    execute_within(
-        state,
-        None,
-        edit,
-        None,
-        &OperationDeadline::from_budget(TIMEOUT),
-    )
+    execute_within(state, edit, &OperationDeadline::from_budget(TIMEOUT))
 }
 
 fn create(state: &mut RuntimeState, name: &str) -> MidgeResult<u32> {
@@ -97,7 +91,7 @@ fn should_reopen_a_new_family_incarnation_when_the_prior_id_was_dropped() -> Mid
         files::MANIFEST,
         files::MANIFEST_SNAPSHOT,
         files::INTENT_LOG,
-        LOCAL_DDL_PREPARE_FILE,
+        "ddl.prepare.json",
     ] {
         assert!(!device.files().contains_key(path));
     }

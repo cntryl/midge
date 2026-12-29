@@ -1,12 +1,16 @@
-//! A backup is a separate namespace with a released control record. Only
-//! restore accepts that role. Every copy has its own provider identities.
+//! Backup namespaces share a creation attempt and a released control record.
+//! Only restore accepts those roles. Every copy has its own provider identities.
 use super::{
-    history, invalid, BlockingCloud, CloudCheckpoint, Control, ControlStore, Identity, Link,
-    MidgeResult, Namespace, OperationDeadline, Roles, Root, Selected, Snapshot,
-    StoragePrecondition, Writer, MAX_ROOT_BYTES,
+    history, invalid, Catalog, CloudCheckpoint, Control, ControlStore, Identity, Link, MidgeResult,
+    OperationDeadline, Purpose, Root, Selected, Snapshot, StoragePrecondition, Writer,
+    MAX_ROOT_BYTES,
 };
-use crate::selection::objects::CopyObjects;
+use crate::selection::{local::BackupCut, objects::CopyObjects};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::{common::time::calendar::rfc3339, io::Fs};
+use cntryl_midge_storage::cloud::CloudStorage;
+use std::sync::Arc;
+use time::UtcDateTime;
 
 /// Retain a verified runtime checkpoint in the caller's backup budget.
 pub struct BackupCapture {
@@ -17,7 +21,9 @@ pub struct BackupCapture {
 /// A confirmed immutable selection. Copying it requires no writer authority
 /// and never looks up the current control record again.
 pub struct CloudBackupCut {
+    _pin: Arc<super::CloudSelection>,
     source: ControlStore,
+    namespace: Identity,
     selected: Selected,
     root: Root,
     tip: Option<Link>,
@@ -45,7 +51,9 @@ impl Writer {
         let selected = request.checkpoint.verify(self, deadline)?;
         self.cache_worker(deadline)?;
         Ok(CloudBackupCut {
+            _pin: request.checkpoint.installed.clone(),
             source: self.store.clone(),
+            namespace: self.current.namespace,
             selected,
             root: root.clone(),
             tip: self.tip,
@@ -67,6 +75,38 @@ impl CloudBackupCut {
         self.through
     }
 
+    /// Capture a colocated host archive using the original clock and budget.
+    /// The caller publishes the CUT only after staging the verified objects.
+    ///
+    /// # Errors
+    /// Rejects a changed cut, unverified table or occupied archive.
+    pub fn copy_to_store(
+        self,
+        cloud: Arc<CloudStorage>,
+        host: &Arc<dyn Fs>,
+        attempt: Identity,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<BackupCut> {
+        let target = ControlStore {
+            stores: super::RemoteStores::new(cloud.clone(), cloud.clone(), cloud),
+            ..self.source.clone()
+        };
+        let memory = self.memory.clone();
+        let _window = memory.reserve(64 * 1024, "portable backup identity")?;
+        let through = self.through;
+        let captured_at = rfc3339(UtcDateTime::now());
+        let root = self.copy_to(&target, attempt, deadline)?;
+        let cut = BackupCut {
+            root,
+            attempt,
+            through,
+            captured_at,
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        target.verify_backup(&cut, host, &memory, deadline)?;
+        Ok(cut)
+    }
+
     /// Copy only the captured generation to a new, exclusive backup prefix.
     /// The catalog and transfer budget remain live through final publication.
     ///
@@ -78,15 +118,17 @@ impl CloudBackupCut {
         attempt: Identity,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Root> {
-        let io = BlockingCloud::new(&self.source.cloud, deadline);
-        let root = self.selected.read(&io, self.source.database)?;
+        self.source
+            .check_namespaces(Purpose::Shared, self.namespace, deadline)?;
+        let io = self.source.io(deadline);
+        let root = self.selected.read(&io.control, self.source.database)?;
         if root != self.root {
             return Err(invalid("captured cloud root changed"));
         }
-        let catalog = super::Catalog::read_cloud(&io, &root)?;
+        let catalog = Catalog::read_cloud(&io.control, &io.sst, &root)?;
         self.source.copy_selection(
             target,
-            Namespace::new(root.database, attempt, Roles::BACKUP)?,
+            (Purpose::Backup, attempt),
             root.epoch,
             Snapshot {
                 root,
@@ -100,6 +142,44 @@ impl CloudBackupCut {
 }
 
 impl ControlStore {
+    /// Verify every selected object before admitting a host backup for restore.
+    /// A decoded CUT cannot substitute for the released backup control.
+    ///
+    /// # Errors
+    /// Refuses a mismatched claim, frontier, selection or table.
+    pub fn verify_backup(
+        &self,
+        cut: &BackupCut,
+        host: &Arc<dyn Fs>,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let (control, _, snapshot) = self.read_selection(Purpose::Backup, deadline)?;
+        if control.expires != 0
+            || control.namespace != cut.attempt
+            || snapshot.root != cut.root
+            || snapshot.catalog.next_pending().is_some()
+        {
+            return Err(invalid("foreign or incomplete cloud backup"));
+        }
+        let mut through = snapshot
+            .tip
+            .map_or(cut.root.anchor_sequence, |tip| tip.last_sequence);
+        for (family, _) in snapshot.catalog.families() {
+            through = through.max(snapshot.catalog.family_frontier(family)?);
+        }
+        if through != cut.through {
+            return Err(invalid(
+                "cloud backup frontier differs from selected history",
+            ));
+        }
+        let memory = memory.clone().into();
+        for table in snapshot.catalog.selected_tables() {
+            table.inspect_remote(host.clone(), self.stores.sst.clone(), deadline, &memory)?;
+        }
+        Ok(())
+    }
+
     /// Copy exactly the selected remote cut to an exclusive backup prefix.
     /// The caller pins the source against reclamation throughout the copy.
     ///
@@ -115,7 +195,7 @@ impl ControlStore {
         let (control, _, snapshot) = self.recover(deadline)?;
         self.copy_selection(
             target,
-            Namespace::new(self.database, attempt, Roles::BACKUP)?,
+            (Purpose::Backup, attempt),
             control.epoch,
             snapshot,
             memory,
@@ -135,18 +215,13 @@ impl ControlStore {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Root> {
-        if !Namespace::read_cloud(&self.cloud, "", deadline)?
-            .is_some_and(|ns| ns.matches_backup(self.database))
-        {
-            return Err(invalid("foreign cloud backup namespace"));
-        }
-        let (control, _, snapshot) = self.read_selection(deadline)?;
+        let (control, _, snapshot) = self.read_selection(Purpose::Backup, deadline)?;
         if control.expires != 0 {
             return Err(invalid("active owner in backup"));
         }
         self.copy_selection(
             target,
-            Namespace::new(self.database, attempt, Roles::ALL)?,
+            (Purpose::Shared, attempt),
             control.epoch,
             snapshot,
             memory,
@@ -157,7 +232,7 @@ impl ControlStore {
     fn copy_selection(
         &self,
         target: &Self,
-        claim: Namespace,
+        (purpose, namespace): (Purpose, Identity),
         epoch: u64,
         mut snapshot: Snapshot,
         memory: &ResourceBudget,
@@ -176,23 +251,35 @@ impl ControlStore {
             publication: *uuid::Uuid::new_v4().as_bytes(),
             ..snapshot.root.clone()
         };
-        let copy = CopyObjects {
-            source: BlockingCloud::new(&self.cloud, deadline),
-            target: BlockingCloud::new(&target.cloud, deadline),
+        let source = self.io(deadline);
+        let destination = target.io(deadline);
+        let wal = CopyObjects {
+            source: source.wal,
+            target: destination.wal,
             memory,
         };
-        claim.claim_cloud(&target.cloud, "", deadline)?;
-        history::copy_to(&copy, &mut root)?;
-        snapshot.catalog.copy_to(&copy, &mut root)?;
+        let sst = CopyObjects {
+            source: source.sst,
+            target: destination.sst,
+            memory,
+        };
+        target.claim_namespaces(purpose, namespace, deadline)?;
+        history::copy_to(&wal, &mut root)?;
+        snapshot
+            .catalog
+            .copy_to(&destination.control, &sst, &mut root)?;
         root.validate_after(&snapshot.root)?;
-        let catalog = super::Catalog::read_cloud(&copy.target, &root)?;
-        let tip = history::walk(&copy.target, &root, &catalog, |_, _| Ok(()))?;
+        // Reopen the destination bindings without retaining two catalogs.
+        drop(snapshot.catalog);
+        let catalog = Catalog::read_cloud(&destination.control, &sst.target, &root)?;
+        let tip = history::walk(&wal.target, &root, &catalog, |_, _| Ok(()))?;
         if tip != snapshot.tip {
             return Err(invalid("copied WAL tip differs from selection"));
         }
-        let selected = Selected::stage(&copy.target, &root)?;
+        let selected = Selected::stage(&destination.control, &root)?;
         let released = Control {
             database: root.database,
+            namespace,
             revision: 1,
             attempt: *uuid::Uuid::new_v4().as_bytes(),
             epoch,
@@ -202,7 +289,7 @@ impl ControlStore {
             expires: 0,
             selected,
         };
-        target.compare(&released, &StoragePrecondition::IfAbsent, deadline)?;
+        target.compare(purpose, &released, &StoragePrecondition::IfAbsent, deadline)?;
         Ok(root)
     }
 }

@@ -1,11 +1,12 @@
 //! WAL, manifest, and intent-log recovery construction.
 
+#[cfg(test)]
+use super::PublicationPhase;
 use super::{
     Arc, CloudState, ColumnFamilyState, CompactionState, Fs, HashMap, IntentLogEntry, Manifest,
-    MidgeError, MidgeResult, PublicationPhase, RecoveryLoadState, RecoveryStatus,
-    RuntimeDiagnostics, RuntimeMode, RuntimePersistence, RuntimeState, SkipListMemtable,
-    SnapshotPinRegistry, SnapshotState, TransactionCoordination, WalRecoveryState, WalState,
-    WritePressureState,
+    MidgeError, MidgeResult, RecoveryLoadState, RecoveryStatus, RuntimeDiagnostics, RuntimeMode,
+    RuntimePersistence, RuntimeState, SkipListMemtable, SnapshotPinRegistry, SnapshotState,
+    TransactionCoordination, WalRecoveryState, WalState, WritePressureState,
 };
 use cntryl_midge_core::common::DeadlineScope;
 use cntryl_midge_core::io::FsError;
@@ -56,32 +57,6 @@ fn preserve_timeout(error: MidgeError, context: &str) -> MidgeError {
 mod authority_tests;
 #[cfg(test)]
 mod timeout_tests;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompactionManifestState {
-    Prepublication,
-    Published,
-    Partial,
-}
-
-/// The WAL history a recovery continues.
-pub(crate) enum RecoveryWal {
-    /// Open the local ledger under the lease of `writer_epoch`, an in-memory
-    /// one in memory mode, and replay its members.
-    Replay { writer_epoch: u64 },
-    DeferredLocal {
-        writer_epoch: u64,
-        prepared: Option<(Manifest, Vec<IntentLogEntry>)>,
-    },
-    /// Cloud startup opened the ledger already; its WAL replays after the
-    /// metadata loads.
-    Deferred(crate::runtime::wal_history::WalHistory),
-}
-
-struct RecoveryWalInput {
-    wal: RecoveryWal,
-    fence: Option<crate::runtime::wal_history::WalHistoryFence>,
-}
 
 pub(super) struct RecoveredStartup {
     pub(super) opened_in_salvage_mode: bool,
@@ -156,7 +131,7 @@ impl RuntimeState {
             memory_mode,
             root,
             cntryl_midge_durability::RecoveryPolicy::Strict,
-            RecoveryWal::Replay { writer_epoch },
+            writer_epoch,
             None,
             None,
         )
@@ -164,7 +139,7 @@ impl RuntimeState {
     }
 
     /// Recover runtime state from a host directory, or from memory.
-    #[cfg(any(test, all(feature = "internal-testing", feature = "cloud-common")))]
+    #[cfg(test)]
     pub fn try_new(
         db_path: impl AsRef<std::path::Path>,
         memory_mode: bool,
@@ -172,18 +147,10 @@ impl RuntimeState {
     ) -> MidgeResult<Self> {
         let db_path = db_path.as_ref();
         let root = Self::test_root(db_path, memory_mode)?;
-        Self::recover(
-            db_path,
-            memory_mode,
-            root,
-            recovery_policy,
-            RecoveryWal::Replay { writer_epoch: 0 },
-            None,
-            None,
-        )
+        Self::recover(db_path, memory_mode, root, recovery_policy, 0, None, None)
     }
 
-    #[cfg(any(test, all(feature = "internal-testing", feature = "cloud-common")))]
+    #[cfg(test)]
     fn test_root(db_path: &std::path::Path, memory_mode: bool) -> MidgeResult<Arc<dyn Fs>> {
         if memory_mode {
             return Ok(Arc::new(cntryl_midge_core::io::MockFs::new()));
@@ -195,10 +162,6 @@ impl RuntimeState {
 
     /// Recover runtime state from the database `root`.
     ///
-    /// With [`RecoveryWal::Deferred`], only metadata is loaded: cloud startup
-    /// replays its WAL afterwards, checkpointing incrementally once
-    /// outstanding publication intents are repaired.
-    ///
     /// # Errors
     ///
     /// Returns an error if recovery cannot create the database directories,
@@ -209,7 +172,7 @@ impl RuntimeState {
         memory_mode: bool,
         root: Arc<dyn Fs>,
         recovery_policy: cntryl_midge_durability::RecoveryPolicy,
-        wal: RecoveryWal,
+        writer_epoch: u64,
         wal_fence: Option<crate::runtime::wal_history::WalHistoryFence>,
         scope: Option<&DeadlineScope>,
     ) -> MidgeResult<Self> {
@@ -228,43 +191,17 @@ impl RuntimeState {
         let write_authority = wal_fence
             .as_ref()
             .map(crate::runtime::wal_history::WalHistoryFence::write_authority);
-        let state = Self::initialize_recovery_core(
-            db_path,
-            memory_mode,
-            recovery_policy,
-            RecoveryWalInput {
-                wal,
-                fence: wal_fence,
-            },
-            fs,
-            format_version,
-            scope,
-        )?;
-        state.manifest_store.set_write_authority(write_authority);
-        Ok(state)
-    }
-
-    fn initialize_recovery_core(
-        db_path: &std::path::Path,
-        memory_mode: bool,
-        recovery_policy: cntryl_midge_durability::RecoveryPolicy,
-        wal_input: RecoveryWalInput,
-        fs: Arc<dyn Fs>,
-        format_version: u32,
-        scope: Option<&DeadlineScope>,
-    ) -> MidgeResult<Self> {
-        let RecoveryWalInput { wal, fence } = wal_input;
         let persistence = RuntimePersistence::from_memory_mode(memory_mode);
         let startup = Self::load_startup_recovery(
             db_path,
             persistence,
             recovery_policy,
-            wal,
-            fence,
+            writer_epoch,
+            wal_fence,
             &fs,
             scope,
         )?;
-        Self::assemble_recovery(
+        let state = Self::assemble_recovery(
             db_path,
             persistence,
             recovery_policy,
@@ -272,7 +209,9 @@ impl RuntimeState {
             fs,
             format_version,
             scope,
-        )
+        )?;
+        state.manifest_store.set_write_authority(write_authority);
+        Ok(state)
     }
 
     pub(super) fn assemble_recovery(
@@ -332,7 +271,6 @@ impl RuntimeState {
             )),
             sst_names,
             recovery_sst_fs: None,
-            salvaged_local_ssts: std::collections::HashSet::new(),
             ttl_clock: Arc::new(cntryl_midge_core::common::time::ObservedClock::default()),
             wal: WalState {
                 frontiers: crate::runtime::frontiers::WalFrontiers::recovered_at(
@@ -388,7 +326,7 @@ impl RuntimeState {
         db_path: &std::path::Path,
         persistence: RuntimePersistence,
         recovery_policy: cntryl_midge_durability::RecoveryPolicy,
-        wal: RecoveryWal,
+        writer_epoch: u64,
         wal_fence: Option<crate::runtime::wal_history::WalHistoryFence>,
         fs: &Arc<dyn Fs>,
         scope: Option<&DeadlineScope>,
@@ -398,17 +336,7 @@ impl RuntimeState {
             opened_in_salvage_mode,
             manifest,
             intent_log,
-        } = if let RecoveryWal::DeferredLocal {
-            prepared: Some((manifest, intents)),
-            ..
-        } = &wal
-        {
-            RecoveryLoadState {
-                opened_in_salvage_mode: false,
-                manifest: manifest.clone(),
-                intent_log: intents.clone(),
-            }
-        } else {
+        } = {
             let load = || {
                 Self::load_recovery_state(
                     db_path,
@@ -429,36 +357,15 @@ impl RuntimeState {
             }
         };
         let column_families = Self::bootstrap_column_families(&manifest, persistence.is_memory());
-        let wal_recovery = match wal {
-            RecoveryWal::Replay { writer_epoch } => Self::recover_wal_state(
-                persistence.is_memory(),
-                fs,
-                &wal_dir,
-                recovery_policy,
-                &manifest,
-                column_families,
-                (writer_epoch, scope, wal_fence),
-            )?,
-            RecoveryWal::Deferred(history) => {
-                Self::empty_wal_recovery(&manifest, column_families, history)
-            }
-            RecoveryWal::DeferredLocal { writer_epoch, .. } => {
-                let fence = wal_fence.ok_or_else(|| {
-                    MidgeError::Internal("local replay requires the startup writer fence".into())
-                })?;
-                let wal = cntryl_midge_core::io::subdirectory(
-                    Arc::clone(fs),
-                    cntryl_midge_durability::wal::WAL_DIR,
-                );
-                let history = crate::runtime::wal_history::WalHistory::open_with_fence(
-                    wal,
-                    1,
-                    writer_epoch,
-                    &fence,
-                )?;
-                Self::empty_wal_recovery(&manifest, column_families, history)
-            }
-        };
+        let wal_recovery = Self::recover_wal_state(
+            persistence.is_memory(),
+            fs,
+            &wal_dir,
+            recovery_policy,
+            &manifest,
+            column_families,
+            (writer_epoch, scope, wal_fence),
+        )?;
         Ok(RecoveredStartup {
             opened_in_salvage_mode,
             manifest,
@@ -884,6 +791,23 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn check_startup_scope(&self, context: &str) -> MidgeResult<()> {
+        check_scope(self.startup_scope.as_ref(), context)
+    }
+}
+
+// Actor crash fixtures inspect the publication phases written by those actors.
+// Selected engines reconcile their intents in the durability layer.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionManifestState {
+    Prepublication,
+    Published,
+    Partial,
+}
+
+#[cfg(test)]
+impl RuntimeState {
     fn handle_recovery_issue(&mut self, message: String) -> MidgeResult<bool> {
         self.check_startup_scope("recovery issue classification")?;
         if self.recovery_policy() == cntryl_midge_durability::RecoveryPolicy::Strict {
@@ -900,7 +824,7 @@ impl RuntimeState {
     /// The checksum pass uses fixed-size ranges and never materializes a whole
     /// output locally or in memory. Metadata is decoded through the same pinned
     /// view so a replacement object cannot be mixed into one proof.
-    pub(crate) fn validate_sst_fs_proof(
+    fn validate_sst_fs_proof(
         fs: Arc<dyn Fs>,
         file_meta: &cntryl_midge_durability::metadata::intent::FileMeta,
     ) -> MidgeResult<()> {
@@ -949,10 +873,6 @@ impl RuntimeState {
         drop(file);
         cntryl_midge_table::sst::fs::SstFileIo::open(&path.0, pinned)?;
         Ok(())
-    }
-
-    pub(crate) fn check_startup_scope(&self, context: &str) -> MidgeResult<()> {
-        check_scope(self.startup_scope.as_ref(), context)
     }
 
     fn validate_recovered_sst(
@@ -1023,7 +943,7 @@ impl RuntimeState {
     /// One edit adds the file and moves the frontier, so a covered flush with
     /// no file was compacted or dropped. Adding the file back could bring back
     /// deleted keys.
-    pub(crate) fn flushed_file_was_replaced(
+    fn flushed_file_was_replaced(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         sequence: u64,
@@ -1313,80 +1233,6 @@ impl RuntimeState {
         } else {
             CompactionManifestState::Partial
         }
-    }
-
-    /// Return durable, non-authoritative compaction outputs that may have
-    /// reached remote storage and must be removed before replay clears their
-    /// intent. The caller validates object identity before deletion.
-    pub(crate) fn non_authoritative_compaction_outputs_for_remote_cleanup(
-        &self,
-    ) -> MidgeResult<Vec<cntryl_midge_durability::metadata::intent::FileMeta>> {
-        let intents = &self.intent_log;
-        let mut candidates = std::collections::BTreeMap::<
-            String,
-            cntryl_midge_durability::metadata::intent::FileMeta,
-        >::new();
-
-        for (intent_index, intent) in intents.iter().enumerate() {
-            self.check_startup_scope("intent replay decision")?;
-            let cntryl_midge_durability::metadata::intent::IntentLogEntry::CompactionPublish {
-                phase,
-                cf_id,
-                removed,
-                added,
-            } = intent
-            else {
-                continue;
-            };
-            if *phase != PublicationPhase::OutputDurable {
-                continue;
-            }
-            // A committed CF drop removes the compaction inputs from the
-            // manifest before startup can classify this OutputDurable intent.
-            // In that state the usual input-present prepublication proof is
-            // unavailable, but an output absent from the manifest cannot be
-            // authoritative for an inactive, monotonically identified CF.
-            // Keep the object-identity validation at the deletion boundary.
-            let inactive_output_set = self.get_cf(*cf_id).is_none()
-                && added
-                    .iter()
-                    .all(|file_meta| !self.manifest_has_file(&file_meta.name));
-            let non_authoritative = self.compaction_manifest_state(removed, added)
-                == CompactionManifestState::Prepublication
-                || self.compaction_output_is_superseded_by_published_retry(
-                    intent_index,
-                    *cf_id,
-                    removed,
-                    added,
-                    intents,
-                )
-                || inactive_output_set;
-            if !non_authoritative {
-                continue;
-            }
-
-            for file_meta in added {
-                self.check_startup_scope("compaction intent proof")?;
-                if self.manifest_has_file(&file_meta.name) {
-                    continue;
-                }
-                if let Some(existing) = candidates.get(&file_meta.name) {
-                    if existing.size_bytes != file_meta.size_bytes
-                        || existing.content_crc32c != file_meta.content_crc32c
-                        || existing.cf_id != file_meta.cf_id
-                    {
-                        return Err(MidgeError::Corruption(format!(
-                            "conflicting remote cleanup proofs for compaction output '{}'",
-                            file_meta.name
-                        )));
-                    }
-                } else {
-                    candidates.insert(file_meta.name.clone(), file_meta.clone());
-                }
-            }
-        }
-
-        Ok(candidates.into_values().collect())
     }
 
     fn record_intent_replay(&mut self) {

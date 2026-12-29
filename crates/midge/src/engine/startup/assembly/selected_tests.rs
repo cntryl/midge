@@ -8,14 +8,7 @@ use cntryl_midge_durability::{metadata::files, wal::WAL_DIR};
 use std::{path::Path, sync::atomic::Ordering, time::Instant};
 
 fn open(opts: &OpenOptions) -> MidgeResult<Engine> {
-    let (engine, admission): (Engine, Option<StartupAdmission>) = SelectedLocalStartup {
-        opts,
-        scope: None,
-        start: Instant::now(),
-    }
-    .try_into()?;
-    assert!(admission.is_none());
-    Ok(engine)
+    Engine::open(opts.clone())
 }
 
 fn commit(engine: &Engine, value: &[u8]) -> MidgeResult<u64> {
@@ -55,6 +48,54 @@ fn verify_layout(path: &Path) -> MidgeResult<()> {
 }
 
 #[test]
+fn should_recover_every_accepted_large_key_when_local_sync_crashes_before_flush() -> MidgeResult<()>
+{
+    use cntryl_midge_core::simulation::{clock::SimulatedClock, crash_fs::CrashDevice};
+    use std::sync::Arc;
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let clock = SimulatedClock::new();
+    let device = CrashDevice::new();
+    let open_device = |device: &CrashDevice| {
+        Engine::open(
+            OpenOptions::local(directory.path())
+                .memory_budget(crate::MemoryBudget::Bytes(64 * 1024 * 1024))
+                .local_storage_budget(128 * 1024 * 1024)
+                .background_compaction(false)
+                .filesystem_for_testing(Arc::new(device.fs()))
+                .lease_clock_for_testing(Arc::new(clock.clone()))
+                .build()?,
+        )
+    };
+    let writer = open_device(&device)?;
+    let key = vec![b'k'; 1024 * 1024];
+    let before = device.files();
+
+    // Act
+    let committed = write(&writer, 0, &key, b"v", WriteOptions::sync());
+    let crash = device.fork();
+    drop(writer);
+    crash.power_loss(1);
+    clock.advance(std::time::Duration::from_hours(1));
+
+    // Assert
+    let expected = match committed {
+        Ok(_) => Some(b"v".as_slice()),
+        Err(MidgeError::ResourceLimit(_)) => {
+            assert_eq!(crash.files(), before);
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let mut recovered = open_device(&crash)?;
+    let read = recovered.begin_tx(0, TransactionMode::ReadOnly)?;
+    assert_eq!(read.get(&key)?.as_deref(), expected);
+    drop(read);
+    recovered.shutdown(TIMEOUT)
+}
+
+#[test]
 fn should_restore_the_exclusive_writers_online_cut_when_reopening_a_selected_local_engine(
 ) -> MidgeResult<()> {
     // Arrange
@@ -66,6 +107,7 @@ fn should_restore_the_exclusive_writers_online_cut_when_reopening_a_selected_loc
         .background_compaction(false)
         .build()?;
     let mut engine = open(&options)?;
+    verify_layout(&source)?;
     let family = engine.get_column_family("default").unwrap();
     let first = commit(&engine, b"first")?;
     let root = std::fs::read(source.join("ROOT"))?;

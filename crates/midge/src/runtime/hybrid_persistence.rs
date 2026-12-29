@@ -24,7 +24,6 @@ mod format10_writer;
 pub(crate) mod metadata_chain;
 mod metadata_cuts;
 mod metadata_retention;
-pub(crate) use format10_admission::Format10AdmissionStore;
 pub(crate) use format10_closure::{capture_selected_format10_closure, publish_format10_closure};
 pub(crate) use format10_writer::Format10Writer;
 pub(crate) use metadata_cuts::mirror_captured_control_metadata_within;
@@ -33,15 +32,12 @@ mod orphan_sweep;
 mod wal_orphan_sweep;
 pub(crate) use wal_orphan_sweep::sweep_retired_wal_within;
 mod retired_sst;
-pub(crate) use catalog::decode_error as catalog_decode_error;
 pub(crate) use catalog::refusal_error;
 pub(crate) use catalog::AdmittedCatalog;
 use catalog::{load_and_repair_catalog_within, mutate_wal_catalog_within, Missing, Mutation};
 use cntryl_midge_storage::hybrid::backend::ControlObject;
 pub(crate) use metadata_retention::INTERVAL as METADATA_RETENTION_INTERVAL;
-pub(crate) use metadata_retention::{
-    collect_selected_metadata_within, reclaim_failed_format10_upgrades, MetadataRetentionState,
-};
+pub(crate) use metadata_retention::{collect_selected_metadata_within, MetadataRetentionState};
 pub(crate) use metadata_snapshot::{
     decode_generation_manifest, mirror_control_metadata_within,
     read_committed_metadata_bodies_within, CloudMetadataMirrorAuthority,
@@ -262,6 +258,8 @@ impl CloudPersistence {
         Ok(object_key)
     }
 
+    // Test fixtures seed the old catalog for provider boundary tests.
+    #[cfg(test)]
     pub(crate) fn fence_cloud_wal_catalog(
         &self,
         writer_epoch: u64,
@@ -272,6 +270,7 @@ impl CloudPersistence {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn fence_cloud_wal_catalog_within(
         &self,
         writer_epoch: u64,
@@ -306,6 +305,7 @@ impl CloudPersistence {
     /// `Fenced` when another epoch owns the catalog, `Corruption` when the
     /// catalog's suffix is not what planning saw, and the load or commit
     /// error.
+    #[cfg(test)]
     pub(crate) fn set_aside_catalog_suffix_with_authority_within(
         &self,
         writer_epoch: u64,

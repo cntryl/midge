@@ -224,12 +224,10 @@ fn recover_remote_history(
         .lease
         .get_leader_store()
         .expect("real conditional authority");
-    crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+    crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
         &metadata.cloud,
         store.as_ref(),
         &cntryl_midge_core::io::real::test_root(directory.path()),
-        directory.path(),
-        cntryl_midge_durability::RecoveryPolicy::Strict,
     )?;
     let mut recovered = RuntimeState::try_new(
         directory.path(),

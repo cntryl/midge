@@ -53,8 +53,7 @@ mod lease_loss_release;
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{
-        Engine, EngineHealth, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode,
-        WriteOptions,
+        Engine, EngineHealth, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
     use serde::Serialize;
     use std::path::Path;
@@ -450,7 +449,6 @@ mod failure_injection {
         // the previously recorded floor instead of discarding synced data.
         let reopened = Engine::open(
             OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
                 .background_compaction(false)
                 .build()
                 .expect("build strict recovery options"),
@@ -1264,15 +1262,16 @@ mod failure_injection {
             &cf,
             0..6,
             "cloud-retry",
-            // Cloud acknowledgement retires each local WAL segment before the
-            // admission baseline, so later WAL settlement cannot change it.
+            // Shared acknowledgement can precede private WAL reclamation.
+            // Compare the flush ledger independently of any WAL retirement.
             WriteOptions::cloud_strict(),
         );
-        let committed_before_flush = engine
+        let before = engine
             .metrics()
             .get_runtime_metrics()
             .expect("pre-flush metrics")
-            .hybrid_total_committed_bytes;
+            .local_storage
+            .expect("cloud storage budget");
 
         let scenario = fail::FailScenario::setup();
         fail::cfg("midge::cloud::inject_fail_sst_upload", "return")
@@ -1284,42 +1283,40 @@ mod failure_injection {
             error.to_string().contains("cloud SST upload failed"),
             "unexpected cloud upload error: {error}"
         );
-        let committed_during_retry = engine
+        let retry = engine
             .metrics()
             .get_runtime_metrics()
             .expect("failed flush metrics")
-            .hybrid_total_committed_bytes;
-        let retained_output_bytes: u64 = sst_file_names(temp_dir.path())
-            .iter()
-            .map(|name| {
-                std::fs::metadata(temp_dir.path().join("sst").join(name))
-                    .expect("retained flush output metadata")
-                    .len()
-            })
-            .sum();
-        assert!(committed_before_flush > 0);
-        assert!(retained_output_bytes > 0);
-        // Building transfers prepaid flush headroom into the worker's reservation;
-        // a retained output keeps that charge without requiring a second admission.
+            .local_storage
+            .expect("cloud storage budget");
+        let cache = temp_dir.path().join("cache");
+        let remote = temp_dir.path().join("cloud_store");
+        // Unpublished SST scratch is disposable. The immutable and prepaid
+        // headroom stay live for the retry, with no uncharged output.
+        assert!(before.usage.flush_headroom_reserved_bytes > 0);
         assert!(
-            committed_during_retry >= committed_before_flush
-                && committed_during_retry >= retained_output_bytes,
-            "retained output must remain charged until retry succeeds: before={committed_before_flush}, retry={committed_during_retry}, retained={retained_output_bytes}"
+            retry.usage.flush_headroom_reserved_bytes + retry.usage.flush_staging_reserved_bytes
+                >= before.usage.flush_headroom_reserved_bytes,
+            "lost retry headroom: before={before:?} retry={retry:?}"
         );
+        assert!(retry.total_committed_bytes <= retry.max_local_bytes);
+        assert!(crate::cloud_sst_fixture::sst_object_names(&cache).is_empty());
+        assert!(sst_file_names(&remote).is_empty());
+        assert!(manifest_sst_file_names(&engine).is_empty());
+        for index in 0..6 {
+            let key = format!("cloud-retry-{index:02}");
+            let value = format!("value-{index:02}");
+            assert_visible(&engine, &cf, key.as_bytes(), value.as_bytes());
+        }
         fail::remove("midge::cloud::inject_fail_sst_upload");
         scenario.teardown();
 
-        // Act: the manifest lists the SST once its edit commits; the cache
-        // copy is evicted only after the shared metadata generation publishes.
+        // Act
         wait_for_sst_count(&engine, 1);
-        let eviction_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !sst_file_names(temp_dir.path()).is_empty()
-            && std::time::Instant::now() < eviction_deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
 
         // Assert
+        assert_eq!(manifest_sst_file_names(&engine), sst_file_names(&remote));
+        assert!(crate::cloud_sst_fixture::sst_object_names(&cache).is_empty());
         let layout = engine
             .metrics()
             .get_storage_layout()
@@ -1328,12 +1325,12 @@ mod failure_injection {
             .metrics()
             .get_runtime_metrics()
             .expect("settled flush metrics");
-        assert!(
-            settled.hybrid_total_committed_bytes <= committed_before_flush,
-            "successful retry must settle the reservation and evict its published SST: before={committed_before_flush}, retry={committed_during_retry}, settled={}",
-            settled.hybrid_total_committed_bytes
-        );
-        assert!(sst_file_names(temp_dir.path()).is_empty());
+        let usage = settled.local_storage.expect("settled storage").usage;
+        assert_eq!(usage.flush_staging_reserved_bytes, 0);
+        assert_eq!(usage.flush_headroom_reserved_bytes, 0);
+        assert_eq!(usage.reservations, 0);
+        assert_eq!(usage.resident_sst_bytes, 0);
+        assert!(settled.hybrid_total_committed_bytes <= before.total_committed_bytes);
         assert_eq!(
             layout
                 .levels
@@ -1398,7 +1395,7 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_open_in_salvage_mode_when_replay_cannot_clear_intent_log() {
+    fn should_refuse_replay_when_intent_log_cannot_be_cleared() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -1426,30 +1423,16 @@ mod failure_injection {
         let replay_scenario = fail::FailScenario::setup();
         fail::cfg("midge::intent::inject_no_space_on_save", "return")
             .expect("configure intent save no-space failpoint");
-        let reopened = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage open should survive replay intent cleanup failure");
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
         fail::remove("midge::intent::inject_no_space_on_save");
         replay_scenario.teardown();
 
         // Assert
-        let reopened_cf = default_cf(&reopened);
-        let metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(metrics.health, EngineHealth::SalvageMode);
-        assert_eq!(metrics.sst_count, 0);
+        assert!(
+            reopened.is_err(),
+            "strict startup must refuse failed repair"
+        );
         assert_eq!(count_sst_files(db_path), 0);
-        for index in 0..10 {
-            let key = format!("replay-intent-clear-{index:02}");
-            let value = format!("value-{index:02}");
-            assert_visible(&reopened, &reopened_cf, key.as_bytes(), value.as_bytes());
-        }
     }
 
     #[derive(Serialize)]
@@ -1537,12 +1520,8 @@ mod failure_injection {
         let replay_scenario = fail::FailScenario::setup();
         fail::cfg("midge::intent::inject_no_space_on_save", "return")
             .expect("configure intent save no-space failpoint");
-        let Err(error) = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        ) else {
+        let Err(error) = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        else {
             panic!("strict open should fail when replay cannot clear intent log");
         };
         fail::remove("midge::intent::inject_no_space_on_save");
@@ -1559,7 +1538,7 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_open_in_salvage_mode_when_replay_cannot_checkpoint_manifest() {
+    fn should_refuse_replay_when_manifest_checkpoint_cannot_be_saved() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -1637,29 +1616,15 @@ mod failure_injection {
             "return",
         )
         .expect("configure manifest checkpoint no-space failpoint");
-        let reopened = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Salvage)
-                .build()
-                .expect("build options"),
-        )
-        .expect("salvage open should survive replay checkpoint failure");
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
         fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
         scenario.teardown();
 
         // Assert
-        let reopened_cf = default_cf(&reopened);
-        let metrics = reopened
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics");
-        assert_eq!(metrics.health, EngineHealth::SalvageMode);
-        assert_eq!(metrics.sst_count, 1);
-        for index in 0..12 {
-            let key = format!("replay-checkpoint-{index:02}");
-            let value = format!("value-{index:02}");
-            assert_visible(&reopened, &reopened_cf, key.as_bytes(), value.as_bytes());
-        }
+        assert!(
+            reopened.is_err(),
+            "strict startup must refuse failed checkpoint"
+        );
     }
 
     #[test]
@@ -1741,12 +1706,8 @@ mod failure_injection {
             "return",
         )
         .expect("configure manifest checkpoint no-space failpoint");
-        let Err(error) = Engine::open(
-            OpenOptions::local(db_path)
-                .recovery_policy(RecoveryPolicy::Strict)
-                .build()
-                .expect("build options"),
-        ) else {
+        let Err(error) = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
+        else {
             panic!("strict open should fail when replay cannot checkpoint manifest");
         };
         fail::remove("midge::manifest::inject_no_space_on_checkpoint_save");
@@ -2349,6 +2310,35 @@ mod failure_injection {
         );
     }
 
+    fn reject_staged_compaction(
+        engine: &Engine,
+        cloud_root: &Path,
+    ) -> std::collections::BTreeSet<String> {
+        let inputs = sst_file_names(cloud_root);
+        let scenario = fail::FailScenario::setup();
+        let failure = "midge::compaction::before_control_submission";
+        let cleanup = "midge::cloud::before_compaction_orphan_delete";
+        fail::cfg(failure, "return").expect("interrupt admission before ROOT submission");
+        let (observed, snapshots) = std::sync::mpsc::channel();
+        let root = cloud_root.to_owned();
+        fail::cfg_callback(cleanup, move || {
+            observed
+                .send(sst_file_names(&root))
+                .expect("record staged files");
+        })
+        .expect("inspect staged outputs before guarded cleanup");
+        let error = engine.compact_all().expect_err("publication must fail");
+        fail::remove(failure);
+        fail::remove(cleanup);
+        scenario.teardown();
+        assert_no_space_like(&error);
+        let staged = snapshots.try_recv().expect("observed all uploads");
+        assert!(staged.is_superset(&inputs));
+        assert_eq!(sst_file_names(cloud_root), inputs);
+        assert_eq!(manifest_sst_file_names(engine), inputs);
+        staged.difference(&inputs).cloned().collect()
+    }
+
     #[test]
     fn should_remove_remote_compaction_orphan_on_reopen_when_manifest_batch_fails() {
         // Arrange
@@ -2381,30 +2371,22 @@ mod failure_injection {
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let cloud_root = db_path.join("cloud_store");
-        let initial_remote_count = count_sst_files(&cloud_root);
-        assert_eq!(initial_remote_count, 4);
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("configure manifest batch append failure");
+        let inputs = sst_file_names(&cloud_root);
+        assert_eq!(inputs.len(), 4);
 
         // Act
-        engine
-            .compact_all()
-            .expect_err("compact_all must report the manifest batch failure");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
-        scenario.teardown();
+        let staged = reject_staged_compaction(&engine, &cloud_root);
         assert!(
-            count_sst_files(&cloud_root) > initial_remote_count + 1,
-            "failed publication should leave the complete tracked remote partition set"
+            staged.len() > 1,
+            "all partitions must stage before rejection"
         );
         shutdown_engine(engine);
+        discard_local_cloud_data_cache(db_path);
         let reopened = open_cloud();
 
         // Assert
-        assert_eq!(count_sst_files(&cloud_root), initial_remote_count);
+        assert_eq!(sst_file_names(&cloud_root), inputs);
+        assert_eq!(manifest_sst_file_names(&reopened), inputs);
         let reopened_cf = default_cf(&reopened);
         for batch in 0..4 {
             let key = format!("remote-orphan-{batch}");
@@ -2448,7 +2430,7 @@ mod failure_injection {
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let cloud_root = db_path.join("cloud_store");
-        let initial_local = sst_file_names(db_path);
+        let initial_local = crate::cloud_sst_fixture::sst_object_names(&db_path.join("cache"));
         let initial_remote = sst_file_names(&cloud_root);
         assert!(initial_local.is_empty());
         assert_eq!(initial_remote.len(), 4);
@@ -2482,7 +2464,10 @@ mod failure_injection {
         discard_local_cloud_data_cache(db_path);
 
         let reopened = open_cloud();
-        assert_eq!(sst_file_names(db_path), initial_local);
+        assert_eq!(
+            crate::cloud_sst_fixture::sst_object_names(&db_path.join("cache")),
+            initial_local
+        );
         assert_eq!(manifest_sst_file_names(&reopened), initial_remote);
         assert_eq!(sst_file_names(&cloud_root), failed_remote);
         let reopened_cf = default_cf(&reopened);
@@ -2496,6 +2481,66 @@ mod failure_injection {
                 &vec![u8::try_from(batch).expect("batch fits u8"); 512],
             );
         }
+    }
+
+    #[test]
+    fn should_preserve_an_identical_replacement_when_a_dropped_cloud_table_is_reclaimed() {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = TempDir::new().unwrap();
+        let path = temp.path();
+        let options = OpenOptions::cloud_simulated(path, "bucket", "drop-replacement")
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.create_column_family("retired").unwrap();
+        seed_range_with_options(&engine, &cf, 0..6, "pin", WriteOptions::cloud_strict());
+        engine.flush_cf(&cf).unwrap();
+        let remote = path.join("cloud_store");
+        let tables = sst_file_names(&remote);
+        assert_eq!(tables.len(), 1);
+        let table = remote.join("sst").join(tables.first().unwrap());
+        let expected = std::fs::read(&table).unwrap();
+        let snapshot = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
+        let scenario = fail::FailScenario::setup();
+        let point = "midge::cloud::before_retired_table_delete";
+        let (effect, observed) = std::sync::mpsc::channel();
+        let candidate = table.clone();
+        fail::cfg_callback(point, move || {
+            let replacement = remote.join("replacement");
+            std::fs::copy(&candidate, &replacement).unwrap();
+            std::fs::rename(&replacement, &candidate).unwrap();
+            effect.send(()).unwrap();
+        })
+        .unwrap();
+
+        // Act
+        engine.drop_column_family(cf.id()).unwrap();
+        assert_eq!(
+            snapshot.get(b"pin-03").unwrap().unwrap().as_ref(),
+            b"value-03"
+        );
+        assert!(
+            observed.try_recv().is_err(),
+            "cannot reclaim a snapshot pin"
+        );
+        drop(snapshot);
+        observed
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("guarded delete");
+        fail::remove(point);
+        scenario.teardown();
+        shutdown_engine(engine);
+
+        // Assert
+        assert_eq!(std::fs::read(&table).unwrap(), expected);
+        discard_local_cloud_data_cache(path);
+        let reopened = Engine::open(options).unwrap();
+        assert!(reopened.get_column_family("retired").is_none());
+        assert_eq!(std::fs::read(table).unwrap(), expected);
     }
 
     #[test]
@@ -2528,43 +2573,44 @@ mod failure_injection {
         }
         let cloud_root = db_path.join("cloud_store");
         let initial_remote_files = sst_file_names(&cloud_root);
+        let selected = crate::common::selected_cloud_root(db_path);
         let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("configure manifest batch append failure");
-        engine
-            .compact_all()
-            .expect_err("compact_all must report the manifest batch failure");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
-        let orphan_names = sst_file_names(&cloud_root)
-            .difference(&initial_remote_files)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(orphan_names.len(), 1);
-        shutdown_engine(engine);
-        let orphan_path = cloud_root.join("sst").join(&orphan_names[0]);
-        let replacement = b"replacement must survive stale cleanup proof".to_vec();
-        let replacement_path = orphan_path.clone();
-        let replacement_for_callback = replacement.clone();
-        fail::cfg_callback("midge::cloud::before_compaction_orphan_delete", move || {
-            std::fs::write(&replacement_path, &replacement_for_callback)
-                .expect("replace remote orphan after proof");
+        let fail_stage = "midge::compaction::after_remote_partition_verified";
+        let before_delete = "midge::cloud::before_compaction_orphan_delete";
+        fail::cfg(fail_stage, "return").expect("interrupt staged compaction");
+        let (observed, replacement) = std::sync::mpsc::channel();
+        let inputs = initial_remote_files.clone();
+        fail::cfg_callback(before_delete, move || {
+            let files = sst_file_names(&cloud_root);
+            let output = files.difference(&inputs).next().expect("new output");
+            let path = cloud_root.join("sst").join(output);
+            let bytes = std::fs::read(&path).expect("unpublished output");
+            // Identical content with a new generation. A content hash alone
+            // cannot guard the conditional delete against this replacement.
+            let other = cloud_root.join("replacement");
+            std::fs::write(&other, &bytes).unwrap();
+            std::fs::rename(other, &path).unwrap();
+            observed.send((path, bytes)).unwrap();
         })
-        .expect("configure remote replacement race");
+        .expect("race remote replacement against guarded delete");
 
         // Act
-        let reopen_result = Engine::open(cloud_options());
-        fail::remove("midge::cloud::before_compaction_orphan_delete");
+        let interrupted = engine.compact_all();
+        fail::remove(fail_stage);
+        fail::remove(before_delete);
         scenario.teardown();
 
         // Assert
-        assert!(matches!(reopen_result, Err(MidgeError::RecoveryFailed(_))));
-        assert_eq!(
-            std::fs::read(&orphan_path).expect("replacement must remain remote"),
-            replacement
-        );
+        interrupted.expect_err("staging interruption");
+        let (path, bytes) = replacement.try_recv().expect("guarded deletion attempted");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(crate::common::selected_cloud_root(db_path), selected);
+        assert_eq!(manifest_sst_file_names(&engine), initial_remote_files);
+        shutdown_engine(engine);
+        let reopened = Engine::open(cloud_options()).expect("reopen selected inputs");
+        assert_eq!(manifest_sst_file_names(&reopened), initial_remote_files);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_compaction_overlap_anchor(&reopened, &default_cf(&reopened), 3);
     }
 
     #[test]
@@ -2603,46 +2649,26 @@ mod failure_injection {
         let cloud_root = db_path.join("cloud_store");
         let initial_remote_files = sst_file_names(&cloud_root);
         assert_eq!(initial_remote_files.len(), 4);
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("configure manifest batch append failure");
-
-        // Act: the output upload is tracked but not published. Dropping the CF
-        // then removes every input name that normally proves the intent is still
-        // prepublication.
-        engine
-            .compact_all()
-            .expect_err("compact_all must report the manifest batch failure");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
-        scenario.teardown();
-        let failed_remote_files = sst_file_names(&cloud_root);
-        let orphan_names = failed_remote_files
-            .difference(&initial_remote_files)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(orphan_names.len(), 1);
+        // Act
+        let staged = reject_staged_compaction(&engine, &cloud_root);
+        assert_eq!(staged.len(), 1);
+        let orphan = cloud_root
+            .join("sst")
+            .join(staged.first().expect("uploaded orphan"));
         engine
             .drop_column_family(cf.id())
             .expect("drop column family after compaction failure");
         shutdown_engine(engine);
-        let orphan_path = cloud_root.join("sst").join(&orphan_names[0]);
-        assert!(
-            orphan_path.exists(),
-            "drop GC must not mistake the unpublished output for an authoritative input"
-        );
+        assert!(!orphan.exists(), "rejected output must have been reclaimed");
+        discard_local_cloud_data_cache(db_path);
         let reopened = open_cloud();
 
         // Assert
         assert!(reopened
             .get_column_family("drop-after-compaction-failure")
             .is_none());
-        assert!(
-            !orphan_path.exists(),
-            "startup must delete the proven remote output before inactive-CF replay clears its intent"
-        );
+        assert!(!orphan.exists());
+        assert!(manifest_sst_file_names(&reopened).is_disjoint(&initial_remote_files));
     }
 
     /// Four disjoint level-zero files move to level one by metadata alone. The
@@ -2652,7 +2678,6 @@ mod failure_injection {
     /// it always did in older versions.
     fn reopen_after_dropping_family_with_failed_move(
         point: &str,
-        policy: cntryl_midge::RecoveryPolicy,
         keep_intent: bool,
     ) -> (TempDir, cntryl_midge::MidgeResult<Engine>) {
         let _guard = failpoint_test_lock()
@@ -2696,7 +2721,6 @@ mod failure_injection {
         let reopened = Engine::open(
             OpenOptions::local(temp_dir.path())
                 .background_compaction(false)
-                .recovery_policy(policy)
                 .build()
                 .expect("build options"),
         );
@@ -2718,11 +2742,7 @@ mod failure_injection {
         let failure = "midge::manifest::inject_no_space_on_move_edit";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
-            failure,
-            cntryl_midge::RecoveryPolicy::Strict,
-            true,
-        );
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, true);
 
         // Assert
         assert_dropped_family_stays_gone(reopened);
@@ -2734,27 +2754,7 @@ mod failure_injection {
         let failure = "midge::compaction::inject_failure_after_manifest_batch";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
-            failure,
-            cntryl_midge::RecoveryPolicy::Strict,
-            true,
-        );
-
-        // Assert
-        assert_dropped_family_stays_gone(reopened);
-    }
-
-    #[test]
-    fn should_salvage_when_family_is_dropped_after_its_move_failed() {
-        // Arrange
-        let failure = "midge::manifest::inject_no_space_on_move_edit";
-
-        // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
-            failure,
-            cntryl_midge::RecoveryPolicy::Salvage,
-            true,
-        );
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, true);
 
         // Assert
         assert_dropped_family_stays_gone(reopened);
@@ -2766,11 +2766,7 @@ mod failure_injection {
         let failure = "midge::manifest::inject_no_space_on_move_edit";
 
         // Act
-        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(
-            failure,
-            cntryl_midge::RecoveryPolicy::Strict,
-            false,
-        );
+        let (_directory, reopened) = reopen_after_dropping_family_with_failed_move(failure, false);
 
         // Assert
         assert_dropped_family_stays_gone(reopened);
@@ -2837,7 +2833,7 @@ mod failure_injection {
         discard_local_cloud_data_cache(db_path);
         let reopened = Engine::open(options).expect("reopen with cold SST and WAL caches");
         assert_eq!(manifest_sst_file_names(&reopened), initial_remote);
-        assert!(sst_file_names(db_path).is_empty());
+        assert!(crate::cloud_sst_fixture::sst_object_names(&db_path.join("cache")).is_empty());
         reopened
             .compact_all()
             .expect("retry with a fresh generation");
@@ -3242,14 +3238,9 @@ mod failure_injection {
     }
 
     fn discard_local_cloud_data_cache(db_path: &Path) {
-        // The filesystem simulator keeps metadata authority local. Exercise loss
-        // of every data cache while preserving that simulator metadata contract.
-        for name in ["sst", "wal", "txn", "cloud_recovery"] {
-            let path = db_path.join(name);
-            if path.exists() {
-                std::fs::remove_dir_all(path).expect("discard local data cache");
-            }
-        }
+        // Every authoritative object is shared. Remove the entire private
+        // journal, local roots, staged tables and decoded block cache.
+        crate::cloud_wal_fixture::reset_dir(&db_path.join("cache"));
     }
 
     #[test]
@@ -3262,16 +3253,15 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        let open = |policy| {
+        let open = || {
             Engine::open(
                 OpenOptions::local(db_path)
                     .background_compaction(false)
-                    .recovery_policy(policy)
                     .build()
                     .expect("build options"),
             )
         };
-        let engine = open(RecoveryPolicy::Salvage).expect("open salvage engine");
+        let engine = open().expect("open engine");
         let cf = default_cf(&engine);
         write_cf_value(&engine, &cf, b"a", b"value-a");
         engine.flush_cf(&cf).expect("flush a");
@@ -3290,14 +3280,12 @@ mod failure_injection {
         let _ = engine.flush_cf(&cf);
         shutdown_engine(engine);
         let healed_by_runtime = journal_corrupt_copies(db_path);
-        if open(RecoveryPolicy::Strict).is_err() {
-            drop(open(RecoveryPolicy::Salvage).expect("salvage reopen"));
-        }
+        assert!(open().is_err(), "strict reopen must refuse corrupt journal");
 
         // Assert
         assert!(
             healed_by_runtime.is_empty(),
-            "runtime publication salvage-healed the journal: {healed_by_runtime:?}"
+            "runtime publication repaired the corrupt journal: {healed_by_runtime:?}"
         );
         for name in &flushed {
             assert!(
@@ -3758,7 +3746,7 @@ mod failure_injection {
 }
 
 mod backup_capture {
-    use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
     use cntryl_midge_core::common::time::calendar::parse_rfc3339;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -3791,7 +3779,11 @@ mod backup_capture {
         scenario.teardown();
 
         // Assert
-        assert!(result.is_err());
+        assert!(
+            matches!(&result, Err(MidgeError::Internal(reason))
+                if reason == "failpoint: backup interrupted during object copy"),
+            "{result:?}"
+        );
         assert!(!artifact.exists());
         assert!(std::fs::read_dir(directory.path())
             .expect("temporary directories")
@@ -3805,6 +3797,7 @@ mod backup_capture {
     #[test]
     fn should_not_publish_restore_target_given_interrupted_object_copy() {
         // Arrange
+        let scenario = fail::FailScenario::setup();
         let directory = tempfile::tempdir().expect("test directory");
         let source = directory.path().join("source");
         let artifact = directory.path().join("backup");
@@ -3818,7 +3811,6 @@ mod backup_capture {
         let options = OpenOptions::local(&target)
             .build()
             .expect("restore options");
-        let scenario = fail::FailScenario::setup();
         fail::cfg("midge::backup::after_restore_object_copy", "return")
             .expect("configure interrupted restore failpoint");
 
@@ -3828,7 +3820,11 @@ mod backup_capture {
         scenario.teardown();
 
         // Assert
-        assert!(result.is_err());
+        assert!(
+            matches!(&result, Err(MidgeError::Internal(reason))
+                if reason == "failpoint: restore interrupted during object copy"),
+            "{result:?}"
+        );
         assert!(!target.exists());
         assert!(std::fs::read_dir(directory.path())
             .expect("temporary directories")
@@ -3888,7 +3884,6 @@ mod backup_capture {
             backup_task.join().expect("backup task")
         });
         fail::remove("midge::backup::after_object_copy");
-        scenario.teardown();
         backup.expect("finish backup");
         drop(engine);
 
@@ -3896,6 +3891,7 @@ mod backup_capture {
             .build()
             .expect("restore options");
         Engine::restore_backup(&artifact, options).expect("restore captured cut");
+        scenario.teardown();
         let restored = Engine::open(OpenOptions::local(&target).build().expect("options"))
             .expect("open restored engine");
         let default = restored.get_column_family("default").expect("default CF");
@@ -3967,9 +3963,8 @@ mod chaos_real {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use bytes::Bytes;
-    use cntryl_midge::__internal::wal::{self, WalOpKind, WalRecord};
     use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge_durability::selection::{local, Root};
     use serde::{Deserialize, Serialize};
     use tempfile::TempDir;
 
@@ -4033,7 +4028,8 @@ mod chaos_real {
             "flush_after_sst_write_best_effort" => {
                 child_flush_after_sst_write_best_effort(&db_path);
             }
-            "manifest_crash_after_sync" => child_manifest_crash_after_sync(&db_path),
+            "manifest_crash_after_sync" => child_manifest_crash_after_sync(&db_path, false),
+            "buffered_tail" => child_manifest_crash_after_sync(&db_path, true),
             "concurrent_random_wal_append" => child_concurrent_random_wal_append(&db_path),
             other => panic!("unknown child scenario: {other}"),
         }
@@ -4048,7 +4044,7 @@ mod chaos_real {
         // Runs a child process that writes sync commits, calls flush on the default CF,
         // and aborts at the real failpoint after the SST file is written but before the flush returns.
         // FAILURE INJECTED:
-        // Real subprocess abort via midge::flush::after_sst_write_before_publish.
+        // Real subprocess abort via midge::flush_worker::before_publication.
         // EXPECTED INVARIANT:
         // Every sync-committed key remains readable after reopen.
         // WHY THIS IS HONEST:
@@ -4077,7 +4073,7 @@ mod chaos_real {
         // Runs a child process that writes best-effort commits, calls flush, and aborts at the real failpoint
         // after the SST is durable but before manifest publication completes.
         // FAILURE INJECTED:
-        // Real subprocess abort via midge::flush::after_sst_write_before_publish.
+        // Real subprocess abort via midge::flush_worker::before_publication.
         // EXPECTED INVARIANT:
         // Best-effort writes must not become restart-visible because flush did not return Ok.
         // WHY THIS IS HONEST:
@@ -4103,14 +4099,8 @@ mod chaos_real {
     #[test]
     fn should_preserve_complete_wal_records_when_partial_final_record_is_missing_one_byte() {
         // WHAT THIS TEST DOES:
-        // Runs a child process that writes sync commits and then aborts using a real manifest-persist failpoint.
-        // The parent appends a valid WAL record directly to the open WAL segment and truncates one byte from its tail.
-        // FAILURE INJECTED:
-        // Real subprocess abort via midge::manifest::after_temp_sync_before_rename plus direct WAL tail truncation.
-        // EXPECTED INVARIANT:
-        // Recovery preserves every complete record before the partial tail and never fabricates a value from the cut record.
-        // WHY THIS IS HONEST:
-        // The corruption is applied to the real on-disk WAL file between crash and reopen; recovery runs through the production WAL parser.
+        // The child appends a real transaction after the last selected group.
+        // A crash and a one-byte truncation must preserve only the selected prefix.
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -4135,14 +4125,7 @@ mod chaos_real {
     #[test]
     fn should_preserve_complete_wal_prefix_when_truncated_to_one_byte_past_last_complete_record() {
         // WHAT THIS TEST DOES:
-        // Runs a child process that writes sync commits and aborts using a real manifest-persist failpoint.
-        // The parent then appends a synthetic WAL record and truncates the open WAL segment so exactly one byte of that new record remains.
-        // FAILURE INJECTED:
-        // Real subprocess abort via midge::manifest::after_temp_sync_before_rename plus direct WAL truncation.
-        // EXPECTED INVARIANT:
-        // Recovery keeps the complete prefix and drops the one-byte tail fragment.
-        // WHY THIS IS HONEST:
-        // The file is mutated on disk and reopened through the real recovery implementation.
+        // Retain just one byte from the real appended transaction after the selected prefix.
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -4166,53 +4149,38 @@ mod chaos_real {
     }
 
     #[test]
-    fn should_recover_exact_sync_commits_or_report_manifest_corruption_when_snapshot_is_zeroed() {
-        // WHAT THIS TEST DOES:
-        // Runs a child process that writes sync commits, persists a manifest successfully once,
-        // then aborts during a second manifest persist using a real failpoint. The parent zeroes manifest.json before reopen.
-        // FAILURE INJECTED:
-        // Real subprocess abort via midge::manifest::after_temp_sync_before_rename plus direct manifest zeroing.
-        // EXPECTED INVARIANT:
-        // Reopen must recover every sync-committed key exactly, never a partial view.
-        // WHY THIS IS HONEST:
-        // The crash and the corruption both happen against real files and the reopen path is production recovery.
+    fn should_reject_a_zeroed_selected_manifest_and_recover_when_its_exact_bytes_are_restored() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
 
         // Act
-        let committed = act_manifest_crash_with_zeroed_manifest(db_path);
+        let (committed, path, original) = act_manifest_crash_with_zeroed_manifest(db_path);
+        let root = fs::read(db_path.join("ROOT")).unwrap();
+        let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"));
 
         // Assert
-        match Engine::open(OpenOptions::local(db_path).build().expect("build options")) {
-            Ok(engine) => assert_committed_records_visible(&engine, &committed),
-            Err(
-                cntryl_midge::MidgeError::RecoveryFailed(message)
-                | cntryl_midge::MidgeError::Corruption(message),
-            ) => {
-                assert!(
-                    message.contains("manifest"),
-                    "expected manifest corruption context, got: {message}"
-                );
-            }
-            Err(other) => panic!("unexpected failure class after snapshot corruption: {other:?}"),
-        }
+        assert!(matches!(
+            reopened,
+            Err(cntryl_midge::MidgeError::Corruption(_))
+        ));
+        assert_eq!(fs::read(db_path.join("ROOT")).unwrap(), root);
+        assert!(fs::read(&path).unwrap().is_empty());
+        fs::write(path, original).unwrap();
+        let engine = open_local_engine(db_path);
+        assert_committed_records_visible(&engine, &committed);
     }
 
     #[test]
-    fn should_recover_only_committed_or_single_inflight_write_when_random_wal_append_crash_interrupts_buffered_writes(
-    ) {
+    fn should_recover_exact_selected_prefix_when_random_crash_interrupts_buffered_writes() {
         // WHAT THIS TEST DOES:
         // Runs four child threads that each attempt one hundred buffered commits under a start barrier,
         // with a real failpoint aborting the process at a random WAL append count.
         // FAILURE INJECTED:
         // Real subprocess abort via midge::wal::after_append_batch_before_sync.
         // EXPECTED INVARIANT:
-        // Every successful commit is visible after recovery. At most one additional visible key may
-        // appear: the WAL-appended transaction interrupted before the child could record commit success.
-        // WHY THIS IS HONEST:
-        // The process dies after physical WAL append and before the client-visible ack. The child
-        // serializes commit attempts, so that boundary can expose at most one unacknowledged write.
+        // The child follows each buffered ACK with a barrier. Recovery must
+        // expose the exact selected prefix, excluding the interrupted append.
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -4227,7 +4195,6 @@ mod chaos_real {
         );
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
-        let mut unacknowledged_visible = 0usize;
 
         for thread_id in 0..4 {
             for index in 0..100 {
@@ -4245,25 +4212,12 @@ mod chaos_real {
                             "visible key {key} must match the exact value returned by a successful commit"
                         );
                     }
-                    (Some(value), None) => {
-                        unacknowledged_visible += 1;
-                        let expected = concurrent_value(thread_id, index);
-                        assert_eq!(
-                            value.as_ref(),
-                            expected.as_bytes(),
-                            "visible unacknowledged key {key} must match its deterministic WAL value"
-                        );
-                    }
+                    (Some(_), None) => panic!("unselected append became visible: {key}"),
                     (None, Some(_)) => panic!("committed key {key} was not recovered"),
                     (None, None) => {}
                 }
             }
         }
-
-        assert!(
-            unacknowledged_visible <= 1,
-            "serialized child writes can leave at most one WAL-appended transaction without a child commit record, found {unacknowledged_visible}"
-        );
     }
 
     #[test]
@@ -4284,7 +4238,7 @@ mod chaos_real {
         assert_eq!(first_committed.len(), target - 1);
         assert_eq!(second_committed.len(), target - 1);
         assert_eq!(first_visible, second_visible);
-        assert!((target - 1..=target).contains(&first_visible));
+        assert_eq!(first_visible, target - 1);
     }
 
     #[test]
@@ -4293,7 +4247,7 @@ mod chaos_real {
         // Runs one crashing child that writes sync commits and aborts in manifest persistence,
         // reopens and verifies recovery, then runs a second crashing child against the same directory and reopens again.
         // FAILURE INJECTED:
-        // Real subprocess aborts via midge::manifest::after_temp_sync_before_rename in both child runs.
+        // Abort before the staged ROOT replaces the prior selection in both runs.
         // EXPECTED INVARIANT:
         // Data that survived the first recovery is still present after the second crash/recovery cycle.
         // WHY THIS IS HONEST:
@@ -4314,10 +4268,13 @@ mod chaos_real {
         run_child_expect_abort("flush_after_sst_write", db_path, &[]);
         expire_crashed_process_lease(db_path);
 
-        let sst_dir = db_path.join("sst");
-        if sst_dir.exists() {
-            fs::remove_dir_all(&sst_dir).expect("remove unpublished sst dir");
-        }
+        let unpublished: Vec<_> = fs::read_dir(db_path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+            .collect();
+        assert_eq!(unpublished.len(), 1);
+        fs::remove_file(&unpublished[0]).expect("remove unpublished SST");
 
         read_committed_records(db_path)
     }
@@ -4330,14 +4287,15 @@ mod chaos_real {
 
     fn act_manifest_crash_with_partial_final_record(db_path: &Path) -> Vec<CommitRecord> {
         run_child_expect_abort(
-            "manifest_crash_after_sync",
+            "buffered_tail",
             db_path,
-            &[(ENV_TRIGGER_CF, "truncate-one-byte-trigger")],
+            &[(ENV_TRIGGER_CF, "synthetic_tail")],
         );
         expire_crashed_process_lease(db_path);
 
         let wal_path = open_wal_segment_path(db_path);
-        append_complete_wal_record(&wal_path, b"synthetic_tail", b"synthetic_value");
+        let selected = selected_root(db_path).active.unwrap();
+        assert!(fs::metadata(&wal_path).unwrap().len() > selected.end + 1);
         truncate_file_by(&wal_path, 1);
 
         read_committed_records(db_path)
@@ -4345,21 +4303,23 @@ mod chaos_real {
 
     fn act_manifest_crash_with_prefix_fragment(db_path: &Path) -> Vec<CommitRecord> {
         run_child_expect_abort(
-            "manifest_crash_after_sync",
+            "buffered_tail",
             db_path,
-            &[(ENV_TRIGGER_CF, "truncate-to-prefix-trigger")],
+            &[(ENV_TRIGGER_CF, "synthetic_prefix_tail")],
         );
         expire_crashed_process_lease(db_path);
 
         let wal_path = open_wal_segment_path(db_path);
-        let original_len = fs::metadata(&wal_path).expect("wal metadata").len();
-        append_complete_wal_record(&wal_path, b"synthetic_prefix_tail", b"synthetic_value");
+        let original_len = selected_root(db_path).active.unwrap().end;
+        assert!(fs::metadata(&wal_path).unwrap().len() > original_len + 1);
         truncate_file_to(&wal_path, original_len + 1);
 
         read_committed_records(db_path)
     }
 
-    fn act_manifest_crash_with_zeroed_manifest(db_path: &Path) -> Vec<CommitRecord> {
+    fn act_manifest_crash_with_zeroed_manifest(
+        db_path: &Path,
+    ) -> (Vec<CommitRecord>, PathBuf, Vec<u8>) {
         run_child_expect_abort(
             "manifest_crash_after_sync",
             db_path,
@@ -4372,9 +4332,10 @@ mod chaos_real {
             manifest_path.exists(),
             "manifest file should exist before corruption"
         );
+        let original = fs::read(&manifest_path).unwrap();
         zero_file(&manifest_path);
 
-        read_committed_records(db_path)
+        (read_committed_records(db_path), manifest_path, original)
     }
 
     fn act_concurrent_random_wal_append_crash(db_path: &Path) -> HashMap<Vec<u8>, Vec<u8>> {
@@ -4444,20 +4405,14 @@ mod chaos_real {
         committed
     }
 
-    /// Give a closed database the WAL of a new one. Without any WAL, strict
-    /// recovery refuses it.
-    fn empty_wal(db_path: &Path) {
-        let new = TempDir::new().expect("new database directory");
-        open_local_engine(new.path())
-            .shutdown(std::time::Duration::from_secs(5))
-            .expect("shutdown new database");
-        let wal = db_path.join("wal");
-        fs::remove_dir_all(&wal).expect("remove fixture WAL");
-        fs::create_dir(&wal).expect("create empty WAL directory");
-        for entry in fs::read_dir(new.path().join("wal")).expect("list new WAL") {
-            let entry = entry.expect("new WAL entry");
-            fs::copy(entry.path(), wal.join(entry.file_name())).expect("copy new WAL");
-        }
+    /// Prove that no replayable WAL row can mask a missing selected SST.
+    fn assert_flushed_cut(db_path: &Path) -> Root {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(db_path).unwrap();
+        let root =
+            local::salvage_wal(&fs, |_| panic!("unexpected WAL row after complete flush")).unwrap();
+        assert!(root.wal.is_none());
+        assert!(root.retired > 0 && root.anchor_sequence > 0);
+        root
     }
 
     #[test]
@@ -4471,13 +4426,7 @@ mod chaos_real {
         expire_crashed_process_lease(db_path);
         let committed = read_committed_records(db_path);
         assert_eq!(committed.len(), 16);
-        assert_ne!(
-            fs::read(db_path.join("manifest.journal")).unwrap(),
-            Vec::<u8>::new()
-        );
-        // Every tracked write was already flushed. Emptying the WAL in this
-        // private fixture prevents WAL replay from masking missing SST authority.
-        empty_wal(db_path);
+        assert_flushed_cut(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert
@@ -4511,10 +4460,7 @@ mod chaos_real {
                 .flush_cf(&cf)
                 .expect("acknowledged flush publication");
         }
-        assert_ne!(
-            fs::read(db_path.join("manifest.journal")).unwrap(),
-            Vec::<u8>::new()
-        );
+        assert_flushed_cut(db_path);
         crash::abort_at_trigger(
             "local_deferred_checkpoint",
             "manual::after_deferred_flush_ack",
@@ -4527,18 +4473,17 @@ mod chaos_real {
         let directory = TempDir::new().unwrap();
         let db_path = directory.path();
 
-        // Act: the second cheap flush ACK requires the frontier fallback.
+        // Act: fail a later ROOT replacement after two successful flushes.
         run_child_expect_abort("local_forced_checkpoint_failure", db_path, &[]);
         expire_crashed_process_lease(db_path);
         let committed = read_committed_records(db_path);
-        let journal = fs::read(db_path.join("manifest.journal")).unwrap();
-        empty_wal(db_path);
+        let selected = assert_flushed_cut(db_path);
         let engine = open_local_engine(db_path);
 
         // Assert: WAL replay cannot mask missing SST or frontier authority.
         assert_eq!(committed.len(), 2);
-        assert_ne!(journal, Vec::<u8>::new());
-        assert!(journal.len() < 20 * 1024);
+        assert!(selected.manifest.length > 0);
+        assert!(engine.get_column_family("failed-publication").is_none());
         assert_committed_records_visible(&engine, &committed);
         let layout = engine.metrics().get_storage_layout().unwrap();
         assert_eq!(
@@ -4579,18 +4524,9 @@ mod chaos_real {
                 WriteOptions::sync(),
                 &committed_log_path(db_path),
             );
-            if round == 1 {
-                fail::cfg("midge::manifest::inject_snapshot_write_failure", "return").unwrap();
-            }
             engine.flush_cf(&cf).expect("acknowledged cheap flush");
             if round == 0 {
-                assert_eq!(
-                    fs::read(db_path.join("manifest.journal")).unwrap(),
-                    Vec::<u8>::new()
-                );
-                let snapshot_bytes = fs::metadata(db_path.join("manifest.snapshot.json"))
-                    .unwrap()
-                    .len();
+                let snapshot_bytes = assert_flushed_cut(db_path).manifest.length;
                 let layout = engine.metrics().get_storage_layout().unwrap();
                 let sst_bytes = layout
                     .levels
@@ -4604,10 +4540,11 @@ mod chaos_real {
                 );
             }
         }
-        assert_ne!(
-            fs::read(db_path.join("manifest.journal")).unwrap(),
-            Vec::<u8>::new()
-        );
+        let acknowledged = assert_flushed_cut(db_path);
+        fail::cfg("midge::selection::before_root_replace", "return").unwrap();
+        let failure = engine.create_column_family("failed-publication");
+        assert!(failure.is_err(), "publication bypassed the failing barrier");
+        assert_eq!(assert_flushed_cut(db_path), acknowledged);
         crash::abort_at_trigger(
             "local_forced_checkpoint_failure",
             "manual::after_forced_flush_ack",
@@ -4616,7 +4553,7 @@ mod chaos_real {
 
     fn child_flush_after_sst_write(db_path: &Path) {
         crash::configure_abort_failpoint(
-            "midge::flush::after_sst_write_before_publish",
+            "midge::flush_worker::before_publication",
             "flush_after_sst_write",
         );
 
@@ -4644,7 +4581,7 @@ mod chaos_real {
 
     fn child_flush_after_sst_write_best_effort(db_path: &Path) {
         crash::configure_abort_failpoint(
-            "midge::flush::after_sst_write_before_publish",
+            "midge::flush_worker::before_publication",
             "flush_after_sst_write_best_effort",
         );
 
@@ -4670,7 +4607,7 @@ mod chaos_real {
             .expect("flush should reach failpoint");
     }
 
-    fn child_manifest_crash_after_sync(db_path: &Path) {
+    fn child_manifest_crash_after_sync(db_path: &Path, buffered_tail: bool) {
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
         let committed_path = committed_log_path(db_path);
@@ -4694,12 +4631,21 @@ mod chaos_real {
             );
         }
 
+        let trigger_cf = std::env::var(ENV_TRIGGER_CF).expect("trigger cf env");
+        if buffered_tail {
+            crash::configure_abort_failpoint(crash_trigger("buffered_tail"), "buffered_tail");
+            let mut tx = engine
+                .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
+                .unwrap();
+            tx.put(trigger_cf.into_bytes(), b"unselected".to_vec(), None)
+                .unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
+            panic!("buffered append did not reach its abort boundary");
+        }
         crash::configure_abort_failpoint(
-            "midge::manifest::after_temp_sync_before_rename",
+            crash_trigger("manifest_crash_after_sync"),
             "manifest_crash_after_sync",
         );
-
-        let trigger_cf = std::env::var(ENV_TRIGGER_CF).expect("trigger cf env");
         assert!(
             engine.get_column_family(&trigger_cf).is_none(),
             "trigger column family must be unique per child run"
@@ -4745,14 +4691,18 @@ mod chaos_real {
                     let _guard = commit_gate
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    put_and_track_commit(
-                        &engine,
-                        &default_cf,
-                        key.as_bytes(),
-                        value.as_bytes(),
-                        WriteOptions::buffered(),
-                        &committed_path,
-                    );
+                    let mut tx = engine
+                        .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
+                        .unwrap();
+                    tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
+                        .unwrap();
+                    tx.commit(WriteOptions::buffered()).unwrap();
+                    engine
+                        .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
+                        .unwrap()
+                        .commit(WriteOptions::sync())
+                        .expect("select the buffered append");
+                    append_commit_record(&committed_path, key.as_bytes(), value.as_bytes());
                 }
             });
         }
@@ -4836,8 +4786,8 @@ mod chaos_real {
                 .expect("begin read tx");
             let value = tx.get(&record.key).expect("get committed key");
             assert_eq!(
-                value,
-                Some(Bytes::from(record.value.clone())),
+                value.as_deref(),
+                Some(record.value.as_slice()),
                 "committed key {:?} must recover exactly",
                 String::from_utf8_lossy(&record.key)
             );
@@ -4890,10 +4840,12 @@ mod chaos_real {
             "local_deferred_checkpoint" => "manual::after_deferred_flush_ack",
             "local_forced_checkpoint_failure" => "manual::after_forced_flush_ack",
             "flush_after_sst_write" | "flush_after_sst_write_best_effort" => {
-                "midge::flush::after_sst_write_before_publish"
+                "midge::flush_worker::before_publication"
             }
-            "manifest_crash_after_sync" => "midge::manifest::after_temp_sync_before_rename",
-            "concurrent_random_wal_append" => "midge::wal::after_append_batch_before_sync",
+            "manifest_crash_after_sync" => "midge::selection::before_root_replace",
+            "concurrent_random_wal_append" | "buffered_tail" => {
+                "midge::wal::after_append_batch_before_sync"
+            }
             other => panic!("unknown crash trigger for scenario {other}"),
         }
     }
@@ -4914,23 +4866,13 @@ mod chaos_real {
         target
     }
 
-    fn append_complete_wal_record(wal_path: &Path, key: &[u8], value: &[u8]) {
-        let record = WalRecord::new(
-            WalOpKind::Put,
-            Bytes::copy_from_slice(key),
-            Some(Bytes::copy_from_slice(value)),
-            9_000_000,
-        );
-        let payload = wal::encoding::encode(&record).expect("encode wal record");
-        let mut frame = Vec::new();
-        wal::frame::append_frame(&mut frame, &payload).expect("frame WAL record");
-
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(wal_path)
-            .expect("open wal path for append");
-        file.write_all(&frame).expect("write complete WAL frame");
-        file.sync_all().expect("sync wal file");
+    fn selected_root(path: &Path) -> Root {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(path).unwrap();
+        local::salvage_wal(&fs, |event| {
+            assert!(matches!(event, local::WalEvidence::Record(_)));
+            Ok(())
+        })
+        .unwrap()
     }
 
     fn truncate_file_by(path: &Path, bytes: u64) {
@@ -4960,7 +4902,11 @@ mod chaos_real {
     }
 
     fn manifest_path(db_path: &Path) -> PathBuf {
-        db_path.join("manifest.snapshot.json")
+        db_path.join(
+            local::metadata_path(&selected_root(db_path).manifest)
+                .unwrap()
+                .0,
+        )
     }
 
     fn committed_log_path(db_path: &Path) -> PathBuf {
@@ -7763,7 +7709,8 @@ mod transaction_crash_boundaries {
 mod cloud_crash_recovery {
     use bytes::Bytes;
 
-    use crate::common::{crash, MidgeOptions, StorageMode};
+    use crate::common::{crash, selected_cloud_root, MidgeOptions, StorageMode};
+    use cntryl_midge::__internal::simulation::SimulatedClock;
     use cntryl_midge::{
         CloudWritePolicy, Engine, EngineHealth, RuntimeMetricsSnapshot, TransactionMode,
         WriteOptions,
@@ -7838,7 +7785,8 @@ mod cloud_crash_recovery {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        write_crashed_cloud_lease(db_path);
+        run_child_expect_abort("cloud_strict_after_ack", db_path);
+        let crashed_epoch = selected_cloud_root(db_path).epoch;
         std::fs::write(
             db_path.join(".midge_leader.lock"),
             "holder_id=crashed@host\nowner_token=lock-token\ncreated_at=2026-07-26T11:00:10Z\n",
@@ -7846,11 +7794,11 @@ mod cloud_crash_recovery {
         .expect("write acquisition lock");
 
         // Act
-        expire_crashed_process_lease(db_path);
+        crash::clear_crashed_process_acquisition_lock(db_path);
 
         // Assert
         assert!(!db_path.join(".midge_leader.lock").exists());
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         commit_value(
             &reopened,
             b"crash-timeout-key",
@@ -7858,11 +7806,11 @@ mod cloud_crash_recovery {
             WriteOptions::cloud_async(),
         );
         assert_value_visible(&reopened, b"crash-timeout-key", b"crash-timeout-value");
-        let lease_content = std::fs::read_to_string(db_path.join(CLOUD_LEASE))
-            .expect("read refreshed lease record");
-        assert!(
-            !lease_content.contains("crashed@host"),
-            "reopen should re-acquire the lease with a fresh holder instead of keeping the stale one: {lease_content}"
+        assert!(selected_cloud_root(db_path).epoch > crashed_epoch);
+        assert_value_visible(
+            &reopened,
+            b"cloud-strict-crash-key",
+            b"cloud-strict-crash-value",
         );
     }
 
@@ -7871,15 +7819,16 @@ mod cloud_crash_recovery {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
-        write_crashed_cloud_lease(db_path);
+        run_child_expect_abort("cloud_strict_after_ack", db_path);
+        let crashed_epoch = selected_cloud_root(db_path).epoch;
         std::fs::write(db_path.join(".midge_leader.lock"), []).expect("write incomplete lock");
 
         // Act
-        expire_crashed_process_lease(db_path);
+        crash::clear_crashed_process_acquisition_lock(db_path);
 
         // Assert
         assert!(!db_path.join(".midge_leader.lock").exists());
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         commit_value(
             &reopened,
             b"incomplete-lock-key",
@@ -7887,11 +7836,11 @@ mod cloud_crash_recovery {
             WriteOptions::cloud_async(),
         );
         assert_value_visible(&reopened, b"incomplete-lock-key", b"incomplete-lock-value");
-        let lease_content = std::fs::read_to_string(db_path.join(CLOUD_LEASE))
-            .expect("read refreshed lease record");
-        assert!(
-            !lease_content.contains("crashed@host"),
-            "reopen should re-acquire the lease with a fresh holder instead of keeping the stale one: {lease_content}"
+        assert!(selected_cloud_root(db_path).epoch > crashed_epoch);
+        assert_value_visible(
+            &reopened,
+            b"cloud-strict-crash-key",
+            b"cloud-strict-crash-value",
         );
     }
 
@@ -7902,12 +7851,11 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("cloud_strict_after_ack", db_path);
-        expire_crashed_process_lease(db_path);
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
+        discard_local_cloud_data_cache(db_path);
 
-        let reopened = open_cloud_engine(db_path, None);
         // Act
+        let reopened = reopen_cloud_engine(db_path, None);
+
         // Assert
         assert_value_visible(
             &reopened,
@@ -7923,7 +7871,7 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("cloud_async_active_after_ack", db_path);
-        expire_crashed_process_lease(db_path);
+        let acknowledged = acknowledged_sequence(db_path);
         let active_wal = crate::common::open_wal_segment(db_path);
         assert!(
             std::fs::metadata(&active_wal).is_ok_and(|metadata| metadata.len() > 0),
@@ -7931,10 +7879,9 @@ mod cloud_crash_recovery {
         );
 
         // Act
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         let metrics = wait_for_metrics(&reopened, Duration::from_secs(10), |metrics| {
-            metrics.current_sequence >= 1
-                && metrics.wal_cloud_durable_seq >= metrics.current_sequence
+            metrics.wal_cloud_durable_seq >= acknowledged
         });
 
         // Assert
@@ -7943,10 +7890,11 @@ mod cloud_crash_recovery {
             b"cloud-async-active-crash-key",
             b"cloud-async-active-crash-value",
         );
-        assert!(metrics.wal_cloud_durable_seq >= metrics.current_sequence);
+        assert_eq!(metrics.wal_cloud_durable_seq, acknowledged);
         let remote_wal_dir = db_path.join("cloud_store").join("wal");
         assert!(
-            contains_file_with_extension(&remote_wal_dir, "wal"),
+            !crate::cloud_wal_fixture::remote_wal_segments(&remote_wal_dir).is_empty()
+                && selected_cloud_root(db_path).wal.is_some(),
             "recovered active WAL must be sealed and uploaded"
         );
     }
@@ -7959,10 +7907,10 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("cloud_async_local_wal_after_ack", db_path);
-        expire_crashed_process_lease(db_path);
+        assert!(selected_cloud_root(db_path).wal.is_none());
 
         // Act
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
 
         // Assert
         assert_value_visible(
@@ -7980,13 +7928,13 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("cloud_async_after_rotation_coordinator_drift", db_path);
-        expire_crashed_process_lease(db_path);
+        let acknowledged = acknowledged_sequence(db_path);
+        assert!(selected_cloud_root(db_path).wal.is_none());
 
         // Act
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         let metrics = wait_for_metrics(&reopened, Duration::from_secs(30), |metrics| {
-            metrics.current_sequence >= 1
-                && metrics.wal_cloud_durable_seq >= metrics.current_sequence
+            metrics.wal_cloud_durable_seq >= acknowledged
         });
 
         // Assert
@@ -7998,9 +7946,8 @@ mod cloud_crash_recovery {
         assert_eq!(metrics.health, EngineHealth::Healthy);
     }
 
-    /// The ledger sealed the segment but the next writer never appeared, so
-    /// the sealed segment was never enqueued and the child fenced. Recovery
-    /// must find the sealed member, upload it, and reach the same frontier.
+    /// The cache selected a sealed segment and the next header together,
+    /// but its writer exited before the owner received its cut.
     #[cfg(feature = "failpoints")]
     #[test]
     fn should_recover_orphaned_sealed_cloud_wal_when_child_aborts_after_writer_loss() {
@@ -8009,13 +7956,13 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("cloud_async_after_rename_writer_loss", db_path);
-        expire_crashed_process_lease(db_path);
+        let acknowledged = acknowledged_sequence(db_path);
+        assert!(selected_cloud_root(db_path).wal.is_none());
 
         // Act
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         let metrics = wait_for_metrics(&reopened, Duration::from_secs(10), |metrics| {
-            metrics.current_sequence >= 1
-                && metrics.wal_cloud_durable_seq >= metrics.current_sequence
+            metrics.wal_cloud_durable_seq >= acknowledged
         });
 
         // Assert
@@ -8034,16 +7981,14 @@ mod cloud_crash_recovery {
         let db_path = temp_dir.path();
 
         run_child_expect_abort("buffered_eventual_flush_after_publish", db_path);
-        expire_crashed_process_lease(db_path);
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
+        discard_local_cloud_data_cache(db_path);
 
-        let reopened = open_cloud_engine(db_path, Some(buffered_cloud_policy()));
+        // Act
+        let reopened = reopen_cloud_engine(db_path, Some(buffered_cloud_policy()));
         let metrics = reopened
             .metrics()
             .get_runtime_metrics()
             .expect("runtime metrics");
-        // Act
         // Assert
         assert!(
             metrics.sst_count >= 1,
@@ -8076,177 +8021,56 @@ mod cloud_crash_recovery {
 
     #[cfg(feature = "failpoints")]
     #[test]
-    fn should_reclaim_orphan_after_sweep_process_abort() {
-        // Arrange: retire a real predecessor SST, then restore its exact remote
-        // bytes to model a delete obligation lost with the prior process.
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = open_cloud_engine(db_path, None);
-        let cf = default_cf(&engine);
-        commit_value(
-            &engine,
-            b"orphan-sweep-recovery-key",
-            b"selected-before-compaction",
-            WriteOptions::cloud_strict(),
-        );
-        engine.flush_cf(&cf).expect("flush predecessor SST");
-        let old_sst = remote_sst_paths(db_path)
-            .into_iter()
-            .next()
-            .expect("predecessor SST");
-        let old_sst_bytes = std::fs::read(&old_sst).expect("read predecessor SST");
-        let orphan_ssts = (0..9)
-            .map(|level| {
-                db_path
-                    .join("cloud_store/sst")
-                    .join(format!("000000_{level:02}_00000000000000000000.sst"))
-            })
+    fn should_keep_compacted_inputs_when_the_deleting_writer_crashes_before_unlink() {
+        // Arrange
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        run_child_expect_abort("cloud_orphan_sweep_before_delete", root);
+        let names = std::fs::read_to_string(root.join("cache/compacted-inputs")).unwrap();
+        let inputs = names
+            .lines()
+            .map(|name| root.join("cloud_store/sst").join(name))
+            .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
             .collect::<Vec<_>>();
-        commit_value(
-            &engine,
-            b"orphan-sweep-recovery-key",
-            b"selected-after-compaction",
-            WriteOptions::cloud_strict(),
-        );
-        engine.flush_cf(&cf).expect("flush successor SST");
-        engine.compact_all().expect("retire predecessor SST");
-        let layout = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("read selected layout");
-        let old_name = old_sst
-            .file_name()
-            .expect("SST file name")
-            .to_string_lossy();
-        assert!(layout
-            .levels
-            .iter()
-            .flat_map(|level| &level.files)
-            .all(|file| { file.name != old_name }));
-        engine
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown before restoring orphan");
-        for orphan_sst in &orphan_ssts {
-            std::fs::write(orphan_sst, &old_sst_bytes).expect("seed unselected SST object");
-        }
+        assert_eq!(inputs.len(), 9);
+        discard_local_cloud_data_cache(root);
 
-        // Act: the child crashes at the sweeper's identity-conditional delete
-        // boundary. A new owner must rediscover and complete the same work.
-        run_child_expect_abort("cloud_orphan_sweep_before_delete", db_path);
-        assert!(orphan_ssts.iter().all(|orphan_sst| orphan_sst.exists()));
-        expire_crashed_process_lease(db_path);
-        let reopened = open_cloud_engine(db_path, None);
-        assert_value_visible(
-            &reopened,
-            b"orphan-sweep-recovery-key",
-            b"selected-after-compaction",
-        );
-        let layout = reopened
-            .metrics()
-            .get_storage_layout()
-            .expect("read recovered selected layout");
-        assert!(layout
-            .levels
+        // Act
+        let reopened = reopen_cloud_engine(root, None);
+        assert_value_visible(&reopened, b"compacted-key", &[8]);
+        let selected = reopened.metrics().get_storage_layout().unwrap();
+        let retired = inputs
             .iter()
-            .flat_map(|level| &level.files)
-            .all(|file| {
-                file.name != old_name && file.name != "000000_01_00000000000000000000.sst"
-            }));
-        // Assert: bounded cleanup completes after a fresh owner recovers.
-        wait_for_orphan_sweep_recovery(&reopened, &orphan_ssts);
-    }
+            .filter(|(path, _)| {
+                !selected
+                    .levels
+                    .iter()
+                    .flat_map(|level| &level.files)
+                    .any(|file| {
+                        Some(file.name.as_str()) == path.file_name().and_then(|name| name.to_str())
+                    })
+            })
+            .count();
+        reopened.create_column_family("after-recovery").unwrap();
 
-    fn wait_for_orphan_sweep_recovery(engine: &Engine, orphan_ssts: &[PathBuf]) {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut previous = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("read initial restarted sweep metrics");
-        loop {
-            thread::sleep(Duration::from_millis(25));
-            let current = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("read restarted sweep metrics");
-            assert!(
-                current.cloud_orphan_list_attempts - previous.cloud_orphan_list_attempts <= 2,
-                "one sweep turn may list SST and WAL inventories once each"
-            );
-            assert!(
-                current.cloud_orphan_probes - previous.cloud_orphan_probes <= 8,
-                "one sweep turn must stay within its shared probe budget"
-            );
-            assert!(
-                current.cloud_orphan_delete_attempts - previous.cloud_orphan_delete_attempts <= 8,
-                "one sweep turn must stay within its shared delete budget"
-            );
-            if orphan_ssts.iter().all(|orphan_sst| !orphan_sst.exists()) {
-                // The sweep worker can delete more objects between the earlier
-                // metrics snapshot and this filesystem observation. Read the
-                // counters after observing completion before checking totals.
-                let completed = engine
-                    .metrics()
-                    .get_runtime_metrics()
-                    .expect("read completed restarted sweep metrics");
-                assert!(completed.cloud_orphan_list_attempts > 0);
-                assert_eq!(completed.cloud_orphan_probes, orphan_ssts.len() as u64);
-                assert_eq!(
-                    completed.cloud_orphan_delete_attempts,
-                    orphan_ssts.len() as u64,
-                    "every rediscovered identity must be deleted exactly once"
-                );
-                // One task can inventory SST and retired WAL separately.
-                assert!(completed.cloud_orphan_list_attempts <= 2);
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "restarted sweeper did not reclaim all orphan identities; metrics={current:?}"
-            );
-            previous = current;
+        // Assert: a successor cannot see the dead writer's backup pins.
+        // Its own publication cannot authorize deleting inherited inputs.
+        assert!(retired > 0);
+        for (path, bytes) in inputs {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
     }
 
     #[cfg(feature = "failpoints")]
     #[test]
-    fn should_reclaim_metadata_after_retention_process_abort() {
-        // Arrange: publish more versions than the chain limit and capture an
-        // old version that the next collector pass can safely reclaim.
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = open_cloud_engine(db_path, None);
-        let values = create_checkpointed_metadata_history(&mut engine, db_path);
-        let versions = remote_manifest_paths(db_path);
-        let old_version = versions.first().expect("old metadata version").clone();
-        engine
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown before metadata retention crash");
-
-        // Act: abort the child after it validates the selected pointer and
-        // object identity, immediately before deleting the old version.
-        run_child_expect_abort("cloud_metadata_retention_before_delete", db_path);
-        assert!(
-            old_version.exists(),
-            "the injected pre-delete crash retains the old metadata version"
-        );
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        expire_crashed_process_lease(db_path);
-
-        // Assert: cold recovery uses the selected checkpoint; the successor
-        // then rediscovers and reclaims the interrupted metadata obligation.
-        let reopened = open_cloud_engine(db_path, None);
-        for (key, value) in &values {
-            assert_value_visible(&reopened, key, value);
-        }
-        wait_for_remote_file_removal(&reopened, &old_version);
-        assert!(
-            !old_version.exists(),
-            "the successor collector resumes old-version reclamation"
-        );
-        for (key, value) in &values {
-            assert_value_visible(&reopened, key, value);
-        }
+    fn should_preserve_retired_metadata_when_its_owner_crashes_before_delete() {
+        // Arrange
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        // Act
+        run_child_expect_abort("cloud_metadata_retention_before_delete", path);
+        // Assert
+        assert_metadata_crash_recovery(path);
     }
 
     #[cfg(feature = "failpoints")]
@@ -8273,13 +8097,16 @@ mod cloud_crash_recovery {
             .expect("the in-flight publication uploaded an immutable version")
             .clone();
         assert!(unpublished.exists());
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        expire_crashed_process_lease(db_path);
+        discard_local_cloud_data_cache(db_path);
 
         // Assert: recovery reads the last committed checkpoint, replays the
         // strict child write, and never selects the uploaded object by LIST.
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
+        assert_value_visible(
+            &reopened,
+            b"metadata-publication-crash-key",
+            b"durable-before-flush-publication",
+        );
         for (key, value) in &values {
             assert_value_visible(&reopened, key, value);
         }
@@ -8293,9 +8120,8 @@ mod cloud_crash_recovery {
     #[test]
     fn should_recover_consistent_manifest_when_flush_and_compaction_edits_are_pending_at_process_abort(
     ) {
-        // Arrange: create several selected cloud SSTs so the child can pause a
-        // real compaction publisher while a later flush reaches its own
-        // metadata publication boundary.
+        // Arrange: keep the compaction publisher busy while a later logged
+        // family flush queues behind the same publication gate.
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         let mut engine = open_cloud_engine(db_path, None);
@@ -8336,47 +8162,39 @@ mod cloud_crash_recovery {
         engine
             .shutdown(Duration::from_secs(30))
             .expect("shutdown before pending publication crash");
+        let before = selected_cloud_root(db_path);
+        let history = remote_manifest_paths(db_path);
+        let inventory = remote_sst_paths(db_path);
 
-        // Act: the child aborts after the compaction output is durable and the
-        // flush candidate chain is uploaded, but before that chain wins pointer
-        // CAS. The two failpoints independently prove both pending edits.
+        // Act: crash with the compaction metadata staged and a strict write
+        // frozen for the next flush. Neither catalog edit has won the CAS.
         run_child_expect_abort(
             "cloud_flush_and_compaction_pending_before_pointer_cas",
             db_path,
         );
-        let output_names_path = db_path.join("pending-compaction-output-names");
-        let compaction_outputs = std::fs::read_to_string(&output_names_path)
-            .expect("child records durable compaction outputs")
-            .lines()
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(
-            !compaction_outputs.is_empty(),
-            "crash boundary must follow durable compaction output publication"
-        );
+        let interrupted = selected_cloud_root(db_path);
+        assert_eq!(interrupted.manifest, before.manifest);
+        assert_eq!(interrupted.intents, before.intents);
+        assert!(interrupted.wal.is_some());
+        assert!(remote_manifest_paths(db_path)
+            .iter()
+            .any(|path| !history.contains(path)));
         let uploaded_candidates = remote_sst_paths(db_path)
             .into_iter()
+            .filter(|path| !inventory.contains(path))
             .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
             .filter(|name| !selected_before.contains(name))
             .collect::<std::collections::BTreeSet<_>>();
         assert!(
-            compaction_outputs.is_subset(&uploaded_candidates),
-            "the recorded compaction outputs must be durable remote SSTs"
-        );
-        assert!(
-            uploaded_candidates
-                .difference(&compaction_outputs)
-                .next()
-                .is_some(),
-            "the pending flush must also have uploaded its SST"
+            !uploaded_candidates.is_empty(),
+            "compaction must upload a new SST"
         );
 
         discard_local_cloud_data_cache(db_path);
-        expire_crashed_process_lease(db_path);
 
         // Assert: the committed metadata lineage remains coherent, the strict
         // flush write recovers, and no uncommitted compaction output is selected.
-        let reopened = open_cloud_engine(db_path, None);
+        let reopened = reopen_cloud_engine(db_path, None);
         for (key, value) in &values {
             assert_value_visible(&reopened, key, value);
         }
@@ -8406,55 +8224,41 @@ mod cloud_crash_recovery {
     #[cfg(feature = "failpoints")]
     #[test]
     fn should_retain_metadata_after_uncertain_authority_read_process_abort() {
-        // Arrange: publish enough versions for the child collector to have an
-        // otherwise reclaimable candidate.
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let mut engine = open_cloud_engine(db_path, None);
-        let values = create_checkpointed_metadata_history(&mut engine, db_path);
-        let old_version = remote_manifest_paths(db_path)
-            .first()
-            .expect("old metadata version")
-            .clone();
-        let old_version_bytes = std::fs::read(&old_version).expect("read old metadata version");
-        let old_version_key = old_version
-            .strip_prefix(db_path)
-            .expect("old metadata version is in cloud store");
-        std::fs::write(
-            db_path.join("metadata-retention-candidate-key"),
-            old_version_key.to_string_lossy().as_bytes(),
-        )
-        .expect("save old metadata object key");
-        std::fs::write(
-            db_path.join("metadata-retention-candidate-bytes"),
-            old_version_bytes,
-        )
-        .expect("save old metadata object bytes");
-        engine
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown before authority-read crash");
+        // Arrange
+        let directory = TempDir::new().unwrap();
+        let path = directory.path();
+        // Act
+        run_child_expect_abort("cloud_metadata_retention_authority_read_failed", path);
+        // Assert
+        assert_metadata_crash_recovery(path);
+    }
 
-        // Act: collection sees an injected indeterminate authority read and
-        // crashes at the error boundary before any version can be deleted.
-        run_child_expect_abort("cloud_metadata_retention_authority_read_failed", db_path);
-        assert!(
-            old_version.exists(),
-            "uncertain authority cannot authorize metadata deletion"
-        );
-        reset_dir(&db_path.join("wal"));
-        reset_dir(&db_path.join("sst"));
-        expire_crashed_process_lease(db_path);
+    fn assert_metadata_crash_recovery(path: &Path) {
+        let old = std::fs::read_to_string(path.join("cache/retired-manifest")).unwrap();
+        let inherited = path.join("cloud_store").join(old);
+        let saved = std::fs::read(&inherited).unwrap();
+        let selected = selected_cloud_root(path);
+        assert_ne!(inherited, manifest_object(path, &selected));
+        discard_local_cloud_data_cache(path);
+        let reopened = reopen_cloud_engine(path, None);
+        assert!(reopened.get_column_family("before").is_some());
+        assert!(reopened.get_column_family("after").is_some());
+        assert_value_visible(&reopened, b"metadata-key", b"acknowledged");
 
-        // Assert: the restored selected chain opens, and a successor resumes
-        // interrupted metadata retention without losing any value.
-        let reopened = open_cloud_engine(db_path, None);
-        for (key, value) in &values {
-            assert_value_visible(&reopened, key, value);
-        }
-        wait_for_remote_file_removal(&reopened, &old_version);
-        for (key, value) in &values {
-            assert_value_visible(&reopened, key, value);
-        }
+        // Old pins may outlive their writer. Only generations published
+        // and then superseded by this same successor are eligible.
+        reopened.create_column_family("successor").unwrap();
+        let own = manifest_object(path, &selected_cloud_root(path));
+        assert!(own.is_file());
+        reopened.create_column_family("successor-next").unwrap();
+        wait_for_remote_file_removal(&reopened, &own);
+        assert_eq!(std::fs::read(&inherited).unwrap(), saved);
+        assert_value_visible(&reopened, b"metadata-key", b"acknowledged");
+    }
+
+    fn manifest_object(path: &Path, root: &cntryl_midge_durability::selection::Root) -> PathBuf {
+        let key = cntryl_midge_durability::selection::local::metadata_path(&root.manifest).unwrap();
+        path.join("cloud_store").join(key.0)
     }
 
     fn child_cloud_strict_after_ack(db_path: &Path) {
@@ -8471,12 +8275,13 @@ mod cloud_crash_recovery {
 
     fn child_cloud_async_active_after_ack(db_path: &Path) {
         let engine = open_cloud_engine(db_path, Some(unsealed_cloud_policy()));
-        commit_value(
+        let through = commit_value(
             &engine,
             b"cloud-async-active-crash-key",
             b"cloud-async-active-crash-value",
             WriteOptions::cloud_async(),
         );
+        record_acknowledged_sequence(db_path, through);
 
         abort_after_marking_ready(db_path, "cloud_async_active_after_ack");
     }
@@ -8484,11 +8289,28 @@ mod cloud_crash_recovery {
     #[cfg(feature = "failpoints")]
     fn child_cloud_orphan_sweep_before_delete(db_path: &Path) {
         crash::configure_abort_failpoint(
-            "midge::cloud::before_orphan_sweep_delete",
+            "midge::cloud::before_retired_table_delete",
             "cloud_orphan_sweep_before_delete",
         );
         let engine = open_cloud_engine(db_path, None);
-        wait_for_orphan_sweep_crash(&engine);
+        let cf = default_cf(&engine);
+        for index in 0..9 {
+            commit_value(
+                &engine,
+                b"compacted-key",
+                &[index],
+                WriteOptions::cloud_strict(),
+            );
+            engine.flush_cf(&cf).unwrap();
+        }
+        let names = remote_sst_paths(db_path)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(db_path.join("cache/compacted-inputs"), names).unwrap();
+        engine.compact_all().unwrap();
+        wait_for_configured_crash(&engine, "compacted input generation delete");
     }
 
     #[cfg(feature = "failpoints")]
@@ -8497,8 +8319,7 @@ mod cloud_crash_recovery {
             "midge::cloud::before_metadata_retention_delete",
             "cloud_metadata_retention_before_delete",
         );
-        let engine = open_cloud_engine(db_path, None);
-        wait_for_configured_crash(&engine, "metadata retention delete");
+        publish_retirement_candidate(db_path);
     }
 
     #[cfg(feature = "failpoints")]
@@ -8522,58 +8343,25 @@ mod cloud_crash_recovery {
 
     #[cfg(feature = "failpoints")]
     fn child_cloud_flush_and_compaction_pending_before_pointer_cas(db_path: &Path) {
-        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        use std::sync::mpsc;
 
         let engine = open_cloud_engine(db_path, None);
-        let selected_before = engine
-            .metrics()
-            .get_storage_layout()
-            .expect("child seed storage layout")
-            .levels
-            .into_iter()
-            .flat_map(|level| level.files.into_iter().map(|file| file.name))
-            .collect::<std::collections::BTreeSet<_>>();
         let cf = default_cf(&engine);
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let callback_gate = Arc::clone(&gate);
-        let output_names_path = db_path.join("pending-compaction-output-names");
-        let callback_db_path = db_path.to_path_buf();
+        let (release, wait) = crossbeam::channel::bounded(1);
         let fail_scenario = fail::FailScenario::setup();
-        fail::cfg_callback(
-            "slice7::after_compaction_output_durable_before_manifest_publish",
-            move || {
-                let output_names = remote_sst_paths(&callback_db_path)
-                    .into_iter()
-                    .filter_map(|path| {
-                        let name = path.file_name()?.to_str()?.to_owned();
-                        (!selected_before.contains(&name)).then_some(name)
-                    })
-                    .collect::<std::collections::BTreeSet<_>>();
-                let output_names = output_names.into_iter().collect::<Vec<_>>().join("\n");
-                std::fs::write(&output_names_path, output_names)
-                    .expect("record durable compaction output names");
-                entered_tx
-                    .send(())
-                    .expect("signal durable compaction output");
-                let (released, changed) = &*callback_gate;
-                let mut released = released
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !*released {
-                    let (next, waited) = changed
-                        .wait_timeout(released, Duration::from_secs(90))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    released = next;
-                    assert!(!waited.timed_out(), "flush did not reach crash boundary");
-                }
-            },
-        )
+        fail::cfg_callback("midge::compaction::output::0", move || {
+            entered_tx
+                .send(())
+                .expect("signal durable compaction output");
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("strict flush queued");
+        })
         .expect("configure compaction output pause");
         std::mem::forget(fail_scenario);
 
-        // The compaction callback remains blocked while this real flush
-        // reaches the metadata chain upload boundary and aborts the process.
+        // The selected gate serializes these publications. Confirm the newer
+        // flush is frozen before letting the first upload reach control CAS.
         std::thread::scope(|scope| {
             let _compaction = scope.spawn(|| engine.compact_all());
             entered_rx
@@ -8594,11 +8382,14 @@ mod cloud_crash_recovery {
                     );
                 },
             )
-            .expect("configure flush metadata publication crash");
-            engine
-                .flush_cf(&cf)
-                .expect("flush should reach metadata publication crash boundary");
-            wait_for_configured_crash(&engine, "flush metadata chain upload before pointer CAS");
+            .expect("configure compaction metadata publication crash");
+            let _flush = scope.spawn(|| engine.flush_cf(&cf));
+            wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
+                metrics.immutable_memtables > 0
+                    && metrics.wal_cloud_durable_seq >= metrics.current_sequence
+            });
+            release.send(()).unwrap();
+            wait_for_configured_crash(&engine, "compaction metadata staged before control CAS");
         });
     }
 
@@ -8608,27 +8399,42 @@ mod cloud_crash_recovery {
             "midge::cloud::metadata_retention_authority_read_failed",
             "cloud_metadata_retention_authority_read_failed",
         );
-        let engine = open_cloud_engine(db_path, None);
-        let candidate_key =
-            std::fs::read_to_string(db_path.join("metadata-retention-candidate-key"))
-                .expect("read saved metadata object key");
-        let candidate_bytes = std::fs::read(db_path.join("metadata-retention-candidate-bytes"))
-            .expect("read saved metadata object bytes");
-        std::fs::write(db_path.join(candidate_key), candidate_bytes)
-            .expect("restore an eligible old metadata candidate after startup");
         fail::cfg(
             "midge::cloud::inject_metadata_retention_authority_read_failure",
             "return",
         )
-        .expect("inject an uncertain selected-authority read");
-        wait_for_configured_crash(&engine, "metadata retention authority read failure");
+        .unwrap();
+        publish_retirement_candidate(db_path);
+    }
+
+    fn publish_retirement_candidate(path: &Path) -> ! {
+        let engine = open_cloud_engine(path, None);
+        commit_value(
+            &engine,
+            b"metadata-key",
+            b"acknowledged",
+            WriteOptions::cloud_strict(),
+        );
+        engine.create_column_family("before").unwrap();
+        let manifest = manifest_object(path, &selected_cloud_root(path));
+        std::fs::write(
+            path.join("cache/retired-manifest"),
+            manifest.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        engine.create_column_family("after").unwrap();
+        wait_for_configured_crash(&engine, "metadata retirement");
     }
 
     #[cfg(feature = "failpoints")]
     fn child_cloud_async_local_wal_after_ack(db_path: &Path) {
         let _scenario = fail::FailScenario::setup();
-        fail::cfg("midge::cloud::inject_fail_wal_upload", "return")
-            .expect("configure WAL upload failure");
+        let (entered, uploading) = std::sync::mpsc::channel();
+        fail::cfg_callback("midge::cloud::before_wal_upload", move || {
+            entered.send(()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        })
+        .expect("hold the sealed WAL before the provider receives it");
         let engine = open_cloud_engine(db_path, None);
         commit_value(
             &engine,
@@ -8636,6 +8442,9 @@ mod cloud_crash_recovery {
             b"cloud-async-local-crash-value",
             WriteOptions::cloud_async(),
         );
+        uploading
+            .recv_timeout(Duration::from_secs(10))
+            .expect("WAL upload started");
         wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.current_sequence >= 1
                 && metrics.wal_cloud_durable_seq < metrics.current_sequence
@@ -8647,18 +8456,20 @@ mod cloud_crash_recovery {
     #[cfg(feature = "failpoints")]
     fn child_cloud_async_after_rotation_coordinator_drift(db_path: &Path) {
         let _scenario = fail::FailScenario::setup();
+        fail::cfg("midge::cloud::before_wal_upload", "pause").unwrap();
         fail::cfg(
             "midge::cloud::inject_coordinator_drift_after_wal_rotation",
             "return",
         )
         .expect("configure post-rotation coordinator drift");
         let engine = open_cloud_engine(db_path, None);
-        commit_value(
+        let through = commit_value(
             &engine,
             b"cloud-async-drift-crash-key",
             b"cloud-async-drift-crash-value",
             WriteOptions::cloud_async(),
         );
+        record_acknowledged_sequence(db_path, through);
         let fenced = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.wal_current_segment_id >= 2 && metrics.health == EngineHealth::Degraded
         });
@@ -8675,34 +8486,28 @@ mod cloud_crash_recovery {
     #[cfg(feature = "failpoints")]
     fn child_cloud_async_after_rename_writer_loss(db_path: &Path) {
         let _scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::wal::inject_fail_after_ledger_rotate_before_writer_create",
-            "return",
-        )
-        .expect("configure next writer loss after the ledger rotation");
+        fail::cfg("midge::wal::lose_writer_after_private_rotation", "return")
+            .expect("lose the cache writer before the owner receives the sealed cut");
         let engine = open_cloud_engine(db_path, None);
-        commit_value(
+        let through = commit_value(
             &engine,
             b"cloud-async-writer-loss-key",
             b"cloud-async-writer-loss-value",
             WriteOptions::cloud_async(),
         );
-        let fenced = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
+        record_acknowledged_sequence(db_path, through);
+        wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.health == EngineHealth::Degraded
         });
-        // The ledger, the open segment's only authority (#851), recorded the
-        // rotation; only the writer for segment 2 is missing.
-        assert_eq!(
-            fenced.wal_current_segment_id, 2,
-            "the ledger recorded the rotation before the writer was lost"
-        );
-        assert!(
-            db_path
-                .join("wal")
-                .join(cntryl_midge::__internal::wal::segment_file_name(1))
-                .exists(),
-            "the sealed segment must survive on disk for restart recovery"
-        );
+        let fs = cntryl_midge_core::io::RealFs::open_existing(&db_path.join("cache")).unwrap();
+        let selected = cntryl_midge_durability::selection::local::read(
+            &fs,
+            selected_cloud_root(db_path).database,
+        )
+        .unwrap();
+        assert_eq!(selected.active.unwrap().segment, 2);
+        assert!(selected.wal.is_some());
+        assert!(crate::common::first_wal_segment(&db_path.join("cache")).is_file());
         assert_value_visible(
             &engine,
             b"cloud-async-writer-loss-key",
@@ -8717,7 +8522,7 @@ mod cloud_crash_recovery {
             .expect("stage rejected value");
         assert!(matches!(
             rejected.commit(WriteOptions::cloud_async()),
-            Err(cntryl_midge::MidgeError::RecoveryFailed(_))
+            Err(cntryl_midge::MidgeError::RecoveryFailed(_) | cntryl_midge::MidgeError::Fenced(_))
         ));
 
         abort_after_marking_ready(db_path, "cloud_async_after_rename_writer_loss");
@@ -8799,8 +8604,8 @@ mod cloud_crash_recovery {
         }
     }
 
-    fn open_cloud_engine(db_path: &Path, policy: Option<CloudWritePolicy>) -> Engine {
-        let opts = MidgeOptions {
+    fn cloud_options(db_path: &Path, policy: Option<CloudWritePolicy>) -> MidgeOptions {
+        MidgeOptions {
             storage_mode: StorageMode::CloudBacked {
                 local_cache_path: db_path.to_path_buf(),
             },
@@ -8810,9 +8615,24 @@ mod cloud_crash_recovery {
             cloud_write_policy: policy,
             simulated_cloud_local_storage_budget_bytes: None,
             shutdown_cloud_drain_timeout: None,
-        };
+        }
+    }
 
+    fn open_cloud_engine(db_path: &Path, policy: Option<CloudWritePolicy>) -> Engine {
+        let opts = cloud_options(db_path, policy);
         Engine::open(opts.to_open_options()).expect("open cloud engine")
+    }
+
+    fn reopen_cloud_engine(db_path: &Path, policy: Option<CloudWritePolicy>) -> Engine {
+        // Age the actual control lease without editing the authenticated object.
+        let clock = SimulatedClock::new();
+        clock.advance(Duration::from_mins(5));
+        let options = cloud_options(db_path, policy)
+            .open_builder()
+            .lease_clock_for_testing(std::sync::Arc::new(clock))
+            .build()
+            .expect("recovery options");
+        Engine::open(options).expect("reacquire expired lease and reopen cloud engine")
     }
 
     fn default_cf(engine: &Engine) -> cntryl_midge::ColumnFamilyHandle {
@@ -8821,14 +8641,29 @@ mod cloud_crash_recovery {
             .expect("default column family")
     }
 
-    fn commit_value(engine: &Engine, key: &[u8], value: &[u8], opts: WriteOptions) {
+    // A fresh owner skips the previous epoch's unused sequence reservation.
+    // Only the child's actual commit is required at the remote frontier.
+    fn record_acknowledged_sequence(path: &Path, sequence: u64) {
+        std::fs::write(path.join("cache/acknowledged"), sequence.to_le_bytes()).unwrap();
+    }
+
+    fn acknowledged_sequence(path: &Path) -> u64 {
+        let path = path.join("cache/acknowledged");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let sequence = u64::from_le_bytes(bytes.try_into().unwrap());
+        assert!(sequence > 0);
+        sequence
+    }
+
+    fn commit_value(engine: &Engine, key: &[u8], value: &[u8], opts: WriteOptions) -> u64 {
         let cf = default_cf(engine);
         let mut tx = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin write tx");
         tx.put(key.to_vec(), value.to_vec(), None)
             .expect("put value");
-        tx.commit(opts).expect("commit value");
+        tx.commit_with_sequence(opts).expect("commit value")
     }
 
     fn assert_value_visible(engine: &Engine, key: &[u8], expected: &[u8]) {
@@ -8906,7 +8741,7 @@ mod cloud_crash_recovery {
             "buffered_eventual_flush_after_publish" => {
                 "manual::buffered_eventual_flush_after_publish"
             }
-            "cloud_orphan_sweep_before_delete" => "midge::cloud::before_orphan_sweep_delete",
+            "cloud_orphan_sweep_before_delete" => "midge::cloud::before_retired_table_delete",
             "cloud_metadata_retention_before_delete" => {
                 "midge::cloud::before_metadata_retention_delete"
             }
@@ -8928,6 +8763,9 @@ mod cloud_crash_recovery {
         let cf = default_cf(engine);
         let values = (0..20)
             .map(|index| {
+                if index == 10 {
+                    engine.compact_all().expect("compact checkpoint history");
+                }
                 let key = format!("metadata-retention-key-{index:02}").into_bytes();
                 let value = format!("metadata-retention-value-{index:02}").into_bytes();
                 commit_value(engine, &key, &value, WriteOptions::cloud_strict());
@@ -8935,22 +8773,24 @@ mod cloud_crash_recovery {
                 (key, value)
             })
             .collect::<Vec<_>>();
-        let versions = remote_manifest_paths(db_path);
-        assert!(
-            versions.len() > 16,
-            "expected checkpointed metadata history, found {} versions",
-            versions.len()
-        );
+        // Superseded versions can already have retired on an idle turn.
+        let selected = selected_cloud_root(db_path);
+        assert!(selected.generation > 16);
+        assert!(manifest_object(db_path, &selected).is_file());
         values
     }
 
     fn remote_manifest_paths(db_path: &Path) -> Vec<PathBuf> {
-        let directory = db_path.join("cloud_store/manifest");
+        let directory = db_path.join("cloud_store");
         let mut paths = std::fs::read_dir(directory)
             .expect("list cloud manifest versions")
-            .flat_map(|ordinal| {
-                std::fs::read_dir(ordinal.expect("read manifest ordinal").path())
-                    .expect("list manifest ordinal contents")
+            .filter(|entry| {
+                entry.as_ref().is_ok_and(|object| {
+                    object
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("MANIFEST-")
+                })
             })
             .map(|entry| entry.expect("read manifest object").path())
             .collect::<Vec<_>>();
@@ -8959,7 +8799,7 @@ mod cloud_crash_recovery {
     }
 
     fn wait_for_remote_file_removal(engine: &Engine, path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while path.exists() {
             let metrics = engine
                 .metrics()
@@ -8976,7 +8816,7 @@ mod cloud_crash_recovery {
 
     #[cfg(feature = "failpoints")]
     fn wait_for_configured_crash(engine: &Engine, boundary: &str) -> ! {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let _ = engine
                 .metrics()
@@ -8985,26 +8825,6 @@ mod cloud_crash_recovery {
             assert!(
                 Instant::now() < deadline,
                 "metadata retention crash boundary was not reached: {boundary}"
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    #[cfg(feature = "failpoints")]
-    fn wait_for_orphan_sweep_crash(engine: &Engine) -> ! {
-        let deadline = Instant::now() + Duration::from_secs(90);
-        loop {
-            let metrics = engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("read orphan sweep metrics");
-            assert!(
-                Instant::now() < deadline,
-                "SST orphan delete failpoint did not fire: lists={}, probes={}, deletes={}, retained={}",
-                metrics.cloud_orphan_list_attempts,
-                metrics.cloud_orphan_probes,
-                metrics.cloud_orphan_delete_attempts,
-                metrics.cloud_orphan_retained
             );
             thread::sleep(Duration::from_millis(25));
         }
@@ -9025,87 +8845,10 @@ mod cloud_crash_recovery {
     }
 
     fn discard_local_cloud_data_cache(db_path: &Path) {
-        for name in ["sst", "wal", "txn", "cloud_recovery"] {
-            let path = db_path.join(name);
-            if path.exists() {
-                std::fs::remove_dir_all(path).expect("discard local cloud data cache");
-            }
-        }
-    }
-
-    /// Simulated cloud keeps its lease document in the shared object store.
-    const CLOUD_LEASE: &str = "cloud_store/midge_primary_lease.json";
-
-    /// Seed the actual acquisition prefix before pointer claim/activation:
-    /// a pending authority sentinel and a version4 lease with no descriptor.
-    /// Recovery must claim the separate binary pointer through production code.
-    fn write_crashed_cloud_lease(db_path: &Path) {
-        std::fs::create_dir_all(db_path.join("cloud_store/metadata")).expect("create shared store");
-        std::fs::write(
-            db_path.join("cloud_store/metadata/authority-initialized.v1"),
-            "midge cloud metadata authority v3 pending\n",
-        )
-        .expect("write authority sentinel");
-        std::fs::write(
-            db_path.join(CLOUD_LEASE),
-            "lease_version: 4\nfencing_epoch: 1\nholder: crashed@host\nowner: lease-token\nacquired: 2026-07-26T11:00:00Z\nexpires: 2026-07-26T11:00:30Z\n",
-        )
-        .expect("write lease record");
-    }
-
-    fn expire_crashed_process_lease(db_path: &Path) {
-        let lease_path = db_path.join(CLOUD_LEASE);
-        if !lease_path.exists() {
-            return;
-        }
-
-        let mut content = std::fs::read_to_string(&lease_path).expect("read lease record");
-        if content.contains("acquired: ") || content.contains("expires: ") {
-            content = content
-                .lines()
-                .map(|line| {
-                    if line.starts_with("acquired: ") {
-                        "acquired: 1970-01-01T00:00:00Z".to_string()
-                    } else if line.starts_with("expires: ") {
-                        "expires: 1970-01-01T00:00:00Z".to_string()
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            content.push('\n');
-            std::fs::write(&lease_path, content).expect("rewrite lease record as stale");
-        }
-
-        crash::clear_crashed_process_acquisition_lock(db_path);
-    }
-
-    fn reset_dir(dir: &Path) {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("remove cache {}: {error}", dir.display()),
-        }
-        std::fs::create_dir_all(dir).expect("recreate directory");
-        assert!(std::fs::read_dir(dir)
-            .expect("list cold cache")
-            .next()
-            .is_none());
-    }
-
-    fn contains_file_with_extension(dir: &Path, extension: &str) -> bool {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|error| panic!("list {}: {error}", dir.display()))
-            .map(|entry| entry.expect("read storage directory entry"))
-            .any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    contains_file_with_extension(&path, extension)
-                } else {
-                    path.extension().and_then(|value| value.to_str()) == Some(extension)
-                }
-            })
+        let cache = db_path.join("cache");
+        assert!(cache.join("ROOT").is_file(), "child left a private cache");
+        std::fs::remove_dir_all(cache).expect("discard private cloud cache");
+        assert!(db_path.join("cloud_store").is_dir());
     }
 }
 
@@ -9114,149 +8857,150 @@ mod cloud_persistence_hardening {
         cloud_db_path, default_cf, get_default, put_default, reset_dir, shutdown_test_engine,
         wait_for_remote_wal_count_at_least,
     };
-    use crate::common::opts_for_mode;
+    use crate::common::{opts_for_mode, selected_cloud_root};
     use bytes::Bytes;
-    use cntryl_midge::__internal::wal::catalog::WalPublicationCatalog;
-    use cntryl_midge::{Engine, EngineHealth, MidgeError, TransactionMode, WriteOptions};
-    use std::fs;
-    use std::sync::{Mutex, OnceLock};
+    use cntryl_midge::__internal::simulation::{
+        Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
+    };
+    use cntryl_midge::{
+        CloudProviderConfig, CloudStorageLocation, Engine, EngineHealth, MidgeError, OpenOptions,
+        TransactionMode, WriteOptions,
+    };
+    use std::path::Path;
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     #[test]
-    fn should_observe_converged_catalogs_when_retirement_is_quiescent() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn should_retain_the_selected_wal_until_the_flush_is_published() {
+        // Arrange: record the acknowledged WAL and hold its replacement before selection.
         let opts = opts_for_mode("cloud");
         let db_path = cloud_db_path(&opts);
         let mut engine = Engine::open(opts.to_open_options()).expect("open cloud engine");
-        put_default(
-            &engine,
-            b"catalog-retirement-key",
-            b"catalog-retirement-value",
-            WriteOptions::cloud_strict(),
-        );
-        let primary_path = db_path.join("cloud_store/wal/publication-catalog.v1.json");
-        let mirror_path = db_path.join("cloud_store/wal/publication-catalog.v1.mirror.json");
-        let before = WalPublicationCatalog::decode(
-            &fs::read(&primary_path).expect("read published catalog"),
-        )
-        .expect("decode published catalog");
-        assert_eq!(before.entries().len(), 1);
+        let key = b"catalog-retirement-key";
+        let value = Bytes::from_static(b"catalog-retirement-value");
+        put_default(&engine, key, &value, WriteOptions::cloud_strict());
+        let files = wait_for_remote_wal_count_at_least(&db_path.join("cloud_store/wal"), 1);
+        let wal_bytes = std::fs::read(&files[0]).unwrap();
+        let before = selected_cloud_root(&db_path);
+        assert!(before.wal.is_some());
+        let through = engine.cloud_durable_sequence().unwrap();
         let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
         let (resume_tx, resume_rx) = crossbeam::channel::bounded(1);
-        let callback_primary = primary_path.clone();
-        let first_retirement = std::sync::atomic::AtomicBool::new(true);
         let scenario = fail::FailScenario::setup();
-        fail::cfg_callback(
-            "midge::cloud::after_catalog_primary_before_mirror",
-            move || {
-                let primary = WalPublicationCatalog::decode(
-                    &fs::read(&callback_primary).expect("read primary at publication boundary"),
-                )
-                .expect("decode primary at publication boundary");
-                if primary.entries().is_empty()
-                    && first_retirement.swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
-                    entered_tx.send(()).expect("signal paused retirement");
-                    resume_rx
-                        .recv_timeout(Duration::from_secs(30))
-                        .expect("resume catalog mirror synchronization");
-                }
-            },
-        )
-        .expect("pause retirement between primary and mirror publication");
+        let point = "midge::flush_worker::before_manifest_persist";
+        fail::cfg_callback(point, move || {
+            entered_tx.send(()).expect("signal paused publication");
+            resume_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("resume publication");
+        })
+        .expect("pause after table upload");
 
         // Act
-        let cf = engine.get_column_family("default").expect("default CF");
+        let cf = default_cf(&engine);
         thread::scope(|scope| {
             let flush = scope.spawn(|| engine.flush_cf(&cf));
             entered_rx
                 .recv_timeout(Duration::from_secs(10))
-                .expect("retirement reached the publication gap");
-            let primary = fs::read(&primary_path).expect("read paused primary");
-            let mirror = fs::read(&mirror_path).expect("read paused mirror");
-            let value = get_default(&engine, b"catalog-retirement-key");
+                .expect("table staged");
+            let paused = selected_cloud_root(&db_path);
+            let visible = get_default(&engine, key);
             resume_tx.send(()).expect("resume retirement");
-            flush
-                .join()
-                .expect("flush thread")
-                .expect("flush recovered data");
+            flush.join().unwrap().expect("publish flush");
 
-            // Assert
-            assert_eq!(value, Some(Bytes::from_static(b"catalog-retirement-value")));
-            assert_ne!(primary, mirror, "retirement is paused before mirror sync");
-            let primary = WalPublicationCatalog::decode(&primary).unwrap();
-            let mirror = WalPublicationCatalog::decode(&mirror).unwrap();
-            assert_eq!(primary.fencing_epoch(), before.fencing_epoch());
-            assert_eq!(mirror.fencing_epoch(), before.fencing_epoch());
-            assert_eq!(primary.entries(), []);
-            assert_eq!(mirror.entries(), before.entries());
+            // Assert: staging an immutable table never retires its source by itself.
+            assert_eq!(visible.as_ref(), Some(&value));
+            assert_eq!(paused.wal, before.wal);
+            assert_eq!(paused.manifest, before.manifest);
+            assert_eq!(paused.retired, before.retired);
         });
-        fail::remove("midge::cloud::after_catalog_primary_before_mirror");
+        fail::remove(point);
         scenario.teardown();
+        let selected = selected_cloud_root(&db_path);
+        assert_eq!(selected.epoch, before.epoch);
+        assert_ne!(selected.manifest, before.manifest);
+        assert!(selected.wal.is_none());
+        assert!(selected.retired > before.retired);
+        assert!(selected.anchor_sequence >= through);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), wal_bytes);
         engine
             .shutdown(Duration::from_secs(5))
-            .expect("quiesce catalog writers");
-        assert_eq!(
-            fs::read(&primary_path).expect("read quiescent primary"),
-            fs::read(&mirror_path).expect("read quiescent mirror"),
-        );
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen after retirement");
-        assert_eq!(
-            get_default(&reopened, b"catalog-retirement-key"),
-            Some(Bytes::from_static(b"catalog-retirement-value")),
-        );
+            .expect("quiesce writer");
+        drop(engine);
+        reset_dir(&db_path.join("cache"));
+        let reopened = Engine::open(opts.to_open_options()).expect("cold reopen");
+        assert_eq!(get_default(&reopened, key), Some(value));
         shutdown_test_engine(reopened);
+    }
+
+    fn provider_options(
+        path: &Path,
+        store: &SimulatedObjectStore,
+        clock: &SimulatedClock,
+    ) -> OpenOptions {
+        OpenOptions::cloud(
+            path,
+            CloudStorageLocation::new(
+                CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret"),
+                "upload-outage/",
+            ),
+        )
+        .object_store_for_testing(Arc::new(store.process()))
+        .lease_clock_for_testing(Arc::new(clock.clone()))
+        .lease_ttl(Duration::from_mins(2))
+        .storage_io_timeout(Duration::from_secs(2))
+        .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
+        .build()
+        .expect("outage options")
+    }
+
+    fn refuse_wal_uploads(store: &SimulatedObjectStore) {
+        store.set_schedule(Schedule::Seeded {
+            seed: 7,
+            fates: vec![Fate::FailBefore(Failure::Server)],
+            scope: vec!["upload-outage/wal/".into()],
+            operations: vec![Operation::Put],
+        });
     }
 
     #[test]
     fn should_keep_cloud_async_commit_visible_given_cloud_upload_failure_when_committing() {
         // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let recovery_opts = opts_for_mode("cloud");
-        let failure_opts = recovery_opts
-            .clone()
-            .with_shutdown_cloud_drain_timeout(Duration::from_millis(100));
-        let db_path = cloud_db_path(&recovery_opts);
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::cloud::inject_fail_wal_upload", "return")
-            .expect("configure wal upload failure failpoint");
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
+        let clock = SimulatedClock::new();
+        let cache = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
+        put_default(&engine, b"covered", b"safe", WriteOptions::cloud_strict());
+        let covered = engine.cloud_durable_sequence().unwrap();
+        refuse_wal_uploads(&store);
 
-        let mut engine = Engine::open(failure_opts.to_open_options()).expect("open cloud engine");
+        // Act
         put_default(
             &engine,
             b"buffered-local-only",
             b"buffered-value",
             WriteOptions::cloud_async(),
         );
-        thread::sleep(Duration::from_millis(600));
-
-        // Act
-        let metrics = wait_for_cloud_gap(&engine, 1);
+        let metrics = wait_for_cloud_gap(&engine, covered + 1);
 
         // Assert
-        assert!(metrics.current_sequence >= 1);
-        assert!(
-            metrics.wal_cloud_durable_seq < metrics.current_sequence,
-            "buffered cloud writes must stay below the cloud durability frontier after upload failure"
-        );
+        assert!(metrics.current_sequence > covered);
+        assert_eq!(metrics.wal_cloud_durable_seq, covered);
         assert_eq!(
             get_default(&engine, b"buffered-local-only"),
             Some(Bytes::from_static(b"buffered-value"))
         );
         assert_shutdown_fails_with_pending_cloud_uploads(&mut engine);
-
-        fail::remove("midge::cloud::inject_fail_wal_upload");
-        scenario.teardown();
-
-        reset_dir(&db_path.join("wal"));
-        let reopened = Engine::open(recovery_opts.to_open_options()).expect("reopen cloud engine");
+        drop(engine);
+        store.set_schedule(Schedule::Eager);
+        clock.advance(Duration::from_mins(5));
+        let fresh = tempfile::tempdir().unwrap();
+        let reopened = Engine::open(provider_options(fresh.path(), &store, &clock)).unwrap();
+        assert_eq!(
+            get_default(&reopened, b"covered").as_deref(),
+            Some(b"safe".as_slice())
+        );
         assert_eq!(get_default(&reopened, b"buffered-local-only"), None);
         shutdown_test_engine(reopened);
     }
@@ -9264,99 +9008,76 @@ mod cloud_persistence_hardening {
     #[test]
     fn should_recover_cloud_async_commit_given_intact_local_wal_when_upload_fails() {
         // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let recovery_opts = opts_for_mode("cloud");
-        let failure_opts = recovery_opts
-            .clone()
-            .with_shutdown_cloud_drain_timeout(Duration::from_millis(100));
-        let db_path = cloud_db_path(&recovery_opts);
-        let remote_wal_dir = db_path.join("cloud_store").join("wal");
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::cloud::inject_fail_wal_upload", "return")
-            .expect("configure wal upload failure failpoint");
-
-        let mut engine = Engine::open(failure_opts.to_open_options()).expect("open cloud engine");
-        put_default(
-            &engine,
-            b"intact-local-cloud-async",
-            b"survives-same-node-restart",
-            WriteOptions::cloud_async(),
-        );
-        let _metrics = wait_for_cloud_gap(&engine, 1);
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
+        let clock = SimulatedClock::new();
+        let cache = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
+        refuse_wal_uploads(&store);
+        let key = b"intact-local-cloud-async";
+        let value = Bytes::from_static(b"survives-same-node-restart");
+        put_default(&engine, key, &value, WriteOptions::cloud_async());
+        let claimed = wait_for_cloud_gap(&engine, 1).current_sequence;
         assert_shutdown_fails_with_pending_cloud_uploads(&mut engine);
-
-        fail::remove("midge::cloud::inject_fail_wal_upload");
-        scenario.teardown();
+        drop(engine);
+        assert!(!store
+            .keys()
+            .iter()
+            .any(|key| key.starts_with("upload-outage/wal/")));
+        store.set_schedule(Schedule::Eager);
+        clock.advance(Duration::from_mins(5));
 
         // Act
-        let reopened = Engine::open(recovery_opts.to_open_options()).expect("reopen cloud engine");
+        let reopened = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
 
-        // Assert
-        assert_eq!(
-            get_default(&reopened, b"intact-local-cloud-async"),
-            Some(Bytes::from_static(b"survives-same-node-restart"))
-        );
-        let durable = wait_for_cloud_catch_up(&reopened, 1);
-        assert!(
-            durable.wal_cloud_durable_seq >= durable.current_sequence,
-            "resumed upload must advance the cloud frontier only after acknowledgment"
-        );
-        assert!(
-            !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
-            "same-node recovery must resume publication of the local-only WAL"
-        );
+        // Assert: the intact private log must be uploaded and recoverable remotely.
+        assert_eq!(get_default(&reopened, key).as_ref(), Some(&value));
+        // Restart skips unused sequence reservations. Only the recovered
+        // commit may advance the durable frontier, never the skipped IDs.
+        assert!(reopened
+            .wait_cloud_durable(claimed, Duration::from_secs(2))
+            .unwrap());
+        assert_eq!(reopened.cloud_durable_sequence().unwrap(), claimed);
+        assert!(store
+            .keys()
+            .iter()
+            .any(|key| key.starts_with("upload-outage/wal/")));
         shutdown_test_engine(reopened);
+        let fresh = tempfile::tempdir().unwrap();
+        let cold = Engine::open(provider_options(fresh.path(), &store, &clock)).unwrap();
+        assert_eq!(get_default(&cold, key), Some(value));
+        shutdown_test_engine(cold);
     }
 
     #[test]
     fn should_finish_cloud_strict_upload_after_reporting_unknown_outcome_when_provider_recovers() {
-        // Arrange: every upload attempt fails until the provider recovers.
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opts = opts_for_mode("cloud");
-        let db_path = cloud_db_path(&opts);
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::cloud::inject_fail_wal_upload", "return")
-            .expect("configure wal upload failure failpoint");
-        let engine = Engine::open(opts.to_open_options()).expect("open cloud engine");
-        let default_cf = default_cf(&engine);
+        // Arrange
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
+        let clock = SimulatedClock::new();
+        let cache = tempfile::tempdir().unwrap();
+        let engine = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
+        refuse_wal_uploads(&store);
         let mut tx = engine
-            .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-            .expect("begin write tx");
-        tx.put(
-            b"cloud-strict-retry".to_vec(),
-            b"strict-retry-value".to_vec(),
-            None,
-        )
-        .expect("put strict-retry value");
+            .begin_tx(default_cf(&engine).id(), TransactionMode::ReadWrite)
+            .unwrap();
+        let key = b"cloud-strict-retry";
+        let value = Bytes::from_static(b"strict-retry-value");
+        tx.put(key.to_vec(), value.to_vec(), None).unwrap();
 
-        // Act: the commit applied, but its upload keeps failing; then the
-        // provider recovers and the retried upload lands.
+        // Act
         let error = tx
             .commit(WriteOptions::cloud_strict())
             .expect_err("cloud_strict cannot confirm durability while uploads fail");
-        fail::remove("midge::cloud::inject_fail_wal_upload");
-        let durable = wait_for_cloud_catch_up(&engine, 1);
+        let before = engine.cloud_durable_sequence().unwrap();
+        store.set_schedule(Schedule::Eager);
+        let durable = wait_for_cloud_catch_up(&engine, before + 1);
         shutdown_test_engine(engine);
-        scenario.teardown();
-        reset_dir(&db_path.join("wal"));
-        let reopened = Engine::open(opts.to_open_options()).expect("reopen cloud engine");
+        let fresh = tempfile::tempdir().unwrap();
+        let reopened = Engine::open(provider_options(fresh.path(), &store, &clock)).unwrap();
 
-        // Assert: an applied commit whose durability is unconfirmed has an
-        // unknown outcome, never a retryable or internal failure.
-        assert!(
-            matches!(&error, MidgeError::OutcomeUnknown(_)),
-            "expected an unknown outcome, got: {error:?}"
-        );
+        // Assert
+        assert!(matches!(&error, MidgeError::OutcomeUnknown(_)), "{error:?}");
         assert!(durable.wal_cloud_durable_seq >= durable.current_sequence);
-        assert_eq!(
-            get_default(&reopened, b"cloud-strict-retry"),
-            Some(Bytes::from_static(b"strict-retry-value")),
-            "the retried upload must make the write cloud-durable"
-        );
+        assert_eq!(get_default(&reopened, key), Some(value));
         shutdown_test_engine(reopened);
     }
 
@@ -9435,10 +9156,6 @@ mod cloud_persistence_hardening {
             thread::sleep(Duration::from_millis(25));
         }
     }
-
-    fn failpoint_test_lock() -> &'static Mutex<()> {
-        FAILPOINT_TEST_LOCK.get_or_init(|| Mutex::new(()))
-    }
 }
 
 mod cloud_remote_sst_compaction_recovery {
@@ -9498,27 +9215,37 @@ mod cloud_remote_sst_compaction_recovery {
         }
         let remote_directory = directory.path().join("cloud_store/sst");
         let inputs = sst_names(&remote_directory);
-        fail::cfg(
-            "midge::manifest::inject_no_space_on_compaction_batch_edit",
-            "return",
-        )
-        .expect("interrupt manifest publication");
-        engine.compact_all().expect_err("publication must fail");
-        fail::remove("midge::manifest::inject_no_space_on_compaction_batch_edit");
-        let outputs = sst_names(&remote_directory)
-            .difference(&inputs)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(outputs.len(), 1);
-        engine.shutdown(Duration::from_secs(30)).expect("shutdown");
-        drop(engine);
-        let remote_output = remote_directory.join(&outputs[0]);
-        let local_output = directory.path().join("sst").join(&outputs[0]);
-        let mut corrupt_bytes = std::fs::read(&remote_output).expect("read remote output");
-        corrupt_bytes[0] ^= 1;
-        std::fs::write(&local_output, corrupt_bytes).expect("retain corrupt local cache");
+        let failure = "midge::compaction::before_control_submission";
+        let cleanup = "midge::cloud::before_compaction_orphan_delete";
+        fail::cfg(failure, "return").expect("interrupt admission before ROOT submission");
+        let (observed, staged) = std::sync::mpsc::channel();
+        let cache = directory.path().join("cache");
+        let selected = inputs.clone();
+        let remote = remote_directory.clone();
+        fail::cfg_callback(cleanup, move || {
+            let current = sst_names(&remote);
+            let mut outputs = current.difference(&selected);
+            let output = outputs.next().expect("staged output");
+            assert!(outputs.next().is_none());
+            let local = cache.join(output);
+            let path = remote.join(output);
+            let mut bytes = std::fs::read(&path).expect("verified remote output");
+            assert_eq!(std::fs::read(&local).expect("staged local output"), bytes);
+            bytes[0] ^= 1;
+            std::fs::write(&local, bytes).expect("corrupt local scratch");
+            observed.send((path, local)).unwrap();
+        })
+        .expect("corrupt the local copy during rollback");
 
         // Act
+        engine.compact_all().expect_err("publication must fail");
+        fail::remove(failure);
+        fail::remove(cleanup);
+        let (remote_output, local_output) = staged.try_recv().expect("rollback ran");
+        assert!(!remote_output.exists());
+        assert!(!local_output.exists());
+        engine.shutdown(Duration::from_secs(30)).expect("shutdown");
+        drop(engine);
         let mut reopened = Engine::open(options).expect("strict rollback with intact inputs");
 
         // Assert
@@ -9580,14 +9307,14 @@ mod cloud_remote_sst_compaction_recovery {
         let remote_directory = directory.path().join("cloud_store/sst");
         let inputs = sst_names(&remote_directory);
         fail::cfg(
-            "midge::compaction::after_remote_partition_evicted",
+            "midge::compaction::after_remote_partition_verified",
             "return",
         )
         .expect("configure compaction interruption");
 
         // Act
         let interrupted = engine.compact_all();
-        fail::remove("midge::compaction::after_remote_partition_evicted");
+        fail::remove("midge::compaction::after_remote_partition_verified");
         assert!(
             interrupted.is_err(),
             "the injected partition failure must reach the caller"
@@ -9602,7 +9329,7 @@ mod cloud_remote_sst_compaction_recovery {
             after_failure, inputs,
             "a failed job keeps every input and reclaims the partitions it uploaded"
         );
-        assert!(sst_names(&directory.path().join("sst")).is_empty());
+        assert!(sst_names(&directory.path().join("cache")).is_empty());
         engine
             .shutdown(Duration::from_secs(30))
             .expect("shutdown interrupted engine");
@@ -9616,7 +9343,7 @@ mod cloud_remote_sst_compaction_recovery {
             after_retry.difference(&inputs).next().is_some(),
             "retry must publish its own fresh-generation output"
         );
-        assert!(sst_names(&directory.path().join("sst")).is_empty());
+        assert!(sst_names(&directory.path().join("cache")).is_empty());
         let cf = reopened
             .get_column_family("data")
             .expect("recovered column family");
@@ -9641,613 +9368,8 @@ mod cloud_remote_sst_compaction_recovery {
     }
 }
 
-mod cloud_ddl_two_phase_hardening {
-    use cntryl_midge::{Engine, OpenOptions};
-    #[cfg(feature = "failpoints")]
-    use cntryl_midge::{EngineHealth, MidgeError, TransactionMode, WriteOptions};
-    use std::fs;
-    use std::path::Path;
-    #[cfg(feature = "failpoints")]
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
-
-    #[cfg(feature = "failpoints")]
-    static DDL_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn open_cloud(path: &Path) -> Engine {
-        Engine::open(
-            OpenOptions::cloud_simulated(path, "ddl-test-bucket", "ddl/")
-                .background_compaction(false)
-                .build()
-                .expect("build cloud options"),
-        )
-        .expect("open cloud engine")
-    }
-
-    fn shutdown(mut engine: Engine) {
-        engine
-            .shutdown(Duration::from_mins(2))
-            .expect("shutdown cloud engine");
-    }
-
-    #[test]
-    fn should_publish_cloud_family_catalog_when_committed_ddl_response_times_out() {
-        // Arrange: hold each DDL after its remote authority switch, before the
-        // caller receives the result or local visibility settles.
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for drop_family in [false, true] {
-            let temp = tempfile::tempdir().expect("temp dir");
-            let options = OpenOptions::cloud_simulated(temp.path(), "ddl-timeout", "catalog/")
-                .background_compaction(false)
-                .storage_io_timeout(Duration::from_millis(900))
-                .runtime_response_timeout(Duration::from_secs(1))
-                .build()
-                .expect("cloud options");
-            let engine = Engine::open(options.clone()).expect("open cloud engine");
-            let family = drop_family.then(|| {
-                engine
-                    .create_column_family("timed-cloud")
-                    .expect("seed family")
-            });
-            let scenario = fail::FailScenario::setup();
-            let point = "midge::ddl::after_remote_cas";
-            let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
-            let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(1);
-            fail::cfg_callback(point, move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(10));
-            })
-            .expect("hold committed DDL");
-
-            // Act
-            let result = std::thread::scope(|scope| {
-                let caller = scope.spawn(|| {
-                    family.as_ref().map_or_else(
-                        || engine.create_column_family("timed-cloud").map(|_| ()),
-                        |family| engine.drop_column_family(family.id()),
-                    )
-                });
-                if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-                    let early_result = caller.join().expect("join DDL caller");
-                    panic!("DDL did not reach the committed boundary; drop={drop_family}, result={early_result:?}");
-                }
-                let result = caller.join().expect("join DDL caller");
-                release_tx.send(()).expect("release DDL");
-                result
-            });
-            fail::remove(point);
-            engine.metrics().get_runtime_metrics().expect("DDL settled");
-            let live_exists = engine.get_column_family("timed-cloud").is_some();
-            shutdown(engine);
-            let reopened = Engine::open(options).expect("reopen cloud engine");
-            let recovered_exists = reopened.get_column_family("timed-cloud").is_some();
-            shutdown(reopened);
-            scenario.teardown();
-
-            // Assert: live and recovered views agree with committed authority.
-            assert_eq!(live_exists, !drop_family, "live catalog: {result:?}");
-            assert_eq!(recovered_exists, !drop_family, "recovered catalog");
-            assert!(matches!(result, Err(MidgeError::OutcomeUnknown(_))));
-        }
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_converge_local_remote_ddl_state_given_remote_cas_failure_when_reopening() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::before_remote_cas", "return").expect("configure remote CAS failure");
-
-        // Act
-        let failed_create = engine.create_column_family("cas-reopen");
-        fail::remove("midge::ddl::before_remote_cas");
-        scenario.teardown();
-        assert!(matches!(failed_create, Err(MidgeError::Internal(_))));
-        assert!(engine.get_column_family("cas-reopen").is_none());
-        shutdown(engine);
-        let reopened = open_cloud(temp.path());
-        assert!(
-            !temp.path().join("ddl.prepare.json").exists(),
-            "reopen itself must clear the failed pre-authority prepare before any retry"
-        );
-        let before_retry = reopened.get_column_family("cas-reopen");
-        let created = reopened
-            .create_column_family("cas-reopen")
-            .expect("retry create after reopen");
-
-        // Assert
-        assert!(before_retry.is_none());
-        assert_eq!(created.name(), "cas-reopen");
-        let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-            .expect("read authoritative DDL registry");
-        let registry: serde_json::Value =
-            serde_json::from_slice(&registry).expect("decode registry");
-        assert_eq!(registry["ddl_epoch"], 1);
-        assert_eq!(registry["operations"].as_array().map(Vec::len), Some(1));
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_retry_cloud_column_family_create_after_remote_cas_failure() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::before_remote_cas", "return").expect("configure CAS failpoint");
-
-        // Act
-        let first = engine.create_column_family("cas-retry");
-        fail::remove("midge::ddl::before_remote_cas");
-        scenario.teardown();
-        let second = engine.create_column_family("cas-retry");
-
-        // Assert
-        assert!(matches!(first, Err(MidgeError::Internal(_))));
-        assert_eq!(second.expect("retry create").name(), "cas-retry");
-        shutdown(engine);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_reconcile_remote_commit_when_local_commit_fails() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::before_local_commit", "return")
-            .expect("configure local commit failpoint");
-
-        // Act
-        let first = engine.create_column_family("local-retry");
-        fail::remove("midge::ddl::before_local_commit");
-        scenario.teardown();
-
-        // Assert: remote CAS already committed, so the live runtime adopts that
-        // authority and fences the stale local view until restart reconciliation.
-        assert_eq!(
-            first.expect("remote-authoritative create").name(),
-            "local-retry"
-        );
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-        shutdown(engine);
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("local-retry").is_some());
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reconciled runtime metrics")
-                .health,
-            EngineHealth::Healthy
-        );
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_flush_a_new_family_when_its_create_failed_to_reach_the_local_journal() {
-        // Arrange: the registry holds the create, but the local write failed.
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::before_local_commit", "return")
-            .expect("configure local commit failpoint");
-        let family = engine
-            .create_column_family("late-journal")
-            .expect("remote-authoritative create");
-        fail::remove("midge::ddl::before_local_commit");
-        scenario.teardown();
-        let mut write = engine
-            .begin_tx(family.id(), TransactionMode::ReadWrite)
-            .expect("begin write");
-        write
-            .put(b"key".to_vec(), b"value".to_vec(), None)
-            .expect("buffer write");
-        write
-            .commit(WriteOptions::cloud_strict())
-            .expect("write to the new family");
-
-        // Act
-        let flushed = engine.flush_cf(&family);
-
-        // Assert
-        flushed.expect("flush the new family");
-        shutdown(engine);
-        let reopened = open_cloud(temp.path());
-        let family = reopened
-            .get_column_family("late-journal")
-            .expect("recover the family");
-        let read = reopened
-            .begin_tx(family.id(), TransactionMode::ReadOnly)
-            .expect("begin read");
-        assert_eq!(
-            read.get(b"key").expect("read key").as_deref(),
-            Some(b"value".as_slice())
-        );
-        drop(read);
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_return_usable_column_family_when_create_metadata_mirror_fails_after_commit() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::ddl::after_create_local_commit_before_metadata_mirror",
-            "return",
-        )
-        .expect("configure post-commit create mirror failure");
-
-        // Act
-        let create_result = engine.create_column_family("committed-create");
-        fail::remove("midge::ddl::after_create_local_commit_before_metadata_mirror");
-        scenario.teardown();
-
-        // Assert: the DDL registry and local journal already made this create
-        // authoritative, so the public handle registry must adopt it even when an
-        // auxiliary manifest mirror is temporarily degraded.
-        let cf = create_result.expect("return committed column family");
-        assert_eq!(
-            engine
-                .get_column_family("committed-create")
-                .expect("registered committed column family")
-                .id(),
-            cf.id()
-        );
-        let mut writer = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction through committed handle");
-        writer
-            .put(b"key".to_vec(), b"value".to_vec(), None)
-            .expect("buffer write through committed handle");
-        writer
-            .commit(WriteOptions::cloud_async())
-            .expect("commit write through committed handle");
-        let reader = engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin read through committed handle");
-        assert_eq!(
-            reader
-                .get(b"key")
-                .expect("read value through committed handle")
-                .as_deref(),
-            Some(b"value".as_slice())
-        );
-        drop(reader);
-
-        let retried = engine
-            .create_column_family("committed-create")
-            .expect("idempotently retry committed create");
-        assert_eq!(retried.id(), cf.id());
-        let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-            .expect("read authoritative DDL registry");
-        let registry: serde_json::Value =
-            serde_json::from_slice(&registry).expect("decode registry");
-        assert_eq!(registry["ddl_epoch"], 1);
-        assert_eq!(registry["operations"].as_array().map(Vec::len), Some(1));
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-        shutdown(engine);
-
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("committed-create").is_some());
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reconciled runtime metrics")
-                .health,
-            EngineHealth::Healthy
-        );
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_fence_column_family_when_remote_drop_commits_before_local_commit() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let cf = engine
-            .create_column_family("remote-drop")
-            .expect("create column family");
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::before_local_commit", "return")
-            .expect("configure local drop commit failpoint");
-
-        // Act
-        let drop_result = engine.drop_column_family(cf.id());
-        fail::remove("midge::ddl::before_local_commit");
-        scenario.teardown();
-
-        // Assert
-        assert!(drop_result.is_ok(), "remote authority committed the drop");
-        assert!(engine.get_column_family("remote-drop").is_none());
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-        shutdown(engine);
-
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("remote-drop").is_none());
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reconciled runtime metrics")
-                .health,
-            EngineHealth::Healthy
-        );
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_fence_column_family_when_remote_drop_cas_response_is_lost() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let cf = engine
-            .create_column_family("lost-drop-response")
-            .expect("create column family");
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::after_remote_cas", "return")
-            .expect("configure lost remote CAS response");
-
-        // Act
-        let drop_result = engine.drop_column_family(cf.id());
-        fail::remove("midge::ddl::after_remote_cas");
-        scenario.teardown();
-
-        // Assert
-        assert!(
-            drop_result.is_ok(),
-            "operation id proves the remote drop committed"
-        );
-        assert!(engine.get_column_family("lost-drop-response").is_none());
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-        shutdown(engine);
-
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("lost-drop-response").is_none());
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reconciled runtime metrics")
-                .health,
-            EngineHealth::Healthy
-        );
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_fence_writes_when_remote_drop_authority_cannot_be_resolved() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let cf = engine
-            .create_column_family("ambiguous-drop")
-            .expect("create column family");
-        let mut seed = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin unflushed seed transaction");
-        seed.put(b"discarded".to_vec(), b"value".to_vec(), None)
-            .expect("buffer unflushed seed");
-        seed.commit(WriteOptions::cloud_async())
-            .expect("commit unflushed seed");
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::after_remote_cas", "return")
-            .expect("configure lost remote CAS response");
-        fail::cfg(
-            "midge::ddl::before_ambiguous_cas_authority_reread",
-            "return",
-        )
-        .expect("configure authority re-read failure");
-
-        // Act
-        let drop_result = engine.drop_column_family_discarding_unflushed(cf.id());
-        fail::remove("midge::ddl::after_remote_cas");
-        fail::remove("midge::ddl::before_ambiguous_cas_authority_reread");
-        scenario.teardown();
-
-        // Assert: until the durable prepare can be reconciled, the runtime must
-        // not accept a write that a remotely committed drop would erase.
-        assert!(matches!(drop_result, Err(MidgeError::Fenced(_))));
-        assert!(engine.get_column_family("ambiguous-drop").is_some());
-        let mut tx = engine
-            .begin_tx(cf.id(), TransactionMode::ReadWrite)
-            .expect("begin transaction against locally visible CF");
-        tx.put(b"must-not-commit".to_vec(), b"value".to_vec(), None)
-            .expect("buffer fenced write");
-        assert!(matches!(
-            tx.commit(WriteOptions::cloud_async()),
-            Err(MidgeError::Fenced(_))
-        ));
-        assert_eq!(
-            engine
-                .metrics()
-                .get_runtime_metrics()
-                .expect("degraded runtime metrics")
-                .health,
-            EngineHealth::Degraded
-        );
-
-        engine
-            .drop_column_family(cf.id())
-            .expect("safe retry resolves already-committed prepared remote drop");
-        assert!(engine.get_column_family("ambiguous-drop").is_none());
-        shutdown(engine);
-
-        let reopened = open_cloud(temp.path());
-        assert!(reopened.get_column_family("ambiguous-drop").is_none());
-        shutdown(reopened);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_abort_torn_ddl_prepare_given_local_prepare_without_remote_commit_when_reopening() {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::ddl::after_prepare", "return").expect("configure prepare failpoint");
-
-        // Act
-        let first = engine.create_column_family("prepare-retry");
-        assert!(temp.path().join("ddl.prepare.json").exists());
-        fail::remove("midge::ddl::after_prepare");
-        scenario.teardown();
-        let second = engine.create_column_family("prepare-retry");
-
-        // Assert
-        assert!(matches!(first, Err(MidgeError::Internal(_))));
-        assert_eq!(second.expect("retry after abort").name(), "prepare-retry");
-        assert!(!temp.path().join("ddl.prepare.json").exists());
-        shutdown(engine);
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn should_abort_prior_epoch_ambiguous_ddl_when_reopening_after_crash_before_remote_cas_submission(
-    ) {
-        // Arrange
-        let _guard = DDL_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::tempdir().expect("temp dir");
-        let engine = open_cloud(temp.path());
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::ddl::after_ambiguous_prepare_before_remote_cas_submission",
-            "return",
-        )
-        .expect("configure crash-before-CAS failpoint");
-
-        // Act
-        let first = engine.create_column_family("crash-before-cas");
-        fail::remove("midge::ddl::after_ambiguous_prepare_before_remote_cas_submission");
-        scenario.teardown();
-
-        // Assert: the accepted operation is durable locally but never reached the
-        // remote registry before the simulated crash boundary.
-        assert!(matches!(first, Err(MidgeError::Internal(_))));
-        let prepare = fs::read(temp.path().join("ddl.prepare.json")).expect("read DDL prepare");
-        let prepare: serde_json::Value =
-            serde_json::from_slice(&prepare).expect("decode DDL prepare");
-        assert_eq!(prepare["remote_cas_ambiguous"], true);
-        let op_id = prepare["op_id"]
-            .as_str()
-            .expect("prepared operation id")
-            .to_string();
-        let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-            .expect("read authoritative DDL registry");
-        let registry: serde_json::Value =
-            serde_json::from_slice(&registry).expect("decode registry");
-        assert!(registry["operations"]
-            .as_array()
-            .expect("registry operations")
-            .iter()
-            .all(|operation| operation["op_id"].as_str() != Some(op_id.as_str())));
-        assert!(engine.get_column_family("crash-before-cas").is_none());
-        shutdown(engine);
-
-        // Act: the reopen holds a later lease epoch and fences the registry
-        // before reconciling, so the prior epoch's CAS can never land. Startup
-        // must abort the stale prepare rather than fence the database forever
-        // or invent the edit under the new holder.
-        let reopened = open_cloud(temp.path());
-
-        // Assert
-        assert!(reopened.get_column_family("crash-before-cas").is_none());
-        assert!(!temp.path().join("ddl.prepare.json").exists());
-        let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-            .expect("read reconciled authoritative DDL registry");
-        let registry: serde_json::Value =
-            serde_json::from_slice(&registry).expect("decode registry");
-        let matching_operations = registry["operations"]
-            .as_array()
-            .expect("registry operations")
-            .iter()
-            .filter(|operation| operation["op_id"].as_str() == Some(op_id.as_str()))
-            .count();
-        assert_eq!(matching_operations, 0);
-        assert_eq!(registry["ddl_epoch"], 0);
-        shutdown(reopened);
-    }
-}
+#[path = "fault_injection/cloud_family_publication.rs"]
+mod cloud_family_publication;
 
 mod engine_gc_cloud {
     use crate::cloud_sst_fixture::sst_object_names;
@@ -10634,7 +9756,7 @@ mod startup_cleanup {
     use tempfile::TempDir;
 
     #[test]
-    fn should_report_degraded_health_when_orphan_sst_cleanup_is_blocked() {
+    fn should_report_degraded_health_when_an_unclaimed_sst_survives_restart() {
         // Arrange
         let _guard = super::metrics_and_cleanup_lock()
             .lock()
@@ -10663,15 +9785,7 @@ mod startup_cleanup {
                 .expect("shutdown before reopen");
         }
 
-        std::fs::write(db_path.join("sst").join("orphan.sst"), b"orphan-bytes")
-            .expect("write orphan sst");
-
-        let scenario = fail::FailScenario::setup();
-        fail::cfg(
-            "midge::recovery::inject_orphan_sst_delete_failure",
-            "return",
-        )
-        .expect("configure orphan delete failure failpoint");
+        std::fs::write(db_path.join("orphan.sst"), b"orphan-bytes").expect("write orphan sst");
 
         // Act
         let reopened = Engine::open(OpenOptions::local(db_path).build().expect("build options"))
@@ -10696,11 +9810,12 @@ mod startup_cleanup {
                 .obsolete_files
                 .iter()
                 .any(|name| name == "orphan.sst"),
-            "blocked orphan cleanup should leave the orphan visible to layout reporting"
+            "unclaimed table must remain visible to layout reporting"
         );
-
-        fail::remove("midge::recovery::inject_orphan_sst_delete_failure");
-        scenario.teardown();
+        assert_eq!(
+            std::fs::read(db_path.join("orphan.sst")).unwrap(),
+            b"orphan-bytes"
+        );
     }
 }
 
@@ -10885,7 +10000,7 @@ mod hybrid_storage {
             .with_simulated_cloud_local_storage_budget(budget_bytes)
             .build()
             .expect("build options");
-        let engine = Engine::open(opts).expect("open cloud-simulated engine");
+        let mut engine = Engine::open(opts.clone()).expect("open cloud-simulated engine");
         let cf = engine.create_column_family("test").expect("create cf");
 
         let large_value = vec![b'U'; 64 * 1024];
@@ -10919,7 +10034,7 @@ mod hybrid_storage {
         // Assert: the provider boundary genuinely rejected the upload and no new
         // SST object landed in cloud storage.
         assert!(
-            matches!(&flush_error, MidgeError::Internal(message) if message.contains("cloud SST upload failed")),
+            matches!(&flush_error, MidgeError::Io(error) if error.to_string().contains("cloud SST upload failed")),
             "unexpected cloud upload error: {flush_error:?}"
         );
         assert_eq!(
@@ -10952,6 +10067,28 @@ mod hybrid_storage {
             EngineHealth::Corrupt,
             "engine must not become corrupt after a transient cloud outage"
         );
+        drop(tx);
+        engine.flush_cf(&cf).expect("retry flush");
+        assert!(count_files_recursive(&cloud_sst_dir) > files_before_outage_attempt);
+        engine
+            .shutdown(std::time::Duration::from_secs(10))
+            .expect("shutdown");
+        drop(engine);
+        crate::cloud_wal_fixture::reset_dir(&temp_dir.path().join("cache"));
+        let reopened = Engine::open(opts).expect("reopen with empty cache");
+        let cf = reopened
+            .get_column_family("test")
+            .expect("recovered family");
+        let read = reopened
+            .begin_tx(cf.id(), TransactionMode::ReadOnly)
+            .expect("recovered read");
+        for index in 0..12 {
+            let key = format!("cloud_down_key_{index:02}");
+            assert_eq!(
+                read.get(key.as_bytes()).unwrap().as_deref(),
+                Some(large_value.as_slice())
+            );
+        }
     }
 }
 
@@ -11322,7 +10459,6 @@ mod transaction_spill_hardening {
         assert_spill_members, default_cf, fill_transaction, open_local, read_wal_frames,
         spill_files, spill_shutdown_timeout,
     };
-    use cntryl_midge::__internal::wal::WalOpKind;
     use cntryl_midge::{TransactionMode, WriteOptions};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -11348,7 +10484,6 @@ mod transaction_spill_hardening {
             .parse::<usize>()
             .expect("spill count");
         let frames = read_wal_frames(&crate::common::open_wal_segment(temp.path()));
-        let records = frames.iter().map(|(record, _)| record).collect::<Vec<_>>();
         let mut engine = open_local(temp.path(), 8 * 1024);
         assert_spill_members(&engine, "crash", 12, None);
         let remaining_spills = spill_files(temp.path());
@@ -11361,17 +10496,11 @@ mod transaction_spill_hardening {
             spill_count > 0,
             "child must have spilled before commit began"
         );
-        assert!(records
-            .iter()
-            .any(|record| record.op == WalOpKind::TxnBegin));
-        assert!(records.iter().any(|record| {
-            record.op != WalOpKind::TxnBegin
-                && record.op != WalOpKind::TxnCommit
-                && record.op != WalOpKind::TxnBatch
-        }));
-        assert!(records
-            .iter()
-            .all(|record| record.op != WalOpKind::TxnCommit));
+        assert_eq!(frames.members, 11, "every preceding chunk must have landed");
+        assert!(
+            !frames.committed,
+            "the last chunk carries the commit digest"
+        );
         assert!(
             remaining_spills.is_empty(),
             "startup must remove crashed transaction spill runs: {remaining_spills:?}"
@@ -11428,30 +10557,23 @@ mod transaction_spill_hardening {
 
     fn expire_crashed_process_lease(db_path: &Path) {
         let leader_path = db_path.join(".midge_leader");
-        if !leader_path.exists() {
-            return;
-        }
-        let mut content = fs::read_to_string(&leader_path).expect("read leader record");
-        if content.contains("acquired_at: ") {
-            content = content
-                .lines()
-                // Drop the checksum line rather than recompute it: a record
-                // with no checksum field is valid-but-unchecked (backward
-                // compatibility with pre-checksum records), so this keeps the
-                // rewritten timestamp from being rejected as corrupt.
-                .filter(|line| !line.starts_with("checksum: "))
-                .map(|line| {
-                    if line.starts_with("acquired_at: ") {
-                        "acquired_at: 1970-01-01T00:00:00Z".to_string()
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            content.push('\n');
-            fs::write(&leader_path, content).expect("expire crashed process lease");
-        }
+        let content = fs::read_to_string(&leader_path).expect("read leader record");
+        let body = content
+            .lines()
+            .filter(|line| !line.starts_with("checksum: "))
+            .map(|line| {
+                if line.starts_with("acquired_at: ") {
+                    "acquired_at: 1970-01-01T00:00:00Z"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let checksum = crc32c::crc32c(body.as_bytes());
+        fs::write(&leader_path, format!("{body}checksum: {checksum}\n"))
+            .expect("expire crashed process lease");
         crash::clear_crashed_process_acquisition_lock(db_path);
     }
 }

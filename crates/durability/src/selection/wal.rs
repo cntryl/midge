@@ -1,6 +1,8 @@
 //! Root-selected WAL segments. A transaction occupies one frame or a sequence
 //! of bounded chunks. Every chunk repeats its transaction identity. Only the
 //! final chunk has the total count and the digest over all chunk bodies.
+//! When just that trailer crosses the frame bound, the high bit of the
+//! final member count requires it in the very next checksummed frame.
 //! A segment's selected length is always a transaction boundary.
 //!
 //! The same prefix becomes immutable at rotation. The history entry holds its
@@ -14,13 +16,14 @@ use std::collections::BTreeMap;
 mod reader;
 mod records;
 mod writer;
-pub(super) use reader::{scan, scan_stream};
+pub(super) use reader::scan_stream;
 pub use reader::{RawRecord, SalvageReport};
-pub(super) use records::check_unit;
+pub use records::spill_frame_len;
+pub(super) use records::{append_memory, check_unit};
 pub use writer::SegmentWriter;
 
 const MAGIC: &[u8; 8] = b"MDGEWL11";
-const HEADER: usize = 104;
+pub(super) const HEADER: usize = 104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Link {

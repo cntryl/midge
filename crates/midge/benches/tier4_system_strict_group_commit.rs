@@ -4,7 +4,7 @@
 //! compaction, clean shutdown, reopen, point/scan digest verification, and
 //! final SST footprint capture.
 
-use cntryl_midge::{Engine, OpenOptions, Query, RecoveryPolicy, TransactionMode, WriteOptions};
+use cntryl_midge::{Engine, OpenOptions, Query, TransactionMode, WriteOptions};
 use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
 use std::fs;
 use std::path::Path;
@@ -214,7 +214,6 @@ fn verify_reopened(engine: &Engine, expected: u32) {
 fn execute_system_workload() -> SystemOutcome {
     let temp = tempfile::tempdir().expect("create strict system benchmark database");
     let options = OpenOptions::local(temp.path())
-        .recovery_policy(RecoveryPolicy::Strict)
         // Keep L0 draining throughout the sustained concurrent ingest.
         .background_compaction(true)
         .with_memtable_size_limit(MEMTABLE_SIZE)

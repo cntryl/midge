@@ -1,5 +1,18 @@
 use cntryl_midge::{Engine, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge_core::io::RealFs;
+use cntryl_midge_durability::selection::{
+    local::{salvage_wal, WalEvidence},
+    Root,
+};
 use std::time::Duration;
+
+fn selection(path: &std::path::Path) -> MidgeResult<Root> {
+    let fs = RealFs::open_existing(path).unwrap();
+    salvage_wal(&fs, |row| {
+        assert!(matches!(row, WalEvidence::Record(_)));
+        Ok(())
+    })
+}
 
 #[test]
 fn should_account_strict_sync_boundaries_through_restart() -> MidgeResult<()> {
@@ -14,6 +27,7 @@ fn should_account_strict_sync_boundaries_through_restart() -> MidgeResult<()> {
     warmup.put(b"first".to_vec(), b"one".to_vec(), None)?;
     warmup.commit(WriteOptions::sync())?;
     let before = engine.metrics().get_runtime_metrics()?;
+    let initial = selection(directory.path())?;
 
     // Act
     let mut measured = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
@@ -21,21 +35,26 @@ fn should_account_strict_sync_boundaries_through_restart() -> MidgeResult<()> {
     measured.commit(WriteOptions::sync())?;
     let after = engine.metrics().get_runtime_metrics()?;
 
-    // Assert: retaining exact ledger evidence still costs its independent sync.
+    // Assert: the new prefix is selected by a staged file sync followed by
+    // a directory sync in addition to the WAL data sync.
+    let selected = selection(directory.path())?;
+    assert_eq!(selected.generation, initial.generation + 1);
+    assert!(selected.active.unwrap().end > initial.active.unwrap().end);
     assert_eq!(after.wal_fsync_count - before.wal_fsync_count, 1);
+    assert_eq!(after.wal_root_file_syncs - before.wal_root_file_syncs, 1);
     assert_eq!(
-        after.wal_ledger_file_syncs - before.wal_ledger_file_syncs,
+        after.wal_root_file_sync_attempts - before.wal_root_file_sync_attempts,
         1
     );
     assert_eq!(
-        after.wal_ledger_file_sync_attempts - before.wal_ledger_file_sync_attempts,
+        after.wal_root_directory_syncs - before.wal_root_directory_syncs,
         1
     );
     assert_eq!(
-        after.wal_ledger_directory_syncs,
-        before.wal_ledger_directory_syncs
+        after.wal_root_directory_sync_attempts - before.wal_root_directory_sync_attempts,
+        1
     );
-    assert_eq!(after.wal_accounted_syncs - before.wal_accounted_syncs, 2);
+    assert_eq!(after.wal_accounted_syncs - before.wal_accounted_syncs, 3);
     engine.shutdown(Duration::from_secs(10))?;
     drop(engine);
     let mut reopened = Engine::open(options)?;
@@ -59,26 +78,36 @@ fn should_persist_a_proof_for_each_separate_strict_group() -> MidgeResult<()> {
     warmup.put(b"first".to_vec(), b"one".to_vec(), None)?;
     warmup.commit(WriteOptions::sync())?;
     let before = engine.metrics().get_runtime_metrics()?;
+    let mut previous = selection(directory.path())?;
 
     // Act
     for key in [b"second".as_slice(), b"third"] {
         let mut measured = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         measured.put(key.to_vec(), b"value".to_vec(), None)?;
         measured.commit(WriteOptions::sync())?;
+        let selected = selection(directory.path())?;
+        assert_eq!(selected.generation, previous.generation + 1);
+        assert_eq!(selected.predecessor, previous.identity()?);
+        previous = selected;
     }
     let after = engine.metrics().get_runtime_metrics()?;
 
     // Assert: every completed group has a WAL sync and an exact proof.
     assert_eq!(after.wal_fsync_count - before.wal_fsync_count, 2);
+    assert_eq!(after.wal_root_file_syncs - before.wal_root_file_syncs, 2);
     assert_eq!(
-        after.wal_ledger_file_syncs - before.wal_ledger_file_syncs,
+        after.wal_root_file_sync_attempts - before.wal_root_file_sync_attempts,
         2
     );
     assert_eq!(
-        after.wal_ledger_file_sync_attempts - before.wal_ledger_file_sync_attempts,
+        after.wal_root_directory_syncs - before.wal_root_directory_syncs,
         2
     );
-    assert_eq!(after.wal_accounted_syncs - before.wal_accounted_syncs, 4);
+    assert_eq!(
+        after.wal_root_directory_sync_attempts - before.wal_root_directory_sync_attempts,
+        2
+    );
+    assert_eq!(after.wal_accounted_syncs - before.wal_accounted_syncs, 6);
     engine.shutdown(Duration::from_secs(10))?;
     drop(engine);
     let mut reopened = Engine::open(options)?;

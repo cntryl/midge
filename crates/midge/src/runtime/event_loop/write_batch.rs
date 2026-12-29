@@ -82,7 +82,7 @@ impl EventLoop {
         if !cloud.cloud_wal.backlog().is_empty() {
             visit(PRESSURE_CLOUD_PENDING)?;
         }
-        if let Some(storage) = &cloud.hybrid_storage {
+        if let Some(storage) = self.actors.wal_actor.storage_budget() {
             if storage.write_capacity_stalled(|| {
                 (!self.wal_group_in_flight()).then(|| {
                     self.actors
@@ -92,6 +92,8 @@ impl EventLoop {
             }) {
                 visit(PRESSURE_CLOUD_CAPACITY)?;
             }
+        }
+        if let Some(storage) = &cloud.hybrid_storage {
             if storage.is_wal_upload_stalled(cloud.held_uploads()) {
                 visit(PRESSURE_UPLOAD_STALLED)?;
             }
@@ -550,8 +552,10 @@ impl EventLoop {
         &mut self,
         mut batch: CoalescedTransactionBatch,
     ) -> usize {
-        let retained =
-            crate::runtime::actors::wal::WalActor::prepared_retained_bytes(&batch.prepared);
+        let retained = crate::runtime::actors::wal::WalActor::prepared_retained_bytes(
+            &batch.prepared,
+            self.state.wal.selected.is_some(),
+        );
         let policy = batch.coalescing_key.durability_policy;
         if self.supports_detached_commit(policy)
             && retained <= super::wal_pipeline::MAX_INFLIGHT_GROUP_BYTES

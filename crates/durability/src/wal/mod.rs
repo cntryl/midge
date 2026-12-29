@@ -55,6 +55,7 @@ pub mod replay;
 pub mod sequence;
 pub mod sequenced;
 pub mod spill;
+pub mod syncs;
 pub mod traits;
 pub mod types;
 pub mod writer_authority;

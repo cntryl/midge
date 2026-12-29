@@ -143,9 +143,9 @@ fn should_refuse_a_split_backup_with_an_sst_namespace_from_a_different_attempt()
 
     // Assert
     assert!(result.is_err(), "accepted an unrelated SST namespace");
-    assert!(target.control.keys().is_empty());
-    assert!(target.sst.keys().is_empty());
-    assert!(target.wal.keys().is_empty());
+    assert_eq!(target.control.keys(), Vec::<String>::new());
+    assert_eq!(target.sst.keys(), Vec::<String>::new());
+    assert_eq!(target.wal.keys(), Vec::<String>::new());
     assert_eq!(memory.used(), 0);
     Ok(())
 }

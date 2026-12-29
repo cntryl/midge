@@ -160,6 +160,45 @@ fn should_refuse_role_or_attempt_mismatch_without_mutating_other_stores() -> Mid
 }
 
 #[test]
+fn should_refuse_a_second_control_even_when_the_creation_attempt_is_reused() -> MidgeResult<()> {
+    // Arrange
+    let stores = Stores::new();
+    let clock = SimulatedClock::new();
+    let first = stores.control([0, 1, 2], &clock);
+    let other = SimulatedObjectStore::eager();
+    let second = ControlStore::with_stores(
+        RemoteStores::new(
+            Arc::new(CloudStorage::new(Arc::new(other.process()), "db".into())),
+            stores.cloud[1].clone(),
+            stores.cloud[2].clone(),
+        ),
+        DATABASE,
+        Arc::new(clock),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+    )?;
+    let deadline = OperationDeadline::unbounded();
+    let mut writer = first.initialize([7; 16], cloud_root(), &deadline)?;
+    let before = stores.backing.each_ref().map(SimulatedObjectStore::image);
+
+    // Act
+    let result = second.initialize([7; 16], cloud_root(), &deadline);
+
+    // Assert
+    assert!(
+        result.is_err(),
+        "two controls selected the same data prefixes"
+    );
+    assert_eq!(other.keys(), Vec::<String>::new());
+    for (store, image) in stores.backing.iter().zip(before) {
+        assert_eq!(store.image().objects, image.objects);
+    }
+    writer.renew(&deadline)?;
+    assert_eq!(first.read(&deadline)?.database, DATABASE);
+    Ok(())
+}
+
+#[test]
 fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResult<()> {
     // Arrange
     let wal_backing = SimulatedObjectStore::eager();
@@ -172,8 +211,6 @@ fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResul
         Arc::new(shared_sst_backing.process()),
         "db".into(),
     ));
-    let control_a_backing = SimulatedObjectStore::eager();
-    let control_b_backing = SimulatedObjectStore::eager();
     let make = |backing: &SimulatedObjectStore| {
         ControlStore::with_stores(
             RemoteStores::new(
@@ -188,8 +225,8 @@ fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResul
         )
         .unwrap()
     };
-    let first = make(&control_a_backing);
-    let second = make(&control_b_backing);
+    let first = make(&SimulatedObjectStore::eager());
+    let second = make(&SimulatedObjectStore::eager());
     let start = Barrier::new(2);
     let deadline = OperationDeadline::unbounded();
 
@@ -225,7 +262,7 @@ fn should_allow_only_one_control_to_claim_shared_data_namespaces() -> MidgeResul
 }
 
 #[test]
-fn should_publish_and_recover_wal_from_the_wal_role_store() -> MidgeResult<()> {
+fn should_recover_the_published_segment_from_the_wal_store() -> MidgeResult<()> {
     // Arrange
     let stores = Stores::new();
     let source = stores.control([0, 1, 2], &SimulatedClock::new());

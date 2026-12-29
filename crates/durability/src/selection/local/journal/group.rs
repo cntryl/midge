@@ -51,20 +51,22 @@ impl Journal {
             return Err(invalid("WAL group does not match its ticket"));
         }
         let mut previous = self.log.last_sequence();
+        let mut frame_bytes = 0;
         for unit in units {
             let txn = Transaction::from(unit);
             self.admit(txn)?;
             if txn.begin <= previous {
                 return Err(invalid("overlapping WAL group"));
             }
-            wal::check_unit(txn, unit)?;
+            frame_bytes = frame_bytes.max(wal::check_unit(txn, unit)?);
             previous = txn.commit;
         }
         let mut last_record_offset = start.end;
         self.append_under_lease(|log| {
+            let mut frame = Vec::with_capacity(frame_bytes);
             for unit in units {
                 last_record_offset = log.prefix()?.end;
-                log.append_unit(unit)?;
+                log.append_unit(unit, &mut frame)?;
             }
             Ok(())
         })?;

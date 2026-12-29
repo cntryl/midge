@@ -60,29 +60,44 @@ impl Inspection {
     }
 }
 
-// Listings can reveal unaccounted residue, never the set to verify. Include
-// retired files still pinned by readers without requiring that they exist.
-fn orphan_tables(fs: &dyn ReadFs, catalog: &Catalog) -> MidgeResult<usize> {
-    let mut files = fs
-        .list_dir(&FsPath::new("."))
-        .map_err(FsError::into_midge)?;
-    files.retain(|entry| {
-        !entry.is_dir
-            && std::path::Path::new(&entry.name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
-    });
-    files.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    let accounted = catalog
-        .retained_tables()
-        .filter(|table| {
-            let name = table.id().name();
-            files
-                .binary_search_by(|entry| entry.name.cmp(&name))
-                .is_ok()
+/// Local files outside the live and prepared selections. Retired tables can
+/// remain pinned by readers and do not indicate unexpected storage contents.
+#[derive(Default)]
+pub struct TableResidue {
+    pub obsolete: Vec<String>,
+    pub unaccounted: usize,
+}
+
+impl Catalog {
+    /// List existing obsolete tables without treating a listing as authority.
+    ///
+    /// # Errors
+    /// Propagates a failed directory listing.
+    pub fn table_residue(&self, fs: &dyn ReadFs) -> MidgeResult<TableResidue> {
+        let mut names: std::collections::BTreeSet<_> = fs
+            .list_dir(&FsPath::new("."))
+            .map_err(FsError::into_midge)?
+            .into_iter()
+            .filter(|entry| {
+                !entry.is_dir
+                    && std::path::Path::new(&entry.name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+            })
+            .map(|entry| entry.name)
+            .collect();
+        for table in self.selected_tables() {
+            names.remove(&table.id().name());
+        }
+        let retired = self
+            .retired_tables()
+            .filter(|table| names.contains(&table.id().name()))
+            .count();
+        Ok(TableResidue {
+            unaccounted: names.len().saturating_sub(retired),
+            obsolete: names.into_iter().collect(),
         })
-        .count();
-    Ok(files.len().saturating_sub(accounted))
+    }
 }
 
 fn selection(fs: &dyn ReadFs) -> MidgeResult<Option<(Namespace, Root)>> {
@@ -100,6 +115,18 @@ fn selection(fs: &dyn ReadFs) -> MidgeResult<Option<(Namespace, Root)>> {
         return Err(invalid("private cache in local inspection"));
     }
     Ok(Some((namespace, root)))
+}
+
+/// Bind the candidate to the exact local creation claim and selected history.
+///
+/// # Errors
+/// Rejects missing, mismatched, malformed or changing selections.
+pub fn handoff_identity(fs: &dyn ReadFs) -> MidgeResult<crate::selection::Fingerprint> {
+    let (namespace, root) = selection(fs)?.ok_or_else(|| invalid("missing handoff selection"))?;
+    let mut bytes = namespace.encode().to_vec();
+    bytes.extend_from_slice(&root.encode()?);
+    recheck(fs, namespace, &root)?;
+    Ok(crate::selection::digest(&bytes))
 }
 
 fn recheck(fs: &dyn ReadFs, namespace: Namespace, root: &Root) -> MidgeResult<()> {
@@ -175,7 +202,7 @@ fn inspect_cut(
     history::verify_with(fs, root, &catalog, |txn, row| {
         report.record(txn, &row);
     })?;
-    report.orphan_tables = orphan_tables(fs, &catalog)?;
+    report.orphan_tables = catalog.table_residue(fs)?.unaccounted;
     recheck(fs, namespace, root)?;
     Ok(report)
 }

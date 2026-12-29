@@ -43,7 +43,7 @@ fn should_reject_wal_append_before_disk_growth_when_ephemeral_budget_is_exhauste
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.set_storage_budget(setup.hybrid_storage.clone());
+    actor.set_storage_budget(&setup.hybrid_storage);
     let prepared = prepare_put_transaction(
         &mut actor,
         &mut state,
@@ -86,7 +86,7 @@ fn should_charge_actual_wal_bytes_when_successful_append_compresses_payload() ->
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    actor.set_storage_budget(setup.hybrid_storage.clone());
+    actor.set_storage_budget(&setup.hybrid_storage);
     let prepared = actor.prepare_transaction_append(
         &mut state,
         TransactionAppendParams {
@@ -1935,7 +1935,7 @@ fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> Mi
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    wal_actor.set_storage_budget(setup.hybrid_storage.clone());
+    wal_actor.set_storage_budget(&setup.hybrid_storage);
 
     let first = prepare_put_transaction(
         &mut wal_actor,

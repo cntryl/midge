@@ -5,6 +5,8 @@ use super::{
     Summary, Transaction, TxnBatchRecord, MAGIC, MAX_ROOT_BYTES,
 };
 use crate::selection::{objects, Catalog};
+use crate::wal::frame::WAL_MAX_RECORD_LEN;
+use cntryl_midge_core::telemetry::recovery_progress::WorkProgress;
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use std::io::{self, BufReader, Read};
 
@@ -19,6 +21,7 @@ struct RemoteSegment<'a, 'b> {
     key: String,
     identity: ObjectMetadata,
     offset: u64,
+    progress: WorkProgress,
 }
 
 impl Read for RemoteSegment<'_, '_> {
@@ -38,6 +41,7 @@ impl Read for RemoteSegment<'_, '_> {
         }
         dst[..bytes.len()].copy_from_slice(&bytes);
         self.offset = end;
+        self.progress.completed(bytes.len() as u64, 0);
         Ok(bytes.len())
     }
 }
@@ -71,21 +75,26 @@ fn scan(
     prefix: Prefix,
     previous: Option<Link>,
     head: ObjectMetadata,
+    max_frame_bytes: usize,
     visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
-    let source = RemoteSegment {
+    let mut source = RemoteSegment {
         cloud: io,
         key: key(prefix),
         identity: head,
         offset: 0,
+        progress: WorkProgress::new("remote_read"),
     };
-    wal::scan_stream(
-        &mut BufReader::with_capacity(WINDOW, source),
+    let summary = wal::scan_stream(
+        &mut BufReader::with_capacity(WINDOW, &mut source),
         root,
         prefix,
         previous,
+        max_frame_bytes,
         visit,
-    )
+    )?;
+    source.progress.finish();
+    Ok(summary)
 }
 
 pub(in crate::selection) struct UploadProof {
@@ -106,13 +115,21 @@ pub(in crate::selection) fn verify_upload(
     let head = identity(io, prefix)?;
     let version = objects::version(&head)?;
     let mut first = std::collections::BTreeMap::new();
-    let summary = scan(io, root, prefix, previous, head, |txn, _| {
-        if txn.begin <= floor {
-            return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
-        }
-        first.entry(txn.family).or_insert(txn);
-        Ok(())
-    })?;
+    let summary = scan(
+        io,
+        root,
+        prefix,
+        previous,
+        head,
+        WAL_MAX_RECORD_LEN,
+        |txn, _| {
+            if txn.begin <= floor {
+                return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
+            }
+            first.entry(txn.family).or_insert(txn);
+            Ok(())
+        },
+    )?;
     Ok(UploadProof {
         summary,
         version,
@@ -194,17 +211,34 @@ pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     catalog: &Catalog,
-) -> MidgeResult<bool> {
+    segment_floor: u64,
+) -> MidgeResult<Option<Vec<(Prefix, ObjectMetadata)>>> {
     let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
-    verify_pages(io, candidate, catalog, &pages, |_, _, _| Ok(()))?;
+    // Limit temporary proof storage independently of the length of the
+    // selected history. Old epochs may still be pinned by their readers.
+    let mut owned = Vec::new();
+    verify_pages(
+        io,
+        candidate,
+        catalog,
+        &pages,
+        WAL_MAX_RECORD_LEN,
+        |_, _, _| Ok(()),
+        |prefix, head| {
+            if prefix.segment > segment_floor && owned.len() < 64 {
+                owned.push((prefix, head.clone()));
+            }
+        },
+    )?;
     let Some(checkpoint) = super::covered(catalog, pages)? else {
-        return Ok(false);
+        return Ok(None);
     };
     checkpoint.rewrite(candidate, |id, bytes| {
         objects::store(io, Kind::WalHistory, id, &bytes)
     })?;
     check_extent(io, candidate)?;
-    Ok(true)
+    owned.retain(|(prefix, _)| prefix.segment <= candidate.retired);
+    Ok(Some(owned))
 }
 
 pub(in crate::selection) fn walk(
@@ -229,8 +263,18 @@ pub(in crate::selection) fn verify_with(
     catalog: &Catalog,
     visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
+    verify_bounded(io, root, catalog, WAL_MAX_RECORD_LEN, visit)
+}
+
+pub(in crate::selection) fn verify_bounded(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    catalog: &Catalog,
+    max_frame_bytes: usize,
+    visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
+) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
-    verify_pages(io, root, catalog, &pages, visit)
+    verify_pages(io, root, catalog, &pages, max_frame_bytes, visit, |_, _| {})
 }
 
 fn verify_pages(
@@ -238,7 +282,9 @@ fn verify_pages(
     root: &Root,
     catalog: &Catalog,
     pages: &[Page],
+    max_frame_bytes: usize,
     mut visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
+    mut observe: impl FnMut(Prefix, &ObjectMetadata),
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
     let mut remaining: u64 = pages.iter().map(|page| page.entries.len() as u64).sum();
@@ -253,9 +299,16 @@ fn verify_pages(
         if entry.version.as_ref() != Some(&objects::version(&head)?) {
             return Err(invalid("changed sealed WAL version"));
         }
-        let actual = scan(io, root, prefix, previous, head, |txn, row| {
-            visit(txn, row, catalog.needs_replay(txn)?.then_some(remaining))
-        })?;
+        observe(prefix, &head);
+        let actual = scan(
+            io,
+            root,
+            prefix,
+            previous,
+            head,
+            max_frame_bytes,
+            |txn, row| visit(txn, row, catalog.needs_replay(txn)?.then_some(remaining)),
+        )?;
         if actual != entry.summary {
             return Err(invalid("selected cloud WAL family maxima or link"));
         }

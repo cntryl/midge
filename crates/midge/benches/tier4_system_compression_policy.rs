@@ -8,9 +8,7 @@
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::{
-    Engine, Goal, OpenOptions, RecoveryPolicy, TransactionMode, WorkloadProfile, WriteOptions,
-};
+use cntryl_midge::{Engine, Goal, OpenOptions, TransactionMode, WorkloadProfile, WriteOptions};
 use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
 use std::fs;
 use std::path::Path;
@@ -184,7 +182,6 @@ fn execute_workload(shape: RecordShape, goal: Goal) -> WorkloadOutcome {
         OpenOptions::local(temp.path())
             .goal(goal)
             .workload(WorkloadProfile::WriteHeavy)
-            .recovery_policy(RecoveryPolicy::Strict)
             .background_compaction(false)
             .build()
             .expect("build compression-policy benchmark options"),

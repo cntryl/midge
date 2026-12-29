@@ -1,8 +1,5 @@
 use super::SelectedCloudStartup;
-use crate::{
-    engine::handoff::PRIVATE_CACHE_LOCK, runtime::StartupAdmission, Engine, OpenOptions,
-    TransactionMode, WriteOptions,
-};
+use crate::{runtime::StartupAdmission, Engine, OpenOptions, TransactionMode, WriteOptions};
 use cntryl_midge_core::{
     common::{
         DeadlineScope, MidgeError, MidgeResult, OperationDeadline,
@@ -11,9 +8,17 @@ use cntryl_midge_core::{
     io::{Fs, FsError, FsPath, RealFs},
     simulation::{clock::SimulatedClock, crash_fs::CrashDevice},
 };
-use cntryl_midge_durability::selection::{remote::ControlStore, Genesis};
-use cntryl_midge_storage::{cloud::CloudStorage, simulation::SimulatedObjectStore};
+use cntryl_midge_durability::selection::{
+    remote::{ControlStore, PRIVATE_CACHE_LOCK},
+    Genesis,
+};
+use cntryl_midge_storage::{
+    cloud::CloudStorage,
+    simulation::{Schedule, SimulatedObjectStore},
+};
 use std::{fs, path::Path, sync::Arc, time::Instant};
+
+mod configured;
 
 fn options(path: &Path) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(path, "shared", "db")
@@ -26,7 +31,7 @@ fn released_store(
     clock: &SimulatedClock,
 ) -> MidgeResult<(OpenOptions, ControlStore, SimulatedObjectStore)> {
     let opts = options(path)?;
-    let objects = SimulatedObjectStore::eager();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let cloud = CloudStorage::new(Arc::new(objects.process()), "db".into());
     let database = [1; 16];
     let store = ControlStore::new(
@@ -133,7 +138,11 @@ fn should_recover_strict_family_writes_when_reopening_a_selected_cloud_engine() 
         .storage_verifier()
         .verify_storage(TIMEOUT)
         .expect("verify restored cut");
-    assert_eq!(verified.wal_boundary, Some(through));
+    // The strict receipt was replayed above. Shutdown then retired the WAL
+    // after selecting the sole table for this family.
+    assert_eq!(verified.sst_files_verified, 1);
+    assert_eq!(verified.wal_boundary, None);
+    assert_eq!(verified.wal_recovery_records_replayed, 0);
     assert!(!verified.authoritative);
     reopened.shutdown(TIMEOUT).expect("release recovered cache");
     Ok(())

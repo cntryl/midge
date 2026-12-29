@@ -33,7 +33,6 @@ pub use crate::config::Storage;
 use cntryl_midge_core::codec::{CompressionAlgo, CompressionPolicy};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{LeaseConfig, LeaseLossHook, LeaseStorageKind};
-pub use cntryl_midge_durability::RecoveryPolicy;
 pub use cntryl_midge_storage::cloud::CloudWritePolicy;
 use cntryl_midge_storage::cloud::CloudWritePolicyConfig;
 #[cfg(test)]
@@ -202,9 +201,7 @@ impl std::fmt::Debug for InjectedObjectStore {
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     pub(crate) handoff: Option<crate::WriterHandoffConfig>,
-    pub(crate) handoff_cache: Option<crate::engine::handoff::PrivateCache>,
     pub(in crate::engine) handoff_cloud: Option<Arc<crate::engine::handoff::recovery::CloudStores>>,
-    pub(crate) prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     pub(in crate::engine) handoff_point: Option<crate::engine::handoff::recovery::RecoveryPoint>,
     pub(crate) assigned_writer: Option<(String, u64)>,
     cpu_budget: cpu::CpuBudget,
@@ -219,7 +216,6 @@ pub struct OpenOptions {
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
-    recovery_policy: RecoveryPolicy,
     derived_memory_budget: usize,
     memtable: MemtableConfig,
     cache: CachePolicyConfig,
@@ -259,7 +255,6 @@ pub struct OpenOptionsBuilder {
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
-    recovery_policy: RecoveryPolicy,
     memtable: MemtableConfigInput,
     cache: CachePolicyConfig,
     compaction: crate::compaction::OpenCompactionConfig,
@@ -295,7 +290,6 @@ impl OpenOptions {
         timeout: Duration,
     ) -> Self {
         self.assigned_writer = Some((holder, epoch));
-        self.recovery_policy = RecoveryPolicy::Strict;
         self.open_timeout = Some(timeout);
         self
     }
@@ -447,10 +441,6 @@ impl OpenOptions {
         self.cpu_budget.provider_workers()
     }
 
-    pub(crate) fn startup_sst_probes(&self) -> usize {
-        self.cpu_budget.startup_probes()
-    }
-
     pub(crate) fn engine_memory_pool(
         &self,
     ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
@@ -483,12 +473,6 @@ impl OpenOptions {
     #[must_use]
     pub fn workload(&self) -> WorkloadProfile {
         self.workload
-    }
-
-    /// Return the configured recovery policy.
-    #[must_use]
-    pub fn recovery_policy(&self) -> RecoveryPolicy {
-        self.recovery_policy
     }
 
     /// Return the target size of an SST data block before compression.
@@ -615,7 +599,14 @@ impl OpenOptions {
         crate::runtime::CloudRuntimePolicy {
             eventual_flush_segment_gap: self.cloud.policy.eventual_flush_segment_gap,
             wal_seal: crate::runtime::CloudWalSealPolicy {
-                min_segment_bytes: self.cloud.policy.wal_seal_min_segment_bytes,
+                // A seal can cross the target by one transaction. Upload
+                // stages three copies while the active memtable and the
+                // next append are still charged to the same parent pool.
+                min_segment_bytes: self
+                    .cloud
+                    .policy
+                    .wal_seal_min_segment_bytes
+                    .min(self.memory_budget_bytes() / 32),
                 max_flush_delay: self.cloud.policy.wal_seal_max_flush_delay,
                 max_pending_writes: self.cloud.policy.wal_seal_max_pending_writes,
             },
@@ -640,8 +631,11 @@ impl OpenOptions {
         self.wal.batch
     }
 
-    pub(crate) fn simulated_cloud_local_storage_budget_bytes(&self) -> Option<u64> {
-        self.cloud.local_storage_budget_bytes
+    /// A complete transaction must fit in one recovery checkpoint.
+    pub(crate) fn wal_checkpoint_limit(&self) -> usize {
+        let disk_window =
+            usize::try_from(self.working_storage_budget_bytes() / 2).unwrap_or(usize::MAX);
+        (self.memory_budget_bytes_for_wal_recovery() / 8).min(disk_window)
     }
 
     /// Maximum local working storage for cloud persistence or local transaction spill, in bytes.
@@ -650,6 +644,24 @@ impl OpenOptions {
         self.cloud.local_storage_budget_bytes.unwrap_or_else(|| {
             cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default().max_local_bytes
         })
+    }
+
+    /// Leave small budgets entirely available for WAL, spill and table staging.
+    pub(crate) fn remote_block_cache_bytes(&self) -> u64 {
+        let budget = self.local_storage_budget_bytes();
+        if matches!(
+            self.storage,
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
+        ) && budget >= 32 * 1024 * 1024
+        {
+            budget / 4
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn working_storage_budget_bytes(&self) -> u64 {
+        self.local_storage_budget_bytes() - self.remote_block_cache_bytes()
     }
 
     pub(in crate::engine) fn set_lease_loss_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -777,7 +789,6 @@ impl OpenOptionsBuilder {
             cloud_wal_recovery_memory_budget: None,
             shared_memory_budget: None,
             workload: WorkloadProfile::default(),
-            recovery_policy: RecoveryPolicy::default(),
             memtable: MemtableConfigInput::default(),
             cache: CachePolicyConfig::new(0, 0, BlockCachePolicy::default()),
             compaction: crate::compaction::OpenCompactionConfig::new(
@@ -912,13 +923,6 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn fast_cloud_retries_for_testing(mut self) -> Self {
         self.retry_policy = crate::runtime::RuntimeRetryPolicy::fast_for_testing();
-        self
-    }
-
-    /// Set the recovery policy.
-    #[must_use]
-    pub fn recovery_policy(mut self, policy: RecoveryPolicy) -> Self {
-        self.recovery_policy = policy;
         self
     }
 
@@ -1131,7 +1135,7 @@ impl OpenOptionsBuilder {
     /// the TTL. The holder's local validity stays monotonic, but a provider
     /// lease also checks its own document's expiry by this clock when it
     /// renews or publishes, so advancing a live holder's clock fences it.
-    #[cfg(feature = "internal-testing")]
+    #[cfg(any(feature = "internal-testing", all(test, feature = "failpoints")))]
     #[doc(hidden)]
     #[must_use]
     pub fn lease_clock_for_testing(mut self, clock: Arc<dyn crate::Clock>) -> Self {
@@ -1230,9 +1234,7 @@ impl OpenOptionsBuilder {
 
         Ok(OpenOptions {
             handoff: self.handoff,
-            handoff_cache: None,
             handoff_cloud: None,
-            prepared: None,
             handoff_point: None,
             assigned_writer: None,
             cpu_budget,
@@ -1246,7 +1248,6 @@ impl OpenOptionsBuilder {
             cloud_wal_recovery_memory_budget: self.cloud_wal_recovery_memory_budget,
             shared_memory_budget: self.shared_memory_budget,
             workload: self.workload,
-            recovery_policy: self.recovery_policy,
             derived_memory_budget: total_memory,
             memtable: MemtableConfig {
                 size_limit: pools.memtable_size_limit,

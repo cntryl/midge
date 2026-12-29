@@ -124,12 +124,10 @@ fn assert_committed_retry_row(
     let store = lease
         .get_leader_store()
         .expect("actual conditional metadata authority");
-    crate::runtime::cloud_startup::CloudStartupRecovery::hydrate_cloud_metadata(
+    crate::runtime::hybrid_persistence::metadata_snapshot::restore_actor_publication(
         cloud,
         store.as_ref(),
         &cntryl_midge_core::io::real::test_root(directory.path()),
-        directory.path(),
-        cntryl_midge_durability::RecoveryPolicy::Strict,
     )?;
     let committed = cntryl_midge_durability::metadata::ManifestPersistence::load(directory.path())
         .map_err(MidgeError::Internal)?;

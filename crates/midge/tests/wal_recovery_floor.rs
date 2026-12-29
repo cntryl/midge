@@ -1,14 +1,11 @@
 //! A persisted WAL sync floor must distinguish lost acknowledged bytes from
-//! an unsynced tail without discarding the verified prefix during salvage.
+//! an unsynced tail without accepting missing acknowledged bytes.
 
 use cntryl_midge::__internal::io::{
     Durability, Fs, FsPath, MockFs, OpenMode, OpenOptions as FileOptions, ReadFs,
 };
-use cntryl_midge::__internal::wal::frame::{decode_frame_header, WAL_FRAME_HEADER_LEN};
-use cntryl_midge::__internal::wal::segment::HEADER_LEN;
-use cntryl_midge::{
-    Engine, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-};
+use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge_durability::selection::local::segment_path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +30,8 @@ impl SyncedHistory {
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
         let cf = engine.get_column_family("default").expect("default");
+        let path = segment_path(1);
+        let mut first_end = None;
         let mut last_sequence = 0;
         for key in [b"first", b"later"] {
             let mut tx = engine
@@ -43,30 +42,20 @@ impl SyncedHistory {
             last_sequence = tx
                 .commit_with_sequence(WriteOptions::sync())
                 .expect("sync commit");
+            if first_end.is_none() {
+                let file = fs.open_read(&path).expect("first WAL");
+                first_end = Some(usize::try_from(file.len().unwrap()).unwrap());
+            }
         }
         engine.shutdown(Duration::from_secs(5)).expect("shutdown");
-        let id = fs
-            .list_dir(&FsPath::new("wal"))
-            .expect("WAL directory")
-            .iter()
-            .filter_map(|entry| cntryl_midge::__internal::wal::parse_segment_file_name(&entry.name))
-            .max()
-            .expect("open WAL");
-        let path = FsPath::new(format!(
-            "wal/{}",
-            cntryl_midge::__internal::wal::segment_file_name(id)
-        ));
         let file = fs.open_read(&path).expect("read WAL");
         let bytes = file
             .read_at(0, file.len().expect("WAL length"))
             .expect("WAL bytes")
             .to_vec();
         drop(file);
-        let (payload, _) =
-            decode_frame_header(&bytes[HEADER_LEN..HEADER_LEN + WAL_FRAME_HEADER_LEN])
-                .expect("first frame");
-        let first_end = HEADER_LEN + WAL_FRAME_HEADER_LEN + payload;
-        assert!(bytes.len() > first_end + WAL_FRAME_HEADER_LEN);
+        let first_end = first_end.expect("first acknowledged WAL prefix");
+        assert!(bytes.len() > first_end + 3);
         Self {
             directory,
             fs,
@@ -78,7 +67,7 @@ impl SyncedHistory {
         }
     }
 
-    fn shorten(&self, end: usize) {
+    fn write_prefix(&self, end: usize) {
         let mut file = self
             .fs
             .open(
@@ -91,54 +80,43 @@ impl SyncedHistory {
                 },
             )
             .expect("open acknowledged WAL");
-        file.truncate(end as u64).expect("lose acknowledged suffix");
-        file.sync(Durability::Durable).expect("persist damage");
+        file.write_at(0, self.bytes[..end].to_vec().into())
+            .expect("write prefix");
+        file.truncate(end as u64).expect("set WAL length");
+        file.sync(Durability::Durable).expect("persist WAL");
     }
 }
 
 #[test]
-fn should_keep_verified_prefix_given_salvage_when_local_file_is_shorter_than_the_floor() {
+fn should_recover_all_acknowledged_rows_when_lost_bytes_are_restored_after_refusal() {
     // Arrange: acknowledged bytes disappear after a complete first commit.
     let history = SyncedHistory::new();
-    history.shorten(history.first_end + 3);
-    let salvage = OpenOptions::local(history.directory.path())
+    history.write_prefix(history.first_end + 3);
+    let options = OpenOptions::local(history.directory.path())
         .background_compaction(false)
         .filesystem_for_testing(history.fs.clone())
-        .recovery_policy(RecoveryPolicy::Salvage)
         .build()
-        .expect("salvage options");
+        .expect("strict options");
 
     // Act
-    let mut engine = Engine::open(salvage).expect("salvage the verified prefix");
-    let cf = engine.get_column_family("default").expect("default");
-    let read = engine
-        .begin_tx(cf.id(), TransactionMode::ReadOnly)
-        .expect("read");
+    let result = Engine::open(options);
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    history.write_prefix(history.bytes.len());
+    let mut reopened = Engine::open(history.options).expect("recover exact WAL");
 
     // Assert
-    assert_eq!(
-        read.get(b"first").unwrap().as_deref(),
-        Some(&b"acknowledged"[..])
-    );
-    assert_eq!(read.get(b"later").unwrap(), None);
-    drop(read);
-    let mut tx = engine
+    let cf = reopened.get_column_family("default").unwrap();
+    let mut tx = reopened
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
-        .expect("new transaction");
+        .unwrap();
+    for key in [b"first", b"later"] {
+        assert_eq!(
+            tx.get(key).unwrap().as_deref(),
+            Some(b"acknowledged".as_slice())
+        );
+    }
     tx.put(b"next".to_vec(), b"value".to_vec(), None).unwrap();
     assert!(tx.commit_with_sequence(WriteOptions::sync()).unwrap() > history.last_sequence);
-    engine.shutdown(Duration::from_secs(5)).unwrap();
-    let mut reopened = Engine::open(history.options).expect("strict reopen after salvage");
-    let read = reopened
-        .begin_tx(cf.id(), TransactionMode::ReadOnly)
-        .unwrap();
-    assert_eq!(
-        read.get(b"first").unwrap().as_deref(),
-        Some(&b"acknowledged"[..])
-    );
-    assert_eq!(read.get(b"later").unwrap(), None);
-    assert_eq!(read.get(b"next").unwrap().as_deref(), Some(&b"value"[..]));
-    drop(read);
     reopened.shutdown(Duration::from_secs(5)).unwrap();
 }
 
@@ -148,7 +126,7 @@ fn should_reject_lost_acknowledged_suffix_given_strict_recovery_even_at_a_frame_
     for partial_header in [0, 3] {
         let history = SyncedHistory::new();
         let end = history.first_end + partial_header;
-        history.shorten(end);
+        history.write_prefix(end);
 
         // Act
         let result = Engine::open(history.options.clone());

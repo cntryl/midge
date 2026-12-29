@@ -3,7 +3,9 @@
 //! and the next holder acquires the next epoch through the normal path.
 
 use cntryl_midge::__internal::io::Fs;
-use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock, SimulatedObjectStore};
+use cntryl_midge::__internal::simulation::{
+    CrashDevice, Schedule, SimulatedClock, SimulatedObjectStore,
+};
 use cntryl_midge::__internal::startup::{StartupEvent, StartupObserver};
 use cntryl_midge::{
     CloudProviderConfig, CloudStorageLocation, Engine, MidgeError, OpenOptions, TransactionMode,
@@ -143,7 +145,7 @@ struct Takeover {
 /// `advance`, and reopen.
 fn restart_after_crash(mode: Mode, advance: Duration) -> Takeover {
     let named = tempfile::tempdir().expect("named directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let first = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let engine = Engine::open(first.options(mode, named.path())).expect("first open");
     put(&engine, b"k", mode.durable()).expect("put");
@@ -154,6 +156,9 @@ fn restart_after_crash(mode: Mode, advance: Duration) -> Takeover {
     let started = Instant::now();
     let reopened = Engine::open(restarted.options(mode, named.path()));
     let waited = started.elapsed();
+    if reopened.is_err() {
+        assert_eq!(restarted.epoch(), 0, "a refused takeover obtained a lease");
+    }
     Takeover {
         first_epoch: first.epoch(),
         restarted: reopened.map(|mut engine| {
@@ -231,12 +236,35 @@ fn should_refuse_crashed_holder_lease_when_lease_clock_stops_short_of_expiry() {
 
     // Assert
     for (mode, takeover) in takeovers {
-        assert!(
-            matches!(takeover.restarted, Err(MidgeError::LeaseHeld(_))),
-            "{mode:?}: {:?}",
-            takeover.restarted.as_ref().map(|(epoch, _)| epoch)
-        );
+        match (mode, takeover.restarted) {
+            (Mode::Local, Err(MidgeError::LeaseHeld(_))) => {}
+            (Mode::SimulatedCloud | Mode::ProviderCloud, Err(MidgeError::Busy(message))) => {
+                assert_eq!(message, "control lease is still live");
+            }
+            (_, result) => panic!("{mode:?}: {result:?}"),
+        }
     }
+}
+
+#[test]
+fn should_not_signal_lease_loss_when_a_cloud_writer_releases_cleanly() {
+    // Arrange
+    let named = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let holder = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
+    let mut engine = Engine::open(holder.options(Mode::ProviderCloud, named.path())).unwrap();
+    put(&engine, b"before", WriteOptions::cloud_strict()).unwrap();
+
+    // Act
+    engine.shutdown(Duration::from_secs(10)).unwrap();
+    drop(engine);
+
+    // Assert
+    assert!(!holder.lost_lease.load(Ordering::SeqCst));
+    let next = Process::new(CrashDevice::new(), &store, holder.clock.fork());
+    let successor = Engine::open(next.options(Mode::ProviderCloud, named.path())).unwrap();
+    assert_eq!(next.epoch(), holder.epoch() + 1);
+    assert_eq!(get(&successor, b"before").as_deref(), Some(b"v".as_slice()));
 }
 
 #[test]
@@ -244,7 +272,7 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
     // Arrange: two hosts share the provider store, each with its own cache;
     // the second host's clock runs past the first holder's expiry.
     let named = tempfile::tempdir().expect("named directory");
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let old = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let engine =
         Engine::open(old.options(Mode::ProviderCloud, named.path())).expect("old holder opens");
@@ -288,7 +316,7 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
 fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
     // Arrange
     let named = tempfile::tempdir().unwrap();
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let owner = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let rival = Process::new(CrashDevice::new(), &store, owner.clock.fork());
     let (observer, states) = std::sync::mpsc::sync_channel(4);
@@ -325,6 +353,7 @@ fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
         states.try_recv().unwrap().state,
         cntryl_midge::WriterState::Retired
     );
+    assert!(loss.try_recv().is_err(), "duplicate lease-loss callback");
     assert_eq!(get(&next, b"fenced"), None);
 }
 
@@ -358,14 +387,33 @@ fn incumbent_and_stale_cache(named: &Path, store: &SimulatedObjectStore) -> (Eng
     (incumbent, back)
 }
 
+fn retry_with_fresh_cache(named: &Path, store: &SimulatedObjectStore, stale: &Process) -> Process {
+    let files = stale.device.files();
+    assert!(files.keys().any(|name| name.starts_with("WAL-")));
+    let rejected = Engine::prepare_replacement(
+        handoff_options(stale, named, 3).build().unwrap(),
+        Duration::from_secs(10),
+    );
+    assert!(
+        matches!(rejected, Err(MidgeError::LeaseHeld(message)) if message.contains("fresh private cache"))
+    );
+    assert_eq!(
+        stale.device.files(),
+        files,
+        "a refused replacement changed the stale cache"
+    );
+    Process::new(CrashDevice::new(), store, stale.clock.fork())
+}
+
 #[test]
-fn should_keep_the_incumbents_absent_key_absent_when_promoting_a_precrash_cache() {
+fn should_keep_the_incumbents_absent_key_absent_when_retrying_a_rejected_precrash_cache() {
     // Arrange
     let named = tempfile::tempdir().unwrap();
-    let store = SimulatedObjectStore::eager();
-    let (_incumbent, back) = incumbent_and_stale_cache(named.path(), &store);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let (_incumbent, stale) = incumbent_and_stale_cache(named.path(), &store);
 
     // Act
+    let back = retry_with_fresh_cache(named.path(), &store, &stale);
     let replacement = Engine::prepare_replacement(
         handoff_options(&back, named.path(), 3).build().unwrap(),
         Duration::from_secs(10),
@@ -418,9 +466,9 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
 
     // Arrange
     let named = tempfile::tempdir().unwrap();
-    let store = SimulatedObjectStore::eager();
-    let (_incumbent, back) = incumbent_and_stale_cache(named.path(), &store);
-    let back = Arc::new(back);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let (_incumbent, stale) = incumbent_and_stale_cache(named.path(), &store);
+    let back = Arc::new(retry_with_fresh_cache(named.path(), &store, &stale));
     let opts = handoff_options(&back, named.path(), 3)
         .startup_observer_for_testing(Arc::new(CrashOnAcquire(Arc::clone(&back))))
         .build()

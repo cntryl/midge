@@ -283,11 +283,20 @@ impl WalActor {
     }
 
     pub(super) fn capture_sync_receipt(&self, state: &RuntimeState) -> WalSyncReceipt {
+        // A fresh segment can have no WAL records even after a best-effort
+        // write has advanced the visible sequence. Syncing that segment
+        // proves only the prefix already selected by the journal.
+        let durable_sequence = self
+            .writer()
+            .and_then(|writer| {
+                writer
+                    .tail()
+                    .last_seq
+                    .or_else(|| writer.selected_prefix().map(|prefix| prefix.through))
+            })
+            .unwrap_or(state.sequence);
         WalSyncReceipt {
-            durable_sequence: self
-                .writer()
-                .and_then(|writer| writer.tail().last_seq)
-                .unwrap_or(state.sequence),
+            durable_sequence,
             pending_writes: state.wal.pending_writes,
             pending_sync_count: self.pending_sync_count,
             bytes_since_sync: self.bytes_since_sync,

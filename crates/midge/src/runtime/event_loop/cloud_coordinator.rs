@@ -9,7 +9,6 @@ pub(in crate::runtime) struct CloudCoordinator {
     pub(super) hybrid_storage_events:
         Option<crossbeam::channel::Receiver<cntryl_midge_storage::StorageEvent>>,
     pub(super) cloud_metadata_storage: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    pub(super) provider_ddl_fencing: bool,
     pub(super) cloud_wal: CloudWalUploadTracker,
     pub(super) cloud_publication:
         super::cloud_integration::publication_worker::CloudPublicationPipeline,
@@ -32,7 +31,6 @@ impl CloudCoordinator {
             hybrid_storage: None,
             hybrid_storage_events: config.hybrid_storage_events.clone(),
             cloud_metadata_storage: config.cloud_metadata_storage.clone(),
-            provider_ddl_fencing: config.provider_ddl_fencing,
             cloud_wal: CloudWalUploadTracker::with_retry_policy(
                 config.recovered_cloud_wal_entries.clone(),
                 config.retry_policy,

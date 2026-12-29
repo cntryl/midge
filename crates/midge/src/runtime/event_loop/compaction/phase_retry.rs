@@ -78,8 +78,7 @@ impl PendingCompactionPublication {
 impl CompactionCoordinator {
     /// Keep the pending publication and run `phase` again later. Returns false
     /// when only a reopen can settle it: this process lost its authority, or
-    /// is shutting down. An unsettled column-family change also refuses the
-    /// phase, but only until the engine has settled it.
+    /// is shutting down.
     pub(super) fn retry_failed_phase(
         event_loop: &mut EventLoop,
         phase: CompactionPublishPhase,
@@ -87,9 +86,7 @@ impl CompactionCoordinator {
     ) -> bool {
         let refused =
             matches!(error, MidgeError::Fenced(_)) || event_loop.check_lease_health().is_err();
-        if event_loop.shutdown.shutting_down
-            || (refused && !event_loop.awaits_column_family_change())
-        {
+        if event_loop.shutdown.shutting_down || refused {
             return false;
         }
         let writer_epoch = event_loop.authority.fencing.writer_epoch;

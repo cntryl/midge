@@ -1,6 +1,4 @@
-use cntryl_midge::{
-    Engine, MidgeError, MidgeResult, OpenOptions, RecoveryPolicy, TransactionMode, WriteOptions,
-};
+use cntryl_midge::{Engine, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,14 +90,7 @@ fn finish_a_stalled_flush_after_takeover(renewal_stall: Duration) -> MidgeResult
         "takeover {takeover:?} after the loss; successor flush {first_flush:?}; \
          late flush {late_flush:?}; second write {second_write:?}; shutdown {shutdown:?}"
     );
-    let reopened = reopened.unwrap_or_else(|error| {
-        let salvage = OpenOptions::local(directory.path())
-            .recovery_policy(RecoveryPolicy::Salvage)
-            .build()
-            .and_then(Engine::open)
-            .map(|_| ());
-        panic!("reopen failed: {error}; salvage: {salvage:?}; {context}")
-    });
+    let reopened = reopened.unwrap_or_else(|error| panic!("reopen failed: {error}; {context}"));
     let read = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
     for key in [b"a", b"b", b"c"] {
         assert_eq!(

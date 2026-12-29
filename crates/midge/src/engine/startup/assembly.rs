@@ -18,6 +18,7 @@ use std::time::Instant;
 mod authority;
 mod selected_cloud;
 use authority::StartupAuthority;
+pub(in crate::engine) use selected_cloud::resolve_cloud;
 
 #[cfg(test)]
 mod selected_tests;
@@ -75,7 +76,9 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
         let SelectedLocalStartup { opts, scope, start } = startup;
         check_scope(scope, "local startup entry")?;
         let memory = EngineMemory::new(opts);
-        let storage_path = StartupStoragePath::resolve_selected_local(opts, scope)?;
+        let storage_path = super::timing::measure("storage_materialization", || {
+            StartupStoragePath::resolve_selected_local(opts, scope)
+        })?;
         let timeout = opts.storage_io_timeout();
         let options = local::LeaseOptions {
             ttl: opts.lease_ttl(),
@@ -85,15 +88,29 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
         };
         let local::LeasedJournal {
             owner,
-            journal,
+            mut journal,
             recovered,
             lease,
             guard,
-        } = local::open_leased(
+        } = local::open_writer(
             storage_path.root.clone(),
             memory.recovery_memtables(),
             options,
             scope,
+            opts.handoff.as_ref().map(|config| local::Deployment {
+                generation: config.generation(),
+                assigned: opts
+                    .assigned_writer
+                    .as_ref()
+                    .map(|(name, epoch)| (name.as_str(), *epoch)),
+            }),
+            Some(super::StartupWalReplay::limits(opts)),
+            |epoch| {
+                if let Some(observer) = opts.startup_observer() {
+                    observer.observe(crate::runtime::StartupEvent::LeaseAcquired { epoch });
+                }
+                crate::engine::handoff::recovery::verify_activation(opts, &storage_path.root, scope)
+            },
         )?;
         let validity = lease.lease_validity();
         let mut startup_lease = StartupLease::start_acquired(
@@ -105,12 +122,16 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             timeout,
         )?;
         startup_lease.cleanup_observer = opts.startup_observer();
-        if let Some(observer) = &startup_lease.cleanup_observer {
-            observer.observe(crate::runtime::StartupEvent::LeaseAcquired {
-                epoch: startup_lease.writer_epoch,
-            });
-        }
         check_scope(scope, "local journal acquisition")?;
+        let recovered = recovered.finish(
+            &mut journal,
+            memory.recovery_memtables(),
+            &memory.flush,
+            opts.compression_policy(),
+            scope,
+        )?;
+        crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
+        check_scope(scope, "orphaned spill cleanup")?;
         let startup = LocalStartup {
             db_path: &storage_path.db_path,
             fs: storage_path.root.clone(),
@@ -145,7 +166,6 @@ impl TryFrom<SelectedLocalStartup<'_>> for (Engine, Option<StartupAdmission>) {
             storage_path,
             authority: StartupAuthority::Facade {
                 lease: Box::new(startup_lease),
-                cache: None,
             },
         }
         .start(opts, scope, start)
@@ -161,6 +181,7 @@ impl StartedRuntime {
     ) -> MidgeResult<Self> {
         let recovered_sequence = recovered.recovered_sequence;
         let recovered_cf_metas = recovered.recovered_cf_metas;
+        let local_storage = recovered.runtime_config.local_storage.clone();
         let max_replayable_txn_bytes = recovered.runtime_config.max_replayable_txn_bytes;
         let (runtime_inst, _) = Runtime::new();
         recovered.state.limits.memtable_size_limit = opts.runtime_memtable_size_limit();
@@ -194,6 +215,7 @@ impl StartedRuntime {
         Ok(Self {
             memory,
             max_replayable_txn_bytes,
+            local_storage,
             #[cfg(feature = "internal-testing")]
             metadata_accounting,
             runtime,
@@ -261,8 +283,9 @@ impl FacadeAssembly {
             crate::runtime::transaction_spill::TransactionMemoryPool::with_budget(
                 started.memory.transactions.clone(),
                 started.memory.transaction_spill.clone(),
-                opts.local_storage_budget_bytes(),
+                opts.working_storage_budget_bytes(),
             )
+            .with_local_storage(started.local_storage)
             .with_batch_replay_limit(started.max_replayable_txn_bytes),
         );
         #[cfg(feature = "otel")]
@@ -290,6 +313,9 @@ impl FacadeAssembly {
             simulated_cloud_mode: matches!(opts.storage(), Storage::CloudSimulated { .. }),
             backup_source: if opts.injected_object_store().is_some() {
                 None
+            } else if matches!(opts.storage(), Storage::CloudSimulated { .. }) {
+                // The simulator serves shared objects beside the private cache.
+                root_host_directory.and_then(|cache| cache.parent().map(std::path::Path::to_owned))
             } else {
                 root_host_directory
             },
@@ -341,88 +367,63 @@ impl EngineStartup {
         start: std::time::Instant,
     ) -> MidgeResult<(Engine, Option<crate::runtime::StartupAdmission>)> {
         check_scope(scope, "startup entry")?;
-        let memory = crate::runtime::memory::EngineMemory::new(opts);
         Self::trace_open(opts);
-        let mut storage_path = StartupStoragePath::resolve_scoped(opts, scope)?;
-        check_scope(scope, "storage path preparation")?;
-        let cache = crate::engine::handoff::PrivateCache::reserve(opts, &storage_path.root)?;
-        check_scope(scope, "private cache reservation")?;
+        match opts.storage() {
+            Storage::Local { .. } => SelectedLocalStartup { opts, scope, start }.try_into(),
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => {
+                selected_cloud::ConfiguredCloudStartup { opts, scope, start }.try_into()
+            }
+            Storage::InMemory => Self::open_in_memory(opts, scope, start),
+        }
+    }
 
-        let minimum_epoch = super::timing::measure("lease_epoch_floor", || {
-            if let Some(scope) = scope {
-                super::epoch_floor::StartupEpochFloor::discover_within(opts, &storage_path, scope)
-            } else {
-                super::epoch_floor::StartupEpochFloor::discover(opts, &storage_path)
-            }
+    fn open_in_memory(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+        start: Instant,
+    ) -> MidgeResult<(Engine, Option<StartupAdmission>)> {
+        let memory = EngineMemory::new(opts);
+        let storage_path = super::timing::measure("storage_materialization", || {
+            StartupStoragePath::resolve_scoped(opts, scope)
         })?;
-        check_scope(scope, "lease epoch discovery")?;
-        let startup_lease = super::timing::measure("lease_acquisition", || {
-            if let Some(scope) = scope {
-                StartupLease::acquire_within(opts, &storage_path, minimum_epoch, scope)
-            } else {
-                StartupLease::acquire(opts, &storage_path, minimum_epoch)
-            }
-        })?;
+        let lease = match scope {
+            Some(scope) => StartupLease::acquire_within(opts, &storage_path, 0, scope)?,
+            None => StartupLease::acquire(opts, &storage_path, 0)?,
+        };
         if let Some(observer) = opts.startup_observer() {
             observer.observe(crate::runtime::StartupEvent::LeaseAcquired {
-                epoch: startup_lease.writer_epoch,
+                epoch: lease.writer_epoch,
             });
         }
-        check_scope(scope, "lease acquisition")?;
-        crate::engine::handoff::recovery::verify_activation(
-            opts,
-            &storage_path.root,
-            startup_lease.leader_store.as_deref(),
+        check_scope(scope, "memory engine initialization")?;
+        let state = RuntimeState::recover(
+            &storage_path.db_path,
+            true,
+            storage_path.root.clone(),
+            cntryl_midge_durability::RecoveryPolicy::Strict,
+            lease.writer_epoch,
+            None,
             scope,
         )?;
-        storage_path.detect_database()?;
-        if storage_path.held_database {
-            crate::runtime::transaction_spill::cleanup_orphaned_runs(storage_path.root.as_ref())?;
-        }
-        check_scope(scope, "orphaned spill cleanup")?;
-        let materialized = super::timing::measure("storage_materialization", || {
-            RuntimeStorageMaterialization::materialize_scoped(
-                opts,
-                &storage_path,
-                &startup_lease,
-                &memory,
-                scope,
-            )
-        })?;
-        check_scope(scope, "storage materialization")?;
-        let recovery_span = tracing::info_span!(
-            "midge.recovery",
-            error.type = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
+        let runtime_config = RuntimeStorageMaterialization::local_runtime_config(
+            opts,
+            &lease,
+            opts.cloud_runtime_policy(),
+            &memory,
+            scope,
         );
-        let recovered = recovery_span.in_scope(|| {
-            super::timing::measure("replay_and_repair", || {
-                if let Some(scope) = scope {
-                    RuntimeRecoveryMaterialization::replay_and_repair_within(
-                        materialized,
-                        storage_path.held_database,
-                        opts.recovery_policy(),
-                        scope,
-                    )
-                } else {
-                    RuntimeRecoveryMaterialization::replay_and_repair(
-                        materialized,
-                        storage_path.held_database,
-                        opts.recovery_policy(),
-                    )
-                }
-            })
-        });
-        cntryl_midge_core::telemetry::spans::record_result(&recovery_span, &recovered);
-        let recovered = recovered?;
-        check_scope(scope, "replay and repair")?;
         RecoveredEngine {
-            recovered,
+            recovered: RuntimeRecoveryMaterialization {
+                recovered_sequence: state.applied_sequence,
+                recovered_cf_metas: state.manifest.column_families.clone(),
+                state,
+                runtime_config,
+                cloud_wal_recovery_memory: None,
+            },
             memory,
             storage_path,
             authority: StartupAuthority::Facade {
-                lease: Box::new(startup_lease),
-                cache,
+                lease: Box::new(lease),
             },
         }
         .start(opts, scope, start)
