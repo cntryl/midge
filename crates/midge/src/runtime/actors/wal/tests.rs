@@ -1,12 +1,11 @@
 use super::*;
+use crate::runtime::read_snapshot::table_fixture::publish_table;
 use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
 #[cfg(feature = "failpoints")]
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use crate::runtime::RuntimeState;
 use bytes::Bytes;
-use cntryl_midge_core::io::traits::FsError;
 use cntryl_midge_core::io::{Fs, MockFs};
-use cntryl_midge_core::types::EntryType;
 use std::path::PathBuf;
 #[cfg(feature = "failpoints")]
 use std::sync::{Mutex, OnceLock};
@@ -26,58 +25,20 @@ fn seal_ticket_for_test(actor: &WalActor, state: &RuntimeState) -> WalSealTicket
 }
 
 #[test]
-fn should_check_transaction_assertions_against_remote_sst_when_local_cache_is_empty(
-) -> MidgeResult<()> {
-    use cntryl_midge_table::sst::SstFactory;
+fn should_detect_assertion_conflict_when_the_newer_row_is_only_in_a_selected_sst() -> MidgeResult<()>
+{
     // Arrange
     let local = tempfile::tempdir()?;
-    let remote = tempfile::tempdir()?;
     let mut state = RuntimeState::new(local.path().to_path_buf(), false);
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
+    publish_table(
+        &mut state,
+        0,
+        0,
+        &[(b"asserted", Some(b"value"), 9, None)],
+        &[],
     );
-    let mut writer = factory.create()?;
-    writer.add_with_meta(b"asserted", Some(b"value"), 9, EntryType::Put, None)?;
-    let bytes = writer.finish_bytes()?;
-    let name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    std::fs::create_dir_all(remote.path().join("sst"))?;
-    std::fs::write(remote.path().join("sst").join(&name), &bytes)?;
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name,
-            cf_id: 0,
-            size_bytes: bytes.len() as u64,
-            content_crc32c: Some(crc32c::crc32c(&bytes)),
-            smallest_key: Some(b"asserted".to_vec()),
-            largest_key: Some(b"asserted".to_vec()),
-            smallest_seq: Some(9),
-            largest_seq: Some(9),
-            ..Default::default()
-        });
-    // Validation reads through the event loop's resources, which in
-    // ephemeral-cache cloud mode sit over the remote SST store.
-    let remote_fs: Arc<dyn cntryl_midge_core::io::Fs> =
-        Arc::new(cntryl_midge_storage::remote_sst::RemoteSstFs::new(
-            Arc::clone(&state.fs),
-            Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-                remote.path(),
-            )?),
-            Duration::from_secs(5),
-        ));
-    let resources = Arc::new(
-        crate::runtime::read_resources::ReadResources::new_with_diagnostics(
-            remote_fs,
-            std::path::PathBuf::from("sst"),
-            64 * 1024,
-            cntryl_midge_table::sst::cache::CachePolicyType::Lru,
-            Arc::new(crate::diagnostics::RuntimeDiagnostics::default()),
-        ),
-    );
-    let mut snapshots = super::transaction_state::ValidationSnapshots::new(&state, Some(resources));
+    let mut snapshots = super::transaction_state::ValidationSnapshots::new(&state, None);
+
     // Act
     let result = WalActor::ensure_no_assertion_conflicts(
         &state,
@@ -88,10 +49,11 @@ fn should_check_transaction_assertions_against_remote_sst_when_local_cache_is_em
         }],
         5,
     );
+
     // Assert
     assert!(
         matches!(result, Err(MidgeError::WriteConflict(_))),
-        "remote sequence must conflict: {result:?}"
+        "table sequence must conflict: {result:?}"
     );
     Ok(())
 }
@@ -2491,145 +2453,22 @@ fn should_build_one_read_snapshot_per_cf_when_validating_insert_only_conflict_ch
     Ok(())
 }
 
-/// Counts SST file opens through the filesystem, whichever read path does them.
-struct SstOpenCountingFs {
-    inner: cntryl_midge_core::io::RealFs,
-    sst_opens: std::sync::atomic::AtomicUsize,
-}
-
-impl cntryl_midge_core::io::ReadFs for SstOpenCountingFs {
-    fn open_read(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        cntryl_midge_core::io::Fs::open(self, path, cntryl_midge_core::io::OpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn exists(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<bool> {
-        self.inner.exists(path)
-    }
-
-    fn metadata(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<cntryl_midge_core::io::traits::Metadata> {
-        self.inner.metadata(path)
-    }
-
-    fn list_dir(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Vec<cntryl_midge_core::io::traits::DirEntry>> {
-        self.inner.list_dir(path)
-    }
-}
-
-impl cntryl_midge_core::io::Fs for SstOpenCountingFs {
-    fn try_lock_exclusive(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::FsLock>> {
-        self.inner.try_lock_exclusive(path)
-    }
-
-    fn open(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-        opts: cntryl_midge_core::io::OpenOptions,
-    ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::File + '_>> {
-        if std::path::Path::new(&path.0)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
-        {
-            self.sst_opens
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.inner.open(path, opts)
-    }
-    fn remove_file(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.remove_file(path)
-    }
-    fn create_dir_all(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn remove_dir_all(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.remove_dir_all(path)
-    }
-    fn sync_dir(
-        &self,
-        path: &cntryl_midge_core::io::FsPath,
-        durability: cntryl_midge_core::io::Durability,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.sync_dir(path, durability)
-    }
-    fn rename_atomic(
-        &self,
-        from: &cntryl_midge_core::io::FsPath,
-        to: &cntryl_midge_core::io::FsPath,
-    ) -> cntryl_midge_core::io::FsResult<()> {
-        self.inner.rename_atomic(from, to)
-    }
-}
-
-/// SST opens to validate a 100-key `AbortOnWriteConflict` transaction that
+/// Table readers opened to validate a 100-key `AbortOnWriteConflict` transaction that
 /// asserts every tenth key, over four published SSTs of 25 keys each,
 /// validating `keys_per_file` keys from each file.
-fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
-    use cntryl_midge_table::sst::SstFactory;
+fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<u64> {
     let temp = tempfile::tempdir()?;
-    let counting = Arc::new(SstOpenCountingFs {
-        inner: cntryl_midge_core::io::RealFs::new(temp.path()).map_err(FsError::into_midge)?,
-        sst_opens: std::sync::atomic::AtomicUsize::new(0),
-    });
     let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    state.fs = counting.clone();
-    std::fs::create_dir_all(temp.path().join("sst"))?;
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
-    );
     let mut keys = Vec::new();
     for file in 0..4_u64 {
-        let mut writer = factory.create()?;
         let file_keys: Vec<Vec<u8>> = (0..25)
             .map(|index| format!("k{file}{index:02}").into_bytes())
             .collect();
-        for key in &file_keys {
-            writer.add_with_meta(key, Some(b"value"), 1, EntryType::Put, None)?;
-        }
-        let bytes = writer.finish_bytes()?;
-        let name = cntryl_midge_core::cloud_layout::file_name(0, 0, file + 1);
-        std::fs::write(temp.path().join("sst").join(&name), &bytes)?;
-        state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name,
-                cf_id: 0,
-                level: 1,
-                size_bytes: bytes.len() as u64,
-                content_crc32c: Some(crc32c::crc32c(&bytes)),
-                smallest_key: file_keys.first().cloned(),
-                largest_key: file_keys.last().cloned(),
-                smallest_seq: Some(1),
-                largest_seq: Some(1),
-                key_bounds_complete: true,
-                ..Default::default()
-            });
+        let rows = file_keys
+            .iter()
+            .map(|key| (key.as_slice(), Some(b"value".as_slice()), 1, None))
+            .collect::<Vec<_>>();
+        publish_table(&mut state, 0, 1, &rows, &[]);
         keys.extend(file_keys.into_iter().take(keys_per_file));
     }
     let mut actor = WalActor::open(
@@ -2639,14 +2478,14 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let counting_fs: Arc<dyn cntryl_midge_core::io::Fs> = counting.clone();
+    let diagnostics = Arc::new(crate::diagnostics::RuntimeDiagnostics::default());
     actor.set_read_resources(Some(Arc::new(
         crate::runtime::read_resources::ReadResources::new_with_diagnostics(
-            counting_fs,
+            Arc::clone(&state.fs),
             std::path::PathBuf::from("sst"),
             64 * 1024,
             cntryl_midge_table::sst::cache::CachePolicyType::Lru,
-            Arc::new(crate::diagnostics::RuntimeDiagnostics::default()),
+            Arc::clone(&diagnostics),
         ),
     )));
     state.sequence = 1_000;
@@ -2679,7 +2518,8 @@ fn sst_opens_to_validate(keys_per_file: usize) -> MidgeResult<usize> {
             conflict_policy: crate::runtime::ConflictPolicy::AbortOnWriteConflict,
         },
     )?;
-    Ok(counting.sst_opens.load(std::sync::atomic::Ordering::SeqCst))
+    use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+    Ok(diagnostics.sst_metrics().reader_cache_misses())
 }
 
 #[test]

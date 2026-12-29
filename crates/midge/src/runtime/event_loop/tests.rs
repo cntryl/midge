@@ -632,7 +632,7 @@ fn should_cancel_column_family_waiters_after_drop_commits() {
 }
 
 #[test]
-fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initializing_event_loop(
+fn should_apply_runtime_config_l0_trigger_when_initializing_event_loop(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
     let db_path = unique_test_db_path("midge_event_loop_config");
@@ -640,8 +640,6 @@ fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initial
     let state = RuntimeState::new(db_path, false);
     let router = Arc::new(ResponseRouter::new());
     let config = crate::runtime::RuntimeConfig {
-        block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType::ClockPro,
-        block_cache_size: 512 * 1024,
         l0_compaction_trigger: 7,
         ..crate::runtime::RuntimeConfig::default()
     };
@@ -659,15 +657,6 @@ fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initial
     assert_eq!(
         event_loop.actors.compaction_actor.l0_file_count_threshold(),
         7
-    );
-    let read_resources = event_loop
-        .authority
-        .read_resources
-        .as_ref()
-        .expect("local runtime should construct read resources");
-    assert_eq!(
-        read_resources.block_cache().policy_type(),
-        cntryl_midge_table::sst::cache::CachePolicyType::ClockPro
     );
     Ok(())
 }

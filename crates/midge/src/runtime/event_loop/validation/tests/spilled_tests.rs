@@ -164,16 +164,7 @@ fn assert_rejected_spill_recovers(event_loop: EventLoop) -> MidgeResult<()> {
     drop(event_loop);
     let recovered = crate::runtime::state::RuntimeState::try_new(path, false)?;
     assert_eq!(recovered.applied_sequence, 7);
-    let family = recovered.get_cf(0).unwrap();
-    let snapshot = ReadSnapshot::new(
-        Arc::clone(&family.memtable),
-        family.immutable_memtables.clone(),
-        recovered.manifest.files.clone(),
-        Arc::clone(&recovered.fs),
-        std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
-        false,
-        u64::MAX,
-    );
+    let snapshot = crate::runtime::read_snapshot::table_fixture::snapshot_of(&recovered, 0);
     assert_eq!(snapshot.get(b"m", 7)?, Some(b"value".to_vec()));
     assert_eq!(snapshot.get(b"n", 7)?, None);
     Ok(())

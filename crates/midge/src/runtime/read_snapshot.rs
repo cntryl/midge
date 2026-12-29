@@ -8,8 +8,6 @@ use crate::runtime::read_resources::ReadResources;
 use crate::runtime::sst_read_view::{LevelRangeCandidates, RangeCandidates, SstReadView};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
-#[cfg(test)]
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use cntryl_midge_durability::metadata::FileMeta;
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -79,6 +77,8 @@ mod selected;
 #[cfg(test)]
 mod selected_tests;
 mod snapshot;
+#[cfg(test)]
+pub(crate) mod table_fixture;
 
 pub(crate) use scan::SnapshotScan;
 pub(crate) use selected::{PreparedCloudView, SelectedTables};
