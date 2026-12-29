@@ -1,4 +1,8 @@
 use super::*;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::simulation::crash_fs::{
+    CrashDevice, Fault, FaultEffect, FaultError, FaultOp,
+};
 
 #[test]
 fn should_reject_spilled_transaction_before_wal_write_when_preflight_finds_duplicate_sequence(
@@ -109,85 +113,6 @@ fn append_admission_test_transaction(
         actor
             .append_prepared_transactions(state, vec![prepared])
             .map(|_| ())
-    }
-}
-
-struct UncertainAppendWriter {
-    timeout: bool,
-}
-
-impl UncertainAppendWriter {
-    fn failure(&self) -> cntryl_midge_durability::wal::traits::WalAppendError {
-        let error = if self.timeout {
-            MidgeError::Timeout("append remains in flight".into())
-        } else {
-            MidgeError::NoSpace("partial append could not roll back".into())
-        };
-        cntryl_midge_durability::wal::traits::WalAppendError::unknown(error)
-    }
-}
-
-impl WalWriter for UncertainAppendWriter {
-    fn supports_sequenced_submission(&self) -> bool {
-        true
-    }
-
-    fn submit_sequenced_batch(
-        &self,
-        _prefix: cntryl_midge_durability::wal::append_completion::WalAppendPrefix,
-        _units: Vec<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
-        _timeout: std::time::Duration,
-        _group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-    ) -> Option<
-        Result<
-            cntryl_midge_durability::wal::append_completion::WalPendingAppend,
-            cntryl_midge_durability::wal::traits::WalAppendError,
-        >,
-    > {
-        Some(Err(self.failure()))
-    }
-
-    fn submit_spill(
-        &self,
-        _spill: cntryl_midge_durability::wal::spill::SpillGroup,
-        _timeout: std::time::Duration,
-        _group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-        _workspace: Option<cntryl_midge_core::common::resource_budget::ResourceReservation>,
-    ) -> Option<
-        Result<
-            cntryl_midge_durability::wal::spill::PendingSpill,
-            cntryl_midge_durability::wal::traits::WalAppendError,
-        >,
-    > {
-        Some(Err(self.failure()))
-    }
-
-    fn append_record_accounted(
-        &self,
-        _record: &WalRecord,
-    ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-        Err(self.failure())
-    }
-
-    fn append_batch_accounted(
-        &self,
-        records: &[WalRecord],
-    ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-        records.first().map_or_else(
-            || Ok(self.current_pos()),
-            |record| self.append_record_accounted(record),
-        )
-    }
-
-    fn current_pos(&self) -> u64 {
-        0
-    }
-    fn sync_with_timeout(&self, _timeout: std::time::Duration) -> MidgeResult<()> {
-        Ok(())
-    }
-
-    fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
-        cntryl_midge_durability::wal::traits::unsealable::tail()
     }
 }
 
@@ -334,16 +259,48 @@ fn should_keep_append_retryable_when_wal_admission_is_refused_before_any_write()
 #[test]
 fn should_require_recovery_when_failed_append_has_no_rollback_proof() -> MidgeResult<()> {
     for (spilled, timeout) in [(false, false), (false, true), (true, false), (true, true)] {
-        // Arrange
+        // Arrange: either the segment write fails, or the append is still in
+        // flight when the caller's deadline expires.
         let temp = tempfile::tempdir()?;
-        let (mut state, mut actor) = open_cloud_async_actor(temp.path())?;
-        actor.replace_writer_for_test(Box::new(UncertainAppendWriter { timeout }));
+        let device = CrashDevice::new();
+        let memory = ResourceBudget::new(8 * 1024 * 1024);
+        let mut state = RuntimeState::try_from(crate::runtime::state::LocalStartup {
+            db_path: temp.path(),
+            fs: Arc::new(device.fs()),
+            owner: [1; 16],
+            memory: &memory,
+            timeout: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+        })?;
+        let mut actor = WalActor::open(
+            &state,
+            DurabilityPolicy::CloudAsync,
+            BatchConfig::default(),
+            1,
+            std::time::Duration::from_millis(200),
+        )?;
+        if timeout {
+            actor.set_write_authority_for_test(Arc::new(|operation: &mut dyn FnMut()| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                operation();
+                Ok(())
+            }));
+        }
+        let fault = (!timeout).then(|| {
+            device.inject(Fault {
+                op: FaultOp::Write,
+                path: cntryl_midge_durability::selection::local::segment_path(1).0,
+                nth: 1,
+                effect: FaultEffect::Before,
+                error: FaultError::NoSpace,
+            })
+        });
 
         // Act
         let first = append_admission_test_transaction(&mut actor, &mut state, temp.path(), spilled);
         let later = append_admission_test_transaction(&mut actor, &mut state, temp.path(), spilled);
 
         // Assert: disk trouble needs a restart. It is not lost lease authority.
+        assert!(fault.is_none_or(|fault| device.fired(fault)));
         assert!(
             matches!(first, Err(MidgeError::OutcomeUnknown(_))),
             "{first:?}"

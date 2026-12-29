@@ -307,11 +307,13 @@ pub(in crate::runtime::event_loop) fn create_test_event_loop(
 ) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
     let state = create_test_state();
     let router = Arc::new(ResponseRouter::new());
+    let writer_epoch = state.writer_epoch;
     EventLoop::new(
         state,
         false,
         router,
         crate::runtime::RuntimeConfig {
+            writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },
@@ -326,11 +328,13 @@ pub(in crate::runtime::event_loop) fn create_test_local_event_loop(
 
     let state = RuntimeState::new(db_path, false);
     let router = Arc::new(ResponseRouter::new());
+    let writer_epoch = state.writer_epoch;
     EventLoop::new(
         state,
         false,
         router,
         crate::runtime::RuntimeConfig {
+            writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },
@@ -641,6 +645,7 @@ fn should_apply_runtime_config_l0_trigger_when_initializing_event_loop(
     let router = Arc::new(ResponseRouter::new());
     let config = crate::runtime::RuntimeConfig {
         l0_compaction_trigger: 7,
+        writer_epoch: state.writer_epoch,
         ..crate::runtime::RuntimeConfig::default()
     };
 

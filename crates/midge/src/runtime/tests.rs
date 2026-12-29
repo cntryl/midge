@@ -23,6 +23,7 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
             max_admission_delay: delay,
             ..Default::default()
         },
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime.start_with_config(state, config)?;
@@ -173,7 +174,11 @@ impl SpilledRuntime {
         std::fs::create_dir_all(&db_path).expect("create db directory");
         let state = RuntimeState::new(db_path.clone(), false);
         let (runtime, _) = Runtime::new();
-        let (runtime, handle) = runtime.start_with_config(state, RuntimeConfig::default())?;
+        let config = RuntimeConfig {
+            writer_epoch: state.writer_epoch,
+            ..RuntimeConfig::default()
+        };
+        let (runtime, handle) = runtime.start_with_config(state, config)?;
         Ok(Self {
             runtime,
             handle,
@@ -830,6 +835,7 @@ fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit(
             pending_compaction_hard_limit: Some(1024),
             ..Default::default()
         },
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (runtime, _) = Runtime::new();
@@ -1472,6 +1478,7 @@ fn should_answer_outcome_unknown_for_pending_apply_transaction_given_event_loop_
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
     let config = RuntimeConfig {
         wal_durability_policy: DurabilityPolicy::Strict,
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime
@@ -1552,6 +1559,7 @@ fn should_finish_accepted_transaction_given_caller_times_out_before_event_loop_r
     let config = RuntimeConfig {
         wal_durability_policy: DurabilityPolicy::Strict,
         runtime_response_timeout: Duration::from_millis(20),
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime
