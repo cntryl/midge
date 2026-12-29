@@ -3,7 +3,7 @@
 
 use super::{
     super::{is_temporary, Control, ControlStore, MidgeError},
-    objects, Candidate, Identity, MidgeResult, OperationDeadline, Tier,
+    objects, Candidate, Identity, MidgeResult, OperationDeadline, ResourceBudget, Tier,
 };
 use crate::selection::remote::stores::Purpose;
 use parking_lot::Mutex;
@@ -41,6 +41,7 @@ impl Sweep {
         owner: Control,
         generation: u64,
         candidates: Vec<Candidate>,
+        windows: ResourceBudget,
         deadline: OperationDeadline,
     ) -> Option<Self> {
         let tables = candidates
@@ -56,6 +57,7 @@ impl Sweep {
             owner,
             generation,
             deadline,
+            windows,
             stopped: stopped.clone(),
         };
         let thread = std::thread::Builder::new()
@@ -90,6 +92,7 @@ struct Pass {
     owner: Control,
     generation: u64,
     deadline: OperationDeadline,
+    windows: ResourceBudget,
     stopped: Arc<AtomicBool>,
 }
 
@@ -112,13 +115,17 @@ impl Pass {
         }
         let outcome = Mutex::new(Outcome::default());
         let workers = WORKERS.min(candidates.len());
+        if workers == 0 {
+            return outcome.into_inner();
+        }
+        let window = objects::window_size(&self.windows, workers);
         let queue = Mutex::new(candidates);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 // Fewer threads than intended only make this pass slower.
                 let _ = std::thread::Builder::new()
                     .name("midge-cloud-reclaim".into())
-                    .spawn_scoped(scope, || self.work(&queue, &outcome));
+                    .spawn_scoped(scope, || self.work(&queue, &outcome, window));
             }
         });
         let mut outcome = outcome.into_inner();
@@ -147,10 +154,10 @@ impl Pass {
             && root.generation >= self.generation)
     }
 
-    fn work(&self, queue: &Mutex<Vec<Candidate>>, outcome: &Mutex<Outcome>) {
+    fn work(&self, queue: &Mutex<Vec<Candidate>>, outcome: &Mutex<Outcome>, window: usize) {
         let io = self.store.io(&self.deadline);
         while self.is_live() {
-            let Some(candidate) = queue.lock().pop() else {
+            let Some(mut candidate) = queue.lock().pop() else {
                 return;
             };
             let provider = match candidate.tier {
@@ -158,13 +165,10 @@ impl Pass {
                 Tier::Wal | Tier::History => &io.wal,
                 Tier::Table(..) => &io.sst,
             };
-            let result = objects::verify_and_delete(
-                provider,
-                &candidate.key,
-                &candidate.metadata,
-                candidate.digest,
-                &self.store.edit_memory,
-            );
+            let result =
+                objects::verify_and_delete(provider, &mut candidate, &self.windows, window, || {
+                    self.is_live()
+                });
             match result {
                 Ok(()) => {
                     if let Tier::Table(id, _) = candidate.tier {

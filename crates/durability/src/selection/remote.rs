@@ -402,7 +402,7 @@ impl ControlStore {
     /// verification of the immutable metadata objects.
     #[must_use]
     pub fn with_catalog_budget(mut self, memory: &ResourceBudget) -> Self {
-        self.edit_memory = memory.child(super::CONTROL_LIMIT);
+        self.edit_memory = memory.child(super::CONTROL_LIMIT.min(memory.limit()));
         self
     }
 

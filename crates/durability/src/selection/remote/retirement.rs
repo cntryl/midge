@@ -11,6 +11,8 @@ use std::{collections::BTreeSet, sync::Weak};
 
 mod objects;
 mod sweep;
+#[cfg(test)]
+mod tests;
 
 const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// Every publication replaces a root, and most replace a history page. Each
@@ -45,6 +47,7 @@ struct Candidate {
     key: String,
     metadata: ObjectMetadata,
     digest: Fingerprint,
+    verification: objects::Verification,
     _charge: ResourceReservation,
 }
 
@@ -64,6 +67,7 @@ impl Candidate {
 
 pub(super) struct Retirement {
     memory: ResourceBudget,
+    windows: ResourceBudget,
     cuts: Mutex<Vec<Weak<Cut>>>,
     pending: Vec<Candidate>,
     /// Confirmed deletions whose catalog entries are still selected.
@@ -82,6 +86,7 @@ impl Retirement {
     pub(super) fn new(memory: &ResourceBudget) -> Self {
         Self {
             memory: memory.clone(),
+            windows: objects::window_budget(memory),
             cuts: Mutex::default(),
             pending: Vec::new(),
             deleted: BTreeSet::new(),
@@ -172,7 +177,7 @@ impl Retirement {
         if metadata.generation.is_none() {
             return Ok(None);
         }
-        // Include growth in the staging vector and the eventual idle queue.
+        // Include the retained digest state and growth in both queues.
         let slots = if matches!(tier, Tier::Wal) { 4 } else { 2 };
         let bytes = slots * size_of::<Candidate>()
             + key.capacity()
@@ -188,6 +193,7 @@ impl Retirement {
             key,
             metadata,
             digest,
+            verification: objects::Verification::default(),
             _charge: charge,
         }))
     }
@@ -384,6 +390,7 @@ impl Writer {
             self.current.clone(),
             self.selected.generation,
             ready,
+            self.retirement.windows.clone(),
             deadline.earlier(OperationDeadline::from_budget(left)),
         );
         self.retirement.sweep.is_some()
