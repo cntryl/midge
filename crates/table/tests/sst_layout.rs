@@ -42,7 +42,7 @@ fn point(key: Vec<u8>) -> v12::Point {
 fn should_return_the_same_raw_points_when_mixed_probes_are_resident() {
     // Arrange
     let rows = raw_points::raw_point_rows::Rows::new();
-    let (_directory, fs) = raw_points::write(&rows);
+    let (_directory, fs) = raw_points::write(&rows, raw_points::raw_point_rows::PAGE_BYTES);
     let reader = raw_points::open(&fs);
     let lookup = |key: &[u8]| raw_points::lookup(&reader, key);
 
@@ -55,6 +55,27 @@ fn should_return_the_same_raw_points_when_mixed_probes_are_resident() {
     assert!(before.1 > 0, "warmup must read the data pages");
     assert_eq!(resident_probes, probes);
     assert_eq!(reader.read_counts(), before, "all pages must stay resident");
+}
+
+#[test]
+fn should_admit_one_data_page_when_each_point_hit_opens_a_fresh_reader() {
+    // Arrange
+    let rows = raw_points::raw_point_rows::Rows::new();
+    let probes = rows.cold_probes();
+    for page_bytes in [32 * 1024, raw_points::raw_point_rows::PAGE_BYTES] {
+        let (_directory, fs) = raw_points::write(&rows, page_bytes);
+        for probe in &probes {
+            let reader = raw_points::open(&fs);
+            let before = reader.read_counts();
+
+            // Act
+            let result = raw_points::lookup(&reader, &probe.key);
+
+            // Assert
+            let (decoded, _) = raw_points::check_cold_hit(&reader, probe, &result, before);
+            assert!(decoded > 0);
+        }
+    }
 }
 
 #[test]

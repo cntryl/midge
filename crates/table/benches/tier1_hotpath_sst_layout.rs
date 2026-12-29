@@ -1,12 +1,13 @@
-//! Point lookup with preloaded data pages. Compare routing separately from
-//! the cost of reading and decompressing a page.
+//! Point lookup with warm data pages or a fresh reader for each hit.
 #[path = "../tests/fixtures/raw_points.rs"]
 mod raw_points;
 mod sst_layout;
 
-use cntryl_stress::{black_box, stress, stress_main, StressContext};
-use raw_points::raw_point_rows::{Rows, DATA_CACHE_BYTES, PAGE_BYTES, READ_BUDGET_BYTES, SNAPSHOT};
-use sst_layout::{point, Fixture};
+use cntryl_stress::{black_box, stress, stress_main, ObservationUnit, StressContext};
+use raw_points::raw_point_rows::{
+    Rows, COLD_PROBES, DATA_CACHE_BYTES, PAGE_BYTES, READ_BUDGET_BYTES, SNAPSHOT,
+};
+use sst_layout::{observation, point, Fixture};
 
 fn run(ctx: &mut StressContext, page_bytes: usize) {
     let fixture = Fixture::new(page_bytes);
@@ -60,14 +61,9 @@ fn warm_64k(ctx: &mut StressContext) {
     metadata(component = "sst_layout", scenario = "warm_raw_mixed_64k")
 )]
 fn warm_raw_mixed_64k(ctx: &mut StressContext) {
-    ctx.parameter("format", "V12");
-    ctx.parameter("page_bytes", PAGE_BYTES);
-    ctx.parameter("read_budget_bytes", READ_BUDGET_BYTES);
-    ctx.parameter("data_cache_bytes", DATA_CACHE_BYTES);
-    ctx.parameter("snapshot", SNAPSHOT);
-    ctx.parameter("logical_unit", "point_lookup");
+    raw_parameters(ctx, PAGE_BYTES);
     let rows = Rows::new();
-    let (_directory, fs) = raw_points::write(&rows);
+    let (_directory, fs) = raw_points::write(&rows, PAGE_BYTES);
     let reader = raw_points::open(&fs);
     let probes = rows.warm(|key| raw_points::lookup(&reader, key));
     drop(rows);
@@ -80,6 +76,100 @@ fn warm_raw_mixed_64k(ctx: &mut StressContext) {
         }
     });
     assert_eq!(reader.read_counts(), before, "all pages must stay resident");
+}
+
+fn raw_parameters(ctx: &mut StressContext, page_bytes: usize) {
+    ctx.parameter("format", "V12");
+    ctx.parameter("page_bytes", page_bytes);
+    ctx.parameter("read_budget_bytes", READ_BUDGET_BYTES);
+    ctx.parameter("data_cache_bytes", DATA_CACHE_BYTES);
+    ctx.parameter("snapshot", SNAPSHOT);
+    ctx.parameter("logical_unit", "point_lookup");
+}
+
+fn cold_raw(ctx: &mut StressContext, page_bytes: usize) {
+    raw_parameters(ctx, page_bytes);
+    ctx.parameter("cold_probes", COLD_PROBES);
+    let rows = Rows::new();
+    let (_directory, fs) = raw_points::write(&rows, page_bytes);
+    let probes = rows.cold_probes();
+    drop(rows);
+
+    // Collect byte counts and check the exact hit outside the timed operation.
+    let mut payload = Vec::with_capacity(COLD_PROBES);
+    let mut metadata = Vec::with_capacity(COLD_PROBES);
+    for probe in &probes {
+        let reader = raw_points::open(&fs);
+        let before = reader.read_counts();
+        let result = raw_points::lookup(&reader, &probe.key);
+        let (decoded, routing) = raw_points::check_cold_hit(&reader, probe, &result, before);
+        payload.push(decoded);
+        metadata.push(routing);
+    }
+    payload.sort_unstable();
+    metadata.sort_unstable();
+    observation(
+        ctx,
+        "decoded_data_page_bytes_p50",
+        payload[COLD_PROBES / 2],
+        ObservationUnit::Bytes,
+    );
+    observation(
+        ctx,
+        "decoded_data_page_bytes_max",
+        payload[COLD_PROBES - 1],
+        ObservationUnit::Bytes,
+    );
+    observation(
+        ctx,
+        "v12_open_tail_read_bytes",
+        raw_points::open(&fs).read_counts().0,
+        ObservationUnit::Bytes,
+    );
+    observation(
+        ctx,
+        "v12_first_hit_metadata_read_bytes_p50",
+        metadata[COLD_PROBES / 2],
+        ObservationUnit::Bytes,
+    );
+    observation(
+        ctx,
+        "v12_first_hit_metadata_read_bytes_max",
+        metadata[COLD_PROBES - 1],
+        ObservationUnit::Bytes,
+    );
+
+    let mut next = probes.iter().cycle();
+    let (case, probe, result) = ctx
+        .benchmark(format!("raw_first_hit_{page_bytes}"))
+        .measure_with_setup(
+            || {
+                let reader = raw_points::open(&fs);
+                let before = reader.read_counts();
+                (Box::new((reader, before)), next.next().unwrap())
+            },
+            |(case, probe)| {
+                let result = black_box(raw_points::lookup(&case.0, black_box(&probe.key)));
+                (case, probe, result)
+            },
+        );
+    raw_points::check_cold_hit(&case.0, probe, &result, case.1);
+}
+
+#[stress(
+    tier = 1,
+    metadata(component = "sst_layout", scenario = "cold_raw_64k")
+)]
+fn cold_raw_64k(ctx: &mut StressContext) {
+    cold_raw(ctx, PAGE_BYTES);
+}
+
+#[stress(
+    tier = 1,
+    metadata(component = "sst_layout", scenario = "cold_raw_32k")
+)]
+fn cold_raw_32k(ctx: &mut StressContext) {
+    cold_raw(ctx, 32 * 1024);
 }
 
 stress_main!();

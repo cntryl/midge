@@ -47,7 +47,7 @@ impl Fixture {
     }
 }
 
-fn observation(ctx: &mut StressContext, name: &str, value: u64, unit: ObservationUnit) {
+pub fn observation(ctx: &mut StressContext, name: &str, value: u64, unit: ObservationUnit) {
     ctx.record_observation(
         name,
         f64::from(u32::try_from(value).unwrap()),

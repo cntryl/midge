@@ -40,6 +40,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   noncurrent versions.
 - Cloud reclamation runs on its own thread and makes progress with ordinary
   provider latency (#1515).
+- Cloud retirement keeps its schedule during sustained writes and resumes
+  generation-checked verification after a deadline (#1524).
 - `Engine::restore_provider_backup` verifies a provider-restored copy and
   publishes new object-version bindings in a separate cloud namespace (#1503).
 - A failed WAL append reports `NoSpace` when the writer proves a durable
