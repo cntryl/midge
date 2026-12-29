@@ -1,6 +1,7 @@
 //! Recover selected cloud history and reserve fresh IDs in one control CAS.
 //! A surviving cache must also prove its ancestry and complete private suffix.
 //! Only that path can bridge an interrupted replacement of its old ROOT.
+use super::super::checkpoints::CacheRead;
 use super::super::{
     BlockingCloud, CacheReplay, Control, Handoff, Purpose, ReplayBudget, Snapshot,
     StoragePrecondition,
@@ -27,12 +28,6 @@ use std::sync::Arc;
 enum CacheSource<'a> {
     Fresh(Option<&'a Handoff<'a>>),
     Existing(Namespace, &'a Root),
-}
-
-#[derive(Clone, Copy)]
-struct CacheRead<'a> {
-    memory: &'a ResourceBudget,
-    limits: StreamingReplayLimits,
 }
 
 fn require_empty(fs: &dyn Fs) -> MidgeResult<()> {
@@ -84,8 +79,9 @@ impl<'a> Takeover<'a> {
         cache: &'a Root,
         snapshot: &Snapshot,
         io: &StoreIo<'_>,
-        limits: StreamingReplayLimits,
+        read: CacheRead<'_>,
     ) -> MidgeResult<Self> {
+        let CacheRead { limits, window, .. } = read;
         let lease = Arc::new(FsLeaderStore::with_timeout(
             fs.clone(),
             LeaseClock::default(),
@@ -101,6 +97,7 @@ impl<'a> Takeover<'a> {
             &snapshot.root,
             Some(&previous_lease),
             limits.max_frame_bytes,
+            window,
         )?;
         Catalog::read(fs.as_ref(), cache)?;
         let mut bounds = TransactionBounds::default();
@@ -301,10 +298,11 @@ impl ControlStore {
             CacheRead {
                 memory,
                 limits: StreamingReplayLimits::local(),
+                window: None,
             },
             deadline,
             source,
-            |snapshot, io| snapshot.materialize(io, memory),
+            |snapshot, io| snapshot.materialize(io, memory, None),
         )
     }
 
@@ -348,10 +346,7 @@ impl ControlStore {
         self.open_cache(
             fs,
             owner,
-            CacheRead {
-                memory: budget.memory,
-                limits: budget.limits,
-            },
+            budget.read(),
             deadline,
             source,
             |snapshot, io| budget.prepare(snapshot, io),
@@ -391,16 +386,20 @@ impl ControlStore {
         if owner == [0; 16] {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
-        let CacheRead { memory, limits } = read;
+        let CacheRead {
+            memory,
+            limits,
+            window,
+        } = read;
         let (old, version, mut snapshot) = measure("wal_plan", || {
-            self.read_for_replay(Purpose::Shared, deadline, limits)
+            self.read_for_replay(Purpose::Shared, deadline, limits, window)
         })?;
         self.check_source(owner, source, &old, &version, &snapshot)?;
         let io = self.io(deadline);
         let (takeover, offer) = match source {
             CacheSource::Fresh(offer) => (None, offer),
             CacheSource::Existing(namespace, cache) => {
-                let prior = Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io, limits)?;
+                let prior = Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io, read)?;
                 (Some(prior), None)
             }
         };

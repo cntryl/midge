@@ -333,6 +333,7 @@ pub(super) fn validate_cache(io: &StoreIo<'_>, cache: &Root, remote: &Root) -> M
         remote,
         None,
         crate::wal::frame::WAL_MAX_RECORD_LEN,
+        None,
     )
 }
 
@@ -342,10 +343,18 @@ fn validate_claim(
     remote: &Root,
     lease: Option<&LeaderRecord>,
     max_frame_bytes: usize,
+    window: Option<&super::WalReadWindow>,
 ) -> MidgeResult<()> {
     let base = cache_base(io, cache, remote, lease)?;
     let catalog = Catalog::read_cloud(&io.control, &io.sst, &base)?;
-    let tip = history::verify_bounded(&io.wal, &base, &catalog, max_frame_bytes, |_, _, _| Ok(()))?;
+    let tip = history::verify_bounded(
+        &io.wal,
+        &base,
+        &catalog,
+        max_frame_bytes,
+        window,
+        |_, _, _| Ok(()),
+    )?;
     if tip != crate::selection::history::anchor(cache) {
         return Err(invalid("cache anchor disagrees with the selected ancestor"));
     }

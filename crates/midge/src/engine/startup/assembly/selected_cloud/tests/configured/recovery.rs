@@ -1,6 +1,7 @@
 use super::*;
 use crate::{MemoryBudget, SharedMemoryBudget};
 use cntryl_midge_core::simulation::crash_fs::{Fault, FaultEffect, FaultError, FaultId, FaultOp};
+use cntryl_midge_storage::object_store::Operation;
 
 const MIB: usize = 1024 * 1024;
 
@@ -41,6 +42,59 @@ impl CloudRestart {
         self.private.power_loss(1);
         self.clock.advance(std::time::Duration::from_hours(1));
     }
+}
+
+#[test]
+fn should_reduce_selected_wal_range_requests_when_the_recovery_window_is_larger() -> MidgeResult<()>
+{
+    // Arrange: preserve one sealed transaction independently of its cache.
+    let directory = tempfile::tempdir()?;
+    let mut cloud = CloudRestart::new();
+    let writer = Engine::open(cloud.options(directory.path()).build()?)?;
+    let value = vec![17; 240 * 1024];
+    let mut write = writer.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"range".to_vec(), value.clone(), None)?;
+    let through = write.commit_with_sequence(WriteOptions::cloud_strict())?;
+    cloud.crash(writer);
+    let image = cloud.objects.image();
+
+    // Act: recover exactly the same selected history under two allowances.
+    let mut counts = Vec::new();
+    for (mib, window) in [(4, 64 * 1024), (64, MIB)] {
+        cloud.private = CrashDevice::new();
+        cloud.objects = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+        let opts = cloud
+            .options(directory.path())
+            .cloud_wal_recovery_memory_budget(mib * MIB)
+            .build()?;
+        let mut recovered = Engine::open(opts)?;
+        counts.push(
+            cloud
+                .objects
+                .trace()
+                .iter()
+                .filter(|(request, _)| {
+                    request.operation == Operation::RangeRead && request.key.starts_with("wal/")
+                })
+                .count(),
+        );
+
+        // Assert: both admissions checkpoint the selected row and stay charged.
+        let metrics = recovered.metrics();
+        let memory = metrics.cloud_wal_recovery_memory().unwrap();
+        assert_eq!(memory.read_window_bytes, window);
+        assert!(memory.peak_accounted_bytes <= memory.allowance_bytes);
+        assert_eq!(
+            metrics.get_runtime_metrics()?.manifest_flush_frontiers[&0],
+            Some(through)
+        );
+        let read = recovered.begin_tx(0, TransactionMode::ReadOnly)?;
+        assert_eq!(read.get(b"range")?.as_deref(), Some(value.as_slice()));
+        drop(read);
+        recovered.shutdown(TIMEOUT)?;
+    }
+    assert!(counts[0] >= counts[1] + 9, "WAL range counts: {counts:?}");
+    Ok(())
 }
 
 // The first unlink after cache admission is the verified checkpoint's

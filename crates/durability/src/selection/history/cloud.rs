@@ -6,11 +6,52 @@ use super::{
 };
 use crate::selection::{objects, Catalog};
 use crate::wal::frame::WAL_MAX_RECORD_LEN;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::telemetry::recovery_progress::WorkProgress;
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use std::io::{self, BufReader, Read};
+use std::sync::Arc;
 
 const WINDOW: usize = 64 * 1024;
+
+/// A startup WAL read window covered by the caller's decoding reservation.
+#[derive(Clone)]
+pub struct WalReadWindow {
+    bytes: usize,
+    reservation: Arc<ResourceReservation>,
+}
+
+impl WalReadWindow {
+    /// Largest contiguous range used during startup WAL replay.
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    /// # Errors
+    /// Rejects a window without enough reserved space for the reader and transport.
+    pub fn new(bytes: usize, reservation: ResourceReservation) -> MidgeResult<Self> {
+        if !(1..=Self::MAX_BYTES).contains(&bytes) || reservation.bytes() / 4 < bytes {
+            return Err(cntryl_midge_core::MidgeError::ResourceLimit(
+                "cloud WAL read window exceeds its reservation".into(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            reservation: Arc::new(reservation),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanLimits<'a> {
+    max_frame_bytes: usize,
+    window: Option<&'a WalReadWindow>,
+}
+
+impl ScanLimits<'_> {
+    const DEFAULT: Self = Self {
+        max_frame_bytes: WAL_MAX_RECORD_LEN,
+        window: None,
+    };
+}
 
 pub(in crate::selection) fn key(prefix: Prefix) -> String {
     format!(
@@ -26,12 +67,13 @@ struct RemoteSegment<'a, 'b> {
     key: String,
     identity: ObjectMetadata,
     offset: u64,
+    window: usize,
     progress: WorkProgress,
 }
 
 impl Read for RemoteSegment<'_, '_> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let count = dst.len().min(WINDOW) as u64;
+        let count = dst.len().min(self.window) as u64;
         let end = self.offset.saturating_add(count).min(self.identity.size);
         if end == self.offset {
             return Ok(0);
@@ -89,22 +131,30 @@ fn scan(
     prefix: Prefix,
     previous: Option<Link>,
     head: ObjectMetadata,
-    max_frame_bytes: usize,
+    limits: ScanLimits<'_>,
     visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
+    let read = limits
+        .window
+        .map(|window| io.clone().with_reservation(window.reservation.clone()));
+    let window = limits
+        .window
+        .map_or(WINDOW, |window| window.bytes)
+        .min(usize::try_from(head.size).unwrap_or(usize::MAX));
     let mut source = RemoteSegment {
-        cloud: io,
+        cloud: read.as_ref().unwrap_or(io),
         key: key(prefix),
         identity: head,
         offset: 0,
+        window,
         progress: WorkProgress::new("remote_read"),
     };
     let summary = wal::scan_stream(
-        &mut BufReader::with_capacity(WINDOW, &mut source),
+        &mut BufReader::with_capacity(window, &mut source),
         root,
         prefix,
         previous,
-        max_frame_bytes,
+        limits.max_frame_bytes,
         visit,
     )?;
     source.progress.finish();
@@ -135,7 +185,7 @@ pub(in crate::selection) fn verify_upload(
         prefix,
         previous,
         head,
-        WAL_MAX_RECORD_LEN,
+        ScanLimits::DEFAULT,
         |txn, _| {
             if txn.begin <= floor {
                 return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
@@ -285,7 +335,7 @@ pub(in crate::selection) fn retire(
             entry.prefix(),
             previous,
             head.clone(),
-            WAL_MAX_RECORD_LEN,
+            ScanLimits::DEFAULT,
             |txn, _| catalog.needs_replay(txn).map(drop),
         )?;
         if summary.link != entry.link {
@@ -333,7 +383,7 @@ pub(in crate::selection) fn verify_with(
     catalog: &Catalog,
     visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
-    verify_bounded(io, root, catalog, WAL_MAX_RECORD_LEN, visit)
+    verify_bounded(io, root, catalog, WAL_MAX_RECORD_LEN, None, visit)
 }
 
 pub(in crate::selection) fn verify_bounded(
@@ -341,10 +391,21 @@ pub(in crate::selection) fn verify_bounded(
     root: &Root,
     catalog: &Catalog,
     max_frame_bytes: usize,
+    window: Option<&WalReadWindow>,
     visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let pages = load_pages(root, |reference| read_page(io, root, reference))?;
-    verify_pages(io, root, catalog, &pages, max_frame_bytes, visit)
+    verify_pages(
+        io,
+        root,
+        catalog,
+        &pages,
+        ScanLimits {
+            max_frame_bytes,
+            window,
+        },
+        visit,
+    )
 }
 
 fn verify_pages(
@@ -352,7 +413,7 @@ fn verify_pages(
     root: &Root,
     catalog: &Catalog,
     pages: &[Page],
-    max_frame_bytes: usize,
+    limits: ScanLimits<'_>,
     mut visit: impl FnMut(Transaction, TxnBatchRecord, Option<u64>) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Link>> {
     let mut previous = super::anchor(root);
@@ -365,7 +426,7 @@ fn verify_pages(
             entry.prefix(),
             previous,
             head,
-            max_frame_bytes,
+            limits,
             |txn, row| visit(txn, row, catalog.needs_replay(txn)?.then_some(remaining)),
         )?;
         if actual.link != entry.link {

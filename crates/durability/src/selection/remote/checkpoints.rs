@@ -4,7 +4,7 @@
 
 use super::{
     history, invalid, Arc, BlockingCloud, Catalog, CloudSelection, MidgeError, MidgeResult,
-    OperationDeadline, ResourceBudget, Root, Snapshot,
+    OperationDeadline, ResourceBudget, Root, Snapshot, WalReadWindow,
 };
 use crate::selection::checkpoints::{Batch, Parts, Publish};
 use crate::wal::recovery::{streaming::StreamingReplayLimits, RecoveryStats};
@@ -17,7 +17,15 @@ pub struct ReplayBudget<'a> {
     pub memory: &'a ResourceBudget,
     pub resident: Option<&'a ResourceBudget>,
     pub limits: StreamingReplayLimits,
+    pub window: Option<&'a WalReadWindow>,
     pub working_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CacheRead<'a> {
+    pub(super) memory: &'a ResourceBudget,
+    pub(super) limits: StreamingReplayLimits,
+    pub(super) window: Option<&'a WalReadWindow>,
 }
 
 pub enum CacheReplay {
@@ -25,7 +33,15 @@ pub enum CacheReplay {
     Checkpoint(CheckpointReplay),
 }
 
-impl ReplayBudget<'_> {
+impl<'a> ReplayBudget<'a> {
+    pub(super) fn read(self) -> CacheRead<'a> {
+        CacheRead {
+            memory: self.memory,
+            limits: self.limits,
+            window: self.window,
+        }
+    }
+
     pub(super) fn prepare(
         self,
         snapshot: &Snapshot,
@@ -35,7 +51,7 @@ impl ReplayBudget<'_> {
             let target = self.limits.target_memtable_encoded_bytes;
             // The next live append must merge its reservation into this
             // memtable, so recovery uses the exact same pool identity.
-            match snapshot.materialize(io, resident) {
+            match snapshot.materialize(io, resident, self.window) {
                 Ok(replay)
                     if replay
                         .memtables
@@ -61,6 +77,7 @@ pub struct CheckpointReplay {
     through: u64,
     memory: ResourceBudget,
     limits: StreamingReplayLimits,
+    window: Option<WalReadWindow>,
 }
 
 impl CheckpointReplay {
@@ -74,8 +91,7 @@ impl CheckpointReplay {
             io,
             &snapshot.root,
             &snapshot.catalog,
-            budget.memory,
-            budget.limits,
+            budget.read(),
             &mut |_, _, last, earlier| {
                 // Reserve room for the whole atomic set and one build in
                 // progress, just as for an ordinary single-table flush.
@@ -103,6 +119,7 @@ impl CheckpointReplay {
             through: batch.through,
             memory: budget.memory.clone(),
             limits: budget.limits,
+            window: budget.window.cloned(),
         })
     }
 
@@ -142,8 +159,11 @@ impl CheckpointReplay {
             &io,
             &self.root,
             selected.catalog(),
-            &self.memory,
-            self.limits,
+            CacheRead {
+                memory: &self.memory,
+                limits: self.limits,
+                window: self.window.as_ref(),
+            },
             &mut publish,
         )?;
         if tip.map_or(self.root.anchor_sequence, |link| link.last_sequence)
@@ -163,18 +183,18 @@ impl Batch {
         io: &BlockingCloud<'_>,
         root: &Root,
         catalog: &Catalog,
-        memory: &ResourceBudget,
-        limits: StreamingReplayLimits,
+        read: CacheRead<'_>,
         publish: &mut Publish<'_>,
     ) -> MidgeResult<Option<super::Link>> {
         let tip = history::verify_bounded(
             io,
             root,
             catalog,
-            limits.max_frame_bytes,
+            read.limits.max_frame_bytes,
+            read.window,
             |txn, row, age| {
                 if age.is_some() {
-                    self.visit(txn, row, memory, limits, publish)?;
+                    self.visit(txn, row, read.memory, read.limits, publish)?;
                 }
                 Ok(())
             },

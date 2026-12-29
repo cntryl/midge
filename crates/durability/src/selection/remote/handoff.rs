@@ -3,7 +3,7 @@
 //! revision. Fresh-cache acceptance reserves directly above the offered root.
 use super::{
     Control, ControlStore, Identity, Instant, MidgeError, MidgeResult, ObjectMetadata,
-    OperationDeadline, Root, Snapshot, Writer,
+    OperationDeadline, Root, Snapshot, WalReadWindow, Writer,
 };
 use crate::lease::handoff::RECORD_KEY;
 use crate::selection::{local::CacheJournal, RecoveredWal};
@@ -60,8 +60,20 @@ impl ControlStore {
         max_frame_bytes: usize,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Root> {
+        self.handoff_source_with_window(max_frame_bytes, None, deadline)
+    }
+
+    /// Recheck the serving writer using the startup recovery reservation.
+    /// # Errors
+    /// Rejects expiry, a terminal offer or mismatched control and selection.
+    pub fn handoff_source_with_window(
+        &self,
+        max_frame_bytes: usize,
+        window: Option<&WalReadWindow>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Root> {
         let (control, _, selected) =
-            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes)?;
+            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes, window)?;
         if control.owner != selected.root.owner
             || control.epoch != selected.root.epoch
             || control.expires <= self.clock.now_millis().saturating_add(self.skew)
@@ -161,8 +173,21 @@ impl ControlStore {
         max_frame_bytes: usize,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Handoff<'_>> {
+        self.pending_handoff_with_window(owner, max_frame_bytes, None, deadline)
+    }
+
+    /// Pin a directed offer using the startup recovery reservation.
+    /// # Errors
+    /// Refuses an expired or foreign offer and oversized selected frames.
+    pub fn pending_handoff_with_window(
+        &self,
+        owner: Identity,
+        max_frame_bytes: usize,
+        window: Option<&WalReadWindow>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Handoff<'_>> {
         let (control, version, selected) =
-            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes)?;
+            self.read_bounded(super::Purpose::Shared, deadline, max_frame_bytes, window)?;
         if control.handoff != Some(owner) {
             return Err(MidgeError::Fenced("no handoff for this writer".into()));
         }

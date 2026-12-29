@@ -48,6 +48,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   the WAL seal it still owns (#1529).
 - A cloud open that fails before runtime admission expires only its own
   grant and retains the private recovery evidence (#1531).
+- Cloud flushes and compactions reuse verified pins for unchanged tables.
+  New tables still require generation validation before publication (#1525).
+- Cloud startup uses its reserved read window for generation-checked WAL
+  ranges, reducing requests during larger checkpoint recoveries (#1532).
 
 ### Rollback
 

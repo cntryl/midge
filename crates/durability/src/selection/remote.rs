@@ -41,6 +41,7 @@ use super::wal::Link;
 pub use backup::{BackupCapture, CloudBackupCut};
 pub use checkpoints::{CacheReplay, CheckpointReplay, ReplayBudget};
 pub use handoff::Handoff;
+pub use history::WalReadWindow;
 pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
@@ -209,17 +210,25 @@ impl Snapshot {
         &self,
         io: &BlockingCloud<'_>,
         memory: &ResourceBudget,
+        window: Option<&WalReadWindow>,
     ) -> MidgeResult<super::RecoveredWal> {
         let mut ages = std::collections::HashMap::new();
         let mut recovered = super::recovery::materialize(memory, |visit| {
-            let tip = history::verify_with(io, &self.root, &self.catalog, |txn, row, age| {
-                if let Some(age) = age {
-                    // The oldest uncovered row sets the family's flush age.
-                    ages.entry(txn.family).or_insert(age);
-                    visit(txn, row)?;
-                }
-                Ok(())
-            })?;
+            let tip = history::verify_bounded(
+                io,
+                &self.root,
+                &self.catalog,
+                crate::wal::frame::WAL_MAX_RECORD_LEN,
+                window,
+                |txn, row, age| {
+                    if let Some(age) = age {
+                        // The oldest uncovered row sets the family's flush age.
+                        ages.entry(txn.family).or_insert(age);
+                        visit(txn, row)?;
+                    }
+                    Ok(())
+                },
+            )?;
             if tip != self.tip {
                 return Err(invalid("recovered WAL tip changed"));
             }
@@ -416,7 +425,12 @@ impl ControlStore {
         purpose: Purpose,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
-        self.read_bounded(purpose, deadline, crate::wal::frame::WAL_MAX_RECORD_LEN)
+        self.read_bounded(
+            purpose,
+            deadline,
+            crate::wal::frame::WAL_MAX_RECORD_LEN,
+            None,
+        )
     }
 
     fn read_bounded(
@@ -424,6 +438,7 @@ impl ControlStore {
         purpose: Purpose,
         deadline: &OperationDeadline,
         max_frame_bytes: usize,
+        window: Option<&WalReadWindow>,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         self.read_for_replay(
             purpose,
@@ -432,6 +447,7 @@ impl ControlStore {
                 max_frame_bytes,
                 ..StreamingReplayLimits::local()
             },
+            window,
         )
     }
 
@@ -440,8 +456,11 @@ impl ControlStore {
         purpose: Purpose,
         deadline: &OperationDeadline,
         limits: StreamingReplayLimits,
+        window: Option<&WalReadWindow>,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
-        self.while_selected(deadline, || self.read_once(purpose, deadline, limits))
+        self.while_selected(deadline, || {
+            self.read_once(purpose, deadline, limits, window)
+        })
     }
 
     /// The live writer can delete an object right after it selects another
@@ -474,6 +493,7 @@ impl ControlStore {
         purpose: Purpose,
         deadline: &OperationDeadline,
         limits: StreamingReplayLimits,
+        window: Option<&WalReadWindow>,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         let (control, version, root, catalog) = self.read_catalog(purpose, deadline)?;
         let io = self.io(deadline);
@@ -487,6 +507,7 @@ impl ControlStore {
             &root,
             &catalog,
             limits.max_frame_bytes,
+            window,
             |txn, row, age| {
                 if preflight && age.is_some() {
                     bounds.admit(txn, row, limits)?;
@@ -530,7 +551,7 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<super::RecoveredWal> {
         let (_, _, snapshot) = self.recover(deadline)?;
-        snapshot.materialize(&self.io(deadline).wal, memory)
+        snapshot.materialize(&self.io(deadline).wal, memory, None)
     }
 
     /// Submit one control change and read back its outcome.

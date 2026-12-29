@@ -1,8 +1,9 @@
 //! Bound decoding and checkpoint allocations during selected WAL recovery.
 
-use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::types::CloudWalRecoveryMemorySnapshot;
+use cntryl_midge_durability::selection::remote::WalReadWindow;
 use cntryl_midge_durability::wal::recovery::streaming::StreamingReplayLimits;
 #[cfg(test)]
 mod tests;
@@ -38,7 +39,7 @@ impl CloudRecoveryMemory {
     pub(super) fn reserve_decode_window(
         &self,
         limits: StreamingReplayLimits,
-    ) -> MidgeResult<ResourceReservation> {
+    ) -> MidgeResult<WalReadWindow> {
         // Provider buffers and a spanning frame can coexist with a complete
         // pending transaction until verification reaches its commit.
         let bytes = self
@@ -46,8 +47,10 @@ impl CloudRecoveryMemory {
             .saturating_mul(4)
             .saturating_add(limits.max_frame_bytes)
             .saturating_add(limits.max_pending_txn_bytes);
-        self.budget
-            .reserve(bytes, "cloud WAL read and decode workspace")
+        let reservation = self
+            .budget
+            .reserve(bytes, "cloud WAL read and decode workspace")?;
+        WalReadWindow::new(self.read_window, reservation)
     }
 
     pub(super) fn checkpoint_pool(&self) -> ResourceBudget {
@@ -75,6 +78,7 @@ impl StartupWalReplay {
         limits: StreamingReplayLimits,
     ) -> usize {
         (opts.memory_budget_bytes_for_wal_recovery() / 64)
+            .min(WalReadWindow::MAX_BYTES)
             .min(limits.max_frame_bytes)
             .max(1)
     }

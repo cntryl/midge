@@ -13,6 +13,7 @@ use super::{
 use cntryl_midge_core::{MidgeError, MidgeResult, OperationDeadline};
 use std::sync::mpsc::RecvTimeoutError;
 
+#[derive(Clone)]
 pub struct BlockingCloud<'a> {
     cloud: &'a CloudStorage,
     deadline: &'a OperationDeadline,

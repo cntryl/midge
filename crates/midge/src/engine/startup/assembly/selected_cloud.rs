@@ -13,7 +13,7 @@ use crate::{
 };
 use cntryl_midge_core::{common::OperationDeadline, io::Fs};
 use cntryl_midge_durability::selection::{
-    remote::{ControlStore, ReplayBudget},
+    remote::{ControlStore, ReplayBudget, WalReadWindow},
     Genesis, Root,
 };
 
@@ -142,7 +142,12 @@ fn acquire(
         .as_ref()
         .ok_or_else(|| MidgeError::Fenced("missing handoff proof".into()))?;
     let target = cloud::target(holder)?;
-    let offer = store.pending_handoff_bounded(target, budget.limits.max_frame_bytes, deadline)?;
+    let offer = store.pending_handoff_with_window(
+        target,
+        budget.limits.max_frame_bytes,
+        budget.window,
+        deadline,
+    )?;
     if offer.selected().epoch.checked_add(1) != Some(*epoch)
         || cloud::authority(offer.selected())? != point.authority
     {
@@ -173,10 +178,11 @@ fn verify_successor(
     store: &ControlStore,
     root: &Root,
     max_frame_bytes: usize,
+    window: Option<&WalReadWindow>,
     deadline: &OperationDeadline,
 ) -> MidgeResult<()> {
     let current = store
-        .handoff_source(max_frame_bytes, deadline)
+        .handoff_source_with_window(max_frame_bytes, window, deadline)
         .map_err(|error| match error {
             MidgeError::Timeout(_) | MidgeError::ResourceLimit(_) => error,
             _ => {
@@ -284,6 +290,7 @@ impl SelectedCloudStartup<'_> {
             resident: (!opts.has_explicit_cloud_wal_recovery_memory())
                 .then(|| memory.recovery_memtables()),
             limits,
+            window: decode.as_ref(),
             working_bytes: opts.working_storage_budget_bytes(),
         };
         let (acquired, cache_guard, local_storage) =
@@ -300,7 +307,13 @@ impl SelectedCloudStartup<'_> {
         let writer =
             with_read_cache(writer, &fs, opts).with_lease_loss_hook(opts.lease_loss_hook());
         if opts.assigned_writer.is_some() {
-            verify_successor(&store, &replay.root, limits.max_frame_bytes, &deadline)?;
+            verify_successor(
+                &store,
+                &replay.root,
+                limits.max_frame_bytes,
+                decode.as_ref(),
+                &deadline,
+            )?;
         }
         let mut state = RuntimeState::try_from(CloudStartup {
             db_path: local_cache_path,
