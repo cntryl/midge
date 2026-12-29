@@ -20,6 +20,79 @@ fn multilevel_table() -> Object {
 }
 
 #[test]
+fn should_release_warm_pages_when_a_snapshot_scan_needs_cursor_space() {
+    // Arrange
+    let object = table((0..2048_u32).map(|i| point(&i.to_be_bytes(), 7, 2)), &[]);
+    let scan = |reader: &Reader<'_>| {
+        reader
+            .state_scan(None, None, false, u64::MAX, 0)?
+            .try_fold(0, |count, row| row.map(|_| count + 1))
+    };
+    let reference = ResourceBudget::new(8 * 1024 * 1024);
+    let uncached = Reader::open(
+        Box::new(object.clone()),
+        [1; 16],
+        4,
+        reference.clone().into(),
+    )
+    .unwrap()
+    .without_cache();
+    assert_eq!(scan(&uncached).unwrap(), 2048);
+    drop(uncached);
+    let pool = ResourceBudget::new(8 * 1024 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
+    for index in (0..2048_u32).step_by(8) {
+        reader.get(&index.to_be_bytes(), u64::MAX, 0).unwrap();
+    }
+    assert!(pool.used() > reference.peak());
+    let held = pool
+        .reserve(pool.limit() - pool.used(), "concurrent reader")
+        .unwrap();
+
+    // Act
+    let count = scan(&reader);
+    drop(held);
+    drop(reader);
+
+    // Assert
+    assert_eq!(count.unwrap(), 2048);
+    assert_eq!(pool.used(), 0);
+    assert_eq!(reference.used(), 0);
+}
+
+#[test]
+fn should_release_cached_pages_when_an_overlapping_range_lookup_needs_decode_space() {
+    // Arrange
+    let ranges: Vec<_> = (1..=4096)
+        .map(|sequence| RangeTombstone::new(vec![1], vec![2], sequence))
+        .collect();
+    let object = table([], &ranges);
+    let reference = ResourceBudget::new(1024 * 1024);
+    let uncached = Reader::open(
+        Box::new(object.clone()),
+        [1; 16],
+        4,
+        reference.clone().into(),
+    )
+    .unwrap()
+    .without_cache();
+    let expected = uncached.raw_state_at(&[1], u64::MAX).unwrap();
+    drop(uncached);
+    let budget = ResourceBudget::new(reference.peak());
+    let reader = Reader::open(Box::new(object), [1; 16], 4, budget.clone().into()).unwrap();
+
+    // Act
+    let actual = reader.raw_state_at(&[1], u64::MAX);
+    drop(reader);
+
+    // Assert
+    assert_eq!(expected.1, Some(4096));
+    assert_eq!(actual.unwrap(), expected);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(reference.used(), 0);
+}
+
+#[test]
 fn should_cache_child_directories_again_when_read_pressure_subsides() {
     // Arrange
     let pool = ResourceBudget::new(48 * 1024 * 1024);

@@ -3,8 +3,7 @@
 
 use super::{
     decode_range_tombstones, invalid, range_tombstone_memory_bound, sequence, BlockHandle,
-    BloomView, Bytes, Directory, KeyState, Kind, MidgeError, MidgeResult, Page, Reader,
-    ResourceReservation, FOOTER_SIZE,
+    BloomView, Bytes, Directory, KeyState, Kind, MidgeResult, Page, Reader, FOOTER_SIZE,
 };
 use crate::sst::fs::reader_io::visit_point_page;
 use crate::sst::v6::{writer::Stats, Decoded};
@@ -195,15 +194,6 @@ impl Bounds {
 }
 
 impl Reader<'_> {
-    // Retrying a whole walk would deliver already visited rows twice.
-    fn reserve_walk(&self, bytes: usize, label: &'static str) -> MidgeResult<ResourceReservation> {
-        let result = self.memory.reserve(bytes, label);
-        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
-            return self.memory.reserve(bytes, label);
-        }
-        result
-    }
-
     /// Visit physical point versions, including deletions, in either direction.
     /// Returning false cancels the walk before the next row is fetched.
     ///

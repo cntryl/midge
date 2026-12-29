@@ -37,9 +37,7 @@ impl PointPath {
         let bytes = (std::mem::size_of::<Branch>() + std::mem::size_of::<Directory>()) * capacity
             + start.as_ref().map_or(0, Vec::capacity)
             + end.as_ref().map_or(0, Vec::capacity);
-        let bounds = reader
-            .memory
-            .reserve(bytes, "V6 point cursor path and bounds")?;
+        let bounds = reader.reserve_walk(bytes, "V6 point cursor path and bounds")?;
         let fence_charge = reader.memory.reserve(0, "V6 point cursor fence")?;
         let mut cursor = Self {
             start,

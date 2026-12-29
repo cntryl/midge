@@ -237,19 +237,20 @@ impl<'a> Reader<'a> {
     }
 
     fn read_root(&self, handle: BlockHandle, kind: Kind) -> MidgeResult<Arc<Directory>> {
-        let page = self.frame(handle, kind, None)?;
-        Ok(Arc::new(self.parse_directory(
-            &page,
-            handle.offset,
-            kind == Kind::PointIndex,
-        )?))
+        self.read_directory(handle, kind, None)
     }
 
-    fn parse_directory(&self, page: &Page, limit: u64, points: bool) -> MidgeResult<Directory> {
-        let directory = Directory::parse(page, limit, points)?;
+    fn read_directory(
+        &self,
+        handle: BlockHandle,
+        kind: Kind,
+        ordinal: Option<u32>,
+    ) -> MidgeResult<Arc<Directory>> {
+        let page = self.frame(handle, kind, ordinal)?;
+        let directory = Directory::parse(&page, handle.offset, kind == Kind::PointIndex)?;
         #[cfg(test)]
         self.directory_validations.fetch_add(1, Ordering::Relaxed);
-        Ok(directory)
+        Ok(Arc::new(directory))
     }
 
     #[cfg(test)]
@@ -264,6 +265,16 @@ impl<'a> Reader<'a> {
         };
         let page = self.frame(handle, Kind::PointIndex, None)?;
         Ok(Directory::parse(&page, handle.offset, true)?.depth)
+    }
+
+    // Evict before retrying a scratch allocation. Restarting an entire walk
+    // could repeat delivered rows or repopulate the cache on every lookup.
+    fn reserve_walk(&self, bytes: usize, label: &'static str) -> MidgeResult<ResourceReservation> {
+        let result = self.memory.reserve(bytes, label);
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.evict_cache() {
+            return self.memory.reserve(bytes, label);
+        }
+        result
     }
 
     fn evict_cache(&self) -> bool {
@@ -322,9 +333,7 @@ impl<'a> Reader<'a> {
         }
         // Directory pages have their own bounded parsed-view cache. Do not
         // also retain them in the generic block cache.
-        let page = self.read_child(child, kind)?;
-        let directory =
-            Arc::new(self.parse_directory(&page, child.handle.offset, kind == Kind::PointIndex)?);
+        let directory = self.read_directory(child.handle, kind, Some(child.ordinal))?;
         if let Some(cache) = &self.cache {
             cache
                 .directories
@@ -516,9 +525,8 @@ impl<'a> Reader<'a> {
             }
             if dir.depth == 0 {
                 let page = self.child(record.child, Kind::Ranges)?;
-                let _ranges = self
-                    .memory
-                    .reserve(range_tombstone_memory_bound(page.data()), "V6 range page")?;
+                let _ranges =
+                    self.reserve_walk(range_tombstone_memory_bound(page.data()), "V6 range page")?;
                 for range in decode_range_tombstones(page.data())? {
                     if range.visible_at(snapshot)
                         && range.covers(key)
