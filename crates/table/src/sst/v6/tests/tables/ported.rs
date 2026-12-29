@@ -441,3 +441,68 @@ fn should_fail_compaction_open_before_sst_metadata_exceeds_pool() {
     );
     assert_eq!(budget.used(), 0);
 }
+
+fn bypass_scan(
+    reader: &Arc<Reader<'static>>,
+    reverse: bool,
+) -> crate::sst::v6::SnapshotCursor<'static> {
+    reader
+        .raw_state_scan(None, None, reverse, u64::MAX)
+        .unwrap()
+        .with_cache_fill(crate::sst::cache::CacheFill::Bypass)
+}
+
+fn scan_table() -> Object {
+    table(
+        (0..2_000_u32).map(|index| point(&index.to_be_bytes(), u64::from(index) + 1, 7)),
+        &[],
+    )
+}
+
+#[test]
+fn should_read_only_the_seek_block_given_bypass_scan_when_taking_first_row() {
+    for reverse in [false, true] {
+        // Arrange
+        let object = scan_table();
+        let reader =
+            Arc::new(open_with(&object, ResourceBudget::new(8 * 1024 * 1024).into()).unwrap());
+        let before = reader.read_counts().1;
+
+        // Act
+        let first = bypass_scan(&reader, reverse).next().transpose().unwrap();
+
+        // Assert
+        assert!(first.is_some(), "scan returned no row (reverse={reverse})");
+        assert_eq!(
+            reader.read_counts().1 - before,
+            1,
+            "opening the scan read more than its seek page (reverse={reverse})"
+        );
+    }
+}
+
+#[test]
+fn should_serve_reopened_scan_from_cache_given_bypass_scan_when_scan_completed() {
+    // Arrange: one complete pass over every page.
+    let object = scan_table();
+    let reader = Arc::new(open_with(&object, ResourceBudget::new(8 * 1024 * 1024).into()).unwrap());
+    let rows = bypass_scan(&reader, false)
+        .collect::<MidgeResult<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2_000);
+    let warm = reader.read_counts().1;
+
+    // Act
+    let reopened = bypass_scan(&reader, false).next().transpose().unwrap();
+    let after_reopen = reader.read_counts().1;
+    reader.get(&1_999_u32.to_be_bytes(), u64::MAX, 0).unwrap();
+
+    // Assert: the seek page was cached; the pages streamed past were not.
+    assert!(reopened.is_some());
+    assert_eq!(after_reopen, warm, "the reopened scan reread its seek page");
+    assert_eq!(
+        reader.read_counts().1,
+        warm + 1,
+        "a bypass scan cached the pages it streamed past"
+    );
+}
