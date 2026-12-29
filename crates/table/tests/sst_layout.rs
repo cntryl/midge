@@ -1,5 +1,7 @@
 #[path = "fixtures/layout.rs"]
 mod layout;
+#[path = "fixtures/raw_points.rs"]
+mod raw_points;
 
 use cntryl_midge_core::codec::CompressionPolicy;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -34,6 +36,25 @@ fn point(key: Vec<u8>) -> v12::Point {
         op_type: EntryType::Put,
         expiration: None,
     }
+}
+
+#[test]
+fn should_return_the_same_raw_points_when_mixed_probes_are_resident() {
+    // Arrange
+    let rows = raw_points::raw_point_rows::Rows::new();
+    let (_directory, fs) = raw_points::write(&rows);
+    let reader = raw_points::open(&fs);
+    let lookup = |key: &[u8]| raw_points::lookup(&reader, key);
+
+    // Act
+    let probes = rows.warm(lookup);
+    let before = reader.read_counts();
+    let resident_probes = rows.warm(lookup);
+
+    // Assert
+    assert!(before.1 > 0, "warmup must read the data pages");
+    assert_eq!(resident_probes, probes);
+    assert_eq!(reader.read_counts(), before, "all pages must stay resident");
 }
 
 #[test]

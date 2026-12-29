@@ -282,6 +282,13 @@ the full-file digest. The V12 metadata and decoded-byte observations count
 reader traffic after selection.
 The file size reports the additional bytes hashed on each verified open.
 
+Use the Tier 1 `warm_raw_mixed_64k` workload for a matched warm point-routing
+comparison. It uses 65,536 seeded 100-byte values, 512 dispersed probes with
+equal hits and misses, a 48 MiB read budget and a 12 MiB data cache. The setup
+verifies the expected point states and warms the full batch. Compare this row
+with the same fixture and raw lookup on the pinned V5 baseline. The existing
+`warm_64k` row measures the reader API with expiry and range handling.
+
 Compare the separate V5 baseline and `v12_partitioned` at each page size
 with the same workload and timing boundaries. Keep the earlier point-only
 repacker results separate. The V5 metadata metric counts the stored extent
