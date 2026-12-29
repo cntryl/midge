@@ -146,7 +146,7 @@ impl ControlStore {
         }
         self.copy_selection(
             target,
-            Namespace::new(self.database, attempt, Roles::CONTROL)?,
+            Namespace::new(self.database, attempt, Roles::ALL)?,
             control.epoch,
             snapshot,
             memory,

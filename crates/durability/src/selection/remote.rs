@@ -249,7 +249,7 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Control, ObjectMetadata, Snapshot)> {
         if !Namespace::read_cloud(&self.cloud, "", deadline)?
-            .is_some_and(|ns| ns.controls(self.database))
+            .is_some_and(|ns| ns.matches_shared(self.database))
         {
             return Err(invalid("foreign control namespace"));
         }
@@ -318,7 +318,7 @@ impl ControlStore {
             return Err(invalid("initial shared root"));
         }
         let (mut root, catalog, bodies) = genesis.prepare()?;
-        Namespace::new(self.database, attempt, Roles::CONTROL)?.claim_cloud(
+        Namespace::new(self.database, attempt, Roles::ALL)?.claim_cloud(
             &self.cloud,
             "",
             deadline,

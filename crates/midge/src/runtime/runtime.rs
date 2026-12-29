@@ -142,7 +142,15 @@ impl Runtime {
         let lifecycle = Arc::clone(&self.lifecycle);
         let lifecycle_for_thread = Arc::clone(&lifecycle);
         let preparation_scope = scope.clone();
-        let admission = StartupAdmission::new(scope, Arc::clone(&lifecycle), &config);
+        // Preparation may finish well before the caller accepts the runtime.
+        // Admission and subsequent reads must observe the very same grant.
+        let selected = state
+            .wal
+            .cloud_owner()
+            .map(|owner| owner.read_lease(&state.fs, config.writer_epoch))
+            .transpose()?;
+        let admission =
+            StartupAdmission::new(scope, Arc::clone(&lifecycle), &config, selected.clone());
         self.startup_admission = Some(admission.clone());
 
         // Handle for callers to use.
@@ -157,7 +165,7 @@ impl Runtime {
             pending_cloud_uploads: Arc::clone(&pending_cloud_uploads),
             storage_budget: config.hybrid_storage.clone(),
             sst_read_fs: config.sst_read_fs.clone(),
-            read_authority: super::handle::CloudReadAuthority::from_runtime(&state, &config)?,
+            read_authority: super::handle::CloudReadAuthority::from_config(&config, selected),
             lifecycle,
             runtime_response_timeout,
         };

@@ -109,7 +109,7 @@ impl CloudInspection {
         if control != self.control
             || version != self.version
             || !Namespace::read_cloud(&self.store.cloud, "", deadline)?
-                .is_some_and(|ns| ns.controls(self.store.database))
+                .is_some_and(|ns| ns.matches_shared(self.store.database))
             || Namespace::read_local(fs)? != Some(self.namespace)
             || local::read(fs, self.store.database)? != self.private
         {

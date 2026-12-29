@@ -195,8 +195,9 @@ impl Namespace {
         Ok(LocalClaim(self))
     }
 
-    pub(super) fn controls(self, database: super::Identity) -> bool {
-        self.database == database && self.roles.0 & Roles::CONTROL.0 != 0
+    /// A single shared prefix also owns the WAL and table objects.
+    pub(super) fn matches_shared(self, database: super::Identity) -> bool {
+        self.database == database && self.roles == Roles::ALL
     }
 
     pub(super) fn local_database(self) -> MidgeResult<super::Identity> {

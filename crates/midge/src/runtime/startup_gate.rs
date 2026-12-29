@@ -2,6 +2,7 @@
 
 use super::{RuntimeConfig, RuntimeLifecycle, StartupEvent, StartupObserver};
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
+use cntryl_midge_durability::selection::remote::CloudReadLease;
 use std::sync::{atomic::Ordering, Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ struct Inner {
     phase: Mutex<Phase>,
     changed: Condvar,
     lifecycle: Arc<RuntimeLifecycle>,
+    selected: Option<CloudReadLease>,
     lease_healthy: Option<Arc<std::sync::atomic::AtomicBool>>,
     lease_validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
     writer_epoch: u64,
@@ -32,12 +34,14 @@ impl StartupAdmission {
         scope: DeadlineScope,
         lifecycle: Arc<RuntimeLifecycle>,
         config: &RuntimeConfig,
+        selected: Option<CloudReadLease>,
     ) -> Self {
         Self(Arc::new(Inner {
             scope,
             phase: Mutex::new(Phase::Preparing),
             changed: Condvar::new(),
             lifecycle,
+            selected,
             lease_healthy: config.lease_healthy.clone(),
             lease_validity: config.lease_validity.clone(),
             writer_epoch: config.writer_epoch,
@@ -139,6 +143,9 @@ impl StartupAdmission {
     }
 
     fn check_authority(&self) -> MidgeResult<()> {
+        if let Some(lease) = &self.0.selected {
+            lease.check()?;
+        }
         if self
             .0
             .lease_healthy

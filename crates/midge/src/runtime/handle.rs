@@ -7,6 +7,7 @@ use super::{
     SpilledTransactionSubmission, TransactionSubmission,
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_durability::selection::remote::CloudReadLease;
 use crossbeam::channel::Sender;
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
@@ -17,31 +18,26 @@ const WRITE_STALL_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 /// snapshot pins cannot retain files against a successor in another process.
 #[derive(Clone)]
 pub(super) struct CloudReadAuthority {
-    selected: Option<cntryl_midge_durability::selection::remote::CloudReadLease>,
+    selected: Option<CloudReadLease>,
     healthy: Option<Arc<std::sync::atomic::AtomicBool>>,
     validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
     epoch: u64,
 }
 
 impl CloudReadAuthority {
-    pub(super) fn from_runtime(
-        state: &super::RuntimeState,
+    pub(super) fn from_config(
         config: &super::RuntimeConfig,
-    ) -> MidgeResult<Option<Self>> {
-        let selected = state
-            .wal
-            .cloud_owner()
-            .map(|owner| owner.read_lease(&state.fs, config.writer_epoch))
-            .transpose()?;
+        selected: Option<CloudReadLease>,
+    ) -> Option<Self> {
         if selected.is_none() && config.hybrid_storage.is_none() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self {
+        Some(Self {
             selected,
             healthy: config.lease_healthy.clone(),
             validity: config.lease_validity.clone(),
             epoch: config.writer_epoch,
-        }))
+        })
     }
 
     fn check(&self) -> MidgeResult<()> {
