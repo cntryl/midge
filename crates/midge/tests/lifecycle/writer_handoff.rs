@@ -793,6 +793,48 @@ fn should_release_ownership_by_shutdown_when_an_admitted_transaction_blocks_prom
     );
 }
 
+fn write_slots_until_handoff(
+    incumbent: &Engine,
+    cf: u32,
+    generation: u32,
+    ready: &std::sync::mpsc::Sender<()>,
+    until: std::time::Instant,
+) -> (u32, u32) {
+    let mut last = 0_u32;
+    while incumbent.writer_state() != WriterState::Retired {
+        assert!(
+            std::time::Instant::now() < until,
+            "handoff {generation} did not retire the incumbent"
+        );
+        // Sampling writer_state cannot reserve admission. Only begin_tx may
+        // report a closed incumbent. Once admitted, the commit must settle.
+        let admission = match incumbent.begin_tx(cf, TransactionMode::ReadWrite) {
+            Err(MidgeError::Closed(_)) => {
+                assert_eq!(incumbent.writer_state(), WriterState::Retired);
+                break;
+            }
+            result => result,
+        };
+        let result = admission.and_then(|mut tx| {
+            let mut value = vec![1; 1024];
+            value[..4].copy_from_slice(&(last + 1).to_be_bytes());
+            tx.put(b"slot".to_vec(), value, None)?;
+            tx.commit(WriteOptions::cloud_async())
+        });
+        match result {
+            Ok(()) => {
+                last += 1;
+                if last == 2 {
+                    ready.send(()).unwrap();
+                }
+            }
+            Err(MidgeError::Busy(_) | MidgeError::WriteStall(_)) => std::thread::yield_now(),
+            Err(error) => panic!("generation {generation}, family {cf}: {error}"),
+        }
+    }
+    (cf, last)
+}
+
 #[test]
 fn should_recover_each_familys_last_acknowledged_write_under_concurrent_cloud_handoff() {
     // Arrange
@@ -815,46 +857,19 @@ fn should_recover_each_familys_last_acknowledged_write_under_concurrent_cloud_ha
                 .id()
         })
         .collect();
-    let next = |engine: &Engine, cf, offset: u32| -> cntryl_midge::MidgeResult<()> {
-        let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
-        let mut value = vec![1; 1024];
-        value[..4].copy_from_slice(&offset.to_be_bytes());
-        tx.put(b"slot".to_vec(), value, None)?;
-        tx.commit(WriteOptions::cloud_async())
-    };
 
     // Act
     for generation in 2..=4 {
+        assert_eq!(owner.writer_state(), WriterState::Serving);
         let (successor, receipts) = std::thread::scope(|scope| {
             let (ready, running) = std::sync::mpsc::channel();
             let until = std::time::Instant::now() + TIMEOUT * 3;
             let threads: Vec<_> = families
                 .iter()
                 .map(|&cf| {
-                    let (ready, incumbent, next) = (ready.clone(), &owner, &next);
+                    let (ready, incumbent) = (ready.clone(), &owner);
                     scope.spawn(move || {
-                        let mut last = 0;
-                        loop {
-                            if incumbent.writer_state() == WriterState::Retired
-                                || std::time::Instant::now() >= until
-                            {
-                                return (cf, last);
-                            }
-                            match next(incumbent, cf, last + 1) {
-                                Ok(()) => {
-                                    last += 1;
-                                    if last == 2 {
-                                        ready.send(()).unwrap();
-                                    }
-                                }
-                                Err(MidgeError::Busy(_) | MidgeError::WriteStall(_)) => {
-                                    std::thread::yield_now();
-                                }
-                                Err(error) => {
-                                    panic!("generation {generation}, family {cf}: {error}")
-                                }
-                            }
-                        }
+                        write_slots_until_handoff(incumbent, cf, generation, &ready, until)
                     })
                 })
                 .collect();
@@ -875,7 +890,18 @@ fn should_recover_each_familys_last_acknowledged_write_under_concurrent_cloud_ha
         });
 
         // Assert
+        // Exercise an admission delayed across the entire promotion. The
+        // terminal writer may still be closing or have stopped completely.
+        assert_eq!(owner.writer_state(), WriterState::Retired);
+        assert!(matches!(
+            owner.begin_tx(families[0], TransactionMode::ReadWrite),
+            Err(MidgeError::Busy(_) | MidgeError::Closed(_))
+        ));
         for (cf, last) in receipts {
+            assert!(
+                last >= 2,
+                "generation {generation}, family {cf} did not start"
+            );
             let value = successor
                 .begin_tx(cf, TransactionMode::ReadOnly)
                 .unwrap()
