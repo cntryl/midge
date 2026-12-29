@@ -358,6 +358,9 @@ impl EventLoop {
             config,
             state.diagnostics.grandparent_overlap_roll_counter(),
             state.memory.as_ref(),
+            state.cloud_selection().map_or(usize::MAX, |selection| {
+                selection.compaction_output_limit(config.compaction_memory_limit)
+            }),
         )?;
         #[cfg(feature = "otel")]
         state
@@ -487,6 +490,7 @@ impl EventLoop {
         config: &super::RuntimeConfig,
         grandparent_overlap_rolls: Arc<std::sync::atomic::AtomicU64>,
         memory: Option<&crate::runtime::memory::EngineMemory>,
+        output_limit: usize,
     ) -> cntryl_midge_core::common::MidgeResult<CompactionActor> {
         let mut compaction_config = crate::compaction::LeveledCompactionConfig {
             l0_file_count_threshold: config.l0_compaction_trigger.max(1),
@@ -495,7 +499,10 @@ impl EventLoop {
         config.compaction_levels.apply_to(&mut compaction_config);
         let mut actor = CompactionActor::new_with_config(compaction_config);
         actor.set_grandparent_overlap_roll_counter(grandparent_overlap_rolls);
-        actor.set_execution_limits(config.target_sst_size, config.compaction_memory_limit);
+        actor.set_execution_limits(
+            config.target_sst_size.min(output_limit),
+            config.compaction_memory_limit,
+        );
         if let Some(memory) = memory {
             actor.attach_memory(memory.compaction.clone());
         }

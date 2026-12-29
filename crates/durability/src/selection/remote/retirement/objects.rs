@@ -44,7 +44,7 @@ pub(in crate::selection::remote) fn verify_and_delete(
                 std::io::Error::other("retired table deletion unavailable")
             ))
         );
-    } else if key.starts_with("MANIFEST-") {
+    } else if key.starts_with(cntryl_midge_core::CloudObjectLayout::MANIFEST_PREFIX) {
         cntryl_midge_core::failpoints::fail_point!(
             "midge::cloud::before_metadata_retention_delete"
         );

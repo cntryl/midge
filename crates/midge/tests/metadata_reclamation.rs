@@ -190,7 +190,7 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
     use std::sync::Arc;
 
     // Arrange: incompressible rows fill whole compaction partitions.
-    const ROWS: u32 = 320;
+    const ROWS: u32 = 120;
     let value = |key: u32| {
         let mut state = u64::from(key) + 1;
         (0..64 * 1024 / 8)
@@ -207,7 +207,7 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
         Engine::open(
             OpenOptions::cloud_simulated(cache, "bucket", "db")
                 .object_store_for_testing(Arc::new(objects.process()))
-                .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
+                .memory_budget(MemoryBudget::Bytes(24 * 1024 * 1024))
                 .background_compaction(false)
                 .build()?,
         )

@@ -13,7 +13,12 @@ use std::io::{self, BufReader, Read};
 const WINDOW: usize = 64 * 1024;
 
 pub(in crate::selection) fn key(prefix: Prefix) -> String {
-    format!("wal/{:020}-{}", prefix.segment, hex::encode(prefix.digest))
+    format!(
+        "{}{:020}-{}",
+        cntryl_midge_core::CloudObjectLayout::WAL_PREFIX,
+        prefix.segment,
+        hex::encode(prefix.digest)
+    )
 }
 
 struct RemoteSegment<'a, 'b> {

@@ -7,7 +7,7 @@ use cntryl_midge_core::io::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptio
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudListPageRequest, CloudStorage};
 use cntryl_midge_storage::StoragePrecondition;
 
-pub(super) const NAMESPACE: &str = "NAMESPACE";
+pub(super) const NAMESPACE: &str = cntryl_midge_core::CloudObjectLayout::NAMESPACE_OBJECT_KEY;
 const MAGIC: &[u8; 8] = b"MDGENS11";
 const LENGTH: usize = 8 + 16 + 16 + 1 + 4;
 

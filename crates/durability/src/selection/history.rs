@@ -38,7 +38,11 @@ const PAGE_ENTRIES: usize = if cfg!(test) { 8 } else { MAX_ROOT_BYTES };
 
 #[must_use]
 pub fn history_path(id: Identity) -> FsPath {
-    FsPath::new(format!("HISTORY-{}", hex::encode(id)))
+    FsPath::new(format!(
+        "{}{}",
+        cntryl_midge_core::CloudObjectLayout::HISTORY_PREFIX,
+        hex::encode(id)
+    ))
 }
 
 #[derive(Serialize, Deserialize)]

@@ -76,6 +76,12 @@ impl Writer {
 }
 
 impl CloudSelection {
+    /// The largest compaction output that a pool of this size can upload.
+    #[must_use]
+    pub fn compaction_output_limit(&self, pool: usize) -> usize {
+        crate::selection::table::remote::output_limit(&self.stores.sst, pool)
+    }
+
     /// A WAL publication or grant may advance the root between catalog edits.
     pub(super) fn matches_catalog(&self, writer: &Writer) -> bool {
         self.stores.same_handles(&writer.store.stores)

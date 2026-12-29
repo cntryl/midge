@@ -67,7 +67,7 @@ struct Selected {
 
 impl Selected {
     fn key(hash: Fingerprint) -> String {
-        format!("roots/{}", hex::encode(hash))
+        format!("{}{}", CloudObjectLayout::ROOT_PREFIX, hex::encode(hash))
     }
 
     fn read(&self, io: &BlockingCloud<'_>, database: Identity) -> MidgeResult<Root> {

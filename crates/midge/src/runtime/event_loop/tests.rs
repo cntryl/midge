@@ -2801,8 +2801,13 @@ fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_
         };
 
         // Act
-        let actor = EventLoop::create_compaction_actor(&config, Arc::new(AtomicU64::new(0)), None)
-            .expect("compaction actor");
+        let actor = EventLoop::create_compaction_actor(
+            &config,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            usize::MAX,
+        )
+        .expect("compaction actor");
 
         // Assert
         assert_eq!(actor.max_grandparent_overlap_bytes(), configured);

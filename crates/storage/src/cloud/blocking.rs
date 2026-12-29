@@ -348,6 +348,41 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
+    /// Create one object from a file in bounded parts. A success without a
+    /// receipt proves no content, so the caller must read the object back.
+    pub fn put_immutable_file(
+        &self,
+        key: &str,
+        source: crate::StorageFileUpload,
+    ) -> MidgeResult<()> {
+        use crate::{StorageBackend, StoragePrecondition, StorageRequest};
+        let deadline = self.begin("immutable file put", key)?;
+        let timeout = self.remaining(&deadline, "immutable file put", key)?;
+        let mut request = StorageRequest::new(key, deadline, timeout)
+            .with_precondition(StoragePrecondition::IfAbsent);
+        request.reservation.clone_from(&self.reservation);
+        let (size, checksum) = (source.size, source.content_crc32c);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud
+            .record_direct_upload(usize::try_from(size).unwrap_or(usize::MAX));
+        self.cloud
+            .submit_file_write_receipt_request(request, source, tx);
+        match rx.recv_timeout(self.remaining(&deadline, "immutable file put", key)?) {
+            Ok(Ok(Some(receipt))) if !receipt.matches_identity(size, checksum) => {
+                Err(MidgeError::Corruption(format!(
+                    "immutable cloud file PUT '{key}' differs from its source"
+                )))
+            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(MidgeError::OutcomeUnknown(format!(
+                "immutable cloud file PUT '{key}' has no positive terminal reply: {error}"
+            ))),
+            Err(error) => Err(MidgeError::OutcomeUnknown(format!(
+                "immutable cloud file PUT '{key}' callback could not prove completion: {error}"
+            ))),
+        }
+    }
+
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn put_with_headers(
         &self,

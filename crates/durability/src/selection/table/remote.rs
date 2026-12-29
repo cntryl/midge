@@ -8,11 +8,32 @@ use cntryl_midge_core::io::{traits::ReadObserver, Fs};
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
+use cntryl_midge_storage::{StorageBackend, StorageFileUpload, FILE_UPLOAD_PART_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::sync::{Arc, Weak};
 
 const DIGEST_WINDOW: usize = 64 * 1024;
+const REQUEST_WORKSPACE: usize = 1024 * 1024;
+
+/// Memory for a multipart upload, whatever the size of the table.
+fn part_workspace(cloud: &CloudStorage) -> usize {
+    FILE_UPLOAD_PART_BYTES
+        .saturating_mul(1 + cloud.write_payload_copies())
+        .saturating_add(REQUEST_WORKSPACE)
+}
+
+/// The largest compaction output that `pool` can upload while merge readers
+/// and the output writer hold the rest of it.
+pub(in crate::selection) fn output_limit(cloud: &CloudStorage, pool: usize) -> usize {
+    if cloud.supports_file_upload() && pool >= part_workspace(cloud).saturating_mul(2) {
+        return usize::MAX;
+    }
+    (pool.saturating_sub(REQUEST_WORKSPACE) / (WHOLE_BODY_COPIES * 4)).max(1)
+}
+
+/// The local read, the request body and a possible receipt readback.
+const WHOLE_BODY_COPIES: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Version {
@@ -163,10 +184,12 @@ impl VerifiedTable {
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
     ) -> MidgeResult<()> {
+        if cloud.supports_file_upload() && self.length > FILE_UPLOAD_PART_BYTES as u64 {
+            return self.upload_parts(local, cloud, deadline, memory);
+        }
         let length = usize::try_from(self.length).map_err(|_| invalid("V6 upload extent"))?;
-        // The local read, the conditional request body and a possible
-        // receipt readback all count. A late callback retains its charge.
-        let charge = memory.reserve(length.saturating_mul(3), "cloud V6 upload")?;
+        // A late callback retains its charge.
+        let charge = memory.reserve(length.saturating_mul(WHOLE_BODY_COPIES), "cloud V6 upload")?;
         let file = self.id.file(local)?;
         if file.len().map_err(super::FsError::into_midge)? != self.length {
             return Err(invalid("V6 length changed before upload"));
@@ -185,6 +208,62 @@ impl VerifiedTable {
         BlockingCloud::new(cloud, deadline)
             .with_reservation(Arc::new(charge))
             .put_immutable_terminal(&self.id.remote_key(), &bytes)
+            .map_err(crate::selection::objects::unselected_error)
+    }
+
+    /// Memory stays bounded by the part size. The caller binds the object
+    /// only after it reads the uploaded digest back.
+    fn upload_parts(
+        &self,
+        local: &dyn Fs,
+        cloud: &CloudStorage,
+        deadline: &OperationDeadline,
+        memory: &super::ResourceBudget,
+    ) -> MidgeResult<()> {
+        let charge = memory.reserve(part_workspace(cloud), "cloud V6 multipart upload")?;
+        let file = super::open_persistent_handle(
+            local,
+            &super::FsPath::new(self.id.name()),
+            super::OpenOptions::READ_ONLY,
+        )
+        .map_err(super::FsError::into_midge)?;
+        if file.len().map_err(super::FsError::into_midge)? != self.length {
+            return Err(invalid("V6 length changed before upload"));
+        }
+        let mut hash = sha2::Sha256::new();
+        let mut content_crc32c = 0;
+        let mut start = 0;
+        while start < self.length {
+            let size = (self.length - start).min(DIGEST_WINDOW as u64);
+            let bytes = file
+                .read_at(start, size)
+                .map_err(super::FsError::into_midge)?;
+            if bytes.len() as u64 != size {
+                return Err(invalid("short V6 table before upload"));
+            }
+            hash.update(&bytes);
+            content_crc32c = crc32c::crc32c_append(content_crc32c, &bytes);
+            start += size;
+        }
+        if <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(invalid("V6 bytes changed before upload"));
+        }
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_sst_upload", |_| {
+            Err(cntryl_midge_core::MidgeError::Io(std::io::Error::other(
+                "cloud SST upload failed",
+            )))
+        });
+        BlockingCloud::new(cloud, deadline)
+            .with_reservation(Arc::new(charge))
+            .put_immutable_file(
+                &self.id.remote_key(),
+                StorageFileUpload {
+                    file: Arc::from(file),
+                    size: self.length,
+                    content_crc32c,
+                    part_size: FILE_UPLOAD_PART_BYTES,
+                },
+            )
             .map_err(crate::selection::objects::unselected_error)
     }
 

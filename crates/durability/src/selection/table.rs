@@ -19,7 +19,7 @@ use std::sync::Arc;
 const MAGIC: [u8; 8] = *b"MDGT6F11";
 
 mod flush;
-mod remote;
+pub(super) mod remote;
 pub use flush::FrozenFlush;
 pub use remote::RemoteView;
 
