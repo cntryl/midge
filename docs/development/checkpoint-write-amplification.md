@@ -98,7 +98,8 @@ Persistent failed, abandoned or incomplete metadata/checkpoint operations
 invalidate the measurement even when their origin is forced. The original
 and reopened final owner snapshots must pass the same integrity checks after
 owned shutdown. Later forced costs stay outside the measured ratios.
-The SST V5 control and FORMAT 12 comparison use `selected_root_v1` receipts.
+The engine control at `daee6bbc` uses FORMAT 11 with V6 SSTs. It and the
+FORMAT 12 candidate use `selected_root_v1` receipts.
 Each ordinary local flush must have two durable catalog stages and one
 installed checkpoint. The checkpoint histogram covers both stage attempts.
 The historical journal-truncation receipts retain their original interpretation.
