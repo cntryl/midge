@@ -12,7 +12,8 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 /// Charging a flat constant keeps the configured cache budget close to the
 /// memory the cache actually holds instead of accounting for payloads alone.
 ///
-/// V12 also keeps a reservation for this bookkeeping while the entry is cached.
+/// V12 reserves the backing capacity separately and retains that charge after
+/// individual evictions. Keep the same logical per-entry admission limit.
 pub const ENTRY_OVERHEAD_BYTES: usize = 72 + size_of::<Option<ResourceReservation>>();
 
 /// A cached block value.

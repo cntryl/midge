@@ -42,6 +42,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   provider latency (#1515).
 - Cloud retirement keeps its schedule during sustained writes and resumes
   generation-checked verification after a deadline (#1524).
+- V12 keeps cache bookkeeping charged while its storage is retained and
+  releases that storage when read pressure clears the page cache (#1522).
 - `Engine::restore_provider_backup` verifies a provider-restored copy and
   publishes new object-version bindings in a separate cloud namespace (#1503).
 - A failed WAL append reports `NoSpace` when the writer proves a durable

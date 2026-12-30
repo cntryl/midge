@@ -4,7 +4,7 @@ use super::{
     ReadMemory, ResourceReservation, FOOTER_SIZE, TAIL_BYTES,
 };
 use crate::sst::bloom::reader::BloomView;
-use crate::sst::cache::{value::ENTRY_OVERHEAD_BYTES, BlockCache, CacheKey, CachePolicyType};
+use crate::sst::cache::{CacheKey, CacheShard};
 use crate::sst::read_path_metrics::SstReadObserver;
 use crate::sst::rows::merge_point_run;
 use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
@@ -44,7 +44,7 @@ pub struct Reader<'a> {
 }
 
 struct ReaderCache {
-    pages: BlockCache,
+    pages: Arc<CacheShard>,
     directories: RwLock<DirectoryCache>,
 }
 
@@ -121,11 +121,7 @@ impl<'a> Reader<'a> {
             family,
             file,
             cache: Some(ReaderCache {
-                pages: BlockCache::new(
-                    (capacity - directory_capacity) as u64,
-                    1,
-                    CachePolicyType::Lru,
-                ),
+                pages: CacheShard::for_reader((capacity - directory_capacity) as u64),
                 directories: RwLock::new(DirectoryCache::new(directory_capacity)),
             }),
             reads: ReadCounts::default(),
@@ -327,17 +323,8 @@ impl<'a> Reader<'a> {
         let Some(cache) = &self.cache else {
             return false;
         };
-        let mut removed = cache.directories.write().evict_all();
-        // Bound this pass even if other readers keep adding pages.
-        let mut remaining = cache.pages.size_bytes();
-        while remaining > 0 {
-            let Some(bytes) = cache.pages.evict_one() else {
-                break;
-            };
-            removed = true;
-            remaining = remaining.saturating_sub(bytes.max(1) as u64);
-        }
-        removed
+        let removed = cache.directories.write().evict_all();
+        cache.pages.evict_reader_pages() || removed
     }
 
     /// Bind this immutable reader to the diagnostics of its owning engine.
@@ -394,12 +381,7 @@ impl<'a> Reader<'a> {
         let page = self.read_child_with_read_ahead(child, kind, read_ahead)?;
         if insert && page.cacheable {
             if let Some(cache) = &self.cache {
-                if let Ok(charge) = self
-                    .memory
-                    .reserve_spare(ENTRY_OVERHEAD_BYTES, "V12 cached page metadata")
-                {
-                    cache.pages.put_with_metadata(key, &page.data, charge);
-                }
+                cache.pages.put_for_reader(key, &page.data, &self.memory);
             }
         }
         Ok(ChildPage::Decoded(page))
@@ -472,7 +454,7 @@ impl<'a> Reader<'a> {
         let Some(cache) = &self.cache else {
             return self.tail.len();
         };
-        let pages = usize::try_from(cache.pages.size_bytes()).unwrap_or(usize::MAX);
+        let pages = cache.pages.reader_resident_bytes();
         let directories = cache.directories.read().retained_bytes();
         self.tail
             .len()

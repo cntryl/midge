@@ -256,6 +256,63 @@ fn should_preserve_point_lookup_results_when_routing_is_reclaimed() {
 }
 
 #[test]
+fn should_release_cached_page_backing_when_pressure_drains_pinned_readers() {
+    // Arrange
+    let object = table(
+        (0..512_u32).map(|index| point(&index.to_be_bytes(), 7, 2)),
+        &[],
+    );
+    let pool = ResourceBudget::new(8 * 1024 * 1024);
+    let readers: Vec<_> = (0..3)
+        .map(|_| Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap())
+        .collect();
+    let resident = || readers.iter().map(Reader::resident_bytes).sum::<usize>();
+    for reader in &readers {
+        for index in (0..512_u32).step_by(4) {
+            assert!(matches!(
+                reader.get(&index.to_be_bytes(), 7, 0).unwrap(),
+                KeyState::Value(_, 7, ..)
+            ));
+        }
+        assert!(reader.read_counts().1 > 100);
+    }
+    let warm = resident();
+    assert_eq!(pool.used(), warm);
+
+    // Act: each retry must recover its own space while all readers stay open.
+    for reader in &readers {
+        let before = reader.resident_bytes();
+        let held = pool
+            .reserve(pool.limit() - pool.used(), "concurrent scan")
+            .unwrap();
+        let hit = reader.get(&0_u32.to_be_bytes(), 7, 0).unwrap();
+        assert!(matches!(&hit, KeyState::Value(bytes, 7, ..) if bytes.as_ref() == [2; 1024]));
+        drop((held, hit));
+        assert!(reader.resident_bytes() < before);
+    }
+    let reclaimed = resident();
+
+    // Assert
+    assert!(reclaimed < warm);
+    assert_eq!(pool.used(), reclaimed);
+    for reader in &readers {
+        let key = 511_u32.to_be_bytes();
+        assert!(matches!(
+            reader.get(&key, 7, 0).unwrap(),
+            KeyState::Value(_, 7, ..)
+        ));
+        let reads = reader.read_counts();
+        assert!(matches!(
+            reader.get(&key, 7, 0).unwrap(),
+            KeyState::Value(_, 7, ..)
+        ));
+        assert_eq!(reader.read_counts(), reads);
+    }
+    drop(readers);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_reuse_validated_child_directories_for_warm_multilevel_point_reads() {
     // Arrange
     let object = multilevel_table();
