@@ -4,10 +4,11 @@ use cntryl_midge_durability::selection::Root;
 use common::selected_cloud_root;
 use std::time::{Duration, Instant};
 
-fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) {
+fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) -> u64 {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite).unwrap();
     tx.put(key.to_vec(), value.to_vec(), None).unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap()
 }
 
 #[test]
@@ -113,15 +114,15 @@ fn should_retire_owned_wal_when_only_its_dropped_family_needed_replay() {
     let root = directory.path();
     let mut writer = Engine::open(options(root)).unwrap();
     let family = writer.create_column_family("discard").unwrap();
-    put(&writer, family.id(), b"published", b"discarded");
+    let through = put(&writer, family.id(), b"published", b"discarded");
     let selected = selected_cloud_root(root);
     let files = wal_objects(root);
     assert_eq!(files.len(), 1);
-    let through = writer
-        .metrics()
-        .get_durability_frontiers()
-        .wal_cloud_durable_seq;
-    assert!(through > 0 && selected.wal.is_some());
+    assert!(selected.wal.is_some(), "expected selected WAL");
+    assert!(
+        selected.anchor_sequence < through,
+        "the acknowledged write must still need WAL replay"
+    );
 
     // Act
     writer
@@ -166,17 +167,18 @@ fn assert_same_owner_reclamation(wait_for_idle: bool, segments: u32) {
     let root = directory.path();
     let mut writer = Engine::open(options(root)).unwrap();
     let cf = writer.get_column_family("default").unwrap();
+    let mut through = 0;
     for index in 0..segments {
-        put(&writer, cf.id(), &index.to_be_bytes(), b"value");
+        through = put(&writer, cf.id(), &index.to_be_bytes(), b"value");
     }
     let selected = selected_cloud_root(root);
     let files = wal_objects(root);
     assert_eq!(files.len(), segments as usize);
-    let through = writer
-        .metrics()
-        .get_durability_frontiers()
-        .wal_cloud_durable_seq;
-    assert!(through > 0 && selected.wal.is_some());
+    assert!(selected.wal.is_some(), "expected selected WAL");
+    assert!(
+        selected.anchor_sequence < through,
+        "the last acknowledged write must still need WAL replay"
+    );
 
     // Act
     writer.flush_cf(&cf).unwrap();
