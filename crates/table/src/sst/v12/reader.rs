@@ -595,12 +595,7 @@ impl<'a> Reader<'a> {
                 blocks,
             } => (directory, index, blocks),
         };
-        let record = directory
-            .cached_point(index)
-            .expect("checked cached leaf")
-            .record;
-        let child = record.child;
-        let reject = bloom_rejection(record.bloom, key)?;
+        let (child, reject) = directory.probe_cached_leaf(index, key)?;
         // The child extent identifies immutable bytes. No directory needs to
         // be pinned when reading the data page, which may evict the cache.
         drop(directory);

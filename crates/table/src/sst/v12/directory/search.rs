@@ -1,6 +1,8 @@
 //! Optional decoded routing for small point directories with short fences.
 use super::super::ResourceReservation;
 use super::{compare_point, Child, Directory, PointProbe, PointRecord, ReadMemory};
+use crate::sst::bloom::reader::BloomProbeMemo;
+use cntryl_midge_core::common::MidgeResult;
 use std::ops::Range;
 
 const MAX_FENCE_BYTES: usize = 32;
@@ -17,6 +19,7 @@ struct IndexedPoint {
     sequence: u64,
     child: Child,
     filter: Range<usize>,
+    bloom: BloomProbeMemo,
     continues: bool,
 }
 
@@ -66,6 +69,7 @@ impl PointSearch {
                 sequence: record.sequence,
                 child: record.child,
                 filter: filter_offset..filter_offset + record.bloom.len(),
+                bloom: BloomProbeMemo::default(),
                 continues: record.continues,
             });
         }
@@ -103,5 +107,27 @@ impl PointSearch {
                 continues: point.continues,
             },
         }
+    }
+
+    pub fn probe_leaf(
+        &self,
+        filters: &[u8],
+        index: usize,
+        key: &[u8],
+    ) -> MidgeResult<(Child, Option<bool>)> {
+        let point = &self.points[index];
+        let filter = &filters[point.filter.clone()];
+        let reject = if filter.is_empty() {
+            None
+        } else {
+            Some(
+                point
+                    .bloom
+                    .view(filter)?
+                    .contains(key)
+                    .definitely_not_present(),
+            )
+        };
+        Ok((point.child, reject))
     }
 }

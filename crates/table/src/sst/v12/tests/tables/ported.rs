@@ -89,6 +89,54 @@ fn should_reject_nearly_all_absent_keys_when_data_block_blooms_are_checked() {
 }
 
 #[test]
+fn should_report_only_the_selected_malformed_bloom_when_the_leaf_is_cached() {
+    // Arrange: damage the first filter in a leaf with several point blocks.
+    // Keep the enclosing frame checksum valid so the reader examines it.
+    let mut object = table((0..12_u32).map(|i| point(&i.to_be_bytes(), 7, 42)), &[]);
+    let mut bytes = object.bytes.to_vec();
+    let length = bytes.len();
+    let root = Footer::decode(&bytes[length - FOOTER_SIZE..], length as u64, [1; 16])
+        .unwrap()
+        .points
+        .unwrap();
+    let start = usize::try_from(root.offset).unwrap();
+    let checksum = start + usize::try_from(root.size).unwrap() - 4;
+    assert_eq!(bytes[start + 9], CompressionAlgo::None as u8);
+    let directory = start + FRAME_OVERHEAD - 4;
+    assert_eq!(&bytes[directory..directory + 4], &[0; 4]);
+    let count = u32::from_le_bytes(bytes[directory + 4..directory + 8].try_into().unwrap());
+    assert!(count > 1);
+    let records = u32::from_le_bytes(bytes[directory + 8..directory + 12].try_into().unwrap());
+    let filter = directory + 16 + records as usize;
+    bytes[filter..filter + 4].fill(0);
+    let crc = crc32c::crc32c(&bytes[start..checksum]);
+    bytes[checksum..checksum + 4].copy_from_slice(&crc.to_le_bytes());
+    object.bytes = bytes.into();
+
+    let open = || open_with(&object, ResourceBudget::new(1024 * 1024).into()).unwrap();
+
+    // Act
+    for reader in [open(), open().without_cache()] {
+        let read_healthy = || reader.get(&11_u32.to_be_bytes(), u64::MAX, 0).unwrap();
+        let healthy = read_healthy();
+        let data_reads = reader.read_counts().1;
+        let failures = [0, 1].map(|_| reader.get(&0_u32.to_be_bytes(), u64::MAX, 0));
+        let after_failures = reader.read_counts().1;
+        let repeated = read_healthy();
+
+        // Assert: a good neighbor still works and the bad one fails before
+        // reading its data block, including after a previous failure.
+        assert!(matches!(&healthy, KeyState::Value(value, 7, None, _) if value[0] == 42));
+        for damaged in failures {
+            assert!(matches!(damaged, Err(MidgeError::Corruption(message))
+                if message == "Bloom filter num_bits cannot be zero — data corruption detected"));
+        }
+        assert_eq!(after_failures, data_reads);
+        assert_eq!(repeated, healthy);
+    }
+}
+
+#[test]
 fn should_charge_retained_bloom_bytes_when_streaming_construction_finishes_blocks() {
     // Arrange
     const KEYS: u64 = 20_000;

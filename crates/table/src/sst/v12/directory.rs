@@ -397,8 +397,15 @@ impl Directory {
             .seek(&self.filters, target, snapshot)
     }
 
-    pub fn cached_point(&self, index: usize) -> Option<PointProbe<'_>> {
-        Some(self.point_search.as_ref()?.probe(&self.filters, index))
+    pub fn probe_cached_leaf(
+        &self,
+        index: usize,
+        key: &[u8],
+    ) -> MidgeResult<(Child, Option<bool>)> {
+        self.point_search
+            .as_ref()
+            .expect("checked cached leaf")
+            .probe_leaf(&self.filters, index, key)
     }
 
     pub fn next_point_for_lookup<'a>(

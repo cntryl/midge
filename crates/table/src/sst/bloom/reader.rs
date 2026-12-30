@@ -2,6 +2,7 @@
 
 use super::writer::{BloomFilterOps, BloomTestResult};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use std::sync::atomic::{AtomicU32, Ordering};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Seeds for the two base hashes (must match writer)
@@ -150,10 +151,61 @@ fn probe_bits(bits: &[u8], num_bits_value: usize, k: u8, key: &[u8]) -> BloomTes
     BloomTestResult::MightBePresent
 }
 
+/// Parameters validated against a particular serialized bloom filter.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BloomProbeHeader {
+    num_bits: usize,
+    k: u8,
+}
+
+impl BloomProbeHeader {
+    pub(crate) fn parse(data: &[u8]) -> MidgeResult<Self> {
+        let (num_bits, _key_count, k) = parse_bloom_header(data)?;
+        if data.len() - 9 != num_bits.div_ceil(8) {
+            return Err(MidgeError::Corruption(
+                "Bloom filter size mismatch".to_string(),
+            ));
+        }
+        Ok(Self { num_bits, k })
+    }
+
+    /// Borrow the filter bits. The caller must pass the original immutable
+    /// slice whose header and bit-array length were validated by `parse`.
+    pub(crate) fn view(self, data: &[u8]) -> BloomView<'_> {
+        BloomView {
+            bits: &data[9..],
+            num_bits: self.num_bits,
+            k: self.k,
+        }
+    }
+}
+
+/// Remember validation for one immutable serialized filter without copying it.
+#[derive(Default)]
+pub(crate) struct BloomProbeMemo(AtomicU32);
+
+impl BloomProbeMemo {
+    /// Each call must borrow the same original immutable filter. A nonzero
+    /// width means a prior probe validated its header and payload length.
+    pub(crate) fn view<'a>(&self, data: &'a [u8]) -> MidgeResult<BloomView<'a>> {
+        // The memo publishes only the width. The pinned filter never changes.
+        let width = self.0.load(Ordering::Relaxed);
+        let header = if width == 0 {
+            let header = BloomProbeHeader::parse(data)?;
+            self.0
+                .store(usize_to_u32(header.num_bits), Ordering::Relaxed);
+            header
+        } else {
+            BloomProbeHeader {
+                num_bits: width as usize,
+                k: data[8],
+            }
+        };
+        Ok(header.view(data))
+    }
+}
+
 /// A bloom filter read in place, without copying its bit array.
-///
-/// Block blooms are validated once when the SST is opened, so a point-read
-/// probe only needs to re-read the header and borrow the bits.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BloomView<'a> {
     bits: &'a [u8],
@@ -162,16 +214,8 @@ pub(crate) struct BloomView<'a> {
 }
 
 impl<'a> BloomView<'a> {
-    /// Borrow a serialized bloom filter, validating only its header.
     pub(crate) fn parse(data: &'a [u8]) -> MidgeResult<Self> {
-        let (num_bits, _key_count, k) = parse_bloom_header(data)?;
-        let bits = &data[9..];
-        if bits.len() != num_bits.div_ceil(8) {
-            return Err(MidgeError::Corruption(
-                "Bloom filter size mismatch".to_string(),
-            ));
-        }
-        Ok(Self { bits, num_bits, k })
+        Ok(BloomProbeHeader::parse(data)?.view(data))
     }
 
     pub(crate) fn contains(&self, key: &[u8]) -> BloomTestResult {
@@ -745,20 +789,23 @@ mod tests {
     /// The probe path runs once per candidate block per SST on every point
     /// read, so it must borrow the filter's bits instead of copying them.
     #[test]
-    fn should_borrow_the_filter_bits_when_parsing_a_view() {
+    fn should_borrow_the_filter_bits_when_reusing_a_validated_header() {
         // Arrange
         let mut writer = crate::sst::bloom::writer::BloomWriter::for_data_block(64);
         writer.insert(b"present");
         let serialized = writer.serialize();
 
         // Act
-        let view = BloomView::parse(&serialized).expect("parse view");
+        let memo = BloomProbeMemo::default();
+        let view = memo.view(&serialized).expect("validate header");
+        let second = memo.view(&serialized).expect("reuse header");
 
         // Assert
         assert!(
             std::ptr::eq(view.bits.as_ptr(), serialized[9..].as_ptr()),
             "the view must point into the serialized buffer"
         );
+        assert!(!second.contains(b"present").definitely_not_present());
     }
 
     /// One probing loop serves both readers, so a borrowed probe can never
