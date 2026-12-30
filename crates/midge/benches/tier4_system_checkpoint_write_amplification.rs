@@ -10,7 +10,9 @@ mod checkpoint_gate;
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::__internal::checkpoint::{metrics_handle, MetricsHandle, Snapshot};
+use cntryl_midge::__internal::checkpoint::{
+    self as checkpoint_accounting, metrics_handle, MetricsHandle, Snapshot,
+};
 use cntryl_midge::{
     ColumnFamilyHandle, Engine, MemoryBudget, MidgeResult, OpenOptions, Query,
     RuntimeMetricsSnapshot, TransactionMode, WriteOptions,
@@ -46,10 +48,13 @@ impl Cell {
     }
 }
 
-fn record(family: usize, ordinal: usize) -> (Vec<u8>, Vec<u8>) {
+fn record(cell: Cell, family: usize, cycle: usize, row: usize) -> (Vec<u8>, Vec<u8>) {
     let mut key = Vec::with_capacity(16);
     key.extend_from_slice(&u64::try_from(family).expect("fixed family").to_be_bytes());
-    key.extend_from_slice(&u64::try_from(ordinal).expect("fixed row").to_be_bytes());
+    // Distinct cycles span the same row range within each family.
+    key.extend_from_slice(&u32::try_from(row).expect("fixed row").to_be_bytes());
+    key.extend_from_slice(&u32::try_from(cycle).expect("fixed cycle").to_be_bytes());
+    let ordinal = cycle * cell.rows + row;
     let mut state = u64::try_from(ordinal)
         .expect("fixed row")
         .wrapping_add(1)
@@ -207,7 +212,7 @@ fn commit_cycle(
 ) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     for index in 0..cell.rows {
-        let (key, value) = record(cycle % cell.families, cycle * cell.rows + index);
+        let (key, value) = record(cell, cycle % cell.families, cycle, index);
         transaction.put(key, value, None)?;
     }
     // Actual local strict acknowledgement; no terminal/backpressure error is hidden.
@@ -230,7 +235,7 @@ fn verify(engine: &Engine, cell: Cell, progress: &ProgressHandle) -> Result<(), 
         let mut expected_count = 0_usize;
         for cycle in (family_index..cell.cycles).step_by(cell.families) {
             for index in 0..cell.rows {
-                let (key, expected) = record(family_index, cycle * cell.rows + index);
+                let (key, expected) = record(cell, family_index, cycle, index);
                 let actual = transaction
                     .get(&key)
                     .map_err(|error| error.to_string())?
@@ -244,6 +249,7 @@ fn verify(engine: &Engine, cell: Cell, progress: &ProgressHandle) -> Result<(), 
                 }
             }
         }
+        let family_cycles = (cell.cycles - family_index).div_ceil(cell.families);
         let mut seen = 0_usize;
         for result in transaction
             .scan(&Query::new())
@@ -253,9 +259,9 @@ fn verify(engine: &Engine, cell: Cell, progress: &ProgressHandle) -> Result<(), 
             if seen >= expected_count {
                 return Err("extra scan row".into());
             }
-            let cycle = family_index + (seen / cell.rows) * cell.families;
-            let ordinal = cycle * cell.rows + seen % cell.rows;
-            let (expected_key, expected_value) = record(family_index, ordinal);
+            let row = seen / family_cycles;
+            let cycle = family_index + (seen % family_cycles) * cell.families;
+            let (expected_key, expected_value) = record(cell, family_index, cycle, row);
             if key.as_ref() != expected_key.as_slice()
                 || actual.as_ref() != expected_value.as_slice()
             {
@@ -284,7 +290,6 @@ fn accounting(handle: &MetricsHandle, path: &Path) -> Result<Snapshot, String> {
 
 struct Window {
     before: Snapshot,
-    before_compactions: u64,
     before_commit_observations: checkpoint_commit::Observations,
     flush_latencies_ns: Vec<u64>,
     pressure_samples: Vec<Value>,
@@ -336,14 +341,12 @@ fn begin_window(
     )?;
     attempt.status["phase"] = json!("measured_ingestion");
     attempt.save(true)?;
-    let before_compactions = runtime_before.compactions_run;
     atomic_json(
         &attempt.directory.join("runtime-before.json"),
         &serde_json::to_value(&runtime_before).map_err(|error| error.to_string())?,
     )?;
     Ok(Window {
         before,
-        before_compactions,
         before_commit_observations: attempt.commit_observations.clone(),
         flush_latencies_ns: Vec::with_capacity(cell.measured()),
         pressure_samples: Vec::with_capacity(5),
@@ -376,7 +379,7 @@ fn finish_window(
     handle: &MetricsHandle,
     cell: Cell,
     attempt: &mut Attempt,
-) -> Result<(Snapshot, u64), String> {
+) -> Result<Snapshot, String> {
     // The whole end-boundary query/wait stays inside the measured clock.
     // Sampling does not advance progress or require global runtime idleness.
     let boundary = capture_boundary(engine, handle, attempt, false)?;
@@ -391,10 +394,6 @@ fn finish_window(
         .push(json!({"completed_cycle":cell.cycles,
         "measured_acknowledged_rows":attempt.measured_acknowledged_rows,
         "measured_elapsed_ns":attempt.measured_elapsed.as_nanos(), "runtime":runtime_after}));
-    let compactions = runtime_after
-        .compactions_run
-        .checked_sub(window.before_compactions)
-        .ok_or("compaction counter decreased")?;
     atomic_json(
         &attempt.directory.join("runtime-after.json"),
         &serde_json::to_value(&runtime_after).map_err(|error| error.to_string())?,
@@ -407,8 +406,7 @@ fn finish_window(
         &attempt.directory.join("accounting-after.json"),
         &serde_json::to_value(&after).map_err(|error| error.to_string())?,
     )?;
-    let delta = after.delta(&window.before).map_err(str::to_string)?;
-    Ok((delta, compactions))
+    after.delta(&window.before).map_err(str::to_string)
 }
 
 fn run_ingestion(
@@ -418,7 +416,7 @@ fn run_ingestion(
     cell: Cell,
     progress: &ProgressHandle,
     attempt: &mut Attempt,
-) -> Result<(Snapshot, u64), String> {
+) -> Result<Snapshot, String> {
     let mut window = None;
     for cycle in 0..cell.cycles {
         attempt.check_budget()?;
@@ -478,12 +476,11 @@ fn persist_window(
     attempt: &Attempt,
     delta: &Snapshot,
     verdict: &checkpoint_gate::Verdict,
-    compactions: u64,
     finalized_after_shutdown: bool,
 ) -> Result<(), String> {
     atomic_json(
         &attempt.directory.join("accounting-window.json"),
-        &json!({"delta":delta,"gate":verdict,"completed_compactions":compactions,
+        &json!({"delta":delta,"gate":verdict,"completed_compactions":checkpoint_gate::completed_rewrites(delta),
             "measured_elapsed_ns":attempt.measured_elapsed.as_nanos(),
             "measured_acknowledged_rows":attempt.measured_acknowledged_rows,
             "finalized_after_shutdown":finalized_after_shutdown}),
@@ -515,13 +512,12 @@ fn execute(cell: Cell, progress: &ProgressHandle, attempt: &mut Attempt) -> Resu
     let mut engine = Engine::open(options.clone()).map_err(|error| format!("open: {error:?}"))?;
     let handle = metrics_handle(&engine);
     let families = open_families(&engine, cell.families)?;
-    let (delta, compactions) = run_ingestion(&engine, &families, &handle, cell, progress, attempt)?;
+    let delta = run_ingestion(&engine, &families, &handle, cell, progress, attempt)?;
     let mut verdict = checkpoint_gate::evaluate(
         &delta,
         u64::try_from(cell.measured()).expect("fixed cycles"),
-        compactions,
     );
-    persist_window(attempt, &delta, &verdict, compactions, false)?;
+    persist_window(attempt, &delta, &verdict, false)?;
     attempt.status["phase"] = json!("verification");
     attempt.save(true)?;
     verify(&engine, cell, progress)?;
@@ -553,7 +549,7 @@ fn execute(cell: Cell, progress: &ProgressHandle, attempt: &mut Attempt) -> Resu
     )?;
     checkpoint_gate::seal_after_shutdown(&mut verdict, reopened_owner, &settled_reopened);
     checkpoint_gate::seal_after_shutdown(&mut verdict, delta.owner_id, &settled_original);
-    persist_window(attempt, &delta, &verdict, compactions, true)?;
+    persist_window(attempt, &delta, &verdict, true)?;
     if !verdict.valid {
         return Err(format!(
             "invalid measurement construction: {:?}",

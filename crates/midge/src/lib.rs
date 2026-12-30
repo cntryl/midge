@@ -64,7 +64,8 @@ pub mod __internal {
     // crate and so hide dead code from the compiler.
     pub mod checkpoint {
         pub use cntryl_midge_durability::metadata::accounting::{
-            Bucket, Counters, LatencyHistogram, Medium, MetricsHandle, Origin, Snapshot,
+            AccountingVersion, Bucket, Counters, LatencyHistogram, Medium, MetricsHandle, Origin,
+            Snapshot,
         };
 
         #[must_use]

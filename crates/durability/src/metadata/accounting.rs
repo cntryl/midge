@@ -278,8 +278,16 @@ pub struct Bucket {
     pub active_operations: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountingVersion {
+    JournalTruncationV1,
+    SelectedRootV1,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
+    pub accounting_version: AccountingVersion,
     pub owner_id: u64,
     pub buckets: Vec<Bucket>,
     pub overflow: bool,
@@ -304,7 +312,8 @@ impl Snapshot {
     /// histograms, overflow, escaped mutations and incomplete observations.
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn delta(&self, before: &Self) -> Result<Self, &'static str> {
-        if self.owner_id != before.owner_id
+        if self.accounting_version != before.accounting_version
+            || self.owner_id != before.owner_id
             || self.buckets.len() != ORIGINS * MEDIA
             || before.buckets.len() != ORIGINS * MEDIA
         {
@@ -373,7 +382,17 @@ impl MetricsHandle {
 pub struct Owner(MetricsHandle);
 
 impl Owner {
+    #[must_use]
     pub fn new() -> Self {
+        Self::selected_root()
+    }
+
+    #[must_use]
+    pub fn selected_root() -> Self {
+        Self::with_version(AccountingVersion::SelectedRootV1)
+    }
+
+    fn with_version(accounting_version: AccountingVersion) -> Self {
         let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let mut buckets = Vec::with_capacity(ORIGINS * MEDIA);
         for origin in Origin::ALL {
@@ -391,6 +410,7 @@ impl Owner {
         }
         Self(MetricsHandle(
             Arc::new(Mutex::new(Snapshot {
+                accounting_version,
                 owner_id,
                 buckets,
                 overflow: owner_id == 0,

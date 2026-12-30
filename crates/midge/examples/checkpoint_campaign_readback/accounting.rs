@@ -37,6 +37,15 @@ const COUNTERS: [&str; 19] = [
     "compaction_committed_sst_bytes",
 ];
 
+fn uses_selected_root(snapshot: &Value) -> Result<bool> {
+    match snapshot.get("accounting_version") {
+        None => Ok(false), // Historical journal-truncation receipts did not carry a version.
+        Some(version) if version == "journal_truncation_v1" => Ok(false),
+        Some(version) if version == "selected_root_v1" => Ok(true),
+        Some(_) => Err("unknown accounting version".into()),
+    }
+}
+
 fn u64_array(value: &Value, expected: usize) -> Result<Vec<u64>> {
     let values = value.as_array().ok_or("numeric array missing")?;
     require(
@@ -54,6 +63,7 @@ fn u64_array(value: &Value, expected: usize) -> Result<Vec<u64>> {
 }
 
 fn shape(snapshot: &Value) -> Result<()> {
+    uses_selected_root(snapshot)?;
     require(
         number(snapshot, "owner_id")? > 0,
         "missing accounting owner",
@@ -128,8 +138,9 @@ pub fn delta(after: &Value, before: &Value) -> Result<Value> {
     shape(after)?;
     shape(before)?;
     require(
-        after["owner_id"] == before["owner_id"],
-        "accounting owners differ",
+        after["owner_id"] == before["owner_id"]
+            && after["accounting_version"] == before["accounting_version"],
+        "accounting owners or versions differ",
     )?;
     let mut result = after.clone();
     for index in 0..18 {
@@ -183,6 +194,7 @@ pub fn p95(counts: &Value) -> Result<Option<(u64, u64)>> {
 /// This inspects later forced costs without adding them to measured ratios.
 pub fn persistent_integrity(snapshot: &Value) -> Result<()> {
     shape(snapshot)?;
+    let selected_root = uses_selected_root(snapshot)?;
     for bucket in array(snapshot, "buckets")? {
         if bucket["medium"] != "persistent" {
             continue;
@@ -198,16 +210,30 @@ pub fn persistent_integrity(snapshot: &Value) -> Result<()> {
             "persistent metadata operation failed/abandoned",
         )?;
         let checkpoints = number(values, "checkpoint_attempts")?;
+        let durable = number(values, "snapshot_durable_count")?;
         require(
-            number(values, "checkpoint_complete_count")? == checkpoints
-                && number(values, "snapshot_durable_count")? == checkpoints,
-            "persistent checkpoint durability/completion differs",
+            durable == checkpoints,
+            "persistent checkpoint staging left a snapshot without durability",
         )?;
+        let installed = number(values, "checkpoint_complete_count")?;
+        let flushes = u128::from(number(values, "flush_committed_count")?);
+        if selected_root {
+            if bucket["origin"] == "ordinary_local_flush" {
+                require(
+                    u128::from(installed) == flushes && u128::from(durable) == 2 * flushes,
+                    "ordinary flush accounting requires one installed checkpoint and two durable stages",
+                )?;
+            }
+        } else {
+            require(
+                installed == checkpoints,
+                "persistent journal truncation incomplete",
+            )?;
+        }
         require(
             sum(&bucket["checkpoint_latency"]["counts"], 80)? == u128::from(checkpoints),
             "persistent checkpoint histogram missing attempt",
         )?;
-        let flushes = u128::from(number(values, "flush_committed_count")?);
         require(
             sum(&bucket["full_publication_latency"]["counts"], 80)? == flushes,
             "persistent full-publication histogram incomplete",
@@ -306,11 +332,16 @@ pub fn qualify(directory: &Path, cell: Cell) -> Result<Value> {
             .all(|bucket| bucket["active_operations"] == 0),
         "post-shutdown metadata remains active",
     )?;
-    let runtime_before = load(&directory.join("runtime-before.json"))?;
-    let runtime_after = load(&directory.join("runtime-after.json"))?;
-    let completed = number(&runtime_after, "compactions_run")?
-        .checked_sub(number(&runtime_before, "compactions_run")?)
-        .ok_or("runtime compaction counter decreased")?;
+    let completed = if uses_selected_root(&computed)? {
+        let compaction = &computed["buckets"][10]["counters"];
+        number(compaction, "compaction_committed_count")?
+    } else {
+        let runtime_before = load(&directory.join("runtime-before.json"))?;
+        let runtime_after = load(&directory.join("runtime-after.json"))?;
+        number(&runtime_after, "compactions_run")?
+            .checked_sub(number(&runtime_before, "compactions_run")?)
+            .ok_or("runtime compaction counter decreased")?
+    };
     require(
         number(&window, "completed_compactions")? == completed,
         "measured compaction delta differs",
@@ -334,6 +365,10 @@ pub fn qualify(directory: &Path, cell: Cell) -> Result<Value> {
     }
     let reopened = load(&directory.join("accounting-reopened-after-shutdown.json"))?;
     persistent_integrity(&reopened)?;
+    require(
+        reopened["accounting_version"] == computed["accounting_version"],
+        "reopened accounting version changed",
+    )?;
     require(
         number(&reopened, "owner_id")? != number(&settled, "owner_id")?,
         "reopen reused owner",

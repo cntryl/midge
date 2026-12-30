@@ -1,7 +1,12 @@
 //! Forced origins from real Engine publication and same-path exact recovery.
 
 use super::*;
-use cntryl_midge_durability::metadata::accounting::{Medium, Origin};
+use cntryl_midge_durability::metadata::accounting::{
+    self as checkpoint_accounting, AccountingVersion, Medium, Origin,
+};
+
+#[path = "../../../benches/bench_support/checkpoint_gate.rs"]
+mod checkpoint_gate;
 
 fn write_rows(engine: &Engine, start: u8, end: u8) {
     let cf = engine.get_column_family("default").expect("default family");
@@ -149,6 +154,14 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
 
         // Assert: each rewrite persists a prepare and commit snapshot, with
         // one installed checkpoint and separate credit for rewritten SSTs.
+        assert_eq!(
+            measured.accounting_version,
+            AccountingVersion::SelectedRootV1
+        );
+        let mut verdict = checkpoint_gate::evaluate(&measured, 2);
+        assert!(verdict.valid, "{:?}", verdict.invalid_reasons);
+        checkpoint_gate::seal_after_shutdown(&mut verdict, before.owner_id, &retained.snapshot());
+        assert!(verdict.valid, "{:?}", verdict.invalid_reasons);
         assert!(compactions_after > compactions_before);
         let forced = &measured
             .bucket(Origin::CompactionBeforeGc, Medium::Persistent)
@@ -193,5 +206,73 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
             0
         );
         assert_eq!(measured.incomplete_observations, 0);
+    });
+}
+
+#[test]
+fn should_reject_the_accounting_window_when_a_durably_staged_flush_cannot_select_its_root() {
+    use cntryl_midge_core::simulation::{
+        clock::SimulatedClock,
+        crash_fs::{CrashDevice, Fault, FaultEffect, FaultError, FaultOp},
+    };
+
+    cntryl_midge_core::failpoints::with_read_gate(|| {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let device = CrashDevice::new();
+        let clock = SimulatedClock::new();
+        let options = |device: &CrashDevice| {
+            OpenOptions::local(directory.path())
+                .background_compaction(false)
+                .filesystem_for_testing(Arc::new(device.fs()))
+                .lease_clock_for_testing(Arc::new(clock.clone()))
+                .build()
+                .unwrap()
+        };
+        let engine = Engine::open(options(&device)).unwrap();
+        let family = engine.get_column_family("default").unwrap();
+        write_rows(&engine, 0, 32);
+        let handle = engine.checkpoint_metrics();
+        let before = handle.snapshot();
+        // The local WAL barrier and the flush prepare precede the commit rename.
+        let fault = device.inject(Fault {
+            op: FaultOp::Rename,
+            path: "ROOT.tmp".into(),
+            nth: 3,
+            effect: FaultEffect::Before,
+            error: FaultError::Io,
+        });
+
+        // Act
+        let result = engine.flush_cf(&family);
+        let measured = handle.snapshot().delta(&before).unwrap();
+        let verdict = checkpoint_gate::evaluate(&measured, 1);
+        let crashed = device.fork();
+        drop(engine);
+        crashed.power_loss(1);
+        clock.advance(Duration::from_hours(1));
+        let mut reopened = Engine::open(options(&crashed)).unwrap();
+
+        // Assert
+        assert!(device.fired(fault));
+        assert!(matches!(result, Err(MidgeError::OutcomeUnknown(_))));
+        let counters = &measured
+            .bucket(Origin::OrdinaryLocalFlush, Medium::Persistent)
+            .counters;
+        assert_eq!(counters.snapshot_durable_count, 2);
+        assert_eq!(counters.operation_failures, 1);
+        assert_eq!(counters.checkpoint_complete_count, 0);
+        assert_eq!(counters.flush_committed_count, 0);
+        assert!(verdict
+            .invalid_reasons
+            .iter()
+            .any(|reason| reason.contains("requires two durable stages")));
+        assert!(verdict
+            .invalid_reasons
+            .iter()
+            .any(|reason| reason.contains("metadata persistence failed")));
+        assert!(!verdict.valid);
+        verify_rows(&reopened);
+        reopened.shutdown(Duration::from_secs(30)).unwrap();
     });
 }

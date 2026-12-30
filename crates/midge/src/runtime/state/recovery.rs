@@ -100,7 +100,7 @@ impl RuntimeState {
             column_families: wal_recovery.column_families,
             manifest: super::ManifestRuntimeState::new(Manifest::default()),
             fs,
-            accounting: Owner::new(),
+            accounting: Owner::selected_root(),
             accounting_medium,
             ttl_clock: Arc::new(cntryl_midge_core::common::time::ObservedClock::default()),
             wal: WalState {
