@@ -4,6 +4,8 @@ use super::*;
 use crate::diagnostics::ReadPathDiagnosticsSnapshot;
 use std::collections::HashSet;
 
+mod batching;
+
 #[test]
 fn should_attribute_cloud_compaction_input_ranges_to_the_owning_engine() -> MidgeResult<()> {
     // Arrange: two overlapping inputs force a rewrite. The compaction reads
@@ -29,8 +31,8 @@ fn should_attribute_cloud_compaction_input_ranges_to_the_owning_engine() -> Midg
     assert_eq!(inputs.len(), 2);
     let before = handle.read_path_diagnostics_snapshot();
     fixture.state.lock().unwrap().range_trace = Some(RangeTrace {
-        transfers: Vec::new(),
         reject_next: true,
+        ..RangeTrace::default()
     });
 
     // Act: refuse a conditional input GET once, then retry the compaction.

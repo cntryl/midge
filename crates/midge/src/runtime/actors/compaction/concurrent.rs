@@ -250,7 +250,7 @@ impl CompactionActor {
         self.slots[index].compaction_memory_limit = limit;
         // Each owner charges its actual working set to the same parent.
         // A small job leaves the balance available to any disjoint owner.
-        self.slots[index].memory_budget = Some(self.memory.child(limit));
+        self.slots[index].memory_budget = Some(self.memory.child_with_shared_read_ahead(limit));
         if tx.is_some() {
             if self.pool.is_none() {
                 self.pool = Some(pool::CompactionPool::new(self.slots.len())?);

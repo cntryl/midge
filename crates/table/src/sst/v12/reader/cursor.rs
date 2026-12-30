@@ -110,7 +110,7 @@ impl PointPath {
                 return Ok(Some(child));
             }
             if let Some(read_ahead) = read_ahead.as_deref_mut() {
-                read_ahead.clear();
+                read_ahead.clear_scan();
             }
             let page = reader.read_child(child, Kind::PointIndex)?;
             let directory = Directory::parse(&page, child.handle.offset, true)?;
@@ -148,6 +148,7 @@ pub struct RawCursor<'a> {
     block: Option<Arc<Page>>,
     rows: RawRows,
     failed: Option<MidgeError>,
+    read_ahead: Option<ReadAhead>,
 }
 
 impl<'a> Reader<'a> {
@@ -178,7 +179,13 @@ impl<'a> RawCursor<'a> {
             block: None,
             rows: RawRows::default(),
             failed: None,
+            read_ahead: None,
         })
+    }
+
+    pub(super) fn with_compaction_read_ahead(mut self) -> Self {
+        self.read_ahead = ReadAhead::for_compaction(self.reader.file.as_ref(), &self.reader.memory);
+        self
     }
 }
 
@@ -196,6 +203,7 @@ impl RawCursor<'_> {
                         self.points.path.clear();
                         self.block = None;
                         self.rows = RawRows::default();
+                        self.read_ahead = None;
                         return Ok(None);
                     }
                     // The yielded version owns its bytes. Keep its reservation
@@ -210,9 +218,14 @@ impl RawCursor<'_> {
             self.rows = RawRows::default();
             self.block = None;
             let Some(child) = self.points.next_leaf(&self.reader, None)? else {
+                self.read_ahead = None;
                 return Ok(None);
             };
-            self.block = Some(self.reader.read_child(child, Kind::Points)?);
+            self.block = Some(self.reader.read_child_with_read_ahead(
+                child,
+                Kind::Points,
+                self.read_ahead.as_mut(),
+            )?);
         }
     }
 }
@@ -230,6 +243,7 @@ impl Iterator for RawCursor<'_> {
                 self.points.path.clear();
                 self.block = None;
                 self.rows = RawRows::default();
+                self.read_ahead = None;
                 self.failed = Some(error.replay());
                 Some(Err(error))
             }
@@ -342,7 +356,7 @@ impl SnapshotCursor<'_> {
         loop {
             if let Some(entries) = self.entries.as_mut() {
                 let entry = match entries.next() {
-                    Err(MidgeError::ResourceLimit(_)) if self.read_ahead.clear() => {
+                    Err(MidgeError::ResourceLimit(_)) if self.read_ahead.clear_scan() => {
                         entries.next()?
                     }
                     result => result?,
@@ -426,7 +440,7 @@ impl Iterator for SnapshotCursor<'_> {
                 }
                 self.pending = pending;
                 if row.is_none() {
-                    self.read_ahead.clear();
+                    self.read_ahead.clear_scan();
                 }
                 row.map(Ok)
             }
@@ -434,7 +448,7 @@ impl Iterator for SnapshotCursor<'_> {
                 self.points.path.clear();
                 self.entries = None;
                 self.skip_older = None;
-                self.read_ahead.clear();
+                self.read_ahead.clear_scan();
                 self.failed = Some(error.replay());
                 Some(Err(error))
             }

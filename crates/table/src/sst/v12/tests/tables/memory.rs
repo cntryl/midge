@@ -1,5 +1,7 @@
 use super::*;
 
+mod read_ahead;
+
 fn wide_key(id: u64) -> Vec<u8> {
     let mut key = vec![u8::try_from(id % 251).unwrap(); 1024];
     key[..8].copy_from_slice(&id.to_be_bytes());

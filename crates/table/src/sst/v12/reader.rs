@@ -38,7 +38,7 @@ pub struct Reader<'a> {
     footer: Footer,
     tail: Bytes,
     tail_start: u64,
-    _tail_charge: ResourceReservation,
+    _tail_charge: Arc<ResourceReservation>,
     #[cfg(test)]
     directory_validations: AtomicU64,
 }
@@ -102,12 +102,12 @@ impl<'a> Reader<'a> {
         }
         let extent = len.min(TAIL_BYTES as u64);
         let tail_start = len - extent;
-        let charge = memory.reserve(
+        let charge = Arc::new(memory.reserve(
             usize::try_from(extent).map_err(|_| invalid("tail length"))?,
             "V12 tail",
-        )?;
+        )?);
         let tail = file
-            .read_at(tail_start, extent)
+            .read_at_charged(tail_start, extent, Arc::clone(&charge))
             .map_err(FsError::into_midge)?;
         if tail.len() as u64 != extent {
             return Err(invalid("short tail read"));
@@ -200,7 +200,7 @@ impl<'a> Reader<'a> {
     ) -> MidgeResult<Arc<Page>> {
         let result = self.read_frame(handle, kind, ordinal, read_ahead.as_deref_mut());
         if matches!(result, Err(MidgeError::ResourceLimit(_))) {
-            let dropped_window = read_ahead.is_some_and(ReadAhead::clear);
+            let dropped_window = read_ahead.is_some_and(ReadAhead::clear_scan);
             if self.evict_cache() || dropped_window {
                 return self.read_frame(handle, kind, ordinal, None);
             }
@@ -223,7 +223,7 @@ impl<'a> Reader<'a> {
             return decode_frame(bytes, kind, ordinal, &self.memory);
         }
         let extent = usize::try_from(handle.size).map_err(|_| invalid("page size"))?;
-        let _stored = self.memory.reserve(extent, "V12 stored frame")?;
+        let stored = self.memory.reserve(extent, "V12 stored frame")?;
         let prefetched = if let Some(read_ahead) = read_ahead {
             read_ahead.read(
                 self.file.as_ref(),
@@ -234,8 +234,14 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        let mut transport_charge = None;
         let bytes = if let Some(bytes) = prefetched {
             bytes
+        } else if self.file.prefers_read_ahead() {
+            let charge = transport_charge.insert(Arc::new(stored));
+            self.file
+                .read_at_charged(handle.offset, handle.size, Arc::clone(charge))
+                .map_err(FsError::into_midge)?
         } else {
             self.file
                 .read_at(handle.offset, handle.size)

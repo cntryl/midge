@@ -39,7 +39,9 @@ impl Reader<'static> {
         let ranges = ranges::RangeCursor::new(Arc::clone(&reader))?;
         Ok(CompactionCursors {
             ranges: Box::new(ranges),
-            versions: Box::new(RawCursor::from_shared(reader, None, None)?),
+            versions: Box::new(
+                RawCursor::from_shared(reader, None, None)?.with_compaction_read_ahead(),
+            ),
         })
     }
 

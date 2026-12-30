@@ -162,10 +162,13 @@ struct State {
 struct RangeTrace {
     transfers: Vec<RangeTransfer>,
     reject_next: bool,
+    replace_after: Option<(String, u64)>,
 }
 
 struct RangeTransfer {
     path: String,
+    start: u64,
+    requested_bytes: u64,
     bytes: u64,
     failed: bool,
 }
@@ -239,32 +242,45 @@ fn respond(state: &mut State, request: Request) -> Response {
     state
         .requests
         .push((request.method.clone(), request.path.clone()));
-    if state.range_trace.is_none() || request.method != "GET" || header(&request, "range").is_none()
-    {
+    let range = header(&request, "range").filter(|_| request.method == "GET");
+    let (Some(trace), Some(range)) = (&mut state.range_trace, range) else {
         return respond_to_object(state, request);
-    }
+    };
+    let (start, end) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
     let path = request.path.clone();
-    let reject = std::mem::take(&mut state.range_trace.as_mut().unwrap().reject_next);
+    let reject = std::mem::take(&mut trace.reject_next);
     let response = if reject {
         state.dialect.precondition_failed()
     } else {
         respond_to_object(state, request)
     };
     let failed = response.status != 206;
-    state
-        .range_trace
-        .as_mut()
-        .unwrap()
-        .transfers
-        .push(RangeTransfer {
-            path,
-            bytes: if failed {
-                0
-            } else {
-                response.body.len() as u64
-            },
-            failed,
-        });
+    let trace = state.range_trace.as_mut().unwrap();
+    if !failed
+        && trace
+            .replace_after
+            .as_ref()
+            .is_some_and(|(key, offset)| key == &path && *offset == start)
+    {
+        trace.replace_after = None;
+        state.objects.get_mut(&path).unwrap().1 += 1;
+    }
+    trace.transfers.push(RangeTransfer {
+        path,
+        start,
+        requested_bytes: end - start + 1,
+        bytes: if failed {
+            0
+        } else {
+            response.body.len() as u64
+        },
+        failed,
+    });
     response
 }
 
