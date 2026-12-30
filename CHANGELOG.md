@@ -54,6 +54,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   New tables still require generation validation before publication (#1525).
 - Cloud startup uses its reserved read window for generation-checked WAL
   ranges, reducing requests during larger checkpoint recoveries (#1532).
+- An ordinary fresh cloud cache checks the incumbent lease before reading
+  selected WAL. An expired lease still requires full replay verification and
+  a conditional ownership change (#1533).
 
 ### Rollback
 

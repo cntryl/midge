@@ -158,6 +158,12 @@ These are per-SST targets. Track HEAD operations separately. Exceptional long ke
 
 ### Matched local point measurements
 
+Cached point directories can retain a budgeted search index for short fences.
+Warm lookups borrow the cached route under a shared lock and pin the selected
+leaf while checking its Bloom filter. They release the leaf before loading
+the data page. A validated filter width stays with its immutable record.
+Long fences, missing directories and version runs use the checked traversal.
+
 The `warm_raw_mixed_64k`, `cold_raw_64k` and `cold_raw_32k` workloads in
 `tier1_hotpath_sst_layout` use the same 65,536 point rows, snapshot and memory
 budgets for both readers. Warm lookup measures a resident mix of hits and
