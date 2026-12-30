@@ -37,11 +37,29 @@ impl EventLoop {
         if self.state.is_memory_mode() && !self.wal_group_in_flight() {
             self.reclaim_in_memory_versions();
         }
+        let mut pressure_mask = self.write_pressure_mask(cf_id);
+        // Ingest probes can arrive before the next background pass. Settle
+        // already delivered receipts through the ordinary ownership checks
+        // before rejecting a write for a generation that may have retired.
+        if pressure_mask & crate::runtime::write_admission::PRESSURE_MEMORY != 0
+            && self.state.wal.cloud_owner().is_some()
+            && !self.wal_group_in_flight()
+            && !self.publication.verification_barrier.is_active()
+            && (!self.pipeline.flush_worker_result_rx.is_empty()
+                || !self.pipeline.deferred_flush_results.is_empty())
+        {
+            self.drain_flush_worker_results();
+            if let Err(error) = self.check_lease_health() {
+                self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                return;
+            }
+            pressure_mask = self.write_pressure_mask(cf_id);
+        }
         self.respond(
             request_id,
             RuntimeResponse::WriteStallStatus {
                 request_id,
-                pressure_mask: self.write_pressure_mask(cf_id),
+                pressure_mask,
             },
         );
     }

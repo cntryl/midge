@@ -762,6 +762,76 @@ fn settle_cloud_seal(event_loop: &mut EventLoop) {
 }
 
 #[test]
+fn should_clear_memory_pressure_when_a_cloud_flush_receipt_precedes_the_probe() -> MidgeResult<()> {
+    use crate::runtime::write_admission::PRESSURE_MEMORY;
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut runtime, sequence) = cloud_loop_with_one_commit()?;
+    runtime.pipeline.inline_flush_worker = false;
+    let initial_bytes = runtime.state.total_memtable_bytes;
+    assert!(initial_bytes > 1);
+    runtime.state.limits.memtable_flush_threshold = initial_bytes / 2;
+    let held = HeldSync::at("midge::flush_worker::before_build");
+    let deadline = Instant::now() + RECEIPT_WATCHDOG;
+    while held.reached.try_recv().is_err() {
+        runtime.background_progress(None);
+        assert!(Instant::now() < deadline, "cloud flush did not reach build");
+        std::thread::yield_now();
+    }
+    let probe = |runtime: &mut EventLoop, request_id| {
+        let response = runtime
+            .routing
+            .router
+            .register(request_id, "CheckWriteStall");
+        runtime.process_one(
+            RuntimeMsg::CheckWriteStall {
+                request_id,
+                cf_id: 0,
+            },
+            &crossbeam::channel::never(),
+        );
+        let RuntimeResponse::WriteStallStatus { pressure_mask, .. } =
+            response.recv_timeout(RECEIPT_WATCHDOG).unwrap()
+        else {
+            panic!("missing pressure response");
+        };
+        pressure_mask
+    };
+
+    // Act
+    let blocked = probe(&mut runtime, 97_890);
+    assert_eq!(runtime.state.total_memtable_bytes, initial_bytes);
+    held.release.send(()).unwrap();
+    let mut ready = Select::new();
+    ready.recv(&runtime.pipeline.flush_worker_result_rx);
+    ready
+        .ready_timeout(RECEIPT_WATCHDOG)
+        .expect("cloud receipt");
+    drop(ready);
+    let settled = probe(&mut runtime, 97_891);
+
+    // Assert
+    assert_eq!(blocked & PRESSURE_MEMORY, PRESSURE_MEMORY);
+    assert_eq!(
+        settled, 0,
+        "the commit must observe the completed publication"
+    );
+    assert_eq!(runtime.state.total_memtable_bytes, 0);
+    assert_eq!(runtime.state.retired_memtables.used(), 0);
+    let read = runtime.create_read_snapshot(0).unwrap();
+    assert_eq!(
+        read.get(b"sealed", sequence)?.as_deref(),
+        Some(b"value".as_slice())
+    );
+    drop(read);
+    let accepted = runtime.routing.router.register(97_892, "ApplyTransaction");
+    runtime.process_one(cloud_write(97_892, b"next"), &crossbeam::channel::never());
+    assert!(applied_cut(&mut runtime, &accepted) > sequence);
+    Ok(())
+}
+
+#[test]
 fn should_finish_the_cloud_seal_when_its_waiter_deadline_expires() -> MidgeResult<()> {
     // Arrange: a caller with a short budget starts a seal whose sync is held.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
