@@ -213,6 +213,14 @@ impl EventLoop {
     pub(super) fn idle_wal_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         self.wake_write_stall_waiters();
+        // Let a caller's completed local build claim a free publication
+        // turn before polling another compute ticket. Never wait for a build.
+        if !self.publication.flush_barrier_waiters.is_empty()
+            && self.state.wal.cloud_owner().is_none()
+            && !self.publication.publication_gate.is_active()
+        {
+            self.drain_flush_worker_results();
+        }
         self.reap_compaction_compute_results();
         self.wake_flush_waiters_for_terminal_fencing();
         CompactionCoordinator::drain_publish_results(self);

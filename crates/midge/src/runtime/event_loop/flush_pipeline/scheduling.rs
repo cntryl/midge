@@ -146,7 +146,7 @@ impl EventLoop {
         (self.shutdown.shutting_down && !allow_during_shutdown)
             || self.state.is_memory_mode()
             || self.wal_group_in_flight()
-            || self.publication.publication_gate.is_active()
+            || self.publication.verification_barrier.is_active()
             || self.state.ensure_metadata_current().is_err()
             || (!allow_during_shutdown && self.routing.pending_msg.is_some())
     }
@@ -159,6 +159,22 @@ impl EventLoop {
         cf: u32,
         id: u64,
     ) -> bool {
+        // An awaited local build writes a private candidate. It can overlap
+        // compaction, but neither its publication nor a cloud task can do so.
+        // Apply this check to idle wakeups as well as worker submission.
+        let gate = &self.publication.publication_gate;
+        if gate.is_active() {
+            let can_build = gate.owned_by_compaction()
+                && self.state.wal.cloud_owner().is_none()
+                && self.publication.flush_barrier_waiters.contains_key(&cf)
+                && self
+                    .state
+                    .immutable_flush_by_id(id)
+                    .is_some_and(|(_, flush)| flush.local_output.is_none());
+            if !can_build {
+                return false;
+            }
+        }
         // Unlogged loads can only become durable by flushing. A sealed
         // WAL from another family may still be uploading. The owner pins
         // and checks the private suffix before advancing this frontier.

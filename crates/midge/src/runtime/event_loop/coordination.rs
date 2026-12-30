@@ -77,6 +77,13 @@ impl ManifestPublicationGate {
         self.owner.is_some()
     }
 
+    pub(super) fn owned_by_compaction(&self) -> bool {
+        matches!(
+            self.owner,
+            Some(ManifestPublicationOwner::Compaction { .. })
+        )
+    }
+
     pub(super) fn is_owned_by(&self, owner: &ManifestPublicationOwner) -> bool {
         self.owner.as_ref() == Some(owner)
     }
