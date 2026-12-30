@@ -14,8 +14,9 @@ their binaries and their backups separate.
 ## Development status
 
 [PR 1457](https://github.com/cntryl/midge/pull/1457) switches the engine to
-FORMAT 12 and SST V12 for Midge v0.12.0. Older formats require a logical export
-and import. The engine persists an exact WAL sync boundary
+FORMAT 12 and SST V12 for Midge v0.12.0. Deploy 0.12.0 on fresh storage.
+Migration and rollback between 0.11.x and 0.12.0 are unsupported.
+The engine persists an exact WAL sync boundary
 for each durable group and waits for local durability on `cloud_async()`.
 The delayed sync proof option and the experimental SST point repacker have
 been removed.
@@ -482,17 +483,15 @@ repair path. Preserve the scope, schema and exit codes of
 
 ### 9. Hard-break rehearsal
 
-**Red.** Attempt old backup restore, restore into a populated destination,
-or use a damaged or partial inventory. Exercise both binary directions on
-disposable copies. Older binaries can acquire a lease before reading FORMAT.
+**Red.** Attempt to open an older database with 0.12.0. Attempt old backup
+restore, restore into a populated destination, or use a damaged or partial
+inventory.
 
 **Green.** Verify a single selected backup cut and stage restore to a separate
 empty destination on supported backends. Check rows, family catalog and
-frontiers after reopen. Rehearse fresh-cache cloud recovery separately.
-Prove old binaries cannot serve or publish into the new store. Isolate paths
-and credentials during cutover. To roll back, stop new writes, preserve both
-stores and reconcile post-cutover writes before routing to the old deployment.
-No implicit import or automatic rollback.
+frontiers after reopen. Rehearse fresh-cache cloud recovery. Verify the
+0.12.0 binary rejects earlier formats without modifying their storage.
+Isolate the paths and credentials of older deployments from FORMAT 12 storage.
 
 ### 10. Production performance evidence
 
@@ -577,6 +576,5 @@ row stays inconclusive and cannot clear a required gate.
   the configured trigger after ingest stops.
 - Compare cloud acknowledgement costs by guarantee. Report the stronger
   async barrier separately from the old visibility-only timing. Include
-  provider failures, fresh-cache recovery, old-binary refusal and rollback
-  rehearsal in qualification. A failed gate blocks release. Optimize or
-  revise the design before release without adding a legacy fallback.
+  provider failures, fresh-cache recovery and refusal of earlier formats by
+  the 0.12.0 binary in qualification. A failed gate blocks release.

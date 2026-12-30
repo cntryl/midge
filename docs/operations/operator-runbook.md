@@ -59,6 +59,10 @@ separate copy before changing production traffic.
 
 ## Upgrade and rollback rehearsal
 
+Use this procedure for releases with documented migration and rollback
+support. Midge 0.12.0 requires a fresh FORMAT 12 deployment.
+[FORMAT 12 hard break](migration-guide.md#0120-hard-break)
+
 1. Pause application writes. Flush families with `best_effort()` data and
    record the last acknowledged sequence and representative application
    values. For a local or simulated cloud database, capture a backup and
@@ -72,10 +76,10 @@ separate copy before changing production traffic.
    Check the format marker, read the original values, write a new key and
    verify it after a clean shutdown and restart. For cloud storage, use the
    configured verifier and test recovery with a fresh cache.
-4. Rehearse rollback on a second destination. FORMAT 12 has no binary rollback,
-   so start the old binary on the preserved original database. Check that the
-   original values are there and the new key is absent. Record the recovery time
-   and the writes that the application must replay before moving traffic.
+4. Rehearse the supported rollback path on a second destination. Check the
+   original values and verify the recorded recovery point. Record the
+   recovery time and any writes that the application must replay before
+   moving traffic.
 
 For exit 3, check storage access and retry verification. For exit 4, preserve
 the copy and inspect the reported format or integrity failure. A compatible

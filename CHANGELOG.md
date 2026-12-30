@@ -13,8 +13,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 - **Breaking:** Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
   Databases, caches and backups of earlier formats are refused with
-  `CompatibilityError` and are not changed. Export and import the data as the
-  [migration guide](docs/operations/migration-guide.md) describes (#1457).
+  `CompatibilityError` and are not changed. Migration from 0.11.x is
+  unsupported. Start 0.12.0 with a fresh database or cloud deployment. See the
+  [FORMAT 12 compatibility guidance](docs/operations/migration-guide.md#0120-hard-break) (#1457).
 - **Breaking:** Azure and S3-compatible table storage must have object
   versioning enabled before the first open.
 - One atomically replaced root now names the exact manifest, intents, WAL and
@@ -62,8 +63,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Rollback
 
-- Rollback needs the original database and its binary. An earlier release cannot
-  open a FORMAT 12 database.
+- Downgrading a FORMAT 12 database or cloud deployment to 0.11.x is
+  unsupported. Keep existing 0.11.x deployments on their original storage
+  with a compatible 0.11.x binary.
 
 ## [0.11.10] - 2026-12-27
 

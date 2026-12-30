@@ -1,35 +1,21 @@
 # Migration guide
 
 Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
-Midge v0.11.10 uses SST V5 with database FORMAT 9 or 10. Moving to FORMAT 12
-requires an application migration. Read the release notes and
-[format compatibility](../development/format-compatibility.md), and keep a
-verified application-level backup before changing binaries.
+Midge v0.11.10 uses SST V5 with database FORMAT 9 or 10. See the
+[format compatibility policy](../development/format-compatibility.md)
+for the release boundary.
 
-## 0.11.10 to 0.12.0
+## 0.12.0 hard break
 
-### Move data to FORMAT 12
+Upgrading or migrating a 0.11.x database to 0.12.0 is unsupported. Binary
+rollback from FORMAT 12 to 0.11.x is also unsupported. Midge 0.12.0 rejects
+older databases with `CompatibilityError` before changing them.
 
-There is no in-place upgrade. A FORMAT 12 binary refuses an older database with
-`CompatibilityError` and does not change it. An older binary cannot open a
-FORMAT 12 database.
-
-1. Stop application writes and the old engine. Keep the old binary, the old
-   database or cloud prefix, and a verified backup.
-2. Verify the source with the matching older binary. With that binary, read
-   each column family through the public API and write the keys and values to
-   a neutral file. A scan does not return expiration times, so also export
-   what the application needs to set them again.
-3. With the new binary, open a new, empty directory. For cloud storage, use a
-   new, empty prefix and a new cache directory. S3-compatible and Azure table
-   storage needs [object versioning](cloud-setup.md#object-versioning-and-lifecycle-rules).
-4. Import the data, flush every family, and shut down. Run
-   `midge verify --json <db-path>` on a local database.
-5. Reopen, compare the data with the export, and then move traffic.
-
-To roll back, start the old binary on the old database. It does not have writes
-made after the export, so the application must replay them. Delete the old data
-only when you no longer need a rollback.
+Start 0.12.0 in a new, empty directory. For cloud storage, use new, empty
+prefixes and a new private cache. S3-compatible and Azure table storage
+requires [object versioning](cloud-setup.md#object-versioning-and-lifecycle-rules).
+Keep any 0.11.x deployment with its original storage and a compatible
+0.11.x binary. Give each deployment access only to its own storage.
 
 ### API and behavior changes
 

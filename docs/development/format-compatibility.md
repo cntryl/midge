@@ -139,13 +139,13 @@ Before 1.0, Midge should maintain fixtures for:
 
 - upgrade support must be explicit per release
 - rollback support must be explicit per release
-- if rollback is unsupported, docs must say so and provide export/import or backup/restore guidance
-- `midge verify` should be part of the documented pre-upgrade and post-upgrade workflow
+- document the bounds of any supported migration, backup, or restore path
+- include `midge verify` in documented workflows for supported upgrades
 
-FORMAT 12 has no in-place upgrade and no binary rollback. Export the logical
-contents with the old binary and import them into a new, empty database, as
-described in the [migration guide](../operations/migration-guide.md). Keep the
-original database and its binary as the rollback copy.
+FORMAT 12 is a hard break from earlier formats. When replacing a 0.11.x
+deployment, start 0.12.0 with fresh FORMAT 12 storage. Upgrading, migrating
+data, and rolling back between 0.11.x and 0.12.0 are unsupported.
+[FORMAT 12 deployment guidance](../operations/migration-guide.md#0120-hard-break)
 
 ## Fixture Coverage
 
