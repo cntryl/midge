@@ -7,7 +7,7 @@
 mod stress_config;
 
 use cntryl_midge::__internal::diagnostics::{write_admission_snapshot, WriteAdmissionSnapshot};
-use cntryl_midge::{Engine, MidgeError, TransactionMode, WriteOptions};
+use cntryl_midge::{Engine, MidgeError, RuntimeMetricsSnapshot, TransactionMode, WriteOptions};
 use cntryl_stress::{
     stress, stress_main, LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome,
     StressContext,
@@ -381,23 +381,8 @@ fn run_compaction_backpressure_case(
         ObservationUnit::Count,
         ObservationDirection::Informational,
     );
-    let slowdown_ns = metrics_after
-        .write_slowdown_ns_total
-        .saturating_sub(metrics_before.write_slowdown_ns_total);
-    let slowdown_count = metrics_after
-        .write_slowdown_count
-        .saturating_sub(metrics_before.write_slowdown_count);
-    let deferrals = metrics_after
-        .flush_publication_deferred_by_gate
-        .saturating_sub(metrics_before.flush_publication_deferred_by_gate);
     record_stall_causes(ctx, &admission_before, &write_admission_snapshot(&engine));
-    record_backpressure_observations(
-        ctx,
-        slowdown_ns,
-        slowdown_count,
-        measured.hard_stalls,
-        deferrals,
-    );
+    record_backpressure_observations(ctx, &metrics_before, &metrics_after, measured.hard_stalls);
     record_drain(ctx, &engine, trigger, &mut measured);
 }
 
@@ -493,11 +478,29 @@ fn record_stall_causes(
 
 fn record_backpressure_observations(
     ctx: &mut StressContext,
-    slowdown_ns: u64,
-    slowdown_count: u64,
+    before: &RuntimeMetricsSnapshot,
+    after: &RuntimeMetricsSnapshot,
     hard_stalls: u64,
-    deferrals: u64,
 ) {
+    // Publication latency includes both rewrites and published logical moves.
+    let completed_compactions = after
+        .latency
+        .compaction
+        .count
+        .checked_sub(before.latency.compaction.count)
+        .expect("completed compaction publications must be monotonic");
+    ctx.record_observation(
+        "completed_compactions",
+        counter_as_f64(completed_compactions),
+        ObservationUnit::Count,
+        ObservationDirection::Informational,
+    );
+    let slowdown_ns = after
+        .write_slowdown_ns_total
+        .saturating_sub(before.write_slowdown_ns_total);
+    let slowdown_count = after
+        .write_slowdown_count
+        .saturating_sub(before.write_slowdown_count);
     ctx.record_observation(
         "admission_delay_total_ns",
         counter_as_f64(slowdown_ns),
@@ -526,7 +529,11 @@ fn record_backpressure_observations(
     );
     ctx.record_observation(
         "flush_publication_deferred_by_gate",
-        counter_as_f64(deferrals),
+        counter_as_f64(
+            after
+                .flush_publication_deferred_by_gate
+                .saturating_sub(before.flush_publication_deferred_by_gate),
+        ),
         ObservationUnit::Count,
         ObservationDirection::Informational,
     );
