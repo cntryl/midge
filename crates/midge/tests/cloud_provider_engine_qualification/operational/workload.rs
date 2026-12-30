@@ -284,21 +284,9 @@ fn fail_uploads_then_resume(
         assert!(metrics.hybrid_total_committed_bytes <= campaign.profile.local_bytes);
         std::thread::sleep(Duration::from_millis(25));
     }
-    let failed = engine
-        .metrics()
-        .get_runtime_metrics()
-        .expect("retained outage metrics");
+    let failed = check_failed_flush_scratch(engine, campaign, progress);
     assert!(failed.flush_failures_total > before.flush_failures_total);
-    assert!(
-        failed
-            .local_storage
-            .as_ref()
-            .expect("hybrid pressure snapshot")
-            .usage
-            .flush_staging_reserved_bytes
-            > 0,
-        "failed staging remains charged"
-    );
+    assert!(failed.wal_cloud_durable_seq >= before.wal_cloud_durable_seq);
     fail::remove("midge::cloud::inject_fail_sst_upload");
     let settled = loop {
         progress.require_time("SST publication after upload outage");
@@ -323,6 +311,56 @@ fn fail_uploads_then_resume(
         .expect("pressure JSON"),
     )
     .expect("pressure evidence");
+}
+
+fn check_failed_flush_scratch(
+    engine: &Engine,
+    campaign: &Campaign,
+    progress: &WorkloadProgress,
+) -> RuntimeMetricsSnapshot {
+    loop {
+        progress.require_time("failed SST upload cleanup");
+        let before = engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("outage metrics");
+        if before.flush_inflight == 0 && before.active_compactions == 0 {
+            let bytes = std::fs::read_dir(&campaign.cache)
+                .expect("private cache")
+                .map(|entry| entry.expect("cache entry"))
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
+                .filter_map(|entry| match entry.metadata() {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("inspect private SST staging: {error}"),
+                })
+                .sum::<u64>();
+            let after = engine
+                .metrics()
+                .get_runtime_metrics()
+                .expect("outage metrics");
+            // Retry if a flush or compaction raced the filesystem inspection.
+            if after.flush_inflight == 0
+                && after.active_compactions == 0
+                && after.flush_failures_total == before.flush_failures_total
+                && after.compactions_run == before.compactions_run
+            {
+                let usage = &after.local_storage.as_ref().expect("hybrid pressure").usage;
+                assert!(
+                    usage.flush_staging_reserved_bytes >= bytes,
+                    "retain the charge for every remaining scratch SST"
+                );
+                if bytes == 0 {
+                    assert_eq!(
+                        usage.flush_staging_reserved_bytes, 0,
+                        "discarded scratch must release its charge"
+                    );
+                }
+                return after;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn read_during_maintenance(
