@@ -94,7 +94,7 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
     actor.submit_local_build(super::LocalBuildTask {
         identity,
         builds: crate::runtime::state::FlushBuildMetrics::default(),
-        memtable: memtable.clone(),
+        memtable,
         installed: installed.clone(),
         page_bytes: 4096,
         compression: CompressionPolicy::None,
@@ -108,7 +108,6 @@ fn should_leave_a_prepared_flush_recoverable_when_commit_fails() -> MidgeResult<
     actor.submit_local(LocalFlushTask {
         identity,
         table: completion.result?,
-        memtable,
         catalog,
         installed,
         timeout: TIMEOUT,

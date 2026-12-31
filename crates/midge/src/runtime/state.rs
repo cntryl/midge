@@ -86,7 +86,7 @@ pub(crate) struct ImmutableFlush {
     pub memtable: Arc<SkipListMemtable>,
     /// A completed local candidate, still owned by this frozen generation
     /// after a definite failure to publish its prepare record.
-    pub local_output: Option<Arc<cntryl_midge_durability::selection::table::VerifiedTable>>,
+    pub local_output: Option<Arc<cntryl_midge_durability::selection::table::BuiltFlush>>,
     pub sequence: u64,
     /// Commits in `memtable` that only this flush can make durable.
     unlogged: Arc<unlogged::UnloggedCommits>,

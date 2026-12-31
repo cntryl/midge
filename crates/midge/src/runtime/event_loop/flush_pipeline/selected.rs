@@ -46,7 +46,8 @@ impl EventLoop {
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::flush_worker::before_discard_unpublished"
                 );
-                if let Err(error) = catalog.discard_candidate(output, deadline.remaining()) {
+                if let Err(error) = catalog.discard_candidate(output.table(), deadline.remaining())
+                {
                     tracing::warn!(%error, "retaining unpublished flush output");
                 }
             }
@@ -164,7 +165,6 @@ impl EventLoop {
                 .local_output
                 .clone()
                 .ok_or_else(|| MidgeError::Fenced("missing verified flush candidate".into()))?,
-            memtable: flush.memtable.clone(),
             catalog: self.state.wal.local_catalog()?.with_accounting(
                 self.state.metadata_accounting(),
                 flush.accounting.origin,
@@ -232,7 +232,10 @@ impl EventLoop {
                 .state
                 .immutable_flush_by_id_mut(identity.flush_id)
                 .ok_or_else(|| MidgeError::Fenced("missing immutable flush owner".into()))?;
-            if table.id().family != identity.cf_id || flush.local_output.is_some() {
+            if table.table().id().family != identity.cf_id
+                || !Arc::ptr_eq(table.source(), &flush.memtable)
+                || flush.local_output.is_some()
+            {
                 return Err(MidgeError::Fenced("stale local flush candidate".into()));
             }
             flush.local_output = Some(table);

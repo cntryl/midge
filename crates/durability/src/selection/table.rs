@@ -22,9 +22,9 @@ const MAGIC: [u8; 8] = *b"MDGTBL12";
 
 mod flush;
 pub(super) mod remote;
-pub use flush::FrozenFlush;
 #[cfg(test)]
-pub(in crate::selection) use flush::POINT_WORK;
+pub(in crate::selection) use flush::{decodes, POINT_WORK};
+pub use flush::{BuiltFlush, FrozenFlush};
 pub(in crate::selection) use flush::{FlushRows, PartitionedFlush};
 pub use remote::RemoteView;
 

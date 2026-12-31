@@ -79,7 +79,11 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
     let source = replay.memtables[&0].clone();
     let factory =
         TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory.flush(&source, through, &memory).unwrap().id();
+    let built = factory
+        .flush(&source, through, &memory)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
     let (entered, checking) = crossbeam::channel::bounded(1);
     let (release, resume) = crossbeam::channel::bounded(1);
     let (hold, charge) = crossbeam::channel::bounded(1);
@@ -107,11 +111,7 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
                 handle.publish_with_flush_budget(
                     original.root(),
                     [10; 16],
-                    CatalogEdit::PrepareFlush {
-                        table,
-                        source,
-                        through,
-                    },
+                    CatalogEdit::PrepareFlush { built, through },
                     TIMEOUT,
                     &flush_budget,
                 )
@@ -207,7 +207,11 @@ fn should_commit_while_flush_output_verification_is_held() {
     let source = replay.memtables[&0].clone();
     let factory =
         TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory.flush(&source, 3, &memory).unwrap().id();
+    let built = factory
+        .flush(&source, 3, &memory)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
     let (entered, held) = crossbeam::channel::unbounded();
     let (release, resume) = crossbeam::channel::unbounded::<()>();
     fail::cfg_callback(CHECK, move || {
@@ -225,11 +229,7 @@ fn should_commit_while_flush_output_verification_is_held() {
         let (handle, root) = (&handle, original.root());
         threads.spawn(move || {
             gate.run(|| {
-                let edit = CatalogEdit::PrepareFlush {
-                    table,
-                    source,
-                    through: 3,
-                };
+                let edit = CatalogEdit::PrepareFlush { built, through: 3 };
                 handle.publish(root, [10; 16], edit, TIMEOUT).unwrap();
                 let pending = handle.selected(TIMEOUT).unwrap();
                 let commit = CatalogEdit::CommitIntent([10; 16]);
@@ -366,10 +366,14 @@ fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() 
     let wal = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
     let source = &wal.memtables[&0];
     let factory = TableFactory::from_selection(&old, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory.flush(source, wal.through, &memory).unwrap().id();
+    let built = factory
+        .flush(source, wal.through, &memory)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
+    let table = built.table().id();
     let flush = |through| CatalogEdit::PrepareFlush {
-        table,
-        source: source.clone(),
+        built: built.clone(),
         through,
     };
 
@@ -432,13 +436,14 @@ fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
     let source = replay.memtables[&0].clone();
     let factory =
         TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory
+    let built = factory
         .flush(&source, replay.through, &memory)
         .unwrap()
-        .id();
+        .retain(source.clone())
+        .unwrap();
+    let table = built.table().id();
     let flush = |through| CatalogEdit::PrepareFlush {
-        table,
-        source: source.clone(),
+        built: built.clone(),
         through,
     };
 
@@ -503,14 +508,17 @@ fn should_reclaim_only_exact_retired_wal_files_when_the_last_backup_cut_is_relea
         let selected = handle.selected(TIMEOUT).unwrap();
         let factory =
             TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
-        let table = factory.flush(source, wal.through, &memory).unwrap().id();
+        let built = factory
+            .flush(source, wal.through, &memory)
+            .unwrap()
+            .retain(source.clone())
+            .unwrap();
         handle
             .publish(
                 selected.root(),
                 [10; 16],
                 CatalogEdit::PrepareFlush {
-                    table,
-                    source: source.clone(),
+                    built: built.clone(),
                     through: wal.through,
                 },
                 TIMEOUT,
@@ -583,10 +591,14 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     let selected = handle.selected(TIMEOUT).unwrap();
     let factory =
         TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory.flush(source, wal.through, &memory).unwrap().id();
+    let built = factory
+        .flush(source, wal.through, &memory)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
+    let table = built.table().id();
     let edit = CatalogEdit::PrepareFlush {
-        table,
-        source: source.clone(),
+        built: built.clone(),
         through: wal.through,
     };
 
@@ -707,10 +719,14 @@ fn should_keep_inherited_inputs_when_a_predecessor_backup_outlives_its_writer() 
     let source = &wal.memtables[&0];
     let factory =
         TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
-    let table = factory.flush(source, wal.through, &memory).unwrap().id();
+    let built = factory
+        .flush(source, wal.through, &memory)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
+    let table = built.table().id();
     let edit = CatalogEdit::PrepareFlush {
-        table,
-        source: source.clone(),
+        built: built.clone(),
         through: wal.through,
     };
     handle
