@@ -299,10 +299,11 @@ impl LocalPublication {
                     "local compaction panicked".into(),
                 ))
             });
-        CompactionPublishCompletion::selected(
-            self.token,
-            result.map(|cut| SelectedReceipt::Local(Arc::new(cut))),
-        )
+        let receipt = result.map(|cut| {
+            let pins = cut.pin_outputs(&self.outputs);
+            SelectedReceipt::Local(Arc::new(cut), pins)
+        });
+        CompactionPublishCompletion::selected(self.token, receipt)
     }
 
     fn execute(&self) -> MidgeResult<LocalSelection> {

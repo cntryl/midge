@@ -4,17 +4,15 @@ use super::{Arc, EventLoop, FlushIdentity, ImmutableFlush};
 use crate::runtime::{
     actors::flush::{
         CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask, LocalBuildCompletion,
-        LocalBuildTask, LocalFlushCompletion, LocalFlushTask,
+        LocalBuildTask, LocalFlushCompletion, LocalFlushReceipt, LocalFlushTask,
     },
     event_loop::coordination::ManifestPublicationOwner,
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult, Severity};
-use cntryl_midge_durability::selection::{
-    local::LocalSelection, remote::CloudFlush, table::TableId,
-};
+use cntryl_midge_durability::selection::{remote::CloudFlush, table::TableId};
 
 enum FlushSelection {
-    Local(Arc<LocalSelection>, TableId),
+    Local(LocalFlushReceipt),
     Cloud(CloudFlushReceipt),
 }
 
@@ -185,7 +183,7 @@ impl EventLoop {
     ) -> MidgeResult<TableId> {
         self.validate_flush_completion(identity)?;
         let (catalog, output) = match &selected {
-            FlushSelection::Local(cut, id) => (cut.catalog(), *id),
+            FlushSelection::Local(receipt) => (receipt.selection.catalog(), receipt.table),
             FlushSelection::Cloud(receipt) => (receipt.selected().catalog(), receipt.table_id()),
         };
         if output.family != identity.cf_id
@@ -202,9 +200,10 @@ impl EventLoop {
             .1
             .length();
         let bytes = match selected {
-            FlushSelection::Local(cut, _) => {
+            FlushSelection::Local(receipt) => {
                 let budget = self.state.local_view_budget()?;
-                self.state.install_local_views(cut, &budget)?;
+                self.state
+                    .install_local_publication(receipt.selection, &budget, &receipt.pins)?;
                 selected_bytes
             }
             FlushSelection::Cloud(receipt) => {
@@ -254,9 +253,7 @@ impl EventLoop {
         self.finish_selected_flush(
             completion.identity,
             completion.publish_ns,
-            completion
-                .result
-                .map(|(cut, id)| FlushSelection::Local(cut, id)),
+            completion.result.map(FlushSelection::Local),
         )
     }
 

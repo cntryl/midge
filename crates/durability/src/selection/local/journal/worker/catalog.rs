@@ -8,10 +8,13 @@ use super::{
 use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{
-    history, local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES,
+    history, local,
+    table::{PinnedTable, VerifiedTable},
+    Catalog, Identity, Root, MAX_ROOT_BYTES,
 };
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
+use cntryl_midge_table::sst::v12::TAIL_BYTES;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod publication;
@@ -80,6 +83,24 @@ impl LocalSelection {
     /// Returns a resource limit if the pin cannot be retained.
     pub fn protect_view(&self, names: &Arc<std::collections::HashSet<String>>) -> MidgeResult<()> {
         self.views.track(names)
+    }
+
+    /// Hash each new output through the handle that will serve it, on the
+    /// publishing worker, so that installing it reads no table on the runtime
+    /// thread. An output left out is verified at installation instead.
+    #[must_use]
+    pub fn pin_outputs<'a>(
+        &self,
+        outputs: impl IntoIterator<Item = &'a VerifiedTable>,
+    ) -> Vec<(VerifiedTable, PinnedTable)> {
+        let memory = ResourceBudget::new(TAIL_BYTES).into();
+        outputs
+            .into_iter()
+            .filter_map(|table| {
+                let pin = table.pin_local(self.fs.as_ref(), &memory).ok()?;
+                Some((table.clone(), pin))
+            })
+            .collect()
     }
 
     fn read(

@@ -75,7 +75,7 @@ pub(crate) mod table_fixture;
 
 pub(crate) use batch::BATCH_GET_CHUNK;
 pub(crate) use scan::SnapshotScan;
-pub(crate) use selected::{PreparedCloudView, SelectedTables};
+pub(crate) use selected::{OutputPins, PreparedCloudView, SelectedTables};
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
