@@ -7,7 +7,7 @@ use super::{
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{
     remote::{until_answered, CloudSelection},
-    table::{PinnedTable, VerifiedTable},
+    table::{DurableTable, PinnedTable, VerifiedTable},
     Catalog, RecoveredWal,
 };
 use cntryl_midge_table::sst::{
@@ -122,6 +122,9 @@ fn check_read_authority(installed: &CloudSelection, selected: &CloudSelection) -
         ))
     }
 }
+
+/// New outputs already hashed through the handle that will serve them.
+pub(crate) type OutputPins = [DurableTable];
 
 pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
@@ -253,7 +256,9 @@ impl SelectedTables {
     }
     /// The caller has verified that the catalog belongs to the pinned root.
     /// Building this shared view performs all potentially failing table opens.
-    /// Tables that `previous` holds from its own catalog are not read again.
+    /// Tables that `previous` holds from its own catalog, or that the publisher
+    /// already hashed into `outputs`, are not read again.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         fs: &dyn Fs,
         catalog: &Catalog,
@@ -262,6 +267,7 @@ impl SelectedTables {
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
         previous: Option<(&SstReadView, &Catalog)>,
+        outputs: &OutputPins,
     ) -> MidgeResult<Arc<SstReadView>> {
         let pinned = previous.and_then(|(view, old)| Pinned::new(view, old));
         Self::open_pinned(
@@ -271,7 +277,10 @@ impl SelectedTables {
             budget,
             pools,
             pinned.as_ref(),
-            |table, memory| table.pin_local(fs, memory),
+            |table, memory| match outputs.iter().find(|proof| proof.table() == table) {
+                Some(proof) => Ok(proof.pin().clone()),
+                None => table.pin_local(fs, memory),
+            },
         )
     }
 
@@ -478,6 +487,7 @@ impl ReadSnapshot {
             budget,
             None,
             None,
+            &[],
         )?;
         Ok(Self::from_recovered_view(
             recovered,

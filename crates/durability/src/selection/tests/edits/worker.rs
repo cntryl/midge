@@ -187,6 +187,89 @@ fn assert_checked_flush_recovers(
     }
 }
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_commit_while_flush_output_verification_is_held() {
+    const CHECK: &str = "midge::selection::before_table_content_check";
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    // Arrange: hold only a content check that the journal thread runs.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let (writer, handle) = journal(&device)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let original = handle.selected(TIMEOUT).unwrap();
+    let replay = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+    let source = replay.memtables[&0].clone();
+    let factory =
+        TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
+    let table = factory.flush(&source, 3, &memory).unwrap().id();
+    let (entered, held) = crossbeam::channel::unbounded();
+    let (release, resume) = crossbeam::channel::unbounded::<()>();
+    fail::cfg_callback(CHECK, move || {
+        if std::thread::current().name() == Some("midge-journal") {
+            entered.send(()).unwrap_or(());
+            resume.recv_timeout(WATCHDOG).unwrap_or(());
+        }
+    })
+    .unwrap();
+
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (committed, flushed) = std::thread::scope(|threads| {
+        let (flush_done, flush) = crossbeam::channel::bounded(1);
+        let (handle, root) = (&handle, original.root());
+        threads.spawn(move || {
+            gate.run(|| {
+                let edit = CatalogEdit::PrepareFlush {
+                    table,
+                    source,
+                    through: 3,
+                };
+                handle.publish(root, [10; 16], edit, TIMEOUT).unwrap();
+                let pending = handle.selected(TIMEOUT).unwrap();
+                let commit = CatalogEdit::CommitIntent([10; 16]);
+                let result = handle.publish(pending.root(), [11; 16], commit, TIMEOUT);
+                flush_done.send(result.unwrap()).unwrap();
+            });
+        });
+        // Either the journal is held in a check or the flush has finished.
+        let early = crossbeam::channel::select! {
+            recv(held) -> _ => None,
+            recv(flush) -> outcome => Some(outcome.unwrap()),
+        };
+        let (sync_done, sync) = crossbeam::channel::bounded(1);
+        let writer = &writer;
+        threads.spawn(move || {
+            append_one(writer.as_ref(), 4);
+            sync_done
+                .send(writer.sync_with_timeout(TIMEOUT))
+                .unwrap_or(());
+        });
+        let committed = sync.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        (committed, early.unwrap_or_else(|| flush.recv().unwrap()))
+    });
+    fail::remove(CHECK);
+
+    // Assert
+    assert!(
+        committed,
+        "a commit queued behind flush output verification"
+    );
+    assert_eq!(flushed, CatalogOutcome::Published);
+    drop(writer);
+    device.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(&device);
+    assert_eq!(catalog.family_frontier(0).unwrap(), 3);
+    assert_eq!(rows, [5]);
+}
+
 #[test]
 fn should_require_the_exact_durable_cut_when_publishing_family_edits() {
     // Arrange

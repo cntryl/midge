@@ -10,7 +10,7 @@ use cntryl_midge_core::{
 };
 use cntryl_midge_durability::selection::{
     local::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, TableFactory},
-    table::{TableId, VerifiedTable},
+    table::{DurableTable, TableId, VerifiedTable},
     Identity,
 };
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -78,10 +78,16 @@ pub(crate) struct LocalFlushTask {
     pub timeout: Duration,
 }
 
+pub(crate) struct LocalFlushReceipt {
+    pub selection: Arc<LocalSelection>,
+    pub table: TableId,
+    pub pins: Vec<DurableTable>,
+}
+
 pub(crate) struct LocalFlushCompletion {
     pub identity: FlushIdentity,
     pub publish_ns: Option<u64>,
-    pub result: MidgeResult<(Arc<LocalSelection>, TableId)>,
+    pub result: MidgeResult<LocalFlushReceipt>,
 }
 
 pub(super) struct Submission {
@@ -138,7 +144,7 @@ impl Submission {
         Ok(current)
     }
 
-    fn execute(&self, budget: &ResourceBudget) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
+    fn execute(&self, budget: &ResourceBudget) -> MidgeResult<LocalFlushReceipt> {
         let task = &self.task;
         let current = self.selected()?;
         let expected = task.installed.root();
@@ -158,6 +164,9 @@ impl Submission {
         if table.family != family || table.database != root.database {
             return Err(MidgeError::Fenced("foreign retained local flush".into()));
         }
+        // The one hash of the finished file: the journal accepts this proof and
+        // installation serves queries through the handle that was hashed.
+        let pins = task.catalog.make_durable([task.table.as_ref()])?;
         let intent = *uuid::Uuid::new_v4().as_bytes();
         let edit = CatalogEdit::PrepareFlush {
             table,
@@ -165,18 +174,23 @@ impl Submission {
             through,
         };
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
-        let prepared = task.catalog.publish_with_flush_budget(
+        let prepared = task.catalog.publish_proven(
             root,
             intent,
             edit,
+            &pins,
             self.deadline.remaining(),
-            budget,
+            Some(budget),
         )?;
         drop(current);
         // Every failure after prepare retains the frozen source. A restart
         // must reconcile the exact intent before another build is attempted.
         self.commit(prepared, intent, table)
-            .map(|selection| (Arc::new(selection), table))
+            .map(|selection| LocalFlushReceipt {
+                pins,
+                selection: Arc::new(selection),
+                table,
+            })
             .map_err(|error| {
                 MidgeError::OutcomeUnknown(format!(
                     "prepared local flush requires reconciliation ({error})"

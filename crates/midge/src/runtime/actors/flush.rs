@@ -18,7 +18,7 @@ mod cloud;
 mod local;
 pub(crate) use cloud::{CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask};
 pub(crate) use local::{
-    LocalBuildCompletion, LocalBuildTask, LocalFlushCompletion, LocalFlushTask,
+    LocalBuildCompletion, LocalBuildTask, LocalFlushCompletion, LocalFlushReceipt, LocalFlushTask,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
