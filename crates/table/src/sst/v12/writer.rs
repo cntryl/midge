@@ -1,6 +1,6 @@
 use super::directory::{self, Child, Fence, MAX_DEPTH, PARTITION};
 use super::{
-    invalid, write_frame, BlockHandle, BufMut, Bytes, CompressionPolicy, Footer, Kind, MidgeError,
+    invalid, write_frame, BlockHandle, BufMut, CompressionPolicy, Footer, Kind, MidgeError,
     MidgeResult, Point, FOOTER_SIZE,
 };
 use crate::sst::bloom::{writer::BloomFilterOps, BloomWriter};
@@ -84,15 +84,14 @@ impl<W: Write> Output<W> {
         continues: bool,
     ) -> MidgeResult<()> {
         block.drain_page(|data, keys, sequence| {
-            let distinct = keys.chunk_by(|a, b| a == b);
-            let mut filter = BloomWriter::for_data_block(distinct.clone().count());
-            for group in distinct {
-                filter.insert(&group[0]);
+            let mut filter = BloomWriter::for_data_block(keys.len());
+            for key in keys.iter() {
+                filter.insert(key);
             }
             let upper = keys
                 .last()
                 .ok_or_else(|| invalid("empty point block"))?
-                .clone();
+                .to_vec();
             let fence = Fence::Point {
                 upper,
                 sequence,
@@ -122,9 +121,7 @@ impl<W: Write> Output<W> {
             }
             used += bytes;
             stats.ranges += 1;
-            stats.observe(&row.start, &row.end, row.seq, |key| {
-                Ok(Bytes::copy_from_slice(key))
-            })?;
+            stats.observe(&row.start, &row.end, row.seq, |_| Ok(None))?;
         }
         if start < ranges.len() {
             self.range_page(&ranges[start..], &mut level)?;
@@ -333,12 +330,46 @@ impl Level {
     }
 }
 
+/// A key kept from row to row, in one buffer until a longer key needs room.
+#[derive(Default)]
+pub(super) struct Bound {
+    key: Vec<u8>,
+    charge: Option<ResourceReservation>,
+}
+
+impl Bound {
+    /// `reserve` returns the charge for a larger buffer, if the caller does
+    /// not cover it already.
+    pub(super) fn set(
+        &mut self,
+        key: &[u8],
+        reserve: impl FnOnce(usize) -> MidgeResult<Option<ResourceReservation>>,
+    ) -> MidgeResult<()> {
+        if key.len() > self.key.capacity() {
+            let charge = reserve(key.len())?;
+            self.key = Vec::with_capacity(key.len());
+            self.charge = charge;
+        }
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Bound {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.key
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Stats {
     pub(super) points: u64,
     pub(super) ranges: u64,
-    lower: Option<Bytes>,
-    upper: Bytes,
+    lower: Option<Bound>,
+    upper: Bound,
     min: u64,
     max: u64,
     pub(super) expiry: Option<u64>,
@@ -350,7 +381,7 @@ impl Stats {
         low: &[u8],
         high: &[u8],
         seq: u64,
-        retain: impl Fn(&[u8]) -> MidgeResult<Bytes>,
+        reserve: impl Fn(usize) -> MidgeResult<Option<ResourceReservation>>,
     ) -> MidgeResult<()> {
         if self.lower.is_none() {
             self.min = seq;
@@ -358,17 +389,17 @@ impl Stats {
         self.min = self.min.min(seq);
         self.max = self.max.max(seq);
         if self.lower.as_deref().is_none_or(|old| old > low) {
-            self.lower = Some(retain(low)?);
+            self.lower.get_or_insert_default().set(low, &reserve)?;
         }
-        if high > self.upper.as_ref() {
-            self.upper = retain(high)?;
+        if high > &*self.upper {
+            self.upper.set(high, &reserve)?;
         }
         Ok(())
     }
 
     pub(super) fn encoded_bound(&self) -> usize {
         // Fixed fields, followed by two keys with at most five bytes per length.
-        49 + 2 * 5 + self.lower.as_ref().map_or(0, Bytes::len) + self.upper.len()
+        49 + 2 * 5 + self.lower.as_deref().map_or(0, <[u8]>::len) + self.upper.len()
     }
 
     pub(super) fn encode(&self, family: u32, pages: u32) -> MidgeResult<Vec<u8>> {
@@ -396,6 +427,17 @@ impl Stats {
     }
 }
 
+/// The spare buffer, emptied, if it fits `len` bytes without holding much more
+/// than them; a new one otherwise. The row is charged for what it holds.
+fn take_spare(spare: &mut Vec<u8>, len: usize) -> Vec<u8> {
+    let mut buffer = std::mem::take(spare);
+    if buffer.capacity() < len || buffer.capacity() > len.saturating_mul(2).saturating_add(64) {
+        return Vec::new();
+    }
+    buffer.clear();
+    buffer
+}
+
 /// Sorted output for flush and compaction. Only a single lookahead row is
 /// needed to check equal-sequence conflicts before encoding the previous row.
 pub struct Stream<W> {
@@ -404,6 +446,10 @@ pub struct Stream<W> {
     blocks: PageBuilder,
     level: Level,
     pending: Option<(Point, usize)>,
+    /// Key and value buffers of the row appended last, for the next borrowed
+    /// row. That row's share of the open page covers them.
+    spare_key: Vec<u8>,
+    spare_value: Vec<u8>,
     failed: bool,
     page_bytes: usize,
     peak_page_bytes: usize,
@@ -483,10 +529,25 @@ impl<W: Write> Stream<W> {
         expiration: Option<u64>,
     ) -> MidgeResult<()> {
         let len = value.map_or(0, <[u8]>::len);
-        let bytes = self.admit_point(key.len(), len, key.len(), len)?;
+        let mut owned_key = take_spare(&mut self.spare_key, key.len());
+        let mut owned_value = take_spare(&mut self.spare_value, len);
+        let bytes = self.admit_point(
+            key.len(),
+            len,
+            owned_key.capacity().max(key.len()),
+            owned_value.capacity().max(len),
+        )?;
         let row = Point {
-            key: key.to_vec(),
-            value: value.map(<[u8]>::to_vec),
+            key: {
+                owned_key.reserve_exact(key.len());
+                owned_key.extend_from_slice(key);
+                owned_key
+            },
+            value: value.map(|value| {
+                owned_value.reserve_exact(len);
+                owned_value.extend_from_slice(value);
+                owned_value
+            }),
             sequence,
             op_type,
             expiration,
@@ -542,20 +603,28 @@ impl<W: Write> Stream<W> {
             self.admit(pending.saturating_add(value.len()))?;
         }
         self.stats
-            .observe(&row.key, &row.key, row.sequence, |key| {
-                Ok(Bytes::copy_from_slice(key))
-            })?;
+            .observe(&row.key, &row.key, row.sequence, |_| Ok(None))?;
         self.stats.points += 1;
         if let Some(expiry) = row.expiration {
             self.stats.expiry = Some(self.stats.expiry.map_or(expiry, |old| old.min(expiry)));
         }
         self.blocks
-            .append_row(row, self.output.config.page_bytes, |block, continues| {
+            .append_row(&row, self.output.config.page_bytes, |block, continues| {
                 self.page_bytes = 0;
                 self.output.point_page(block, &mut self.level, continues)
             })?;
         self.page_bytes = self.page_bytes.saturating_add(size);
+        self.recycle(row);
         Ok(())
+    }
+
+    /// An oversized value is released with its row, not kept for the next one.
+    fn recycle(&mut self, row: Point) {
+        self.spare_key = row.key;
+        self.spare_value = row
+            .value
+            .filter(|value| value.capacity() <= self.output.config.page_bytes)
+            .unwrap_or_default();
     }
 
     /// Complete the point and range indexes and append the footer.
@@ -586,6 +655,8 @@ impl<W: Write> Stream<W> {
         // Reuse the data-page allowance for directory encoding. The point
         // directory retains its own reservation until it has been consumed.
         drop(std::mem::take(&mut self.blocks));
+        drop(std::mem::take(&mut self.spare_key));
+        drop(std::mem::take(&mut self.spare_value));
         if let Some(charge) = &mut self.output.charge {
             let bytes = self
                 .max_key_bytes
@@ -659,6 +730,8 @@ impl Builder {
             blocks: PageBuilder::new(),
             level,
             pending: None,
+            spare_key: Vec::new(),
+            spare_value: Vec::new(),
             failed: false,
             page_bytes: 0,
             peak_page_bytes: 0,
