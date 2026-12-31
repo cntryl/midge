@@ -125,3 +125,19 @@ fn should_allocate_independently_of_tombstone_count_when_a_warm_lookup_checks_ra
     assert_eq!(many_state.expect("lookup"), KeyState::Tombstone(2));
     assert_eq!(few_allocations, many_allocations);
 }
+
+#[test]
+fn should_not_allocate_when_a_resident_point_lookup_hits() {
+    // Arrange
+    let reader = open_table(2_000, 0);
+    let wanted = key(1_037);
+    reader.get(&wanted, u64::MAX, 0).expect("warm lookup");
+
+    // Act
+    let (state, count) = allocations(|| reader.get(&wanted, u64::MAX, 0));
+
+    // Assert
+    let state = state.expect("lookup");
+    assert!(matches!(state, KeyState::Value(ref value, 1, None, _) if value.len() == 100));
+    assert_eq!(count, 0);
+}

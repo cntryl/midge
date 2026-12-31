@@ -17,6 +17,7 @@ pub mod cache;
 pub(crate) mod data_block;
 pub mod encoding;
 pub mod fs;
+pub(crate) mod key_buffer;
 pub(crate) mod page;
 pub mod read_amp_metrics;
 pub mod read_memory;
