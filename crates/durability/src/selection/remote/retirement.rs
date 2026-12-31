@@ -1,6 +1,8 @@
 //! Only a confirmed replacement can retire its predecessor. The worker
 //! forgets candidates on ambiguous evidence: leaking an unreachable object
 //! is safe, deleting a possibly live generation is not.
+use crate::selection::Reference;
+
 use super::{
     Arc, Catalog, CloudStorage, Duration, Fingerprint, Identity, Instant, MidgeResult,
     ObjectMetadata, OperationDeadline, ResourceBudget, Writer,
@@ -42,6 +44,15 @@ struct Oldest {
     history: u64,
 }
 
+/// How a sweep tells the retired object from whatever now has its name.
+enum Expected {
+    /// The identity this writer observed.
+    Observed(ObjectMetadata),
+    /// Only the selection recorded it, as for an inherited object. The sweep
+    /// observes it, so that no takeover waits for that request.
+    Recorded(Reference),
+}
+
 #[derive(Clone)]
 pub(super) enum Tier {
     Wal,
@@ -55,7 +66,7 @@ struct Candidate {
     previous: u64,
     tier: Tier,
     key: String,
-    metadata: ObjectMetadata,
+    expected: Expected,
     digest: Fingerprint,
     verification: objects::Verification,
     _charge: ResourceReservation,
@@ -83,10 +94,7 @@ pub(super) struct Retirement {
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
     /// Selected history pages that this writer uploaded.
-    pages: Vec<(crate::selection::Reference, ObjectMetadata)>,
-    /// The current root came from this writer. A predecessor may still have
-    /// readers for its own.
-    owns_root: bool,
+    pages: Vec<(Reference, ObjectMetadata)>,
     sweep: Option<sweep::Sweep>,
     next_check: Option<Instant>,
     not_before: Option<Instant>,
@@ -101,7 +109,6 @@ impl Retirement {
             pending: Vec::new(),
             deleted: BTreeSet::new(),
             pages: Vec::new(),
-            owns_root: false,
             sweep: None,
             next_check: None,
             not_before: None,
@@ -142,10 +149,21 @@ impl Retirement {
         self.defer_history(previous, batch.pages);
     }
 
-    /// Retire this writer's pages that the confirmed chain no longer names.
+    /// Retire the pages that the confirmed chain no longer names.
     pub(super) fn defer_history(&mut self, previous: u64, pages: super::history::Pages) {
-        self.pages.extend(pages.stored);
-        let (selected, replaced) = std::mem::take(&mut self.pages)
+        let mut known = std::mem::take(&mut self.pages);
+        known.extend(pages.stored);
+        for page in pages.previous {
+            if !pages.chain.contains(&page) && !known.iter().any(|(own, _)| *own == page) {
+                self.defer_recorded(
+                    previous,
+                    Tier::History,
+                    crate::selection::history::history_path(page.id).0,
+                    page,
+                );
+            }
+        }
+        let (selected, replaced) = known
             .into_iter()
             .partition(|(page, _)| pages.chain.contains(page));
         self.pages = selected;
@@ -161,18 +179,34 @@ impl Retirement {
     }
 
     pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
-        if std::mem::replace(&mut self.owns_root, true) {
-            self.defer(
-                previous,
-                Tier::Root,
-                super::Selected::key(replaced.digest),
-                ObjectMetadata {
-                    size: replaced.length,
-                    etag: replaced.etag,
-                    generation: replaced.generation,
-                },
-                replaced.digest,
-            );
+        self.defer(
+            previous,
+            Tier::Root,
+            super::Selected::key(replaced.digest),
+            ObjectMetadata {
+                size: replaced.length,
+                etag: replaced.etag,
+                generation: replaced.generation,
+            },
+            replaced.digest,
+        );
+    }
+
+    /// Queue an object that is known only by what the selection recorded.
+    pub(super) fn defer_recorded(
+        &mut self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        reference: Reference,
+    ) {
+        let digest = reference.digest;
+        // Without a version, the object cannot be told from a replacement.
+        if reference.version.is_some() {
+            let expected = Expected::Recorded(reference);
+            if let Ok(proof) = self.prepare_expected(previous, tier, key, expected, digest) {
+                self.pending.push(proof);
+            }
         }
     }
 
@@ -188,25 +222,45 @@ impl Retirement {
         if metadata.generation.is_none() {
             return Ok(None);
         }
+        let expected = Expected::Observed(metadata);
+        self.prepare_expected(previous, tier, key, expected, digest)
+            .map(Some)
+    }
+
+    fn prepare_expected(
+        &self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        expected: Expected,
+        digest: Fingerprint,
+    ) -> MidgeResult<Candidate> {
         // Include the retained digest state and growth in both queues.
         let slots = if matches!(tier, Tier::Wal) { 4 } else { 2 };
-        let bytes = slots * size_of::<Candidate>()
-            + key.capacity()
-            + metadata.etag.capacity()
-            + metadata
-                .generation
-                .as_ref()
-                .map_or(0, |version| version.id().len());
+        let identity = match &expected {
+            Expected::Observed(metadata) => {
+                metadata.etag.capacity()
+                    + metadata
+                        .generation
+                        .as_ref()
+                        .map_or(0, |version| version.id().len())
+            }
+            // The sweep replaces this with the observed identity.
+            Expected::Recorded(reference) => {
+                1024 + reference.version.as_ref().map_or(0, String::capacity)
+            }
+        };
+        let bytes = slots * size_of::<Candidate>() + key.capacity() + identity;
         let charge = self.memory.reserve(bytes, "retired cloud object")?;
-        Ok(Some(Candidate {
+        Ok(Candidate {
             previous,
             tier,
             key,
-            metadata,
+            expected,
             digest,
             verification: objects::Verification::default(),
             _charge: charge,
-        }))
+        })
     }
 
     pub(super) fn defer_tables(
@@ -305,6 +359,31 @@ impl Retirement {
 }
 
 impl Writer {
+    /// Queue what a confirmed takeover replaced in the same control change.
+    /// This makes no request: cleanup must never fail or delay a takeover.
+    pub(super) fn retire_replaced(
+        &mut self,
+        previous: &super::Root,
+        replaced: super::Selected,
+        pages: Option<super::history::Pages>,
+    ) {
+        let generation = previous.generation;
+        self.retirement.defer_root(generation, replaced);
+        let selected = [self.selected.manifest.id, self.selected.intents.id];
+        for reference in [&previous.manifest, &previous.intents] {
+            if selected.contains(&reference.id) {
+                continue;
+            }
+            if let Ok(key) = crate::selection::catalog::metadata_path(reference) {
+                self.retirement
+                    .defer_recorded(generation, Tier::Control, key.0, reference.clone());
+            }
+        }
+        if let Some(pages) = pages {
+            self.retirement.defer_history(generation, pages);
+        }
+    }
+
     pub(super) fn stage_wal_retirement(
         &mut self,
         candidate: &mut super::Root,

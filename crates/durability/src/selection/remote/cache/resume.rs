@@ -429,8 +429,9 @@ impl ControlStore {
 
         let previous = snapshot.root;
         snapshot.root = cache_successor(&previous, owner, old.epoch)?;
+        let mut pages = None;
         if let Some(prior) = &takeover {
-            self.stage_suffix(
+            pages = self.stage_suffix(
                 fs.as_ref(),
                 prior.cache,
                 old.namespace,
@@ -496,6 +497,7 @@ impl ControlStore {
             (writer, lock, CacheClaim::Fresh(claim))
         };
         drop(staging);
+        writer.retire_replaced(&previous, old.selected.clone(), pages);
         writer.recovered_intents = recovered_intents;
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;

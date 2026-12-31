@@ -1,6 +1,6 @@
 //! Last check before conditional deletion. A provider generation is never
 //! inferred from a listing or replaced by a fresh HEAD of the same name.
-use super::Candidate;
+use super::{Candidate, Expected};
 use crate::selection::{invalid, Fingerprint};
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
@@ -40,15 +40,13 @@ pub(super) fn verify_and_delete(
 ) -> MidgeResult<()> {
     let Candidate {
         key,
-        metadata,
+        expected,
         digest,
         verification,
         ..
     } = candidate;
     check_live(&is_live)?;
-    if metadata.size == 0 || io.range_identity(key)?.as_ref() != Some(metadata) {
-        return Err(invalid("changed generation before cloud retirement"));
-    }
+    let metadata = &observe(io, key, expected)?;
     while verification.offset < metadata.size {
         check_live(&is_live)?;
         let remaining = usize::try_from(metadata.size - verification.offset).unwrap_or(usize::MAX);
@@ -71,6 +69,29 @@ pub(super) fn verify_and_delete(
         return Err(invalid("retired object digest changed"));
     }
     delete_verified(io, key, metadata, &is_live)
+}
+
+/// The object must still be the exact one retired. A recorded identity is
+/// observed once, and later attempts require that observation.
+fn observe(
+    io: &BlockingCloud<'_>,
+    key: &str,
+    expected: &mut Expected,
+) -> MidgeResult<ObjectMetadata> {
+    let head = io.range_identity(key)?.filter(|head| match expected {
+        Expected::Observed(metadata) => head == metadata,
+        Expected::Recorded(reference) => {
+            head.size == reference.length
+                && crate::selection::objects::version(head).ok() == reference.version
+        }
+    });
+    match head {
+        Some(head) if head.size > 0 => {
+            *expected = Expected::Observed(head.clone());
+            Ok(head)
+        }
+        _ => Err(invalid("changed generation before cloud retirement")),
+    }
 }
 
 fn reserve_window(memory: &ResourceBudget, bytes: &mut usize) -> MidgeResult<ResourceReservation> {

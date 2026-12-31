@@ -242,7 +242,8 @@ impl ControlStore {
         snapshot: &mut super::Snapshot,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<Option<history::Pages>> {
+        let mut replaced: Option<history::Pages> = None;
         let plan = UploadPlan {
             stores: self.stores.clone(),
             namespace,
@@ -257,13 +258,19 @@ impl ControlStore {
             let link = staged.proof.summary.link;
             // Each intermediate history head has a distinct immutable name.
             snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
-            history::extend(
+            let mut pages = history::extend(
                 &io.wal,
                 &mut snapshot.root,
                 prefix,
                 link,
                 staged.proof.version,
             )?;
+            if let Some(mut earlier) = replaced.take() {
+                earlier.stored.append(&mut pages.stored);
+                earlier.chain = pages.chain;
+                pages = earlier;
+            }
+            replaced = Some(pages);
             snapshot.tip = Some(link);
             Ok(())
         })?;
@@ -276,7 +283,7 @@ impl ControlStore {
         {
             return Err(invalid("incomplete cache recovery"));
         }
-        Ok(())
+        Ok(replaced)
     }
 
     /// Verify all selected objects before emitting the first record. A caller

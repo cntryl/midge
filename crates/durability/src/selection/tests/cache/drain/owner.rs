@@ -510,3 +510,59 @@ fn should_refuse_control_release_when_private_writes_have_no_remote_receipt() ->
     assert_eq!(wal_puts(&cloud), 0);
     Ok(())
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_take_over_without_reading_inherited_metadata_after_its_claim() -> MidgeResult<()> {
+    use cntryl_midge_storage::object_store::Operation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Arrange: from the claim on, every read of what the successor inherits
+    // fails, as a hung provider request eventually would.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let DrainedOwner { owner, worker, .. } = drained_owner(&store, deadline)?;
+    drop(worker);
+    owner.release(&deadline)?;
+    // Schedules name these objects by kind, not by their random identities.
+    let scope = ["db/MANIFEST-", "db/INTENTS-", "db/HISTORY-", "db/roots/"];
+    assert!(scope
+        .iter()
+        .all(|kind| cloud.keys().iter().any(|key| key.starts_with(kind))));
+    let provider = cloud.clone();
+    let first = AtomicBool::new(true);
+    fail::cfg_callback("midge::selection::after_control_put", move || {
+        if first.swap(false, Ordering::AcqRel) {
+            provider.set_schedule(Schedule::Seeded {
+                seed: 0,
+                fates: vec![Fate::FailBefore(Failure::Timeout)],
+                scope: scope.map(String::from).to_vec(),
+                operations: vec![Operation::Head, Operation::Get, Operation::RangeRead],
+            });
+        }
+    })
+    .unwrap();
+
+    // Act
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let successor = store.start_fresh_cache(
+        Arc::new(CrashDevice::new().fs()),
+        [9; 16],
+        &memory,
+        &deadline,
+    );
+    fail::remove("midge::selection::after_control_put");
+
+    // Assert: optional bookkeeping never had a request to lose.
+    successor?;
+    let failed: Vec<_> = cloud
+        .trace()
+        .into_iter()
+        .filter(|(_, fate)| *fate != Fate::Normal)
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    Ok(())
+}
