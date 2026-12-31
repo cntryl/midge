@@ -160,15 +160,22 @@ impl CacheJournal {
             "midge::cloud::before_local_wal_retirement",
             |_| true
         );
-        let finished = match disk.checking.as_deref_mut().and_then(Verification::result) {
-            Some(exact) => disk.checking.take().map(|check| (check.prefix, exact)),
-            None if disk.checking.is_some() => return true,
-            None => None,
-        };
+        let finished = disk.checking.as_deref_mut().and_then(Verification::outcome);
+        if finished.is_none() && disk.checking.is_some() {
+            return true;
+        }
         self.release_retired(finished);
         let Some(disk) = self.disk.as_mut() else {
             return false;
         };
+        // A refused removal keeps its finished check for the next attempt.
+        if finished.is_some_and(|(done, _)| {
+            disk.pending
+                .iter()
+                .all(|prefix| prefix.segment != done.segment)
+        }) {
+            disk.checking = None;
+        }
         if disk.checking.is_none() {
             let fs = &self.journal.selector.fs;
             disk.checking = disk

@@ -6,10 +6,12 @@ use super::{
     journal, local, recovered, CompressionPolicy, CrashDevice, Fault, FaultEffect, FaultError,
     FaultOp, ResourceBudget, SkipListMemtable,
 };
+#[cfg(feature = "failpoints")]
+use crate::selection::namespace::NAMESPACE;
 use crate::wal::traits::WalWriter;
 use cntryl_midge_core::common::{MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT};
 #[cfg(feature = "failpoints")]
-use cntryl_midge_core::io::{FsPath, ReadFs};
+use cntryl_midge_core::io::{Fs, FsPath, ReadFs};
 use local::{CatalogEdit, CatalogHandle, CatalogOutcome, TableFactory};
 
 /// Build, prepare and commit one flush of family 0 holding rows at `sequences`.
@@ -162,4 +164,55 @@ fn should_commit_while_retired_segment_verification_is_held() {
     assert!(!device.fs().exists(&FsPath::new(retired.0)).unwrap());
     device.power_loss_with(|_| 0);
     assert_eq!(recovered(&device).1, [5]);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_check_a_retired_segment_once_when_its_removal_is_refused() {
+    const CHECK: &str = "midge::wal::before_retired_segment_verify";
+    // Bounds only a hang. Removal follows within one retry interval.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    // Arrange: the namespace record disappears during the first check, so the
+    // journal may not remove anything.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(4 * 1024 * 1024);
+    let (namespace, moved) = (FsPath::new(NAMESPACE), FsPath::new("moved"));
+    let (entered, checks) = crossbeam::channel::unbounded();
+    let fs = device.fs();
+    let (from, to) = (namespace.clone(), moved.clone());
+    fail::cfg_callback(CHECK, move || {
+        if fs.exists(&from).unwrap_or(false) {
+            fs.rename_atomic(&from, &to).unwrap();
+        }
+        entered.send(()).unwrap_or(());
+    })
+    .unwrap();
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (repeated, removed) = gate.run(|| {
+        let (writer, handle) = journal(&device)
+            .into_writer_with_catalog(memory.clone())
+            .unwrap();
+        append_family(writer.as_ref(), 0, 1).unwrap();
+        let retired = FsPath::new(local::segment_path(seal(writer.as_ref())).0);
+        flush(&handle, &memory, &[2], 3, [10, 11]).unwrap();
+        checks.recv_timeout(WATCHDOG).unwrap();
+
+        // Act
+        let repeated = checks
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+        fail::remove(CHECK);
+        device.fs().rename_atomic(&moved, &namespace).unwrap();
+        let deadline = std::time::Instant::now() + WATCHDOG;
+        while device.fs().exists(&retired).unwrap() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (repeated, !device.fs().exists(&retired).unwrap())
+    });
+
+    // Assert: the finished check is kept, and the removal is still retried.
+    assert!(!repeated, "hashed the same segment again without a pause");
+    assert!(removed, "the retired segment was never removed");
 }

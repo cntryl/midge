@@ -129,6 +129,14 @@ impl Retirement {
         })
     }
 
+    fn removable(&self, segment: u64) -> bool {
+        !self.pinned(segment)
+            && self
+                .pending
+                .iter()
+                .any(|entry| entry.prefix.segment == segment)
+    }
+
     fn oldest_reader(&self) -> u64 {
         self.readers
             .iter()
@@ -147,12 +155,13 @@ impl Retirement {
         }
         self.readers.retain(|pin| pin.strong_count() != 0);
         let oldest = self.oldest_reader();
-        let finished = match self.checking.as_mut().and_then(Verification::result) {
-            Some(exact) => self.checking.take().map(|check| (check.prefix, exact)),
-            None => None,
-        };
+        let finished = self.checking.as_mut().and_then(Verification::outcome);
         if finished.is_some() || self.tables.ready(oldest) || self.metadata.ready(oldest) {
             self.remove_ready(journal, oldest, finished);
+        }
+        // A refused removal keeps its finished check for the next attempt.
+        if finished.is_some_and(|(prefix, _)| !self.removable(prefix.segment)) {
+            self.checking = None;
         }
         if self.checking.is_none() {
             self.checking = self

@@ -57,8 +57,9 @@ impl Verification {
         })
     }
 
-    /// The result, once the helper has one. A lost helper proves nothing.
-    pub(in crate::selection::local::journal) fn result(&mut self) -> Option<bool> {
+    /// The segment and whether it matched, once the helper has finished. A
+    /// lost helper proves nothing.
+    pub(in crate::selection::local::journal) fn outcome(&mut self) -> Option<(Prefix, bool)> {
         if self.exact.is_none() {
             self.exact = match self.done.try_recv() {
                 Ok(exact) => Some(exact),
@@ -66,7 +67,7 @@ impl Verification {
                 Err(TryRecvError::Empty) => None,
             };
         }
-        self.exact
+        self.exact.map(|exact| (self.prefix, exact))
     }
 
     /// Block until the helper finishes, for a writer that is closing.
