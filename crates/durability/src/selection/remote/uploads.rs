@@ -143,12 +143,16 @@ impl UploadPlan {
         let io = BlockingCloud::new(&self.stores.wal, deadline);
         let key = history::key(prefix);
         // A previous worker may already have uploaded a segment that never
-        // reached selection. Presence only avoids another create. Both paths
-        // require the same pinned read, digest, transaction and link checks.
-        if matches!(mode, Stage::New) || io.range_identity(&key)?.is_none() {
+        // reached selection. Presence only avoids another create, so that
+        // object is read back. Both paths make the same digest, transaction
+        // and link checks.
+        let proof = if matches!(mode, Stage::New) || io.range_identity(&key)?.is_none() {
+            // Success means the provider holds exactly these bytes.
             io.put_immutable_terminal(&key, bytes)?;
-        }
-        let proof = history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
+            history::prove_uploaded(&io, root, prefix, previous, self.sequence_floor, bytes)?
+        } else {
+            history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?
+        };
         Ok(StagedWal {
             stores: self.stores.clone(),
             namespace: self.namespace,
@@ -216,8 +220,9 @@ impl Writer {
         }
         self.check_staging(deadline)?;
         let io = self.store.io(deadline);
-        let pages = history::extend(
+        let (pages, head) = history::extend(
             &io.wal,
+            self.history_head.take(),
             &mut candidate,
             staged.prefix,
             staged.proof.summary.link,
@@ -226,6 +231,7 @@ impl Writer {
         let previous = self.selected.generation;
         self.publish_verified(candidate, deadline)?;
         self.retirement.defer_history(previous, pages);
+        self.history_head = Some(head);
         self.tip = Some(staged.proof.summary.link);
         Ok(())
     }
@@ -244,6 +250,7 @@ impl ControlStore {
         deadline: &OperationDeadline,
     ) -> MidgeResult<Option<history::Pages>> {
         let mut replaced: Option<history::Pages> = None;
+        let mut head = None;
         let plan = UploadPlan {
             stores: self.stores.clone(),
             namespace,
@@ -258,8 +265,9 @@ impl ControlStore {
             let link = staged.proof.summary.link;
             // Each intermediate history head has a distinct immutable name.
             snapshot.root.publication = *uuid::Uuid::new_v4().as_bytes();
-            let mut pages = history::extend(
+            let (mut pages, next) = history::extend(
                 &io.wal,
+                head.take(),
                 &mut snapshot.root,
                 prefix,
                 link,
@@ -271,6 +279,7 @@ impl ControlStore {
                 pages = earlier;
             }
             replaced = Some(pages);
+            head = Some(next);
             snapshot.tip = Some(link);
             Ok(())
         })?;

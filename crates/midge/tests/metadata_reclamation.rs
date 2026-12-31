@@ -4,7 +4,7 @@ use cntryl_midge::__internal::simulation::SimulatedClock;
 use cntryl_midge::{
     Engine, MemoryBudget, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions,
 };
-use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
+use cntryl_midge_storage::object_store::{Operation, Schedule, SimulatedObjectStore};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -619,5 +619,61 @@ fn should_report_a_fenced_writer_when_its_backup_loses_files_after_its_lease_lap
     )
     .is_err());
     let _ = engine.shutdown(Duration::from_millis(200));
+    Ok(())
+}
+
+/// How often each of a few warmed-up strict commits read objects under
+/// `prefix`. Too few pages are retired here to start a sweep.
+fn reads_per_strict_commit(prefix: &str) -> MidgeResult<Vec<usize>> {
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let mut engine = Engine::open(cloud_options(directory.path(), &objects)?)?;
+    put(&engine, 0, WriteOptions::cloud_strict())?;
+    let mut counts = Vec::new();
+    for key in 1..6 {
+        let before = objects.trace().len();
+        put(&engine, key, WriteOptions::cloud_strict())?;
+        counts.push(
+            objects.trace()[before..]
+                .iter()
+                .filter(|(request, _)| {
+                    matches!(request.operation, Operation::Get | Operation::RangeRead)
+                        && request.key.contains(prefix)
+                        && !request.key.ends_with("NAMESPACE")
+                })
+                .count(),
+        );
+    }
+    assert_rows(&engine, 6)?;
+    engine.shutdown(TIMEOUT)?;
+    Ok(counts)
+}
+
+#[test]
+fn should_download_a_sealed_segment_at_most_once_when_a_strict_commit_publishes_it(
+) -> MidgeResult<()> {
+    // Arrange: the simulated provider gives no upload receipt, so proving the
+    // upload takes one readback.
+    let prefix = "wal/";
+
+    // Act
+    let reads = reads_per_strict_commit(prefix)?;
+
+    // Assert
+    assert!(reads.iter().all(|&count| count <= 1), "{reads:?}");
+    Ok(())
+}
+
+#[test]
+fn should_not_reread_selected_history_pages_when_a_writer_appends_a_segment() -> MidgeResult<()> {
+    // Arrange: a new page is read twice, once to prove its upload and once to
+    // verify it before it is selected.
+    let prefix = "HISTORY-";
+
+    // Act
+    let reads = reads_per_strict_commit(prefix)?;
+
+    // Assert
+    assert!(reads.iter().all(|&count| count <= 2), "{reads:?}");
     Ok(())
 }
